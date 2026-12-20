@@ -1,0 +1,280 @@
+//! Configuration model, compatible with the APISIX 3.x Admin API resources
+//! (routes, services, upstreams, consumers) so that both gateways can be fed
+//! from the same source during the migration.
+
+use serde::de::{self, Deserializer};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+/// A full configuration snapshot.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Snapshot {
+    pub routes: Vec<Route>,
+    pub services: Vec<Service>,
+    pub upstreams: Vec<Upstream>,
+    pub consumers: Vec<Consumer>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Route {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub name: Option<String>,
+    pub uri: Option<String>,
+    pub uris: Vec<String>,
+    pub host: Option<String>,
+    pub hosts: Vec<String>,
+    pub methods: Vec<String>,
+    pub priority: i64,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub service_id: Option<String>,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub upstream_id: Option<String>,
+    pub upstream: Option<Upstream>,
+    pub plugins: Map<String, Value>,
+    /// 1 enabled, 0 disabled (APISIX semantics). Defaults to enabled.
+    pub status: Option<i64>,
+}
+
+impl Route {
+    pub fn enabled(&self) -> bool {
+        self.status.unwrap_or(1) == 1
+    }
+
+    /// All URIs of the route (`uri` and `uris`).
+    pub fn all_uris(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.uri.iter().cloned().collect();
+        out.extend(self.uris.iter().cloned());
+        out
+    }
+
+    /// All hosts of the route (`host` and `hosts`). Empty means any host.
+    pub fn all_hosts(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.host.iter().cloned().collect();
+        out.extend(self.hosts.iter().cloned());
+        out
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Service {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub name: Option<String>,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub upstream_id: Option<String>,
+    pub upstream: Option<Upstream>,
+    pub plugins: Map<String, Value>,
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Upstream {
+    #[serde(deserialize_with = "opt_id_string")]
+    pub id: Option<String>,
+    #[serde(rename = "type")]
+    pub lb_type: Option<String>,
+    #[serde(deserialize_with = "nodes")]
+    pub nodes: Vec<Node>,
+    pub scheme: Option<String>,
+    pub pass_host: Option<String>,
+    pub upstream_host: Option<String>,
+    pub timeout: Option<Timeout>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct Node {
+    pub host: String,
+    pub port: u16,
+    #[serde(default = "default_weight")]
+    pub weight: u32,
+}
+
+fn default_weight() -> u32 {
+    1
+}
+
+/// Timeouts in seconds, as in APISIX.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq)]
+pub struct Timeout {
+    pub connect: f64,
+    pub send: f64,
+    pub read: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Consumer {
+    pub username: String,
+    pub plugins: Map<String, Value>,
+}
+
+impl Snapshot {
+    /// Parses a snapshot file: `{"routes": [...], "services": [...], ...}`.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        serde_json::from_str(text).map_err(|e| format!("invalid snapshot: {e}"))
+    }
+}
+
+/// Parses an APISIX Admin API list response (`{"total": n, "list": [{"value": {...}}]}`)
+/// into the values it carries.
+pub fn parse_admin_list<T: serde::de::DeserializeOwned>(body: &Value) -> Result<Vec<T>, String> {
+    let list = match body.get("list") {
+        Some(Value::Array(items)) => items,
+        // APISIX answers an empty list as `{}` in some versions
+        Some(Value::Object(m)) if m.is_empty() => return Ok(vec![]),
+        None => return Ok(vec![]),
+        Some(other) => return Err(format!("unexpected list type: {other}")),
+    };
+    list.iter()
+        .map(|item| {
+            let value = item.get("value").unwrap_or(item);
+            serde_json::from_value(value.clone()).map_err(|e| format!("invalid resource: {e}"))
+        })
+        .collect()
+}
+
+// --- helpers -------------------------------------------------------------
+
+fn id_from_value(v: Value) -> Result<String, String> {
+    match v {
+        Value::String(s) => Ok(s),
+        Value::Number(n) => Ok(n.to_string()),
+        other => Err(format!("invalid id: {other}")),
+    }
+}
+
+fn id_string<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    id_from_value(Value::deserialize(d)?).map_err(de::Error::custom)
+}
+
+fn opt_id_string<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => id_from_value(v).map(Some).map_err(de::Error::custom),
+    }
+}
+
+/// APISIX accepts nodes as a map (`{"host:port": weight}`) or as a list of
+/// `{host, port, weight}` objects.
+fn nodes<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Node>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(vec![]),
+        Value::Array(items) => items
+            .into_iter()
+            .map(|v| serde_json::from_value(v).map_err(de::Error::custom))
+            .collect(),
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map.into_iter().collect();
+            sorted
+                .into_iter()
+                .map(|(addr, weight)| {
+                    let (host, port) = split_host_port(&addr).map_err(de::Error::custom)?;
+                    let weight = weight
+                        .as_u64()
+                        .ok_or_else(|| de::Error::custom(format!("invalid weight for {addr}")))?
+                        as u32;
+                    Ok(Node { host, port, weight })
+                })
+                .collect()
+        }
+        other => Err(de::Error::custom(format!("invalid nodes: {other}"))),
+    }
+}
+
+fn split_host_port(addr: &str) -> Result<(String, u16), String> {
+    let (host, port) = addr
+        .rsplit_once(':')
+        .ok_or_else(|| format!("node without port: {addr}"))?;
+    let port = port
+        .parse()
+        .map_err(|_| format!("invalid port in {addr}"))?;
+    Ok((host.trim_matches(['[', ']']).to_string(), port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_route_with_inline_upstream_node_map() {
+        let s = Snapshot::from_json(
+            &json!({"routes": [{
+                "id": 1, "uri": "/get", "methods": ["GET"],
+                "upstream": {"type": "roundrobin", "nodes": {"127.0.0.1:1980": 2, "10.0.0.2:80": 1}}
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let r = &s.routes[0];
+        assert_eq!(r.id, "1");
+        assert!(r.enabled());
+        let up = r.upstream.as_ref().unwrap();
+        assert_eq!(
+            up.nodes,
+            vec![
+                Node {
+                    host: "10.0.0.2".into(),
+                    port: 80,
+                    weight: 1
+                },
+                Node {
+                    host: "127.0.0.1".into(),
+                    port: 1980,
+                    weight: 2
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_node_list_and_references() {
+        let s = Snapshot::from_json(
+            &json!({
+                "routes": [{"id": "r1", "uris": ["/a", "/b*"], "hosts": ["api.example.com"],
+                            "service_id": "s1", "status": 0}],
+                "services": [{"id": "s1", "upstream_id": 7, "plugins": {"key-auth": {}}}],
+                "upstreams": [{"id": 7, "scheme": "https", "pass_host": "node",
+                               "nodes": [{"host": "svc", "port": 443, "weight": 5}],
+                               "timeout": {"connect": 1, "send": 2, "read": 3}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(!s.routes[0].enabled());
+        assert_eq!(s.routes[0].all_uris(), vec!["/a", "/b*"]);
+        assert_eq!(s.routes[0].service_id.as_deref(), Some("s1"));
+        assert_eq!(s.services[0].upstream_id.as_deref(), Some("7"));
+        let up = &s.upstreams[0];
+        assert_eq!(up.id.as_deref(), Some("7"));
+        assert_eq!(up.nodes[0].weight, 5);
+        assert_eq!(up.timeout.unwrap().read, 3.0);
+    }
+
+    #[test]
+    fn parses_admin_api_list_response() {
+        let body = json!({"total": 1, "list": [{
+            "key": "/apisix/consumers/u1", "createdIndex": 5,
+            "value": {"username": "u1", "plugins": {"key-auth": {"key": "k1"}}}
+        }]});
+        let consumers: Vec<Consumer> = parse_admin_list(&body).unwrap();
+        assert_eq!(consumers[0].username, "u1");
+        let empty: Vec<Route> = parse_admin_list(&json!({"total": 0, "list": {}})).unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn rejects_node_without_port() {
+        let err = Snapshot::from_json(
+            &json!({"upstreams": [{"id": 1, "nodes": {"nohost": 1}}]}).to_string(),
+        )
+        .unwrap_err();
+        assert!(err.contains("without port"), "{err}");
+    }
+}

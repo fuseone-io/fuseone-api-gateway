@@ -1,0 +1,37 @@
+[package]
+name = "fuseone-gw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "FuseOne API Gateway data plane (proof of concept) built on Pingora"
+publish = false
+
+[[bin]]
+name = "fuseone-gw"
+path = "src/main.rs"
+
+[dependencies]
+pingora = { version = "0.9.1", features = ["proxy", "openssl"] }
+pingora-prometheus = "0.9.1"
+prometheus = "0.14"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net"] }
+bytes = "1"
+http = "1"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+arc-swap = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,51 @@
+# Side-by-side benchmark: APISIX 3.21 and fuseone-gw serving the same routes.
+# fuseone-gw reads its configuration from the APISIX Admin API.
+# Each gateway is pinned to two dedicated CPUs.
+name: fogw-bench
+services:
+  etcd:
+    image: bitnamilegacy/etcd:3.5
+    environment:
+      - ALLOW_NONE_AUTHENTICATION=yes
+      - ETCD_ADVERTISE_CLIENT_URLS=http://etcd:2379
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 3s
+      retries: 20
+
+  upstream:
+    image: nginx:1.27-alpine
+    cpuset: "4-7"
+    volumes:
+      - ./upstream-nginx.conf:/etc/nginx/nginx.conf:ro
+
+  apisix:
+    image: apache/apisix:3.21.0-debian
+    cpuset: "0,1"
+    depends_on:
+      etcd:
+        condition: service_healthy
+    volumes:
+      - ./apisix.yaml:/usr/local/apisix/conf/config.yaml:ro
+    ports:
+      - "19080:9080"
+      - "19180:9180"
+
+  fuseone-gw:
+    build:
+      context: .
+      dockerfile: ${GW_DOCKERFILE:-Dockerfile.prebuilt}
+    image: fuseone-gw:bench
+    cpuset: "2,3"
+    depends_on: [apisix]
+    restart: on-failure
+    environment:
+      FUSEONE_GW_ADMIN_URL: http://apisix:9180
+      FUSEONE_GW_ADMIN_KEY: bench-admin-key-0123456789abcdef
+      FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
+      FUSEONE_GW_RELOAD_INTERVAL_MS: "250"
+      FUSEONE_GW_THREADS: "2"
+      RUST_LOG: warn
+    ports:
+      - "29080:9080"
+      - "29091:9091"

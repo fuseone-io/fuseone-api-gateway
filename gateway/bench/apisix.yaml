@@ -1,0 +1,33 @@
+apisix:
+  node_listen: 9080
+  enable_admin: true
+deployment:
+  role: traditional
+  role_traditional:
+    config_provider: etcd
+  admin:
+    admin_key:
+      - name: admin
+        key: bench-admin-key-0123456789abcdef
+        role: admin
+    allow_admin:
+      - 0.0.0.0/0
+  etcd:
+    host:
+      - "http://etcd:2379"
+    prefix: /apisix
+nginx_config:
+  worker_processes: 2
+  error_log_level: warn
+  http:
+    enable_access_log: false
+plugins:
+  - key-auth
+  - limit-count
+  - proxy-rewrite
+  - prometheus
+plugin_attr:
+  prometheus:
+    export_addr:
+      ip: 0.0.0.0
+      port: 9091

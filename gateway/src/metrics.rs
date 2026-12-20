@@ -1,0 +1,45 @@
+//! Prometheus metrics, registered in the default registry served by the
+//! metrics listener.
+
+use prometheus::{
+    register_histogram_vec, register_int_counter_vec, register_int_gauge, HistogramVec,
+    IntCounterVec, IntGauge,
+};
+use std::sync::OnceLock;
+
+pub struct Metrics {
+    pub requests: IntCounterVec,
+    pub latency: HistogramVec,
+    pub config_revision: IntGauge,
+    pub config_reloads: IntCounterVec,
+}
+
+pub fn metrics() -> &'static Metrics {
+    static M: OnceLock<Metrics> = OnceLock::new();
+    M.get_or_init(|| Metrics {
+        requests: register_int_counter_vec!(
+            "fuseone_gw_requests_total",
+            "Requests handled, by route and status",
+            &["route", "status"]
+        )
+        .unwrap(),
+        latency: register_histogram_vec!(
+            "fuseone_gw_request_duration_seconds",
+            "Time from request received to response logged, by route",
+            &["route"],
+            vec![0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+        )
+        .unwrap(),
+        config_revision: register_int_gauge!(
+            "fuseone_gw_config_revision",
+            "Revision of the configuration being served"
+        )
+        .unwrap(),
+        config_reloads: register_int_counter_vec!(
+            "fuseone_gw_config_reloads_total",
+            "Configuration reload attempts, by result",
+            &["result"]
+        )
+        .unwrap(),
+    })
+}
