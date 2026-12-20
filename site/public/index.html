@@ -39,6 +39,7 @@ FuseOne API Gateway
 </a>
 <div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px; font-size: 15px">
 <a href="#features" style="color: #b8bfcc; text-decoration: none">Features</a>
+<a href="#console" style="color: #b8bfcc; text-decoration: none">Console</a>
 <a href="#architecture" style="color: #b8bfcc; text-decoration: none">Architecture</a>
 <a href="#fuseone-gw" style="color: #b8bfcc; text-decoration: none">fuseone-gw</a>
 <a href="https://docs.gateway.fuseone.io" style="color: #b8bfcc; text-decoration: none">Docs</a>
@@ -169,14 +170,84 @@ FuseOne API Gateway
 </div>
 </section>
 
-<section id="architecture" style="padding: 96px 24px; background: #ffffff; border-top: 1px solid #d8dce4; border-bottom: 1px solid #d8dce4">
+<section id="console" style="padding: 96px 24px; background: #ffffff; border-top: 1px solid #d8dce4; border-bottom: 1px solid #d8dce4">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 48px">
+<div style="display: flex; flex-direction: column; gap: 12px; max-width: 760px">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">The console</p>
+<h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Manage APIs, not routes</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Most gateway dashboards are an editor for the configuration. The FuseOne console treats each API as a product: design it, apply policies, ship it through environments, and see every request it serves, in one place.</p>
+</div>
+<div style="border-radius: 16px; overflow: hidden; border: 1px solid #d8dce4; box-shadow: 0 24px 64px rgba(10,22,40,0.16); background: #ffffff">
+<div style="display: flex; gap: 8px; align-items: center; padding: 12px 16px; background: #eceef2; border-bottom: 1px solid #d8dce4">
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #c4cad4"></span>
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #c4cad4"></span>
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #c4cad4"></span>
+<span class="mono" style="margin-left: 12px; font-size: 13px; color: #4b5563">console.example.com/dashboard</span>
+</div>
+<img loading="lazy" decoding="async" src="/img/console-dashboard.webp" alt="FuseOne console dashboard: requests, latency and error rate over 24 hours, traffic chart, alerts and top routes" style="display: block; width: 100%; height: auto; aspect-ratio: 2000 / 1250">
+</div>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr)); gap: 24px">
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 16px; overflow: hidden; display: flex; flex-direction: column">
+<div style="background: #eceef2; padding: 24px 24px 0; display: flex; align-items: flex-end; justify-content: center">
+<img loading="lazy" decoding="async" src="/img/console-flow.webp" alt="Flow editor of the Orders API with threat protection, request quota and CORS policies on the request path, and the policy gallery" style="display: block; width: 100%; height: 320px; object-fit: cover; object-position: left top; border-radius: 10px 10px 0 0; border: 1px solid #d8dce4; border-bottom: 0; box-shadow: 0 -4px 24px rgba(17,24,39,0.08)">
+</div>
+<div style="padding: 24px; display: flex; flex-direction: column; gap: 8px">
+<h3 style="margin: 0; font-size: 20px; font-weight: 600">Visual policy flows</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Build each API from flows. Drop authentication, rate limits, masking and threat protection into the request and response phases, from a gallery of more than 90 policies.</p>
+</div>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 16px; overflow: hidden; display: flex; flex-direction: column">
+<div style="background: #eceef2; padding: 24px 24px 0; display: flex; align-items: flex-end; justify-content: center">
+<img loading="lazy" decoding="async" src="/img/console-trace.webp" alt="Trace waterfall of a POST /orders request with the time of each plugin and of the upstream" style="display: block; width: 100%; height: 320px; object-fit: cover; object-position: left top; border-radius: 10px 10px 0 0; border: 1px solid #d8dce4; border-bottom: 0; box-shadow: 0 -4px 24px rgba(17,24,39,0.08)">
+</div>
+<div style="padding: 24px; display: flex; flex-direction: column; gap: 8px">
+<h3 style="margin: 0; font-size: 20px; font-weight: 600">Every plugin on the clock</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Each request's waterfall shows the time spent in every plugin and in the upstream, so you know which policy costs what.</p>
+</div>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 16px; overflow: hidden; display: flex; flex-direction: column">
+<div style="background: #eceef2; padding: 24px 24px 0; display: flex; align-items: flex-end; justify-content: center">
+<img loading="lazy" decoding="async" src="/img/console-debug.webp" alt="Debug capture of one request with client IP, upstream, sizes, timings and request and response headers" style="display: block; width: 100%; height: 320px; object-fit: cover; object-position: left top; border-radius: 10px 10px 0 0; border: 1px solid #d8dce4; border-bottom: 0; box-shadow: 0 -4px 24px rgba(17,24,39,0.08)">
+</div>
+<div style="padding: 24px; display: flex; flex-direction: column; gap: 8px">
+<h3 style="margin: 0; font-size: 20px; font-weight: 600">Debug on demand</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Turn on capture for one API and inspect real requests: headers, bodies, upstream and gateway time. Turn it off when you are done.</p>
+</div>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 16px; overflow: hidden; display: flex; flex-direction: column">
+<div style="background: #eceef2; padding: 24px 24px 0; display: flex; align-items: flex-end; justify-content: center">
+<img loading="lazy" decoding="async" src="/img/console-promotions.webp" alt="Promotions list with one promotion from Development to Production pending review and one deployed" style="display: block; width: 100%; height: 320px; object-fit: cover; object-position: left top; border-radius: 10px 10px 0 0; border: 1px solid #d8dce4; border-bottom: 0; box-shadow: 0 -4px 24px rgba(17,24,39,0.08)">
+</div>
+<div style="padding: 24px; display: flex; flex-direction: column; gap: 8px">
+<h3 style="margin: 0; font-size: 20px; font-weight: 600">Promote with approval</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Move an API from development to production through a review step. Each environment is its own gateway, and every change lands in the audit log.</p>
+</div>
+</div>
+</div>
+<div style="display: flex; flex-wrap: wrap; gap: 10px; align-items: center">
+<span style="font-size: 14px; font-weight: 600; color: #4b5563; margin-right: 6px">Also in the console</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Design Studio and OpenAPI import</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Plans and subscriptions</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Developer Portal</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Synthetic monitors and SLA</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Alerts</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Audit log</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Roles and permissions</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">OAuth sign-in and TOTP</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Secrets</span>
+<span style="font-size: 14px; padding: 8px 14px; border-radius: 999px; background: #ffffff; border: 1px solid #d8dce4; color: #111827">Environments</span>
+</div>
+</div>
+</section>
+
+<section id="architecture" style="padding: 96px 24px">
 <div style="max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 48px">
 <div style="display: flex; flex-direction: column; gap: 12px; max-width: 720px">
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Architecture</p>
 <h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">A data plane that serves, a control plane that decides</h2>
 <p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Requests never touch the console. The backend configures the gateway through its Admin API and keeps users, roles and the audit trail in PostgreSQL.</p>
 </div>
-<img src="/architecture.svg" alt="FuseOne API Gateway architecture: clients reach the API Gateway, which serves upstream services; the backend configures the gateway and receives its telemetry; the Admin Console and Developer Portal call the backend" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 820; border-radius: 16px; border: 1px solid #d8dce4">
+<img loading="lazy" src="/architecture.svg" alt="FuseOne API Gateway architecture: clients reach the API Gateway, which serves upstream services; the backend configures the gateway and receives its telemetry; the Admin Console and Developer Portal call the backend" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 820; border-radius: 16px; border: 1px solid #d8dce4">
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
 <div style="border: 1px solid #d8dce4; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px">
 <p class="mono" style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Control plane</p>
@@ -202,7 +273,7 @@ FuseOne API Gateway
 </div>
 </section>
 
-<section style="padding: 96px 24px">
+<section style="padding: 96px 24px; background: #ffffff; border-top: 1px solid #d8dce4; border-bottom: 1px solid #d8dce4">
 <div style="max-width: 1200px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 48px">
 <div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">FuseOne plugins</p>
@@ -286,7 +357,7 @@ curl http://localhost:9080/your/route   <span style="color: #8e98a8"># current g
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Secure by layout</p>
 <h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Three network zones, one platform</h2>
 </div>
-<img src="/security-zones.svg" alt="Secure deployment model: the API Gateway and Developer Portal in the public zone, the Admin Console in the restricted zone, and the Admin API, etcd and databases in the private zone" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 884; border-radius: 16px; border: 1px solid #d8dce4">
+<img loading="lazy" src="/security-zones.svg" alt="Secure deployment model: the API Gateway and Developer Portal in the public zone, the Admin Console in the restricted zone, and the Admin API, etcd and databases in the private zone" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 884; border-radius: 16px; border: 1px solid #d8dce4">
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px">
 <div style="border-radius: 12px; padding: 24px; background: #d1fae5; display: flex; flex-direction: column; gap: 8px">
 <p style="margin: 0; font-size: 18px; font-weight: 600; color: #064e3b">Public</p>
