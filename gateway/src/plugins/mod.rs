@@ -12,7 +12,9 @@ pub mod transform;
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
 pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, openid_connect};
-pub use security::{consumer_restriction, cors, csrf, request_validation, restrictions};
+pub use security::{
+    consumer_restriction, cors, csrf, request_validation, restrictions, threat_protection,
+};
 pub use traffic::{
     api_breaker, client_control, limit_conn, limit_count, limit_req, proxy_mirror, state,
     traffic_split,
@@ -612,6 +614,9 @@ pub fn build(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
+        "threat-protection" => Ok(Some(Box::new(
+            threat_protection::ThreatProtection::from_conf(conf)?,
+        ))),
         "graphql-allowlist" => Ok(Some(Box::new(graphql::allowlist::Allowlist::from_conf(
             conf,
         )?))),

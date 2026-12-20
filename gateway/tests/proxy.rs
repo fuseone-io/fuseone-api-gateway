@@ -1547,3 +1547,38 @@ fn graphql_plugins_check_the_query_of_the_body() {
     );
     assert_eq!(post("{ __schema { types } }").status(), 403);
 }
+
+#[test]
+fn threat_protection_scans_queries_and_bodies() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "tp", "uri": "/tp", "upstream": up, "plugins": {
+            "threat-protection": {"json": {"max_depth": 2}}}}
+    ]}));
+    let c = client();
+    let r = c
+        .post(format!("{}/tp?q=fine", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"a":1}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["body"], r#"{"a":1}"#);
+    let r = c
+        .get(format!("{}/tp?q=%3Cscript%3E", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"message\":\"Threat detected: XSS pattern detected in query parameter 'q'\"}\n"
+    );
+    let r = c
+        .post(format!("{}/tp", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"a":{"b":1}}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}

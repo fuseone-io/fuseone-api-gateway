@@ -59,6 +59,7 @@ plugins:
   - graphql-depth-limit
   - graphql-complexity
   - graphql-introspection-guard
+  - threat-protection
   - gzip
   - proxy-mirror
   - http-logger

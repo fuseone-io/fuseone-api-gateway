@@ -126,6 +126,7 @@ def setup(base):
     routes.update(block4_routes())
     routes.update(block5_routes())
     routes.update(graphql_routes())
+    routes.update(threat_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
 
@@ -381,6 +382,68 @@ def graphql_cases():
         post("gql all depth first", "all", q("{ __schema { a { b } } }")),
         post("gql all complexity", "all", q("{ a b c d }")),
         post("gql all introspection", "all", q("{ __type }")),
+    ]
+
+
+def threat_routes():
+    t = lambda path, conf: {"uri": f"/conf/w2/tp/{path}", "plugins": {"threat-protection": conf}}
+    return {
+        "w2-tp": t("default", {}),
+        "w2-tp-limits": t("limits", {"json": {"max_depth": 3, "max_array_length": 3,
+            "max_object_entries": 3, "max_string_length": 5, "max_body_size": 200}}),
+        "w2-tp-headers": t("headers", {"injection": {"scan_headers": True}}),
+        "w2-tp-off": t("off", {"injection": {"sql_injection": False, "xss": False}}),
+        "w2-tp-xss-only": t("xss-only", {"injection": {"sql_injection": False, "scan_query": False}}),
+        "w2-tp-log": t("log", {"action": "log", "json": {"max_body_size": 10}}),
+    }
+
+
+def threat_cases():
+    js = {"Content-Type": "application/json"}
+    get = lambda name, path, headers=None: (name, "GET", f"/conf/w2/tp/{path}", headers or {})
+    post = lambda name, path, body, headers=js: (name, "POST", f"/conf/w2/tp/{path}", headers, body)
+    deep = lambda n: "[" * n + "]" * n
+    return [
+        get("tp clean", "default?q=hello&page=2"),
+        get("tp sql or", "default?user=%27%20OR%201%3D1"),
+        get("tp sql union", "default?q=1+UNION+SELECT+password"),
+        get("tp sql comment", "default?q=a--%20b"),
+        get("tp sql sleep case", "default?q=SlEeP(5)"),
+        get("tp xss script", "default?q=%3Cscript%3Ealert(1)"),
+        get("tp xss onerror", "default?q=x%20onerror%3Dalert"),
+        get("tp xss document", "default?q=document.cookie"),
+        get("tp valueless arg", "default?%3Cscript%3E"),
+        get("tp repeated arg", "default?a=1&a=%3Cscript"),
+        get("tp header ignored", "default", {"X-Q": "<script>"}),
+        get("tp header scanned", "headers", {"X-Q": "<script>"}),
+        get("tp header sql", "headers", {"X-Q": "1; DROP TABLE x"}),
+        get("tp header ok", "headers", {"X-Q": "plain value"}),
+        get("tp patterns off", "off?q=%3Cscript%3E%27%20OR%201%3D1"),
+        get("tp xss only query off", "xss-only?q=%3Cscript%3E"),
+        post("tp xss only body", "xss-only", '{"a":"<iframe src=x>"}'),
+        post("tp xss only sql body", "xss-only", '{"a":"x UNION SELECT y"}'),
+        post("tp body clean", "default", '{"a":[1,2,{"b":"c"}]}'),
+        post("tp body sql", "default", '{"q":"1 UNION SELECT 2"}'),
+        post("tp body xss", "default", "<svg x onload=1>", {"Content-Type": "text/plain"}),
+        post("tp body newline dot", "default", "/* a\n b */", {"Content-Type": "text/plain"}),
+        post("tp json depth", "limits", '{"a":{"b":{"c":1}}}'),
+        post("tp json depth ok", "limits", '{"a":{"b":1}}'),
+        post("tp json array", "limits", "[1,2,3,4]"),
+        post("tp json entries", "limits", '{"a":1,"b":2,"c":3,"d":4}'),
+        post("tp json string", "limits", '["abcdef"]'),
+        post("tp json key", "limits", '{"abcdef":1}'),
+        post("tp json not json type", "limits", '{"a":{"b":{"c":1}}}', {"Content-Type": "text/plain"}),
+        post("tp json charset", "limits", '{"a":{"b":{"c":1}}}',
+             {"Content-Type": "application/json; charset=utf-8"}),
+        post("tp json invalid", "limits", '{"a":{"b":{"c":', js),
+        post("tp body too large", "limits", "x" * 201, {"Content-Type": "text/plain"}),
+        post("tp body at limit", "limits", "x" * 200, {"Content-Type": "text/plain"}),
+        post("tp json very deep", "default", deep(30)),
+        post("tp json deeper than cjson", "default", deep(1001)),
+        post("tp json just under cjson", "default", deep(999)),
+        post("tp json at cjson limit", "default", deep(1000)),
+        post("tp log only", "log", '{"q":"<script>"}'),
+        get("tp log only query", "log?q=%3Cscript%3E"),
     ]
 
 
@@ -824,7 +887,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases()
 
 
 def wave1_cases():
