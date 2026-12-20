@@ -3,7 +3,7 @@
 
 use crate::config::{PluginSet, Snapshot, Upstream};
 use crate::lb::Balancer;
-use crate::plugins::{self, BuildError, Consumer, Consumers, Plugin, AUTH_PLUGINS};
+use crate::plugins::{self, BuildError, Consumer, Consumers, PluginRef, AUTH_PLUGINS};
 use crate::router::{RouteSpec, Router};
 use crate::tls::CertStore;
 use serde_json::{Map, Value};
@@ -23,7 +23,7 @@ pub struct CompiledRoute {
     pub matcher: RouteMatch,
     pub service_id: Option<String>,
     /// Route, plugin config and service plugins merged, by descending priority.
-    pub plugins: Vec<Box<dyn Plugin>>,
+    pub plugins: Vec<PluginRef>,
     pub balancer: Option<Arc<Balancer>>,
     /// Set when the route cannot be served safely. The route stays in the
     /// router and answers 503, so its traffic never falls through to a
@@ -59,7 +59,7 @@ pub struct Compiled {
     pub router: Router,
     pub routes: Vec<CompiledRoute>,
     /// Plugins of all global rules, rule by rule, each rule by priority.
-    pub global: Vec<Box<dyn Plugin>>,
+    pub global: Vec<PluginRef>,
     /// Set when a global rule cannot be built: every request answers 503.
     pub global_error: Option<String>,
     pub consumers: Consumers,
@@ -84,14 +84,14 @@ fn build_chain(
     owner: impl Fn(&str) -> String,
     skip: impl Fn(&str) -> bool,
     errors: &mut Vec<String>,
-) -> Vec<Box<dyn Plugin>> {
-    let mut chain: Vec<Box<dyn Plugin>> = Vec::new();
+) -> Vec<PluginRef> {
+    let mut chain: Vec<PluginRef> = Vec::new();
     for (name, conf) in set {
         if skip(name) || disabled(conf) {
             continue;
         }
         match plugins::build(name, conf, &owner(name)) {
-            Ok(Some(p)) => chain.push(p),
+            Ok(Some(p)) => chain.push(p.into()),
             Ok(None) => {}
             Err(BuildError::Unsupported(what)) => {
                 errors.push(format!("plugin {what} is not supported yet"))

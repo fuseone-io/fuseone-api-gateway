@@ -13,6 +13,7 @@ COMPARED_HEADERS = [
     "vary", "access-control-allow-origin", "access-control-allow-methods",
     "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
     "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
+    "x-rewritten", "x-status", "x-break", "content-encoding", "set-cookie",
 ]
 # Random values: only their presence is compared.
 PRESENT_HEADERS = ["x-request-id"]
@@ -92,6 +93,7 @@ def setup(base):
         "conf-pc": {"uri": "/conf/pc", "plugin_config_id": "conf-pc"},
     }
     routes.update(wave1_routes())
+    routes.update(block3_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
 
@@ -155,6 +157,69 @@ def wave1_routes():
     }
 
 
+RUN = str(int(time.time()))
+
+
+def block3_routes():
+    return {
+        "b3-rr-body": {"uri": "/conf/b3/rr-body", "plugins": {"response-rewrite": {
+            "body": "replaced\n", "status_code": 201, "headers": {"X-Rewritten": "yes"}}}},
+        "b3-rr-headers": {"uri": "/conf/b3/rr-headers", "plugins": {"response-rewrite": {
+            "headers": {"add": ["X-Rewritten: a"], "set": {"X-Status": "$status $uri"},
+                        "remove": ["Content-Type"]}}}},
+        "b3-rr-filter": {"uri": "/conf/b3/gz", "plugins": {"response-rewrite": {
+            "filters": [{"regex": "secret", "replace": "public", "scope": "global"},
+                        {"regex": "(a)(b)c", "replace": "$2$1"}]}}},
+        "b3-rr-vars": {"uri": "/conf/b3/rr-vars", "plugins": {"key-auth": {}, "response-rewrite": {
+            "vars": [["status", "==", 401]], "status_code": 403,
+            "body": "{\"error\":\"forbidden\"}\n"}}},
+        "b3-rr-b64": {"uri": "/conf/b3/rr-b64", "plugins": {"response-rewrite": {
+            "body": "aGVsbG8K", "body_base64": True}}},
+        "b3-breaker": {"uri": "/conf/b3/fail/*", "plugins": {"api-breaker": {
+            "break_response_code": 502, "break_response_body": "open\n",
+            "break_response_headers": [{"key": "X-Break", "value": "$uri"}],
+            "unhealthy": {"http_statuses": [500], "failures": 2}}}},
+        "b3-csrf": {"uri": "/conf/b3/csrf", "plugins": {"csrf": {"key": "conf-csrf-key"}}},
+    }
+
+
+def block3_cases():
+    fail = f"/conf/b3/fail/{RUN}"
+    forged = base64.b64encode(b'{"random":1,"expires":1,"sign":"x"}').decode()
+    csrf = "apisix-csrf-token"
+    return [
+        ("rewrite body and status", "GET", "/conf/b3/rr-body", {}),
+        ("rewrite headers", "GET", "/conf/b3/rr-headers", {}),
+        ("rewrite filters", "GET", "/conf/b3/gz", {}),
+        ("rewrite filters gzip", "GET", "/conf/b3/gz", {"Accept-Encoding": "gzip"}),
+        ("rewrite plugin reply", "GET", "/conf/b3/rr-vars", {}),
+        ("rewrite vars miss", "GET", "/conf/b3/rr-vars", {"apikey": "conf-ann-key"}),
+        ("rewrite base64 body", "GET", "/conf/b3/rr-b64", {}),
+        ("breaker failure #1", "GET", fail, {}),
+        ("breaker failure #2", "GET", fail, {}),
+        ("breaker open", "GET", fail, {}),
+        ("breaker other uri", "GET", fail + "-other", {}),
+        ("csrf GET", "GET", "/conf/b3/csrf", {}),
+        ("csrf POST no token", "POST", "/conf/b3/csrf", {}),
+        ("csrf POST no cookie", "POST", "/conf/b3/csrf", {csrf: forged}),
+        ("csrf POST mismatch", "POST", "/conf/b3/csrf", {csrf: "a", "Cookie": f"{csrf}={forged}"}),
+        ("csrf POST forged", "POST", "/conf/b3/csrf", {csrf: forged, "Cookie": f"{csrf}={forged}"}),
+    ]
+
+
+def csrf_crosscheck(args):
+    """Tokens issued by one gateway are accepted by the other."""
+    name = "apisix-csrf-token"
+    results = []
+    for issuer, checker in [(args.apisix, args.gw), (args.gw, args.apisix)]:
+        _, headers, _ = http("GET", issuer + "/conf/b3/csrf")
+        token = headers["set-cookie"].split(";")[0].split("=", 1)[1]
+        status, _, body = http("POST", checker + "/conf/b3/csrf",
+                               {name: token, "Cookie": f"{name}={token}"})
+        results.append((issuer, checker, status, body))
+    return results
+
+
 def cases():
     now = int(time.time())
     ann = lambda **c: jwt({"key": "conf-ann-jwt", **c})
@@ -209,7 +274,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases()
+    ] + wave1_cases() + block3_cases()
 
 
 def wave1_cases():
@@ -278,19 +343,29 @@ JSON_ERROR = re.compile(r'^\{"(message|error_msg)":')
 SIGNATURE = re.compile(r"<hr><center>.*?</center>.*?</body>", re.S)
 
 
-def comparable(resp):
+TOKEN = re.compile(r"=[A-Za-z0-9+/]+=*;")
+
+
+def comparable(resp, full=False):
+    """`full` compares proxied 200 bodies too (for plugins that rewrite them)."""
     status, headers, body = resp
-    body = SIGNATURE.sub("<hr>SIGNATURE</body>", body) if status != 200 else ""
+    body = SIGNATURE.sub("<hr>SIGNATURE</body>", body) if status != 200 or full else ""
     compared = {h: headers.get(h) for h in COMPARED_HEADERS if headers.get(h) is not None}
     # Deliberate differences: APISIX's nginx appends "; charset=utf-8" to text
     # types (even the upstream's), and labels its JSON error bodies text/plain
     # where fuseone-gw says application/json. Compare the media type of
     # everything else.
     if "content-type" in compared:
-        if JSON_ERROR.match(body):
+        media = compared["content-type"].split(";")[0].strip()
+        if JSON_ERROR.match(body) or (media in ("text/plain", "application/json")
+                                      and body.startswith("{")):
+            # plugin replies, rewritten or not: JSON labeled text/plain by APISIX
             del compared["content-type"]
         else:
             compared["content-type"] = compared["content-type"].split(";")[0].strip()
+    if "set-cookie" in compared:
+        # csrf: a random token and an expiry a second apart compare by shape
+        compared["set-cookie"] = re.sub(r"\d", "9", TOKEN.sub("=TOKEN;", compared["set-cookie"]))
     present = [h for h in PRESENT_HEADERS if h in headers]
     return status, body, compared, present
 
@@ -308,13 +383,19 @@ def main():
         a = http(method, args.apisix + path, headers)
         g = http(method, args.gw + path, headers)
         # bodies of proxied 200s come from the same upstream; compare errors
-        fields_a, fields_g = comparable(a), comparable(g)
+        full = path.startswith("/conf/b3/")
+        fields_a, fields_g = comparable(a, full), comparable(g, full)
         if fields_a == fields_g:
             print(f"  ok   {name:<28} {a[0]}")
         else:
             failures += 1
             print(f"  DIFF {name:<28}\n       apisix:     {fields_a}\n       fuseone-gw: {fields_g}")
-    print(f"\n{len(cases()) - failures}/{len(cases())} identical")
+    for issuer, checker, status, body in csrf_crosscheck(args):
+        ok = status == 200
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'DIFF'} csrf token {issuer} -> {checker}: {status} {body[:60]}")
+    total = len(cases()) + 2
+    print(f"\n{total - failures}/{total} identical")
     sys.exit(1 if failures else 0)
 
 

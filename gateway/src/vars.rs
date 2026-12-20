@@ -38,6 +38,34 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
     }
 }
 
+/// Like [`get`], plus the variables of the response phases: `status`,
+/// `sent_http_<name>`, and `upstream_status` and `upstream_http_<name>` when
+/// the response came from the upstream.
+pub fn get_response(
+    name: &str,
+    req: &RequestInfo,
+    ctx: &PluginCtx,
+    resp: &crate::plugins::ResponseHeader,
+) -> Option<String> {
+    let resp_header = |h: &str| {
+        resp.headers
+            .get(h.replace('_', "-"))
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    if let Some(h) = name.strip_prefix("sent_http_") {
+        return resp_header(h);
+    }
+    if let Some(h) = name.strip_prefix("upstream_http_") {
+        return ctx.upstream_status.and_then(|_| resp_header(h));
+    }
+    match name {
+        "status" => Some(resp.status.as_u16().to_string()),
+        "upstream_status" => ctx.upstream_status.map(|s| s.to_string()),
+        _ => get(name, req, ctx).map(Cow::into_owned),
+    }
+}
+
 /// `$http_<name>`: the first value, except Cookie and X-Forwarded-For whose
 /// values nginx joins.
 fn header<'a>(req: &'a RequestInfo, name: &str) -> Option<Cow<'a, str>> {
@@ -295,5 +323,23 @@ mod tests {
         assert_eq!(resolve("$ {x}"), ("$ {x}".into(), 0));
         assert!(Template::parse("a$host").has_vars());
         assert!(!Template::parse("a\\$host").has_vars());
+    }
+
+    #[test]
+    fn response_variables() {
+        let req = Req::get("/a").header("x-in", "req");
+        let mut ctx = PluginCtx::default();
+        let mut resp = crate::plugins::ResponseHeader::build(201, None).unwrap();
+        resp.insert_header("X-Out", "resp").unwrap();
+        let v = |name: &str, ctx: &PluginCtx| get_response(name, &req.info(), ctx, &resp);
+        assert_eq!(v("status", &ctx).as_deref(), Some("201"));
+        assert_eq!(v("sent_http_x_out", &ctx).as_deref(), Some("resp"));
+        assert_eq!(v("http_x_in", &ctx).as_deref(), Some("req"));
+        // upstream variables exist only when the response came from the upstream
+        assert_eq!(v("upstream_status", &ctx), None);
+        assert_eq!(v("upstream_http_x_out", &ctx), None);
+        ctx.upstream_status = Some(201);
+        assert_eq!(v("upstream_status", &ctx).as_deref(), Some("201"));
+        assert_eq!(v("upstream_http_x_out", &ctx).as_deref(), Some("resp"));
     }
 }

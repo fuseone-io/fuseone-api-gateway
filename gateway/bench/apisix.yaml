@@ -44,6 +44,9 @@ plugins:
   - mocking
   - redirect
   - fault-injection
+  - response-rewrite
+  - api-breaker
+  - csrf
 plugin_attr:
   prometheus:
     export_addr:

@@ -6,9 +6,14 @@
 //!    merged over the route's, and the rewrite phase of the plugins it adds runs
 //! 4. global rules, access phase
 //! 5. merged plugins, access phase
+//!
+//! and then, on the response, the header, body and log phases of global
+//! rules and of the request's chain.
 
 use crate::engine::{Compiled, CompiledRoute};
-use crate::plugins::{Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo};
+use crate::plugins::{
+    Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo, ResponseHeader,
+};
 use log::warn;
 
 fn unavailable() -> Reply {
@@ -31,15 +36,27 @@ fn step<'a>(
 }
 
 /// Route plugins overridden by name with the consumer's, by priority.
-fn merge<'a>(route: &'a [Box<dyn Plugin>], consumer: &'a [Box<dyn Plugin>]) -> Vec<&'a dyn Plugin> {
-    let mut out: Vec<&dyn Plugin> = route
+fn merge<'a>(route: &'a [PluginRef], consumer: &'a [PluginRef]) -> Vec<&'a PluginRef> {
+    let mut out: Vec<&PluginRef> = route
         .iter()
         .filter(|r| !consumer.iter().any(|c| c.name() == r.name()))
-        .map(|p| p.as_ref())
-        .chain(consumer.iter().map(|p| p.as_ref()))
+        .chain(consumer.iter())
         .collect();
     out.sort_by_key(|p| std::cmp::Reverse(p.priority()));
     out
+}
+
+/// The plugins of `global` then `chain` that have a response phase.
+fn responders<'a>(
+    global: &'a [PluginRef],
+    chain: impl Iterator<Item = &'a PluginRef>,
+) -> Vec<PluginRef> {
+    global
+        .iter()
+        .chain(chain)
+        .filter(|p| p.on_response())
+        .cloned()
+        .collect()
 }
 
 pub fn run(
@@ -55,6 +72,7 @@ pub fn run(
     let consumers = &cfg.consumers;
     let global = || cfg.global.iter().map(|p| p.as_ref());
     let own = || route.plugins.iter().map(|p| p.as_ref());
+    ctx.responders = responders(&cfg.global, route.plugins.iter());
 
     step(global(), Phase::Rewrite, req, ctx, consumers)?;
     step(own(), Phase::Rewrite, req, ctx, consumers)?;
@@ -75,17 +93,73 @@ pub fn run(
                 c.plugins.iter().map(|p| p.as_ref()).filter(|p| {
                     !p.is_auth() && !route.plugins.iter().any(|r| r.name() == p.name())
                 });
+            let merged = merge(&route.plugins, &c.plugins);
+            ctx.responders = responders(&cfg.global, merged.iter().copied());
             step(added, Phase::Rewrite, req, ctx, consumers)?;
-            Some(merge(&route.plugins, &c.plugins))
+            Some(merged)
         }
         _ => None,
     };
 
     step(global(), Phase::Access, req, ctx, consumers)?;
     match merged {
-        Some(list) => step(list.into_iter(), Phase::Access, req, ctx, consumers),
+        Some(list) => step(
+            list.into_iter().map(|p| p.as_ref()),
+            Phase::Access,
+            req,
+            ctx,
+            consumers,
+        ),
         None => step(own(), Phase::Access, req, ctx, consumers),
     }
+}
+
+/// The body filters a response needs: (responder index, byte limit).
+#[derive(Debug)]
+pub struct BodyFilters(Vec<(usize, usize)>);
+
+impl BodyFilters {
+    /// How many body bytes to buffer for them.
+    pub fn limit(&self) -> usize {
+        self.0.iter().map(|(_, limit)| *limit).max().unwrap_or(0)
+    }
+
+    /// Runs the body filters over the whole (buffered) body.
+    pub fn run(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
+        let plugins = std::mem::take(&mut ctx.responders);
+        for &(i, limit) in &self.0 {
+            body.truncate(limit);
+            plugins[i].body_filter(body, ctx);
+        }
+        ctx.responders = plugins;
+    }
+}
+
+/// Runs the header phase of the request's response plugins. Returns the body
+/// filters to run, if any plugin wants the body.
+pub fn header_filters(
+    req: &RequestInfo,
+    resp: &mut ResponseHeader,
+    ctx: &mut PluginCtx,
+) -> Option<BodyFilters> {
+    let plugins = std::mem::take(&mut ctx.responders);
+    let mut wanted = Vec::new();
+    for (i, p) in plugins.iter().enumerate() {
+        if let Some(limit) = p.header_filter(req, resp, ctx) {
+            wanted.push((i, limit));
+        }
+    }
+    ctx.responders = plugins;
+    (!wanted.is_empty()).then_some(BodyFilters(wanted))
+}
+
+/// Runs the log phase of the request's response plugins.
+pub fn log(req: &RequestInfo, ctx: &mut PluginCtx) {
+    let plugins = std::mem::take(&mut ctx.responders);
+    for p in &plugins {
+        p.log(req, ctx);
+    }
+    ctx.responders = plugins;
 }
 
 #[cfg(test)]
@@ -94,6 +168,7 @@ mod tests {
     use crate::config::Snapshot;
     use crate::engine::compile;
     use crate::plugins::testutil::{order, Req};
+    use crate::plugins::ResponseHeader;
     use serde_json::{json, Value};
 
     fn rec(tag: &str, priority: i32, phase: &str) -> Value {
@@ -276,5 +351,83 @@ mod tests {
         assert_eq!(out.unwrap_err().status, 503, "unknown consumer group");
         let (out, _) = exec(snap, Req::get("/x").header("apikey", "mal-key"));
         assert_eq!(out.unwrap_err().status, 503, "unsupported consumer plugin");
+    }
+
+    fn responder(tag: &str, priority: i32, body: Option<usize>) -> Value {
+        let mut r = rec(tag, priority, "access");
+        r["response"] = json!(true);
+        if let Some(limit) = body {
+            r["body"] = json!(limit);
+        }
+        r
+    }
+
+    fn resp_order(resp: &ResponseHeader) -> Vec<&str> {
+        resp.headers
+            .get_all("x-resp")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn response_phases_run_global_rules_then_the_effective_chain() {
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x", "plugins": {
+                "key-auth": {},
+                "test-recorder": responder("route", 1, None),
+                "test-recorder-b": rec("not-a-responder", 2, "access")
+            }}],
+            "global_rules": [{"id": "g", "plugins": {
+                "test-recorder-b": responder("global", 0, None)}}],
+            "consumers": [{"username": "ann", "plugins": {
+                "key-auth": {"key": "k"},
+                "test-recorder": responder("consumer", 1, None)}}]
+        });
+        let filter = |ctx: &mut PluginCtx| {
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            let req = Req::get("/x");
+            assert!(header_filters(&req.info(), &mut resp, ctx).is_none());
+            resp_order(&resp)
+                .iter()
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        // rejected by key-auth before the consumer is known: the route's chain
+        let (out, mut ctx) = exec(snap.clone(), Req::get("/x"));
+        assert_eq!(out.unwrap_err().status, 401);
+        assert_eq!(filter(&mut ctx), ["global", "route"]);
+
+        // the consumer's plugin overrides the route's by name
+        let (out, mut ctx) = exec(snap, Req::get("/x").header("apikey", "k"));
+        assert!(out.is_ok());
+        assert_eq!(filter(&mut ctx), ["global", "consumer"]);
+        log(&Req::get("/x").info(), &mut ctx);
+        let logged: Vec<_> = ctx
+            .add_headers
+            .iter()
+            .filter(|(k, _)| k == "x-log")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(logged, ["global", "consumer"]);
+    }
+
+    #[test]
+    fn body_filters_get_the_body_in_order_each_truncated_to_its_limit() {
+        let (_, mut ctx) = exec(
+            json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": responder("a", 2, Some(4)),
+                "test-recorder-b": responder("b", 1, Some(100))
+            }}]}),
+            Req::get("/x"),
+        );
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        let wanted = header_filters(&Req::get("/x").info(), &mut resp, &mut ctx).unwrap();
+        assert_eq!(wanted.limit(), 100);
+        let mut body = b"hello world".to_vec();
+        wanted.run(&mut body, &mut ctx);
+        // a keeps its first 4 bytes and appends its tag; b appends after
+        assert_eq!(body, b"hell[a][b]");
     }
 }

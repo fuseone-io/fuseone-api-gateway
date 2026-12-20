@@ -2,10 +2,12 @@
 //! its APISIX-compatible JSON configuration, so the request path does no
 //! parsing. Plugins run in descending priority, as in APISIX.
 
+pub mod api_breaker;
 pub mod auth;
 pub mod basic_auth;
 pub mod consumer_restriction;
 pub mod cors;
+pub mod csrf;
 pub mod fault_injection;
 pub mod jwt_auth;
 pub mod key_auth;
@@ -17,10 +19,12 @@ pub mod proxy_rewrite;
 pub mod real_ip;
 pub mod redirect;
 pub mod request_id;
+pub mod response_rewrite;
 pub mod restrictions;
 pub mod state;
 
 use http::HeaderMap;
+pub use pingora::http::ResponseHeader;
 use serde_json::Value;
 use std::any::Any;
 use std::collections::HashMap;
@@ -84,7 +88,7 @@ pub struct Consumer {
     pub username: String,
     pub group_id: Option<String>,
     pub custom_id: Option<String>,
-    pub plugins: Vec<Box<dyn Plugin>>,
+    pub plugins: Vec<PluginRef>,
     /// Set when those plugins cannot be built: requests by this consumer
     /// answer 503 rather than run without them.
     pub error: Option<String>,
@@ -145,6 +149,15 @@ pub struct PluginCtx {
     pub delay: Duration,
     /// Released when the request ends (limit-conn's connection counts).
     pub guards: Vec<Box<dyn Any + Send + Sync>>,
+    /// Plugins with a response phase, in the order they run there: global
+    /// rules first, then the request's chain (merged with the consumer's
+    /// once it is known). Set by the pipeline.
+    pub responders: Vec<PluginRef>,
+    /// Status answered by the upstream, once proxied.
+    pub upstream_status: Option<u16>,
+    /// Content encoding of a response whose body a plugin rewrites (the
+    /// header is removed; the body filter decodes the body).
+    pub response_encoding: Option<String>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -263,6 +276,9 @@ impl Consumers {
     }
 }
 
+/// A built plugin, shared by the configuration and the requests using it.
+pub type PluginRef = Arc<dyn Plugin>;
+
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &'static str;
     fn priority(&self) -> i32;
@@ -275,6 +291,28 @@ pub trait Plugin: Send + Sync {
         false
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome;
+
+    /// Whether the plugin has a response phase ([`Self::header_filter`],
+    /// [`Self::body_filter`] or [`Self::log`]).
+    fn on_response(&self) -> bool {
+        false
+    }
+    /// APISIX's header_filter: runs on every response of a request whose
+    /// chain holds the plugin, proxied or answered by a plugin. Returns how
+    /// many body bytes [`Self::body_filter`] wants, if it wants the body.
+    fn header_filter(
+        &self,
+        _req: &RequestInfo,
+        _resp: &mut ResponseHeader,
+        _ctx: &mut PluginCtx,
+    ) -> Option<usize> {
+        None
+    }
+    /// APISIX's body_filter, called once with the whole body (truncated to
+    /// the size asked by [`Self::header_filter`]).
+    fn body_filter(&self, _body: &mut Vec<u8>, _ctx: &mut PluginCtx) {}
+    /// APISIX's log phase: after the response is sent.
+    fn log(&self, _req: &RequestInfo, _ctx: &mut PluginCtx) {}
 }
 
 /// Auth plugins whose consumer configuration holds credentials rather than
@@ -434,6 +472,11 @@ pub fn build(name: &str, conf: &Value, owner: &str) -> Result<Option<Box<dyn Plu
         "referer-restriction" => Ok(Some(Box::new(restrictions::RefererRestriction::from_conf(
             conf,
         )?))),
+        "api-breaker" => Ok(Some(Box::new(api_breaker::ApiBreaker::from_conf(conf)?))),
+        "csrf" => Ok(Some(Box::new(csrf::Csrf::from_conf(conf)?))),
+        "response-rewrite" => Ok(Some(Box::new(
+            response_rewrite::ResponseRewrite::from_conf(conf)?,
+        ))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]
@@ -474,6 +517,10 @@ pub(crate) mod testutil {
         priority: i32,
         phase: Phase,
         reject: bool,
+        /// Runs in the response phases.
+        response: bool,
+        /// Body bytes wanted by the body filter.
+        body: Option<usize>,
     }
 
     impl Recorder {
@@ -488,6 +535,8 @@ pub(crate) mod testutil {
                     Phase::Access
                 },
                 reject: conf["reject"].as_bool().unwrap_or(false),
+                response: conf["response"].as_bool().unwrap_or(false),
+                body: conf["body"].as_u64().map(|n| n as usize),
             }
         }
     }
@@ -508,6 +557,24 @@ pub(crate) mod testutil {
                 return Outcome::Reply(Reply::message(418, &self.tag));
             }
             Outcome::Continue
+        }
+        fn on_response(&self) -> bool {
+            self.response
+        }
+        fn header_filter(
+            &self,
+            _: &RequestInfo,
+            resp: &mut ResponseHeader,
+            _: &mut PluginCtx,
+        ) -> Option<usize> {
+            resp.append_header("x-resp", self.tag.as_str()).unwrap();
+            self.body
+        }
+        fn body_filter(&self, body: &mut Vec<u8>, _: &mut PluginCtx) {
+            body.extend_from_slice(format!("[{}]", self.tag).as_bytes());
+        }
+        fn log(&self, _: &RequestInfo, ctx: &mut PluginCtx) {
+            ctx.add_headers.push(("x-log".into(), self.tag.clone()));
         }
     }
 

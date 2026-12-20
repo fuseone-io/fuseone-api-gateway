@@ -58,11 +58,27 @@ fn serve_connection(stream: TcpStream) {
             return;
         }
         let payload = json!({"method": method, "path": path, "headers": headers}).to_string();
-        let response = format!(
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
-            payload.len(),
-            payload
-        );
+        // /status/<code>/... answers with that status; /chunked/... streams
+        // the payload in two chunks.
+        let status = path
+            .strip_prefix("/status/")
+            .and_then(|r| r.get(..3))
+            .unwrap_or("200");
+        let response = if path.starts_with("/chunked/") {
+            let (a, b) = payload.split_at(payload.len() / 2);
+            format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n\
+                 {:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                a.len(),
+                b.len()
+            )
+        } else {
+            format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+        };
         if out.write_all(response.as_bytes()).is_err() {
             return;
         }
@@ -872,4 +888,103 @@ fn redirect_and_mocking_answer_without_the_upstream() {
     let r = c.get(format!("{}/mock?id=9", gw.base)).send().unwrap();
     assert_eq!(r.status(), 201);
     assert_eq!(r.text().unwrap(), "{\"id\":\"9\"}");
+}
+
+fn block3_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "rewrite-body", "uri": "/chunked/*", "upstream": up,
+             "plugins": {"response-rewrite": {
+                 "filters": [{"regex": "\"method\":\"GET\"", "replace": "\"method\":\"HIDDEN\""}],
+                 "headers": {"set": {"x-status": "$status"}}}}},
+            {"id": "rewrite-reply", "uri": "/private", "upstream": up,
+             "plugins": {"key-auth": {},
+                         "response-rewrite": {"vars": [["status", "==", 401]], "status_code": 403,
+                                              "body": "{\"error\":\"forbidden\"}"}}},
+            {"id": "breaker", "uri": "/status/*", "upstream": up,
+             "plugins": {"api-breaker": {"break_response_code": 502, "break_response_body": "open",
+                                         "unhealthy": {"http_statuses": [500], "failures": 2}}}},
+            {"id": "csrf", "uri": "/form", "upstream": up,
+             "plugins": {"csrf": {"key": "s3cret", "name": "x-csrf"}}}
+        ],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+#[test]
+fn response_rewrite_filters_a_streamed_body() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    for _ in 0..2 {
+        // twice on one keep-alive connection: the rewritten body is framed right
+        let r = c.get(format!("{}/chunked/a", gw.base)).send().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["x-status"], "200");
+        assert!(r.headers().get("content-length").is_none());
+        let body: Value = r.json().unwrap();
+        assert_eq!(body["method"], "HIDDEN");
+        assert_eq!(body["path"], "/chunked/a");
+    }
+}
+
+#[test]
+fn response_rewrite_applies_to_plugin_replies() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let r = c.get(format!("{}/private", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.headers()["content-length"], "21");
+    assert_eq!(r.text().unwrap(), "{\"error\":\"forbidden\"}");
+    // an authorized request is proxied untouched
+    let r = c
+        .get(format!("{}/private", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[test]
+fn api_breaker_cuts_off_a_failing_upstream() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let get = |path: &str| c.get(format!("{}{path}", gw.base)).send().unwrap();
+    assert_eq!(get("/status/500/x").status(), 500);
+    assert_eq!(get("/status/500/x").status(), 500);
+    let r = get("/status/500/x");
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.text().unwrap(), "open");
+    assert_eq!(
+        get("/status/200/y").status(),
+        200,
+        "other URIs still served"
+    );
+}
+
+#[test]
+fn csrf_hands_out_tokens_and_checks_them() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let r = c.get(format!("{}/form", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    let token = cookie
+        .strip_prefix("x-csrf=")
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_string();
+    let r = c.post(format!("{}/form", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(
+        r.headers().get("set-cookie").is_some(),
+        "rejections get a token too"
+    );
+    let r = c
+        .post(format!("{}/form", gw.base))
+        .header("x-csrf", &token)
+        .header("cookie", format!("x-csrf={token}"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
 }

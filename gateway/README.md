@@ -50,6 +50,11 @@ Same order as APISIX 3.21:
 4. global rules, access phase
 5. merged plugins, access phase
 
+On the response, global rules then the request's chain (merged with the consumer's once
+known) run their header, body and log phases, on proxied responses and on replies from
+plugins alike. A plugin that rewrites the body gets it whole: it is buffered (up to the
+plugin's limit) and sent chunked.
+
 A route, global rule or consumer whose plugins cannot be built (unknown plugin, invalid
 configuration, missing plugin config or consumer group) answers 503 instead of running
 without them. Within a phase, plugins run by APISIX priority.
@@ -83,12 +88,16 @@ by all its routes, and expired windows and buckets are forgotten.
 | redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
 | mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
 | fault-injection | ✅ | abort and delay, percentage, vars |
+| response-rewrite | ✅ | status, headers (`$var`), body or base64 body, filters (gzip bodies decoded), response `vars` |
+| api-breaker | ✅ | per host and URI, exponential break, healthy reset, break response body and headers |
+| csrf | ✅ | signed double-submit cookie; tokens interchangeable with APISIX's |
 | prometheus, opentelemetry, zipkin, http-logger, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
-request id): 99/99 identical.
+request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
+117/117 identical, plus csrf tokens issued by each gateway accepted by the other.
 
 ## Deliberate differences from APISIX
 
@@ -109,6 +118,10 @@ request id): 99/99 identical.
 - Regexes (proxy-rewrite, redirect, uri-blocker, cors, `vars` `~~`/`~*`) use Rust's
   `regex` engine: linear time, no lookaround or backreferences. A pattern it cannot
   compile makes the route answer 503.
+- api-breaker forgets a host and URI after an hour without failures; APISIX's shared
+  dict keeps it until it needs the room.
+- response-rewrite decodes gzip bodies for `filters`; other encodings are passed through
+  unfiltered (APISIX also decodes Brotli when its library is installed).
 - `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
   `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
   redirect `http_to_https` loops.

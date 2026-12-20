@@ -6,7 +6,7 @@ use crate::dns::DnsCache;
 use crate::engine::Compiled;
 use crate::lb::PassHost;
 use crate::metrics::metrics;
-use crate::pipeline;
+use crate::pipeline::{self, BodyFilters};
 use crate::plugins::{PluginCtx, Reply, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
@@ -16,7 +16,7 @@ use log::warn;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub const SERVER: &str = "fuseone-gw";
 
@@ -58,11 +58,15 @@ pub struct Ctx {
     route: Option<usize>,
     plugin: PluginCtx,
     node: Option<Node>,
+    /// The Host header as sent, and normalized (no port, lowercase).
     host: String,
+    norm_host: String,
     client_ip: String,
     /// The downstream connection is TLS.
     https: bool,
     started: Instant,
+    /// Body being buffered for the plugins' body filters.
+    body: Option<(BodyFilters, Vec<u8>)>,
 }
 
 impl Ctx {
@@ -89,19 +93,60 @@ fn apply_response_headers(h: &mut ResponseHeader, p: &PluginCtx) -> Result<()> {
     Ok(())
 }
 
-async fn send_reply(session: &mut Session, reply: Reply, plugin: &PluginCtx) -> Result<()> {
+/// The request as plugins see it, for the phases after routing.
+fn request_info<'a>(
+    req: &'a RequestHeader,
+    cfg: &'a Compiled,
+    route: Option<usize>,
+    host: &'a str,
+    client_ip: &'a str,
+    https: bool,
+) -> RequestInfo<'a> {
+    let route = route.map(|i| &cfg.routes[i]);
+    RequestInfo {
+        method: req.method.as_str(),
+        path: req.uri.path(),
+        query: req.uri.query(),
+        host,
+        headers: &req.headers,
+        client_ip,
+        https,
+        route_id: route.map_or("", |r| r.id.as_str()),
+        service_id: route.and_then(|r| r.service_id.as_deref()),
+    }
+}
+
+/// Answers with a reply produced by a plugin or the gateway. The response
+/// phases of the request's plugins run on it, as on a proxied response.
+async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Result<()> {
     let mut h = ResponseHeader::build(reply.status, Some(reply.headers.len() + 4))?;
     for (k, v) in &reply.headers {
         h.append_header(k.clone(), v.as_str())?;
     }
-    apply_response_headers(&mut h, plugin)?;
+    apply_response_headers(&mut h, &ctx.plugin)?;
     h.insert_header("server", SERVER)?;
-    h.insert_header("content-length", reply.body.len().to_string())?;
-    let empty = reply.body.is_empty();
+    let mut body = reply.body.into_bytes();
+    {
+        let info = request_info(
+            session.req_header(),
+            &ctx.cfg,
+            ctx.route,
+            &ctx.norm_host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        if let Some(filters) = pipeline::header_filters(&info, &mut h, &mut ctx.plugin) {
+            body.truncate(filters.limit());
+            filters.run(&mut body, &mut ctx.plugin);
+        }
+    }
+    h.remove_header("transfer-encoding");
+    h.insert_header("content-length", body.len().to_string())?;
+    let empty = body.is_empty();
     session.write_response_header(Box::new(h), empty).await?;
     if !empty {
         session
-            .write_response_body(Some(Bytes::from(reply.body)), true)
+            .write_response_body(Some(Bytes::from(body)), true)
             .await?;
     }
     Ok(())
@@ -121,6 +166,8 @@ impl ProxyHttp for Gateway {
             client_ip: String::new(),
             https: false,
             started: Instant::now(),
+            body: None,
+            norm_host: String::new(),
         }
     }
 
@@ -140,6 +187,7 @@ impl ProxyHttp for Gateway {
             .unwrap_or_default();
         ctx.https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         let host = normalize_host(host_header);
+        ctx.norm_host = host.to_string();
         let req = session.req_header();
         let method = req.method.as_str();
         let path = req.uri.path();
@@ -160,12 +208,7 @@ impl ProxyHttp for Gateway {
             cfg.routes[i].accepts(&routing, &ctx.plugin)
         });
         let Some(index) = found else {
-            send_reply(
-                session,
-                Reply::error(404, "404 Route Not Found"),
-                &ctx.plugin,
-            )
-            .await?;
+            send_reply(session, Reply::error(404, "404 Route Not Found"), ctx).await?;
             return Ok(true);
         };
         ctx.route = Some(index);
@@ -183,7 +226,7 @@ impl ProxyHttp for Gateway {
             tokio::time::sleep(ctx.plugin.delay).await;
         }
         if let Err(reply) = outcome {
-            send_reply(session, reply, &ctx.plugin).await?;
+            send_reply(session, reply, ctx).await?;
             return Ok(true);
         }
         Ok(false)
@@ -296,16 +339,69 @@ impl ProxyHttp for Gateway {
 
     async fn response_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         resp: &mut ResponseHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        ctx.plugin.upstream_status = Some(resp.status.as_u16());
         resp.insert_header("server", SERVER)?;
-        apply_response_headers(resp, &ctx.plugin)
+        apply_response_headers(resp, &ctx.plugin)?;
+        let info = request_info(
+            session.req_header(),
+            &ctx.cfg,
+            ctx.route,
+            &ctx.norm_host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        if let Some(filters) = pipeline::header_filters(&info, resp, &mut ctx.plugin) {
+            // The body changes: its length is known only once filtered.
+            resp.remove_header("content-length");
+            resp.insert_header("transfer-encoding", "chunked")?;
+            ctx.body = Some((filters, Vec::new()));
+        }
+        Ok(())
     }
 
-    async fn logging(&self, session: &mut Session, _e: Option<&pingora::Error>, ctx: &mut Ctx) {
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Duration>> {
+        let Some((filters, buf)) = ctx.body.as_mut() else {
+            return Ok(None);
+        };
+        if let Some(chunk) = body.take() {
+            let room = filters.limit().saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        if end_of_stream {
+            let (filters, mut buf) = ctx.body.take().expect("checked above");
+            filters.run(&mut buf, &mut ctx.plugin);
+            *body = Some(Bytes::from(buf));
+        }
+        Ok(None)
+    }
+
+    async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
         let status = session.response_written().map_or(0, |r| r.status.as_u16());
+        if ctx.plugin.upstream_status.is_none() && ctx.node.is_some() && e.is_some() {
+            // the upstream could not be reached or did not answer in time
+            ctx.plugin.upstream_status = Some(status);
+        }
+        if !ctx.plugin.responders.is_empty() {
+            let info = request_info(
+                session.req_header(),
+                &ctx.cfg,
+                ctx.route,
+                &ctx.norm_host,
+                &ctx.client_ip,
+                ctx.https,
+            );
+            pipeline::log(&info, &mut ctx.plugin);
+        }
         let route = ctx.route_label();
         let m = metrics();
         m.requests
