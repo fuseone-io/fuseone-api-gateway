@@ -598,6 +598,12 @@ pub fn build(
         "file-logger" => Ok(Some(Box::new(
             observability::file_logger::FileLogger::from_conf(conf)?,
         ))),
+        "elasticsearch-logger" => Ok(Some(Box::new(
+            observability::elasticsearch_logger::ElasticsearchLogger::from_conf(conf)?,
+        ))),
+        "clickhouse-logger" => Ok(Some(Box::new(
+            observability::clickhouse_logger::ClickhouseLogger::from_conf(conf)?,
+        ))),
         "http-logger" => Ok(Some(Box::new(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),

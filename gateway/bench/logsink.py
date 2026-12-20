@@ -1,6 +1,7 @@
 """Log sink for conformance.py. Appends what the loggers send to a JSON-lines
 file as {"path", "headers", "body"}:
-- HTTP POSTs on port 80 (path is the request path; ?status= picks the answer),
+- HTTP POSTs on port 80 (path is the request path; ?status= picks the answer;
+  a GET answers as Elasticsearch 8 does to its version probe),
 - TCP connections on 5140 (path "tcp"; body is what the connection sent),
 - UDP datagrams on 5140 (path "udp")."""
 import http.server, json, socket, socketserver, sys, threading, urllib.parse
@@ -21,6 +22,15 @@ class Http(http.server.BaseHTTPRequestHandler):
         self.send_response(int(query.get("status", ["200"])[0]))
         self.send_header("content-length", "0")
         self.end_headers()
+
+    def do_GET(self):
+        # Elasticsearch's version probe
+        body = b'{"version":{"number":"8.11.0"}}'
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
     def log_message(self, *args):
         pass

@@ -126,6 +126,7 @@ impl HttpLogger {
                 Arc::new(sink),
                 &BACKLOG,
             ),
+            envelope: None,
         })
     }
 }

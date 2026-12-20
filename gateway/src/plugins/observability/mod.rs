@@ -2,6 +2,8 @@
 //! batch processor), and the variables of the log phase.
 
 pub mod batch;
+pub mod clickhouse_logger;
+pub mod elasticsearch_logger;
 pub mod file_logger;
 pub mod http_logger;
 pub mod logger;
@@ -13,13 +15,27 @@ use http::HeaderMap;
 use serde_json::Value;
 use std::borrow::Cow;
 
-/// A logger that sends its entries in batches: http-, tcp- and udp-logger.
-#[derive(Debug)]
+/// Turns an entry into what the batcher holds (elasticsearch-logger adds
+/// the index each entry goes to).
+pub type Envelope = Box<dyn Fn(Value, &RequestInfo, &PluginCtx) -> Value + Send + Sync>;
+
+/// A logger that sends its entries in batches: http-, tcp-, udp-,
+/// elasticsearch- and clickhouse-logger.
 pub struct BatchedLogger {
     name: &'static str,
     priority: i32,
     logger: logger::Logger,
     batcher: batch::Batcher,
+    envelope: Option<Envelope>,
+}
+
+impl std::fmt::Debug for BatchedLogger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BatchedLogger")
+            .field("name", &self.name)
+            .field("batcher", &self.batcher)
+            .finish()
+    }
 }
 
 impl Plugin for BatchedLogger {
@@ -47,6 +63,10 @@ impl Plugin for BatchedLogger {
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
         if let Some(entry) = self.logger.entry(req, ctx) {
+            let entry = match &self.envelope {
+                Some(wrap) => wrap(entry, req, ctx),
+                None => entry,
+            };
             self.batcher.push(entry);
         }
     }
@@ -129,6 +149,86 @@ pub fn civil(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
 pub fn time_iso8601(secs: f64) -> String {
     let (y, mo, d, h, mi, s) = civil(secs.floor() as i64);
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}+00:00")
+}
+
+/// C's strftime for the usual conversions (UTC), as Lua's os.date formats
+/// Elasticsearch index names. Unknown conversions are kept as written.
+pub fn strftime(fmt: &str, secs: i64) -> String {
+    const DAYS: [&str; 7] = [
+        "Thursday",
+        "Friday",
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let (y, mo, d, h, mi, s) = civil(secs);
+    let weekday = DAYS[secs.div_euclid(86400).rem_euclid(7) as usize];
+    let month = MONTHS[(mo - 1) as usize];
+    let yday = {
+        let jan1 = secs.div_euclid(86400)
+            - (0..mo - 1).map(|m| month_days(y, m + 1)).sum::<i64>()
+            - (d - 1);
+        secs.div_euclid(86400) - jan1 + 1
+    };
+    let mut out = String::new();
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('y') => out.push_str(&format!("{:02}", y % 100)),
+            Some('m') => out.push_str(&format!("{mo:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('e') => out.push_str(&format!("{d:2}")),
+            Some('H') => out.push_str(&format!("{h:02}")),
+            Some('M') => out.push_str(&format!("{mi:02}")),
+            Some('S') => out.push_str(&format!("{s:02}")),
+            Some('j') => out.push_str(&format!("{yday:03}")),
+            Some('F') => out.push_str(&format!("{y:04}-{mo:02}-{d:02}")),
+            Some('T') => out.push_str(&format!("{h:02}:{mi:02}:{s:02}")),
+            Some('D') => out.push_str(&format!("{mo:02}/{d:02}/{:02}", y % 100)),
+            Some('b') | Some('h') => out.push_str(&month[..3]),
+            Some('B') => out.push_str(month),
+            Some('a') => out.push_str(&weekday[..3]),
+            Some('A') => out.push_str(weekday),
+            Some('s') => out.push_str(&secs.to_string()),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+fn month_days(y: i64, m: i64) -> i64 {
+    match m {
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
 }
 
 /// nginx's `$time_local` (UTC).
@@ -223,6 +323,14 @@ mod tests {
         assert_eq!(time_iso8601(t), "2026-12-20T19:55:15+00:00");
         assert_eq!(time_local(t), "20/Dec/2026:19:55:15 +0000");
         assert_eq!(civil(0), (1970, 1, 1, 0, 0, 0));
+        assert_eq!(
+            strftime(
+                "%Y.%m.%d %H:%M:%S %y %j %b %B %a %A %F %T %% %Q",
+                1797796515
+            ),
+            "2026.12.20 19:55:15 26 354 Dec December Sun Sunday 2026-12-20 19:55:15 % %Q"
+        );
+        assert_eq!(strftime("%j", 1772323200), "060"); // 2026-03-01
     }
 
     #[test]

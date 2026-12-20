@@ -58,6 +58,8 @@ plugins:
   - tcp-logger
   - udp-logger
   - file-logger
+  - elasticsearch-logger
+  - clickhouse-logger
 plugin_attr:
   prometheus:
     export_addr:

@@ -271,6 +271,14 @@ def block4_routes():
             "host": "logsink", "port": 5140, "batch_max_size": 1}}},
         "b4-log-file": {"uri": "/conf/b4/log-file", "plugins": {"file-logger": {
             "path": "/logs/file.log", "include_resp_body": True}}},
+        "b4-log-es": {"uri": "/conf/b4/log-es", "plugins": {"elasticsearch-logger": {
+            "endpoint_addr": "http://logsink/es", "field": {"index": "logs-{%Y}-$host"},
+            "auth": {"username": "u", "password": "p"}, "headers": {"X-Tenant": "t"},
+            "batch_max_size": 1, "log_format": {"probe": "$http_x_probe", "st": "$status"}}}},
+        "b4-log-ch": {"uri": "/conf/b4/log-ch", "plugins": {"clickhouse-logger": {
+            "endpoint_addr": "http://logsink/ch", "user": "u", "password": "p",
+            "database": "d", "logtable": "t", "batch_max_size": 1,
+            "log_format": {"probe": "$http_x_probe", "u": "$uri"}}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -390,12 +398,22 @@ def log_entries(offset, path):
             rec = json.loads(line)
             if not rec["path"].startswith(path) or not rec["body"]:
                 continue
-            for raw in rec["body"].split("\n"):
+            body, headers = rec["body"], rec["headers"]
+            if rec["path"].startswith("/es/_bulk"):
+                # action and document lines: the action goes with the document
+                lines = [json.loads(l) for l in body.splitlines() if l]
+                for action, doc in zip(lines[::2], lines[1::2]):
+                    out[doc.get("probe")] = ({**doc, "_action": action}, headers)
+                continue
+            if body.startswith("INSERT INTO "):
+                statement, body = body.split(" FORMAT JSONEachRow ", 1)
+                headers = {**headers, "statement": statement}
+            for raw in body.split("\n"):
                 entry = json.loads(raw)
                 request = entry.get("request")
                 probe = entry.get("probe") or entry.get("http_x_probe") or (
                     request["headers"].get("x-probe") if isinstance(request, dict) else None)
-                out[probe] = (entry, rec["headers"])
+                out[probe] = (entry, headers)
     return out
 
 
@@ -444,6 +462,8 @@ def log_crosscheck(args):
         ("tcp", "GET", "/conf/b4/log-tcp?x=1", {}, None),
         ("udp", "POST", "/conf/b4/log-udp", {}, "u"),
         ("file", "GET", "/conf/b4/log-file", {}, None),
+        ("elasticsearch", "GET", "/conf/b4/log-es", {}, None),
+        ("clickhouse", "GET", "/conf/b4/log-ch", {}, None),
     ]
     file_log = os.path.join(os.path.dirname(LOG_FILE), "file.log")
     # both gateways (different users) append to it
@@ -473,8 +493,11 @@ def log_crosscheck(args):
             if isinstance(e.get("request"), dict):
                 e["request"]["headers"].pop("x-probe", None)
         fa, fg = normalize_log(ea), normalize_log(eg)
-        sent = [ha.get("content-type") == hg.get("content-type"),
-                ha.get("authorization") == hg.get("authorization")]
+        # headers the loggers set (reqwest adds Accept: */* where APISIX sends none)
+        sent = [ha.get(h) == hg.get(h) for h in (
+            "content-type", "authorization", "x-tenant", "x-clickhouse-user",
+            "x-clickhouse-key", "x-clickhouse-database", "statement") + (
+            ("accept",) if "accept" in ha else ())]
         ok = fa == fg and all(sent)
         results.append((name, ok, "" if ok else f"\n       apisix:     {fa} {ha}\n       fuseone-gw: {fg} {hg}"))
     return results

@@ -90,6 +90,7 @@ impl UdpLogger {
                 Arc::new(sink),
                 &BACKLOG,
             ),
+            envelope: None,
         })
     }
 }

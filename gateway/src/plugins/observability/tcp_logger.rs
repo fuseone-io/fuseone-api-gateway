@@ -114,6 +114,7 @@ impl TcpLogger {
                 Arc::new(sink),
                 &BACKLOG,
             ),
+            envelope: None,
         })
     }
 }
