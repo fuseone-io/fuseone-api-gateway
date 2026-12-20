@@ -98,6 +98,7 @@ by all its routes, and expired windows and buckets are forgotten.
 | proxy-mirror | ✅ | host, path (replace or prefix), sample_ratio; copies method, upstream headers and body in the background |
 | gzip | ✅ | types or `*`, min_length, comp_level, http_version, vary; compresses as nginx does (200/403/404, Accept-Encoding, no `Via`), streamed, plugin replies too |
 | forward-auth | ✅ | GET or POST (with body), extra headers (`$var`), request/upstream/client headers, timeout, keepalive pool, allow_degradation, status_on_error |
+| openid-connect | ✅ | `bearer_only`: JWTs checked with `public_key` or the provider's JWKS (cached, refetched for an unknown `kid`), or by token introspection (basic or posted credentials, add-on headers, cached until `exp`); issuer, audience, required_scopes, claim_schema; X-Access-Token or Authorization, X-Userinfo and `upstream_headers` to the upstream. The browser login is on the roadmap |
 | http-logger | ✅ | full log or `log_format`/`log_format_extra` (`$var`, nested), request/response bodies with expressions, `match`, json or new_line batches, auth_header; APISIX's batch processor (size, inactive_timeout, buffer_duration, retries, 8192 pending) |
 | tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name) |
 | elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
@@ -109,7 +110,7 @@ by all its routes, and expired windows and buckets are forgotten.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-176/176 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included), plus csrf tokens issued by each gateway accepted by the other.
+225/225 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -166,6 +167,13 @@ error pages (502, 504) and run the response phases, as in APISIX.
 - forward-auth: `uri` must be an absolute `http(s)://` URL. The auth service is called
   with Rust's HTTP client, which sends no `User-Agent` (lua-resty-http sends its own).
   `ssl_verify` defaults to true, as in APISIX.
+- openid-connect: only `bearer_only: true` is supported. The browser login
+  (authorization code flow, session cookie, logout, PKCE, PAR, DPoP) is on the
+  roadmap; routes that ask for it answer 503, as do `proxy_opts` and introspection
+  with `private_key_jwt` or `client_secret_jwt`. JWTs signed with ES or PS algorithms
+  are refused, as lua-resty-openidc refuses them. Caches (discovery, JWKS,
+  introspection) are per gateway process; APISIX's are per nginx worker. The provider
+  is called with Rust's HTTP client (no `User-Agent`, an `Accept: */*`).
 - `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
   `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
   redirect `http_to_https` loops.

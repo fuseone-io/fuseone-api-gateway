@@ -10,7 +10,7 @@ pub mod transform;
 
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
-pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth};
+pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, openid_connect};
 pub use security::{consumer_restriction, cors, csrf, request_validation, restrictions};
 pub use traffic::{
     api_breaker, client_control, limit_conn, limit_count, limit_req, proxy_mirror, state,
@@ -588,6 +588,9 @@ pub fn build(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
+        "openid-connect" => Ok(Some(Box::new(openid_connect::OpenidConnect::from_conf(
+            conf,
+        )?))),
         "proxy-mirror" => Ok(Some(Box::new(proxy_mirror::ProxyMirror::from_conf(conf)?))),
         "tcp-logger" => Ok(Some(Box::new(
             observability::tcp_logger::TcpLogger::from_conf(conf)?,

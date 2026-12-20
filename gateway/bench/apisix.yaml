@@ -52,6 +52,7 @@ plugins:
   - client-control
   - hmac-auth
   - forward-auth
+  - openid-connect
   - gzip
   - proxy-mirror
   - http-logger

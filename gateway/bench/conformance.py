@@ -5,7 +5,8 @@ body and selected headers. Creates its own routes and consumers (prefix
 
 Usage: ./conformance.py [--apisix URL] [--gw URL] [--admin URL]
 """
-import argparse, base64, gzip, hashlib, hmac, json, re, sys, time, urllib.error, urllib.request
+import argparse, base64, gzip, hashlib, hmac, json, os, re, subprocess, sys, tempfile, time, \
+    urllib.error, urllib.parse, urllib.request
 
 ADMIN_KEY = "bench-admin-key-0123456789abcdef"
 COMPARED_HEADERS = [
@@ -37,6 +38,26 @@ def jwt(claims, secret=b"jwt-secret", alg="HS256"):
     body = b64url(json.dumps(claims).encode())
     sig = hmac.new(secret, f"{head}.{body}".encode(), digest).digest()
     return f"{head}.{body}.{b64url(sig)}"
+
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures")
+RSA_KEY = os.path.join(FIXTURES, "jwt-rs256-test.key")
+RSA_PUB = os.path.join(FIXTURES, "jwt-rs256-test.pub")
+OTHER_KEY = os.path.join(tempfile.gettempdir(), "conformance-other-rsa.key")
+
+
+def rs256(claims, kid="k1", key=RSA_KEY, alg="RS256"):
+    """An RS256 JWT signed with openssl (no Python crypto package needed)."""
+    if key == OTHER_KEY and not os.path.exists(OTHER_KEY):
+        subprocess.run(["openssl", "genrsa", "-out", OTHER_KEY, "2048"], check=True,
+                       capture_output=True)
+    head = {"alg": alg, "typ": "JWT"}
+    if kid:
+        head["kid"] = kid
+    signing = f"{b64url(json.dumps(head).encode())}.{b64url(json.dumps(claims).encode())}"
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=signing.encode(),
+                         capture_output=True, check=True).stdout
+    return f"{signing}.{b64url(sig)}"
 
 
 def basic(user_pass: str) -> str:
@@ -103,6 +124,7 @@ def setup(base):
     routes.update(block3_routes())
     routes.update(block3b_routes())
     routes.update(block4_routes())
+    routes.update(block5_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
 
@@ -291,6 +313,115 @@ def block4_routes():
         "b4-fa-degrade": {"uri": "/conf/b4/fa-degrade", "plugins": {"forward-auth": {
             **down, "allow_degradation": True}}},
     }
+
+
+IDP = "http://logsink/idp"
+
+
+def block5_routes():
+    base = {"client_id": "fuse-client", "discovery": f"{IDP}/.well-known/openid-configuration",
+            "bearer_only": True, "ssl_verify": False}
+    jwks = {**base, "use_jwks": True, "upstream_headers": [
+        {"header": "X-Sub", "path": ["sub"]}, {"header": "X-Roles", "path": ["realm_access", "roles"]},
+        {"header": "X-N", "path": ["n"]}, {"header": "X-Flag", "path": ["flag"]},
+        {"header": "X-Empty", "path": ["empty"]}, {"header": "X-Missing", "path": ["nope", "x"]}]}
+    intro = {**base, "client_secret": "s3cr:t/", "introspection_endpoint": f"{IDP}/introspect",
+             "introspection_addon_headers": ["X-Tenant"],
+             "upstream_headers": [{"header": "X-Sub", "path": ["sub"]}]}
+    with open(RSA_PUB) as f:
+        pub = f.read()
+    oidc = lambda path, conf: {"uri": f"/conf/b5/{path}", "plugins": {"openid-connect": conf}}
+    return {
+        "b5-jwks": oidc("jwks", jwks),
+        "b5-pk": oidc("pk", {**base, "public_key": pub, "realm": "fuse",
+                            "access_token_in_authorization_header": True, "set_userinfo_header": False,
+                            "claim_validator": {"issuer": {"valid_issuers": ["https://idp.example"]}}}),
+        "b5-scopes": oidc("scopes", {**jwks, "required_scopes": ["read", "admin"]}),
+        "b5-aud": oidc("aud", {**jwks, "claim_validator": {"audience": {"match_with_client_id": True}}}),
+        "b5-aud-req": oidc("aud-req", {**intro, "claim_validator": {"audience": {
+            "claim": "client_id", "required": True}}}),
+        "b5-schema": oidc("schema", {**jwks, "claim_schema": {"type": "object", "required": ["email"],
+            "properties": {"email": {"type": "string", "pattern": "@example\\.com$"}}}}),
+        "b5-no-token-header": oidc("no-token-header", {**jwks, "set_access_token_header": False}),
+        "b5-down": oidc("down", {**jwks, "discovery": f"{IDP}/missing"}),
+        "b5-intro": oidc("intro", intro),
+        "b5-intro-iss": oidc("intro-iss", {**intro, "claim_validator": {"issuer": {
+            "valid_issuers": ["https://idp.example"]}}}),
+        "b5-intro-post": oidc("intro-post", {**intro, "introspection_endpoint_auth_method":
+                                             "client_secret_post"}),
+        "b5-intro-down": oidc("intro-down", {**intro, "introspection_endpoint":
+                                             "http://127.0.0.1:1/introspect"}),
+    }
+
+
+def block5_cases():
+    now = int(time.time())
+    claims = {"iss": "https://idp.example", "sub": "u1", "aud": "fuse-client", "scope": "read write",
+              "email": "ann@example.com", "realm_access": {"roles": ["admin", "dev"]}, "n": 42,
+              "flag": True, "empty": [], "iat": now, "exp": now + 3600}
+    good = rs256(claims)
+    bearer = lambda t: {"Authorization": f"Bearer {t}"}
+    run = str(now)  # introspection results are cached per token
+    return [
+        ("oidc jwks valid", "GET", "/conf/b5/jwks", bearer(good)),
+        ("oidc jwks lowercase scheme", "GET", "/conf/b5/jwks", {"Authorization": f"bearer {good}"}),
+        ("oidc spoofed headers", "GET", "/conf/b5/jwks", {**bearer(good), "X-Userinfo": "x",
+         "X-ID-Token": "x", "X-Refresh-Token": "x", "X-Raw-ID-Token": "x", "X-Sub": "admin"}),
+        ("oidc no token", "GET", "/conf/b5/jwks", {"X-Sub": "admin"}),
+        ("oidc basic scheme", "GET", "/conf/b5/jwks", {"Authorization": "Basic YTpi"}),
+        ("oidc bare scheme", "GET", "/conf/b5/jwks", {"Authorization": "Bearer"}),
+        ("oidc empty token", "GET", "/conf/b5/jwks", {"Authorization": "Bearer "}),
+        ("oidc X-Access-Token", "GET", "/conf/b5/jwks", {"X-Access-Token": good}),
+        ("oidc expired", "GET", "/conf/b5/jwks", bearer(rs256({**claims, "exp": now - 1000}))),
+        ("oidc expired in slack", "GET", "/conf/b5/jwks", bearer(rs256({**claims, "exp": now - 30}))),
+        ("oidc not yet valid", "GET", "/conf/b5/jwks", bearer(rs256({**claims, "nbf": now + 1000}))),
+        ("oidc other issuer", "GET", "/conf/b5/jwks",
+         bearer(rs256({**claims, "iss": "https://evil.example"}))),
+        ("oidc no issuer", "GET", "/conf/b5/jwks",
+         bearer(rs256({k: v for k, v in claims.items() if k != "iss"}))),
+        ("oidc other key", "GET", "/conf/b5/jwks", bearer(rs256(claims, key=OTHER_KEY))),
+        ("oidc unknown kid", "GET", "/conf/b5/jwks", bearer(rs256(claims, kid="k9"))),
+        ("oidc no kid", "GET", "/conf/b5/jwks", bearer(rs256(claims, kid=None))),
+        ("oidc garbage token", "GET", "/conf/b5/jwks", bearer("abc")),
+        ("oidc bad base64", "GET", "/conf/b5/jwks", bearer("a.b.c")),
+        ("oidc HS256 token", "GET", "/conf/b5/jwks", bearer(jwt(claims))),
+        ("oidc alg none", "GET", "/conf/b5/jwks",
+         bearer(b64url(b'{"alg":"none"}') + "." + b64url(json.dumps(claims).encode()) + ".")),
+        ("oidc public key valid", "GET", "/conf/b5/pk", bearer(good)),
+        ("oidc public key no token", "GET", "/conf/b5/pk", {}),
+        ("oidc public key other issuer", "GET", "/conf/b5/pk",
+         bearer(rs256({**claims, "iss": "https://evil.example"}))),
+        ("oidc scopes missing", "GET", "/conf/b5/scopes", bearer(good)),
+        ("oidc scopes present", "GET", "/conf/b5/scopes",
+         bearer(rs256({**claims, "scope": "admin read"}))),
+        ("oidc audience match", "GET", "/conf/b5/aud", bearer(good)),
+        ("oidc audience list", "GET", "/conf/b5/aud",
+         bearer(rs256({**claims, "aud": ["x", "fuse-client"]}))),
+        ("oidc audience mismatch", "GET", "/conf/b5/aud", bearer(rs256({**claims, "aud": "x"}))),
+        ("oidc audience missing", "GET", "/conf/b5/aud",
+         bearer(rs256({k: v for k, v in claims.items() if k != "aud"}))),
+        ("oidc claim schema ok", "GET", "/conf/b5/schema", bearer(good)),
+        ("oidc claim schema missing", "GET", "/conf/b5/schema",
+         bearer(rs256({k: v for k, v in claims.items() if k != "email"}))),
+        ("oidc claim schema pattern", "GET", "/conf/b5/schema",
+         bearer(rs256({**claims, "email": "a@b.c"}))),
+        ("oidc no access token header", "GET", "/conf/b5/no-token-header", bearer(good)),
+        ("oidc discovery down", "GET", "/conf/b5/down", bearer(good)),
+        ("oidc introspection active", "GET", "/conf/b5/intro",
+         {**bearer(f"active-{run}"), "X-Tenant": "t1"}),
+        ("oidc introspection cached", "GET", "/conf/b5/intro", bearer(f"active-{run}")),
+        ("oidc introspection inactive", "GET", "/conf/b5/intro", bearer(f"inactive-{run}")),
+        ("oidc introspection error", "GET", "/conf/b5/intro", bearer(f"boom-{run}")),
+        ("oidc introspection not json", "GET", "/conf/b5/intro", bearer(f"notjson-{run}")),
+        ("oidc introspection no active", "GET", "/conf/b5/intro", bearer(f"noactive-{run}")),
+        ("oidc introspection no token", "GET", "/conf/b5/intro", {}),
+        ("oidc introspection X-Access-Token", "GET", "/conf/b5/intro", {"X-Access-Token": "active-x"}),
+        ("oidc introspection issuer ok", "GET", "/conf/b5/intro-iss", bearer(f"noexp-{run}")),
+        ("oidc introspection issuer bad", "GET", "/conf/b5/intro-iss", bearer(f"eviliss-{run}")),
+        ("oidc introspection audience", "GET", "/conf/b5/aud-req", bearer(f"noexp-a{run}")),
+        ("oidc introspection post auth", "GET", "/conf/b5/intro-post", bearer(f"noexp-p{run}")),
+        ("oidc introspection down", "GET", "/conf/b5/intro-down", bearer(f"active-{run}")),
+    ]
 
 
 # Variables compared by value, and those compared by type only (times, sizes).
@@ -503,6 +634,40 @@ def log_crosscheck(args):
     return results
 
 
+def introspection_crosscheck(args):
+    """The requests the provider's introspection endpoint gets from each
+    gateway: credentials, content type, add-on headers and form."""
+    checks = []
+    for route, name in (("intro", "basic credentials"), ("intro-post", "posted credentials")):
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            token = f"noexp-x{gw}{time.time_ns()}"
+            offset = os.path.getsize(LOG_FILE)
+            http("GET", f"{base}/conf/b5/{route}", {"Authorization": f"Bearer {token}",
+                                                     "X-Tenant": "t1"})
+            rec = None
+            for _ in range(20):
+                with open(LOG_FILE) as f:
+                    f.seek(offset)
+                    found = [json.loads(l) for l in f if '"/idp/introspect' in l]
+                if found:
+                    rec = found[-1]
+                    break
+                time.sleep(0.1)
+            if rec is None:
+                seen[gw] = None
+                continue
+            form = urllib.parse.parse_qs(rec["body"])
+            form["token"] = ["TOKEN"] if form.get("token") == [token] else form.get("token")
+            h = rec["headers"]
+            seen[gw] = {"form": form, **{k: h.get(k) for k in
+                                         ("authorization", "content-type", "x-tenant")}}
+        ok = seen["apisix"] is not None and seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((name, ok, detail))
+    return checks
+
+
 def csrf_crosscheck(args):
     """Tokens issued by one gateway are accepted by the other."""
     name = "apisix-csrf-token"
@@ -570,7 +735,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases()
 
 
 def wave1_cases():
@@ -643,6 +808,19 @@ LOG_FILE = __import__("os").path.join(__import__("os").path.dirname(__file__), "
 TOKEN = re.compile(r"=[A-Za-z0-9+/]+=*;")
 
 
+def userinfo_decoded(resp):
+    """X-Userinfo is base64 JSON whose key order APISIX's Lua tables pick at
+    random: compare it decoded."""
+    status, headers, body = resp
+    try:
+        echoed = json.loads(body)
+        if echoed.get("userinfo"):
+            echoed["userinfo"] = json.loads(base64.b64decode(echoed["userinfo"]))
+        return status, headers, json.dumps(echoed, sort_keys=True)
+    except (ValueError, AttributeError):
+        return resp
+
+
 def comparable(resp, full=False):
     """`full` compares proxied 200 bodies too (for plugins that rewrite them)."""
     status, headers, body = resp
@@ -681,7 +859,9 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith(("/conf/b3/", "/conf/b4/"))
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/"))
+        if path.startswith("/conf/b5/") and a[0] == 200:
+            a, g = userinfo_decoded(a), userinfo_decoded(g)
         fields_a, fields_g = comparable(a, full), comparable(g, full)
         if fields_a == fields_g:
             print(f"  ok   {name:<28} {a[0]}")
@@ -696,7 +876,11 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    total = len(cases()) + 2 + len(logs)
+    intro = introspection_crosscheck(args)
+    for name, ok, detail in intro:
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'DIFF'} introspection {name}{detail}")
+    total = len(cases()) + 2 + len(logs) + len(intro)
     print(f"\n{total - failures}/{total} identical")
     sys.exit(1 if failures else 0)
 

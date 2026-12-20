@@ -1467,3 +1467,50 @@ fn http_logger_sends_what_each_request_did() {
     assert_eq!(refused["st"], 401);
     assert!(refused.get("up").is_none());
 }
+
+#[test]
+fn openid_connect_lets_valid_bearer_tokens_through_with_their_claims() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let oidc = json!({"client_id": "c", "discovery": "http://127.0.0.1:1/disc",
+        "bearer_only": true, "public_key": include_str!("fixtures/jwt-rs256-test.pub"),
+        "claim_validator": {"issuer": {"valid_issuers": ["https://idp.example"]}},
+        "upstream_headers": [{"header": "X-Sub", "path": ["sub"]}]});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "oidc", "uri": "/oidc", "upstream": up, "plugins": {"openid-connect": oidc}}
+    ]}));
+    let c = client();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let claims = json!({"iss": "https://idp.example", "sub": "u1", "exp": exp});
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/jwt-rs256-test.key"))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let r = c
+        .get(format!("{}/oidc", gw.base))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-userinfo", "spoof")
+        .header("x-sub", "admin")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["headers"]["x-access-token"], token.as_str());
+    assert_eq!(echoed["headers"]["x-sub"], "u1");
+    use base64::Engine;
+    let info = base64::engine::general_purpose::STANDARD
+        .decode(echoed["headers"]["x-userinfo"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&info).unwrap(), claims);
+
+    let r = c.get(format!("{}/oidc", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer realm=\"apisix\"");
+}
