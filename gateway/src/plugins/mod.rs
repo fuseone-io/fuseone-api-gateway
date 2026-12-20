@@ -11,6 +11,7 @@ pub mod cors;
 pub mod csrf;
 pub mod fault_injection;
 pub mod forward_auth;
+pub mod gzip;
 pub mod hmac_auth;
 pub mod jwt_auth;
 pub mod key_auth;
@@ -56,6 +57,8 @@ pub struct RequestInfo<'a> {
     pub client_ip: &'a str,
     /// The downstream connection is TLS.
     pub https: bool,
+    /// The request is HTTP/1.0 (or older).
+    pub http10: bool,
     pub route_id: &'a str,
     pub service_id: Option<&'a str>,
 }
@@ -183,6 +186,9 @@ pub struct PluginCtx {
     /// Content encoding of a response whose body a plugin rewrites (the
     /// header is removed; the body filter decodes the body).
     pub response_encoding: Option<String>,
+    /// Compression level asked by the gzip plugin for the response; the
+    /// proxy compresses when nginx's gzip filter would.
+    pub gzip: Option<u32>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -584,6 +590,7 @@ pub fn build(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
+        "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]
@@ -617,6 +624,7 @@ pub(crate) mod testutil {
         pub headers: HeaderMap,
         pub client_ip: String,
         pub https: bool,
+        pub http10: bool,
         pub route_id: String,
         pub service_id: Option<String>,
     }
@@ -802,6 +810,7 @@ pub(crate) mod testutil {
                 headers: HeaderMap::new(),
                 client_ip: "10.0.0.1".into(),
                 https: false,
+                http10: false,
                 route_id: "r1".into(),
                 service_id: None,
             }
@@ -831,6 +840,7 @@ pub(crate) mod testutil {
                 headers: &self.headers,
                 client_ip: &self.client_ip,
                 https: self.https,
+                http10: self.http10,
                 route_id: &self.route_id,
                 service_id: self.service_id.as_deref(),
             }

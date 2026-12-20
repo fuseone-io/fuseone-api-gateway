@@ -2,6 +2,7 @@ pub mod config;
 pub mod dns;
 pub mod engine;
 pub mod expr;
+pub mod gzip;
 pub mod ipmatch;
 pub mod jsonschema;
 pub mod lb;

@@ -1218,3 +1218,65 @@ fn forward_auth_asks_a_service_before_proxying() {
     let r = c.get(format!("{}/fa-down", gw.base)).send().unwrap();
     assert_eq!(r.status(), 403);
 }
+
+fn gunzip(data: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(data)
+        .read_to_string(&mut out)
+        .expect("a gzip body");
+    out
+}
+
+#[test]
+fn gzip_compresses_proxied_streamed_and_plugin_responses() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gz = json!({"types": ["application/json"], "min_length": 1, "vary": true});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "gz", "uri": "/gz", "upstream": up, "plugins": {"gzip": gz}},
+        {"id": "gz-chunked", "uri": "/chunked/gz", "upstream": up, "plugins": {"gzip": gz,
+            "response-rewrite": {"filters": [{"regex": "chunked", "replace": "CHUNKED"}]}}},
+        {"id": "gz-blocked", "uri": "/gz-blocked", "upstream": up, "plugins": {"gzip": gz,
+            "uri-blocker": {"block_rules": ["blocked"], "rejected_code": 403,
+                            "rejected_msg": "no"}}},
+        {"id": "gz-fail", "uri": "/status/500/gz", "upstream": up, "plugins": {"gzip": gz}}
+    ]}));
+    let c = client();
+    let get = |path: &str, accept: Option<&str>| {
+        let mut r = c.get(format!("{}{path}", gw.base));
+        if let Some(a) = accept {
+            r = r.header("accept-encoding", a);
+        }
+        r.send().unwrap()
+    };
+
+    let r = get("/gz", Some("gzip"));
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    assert_eq!(r.headers()["vary"], "Accept-Encoding");
+    let echoed: Value = serde_json::from_str(&gunzip(&r.bytes().unwrap())).unwrap();
+    assert_eq!(echoed["path"], "/gz");
+
+    // the client does not take gzip: plain body, Vary still set
+    let r = get("/gz", None);
+    assert!(r.headers().get("content-encoding").is_none());
+    assert_eq!(r.headers()["vary"], "Accept-Encoding");
+    let _: Value = r.json().unwrap();
+
+    // a streamed body, filtered by response-rewrite first
+    let r = get("/chunked/gz", Some("gzip"));
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    let body = gunzip(&r.bytes().unwrap());
+    assert!(body.contains("/CHUNKED/gz"), "{body}");
+
+    // a plugin's reply is compressed too
+    let r = get("/gz-blocked", Some("gzip"));
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    assert!(gunzip(&r.bytes().unwrap()).contains("no"));
+
+    // nginx compresses only 200, 403 and 404
+    let r = get("/status/500/gz", Some("gzip"));
+    assert_eq!(r.status(), 500);
+    assert!(r.headers().get("content-encoding").is_none());
+}

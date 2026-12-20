@@ -5,7 +5,7 @@ body and selected headers. Creates its own routes and consumers (prefix
 
 Usage: ./conformance.py [--apisix URL] [--gw URL] [--admin URL]
 """
-import argparse, base64, hashlib, hmac, json, re, sys, time, urllib.error, urllib.request
+import argparse, base64, gzip, hashlib, hmac, json, re, sys, time, urllib.error, urllib.request
 
 ADMIN_KEY = "bench-admin-key-0123456789abcdef"
 COMPARED_HEADERS = [
@@ -44,13 +44,19 @@ def basic(user_pass: str) -> str:
 
 
 def http(method, url, headers=None, body=None):
+    """Gzip bodies are decoded: the compressed bytes differ between zlib builds."""
     req = urllib.request.Request(url, method=method, headers=headers or {},
                                  data=body.encode() if body else None)
     try:
-        with OPENER.open(req, timeout=5) as r:
-            return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()
+        r = OPENER.open(req, timeout=5)
     except urllib.error.HTTPError as e:
-        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode()
+        r = e
+    with r:
+        headers = {k.lower(): v for k, v in r.headers.items()}
+        data = r.read()
+        if data and headers.get("content-encoding") == "gzip":
+            data = gzip.decompress(data)
+        return r.status if hasattr(r, "status") else r.code, headers, data.decode()
 
 
 def admin(base, path, value):
@@ -240,7 +246,15 @@ def block4_routes():
           "upstream_headers": ["X-User-ID"], "extra_headers": {"X-Extra": "$route_id"},
           "client_headers": ["WWW-Authenticate", "X-Forwarded-Seen", "Location"]}
     down = {"uri": "http://127.0.0.1:1/auth", "upstream_headers": ["X-User-ID"]}
+    gz = {"types": ["application/json"], "min_length": 1, "vary": True}
     return {
+        "b4-gzip": {"uri": "/conf/b4/gz", "plugins": {"gzip": gz}},
+        "b4-gzip-default": {"uri": "/conf/b4/gz-default", "plugins": {"gzip": {}}},
+        "b4-gzip-min": {"uri": "/conf/b4/gz-min", "plugins": {"gzip": {**gz, "min_length": 100}}},
+        "b4-gzip-blocked": {"uri": "/conf/b4/gz-blocked", "plugins": {"gzip": {"types": "*"},
+            "uri-blocker": {"block_rules": ["blocked"], "rejected_code": 403}}},
+        "b4-gzip-fail": {"uri": "/conf/b4/gz-fail", "plugins": {"gzip": {"types": "*", "min_length": 1},
+            "proxy-rewrite": {"uri": "/conf/b3/fail"}}},
         "b4-fa": {"uri": "/conf/b4/fa", "plugins": {"forward-auth": fa}},
         "b4-fa-post": {"uri": "/conf/b4/fa-post", "plugins": {"forward-auth": {
             **fa, "request_method": "POST"}}},
@@ -264,6 +278,17 @@ def block4_cases():
          {"Content-Encoding": "identity"}, "hello"),
         ("forward-auth service down", "GET", "/conf/b4/fa-down", {}),
         ("forward-auth degraded", "GET", "/conf/b4/fa-degrade", {"X-User-ID": "admin"}),
+        ("gzip accepted", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip"}),
+        ("gzip uppercase", "GET", "/conf/b4/gz", {"Accept-Encoding": "br, GZIP"}),
+        ("gzip not accepted", "GET", "/conf/b4/gz", {}),
+        ("gzip q=0", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip;q=0"}),
+        ("gzip x-gzip", "GET", "/conf/b4/gz", {"Accept-Encoding": "x-gzip"}),
+        ("gzip via a proxy", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip", "Via": "1.1 p"}),
+        ("gzip HEAD", "HEAD", "/conf/b4/gz", {"Accept-Encoding": "gzip"}),
+        ("gzip default types", "GET", "/conf/b4/gz-default", {"Accept-Encoding": "gzip"}),
+        ("gzip min_length", "GET", "/conf/b4/gz-min", {"Accept-Encoding": "gzip"}),
+        ("gzip plugin reply", "GET", "/conf/b4/gz-blocked", {"Accept-Encoding": "gzip"}),
+        ("gzip upstream 500", "GET", "/conf/b4/gz-fail", {"Accept-Encoding": "gzip"}),
     ]
 
 

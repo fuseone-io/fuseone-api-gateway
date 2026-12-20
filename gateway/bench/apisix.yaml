@@ -52,6 +52,7 @@ plugins:
   - client-control
   - hmac-auth
   - forward-auth
+  - gzip
 plugin_attr:
   prometheus:
     export_addr:

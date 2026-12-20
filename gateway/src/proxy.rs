@@ -4,6 +4,7 @@
 use crate::config::Node;
 use crate::dns::DnsCache;
 use crate::engine::Compiled;
+use crate::gzip::{self, Gzip};
 use crate::lb::{Balancer, PassHost};
 use crate::metrics::metrics;
 use crate::pipeline::{self, BodyFilters};
@@ -111,6 +112,8 @@ pub struct Ctx {
     body_bytes: u64,
     /// Body being buffered for the plugins' body filters.
     body: Option<(BodyFilters, Vec<u8>)>,
+    /// Encoder of a response being compressed (gzip plugin).
+    gzip: Option<Gzip>,
 }
 
 impl Ctx {
@@ -155,6 +158,7 @@ fn request_info<'a>(
         headers: &req.headers,
         client_ip,
         https,
+        http10: req.version < http::Version::HTTP_11,
         route_id: route.map_or("", |r| r.id.as_str()),
         service_id: route.and_then(|r| r.service_id.as_deref()),
     }
@@ -182,6 +186,12 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
         if let Some(filters) = pipeline::header_filters(&info, &mut h, &mut ctx.plugin) {
             body.truncate(filters.limit());
             filters.run(&mut body, &mut ctx.plugin);
+        }
+        if let Some(level) = ctx.plugin.gzip {
+            if gzip::applies(info.headers, info.http10, &h) {
+                gzip::prepare(&mut h);
+                body = gzip::compress(&body, level);
+            }
         }
     }
     h.remove_header("transfer-encoding");
@@ -212,6 +222,7 @@ impl ProxyHttp for Gateway {
             https: false,
             started: Instant::now(),
             body: None,
+            gzip: None,
             body_bytes: 0,
             norm_host: String::new(),
         }
@@ -247,6 +258,7 @@ impl ProxyHttp for Gateway {
             headers: &req.headers,
             client_ip: &ctx.client_ip,
             https: ctx.https,
+            http10: req.version < http::Version::HTTP_11,
             route_id: "",
             service_id: None,
         };
@@ -271,6 +283,7 @@ impl ProxyHttp for Gateway {
             headers: &req.headers,
             client_ip: &ctx.client_ip,
             https: ctx.https,
+            http10: req.version < http::Version::HTTP_11,
             route_id: &route.id,
             service_id: route.service_id.as_deref(),
         };
@@ -499,6 +512,15 @@ impl ProxyHttp for Gateway {
             resp.insert_header("transfer-encoding", "chunked")?;
             ctx.body = Some((filters, Vec::new()));
         }
+        if let Some(level) = ctx.plugin.gzip {
+            if gzip::applies(info.headers, info.http10, resp) {
+                gzip::prepare(resp);
+                if resp.headers.get("transfer-encoding").is_none() {
+                    resp.insert_header("transfer-encoding", "chunked")?;
+                }
+                ctx.gzip = Some(Gzip::new(level));
+            }
+        }
         Ok(())
     }
 
@@ -509,17 +531,29 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<Option<Duration>> {
-        let Some((filters, buf)) = ctx.body.as_mut() else {
-            return Ok(None);
-        };
-        if let Some(chunk) = body.take() {
-            let room = filters.limit().saturating_sub(buf.len());
-            buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if let Some((filters, buf)) = ctx.body.as_mut() {
+            if let Some(chunk) = body.take() {
+                let room = filters.limit().saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            if end_of_stream {
+                let (filters, mut buf) = ctx.body.take().expect("checked above");
+                filters.run(&mut buf, &mut ctx.plugin);
+                *body = Some(Bytes::from(buf));
+            }
         }
-        if end_of_stream {
-            let (filters, mut buf) = ctx.body.take().expect("checked above");
-            filters.run(&mut buf, &mut ctx.plugin);
-            *body = Some(Bytes::from(buf));
+        // compression comes after the plugins' body filters, as in nginx
+        if let Some(enc) = ctx.gzip.as_mut() {
+            let mut out = body
+                .take()
+                .map(|chunk| enc.push(&chunk))
+                .unwrap_or_default();
+            if end_of_stream {
+                let tail = ctx.gzip.take().expect("checked above").finish();
+                out = [out, tail].concat().into();
+            }
+            // an empty chunk would end a chunked body early
+            *body = (!out.is_empty()).then_some(out);
         }
         Ok(None)
     }
