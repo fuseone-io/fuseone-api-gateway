@@ -20,15 +20,21 @@ fn unavailable() -> Reply {
     Reply::status_page(503)
 }
 
-fn step<'a>(
-    plugins: impl Iterator<Item = &'a dyn Plugin>,
+async fn step<'a>(
+    plugins: impl Iterator<Item = &'a dyn Plugin> + Send,
     phase: Phase,
-    req: &RequestInfo,
+    req: &RequestInfo<'_>,
     ctx: &mut PluginCtx,
     consumers: &Consumers,
 ) -> Result<(), Reply> {
     for p in plugins.filter(|p| p.phase() == phase) {
-        if let Outcome::Reply(r) = p.access(req, ctx, consumers) {
+        // Only network-bound plugins pay for a boxed future.
+        let out = if p.is_io() {
+            p.access_io(req, ctx, consumers).await
+        } else {
+            p.access(req, ctx, consumers)
+        };
+        if let Outcome::Reply(r) = out {
             return Err(r);
         }
     }
@@ -59,10 +65,10 @@ fn responders<'a>(
         .collect()
 }
 
-pub fn run(
+pub async fn run(
     cfg: &Compiled,
     route: &CompiledRoute,
-    req: &RequestInfo,
+    req: &RequestInfo<'_>,
     ctx: &mut PluginCtx,
 ) -> Result<(), Reply> {
     if let Some(err) = cfg.global_error.as_ref().or(route.error.as_ref()) {
@@ -74,8 +80,8 @@ pub fn run(
     let own = || route.plugins.iter().map(|p| p.as_ref());
     ctx.responders = responders(&cfg.global, route.plugins.iter());
 
-    step(global(), Phase::Rewrite, req, ctx, consumers)?;
-    step(own(), Phase::Rewrite, req, ctx, consumers)?;
+    step(global(), Phase::Rewrite, req, ctx, consumers).await?;
+    step(own(), Phase::Rewrite, req, ctx, consumers).await?;
 
     let consumer = ctx.consumer.clone();
     let merged = match consumer.as_deref() {
@@ -95,22 +101,25 @@ pub fn run(
                 });
             let merged = merge(&route.plugins, &c.plugins);
             ctx.responders = responders(&cfg.global, merged.iter().copied());
-            step(added, Phase::Rewrite, req, ctx, consumers)?;
+            step(added, Phase::Rewrite, req, ctx, consumers).await?;
             Some(merged)
         }
         _ => None,
     };
 
-    step(global(), Phase::Access, req, ctx, consumers)?;
+    step(global(), Phase::Access, req, ctx, consumers).await?;
     match merged {
-        Some(list) => step(
-            list.into_iter().map(|p| p.as_ref()),
-            Phase::Access,
-            req,
-            ctx,
-            consumers,
-        ),
-        None => step(own(), Phase::Access, req, ctx, consumers),
+        Some(list) => {
+            step(
+                list.into_iter().map(|p| p.as_ref()),
+                Phase::Access,
+                req,
+                ctx,
+                consumers,
+            )
+            .await
+        }
+        None => step(own(), Phase::Access, req, ctx, consumers).await,
     }
 }
 
@@ -187,8 +196,30 @@ mod tests {
         let mut req = req;
         req.route_id = route.id.clone();
         let mut ctx = PluginCtx::default();
-        let out = run(&cfg, route, &req.info(), &mut ctx);
+        let out = crate::plugins::testutil::block_on(run(&cfg, route, &req.info(), &mut ctx));
         (out, ctx)
+    }
+
+    #[test]
+    fn io_plugins_are_awaited_in_chain_order() {
+        let mut io = rec("io", 2002, "access");
+        io["io"] = json!(true);
+        let (out, ctx) = exec(
+            json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": rec("after", 1000, "access"),
+                "test-recorder-b": io,
+                "test-recorder-c": rec("before", 3000, "access"),
+            }}]}),
+            Req::get("/x"),
+        );
+        assert!(out.is_ok());
+        assert_eq!(order(&ctx), ["before", "io", "after"]);
+        let io: Vec<_> = ctx
+            .add_headers
+            .iter()
+            .filter(|(k, _)| k == "x-io")
+            .collect();
+        assert_eq!(io.len(), 1);
     }
 
     #[test]
@@ -322,7 +353,7 @@ mod tests {
         let call = |key: &str| {
             let req = Req::get("/x").header("apikey", key);
             let mut ctx = PluginCtx::default();
-            let out = run(&cfg, route, &req.info(), &mut ctx);
+            let out = crate::plugins::testutil::block_on(run(&cfg, route, &req.info(), &mut ctx));
             (out, ctx)
         };
 

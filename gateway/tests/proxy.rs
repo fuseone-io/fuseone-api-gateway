@@ -92,8 +92,14 @@ fn serve_connection(stream: TcpStream) {
                 b.len()
             )
         } else {
+            // a forward-auth service: hands out the user it authenticated
+            let user = if path.contains("/auth/") {
+                "x-user-id: u-42\r\n"
+            } else {
+                ""
+            };
             format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{user}content-length: {}\r\n\r\n{}",
                 payload.len(),
                 payload
             )
@@ -1160,4 +1166,55 @@ fn upstream_failures_answer_nginx_style_pages() {
     assert_eq!(r.status(), 502);
     let page = r.text().unwrap();
     assert!(page.contains("<title>502 Bad Gateway</title>"), "{page}");
+}
+
+fn forward_auth_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    let auth = |path: &str| format!("http://127.0.0.1:{upstream}{path}");
+    json!({"routes": [
+        {"id": "fa", "uri": "/fa", "upstream": up, "plugins": {"forward-auth": {
+            "uri": auth("/auth/check"), "request_headers": ["Authorization"],
+            "upstream_headers": ["X-User-ID"]}}},
+        {"id": "fa-deny", "uri": "/fa-deny", "upstream": up, "plugins": {"forward-auth": {
+            "uri": auth("/status/401/auth/check"), "request_method": "POST",
+            "client_headers": ["Content-Type"]}}},
+        {"id": "fa-down", "uri": "/fa-down", "upstream": up, "plugins": {"forward-auth": {
+            "uri": "http://127.0.0.1:1/auth"}}}
+    ]})
+}
+
+#[test]
+fn forward_auth_asks_a_service_before_proxying() {
+    let gw = start_gateway(forward_auth_config(start_echo_upstream()));
+    let c = client();
+
+    // allowed: the upstream gets the service's user, not the client's
+    let r = c
+        .get(format!("{}/fa?q=1", gw.base))
+        .header("authorization", "Bearer t")
+        .header("x-user-id", "admin")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["path"], "/fa?q=1");
+    assert_eq!(echoed["headers"]["x-user-id"], "u-42");
+
+    // refused: the service's status and body go back; POST sends the body
+    let r = c
+        .post(format!("{}/fa-deny", gw.base))
+        .body("let me in")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let seen: Value = r.json().unwrap();
+    assert_eq!(seen["method"], "POST");
+    assert_eq!(seen["body"], "let me in");
+    assert_eq!(seen["headers"]["x-forwarded-method"], "POST");
+    assert_eq!(seen["headers"]["x-forwarded-uri"], "/fa-deny");
+
+    // the service is down: status_on_error
+    let r = c.get(format!("{}/fa-down", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 403);
 }

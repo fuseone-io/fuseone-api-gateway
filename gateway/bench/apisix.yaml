@@ -51,6 +51,7 @@ plugins:
   - request-validation
   - client-control
   - hmac-auth
+  - forward-auth
 plugin_attr:
   prometheus:
     export_addr:

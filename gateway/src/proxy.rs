@@ -274,7 +274,7 @@ impl ProxyHttp for Gateway {
             route_id: &route.id,
             service_id: route.service_id.as_deref(),
         };
-        let outcome = pipeline::run(&cfg, route, &info, &mut ctx.plugin);
+        let outcome = pipeline::run(&cfg, route, &info, &mut ctx.plugin).await;
         if let Some(ip) = &ctx.plugin.client_ip {
             ctx.client_ip = ip.clone();
         }

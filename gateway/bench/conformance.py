@@ -13,7 +13,7 @@ COMPARED_HEADERS = [
     "vary", "access-control-allow-origin", "access-control-allow-methods",
     "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
     "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
-    "x-rewritten", "x-status", "x-break", "content-encoding", "set-cookie",
+    "x-rewritten", "x-status", "x-break", "content-encoding", "set-cookie", "x-forwarded-seen",
 ]
 # Random values: only their presence is compared.
 PRESENT_HEADERS = ["x-request-id"]
@@ -96,6 +96,7 @@ def setup(base):
     routes.update(wave1_routes())
     routes.update(block3_routes())
     routes.update(block3b_routes())
+    routes.update(block4_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
 
@@ -234,6 +235,38 @@ def block3b_routes():
     }
 
 
+def block4_routes():
+    fa = {"uri": "http://upstream/auth/check", "request_headers": ["Authorization"],
+          "upstream_headers": ["X-User-ID"], "extra_headers": {"X-Extra": "$route_id"},
+          "client_headers": ["WWW-Authenticate", "X-Forwarded-Seen", "Location"]}
+    down = {"uri": "http://127.0.0.1:1/auth", "upstream_headers": ["X-User-ID"]}
+    return {
+        "b4-fa": {"uri": "/conf/b4/fa", "plugins": {"forward-auth": fa}},
+        "b4-fa-post": {"uri": "/conf/b4/fa-post", "plugins": {"forward-auth": {
+            **fa, "request_method": "POST"}}},
+        "b4-fa-down": {"uri": "/conf/b4/fa-down", "plugins": {"forward-auth": {
+            **down, "status_on_error": 503}}},
+        "b4-fa-degrade": {"uri": "/conf/b4/fa-degrade", "plugins": {"forward-auth": {
+            **down, "allow_degradation": True}}},
+    }
+
+
+def block4_cases():
+    good = {"Authorization": "Bearer good"}
+    return [
+        ("forward-auth allowed", "GET", "/conf/b4/fa", good),
+        ("forward-auth spoofed header", "GET", "/conf/b4/fa", {**good, "X-User-ID": "admin"}),
+        ("forward-auth denied", "GET", "/conf/b4/fa?a=1&b", {"Authorization": "Bearer bad"}),
+        ("forward-auth no credentials", "PUT", "/conf/b4/fa", {}),
+        ("forward-auth redirect", "GET", "/conf/b4/fa", {"Authorization": "Bearer redirect"}),
+        ("forward-auth POST allowed", "POST", "/conf/b4/fa-post", good, '{"a":1}'),
+        ("forward-auth POST denied", "POST", "/conf/b4/fa-post",
+         {"Content-Encoding": "identity"}, "hello"),
+        ("forward-auth service down", "GET", "/conf/b4/fa-down", {}),
+        ("forward-auth degraded", "GET", "/conf/b4/fa-degrade", {"X-User-ID": "admin"}),
+    ]
+
+
 def hmac_headers(path, method="GET", body=None, headers=("date", "@request-target"), key="hmac-secret",
                  alg="hmac-sha256"):
     date = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
@@ -356,7 +389,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases()
 
 
 def wave1_cases():
@@ -466,7 +499,7 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith("/conf/b3/")
+        full = path.startswith(("/conf/b3/", "/conf/b4/"))
         fields_a, fields_g = comparable(a, full), comparable(g, full)
         if fields_a == fields_g:
             print(f"  ok   {name:<28} {a[0]}")

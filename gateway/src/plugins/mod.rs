@@ -10,6 +10,7 @@ pub mod consumer_restriction;
 pub mod cors;
 pub mod csrf;
 pub mod fault_injection;
+pub mod forward_auth;
 pub mod hmac_auth;
 pub mod jwt_auth;
 pub mod key_auth;
@@ -218,6 +219,25 @@ impl PluginCtx {
         Ok((!b.data.is_empty()).then_some(&b.data[..]))
     }
 
+    /// Sets a request header sent upstream to `values` (removes it when
+    /// empty), replacing what earlier plugins set or added, as
+    /// core.request.set_header does.
+    pub fn set_request_header(&mut self, name: &str, values: &[String]) {
+        self.set_headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        self.add_headers
+            .retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+        match values.split_first() {
+            None => self.remove_headers.push(name.to_string()),
+            Some((first, rest)) => {
+                self.set_headers.push((name.to_string(), first.clone()));
+                for v in rest {
+                    self.add_headers.push((name.to_string(), v.clone()));
+                }
+            }
+        }
+    }
+
     /// The client address: real-ip's when set, else the connection's.
     pub fn client_ip<'a>(&'a self, req: &'a RequestInfo) -> &'a str {
         self.client_ip.as_deref().unwrap_or(req.client_ip)
@@ -323,6 +343,9 @@ impl Consumers {
 /// A built plugin, shared by the configuration and the requests using it.
 pub type PluginRef = Arc<dyn Plugin>;
 
+/// The future of [`Plugin::access_io`].
+pub type IoFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>>;
+
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &'static str;
     fn priority(&self) -> i32;
@@ -335,6 +358,20 @@ pub trait Plugin: Send + Sync {
         false
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome;
+
+    /// Plugins that wait on the network (forward-auth) run through
+    /// [`Self::access_io`], awaited by the pipeline, instead of `access`.
+    fn is_io(&self) -> bool {
+        false
+    }
+    fn access_io<'a>(
+        &'a self,
+        req: &'a RequestInfo<'a>,
+        ctx: &'a mut PluginCtx,
+        consumers: &'a Consumers,
+    ) -> IoFuture<'a> {
+        Box::pin(async move { self.access(req, ctx, consumers) })
+    }
 
     /// How many request body bytes the plugin reads, if it reads the body.
     /// The body is then read before any plugin runs.
@@ -546,6 +583,7 @@ pub fn build(
         "response-rewrite" => Ok(Some(Box::new(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
+        "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]
@@ -556,6 +594,11 @@ pub fn build(
         #[cfg(test)]
         "test-recorder-b" => Ok(Some(Box::new(testutil::Recorder::from_conf(
             "test-recorder-b",
+            conf,
+        )))),
+        #[cfg(test)]
+        "test-recorder-c" => Ok(Some(Box::new(testutil::Recorder::from_conf(
+            "test-recorder-c",
             conf,
         )))),
         other => Err(BuildError::Unsupported(other.to_string())),
@@ -592,6 +635,8 @@ pub(crate) mod testutil {
         body: Option<usize>,
         /// Request body bytes read.
         request_body: Option<usize>,
+        /// Runs through access_io, yielding to the runtime first.
+        io: bool,
     }
 
     impl Recorder {
@@ -609,6 +654,7 @@ pub(crate) mod testutil {
                 response: conf["response"].as_bool().unwrap_or(false),
                 body: conf["body"].as_u64().map(|n| n as usize),
                 request_body: conf["request_body"].as_u64().map(|n| n as usize),
+                io: conf["io"].as_bool().unwrap_or(false),
             }
         }
     }
@@ -629,6 +675,21 @@ pub(crate) mod testutil {
                 return Outcome::Reply(Reply::message(418, &self.tag));
             }
             Outcome::Continue
+        }
+        fn is_io(&self) -> bool {
+            self.io
+        }
+        fn access_io<'a>(
+            &'a self,
+            req: &'a RequestInfo<'a>,
+            ctx: &'a mut PluginCtx,
+            consumers: &'a Consumers,
+        ) -> IoFuture<'a> {
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                ctx.add_headers.push(("x-io".into(), self.tag.clone()));
+                self.access(req, ctx, consumers)
+            })
         }
         fn on_response(&self) -> bool {
             self.response
@@ -651,6 +712,71 @@ pub(crate) mod testutil {
         fn log(&self, _: &RequestInfo, ctx: &mut PluginCtx) {
             ctx.add_headers.push(("x-log".into(), self.tag.clone()));
         }
+    }
+
+    /// A raw HTTP/1.1 response that closes the connection.
+    pub fn http_response(status: u16, headers: &[(&str, &str)], body: &str) -> String {
+        let mut out = format!("HTTP/1.1 {status} X\r\nconnection: close\r\n");
+        for (k, v) in headers {
+            out.push_str(&format!("{k}: {v}\r\n"));
+        }
+        out.push_str(&format!("content-length: {}\r\n\r\n{body}", body.len()));
+        out
+    }
+
+    /// Requests seen by an [`http_server`], raw (head and body).
+    pub type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+    /// An HTTP server on 127.0.0.1, one request per connection: `answer`
+    /// turns the raw request into the raw response. Returns its address.
+    pub fn http_server(answer: impl Fn(&str) -> String + Send + 'static) -> (String, Seen) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Seen::default();
+        let kept = seen.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = conn.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&buf);
+                    if let Some(end) = text.find("\r\n\r\n") {
+                        let len = text[..end]
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        if buf.len() >= end + 4 + len {
+                            break;
+                        }
+                    }
+                }
+                let req = String::from_utf8_lossy(&buf).into_owned();
+                let resp = answer(&req);
+                kept.lock().unwrap().push(req);
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+        (addr, seen)
+    }
+
+    /// Runs a future to completion on a current-thread runtime.
+    pub fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(f)
     }
 
     /// Tags recorded by [`Recorder`] plugins, in execution order.

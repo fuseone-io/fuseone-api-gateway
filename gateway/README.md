@@ -95,16 +95,17 @@ by all its routes, and expired windows and buckets are forgotten.
 | request-validation | ✅ | header and body JSON Schemas (JSON or form bodies), APISIX's validator messages, defaults filled in |
 | client-control | ✅ | max_body_size from Content-Length and while streaming |
 | hmac-auth | ✅ | hmac-sha1/256/512, clock skew, signed headers, `@request-target`, body digest, anonymous_consumer |
+| forward-auth | ✅ | GET or POST (with body), extra headers (`$var`), request/upstream/client headers, timeout, keepalive pool, allow_degradation, status_on_error |
 | prometheus, opentelemetry, zipkin, http-logger, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-143/143 identical, plus csrf tokens issued by each gateway accepted by the other.
+152/152 identical, plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
-`validate_request_body`) get it before any plugin runs. Upstream failures answer nginx's
+`validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
 error pages (502, 504) and run the response phases, as in APISIX.
 
 ## Deliberate differences from APISIX
@@ -141,6 +142,9 @@ error pages (502, 504) and run the response phases, as in APISIX.
 - client-control: a chunked body that goes over `max_body_size` is cut after the
   upstream got the request headers; APISIX buffers the body and never contacts the
   upstream. Bodies with a Content-Length are refused before proxying, as in APISIX.
+- forward-auth: `uri` must be an absolute `http(s)://` URL. The auth service is called
+  with Rust's HTTP client, which sends no `User-Agent` (lua-resty-http sends its own).
+  `ssl_verify` defaults to true, as in APISIX.
 - `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
   `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
   redirect `http_to_https` loops.

@@ -375,7 +375,8 @@ mod tests {
         req.route_id = r.id.clone();
         req.service_id = r.service_id.clone();
         let mut ctx = PluginCtx::default();
-        match crate::pipeline::run(c, r, &req.info(), &mut ctx) {
+        match crate::plugins::testutil::block_on(crate::pipeline::run(c, r, &req.info(), &mut ctx))
+        {
             Ok(()) => 0,
             Err(reply) => reply.status,
         }
