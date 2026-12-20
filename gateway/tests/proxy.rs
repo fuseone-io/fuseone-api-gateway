@@ -71,17 +71,32 @@ fn serve_connection(stream: TcpStream) {
 
 /// A port for the gateway to listen on. Ports come from a per-process
 /// counter below Linux's ephemeral range (32768+), so parallel tests never get
-/// the same one and client connections cannot take it before the gateway
-/// binds it.
+/// the same one and client connections cannot take it.
+///
+/// The port is deliberately not probed with a bind: a probing listener can
+/// outlive its close inside a sibling test's fork (before exec), accept a
+/// readiness probe and make a test start before its gateway listens.
 fn free_port() -> u16 {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let base = 20000 + (std::process::id() % 1000) as u16 * 10;
-    loop {
-        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2000;
-        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
+    base + NEXT.fetch_add(1, Ordering::Relaxed) % 2000
+}
+
+/// True once the gateway answers HTTP on `port` (any status). A bare TCP
+/// connect is not enough: see [`free_port`].
+fn answers_http(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    s.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    if s.write_all(b"GET /__ready HTTP/1.1\r\nHost: ready\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
     }
+    let mut buf = [0u8; 12];
+    s.read_exact(&mut buf).is_ok() && buf.starts_with(b"HTTP/1.1 ")
 }
 
 struct Gateway {
@@ -94,6 +109,13 @@ struct Gateway {
 
 impl Drop for Gateway {
     fn drop(&mut self) {
+        // A gateway that exited on its own is a bug: say how it ended.
+        if let Ok(Some(status)) = self.child.try_wait() {
+            eprintln!(
+                "gateway {} exited before the test ended: {status}",
+                self.base
+            );
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
@@ -131,7 +153,7 @@ fn start_gateway_with(config: Value, extra: &[&str]) -> Gateway {
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+    while !answers_http(port) || !answers_http(mport) {
         assert!(Instant::now() < deadline, "gateway did not start");
         thread::sleep(Duration::from_millis(50));
     }
@@ -461,4 +483,247 @@ fn spoofed_consumer_headers_are_dropped() {
         .unwrap();
     assert!(echo["headers"].get("x-consumer-username").is_none());
     assert!(echo["headers"].get("x-consumer-custom-id").is_none());
+}
+
+// ---- TLS ----------------------------------------------------------------
+
+use fuseone_gw::tls::testcert::self_signed;
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+struct TlsGateway {
+    gw: Gateway,
+    tls_port: u16,
+    cert_dir: tempfile::TempDir,
+}
+
+fn write_cert(dir: &Path, file: &str, names: &[&str]) {
+    let (cert, key) = self_signed(names);
+    // key first: the gateway reads a pair when it sees the .crt
+    std::fs::write(dir.join(format!("{file}.key")), key).unwrap();
+    std::fs::write(dir.join(format!("{file}.crt")), cert).unwrap();
+}
+
+fn start_tls_gateway(extra: &[&str]) -> TlsGateway {
+    let cert_dir = tempfile::tempdir().unwrap();
+    write_cert(cert_dir.path(), "api", &["api.test"]);
+    write_cert(cert_dir.path(), "shop", &["*.shop.test"]);
+    let tls_port = free_port();
+    let listen = format!("127.0.0.1:{tls_port}");
+    let mut args = vec![
+        "--listen-tls",
+        listen.as_str(),
+        "--tls-cert-dir",
+        cert_dir.path().to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let gw = start_gateway_with(base_config(start_echo_upstream()), &args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tls_get(tls_port, "api.test", "X25519", "/get").is_err() {
+        assert!(Instant::now() < deadline, "TLS listener did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    TlsGateway {
+        gw,
+        tls_port,
+        cert_dir,
+    }
+}
+
+struct TlsResponse {
+    status: u16,
+    body: String,
+    /// CN of the certificate the gateway presented
+    cert_cn: String,
+    /// key exchange group negotiated
+    group: String,
+}
+
+fn negotiated_group(ssl: &openssl::ssl::SslRef) -> String {
+    use foreign_types::ForeignTypeRef;
+    let name = unsafe { openssl_sys::SSL_get0_group_name(ssl.as_ptr()) };
+    if name.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// GET `path` over TLS with `sni`, offering only `groups`.
+fn tls_get(port: u16, sni: &str, groups: &str, path: &str) -> Result<TlsResponse, String> {
+    let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+    b.set_verify(SslVerifyMode::NONE);
+    b.set_groups_list(groups).unwrap();
+    let connector = b.build();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut cfg = connector.configure().unwrap();
+    cfg.set_verify_hostname(false);
+    let mut tls = cfg.connect(sni, tcp).map_err(|e| e.to_string())?;
+    let cert_cn = tls
+        .ssl()
+        .peer_certificate()
+        .and_then(|c| {
+            c.subject_name()
+                .entries()
+                .next()
+                .and_then(|e| e.data().to_string().ok())
+        })
+        .unwrap_or_default();
+    let group = negotiated_group(tls.ssl());
+    write!(
+        tls,
+        "GET {path} HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    let _ = tls.read_to_string(&mut raw);
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+    Ok(TlsResponse {
+        status,
+        body,
+        cert_cn,
+        group,
+    })
+}
+
+#[test]
+fn tls_picks_the_certificate_by_sni_and_forwards_https() {
+    let t = start_tls_gateway(&[]);
+    let r = tls_get(t.tls_port, "api.test", "X25519", "/get").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.cert_cn, "api.test");
+    let echo: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(echo["headers"]["x-forwarded-proto"], "https");
+
+    let r = tls_get(t.tls_port, "cart.shop.test", "X25519", "/get").unwrap();
+    assert_eq!(r.cert_cn, "*.shop.test");
+
+    assert!(
+        tls_get(t.tls_port, "unknown.test", "X25519", "/get").is_err(),
+        "no certificate for this SNI"
+    );
+}
+
+#[test]
+fn tls_negotiates_post_quantum_key_exchange() {
+    let t = start_tls_gateway(&[]);
+    // a client that offers only the hybrid ML-KEM group
+    let r = tls_get(t.tls_port, "api.test", "X25519MLKEM768", "/get").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.group, "X25519MLKEM768");
+    // a classical client still works (OpenSSL names this group in lowercase)
+    let r = tls_get(t.tls_port, "api.test", "X25519:P-256", "/get").unwrap();
+    assert_eq!(r.group, "x25519");
+    // a client offering both gets the post-quantum one
+    let r = tls_get(t.tls_port, "api.test", "X25519:X25519MLKEM768", "/get").unwrap();
+    assert_eq!(r.group, "X25519MLKEM768");
+
+    let metrics = client().get(&t.gw.metrics).send().unwrap().text().unwrap();
+    let pq = metrics
+        .lines()
+        .find(|l| l.starts_with("fuseone_gw_tls_handshakes_total") && l.contains("X25519MLKEM768"))
+        .unwrap_or_default();
+    assert!(pq.ends_with(" 2"), "two PQ handshakes: {pq}");
+}
+
+#[test]
+fn tls_groups_option_controls_key_exchange() {
+    let t = start_tls_gateway(&["--tls-groups", "X25519"]);
+    assert!(tls_get(t.tls_port, "api.test", "X25519MLKEM768", "/get").is_err());
+    assert_eq!(
+        tls_get(t.tls_port, "api.test", "X25519", "/get")
+            .unwrap()
+            .status,
+        200
+    );
+}
+
+#[test]
+fn tls_picks_up_new_certificates_without_restart() {
+    let t = start_tls_gateway(&[]);
+    assert!(tls_get(t.tls_port, "new.test", "X25519", "/get").is_err());
+    write_cert(t.cert_dir.path(), "new", &["new.test"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(r) = tls_get(t.tls_port, "new.test", "X25519", "/get") {
+            assert_eq!(r.cert_cn, "new.test");
+            break;
+        }
+        assert!(Instant::now() < deadline, "new certificate not served");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// HTTPS upstream that accepts only `groups` and answers with the key
+/// exchange group it negotiated.
+fn start_tls_upstream(groups: &str) -> u16 {
+    use openssl::ssl::SslAcceptor;
+    let (cert, key) = self_signed(&["backend.test"]);
+    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    b.set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+        .unwrap();
+    b.set_private_key(&openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap())
+        .unwrap();
+    b.set_groups_list(groups).unwrap();
+    let acceptor = std::sync::Arc::new(b.build());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let acceptor = acceptor.clone();
+            thread::spawn(move || {
+                let Ok(mut tls) = acceptor.accept(stream) else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && tls.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let body = json!({"group": negotiated_group(tls.ssl())}).to_string();
+                let _ = write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn upstream_tls_uses_post_quantum_key_exchange() {
+    let backend = start_tls_upstream("X25519MLKEM768");
+    let up = |verify: Option<bool>| {
+        let mut u = json!({"scheme": "https", "nodes": {format!("127.0.0.1:{backend}"): 1}});
+        if let Some(v) = verify {
+            u["tls"] = json!({"verify": v});
+        }
+        u
+    };
+    let gw = start_gateway(json!({"routes": [
+        {"id": "pq", "uri": "/pq", "upstream": up(Some(false))},
+        {"id": "verified", "uri": "/verified", "upstream": up(None)}
+    ]}));
+    let resp = client().get(format!("{}/pq", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(
+        body["group"], "X25519MLKEM768",
+        "gateway to backend is post-quantum"
+    );
+
+    // certificates are verified unless the upstream says otherwise
+    let resp = client()
+        .get(format!("{}/verified", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 502, "self-signed backend rejected");
 }

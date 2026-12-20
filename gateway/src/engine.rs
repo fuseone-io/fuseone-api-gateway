@@ -5,6 +5,7 @@ use crate::config::{PluginSet, Snapshot, Upstream};
 use crate::lb::Balancer;
 use crate::plugins::{self, BuildError, Consumer, Consumers, Plugin, AUTH_PLUGINS};
 use crate::router::{RouteSpec, Router};
+use crate::tls::CertStore;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -30,6 +31,8 @@ pub struct Compiled {
     /// Set when a global rule cannot be built: every request answers 503.
     pub global_error: Option<String>,
     pub consumers: Consumers,
+    /// Downstream TLS certificates by SNI.
+    pub tls: CertStore,
     /// Problems found while compiling, for logs and the status endpoint.
     pub warnings: Vec<String>,
 }
@@ -188,6 +191,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
     let consumers = compile_consumers(s, &mut warnings);
+    let tls = CertStore::compile(&s.ssls, &mut warnings);
 
     Compiled {
         revision,
@@ -196,6 +200,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         global,
         global_error,
         consumers,
+        tls,
         warnings,
     }
 }

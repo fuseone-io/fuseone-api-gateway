@@ -2,6 +2,8 @@ use clap::Parser;
 use fuseone_gw::dns::DnsCache;
 use fuseone_gw::provider::{self, Source};
 use fuseone_gw::proxy::Gateway;
+use fuseone_gw::tls::{normalize_sni, CertResolver};
+use pingora::listeners::tls::TlsSettings;
 use pingora::server::configuration::ServerConf;
 use pingora::server::Server;
 use std::path::PathBuf;
@@ -27,6 +29,24 @@ struct Args {
     /// Proxy listener.
     #[arg(long, env = "FUSEONE_GW_LISTEN", default_value = "0.0.0.0:9080")]
     listen: String,
+
+    /// HTTPS listener (TLS 1.2+, HTTP/2 and HTTP/1.1), e.g. 0.0.0.0:9443.
+    #[arg(long, env = "FUSEONE_GW_LISTEN_TLS")]
+    listen_tls: Option<String>,
+
+    /// Directory of <name>.crt / <name>.key pairs, watched for changes. The
+    /// certificate's DNS names are its SNIs.
+    #[arg(long, env = "FUSEONE_GW_TLS_CERT_DIR")]
+    tls_cert_dir: Option<PathBuf>,
+
+    /// TLS key exchange groups, most preferred first. The default prefers the
+    /// post-quantum hybrid X25519MLKEM768.
+    #[arg(long, env = "FUSEONE_GW_TLS_GROUPS", default_value = fuseone_gw::tls::DEFAULT_GROUPS)]
+    tls_groups: String,
+
+    /// SNI assumed when a client sends none.
+    #[arg(long, env = "FUSEONE_GW_TLS_FALLBACK_SNI")]
+    tls_fallback_sni: Option<String>,
 
     /// Prometheus metrics listener.
     #[arg(
@@ -66,6 +86,11 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+fn fail(message: &str) -> ! {
+    eprintln!("{message}");
+    std::process::exit(2);
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
@@ -81,7 +106,11 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let store = match provider::start(source, Duration::from_millis(args.reload_interval_ms)) {
+    let store = match provider::start(
+        source,
+        args.tls_cert_dir.clone(),
+        Duration::from_millis(args.reload_interval_ms),
+    ) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("failed to load configuration: {e}");
@@ -105,11 +134,24 @@ fn main() {
     let mut proxy = pingora::proxy::http_proxy_service(
         &server.configuration,
         Gateway {
-            store,
+            store: store.clone(),
             dns: Arc::new(DnsCache::new(Duration::from_secs(args.dns_ttl_secs))),
         },
     );
     proxy.add_tcp(&args.listen);
+    if let Some(addr) = &args.listen_tls {
+        let resolver = CertResolver {
+            store: store.clone(),
+            fallback_sni: args.tls_fallback_sni.as_deref().map(normalize_sni),
+        };
+        let mut tls = TlsSettings::with_callbacks(Box::new(resolver))
+            .unwrap_or_else(|e| fail(&format!("TLS settings: {e}")));
+        if let Err(e) = tls.set_groups_list(&args.tls_groups) {
+            fail(&format!("--tls-groups {}: {e}", args.tls_groups));
+        }
+        tls.enable_h2();
+        proxy.add_tls_with_settings(addr, None, tls);
+    }
     server.add_service(proxy);
 
     let mut prom = pingora_prometheus::prometheus_http_service();

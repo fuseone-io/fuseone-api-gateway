@@ -9,9 +9,31 @@ Status: proof of concept, wave 1 of the plugin work in progress.
 
 ```bash
 fuseone-gw --admin-url http://apisix:9180 --admin-key "$KEY"   # or --config snapshot.json
+fuseone-gw ... --listen-tls 0.0.0.0:9443 --tls-cert-dir /etc/fuseone/certs
 ```
 
 `--help` lists every option; each has a `FUSEONE_GW_*` environment variable.
+
+## TLS and post-quantum cryptography
+
+- HTTPS listener (`--listen-tls`) with TLS 1.2/1.3 and HTTP/2 via ALPN.
+- Certificates are chosen per handshake by SNI, with APISIX's rules: exact name, then
+  `*.parent` (one label), then `*`. They come from `--tls-cert-dir` (`<name>.crt` +
+  `<name>.key`, SNIs from the certificate's DNS names; works with cert-manager secrets
+  and certbot) or from `ssls` in a snapshot. Changes apply without a restart. The APISIX
+  Admin API never returns private keys, so it cannot be the certificate source.
+- Key exchange prefers the hybrid post-quantum group **X25519MLKEM768** (ML-KEM-768 +
+  X25519, as Chrome, Firefox and Cloudflare use), downstream and to HTTPS upstreams.
+  `--tls-groups` defaults to `X25519MLKEM768/X25519:P-256:P-384` (OpenSSL 3.5 tuples): a
+  client that supports ML-KEM gets it even when it leads with a classical key share.
+- `fuseone_gw_tls_handshakes_total{version,group}` shows the share of post-quantum
+  handshakes; `fuseone_gw_tls_sni_misses_total` counts refused SNIs.
+- Requires OpenSSL 3.5+: the image is built on Debian 13 (trixie) and runs on
+  `gcr.io/distroless/cc-debian13:nonroot` (no shell, no package manager, uid 65532).
+- APISIX 3.21 also negotiates X25519MLKEM768 (its runtime bundles OpenSSL 3.5).
+- Certificates themselves are still classical (ECDSA/RSA): browsers do not accept
+  ML-DSA certificates yet. Key exchange is what protects today's traffic against
+  "harvest now, decrypt later".
 
 ## Execution model
 
@@ -49,6 +71,12 @@ status, error bodies and auth headers: 45/45 identical.
 - `X-Consumer-Username`, `X-Consumer-Custom-ID` and `X-Credential-Identifier` sent by
   the client are always removed. APISIX removes them only on routes with an auth plugin.
 - Default error pages carry no server signature ("openresty", "Powered by APISIX").
+- Upstream TLS certificates are verified unless the upstream sets `tls.verify: false`.
+  APISIX does not verify by default, so HTTPS upstreams with self-signed or internal-CA
+  certificates need `tls.verify: false` (or a trusted CA) here.
+- TLS: client certificate verification (`ssls[].client`, mTLS) is not supported yet;
+  certificates that require it are not served rather than served without it.
+  `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
 - Not yet: the consumer `credentials` resource (the dashboard stores credentials on the
   consumer), jwt-auth ES512, `store_in_ctx`, limit-count Redis policies.
 

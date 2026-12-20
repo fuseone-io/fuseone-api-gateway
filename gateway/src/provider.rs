@@ -13,6 +13,7 @@
 use crate::config::{parse_admin_list, Snapshot};
 use crate::engine::{compile, Compiled};
 use crate::metrics::metrics;
+use crate::tls;
 use arc_swap::ArcSwap;
 use log::{error, info, warn};
 use std::path::PathBuf;
@@ -73,6 +74,9 @@ impl Source {
                     plugin_configs: parse_admin_list(&plugin_configs)?,
                     global_rules: parse_admin_list(&global_rules)?,
                     consumer_groups: parse_admin_list(&consumer_groups)?,
+                    // The Admin API never returns private keys: certificates
+                    // come from --tls-cert-dir.
+                    ssls: Vec::new(),
                 })
             }
         }
@@ -80,6 +84,27 @@ impl Source {
 }
 
 pub type Store = Arc<ArcSwap<Compiled>>;
+
+/// The configuration source plus the certificate directory, read together so
+/// that certificate changes go through the same compile-and-swap.
+struct Sources {
+    source: Source,
+    cert_dir: Option<PathBuf>,
+}
+
+impl Sources {
+    async fn fetch(&self, http: &reqwest::Client) -> Result<Snapshot, String> {
+        let mut snapshot = self.source.fetch(http).await?;
+        if let Some(dir) = &self.cert_dir {
+            let dir = dir.clone();
+            let ssls = tokio::task::spawn_blocking(move || tls::load_dir(&dir))
+                .await
+                .map_err(|e| e.to_string())??;
+            snapshot.ssls.extend(ssls);
+        }
+        Ok(snapshot)
+    }
+}
 
 fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
     let compiled = compile(snapshot, revision);
@@ -97,7 +122,12 @@ fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
 /// Loads the first snapshot, then watches the source in a background thread.
 /// Fails when the first load fails, so a misconfigured gateway does not
 /// start serving 404 for everything.
-pub fn start(source: Source, interval: Duration) -> Result<Store, String> {
+pub fn start(
+    source: Source,
+    cert_dir: Option<PathBuf>,
+    interval: Duration,
+) -> Result<Store, String> {
+    let source = Sources { source, cert_dir };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

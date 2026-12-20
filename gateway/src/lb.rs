@@ -27,6 +27,8 @@ pub struct Balancer {
     ring: Vec<Node>,
     next: AtomicUsize,
     pub tls: bool,
+    /// Verify the upstream certificate and host name.
+    pub verify: bool,
     pub pass_host: PassHost,
     pub timeouts: Timeouts,
 }
@@ -81,6 +83,7 @@ impl Balancer {
             ring,
             next: AtomicUsize::new(0),
             tls,
+            verify: up.tls.as_ref().and_then(|t| t.verify).unwrap_or(true),
             pass_host,
             timeouts,
         })
@@ -103,6 +106,20 @@ fn gcd(a: u32, b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_tls_verification_is_on_unless_disabled() {
+        let up = |extra: serde_json::Value| {
+            let mut v = serde_json::json!({"scheme": "https", "nodes": {"a:443": 1}});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Balancer::new(&serde_json::from_value(v).unwrap()).unwrap()
+        };
+        assert!(up(serde_json::json!({})).verify, "verified by default");
+        assert!(up(serde_json::json!({"tls": {"verify": true}})).verify);
+        assert!(!up(serde_json::json!({"tls": {"verify": false}})).verify);
+    }
     use crate::config::Snapshot;
     use serde_json::json;
 

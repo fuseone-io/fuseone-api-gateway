@@ -18,6 +18,39 @@ pub struct Snapshot {
     pub plugin_configs: Vec<PluginSet>,
     pub global_rules: Vec<PluginSet>,
     pub consumer_groups: Vec<PluginSet>,
+    pub ssls: Vec<Ssl>,
+}
+
+/// A TLS certificate (the APISIX `ssls` resource). Keys must be PEM: the
+/// APISIX Admin API never returns them, so certificates reach the gateway
+/// from a snapshot or a certificate directory.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Ssl {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub cert: Option<String>,
+    pub key: Option<String>,
+    pub certs: Vec<String>,
+    pub keys: Vec<String>,
+    pub snis: Vec<String>,
+    pub sni: Option<String>,
+    /// 1 enabled, 0 disabled. Defaults to enabled.
+    pub status: Option<i64>,
+    /// "server" (default) or "client" (upstream mTLS, not a listener cert).
+    #[serde(rename = "type")]
+    pub kind: Option<String>,
+    /// Client certificate verification (mTLS).
+    pub client: Option<Value>,
+    pub ssl_protocols: Vec<String>,
+}
+
+impl Ssl {
+    pub fn all_snis(&self) -> Vec<String> {
+        let mut out = self.snis.clone();
+        out.extend(self.sni.iter().cloned());
+        out
+    }
 }
 
 /// A named set of plugins: plugin configs, global rules and consumer groups
@@ -100,6 +133,15 @@ pub struct Upstream {
     pub pass_host: Option<String>,
     pub upstream_host: Option<String>,
     pub timeout: Option<Timeout>,
+    pub tls: Option<UpstreamTls>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UpstreamTls {
+    /// Verify the upstream certificate. APISIX defaults to false; this
+    /// gateway verifies unless it is explicitly false.
+    pub verify: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]

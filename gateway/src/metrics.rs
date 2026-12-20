@@ -12,6 +12,8 @@ pub struct Metrics {
     pub latency: HistogramVec,
     pub config_revision: IntGauge,
     pub config_reloads: IntCounterVec,
+    pub tls_handshakes: IntCounterVec,
+    pub tls_sni_misses: IntCounterVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -39,6 +41,19 @@ pub fn metrics() -> &'static Metrics {
             "fuseone_gw_config_reloads_total",
             "Configuration reload attempts, by result",
             &["result"]
+        )
+        .unwrap(),
+        tls_handshakes: register_int_counter_vec!(
+            "fuseone_gw_tls_handshakes_total",
+            "Completed TLS handshakes, by protocol version and key exchange group \
+             (X25519MLKEM768 is post-quantum)",
+            &["version", "group"]
+        )
+        .unwrap(),
+        tls_sni_misses: register_int_counter_vec!(
+            "fuseone_gw_tls_sni_misses_total",
+            "TLS handshakes refused because no certificate matches the SNI",
+            &["reason"]
         )
         .unwrap(),
     })

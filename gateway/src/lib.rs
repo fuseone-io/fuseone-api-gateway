@@ -8,3 +8,4 @@ pub mod plugins;
 pub mod provider;
 pub mod proxy;
 pub mod router;
+pub mod tls;

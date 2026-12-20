@@ -60,6 +60,8 @@ pub struct Ctx {
     node: Option<Node>,
     host: String,
     client_ip: String,
+    /// The downstream connection is TLS.
+    https: bool,
     started: Instant,
 }
 
@@ -100,6 +102,7 @@ impl ProxyHttp for Gateway {
             node: None,
             host: String::new(),
             client_ip: String::new(),
+            https: false,
             started: Instant::now(),
         }
     }
@@ -118,6 +121,7 @@ impl ProxyHttp for Gateway {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
+        ctx.https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         let host = normalize_host(host_header);
         let req = session.req_header();
         let method = req.method.as_str();
@@ -163,6 +167,8 @@ impl ProxyHttp for Gateway {
             }
         };
         let mut peer = HttpPeer::new(addr, balancer.tls, node.host.clone());
+        peer.options.verify_cert = balancer.verify;
+        peer.options.verify_hostname = balancer.verify;
         peer.options.connection_timeout = balancer.timeouts.connect;
         peer.options.write_timeout = balancer.timeouts.send;
         peer.options.read_timeout = balancer.timeouts.read;
@@ -219,7 +225,10 @@ impl ProxyHttp for Gateway {
         };
         up.insert_header("x-forwarded-for", xff)?;
         up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
-        up.insert_header("x-forwarded-proto", "http")?;
+        up.insert_header(
+            "x-forwarded-proto",
+            if ctx.https { "https" } else { "http" },
+        )?;
         if !ctx.host.is_empty() {
             up.insert_header("x-forwarded-host", ctx.host.as_str())?;
         }
