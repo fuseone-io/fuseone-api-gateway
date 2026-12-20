@@ -47,38 +47,18 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 
 ## Architecture
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                     FuseOne Platform                        │
-│                                                             │
-│  ┌──────────────┐    ┌──────────────┐   ┌────────────────┐  │
-│  │   Frontend   │    │   Backend    │   │ Developer      │  │
-│  │  (Next.js)   │──▶│    (Go)      │   │ Portal         │  │
-│  │  :3000       │    │    :8080     │   │ (Next.js):3001 │  │
-│  └──────────────┘    └──────┬───────┘   └────────────────┘  │
-│                             │ Admin API                     │
-│                      ┌──────▼───────┐                       │
-│                      │    APISIX    │                       │
-│                      │ :9080 (proxy)│                       │
-│                      │ :9180 (admin)│                       │
-│                      └──────┬───────┘                       │
-│                             │                               │
-│               ┌─────────────┴──────────┐                    │
-│         ┌─────▼─────┐          ┌───────▼──────┐             │
-│         │   etcd    │          │  PostgreSQL  │             │
-│         │  :2379    │          │    :5432     │             │
-│         └───────────┘          └──────────────┘             │
-└─────────────────────────────────────────────────────────────┘
-```
+<p align="center">
+  <img src="docs/assets/architecture.svg" alt="FuseOne API Gateway architecture: clients, data plane, upstreams and control plane" width="100%" />
+</p>
 
 **Component roles:**
 
-- **Backend (Go)** — REST API for the management console. Communicates with APISIX Admin API and PostgreSQL. Handles auth, RBAC, audit, tracing aggregation.
+- **Backend (Go)** — REST API for the management console and the developer portal. Configures the gateway through the APISIX Admin API, stores its own data in PostgreSQL, and receives traces and debug logs from the gateway. Handles auth, RBAC, audit and tracing aggregation.
 - **Frontend (Next.js)** — Management dashboard. All API resources, monitoring, traces, alerts, settings.
 - **Developer Portal (Next.js)** — Self-service portal for API consumers: subscription, API key generation, documentation.
-- **Custom APISIX** — Apache APISIX 3.21 with FuseOne Lua plugins pre-baked in: `http-callout`, `data-masking`, `threat-protection`, `api-composition`, `fuseone-timing`, and a patched `opentelemetry` plugin.
-- **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (PLAINTEXT, SASL_SSL, SCRAM) and NATS (Core, JetStream, TLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs.
-- **etcd** — State store for APISIX (routes, upstreams, plugins, consumers).
+- **Custom APISIX** — Apache APISIX 3.21 with FuseOne Lua plugins pre-baked in: `http-callout`, `data-masking`, `threat-protection`, `api-composition`, `fuseone-timing`, four GraphQL guards, and a patched `opentelemetry` plugin.
+- **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (PLAINTEXT, SASL_SSL, SCRAM) and NATS (Core, JetStream, TLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs, published through the API Gateway as Event APIs.
+- **etcd** — State store for APISIX (routes, upstreams, plugins, consumers). Only the gateway nodes connect to it; the backend changes configuration through the Admin API.
 - **PostgreSQL** — Auth, users, roles, audit log, dashboard settings.
 
 ---
@@ -146,12 +126,17 @@ Access the dashboard at **http://localhost:3000** and log in with the default ad
 
 ## Local Development
 
+Requirements: Go 1.24+, Node.js 22, pnpm 12 and Docker.
+
 ```bash
 # Backend only (requires infra running)
 make backend          # go run via air — hot reload on :8080
 
 # Frontend only
 make frontend         # pnpm dev — hot reload on :3000
+
+# Developer portal
+cd developer-portal && pnpm dev   # :3001
 
 # Run all tests
 cd backend && go test ./...
@@ -183,6 +168,7 @@ fuseone-api-gateway/
 │   └── apisix/
 │       ├── Dockerfile    # Custom APISIX image
 │       └── plugins/      # FuseOne Lua plugins
+├── docs/                 # Guides and diagrams (docs/assets)
 ├── charts/               # Helm charts
 │   ├── fuseone/          # Umbrella chart
 │   ├── apisix/           # APISIX sub-chart
@@ -233,6 +219,34 @@ The production values file (`charts/fuseone/values-production.yaml`) enables:
 
 ---
 
+## Security
+
+FuseOne is designed to run in separate network zones: the API Gateway and the Developer Portal are public, the Admin Console is reachable only by the platform team (VPN / SSO), and the gateway Admin API, etcd and databases have no ingress at all.
+
+<p align="center">
+  <img src="docs/assets/security-zones.svg" alt="Secure deployment model with public, restricted and private zones" width="100%" />
+</p>
+
+The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the exposure matrix, how to split the portal and console hosts, network policies and a hardening checklist.
+
+---
+
+## Upgrading
+
+### APISIX 3.15 → 3.21
+
+The gateway image is built on Apache APISIX **3.21.0**. When you upgrade an existing deployment:
+
+- **Back up etcd first.** Newly encrypted plugin fields use the `$ENC$v1$` format, and an older APISIX cannot read them after a rollback.
+- **`cas-auth`** requires `cookie.secret` (minimum 32 characters). Existing routes without it stop loading.
+- **`wolf-rbac`**: `header_prefix` moved from the Consumer to the Route / Service.
+- **Stricter defaults** can turn requests that pass today into 401/403: `jwt-auth` claim and algorithm checks, `hmac-auth` signs `date`, TLS verification on by default for `openid-connect`, `oas-validator`, `sls-logger` and `https` upstreams with `tls.verify`, and `authz-keycloak` requires every requested permission.
+- The gateway rejects HTTP header lines without a colon (400 from clients, 502 from upstreams).
+
+See [pull request #1](https://github.com/fuseone-io/fuseone-api-gateway/pull/1) and the [APISIX changelog](https://github.com/apache/apisix/blob/master/CHANGELOG.md) for details.
+
+---
+
 ## Custom Plugins
 
 FuseOne extends APISIX with the following custom Lua plugins:
@@ -244,7 +258,8 @@ FuseOne extends APISIX with the following custom Lua plugins:
 | `threat-protection` | access | WAF-style payload inspection |
 | `api-composition` | access | Fan-out multiple upstream calls and merge responses |
 | `fuseone-timing` | all phases | Per-phase timing collection for trace waterfall |
-| `opentelemetry` | log | Patched OTel plugin with FuseOne phase attributes |
+| `opentelemetry` | rewrite / log | Upstream APISIX 3.21 plugin plus FuseOne phase and per-plugin timing attributes |
+| `graphql-*` | access | GraphQL guards, see [GraphQL Gateway](#graphql-gateway) |
 
 Custom plugins are baked into `devopsfuseone/apisix` — no ConfigMap mounts required.
 
@@ -315,6 +330,18 @@ Prometheus metrics are exposed by APISIX at `:9091/apisix/prometheus/metrics`. C
 
 ---
 
+## Documentation
+
+| Guide | Description |
+|---|---|
+| [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) | Network zones, exposure matrix and hardening checklist |
+| [Custom Plugins](docs/CUSTOM-PLUGINS.md) | Plugin strategy, development and packaging |
+| [Troubleshooting Architecture](docs/TROUBLESHOOTING-ARCHITECTURE.md) | Design of debug capture and request tracing |
+| [Sharding and Multi-tenancy](docs/SHARDING-AND-MULTI-TENANCY.md) | Design study: regional deployments and multi-tenant isolation |
+| [Roadmap](docs/ROADMAP.md) | Planned features |
+
+---
+
 ## CI/CD
 
 GitHub Actions workflows:
@@ -323,6 +350,8 @@ GitHub Actions workflows:
 |---|---|---|
 | `build-images.yml` | push to `main`, tags, PRs | Build & push 5 Docker images + Helm lint |
 | `helm-release.yml` | version tags (`v*`) | Package and upload Helm charts to GitHub Release |
+
+The frontend and developer-portal images pin pnpm (`12.30.1`) and declare dependency build scripts in `pnpm-workspace.yaml`, so new pnpm releases cannot break the build unannounced.
 
 Required GitHub secrets:
 
