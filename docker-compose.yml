@@ -30,7 +30,8 @@ services:
       - ./custom-plugins:/opt/custom-plugins:ro
       - ./custom-plugins/apisix/plugins/opentelemetry.lua:/usr/local/apisix/apisix/plugins/opentelemetry.lua:ro
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:9080"]
+      # the image has no curl: the proxy port accepting connections is enough
+      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/9080"]
       interval: 10s
       timeout: 5s
       retries: 5
