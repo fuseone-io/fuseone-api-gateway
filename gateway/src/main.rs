@@ -70,6 +70,12 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_WORK_STEALING", default_value_t = false, action = clap::ArgAction::Set)]
     work_stealing: bool,
 
+    /// Proxies (addresses or CIDRs, comma-separated) whose X-Forwarded-Proto
+    /// is believed, e.g. a TLS-terminating load balancer. As APISIX's
+    /// `apisix.trusted_addresses`; by default no client is trusted.
+    #[arg(long, env = "FUSEONE_GW_TRUSTED_ADDRESSES", value_delimiter = ',')]
+    trusted_addresses: Vec<String>,
+
     /// Worker threads (default: number of CPUs).
     #[arg(long, env = "FUSEONE_GW_THREADS")]
     threads: Option<usize>,
@@ -118,6 +124,15 @@ fn main() {
         }
     };
 
+    if !args.trusted_addresses.is_empty() {
+        match fuseone_gw::ipmatch::IpMatcher::new(&args.trusted_addresses) {
+            Ok(m) => {
+                let _ = fuseone_gw::plugins::redirect::TRUSTED_ADDRESSES.set(m);
+            }
+            Err(e) => fail(&format!("--trusted-addresses: {e}")),
+        }
+    }
+
     let pid = std::process::id();
     let conf = ServerConf {
         threads: args
@@ -140,6 +155,9 @@ fn main() {
     );
     proxy.add_tcp(&args.listen);
     if let Some(addr) = &args.listen_tls {
+        if let Some(port) = addr.rsplit(':').next().and_then(|p| p.parse().ok()) {
+            let _ = fuseone_gw::plugins::redirect::HTTPS_PORT.set(port);
+        }
         let resolver = CertResolver {
             store: store.clone(),
             fallback_sni: args.tls_fallback_sni.as_deref().map(normalize_sni),

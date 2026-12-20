@@ -727,3 +727,149 @@ fn upstream_tls_uses_post_quantum_key_exchange() {
         .unwrap();
     assert_eq!(resp.status(), 502, "self-signed backend rejected");
 }
+
+fn wave1_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "cors-auth", "uri": "/cors/*", "upstream": up,
+             "plugins": {"cors": {"allow_origins": "https://app.test"}, "key-auth": {}}},
+            {"id": "real-ip", "uri": "/office/*", "upstream": up,
+             "plugins": {"real-ip": {"source": "http_x_forwarded_for", "trusted_addresses": ["127.0.0.0/8"]},
+                         "ip-restriction": {"whitelist": ["203.0.113.0/24"]}}},
+            {"id": "rid", "uri": "/rid", "upstream": up, "plugins": {"request-id": {}}},
+            {"id": "beta", "uri": "/feature", "priority": 1, "upstream": up,
+             "vars": [["http_x_beta", "==", "1"]],
+             "plugins": {"proxy-rewrite": {"headers": {"set": {"x-variant": "beta"}}}}},
+            {"id": "stable", "uri": "/feature", "upstream": up},
+            {"id": "lua", "uri": "/lua", "upstream": up, "filter_func": "function() return true end"},
+            {"id": "to-https", "uri": "/insecure", "upstream": up, "plugins": {"redirect": {"http_to_https": true}}},
+            {"id": "mock", "uri": "/mock", "upstream": up,
+             "plugins": {"mocking": {"response_example": "{\"id\":\"$arg_id\"}", "response_status": 201}}}
+        ],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+#[test]
+fn plugin_replies_carry_response_headers_like_cors() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = client();
+    // key-auth rejects, but the browser still gets the CORS headers
+    let r = c
+        .get(format!("{}/cors/x", gw.base))
+        .header("origin", "https://app.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.test"
+    );
+    assert_eq!(r.headers()["vary"], "Origin");
+    // preflight is answered before auth
+    let r = c
+        .request(reqwest::Method::OPTIONS, format!("{}/cors/x", gw.base))
+        .header("origin", "https://app.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.test"
+    );
+    // proxied responses too
+    let r = c
+        .get(format!("{}/cors/x", gw.base))
+        .header("origin", "https://app.test")
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.test"
+    );
+}
+
+#[test]
+fn real_ip_feeds_restrictions_and_the_upstream() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = client();
+    let r = c
+        .get(format!("{}/office/x", gw.base))
+        .header("x-forwarded-for", "198.51.100.1, 203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(
+        echo["headers"]["x-forwarded-for"],
+        "198.51.100.1, 203.0.113.9, 203.0.113.9"
+    );
+    let r = c
+        .get(format!("{}/office/x", gw.base))
+        .header("x-forwarded-for", "198.51.100.1")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"message\":\"Your IP address is not allowed\"}\n"
+    );
+}
+
+#[test]
+fn request_id_reaches_upstream_and_response() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let r = client().get(format!("{}/rid", gw.base)).send().unwrap();
+    let id = r.headers()["x-request-id"].to_str().unwrap().to_string();
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-request-id"], id.as_str());
+    assert_eq!(id.len(), 36);
+}
+
+#[test]
+fn route_vars_choose_the_route_and_filter_func_fails_closed() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = client();
+    let beta: Value = c
+        .get(format!("{}/feature", gw.base))
+        .header("x-beta", "1")
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(beta["headers"]["x-variant"], "beta");
+    let stable: Value = c
+        .get(format!("{}/feature", gw.base))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(stable["headers"]["x-variant"], Value::Null);
+    assert_eq!(
+        c.get(format!("{}/lua", gw.base)).send().unwrap().status(),
+        503
+    );
+}
+
+#[test]
+fn redirect_and_mocking_answer_without_the_upstream() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = c
+        .get(format!("{}/insecure?a=1", gw.base))
+        .header("host", "shop.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 301);
+    assert_eq!(r.headers()["location"], "https://shop.test/insecure?a=1");
+    let r = c.get(format!("{}/mock?id=9", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.text().unwrap(), "{\"id\":\"9\"}");
+}

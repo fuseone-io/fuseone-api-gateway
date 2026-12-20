@@ -94,17 +94,32 @@ impl Router {
         router
     }
 
-    /// Returns the index of the matching route.
-    pub fn find(&self, host: &str, path: &str, method: &str) -> Option<usize> {
-        if let Some(entries) = self.exact.get(path) {
-            if let Some(e) = entries.iter().find(|e| e.matches(host, method)) {
-                return Some(e.index);
-            }
+    /// Like [`Router::find`], skipping candidates `accept` refuses (routes
+    /// whose `vars` or `remote_addrs` do not match).
+    pub fn find_where(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        accept: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let ok = |e: &Entry| e.matches(host, method) && accept(e.index);
+        if let Some(e) = self
+            .exact
+            .get(path)
+            .and_then(|es| es.iter().find(|e| ok(e)))
+        {
+            return Some(e.index);
         }
         self.prefixes
             .iter()
-            .find(|(prefix, e)| path.starts_with(prefix.as_str()) && e.matches(host, method))
+            .find(|(prefix, e)| path.starts_with(prefix.as_str()) && ok(e))
             .map(|(_, e)| e.index)
+    }
+
+    /// Returns the index of the matching route.
+    pub fn find(&self, host: &str, path: &str, method: &str) -> Option<usize> {
+        self.find_where(host, path, method, |_| true)
     }
 }
 
@@ -140,6 +155,19 @@ mod tests {
             methods: methods.iter().map(|s| s.to_string()).collect(),
             priority,
         }
+    }
+
+    #[test]
+    fn rejected_candidates_fall_through_to_the_next() {
+        let r = Router::new(&[
+            spec(0, &["/a"], &[], &[], 10),
+            spec(1, &["/a"], &[], &[], 0),
+            spec(2, &["/*"], &[], &[], 0),
+        ]);
+        assert_eq!(r.find_where("h", "/a", "GET", |_| true), Some(0));
+        assert_eq!(r.find_where("h", "/a", "GET", |i| i != 0), Some(1));
+        assert_eq!(r.find_where("h", "/a", "GET", |i| i == 2), Some(2));
+        assert_eq!(r.find_where("h", "/a", "GET", |_| false), None);
     }
 
     #[test]

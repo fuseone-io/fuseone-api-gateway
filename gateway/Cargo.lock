@@ -628,6 +628,7 @@ dependencies = [
  "pingora",
  "pingora-prometheus",
  "prometheus",
+ "rand 0.8.8",
  "regex",
  "reqwest",
  "serde",

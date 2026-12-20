@@ -52,7 +52,16 @@ Same order as APISIX 3.21:
 
 A route, global rule or consumer whose plugins cannot be built (unknown plugin, invalid
 configuration, missing plugin config or consumer group) answers 503 instead of running
-without them.
+without them. Within a phase, plugins run by APISIX priority.
+
+Routes are chosen like APISIX: among the routes that match host, path and method, the
+first whose `vars` (lua-resty-expr) and `remote_addrs` accept the request wins; the
+others fall through. A route with an invalid condition, or with `filter_func` (Lua),
+answers 503 rather than serving everyone.
+
+Rate-limit state (limit-count, limit-req, limit-conn) is keyed by the plugin's owner and
+configuration: it survives unrelated configuration changes, a service's limit is shared
+by all its routes, and expired windows and buckets are forgotten.
 
 ## Plugins
 
@@ -63,12 +72,23 @@ without them.
 | jwt-auth | ✅ | header/query/cookie; HS*, RS*, PS*, ES256/384, EdDSA; claims_to_verify, grace period |
 | consumer-restriction | ✅ | consumer_name, consumer_group_id, route_id, service_id; allowed_by_methods |
 | limit-count | ✅ | local policy; keys remote_addr and consumer_name |
+| limit-req | ✅ | local policy; leaky bucket, delay or reject, `var` and `var_combination` keys |
+| limit-conn | ✅ | local policy; single form and rules, delay or reject, allow_degradation |
 | proxy-rewrite | ✅ | uri, regex_uri, host, method, headers |
+| real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin |
+| request-id | ✅ | uuid, uuidv7, nanoid, ksuid, range_id; header to upstream and client |
+| cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
+| ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist, CIDR, IPv6, rejected_code/msg |
+| uri-blocker | ✅ | block_rules (Rust regex), case_insensitive, rejected_code/msg |
+| redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
+| mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
+| fault-injection | ✅ | abort and delay, percentage, vars |
 | prometheus, opentelemetry, zipkin, http-logger, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
-status, error bodies and auth headers: 45/45 identical.
+status, bodies and the headers that matter (auth, location, CORS, content type,
+request id): 99/99 identical.
 
 ## Deliberate differences from APISIX
 
@@ -81,6 +101,19 @@ status, error bodies and auth headers: 45/45 identical.
 - TLS: client certificate verification (`ssls[].client`, mTLS) is not supported yet;
   certificates that require it are not served rather than served without it.
   `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
+- Plugin answers in JSON (`{"message": ...}`, `{"error_msg": ...}`) are labeled
+  `application/json`; APISIX labels them `text/plain`. nginx also appends
+  `; charset=utf-8` to text types, including the upstream's; fuseone-gw passes the
+  upstream's content type unchanged.
+- mocking sends `x-mock-by: fuseone-gw/<version>` instead of `APISIX/<version>`.
+- Regexes (proxy-rewrite, redirect, uri-blocker, cors, `vars` `~~`/`~*`) use Rust's
+  `regex` engine: linear time, no lookaround or backreferences. A pattern it cannot
+  compile makes the route answer 503.
+- `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
+  `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
+  redirect `http_to_https` loops.
+- Not supported: route `filter_func`, cors `allow_origins_by_metadata`, mocking XML
+  schemas, Redis policies of the limit plugins (all fail closed with 503).
 - Not yet: the consumer `credentials` resource (the dashboard stores credentials on the
   consumer), jwt-auth ES512, `store_in_ctx`, limit-count Redis policies.
 

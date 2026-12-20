@@ -10,8 +10,17 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Conditions on the request beyond host, URI and method.
+#[derive(Debug, Default)]
+pub struct RouteMatch {
+    pub vars: Option<crate::expr::Expr>,
+    pub remote_addrs: Option<crate::ipmatch::IpMatcher>,
+}
+
 pub struct CompiledRoute {
     pub id: String,
+    /// `vars` and `remote_addrs`; candidates that fail them are skipped.
+    pub matcher: RouteMatch,
     pub service_id: Option<String>,
     /// Route, plugin config and service plugins merged, by descending priority.
     pub plugins: Vec<Box<dyn Plugin>>,
@@ -20,6 +29,29 @@ pub struct CompiledRoute {
     /// router and answers 503, so its traffic never falls through to a
     /// broader route that lacks its plugins.
     pub error: Option<String>,
+}
+
+impl CompiledRoute {
+    /// Whether the request meets the route's `vars` and `remote_addrs`.
+    pub fn accepts(
+        &self,
+        req: &crate::plugins::RequestInfo,
+        ctx: &crate::plugins::PluginCtx,
+    ) -> bool {
+        // A route that cannot be served safely keeps its traffic (and answers 503).
+        if self.error.is_some() {
+            return true;
+        }
+        if let Some(m) = &self.matcher.remote_addrs {
+            if !m.matches(ctx.client_ip(req)) {
+                return false;
+            }
+        }
+        match &self.matcher.vars {
+            Some(e) => e.eval(&|name| crate::vars::get(name, req, ctx).map(|v| v.into_owned())),
+            None => true,
+        }
+    }
 }
 
 pub struct Compiled {
@@ -44,10 +76,12 @@ fn disabled(conf: &Value) -> bool {
         == Some(true)
 }
 
-/// Builds the plugins of `set`, sorted by descending priority. Problems are
-/// appended to `errors`.
+/// Builds the plugins of `set`, sorted by descending priority. `owner` names
+/// the object each plugin comes from (`route:1`, `service:s`...), which keys
+/// its state. Problems are appended to `errors`.
 fn build_chain(
     set: &Map<String, Value>,
+    owner: impl Fn(&str) -> String,
     skip: impl Fn(&str) -> bool,
     errors: &mut Vec<String>,
 ) -> Vec<Box<dyn Plugin>> {
@@ -56,7 +90,7 @@ fn build_chain(
         if skip(name) || disabled(conf) {
             continue;
         }
-        match plugins::build(name, conf) {
+        match plugins::build(name, conf, &owner(name)) {
             Ok(Some(p)) => chain.push(p),
             Ok(None) => {}
             Err(BuildError::Unsupported(what)) => {
@@ -74,6 +108,7 @@ fn by_id(sets: &[PluginSet]) -> HashMap<&str, &PluginSet> {
 }
 
 pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
+    plugins::state::prune();
     let mut warnings = Vec::new();
     let upstreams: HashMap<&str, &Upstream> = s
         .upstreams
@@ -119,7 +154,20 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         for (k, v) in &r.plugins {
             merged.insert(k.clone(), v.clone());
         }
-        let chain = build_chain(&merged, |_| false, &mut errors);
+        let pc = r
+            .plugin_config_id
+            .as_deref()
+            .and_then(|id| plugin_configs.get(id));
+        let owner = |name: &str| {
+            if r.plugins.contains_key(name) {
+                format!("route:{}", r.id)
+            } else if let Some(pc) = pc.filter(|pc| pc.plugins.contains_key(name)) {
+                format!("plugin_config:{}", pc.id)
+            } else {
+                format!("service:{}", r.service_id.as_deref().unwrap_or_default())
+            }
+        };
+        let chain = build_chain(&merged, owner, |_| false, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
         let upstream = r
@@ -150,6 +198,24 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             }
         };
 
+        let mut matcher = RouteMatch::default();
+        if r.filter_func.is_some() {
+            errors.push("filter_func (Lua) is not supported".into());
+        }
+        if let Some(v) = &r.vars {
+            match crate::expr::Expr::compile(v) {
+                Ok(e) => matcher.vars = Some(e),
+                Err(e) => errors.push(format!("vars: {e}")),
+            }
+        }
+        let addrs: Vec<&String> = r.remote_addr.iter().chain(&r.remote_addrs).collect();
+        if !addrs.is_empty() {
+            match crate::ipmatch::IpMatcher::new(&addrs) {
+                Ok(m) => matcher.remote_addrs = Some(m),
+                Err(e) => errors.push(format!("remote_addrs: {e}")),
+            }
+        }
+
         let error = (!errors.is_empty()).then(|| errors.join("; "));
         if let Some(e) = &error {
             warnings.push(format!("route {}: {e}", r.id));
@@ -168,6 +234,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         });
         routes.push(CompiledRoute {
             id: r.id.clone(),
+            matcher,
             service_id: r.service_id.clone(),
             plugins: chain,
             balancer,
@@ -180,7 +247,8 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let mut global_errors = Vec::new();
     for rule in &s.global_rules {
         let mut errors = Vec::new();
-        global.extend(build_chain(&rule.plugins, |_| false, &mut errors));
+        let owner = |_: &str| format!("global_rule:{}", rule.id);
+        global.extend(build_chain(&rule.plugins, owner, |_| false, &mut errors));
         global_errors.extend(
             errors
                 .into_iter()
@@ -223,7 +291,11 @@ fn compile_consumers(s: &Snapshot, warnings: &mut Vec<String>) -> Consumers {
         for (k, v) in &c.plugins {
             merged.insert(k.clone(), v.clone());
         }
-        let plugins = build_chain(&merged, is_auth, &mut errors);
+        let owner = |name: &str| match c.group_id.as_deref() {
+            Some(g) if !c.plugins.contains_key(name) => format!("consumer_group:{g}"),
+            _ => format!("consumer:{}", c.username),
+        };
+        let plugins = build_chain(&merged, owner, is_auth, &mut errors);
         let error = (!errors.is_empty()).then(|| errors.join("; "));
         if let Some(e) = &error {
             warnings.push(format!("consumer {}: {e}", c.username));
@@ -256,6 +328,125 @@ mod tests {
 
     fn route<'a>(c: &'a Compiled, path: &str) -> &'a CompiledRoute {
         &c.routes[c.router.find("h", path, "GET").expect("route")]
+    }
+
+    /// Runs one GET for `path` through the route's plugins; returns the status
+    /// a plugin answered, or 0 when the request would be proxied.
+    fn hit(c: &Compiled, path: &str) -> u16 {
+        use crate::plugins::{testutil::Req, PluginCtx};
+        let r = route(c, path);
+        let mut req = Req::get(path);
+        req.route_id = r.id.clone();
+        req.service_id = r.service_id.clone();
+        let mut ctx = PluginCtx::default();
+        match crate::pipeline::run(c, r, &req.info(), &mut ctx) {
+            Ok(()) => 0,
+            Err(reply) => reply.status,
+        }
+    }
+
+    fn limited(extra_route: Option<Value>, count: u64) -> Snapshot {
+        let mut routes = vec![json!({"id": "lim", "uri": "/lim", "upstream_id": "u",
+            "plugins": {"limit-count": {"count": count, "time_window": 60, "rejected_code": 429}}})];
+        routes.extend(extra_route);
+        snapshot(json!({"routes": routes, "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]}))
+    }
+
+    /// The id of the route serving `req`.
+    fn served(c: &Compiled, req: &crate::plugins::testutil::Req) -> Option<String> {
+        let ctx = crate::plugins::PluginCtx::default();
+        let info = req.info();
+        c.router
+            .find_where("h", &req.path, &req.method, |i| {
+                c.routes[i].accepts(&info, &ctx)
+            })
+            .map(|i| c.routes[i].id.clone())
+    }
+
+    #[test]
+    fn route_vars_and_remote_addrs_select_routes() {
+        use crate::plugins::testutil::Req;
+        let c = compile(
+            &snapshot(json!({
+                "routes": [
+                    {"id": "beta", "uri": "/a", "priority": 10, "upstream_id": "u",
+                     "vars": [["http_x_beta", "==", "1"]]},
+                    {"id": "office", "uri": "/a", "priority": 5, "upstream_id": "u",
+                     "remote_addrs": ["10.0.0.0/8", "192.168.1.1"]},
+                    {"id": "single", "uri": "/a", "priority": 4, "upstream_id": "u",
+                     "remote_addr": "172.16.0.0/12"},
+                    {"id": "all", "uri": "/a", "upstream_id": "u"}
+                ],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        let from = |ip: &str| Req::get("/a").with_ip(ip);
+        assert_eq!(
+            served(&c, &from("8.8.8.8").header("x-beta", "1")).as_deref(),
+            Some("beta")
+        );
+        assert_eq!(served(&c, &from("10.1.2.3")).as_deref(), Some("office"));
+        assert_eq!(served(&c, &from("192.168.1.1")).as_deref(), Some("office"));
+        assert_eq!(served(&c, &from("172.16.5.5")).as_deref(), Some("single"));
+        assert_eq!(served(&c, &from("8.8.8.8")).as_deref(), Some("all"));
+    }
+
+    #[test]
+    fn unsupported_route_conditions_fail_closed() {
+        let c = compile(
+            &snapshot(json!({
+                "routes": [
+                    {"id": "f", "uri": "/f", "upstream_id": "u", "filter_func": "function(vars) return false end"},
+                    {"id": "v", "uri": "/v", "upstream_id": "u", "vars": [["arg_a", "=~", "x"]]},
+                    {"id": "r", "uri": "/r", "upstream_id": "u", "remote_addrs": ["nope"]}
+                ],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        for path in ["/f", "/v", "/r"] {
+            let r = route(&c, path);
+            assert!(r.error.is_some(), "{path}");
+            // still served by this route (503), never by a broader one
+            assert!(r.accepts(
+                &crate::plugins::testutil::Req::get(path).info(),
+                &Default::default()
+            ));
+        }
+    }
+
+    #[test]
+    fn rate_limit_counters_survive_unrelated_changes() {
+        let rev1 = compile(&limited(None, 1), 1);
+        assert_eq!(hit(&rev1, "/lim"), 0);
+        // another route is added: same counter, still exhausted
+        let other = json!({"id": "other", "uri": "/other", "upstream_id": "u"});
+        let rev2 = compile(&limited(Some(other), 1), 2);
+        assert_eq!(hit(&rev2, "/lim"), 429);
+        drop(rev1);
+        // the plugin's own configuration changes: a fresh counter
+        let rev3 = compile(&limited(None, 2), 3);
+        assert_eq!(hit(&rev3, "/lim"), 0);
+    }
+
+    #[test]
+    fn service_rate_limit_is_shared_by_its_routes() {
+        let c = compile(
+            &snapshot(json!({
+                "routes": [
+                    {"id": "1", "uri": "/a", "service_id": "s"},
+                    {"id": "2", "uri": "/b", "service_id": "s"}
+                ],
+                "services": [{"id": "s", "upstream_id": "u",
+                    "plugins": {"limit-count": {"count": 1, "time_window": 60, "rejected_code": 429}}}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        assert_eq!(hit(&c, "/a"), 0);
+        assert_eq!(hit(&c, "/b"), 429);
     }
 
     #[test]

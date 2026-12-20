@@ -32,6 +32,18 @@ plugins:
   - limit-count
   - proxy-rewrite
   - prometheus
+  - cors
+  - real-ip
+  - request-id
+  - ip-restriction
+  - ua-restriction
+  - referer-restriction
+  - uri-blocker
+  - limit-req
+  - limit-conn
+  - mocking
+  - redirect
+  - fault-injection
 plugin_attr:
   prometheus:
     export_addr:

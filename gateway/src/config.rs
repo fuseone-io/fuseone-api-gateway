@@ -85,6 +85,12 @@ pub struct Route {
     pub plugin_config_id: Option<String>,
     /// 1 enabled, 0 disabled (APISIX semantics). Defaults to enabled.
     pub status: Option<i64>,
+    /// Expressions the request must meet (lua-resty-expr).
+    pub vars: Option<Value>,
+    pub remote_addr: Option<String>,
+    pub remote_addrs: Vec<String>,
+    /// A Lua function: not supported, the route fails closed.
+    pub filter_func: Option<String>,
 }
 
 impl Route {

@@ -22,7 +22,7 @@ mkdir -p .bin && cp ../target/release/fuseone-gw .bin/
 
 docker compose up -d --build
 ./setup.sh          # routes, upstream, consumer
-./conformance.py    # same request -> same status, error body and auth headers on both
+./conformance.py    # same request -> same status, body and relevant headers on both
 ./propagation.sh    # Admin API write -> route served
 ./run.sh 20s 64     # load: plain, key-auth, key-auth + limit-count + proxy-rewrite
 ./matrix.sh 2 20s 64  # allocator x work-stealing (needs .bin/fuseone-gw-{glibc,jemalloc,mimalloc})
@@ -101,7 +101,7 @@ very heavy long-lived connections can load threads unevenly, as with nginx worke
 
 Conformance: 12/12 checks identical (404, 401 missing/wrong key, 200 header/query key,
 limit-count 200/200/429, regex rewrite, POST). Since wave 1 started, `conformance.py`
-covers 45 cases (see the gateway README for the current count).
+covers 99 cases (see the gateway README for the current count).
 
 64 connections, 20s:
 

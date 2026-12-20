@@ -8,7 +8,22 @@ Usage: ./conformance.py [--apisix URL] [--gw URL] [--admin URL]
 import argparse, base64, hashlib, hmac, json, re, sys, time, urllib.error, urllib.request
 
 ADMIN_KEY = "bench-admin-key-0123456789abcdef"
-COMPARED_HEADERS = ["www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining"]
+COMPARED_HEADERS = [
+    "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining", "content-type", "location",
+    "vary", "access-control-allow-origin", "access-control-allow-methods",
+    "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
+    "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
+]
+# Random values: only their presence is compared.
+PRESENT_HEADERS = ["x-request-id"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def b64url(data: bytes) -> str:
@@ -31,7 +46,7 @@ def http(method, url, headers=None, body=None):
     req = urllib.request.Request(url, method=method, headers=headers or {},
                                  data=body.encode() if body else None)
     try:
-        with urllib.request.urlopen(req, timeout=5) as r:
+        with OPENER.open(req, timeout=5) as r:
             return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()
     except urllib.error.HTTPError as e:
         return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode()
@@ -76,8 +91,68 @@ def setup(base):
         "conf-group": {"uri": "/conf/group", "plugins": {"key-auth": {}}},
         "conf-pc": {"uri": "/conf/pc", "plugin_config_id": "conf-pc"},
     }
+    routes.update(wave1_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
+
+
+def wave1_routes():
+    cors_list = {"allow_origins": "https://a.test,https://b.test", "allow_methods": "GET,POST",
+                 "allow_headers": "x-a", "expose_headers": "x-b", "max_age": 60,
+                 "allow_credential": True, "timing_allow_origins": "https://a.test"}
+    return {
+        "w1-cors": {"uri": "/conf/w1/cors", "plugins": {"cors": {}}},
+        "w1-cors-list": {"uri": "/conf/w1/cors-list", "plugins": {"cors": cors_list}},
+        "w1-cors-regex": {"uri": "/conf/w1/cors-regex", "plugins": {"cors": {
+            "allow_origins_by_regex": [".*\\.example\\.com$"]}}},
+        "w1-cors-echo": {"uri": "/conf/w1/cors-echo", "plugins": {"cors": {
+            "allow_origins": "**", "allow_methods": "**", "allow_headers": "**"}}},
+        "w1-cors-auth": {"uri": "/conf/w1/cors-auth", "plugins": {
+            "cors": {"allow_origins": "https://a.test"}, "key-auth": {}}},
+        "w1-ip-white": {"uri": "/conf/w1/ip-white", "plugins": {
+            "real-ip": {"source": "http_x_real_ip"},
+            "ip-restriction": {"whitelist": ["203.0.113.0/24"]}}},
+        "w1-ip-black": {"uri": "/conf/w1/ip-black", "plugins": {"ip-restriction": {
+            "blacklist": ["0.0.0.0/0"], "message": "not you", "response_code": 404}}},
+        "w1-ua-deny": {"uri": "/conf/w1/ua-deny", "plugins": {"ua-restriction": {
+            "denylist": ["bad-bot", "^curl/"]}}},
+        "w1-ua-allow": {"uri": "/conf/w1/ua-allow", "plugins": {"ua-restriction": {
+            "allowlist": ["^Mozilla/"], "message": "browsers only"}}},
+        "w1-referer": {"uri": "/conf/w1/referer", "plugins": {"referer-restriction": {
+            "whitelist": ["good.test", "*.good.test"]}}},
+        "w1-referer-bypass": {"uri": "/conf/w1/referer-bypass", "plugins": {"referer-restriction": {
+            "blacklist": ["evil.test"], "bypass_missing": True, "message": "no evil"}}},
+        "w1-blocker": {"uri": "/conf/w1/blk/*", "plugins": {"uri-blocker": {
+            "block_rules": ["\\.php$", "/admin"], "case_insensitive": True}}},
+        "w1-blocker-msg": {"uri": "/conf/w1/blkmsg/*", "plugins": {"uri-blocker": {
+            "block_rules": ["secret"], "rejected_code": 410, "rejected_msg": "gone"}}},
+        "w1-limit-req": {"uri": "/conf/w1/limit-req", "plugins": {"limit-req": {
+            "rate": 0.1, "burst": 0, "key": "remote_addr", "nodelay": True, "rejected_code": 429}}},
+        "w1-limit-req-msg": {"uri": "/conf/w1/limit-req-msg", "plugins": {"limit-req": {
+            "rate": 0.1, "burst": 0, "key": "http_x_user", "rejected_msg": "slow"}}},
+        "w1-limit-conn": {"uri": "/conf/w1/limit-conn", "plugins": {"limit-conn": {
+            "conn": 1, "burst": 0, "default_conn_delay": 0.1, "key": "remote_addr"}}},
+        "w1-request-id": {"uri": "/conf/w1/request-id", "plugins": {"request-id": {}}},
+        "w1-mock": {"uri": "/conf/w1/mock", "plugins": {"mocking": {
+            "response_example": "id=$arg_id", "response_status": 201, "content_type": "text/plain",
+            "with_mock_header": False, "response_headers": {"x-mocked": "$arg_id"}}}},
+        "w1-redirect": {"uri": "/conf/w1/redirect", "plugins": {"redirect": {
+            "uri": "/new/$arg_to", "ret_code": 301, "append_query_string": True}}},
+        "w1-redirect-re": {"uri": "/conf/w1/redirect-re/*", "plugins": {"redirect": {
+            "regex_uri": ["^/conf/w1/redirect-re/(.*)", "/moved/$1"]}}},
+        "w1-https": {"uri": "/conf/w1/https", "plugins": {"redirect": {"http_to_https": True}}},
+        "w1-fault": {"uri": "/conf/w1/fault", "plugins": {"fault-injection": {"abort": {
+            "http_status": 418, "body": "nope $arg_x", "headers": {"x-fault": "yes"}}}}},
+        "w1-fault-bare": {"uri": "/conf/w1/fault-bare", "plugins": {"fault-injection": {"abort": {
+            "http_status": 503}}}},
+        "w1-fault-vars": {"uri": "/conf/w1/fault-vars", "plugins": {"fault-injection": {"abort": {
+            "http_status": 403, "vars": [[["arg_name", "==", "jack"]]]}}}},
+        "w1-vars-beta": {"uri": "/conf/w1/vars", "priority": 1, "vars": [["http_x_beta", "==", "1"]],
+            "plugins": {"mocking": {"response_example": "beta", "response_status": 202,
+                                    "content_type": "text/plain", "with_mock_header": False}}},
+        "w1-vars-stable": {"uri": "/conf/w1/vars"},
+        "w1-remote": {"uri": "/conf/w1/remote", "remote_addrs": ["10.255.255.1"]},
+    }
 
 
 def cases():
@@ -134,18 +209,90 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
+    ] + wave1_cases()
+
+
+def wave1_cases():
+    a, b, evil = {"Origin": "https://a.test"}, {"Origin": "https://b.test"}, {"Origin": "https://evil.test"}
+    return [
+        ("cors default", "GET", "/conf/w1/cors", a),
+        ("cors default no origin", "GET", "/conf/w1/cors", {}),
+        ("cors preflight", "OPTIONS", "/conf/w1/cors", a),
+        ("cors listed", "GET", "/conf/w1/cors-list", b),
+        ("cors listed timing", "GET", "/conf/w1/cors-list", a),
+        ("cors not listed", "GET", "/conf/w1/cors-list", evil),
+        ("cors listed preflight", "OPTIONS", "/conf/w1/cors-list", b),
+        ("cors regex match", "GET", "/conf/w1/cors-regex", {"Origin": "https://api.example.com"}),
+        ("cors regex miss", "GET", "/conf/w1/cors-regex", evil),
+        ("cors echo", "GET", "/conf/w1/cors-echo", {**a, "Access-Control-Request-Headers": "x-y"}),
+        ("cors on auth failure", "GET", "/conf/w1/cors-auth", a),
+        ("real-ip allowed", "GET", "/conf/w1/ip-white", {"X-Real-IP": "203.0.113.5"}),
+        ("real-ip denied", "GET", "/conf/w1/ip-white", {"X-Real-IP": "198.51.100.5"}),
+        ("real-ip bad header", "GET", "/conf/w1/ip-white", {"X-Real-IP": "nope"}),
+        ("ip blacklist", "GET", "/conf/w1/ip-black", {}),
+        ("ua denied", "GET", "/conf/w1/ua-deny", {"User-Agent": "bad-bot/1"}),
+        ("ua denied regex", "GET", "/conf/w1/ua-deny", {"User-Agent": "curl/8.0"}),
+        ("ua allowed", "GET", "/conf/w1/ua-deny", {"User-Agent": "Mozilla/5.0"}),
+        ("ua allowlist miss", "GET", "/conf/w1/ua-allow", {"User-Agent": "curl/8.0"}),
+        ("ua allowlist hit", "GET", "/conf/w1/ua-allow", {"User-Agent": "Mozilla/5.0"}),
+        ("referer allowed", "GET", "/conf/w1/referer", {"Referer": "https://good.test/x"}),
+        ("referer wildcard", "GET", "/conf/w1/referer", {"Referer": "https://a.good.test/"}),
+        ("referer denied", "GET", "/conf/w1/referer", {"Referer": "https://evil.test/"}),
+        ("referer missing", "GET", "/conf/w1/referer", {}),
+        ("referer malformed", "GET", "/conf/w1/referer", {"Referer": "garbage"}),
+        ("referer bypass missing", "GET", "/conf/w1/referer-bypass", {}),
+        ("referer blacklisted", "GET", "/conf/w1/referer-bypass", {"Referer": "http://evil.test"}),
+        ("uri blocked", "GET", "/conf/w1/blk/x.php", {}),
+        ("uri blocked case", "GET", "/conf/w1/blk/ADMIN/x", {}),
+        ("uri blocked query", "GET", "/conf/w1/blk/x?f=a.php", {}),
+        ("uri allowed", "GET", "/conf/w1/blk/x.html", {}),
+        ("uri blocked message", "GET", "/conf/w1/blkmsg/secret", {}),
+        ("limit-req #1", "GET", "/conf/w1/limit-req", {}),
+        ("limit-req #2", "GET", "/conf/w1/limit-req", {}),
+        ("limit-req msg #1", "GET", "/conf/w1/limit-req-msg", {"X-User": "u1"}),
+        ("limit-req msg #2", "GET", "/conf/w1/limit-req-msg", {"X-User": "u1"}),
+        ("limit-req other key", "GET", "/conf/w1/limit-req-msg", {"X-User": "u2"}),
+        ("limit-conn", "GET", "/conf/w1/limit-conn", {}),
+        ("request-id generated", "GET", "/conf/w1/request-id", {}),
+        ("request-id kept", "GET", "/conf/w1/request-id", {"X-Request-Id": "abc"}),
+        ("mocking", "GET", "/conf/w1/mock?id=42", {}),
+        ("redirect template", "GET", "/conf/w1/redirect?to=x&y=1", {}),
+        ("redirect regex", "GET", "/conf/w1/redirect-re/a/b?q=1", {}),
+        ("redirect regex miss", "GET", "/conf/w1/redirect-re", {}),
+        ("http to https GET", "GET", "/conf/w1/https?a=1", {}),
+        ("http to https POST", "POST", "/conf/w1/https", {}),
+        ("http to https behind TLS proxy", "GET", "/conf/w1/https", {"X-Forwarded-Proto": "https"}),
+        ("fault abort", "GET", "/conf/w1/fault?x=1", {}),
+        ("fault abort bare", "GET", "/conf/w1/fault-bare", {}),
+        ("fault vars hit", "GET", "/conf/w1/fault-vars?name=jack", {}),
+        ("fault vars miss", "GET", "/conf/w1/fault-vars?name=rose", {}),
+        ("route vars match", "GET", "/conf/w1/vars", {"X-Beta": "1"}),
+        ("route vars fallback", "GET", "/conf/w1/vars", {}),
+        ("route remote_addrs", "GET", "/conf/w1/remote", {}),
     ]
 
 
 # Default error pages end with the server's signature ("openresty" and
 # "Powered by APISIX" vs "fuseone-gw"); everything before it must match.
+JSON_ERROR = re.compile(r'^\{"(message|error_msg)":')
 SIGNATURE = re.compile(r"<hr><center>.*?</center>.*?</body>", re.S)
 
 
 def comparable(resp):
     status, headers, body = resp
     body = SIGNATURE.sub("<hr>SIGNATURE</body>", body) if status != 200 else ""
-    return status, body, [headers.get(h) for h in COMPARED_HEADERS]
+    compared = {h: headers.get(h) for h in COMPARED_HEADERS if headers.get(h) is not None}
+    # Deliberate differences: APISIX's nginx appends "; charset=utf-8" to text
+    # types (even the upstream's), and labels its JSON error bodies text/plain
+    # where fuseone-gw says application/json. Compare the media type of
+    # everything else.
+    if "content-type" in compared:
+        if JSON_ERROR.match(body):
+            del compared["content-type"]
+        else:
+            compared["content-type"] = compared["content-type"].split(";")[0].strip()
+    present = [h for h in PRESENT_HEADERS if h in headers]
+    return status, body, compared, present
 
 
 def main():

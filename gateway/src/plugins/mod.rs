@@ -5,16 +5,28 @@
 pub mod auth;
 pub mod basic_auth;
 pub mod consumer_restriction;
+pub mod cors;
+pub mod fault_injection;
 pub mod jwt_auth;
 pub mod key_auth;
+pub mod limit_conn;
 pub mod limit_count;
+pub mod limit_req;
+pub mod mocking;
 pub mod proxy_rewrite;
+pub mod real_ip;
+pub mod redirect;
+pub mod request_id;
+pub mod restrictions;
+pub mod state;
 
 use http::HeaderMap;
 use serde_json::Value;
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The APISIX phase a plugin runs in. All rewrite-phase plugins run before
 /// any access-phase plugin, whatever their priorities; consumer plugins are
@@ -33,6 +45,8 @@ pub struct RequestInfo<'a> {
     pub host: &'a str,
     pub headers: &'a HeaderMap,
     pub client_ip: &'a str,
+    /// The downstream connection is TLS.
+    pub https: bool,
     pub route_id: &'a str,
     pub service_id: Option<&'a str>,
 }
@@ -104,7 +118,7 @@ impl PartialEq for Consumer {
 }
 
 /// State that plugins hand to later phases of the same request.
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Default)]
 pub struct PluginCtx {
     /// Set by the auth plugin that identified the request.
     pub consumer: Option<Arc<Consumer>>,
@@ -117,13 +131,41 @@ pub struct PluginCtx {
     pub remove_headers: Vec<String>,
     /// Query arguments dropped before proxying (hide_credentials).
     pub remove_query_args: Vec<String>,
-    /// Headers added to the response sent downstream.
+    /// Headers set on the response sent downstream, proxied or not.
     pub response_headers: Vec<(String, String)>,
+    /// Headers appended to the response (several values allowed).
+    pub response_add_headers: Vec<(String, String)>,
+    /// Headers set on the response only when it does not have them.
+    pub response_default_headers: Vec<(String, String)>,
+    /// Client address set by real-ip, replacing the connection's address for
+    /// later plugins and the upstream request.
+    pub client_ip: Option<String>,
+    /// Time to wait before answering or proxying (limit-req, limit-conn,
+    /// fault-injection, mocking).
+    pub delay: Duration,
+    /// Released when the request ends (limit-conn's connection counts).
+    pub guards: Vec<Box<dyn Any + Send + Sync>>,
+}
+
+impl fmt::Debug for PluginCtx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PluginCtx")
+            .field("consumer", &self.consumer)
+            .field("upstream_uri", &self.upstream_uri)
+            .field("client_ip", &self.client_ip)
+            .field("delay", &self.delay)
+            .finish_non_exhaustive()
+    }
 }
 
 impl PluginCtx {
     pub fn consumer_name(&self) -> Option<&str> {
         self.consumer.as_deref().map(|c| c.username.as_str())
+    }
+
+    /// The client address: real-ip's when set, else the connection's.
+    pub fn client_ip<'a>(&'a self, req: &'a RequestInfo) -> &'a str {
+        self.client_ip.as_deref().unwrap_or(req.client_ip)
     }
 }
 
@@ -157,9 +199,24 @@ impl Reply {
     /// The page answered when a plugin rejects with a status only, shaped
     /// like nginx's default error page (APISIX answers that page).
     pub fn status_page(status: u16) -> Self {
-        let reason = http::StatusCode::from_u16(status)
-            .ok()
-            .and_then(|s| s.canonical_reason())
+        // nginx's titles, where they differ from the standard reasons
+        let nginx = match status {
+            401 => Some("Authorization Required"),
+            405 => Some("Not Allowed"),
+            408 => Some("Request Time-out"),
+            413 => Some("Request Entity Too Large"),
+            414 => Some("Request-URI Too Large"),
+            416 => Some("Requested Range Not Satisfiable"),
+            503 => Some("Service Temporarily Unavailable"),
+            504 => Some("Gateway Time-out"),
+            _ => None,
+        };
+        let reason = nginx
+            .or_else(|| {
+                http::StatusCode::from_u16(status)
+                    .ok()
+                    .and_then(|s| s.canonical_reason())
+            })
             .unwrap_or("");
         let line = format!("{status} {reason}");
         Reply {
@@ -250,6 +307,66 @@ pub fn index_credential(
     }
 }
 
+/// Parses a plugin configuration; errors name the plugin.
+pub(crate) fn parse<T: serde::de::DeserializeOwned>(
+    plugin: &str,
+    conf: &Value,
+) -> Result<T, BuildError> {
+    serde_json::from_value(conf.clone()).map_err(|e| BuildError::Invalid(format!("{plugin}: {e}")))
+}
+
+pub(crate) fn invalid(plugin: &str, why: impl fmt::Display) -> BuildError {
+    BuildError::Invalid(format!("{plugin}: {why}"))
+}
+
+/// Compiles PCRE-style patterns as APISIX plugins write them. Patterns the
+/// Rust engine cannot compile (look-around, backreferences) are rejected, so
+/// the route fails closed instead of matching differently.
+pub(crate) fn regex(plugin: &str, pattern: &str) -> Result<regex::Regex, BuildError> {
+    regex::Regex::new(pattern).map_err(|e| invalid(plugin, format!("invalid regex {pattern}: {e}")))
+}
+
+/// `ngx.re.sub`: replaces the first match of `re` in `subject` with
+/// `template`, where `$N` and `${N}` are capture groups and `$$` a dollar.
+/// `None` when nothing matches.
+pub(crate) fn ngx_sub(re: &regex::Regex, subject: &str, template: &str) -> Option<String> {
+    let caps = re.captures(subject)?;
+    let whole = caps.get(0)?;
+    let mut out = String::with_capacity(subject.len() + template.len());
+    out.push_str(&subject[..whole.start()]);
+    let group = |n: &str, out: &mut String| {
+        if let Some(m) = n.parse().ok().and_then(|i: usize| caps.get(i)) {
+            out.push_str(m.as_str());
+        }
+    };
+    let mut rest = template;
+    while let Some(i) = rest.find('$') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        let digits = after.len() - after.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        if let Some(stripped) = after.strip_prefix('$') {
+            out.push('$');
+            rest = stripped;
+        } else if digits > 0 {
+            group(&after[..digits], &mut out);
+            rest = &after[digits..];
+        } else if let Some((n, tail)) = after
+            .strip_prefix('{')
+            .and_then(|b| b.split_once('}'))
+            .filter(|(n, _)| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+        {
+            group(n, &mut out);
+            rest = tail;
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out.push_str(&subject[whole.end()..]);
+    Some(out)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum BuildError {
     /// The plugin is not implemented by this gateway yet.
@@ -269,10 +386,18 @@ pub const OBSERVABILITY_ONLY: &[&str] = &[
     "file-logger",
 ];
 
-/// Builds a plugin from its name and configuration. Returns `Ok(None)` for
-/// observability-only plugins, which this gateway replaces with its own
-/// metrics.
-pub fn build(name: &str, conf: &Value) -> Result<Option<Box<dyn Plugin>>, BuildError> {
+/// Key of a plugin's state in [`state`]: who configured it, and how.
+pub fn state_key(owner: &str, name: &str, conf: &Value) -> String {
+    format!("{owner}|{name}|{conf}")
+}
+
+/// Builds a plugin from its name and configuration. `owner` names the object
+/// that configures it (`route:1`, `service:s`, `consumer:jack`...): plugins
+/// with state share it per owner and configuration, across revisions.
+/// Returns `Ok(None)` for observability-only plugins, which this gateway
+/// replaces with its own metrics.
+pub fn build(name: &str, conf: &Value, owner: &str) -> Result<Option<Box<dyn Plugin>>, BuildError> {
+    let key = state_key(owner, name, conf);
     match name {
         "key-auth" => Ok(Some(Box::new(key_auth::KeyAuth::from_conf(conf)?))),
         "basic-auth" => Ok(Some(Box::new(basic_auth::BasicAuth::from_conf(conf)?))),
@@ -280,10 +405,36 @@ pub fn build(name: &str, conf: &Value) -> Result<Option<Box<dyn Plugin>>, BuildE
         "consumer-restriction" => Ok(Some(Box::new(
             consumer_restriction::ConsumerRestriction::from_conf(conf)?,
         ))),
-        "limit-count" => Ok(Some(Box::new(limit_count::LimitCount::from_conf(conf)?))),
+        "limit-count" => Ok(Some(Box::new(
+            limit_count::LimitCount::from_conf(conf)?.shared(&key),
+        ))),
         "proxy-rewrite" => Ok(Some(Box::new(proxy_rewrite::ProxyRewrite::from_conf(
             conf,
         )?))),
+        "cors" => Ok(Some(Box::new(cors::Cors::from_conf(conf)?))),
+        "limit-req" => Ok(Some(Box::new(
+            limit_req::LimitReq::from_conf(conf)?.shared(&key),
+        ))),
+        "limit-conn" => Ok(Some(Box::new(
+            limit_conn::LimitConn::from_conf(conf)?.shared(&key),
+        ))),
+        "mocking" => Ok(Some(Box::new(mocking::Mocking::from_conf(conf)?))),
+        "redirect" => Ok(Some(Box::new(redirect::Redirect::from_conf(conf)?))),
+        "fault-injection" => Ok(Some(Box::new(fault_injection::FaultInjection::from_conf(
+            conf,
+        )?))),
+        "real-ip" => Ok(Some(Box::new(real_ip::RealIp::from_conf(conf)?))),
+        "request-id" => Ok(Some(Box::new(request_id::RequestId::from_conf(conf)?))),
+        "ip-restriction" => Ok(Some(Box::new(restrictions::IpRestriction::from_conf(
+            conf,
+        )?))),
+        "ua-restriction" => Ok(Some(Box::new(restrictions::UaRestriction::from_conf(
+            conf,
+        )?))),
+        "referer-restriction" => Ok(Some(Box::new(restrictions::RefererRestriction::from_conf(
+            conf,
+        )?))),
+        "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]
         "test-recorder" => Ok(Some(Box::new(testutil::Recorder::from_conf(
@@ -310,6 +461,7 @@ pub(crate) mod testutil {
         pub host: String,
         pub headers: HeaderMap,
         pub client_ip: String,
+        pub https: bool,
         pub route_id: String,
         pub service_id: Option<String>,
     }
@@ -381,6 +533,7 @@ pub(crate) mod testutil {
                 host: "api.example.com".into(),
                 headers: HeaderMap::new(),
                 client_ip: "10.0.0.1".into(),
+                https: false,
                 route_id: "r1".into(),
                 service_id: None,
             }
@@ -409,6 +562,7 @@ pub(crate) mod testutil {
                 host: &self.host,
                 headers: &self.headers,
                 client_ip: &self.client_ip,
+                https: self.https,
                 route_id: &self.route_id,
                 service_id: self.service_id.as_deref(),
             }
@@ -423,13 +577,17 @@ mod tests {
 
     #[test]
     fn unknown_plugins_are_reported_as_unsupported() {
-        let err = build("authz-keycloak", &json!({})).err().unwrap();
+        let err = build("authz-keycloak", &json!({}), "route:1")
+            .err()
+            .unwrap();
         assert_eq!(err, BuildError::Unsupported("authz-keycloak".into()));
     }
 
     #[test]
     fn observability_plugins_are_skipped() {
-        assert!(build("prometheus", &json!({})).unwrap().is_none());
+        assert!(build("prometheus", &json!({}), "route:1")
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -441,6 +599,23 @@ mod tests {
             "{\"error_msg\":\"404 Route Not Found\"}\n"
         );
 
+        // nginx's own titles where they differ from the standard reasons
+        for (code, title) in [
+            (503, "503 Service Temporarily Unavailable"),
+            (504, "504 Gateway Time-out"),
+            (401, "401 Authorization Required"),
+            (405, "405 Not Allowed"),
+            (413, "413 Request Entity Too Large"),
+            (502, "502 Bad Gateway"),
+        ] {
+            assert!(
+                Reply::status_page(code)
+                    .body
+                    .contains(&format!("<title>{title}</title>")),
+                "{code}"
+            );
+        }
+
         let page = Reply::status_page(429);
         assert_eq!(page.status, 429);
         assert!(page.body.contains("<title>429 Too Many Requests</title>"));
@@ -449,6 +624,23 @@ mod tests {
         assert!(page
             .headers
             .contains(&("content-type".into(), "text/html; charset=utf-8".into())));
+    }
+
+    #[test]
+    fn ngx_style_substitution() {
+        let re = regex::Regex::new("^/api/(v[0-9])/(.*)").unwrap();
+        let sub = |t: &str| ngx_sub(&re, "/api/v2/users/7", t);
+        assert_eq!(sub("/$2/$1").as_deref(), Some("/users/7/v2"));
+        // $1a is capture 1 then "a" (the Rust regex crate would read group "1a")
+        assert_eq!(sub("/$1a").as_deref(), Some("/v2a"));
+        assert_eq!(sub("/${2}x").as_deref(), Some("/users/7x"));
+        assert_eq!(sub("$0!").as_deref(), Some("/api/v2/users/7!"));
+        assert_eq!(sub("/$$1").as_deref(), Some("/$1"));
+        assert_eq!(sub("/$9|$x").as_deref(), Some("/|$x"));
+        assert_eq!(ngx_sub(&re, "/other", "/x"), None);
+        // only the first match is replaced, the rest of the subject is kept
+        let re = regex::Regex::new("o").unwrap();
+        assert_eq!(ngx_sub(&re, "foo", "0").as_deref(), Some("f0o"));
     }
 
     #[test]

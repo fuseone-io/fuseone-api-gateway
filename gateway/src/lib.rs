@@ -1,6 +1,8 @@
 pub mod config;
 pub mod dns;
 pub mod engine;
+pub mod expr;
+pub mod ipmatch;
 pub mod lb;
 pub mod metrics;
 pub mod pipeline;
@@ -9,3 +11,4 @@ pub mod provider;
 pub mod proxy;
 pub mod router;
 pub mod tls;
+pub mod vars;

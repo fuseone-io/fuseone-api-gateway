@@ -106,9 +106,7 @@ impl Plugin for ProxyRewrite {
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _consumers: &Consumers) -> Outcome {
         let new_path = match (&self.uri, &self.regex_uri) {
             (Some(uri), _) => Some(uri.clone()),
-            (None, Some((re, rep))) if re.is_match(req.path) => {
-                Some(re.replace(req.path, rep.as_str()).into_owned())
-            }
+            (None, Some((re, rep))) => super::ngx_sub(re, req.path, rep),
             _ => None,
         };
         if let Some(path) = new_path {
@@ -162,6 +160,9 @@ mod tests {
         assert_eq!(ctx.upstream_uri.as_deref(), Some("/v1/users/7"));
         let untouched = run(json!({"regex_uri": ["^/api/v1/(.*)", "/v1/$1"]}), "/other");
         assert_eq!(untouched.upstream_uri, None);
+        // nginx semantics: $1 followed by text
+        let ctx = run(json!({"regex_uri": ["^/old/(.*)", "/new/$1x"]}), "/old/a");
+        assert_eq!(ctx.upstream_uri.as_deref(), Some("/new/ax"));
     }
 
     #[test]

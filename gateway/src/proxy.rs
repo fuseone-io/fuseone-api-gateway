@@ -73,11 +73,28 @@ impl Ctx {
     }
 }
 
-async fn send_reply(session: &mut Session, reply: Reply, extra: &[(String, String)]) -> Result<()> {
-    let mut h = ResponseHeader::build(reply.status, Some(reply.headers.len() + extra.len() + 2))?;
-    for (k, v) in reply.headers.iter().chain(extra) {
+/// Plugin header changes, in APISIX order: set, then add, then defaults.
+fn apply_response_headers(h: &mut ResponseHeader, p: &PluginCtx) -> Result<()> {
+    for (k, v) in &p.response_headers {
         h.insert_header(k.clone(), v.as_str())?;
     }
+    for (k, v) in &p.response_add_headers {
+        h.append_header(k.clone(), v.as_str())?;
+    }
+    for (k, v) in &p.response_default_headers {
+        if h.headers.get(k.as_str()).is_none_or(|v| v.is_empty()) {
+            h.insert_header(k.clone(), v.as_str())?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_reply(session: &mut Session, reply: Reply, plugin: &PluginCtx) -> Result<()> {
+    let mut h = ResponseHeader::build(reply.status, Some(reply.headers.len() + 4))?;
+    for (k, v) in &reply.headers {
+        h.append_header(k.clone(), v.as_str())?;
+    }
+    apply_response_headers(&mut h, plugin)?;
     h.insert_header("server", SERVER)?;
     h.insert_header("content-length", reply.body.len().to_string())?;
     let empty = reply.body.is_empty();
@@ -127,25 +144,46 @@ impl ProxyHttp for Gateway {
         let method = req.method.as_str();
         let path = req.uri.path();
 
-        let Some(index) = ctx.cfg.router.find(&host, path, method) else {
-            send_reply(session, Reply::error(404, "404 Route Not Found"), &[]).await?;
-            return Ok(true);
-        };
-        ctx.route = Some(index);
         let cfg = ctx.cfg.clone();
-        let route = &cfg.routes[index];
-        let info = RequestInfo {
+        let routing = RequestInfo {
             method,
             path,
             query: req.uri.query(),
             host: &host,
             headers: &req.headers,
             client_ip: &ctx.client_ip,
+            https: ctx.https,
+            route_id: "",
+            service_id: None,
+        };
+        let found = cfg.router.find_where(&host, path, method, |i| {
+            cfg.routes[i].accepts(&routing, &ctx.plugin)
+        });
+        let Some(index) = found else {
+            send_reply(
+                session,
+                Reply::error(404, "404 Route Not Found"),
+                &ctx.plugin,
+            )
+            .await?;
+            return Ok(true);
+        };
+        ctx.route = Some(index);
+        let route = &cfg.routes[index];
+        let info = RequestInfo {
             route_id: &route.id,
             service_id: route.service_id.as_deref(),
+            ..routing
         };
-        if let Err(reply) = pipeline::run(&cfg, route, &info, &mut ctx.plugin) {
-            send_reply(session, reply, &[]).await?;
+        let outcome = pipeline::run(&cfg, route, &info, &mut ctx.plugin);
+        if let Some(ip) = &ctx.plugin.client_ip {
+            ctx.client_ip = ip.clone();
+        }
+        if !ctx.plugin.delay.is_zero() {
+            tokio::time::sleep(ctx.plugin.delay).await;
+        }
+        if let Err(reply) = outcome {
+            send_reply(session, reply, &ctx.plugin).await?;
             return Ok(true);
         }
         Ok(false)
@@ -263,10 +301,7 @@ impl ProxyHttp for Gateway {
         ctx: &mut Ctx,
     ) -> Result<()> {
         resp.insert_header("server", SERVER)?;
-        for (k, v) in &ctx.plugin.response_headers {
-            resp.insert_header(k.clone(), v.as_str())?;
-        }
-        Ok(())
+        apply_response_headers(resp, &ctx.plugin)
     }
 
     async fn logging(&self, session: &mut Session, _e: Option<&pingora::Error>, ctx: &mut Ctx) {

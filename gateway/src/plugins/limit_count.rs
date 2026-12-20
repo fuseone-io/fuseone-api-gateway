@@ -5,7 +5,7 @@ use super::{BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInf
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const SHARDS: usize = 16;
@@ -63,7 +63,19 @@ pub struct LimitCount {
     rejected_code: u16,
     rejected_msg: Option<String>,
     show_headers: bool,
+    windows: Arc<Windows>,
+}
+
+struct Windows {
     shards: Vec<Mutex<HashMap<String, Window>>>,
+    last_sweep: Mutex<Option<Instant>>,
+}
+
+fn new_windows() -> Windows {
+    Windows {
+        shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+        last_sweep: Mutex::new(None),
+    }
 }
 
 impl LimitCount {
@@ -93,13 +105,53 @@ impl LimitCount {
             rejected_code: c.rejected_code,
             rejected_msg: c.rejected_msg,
             show_headers: c.show_limit_quota_header,
-            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            windows: Arc::new(new_windows()),
         })
     }
 
+    /// Uses the counters stored under `key` (see [`super::state`]).
+    pub fn shared(mut self, key: &str) -> Self {
+        self.windows = super::state::shared(key, new_windows);
+        self
+    }
+
     /// Counts one request for `key` at `now`. Returns (allowed, remaining, seconds to reset).
+    #[cfg(test)]
+    fn stored(&self) -> usize {
+        self.windows
+            .shards
+            .iter()
+            .map(|s| s.lock().unwrap().len())
+            .sum()
+    }
+
+    /// At most once per window (and second), forgets windows that ended.
+    fn sweep(&self, now: Instant) {
+        {
+            let mut last = self
+                .windows
+                .last_sweep
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match *last {
+                Some(t)
+                    if now.saturating_duration_since(t)
+                        < self.window.max(Duration::from_secs(1)) =>
+                {
+                    return
+                }
+                _ => *last = Some(now),
+            }
+        }
+        for shard in &self.windows.shards {
+            let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
+            map.retain(|_, w| now.saturating_duration_since(w.started) < self.window);
+        }
+    }
+
     fn take(&self, key: &str, now: Instant) -> (bool, u64, u64) {
-        let shard = &self.shards[shard_of(key)];
+        self.sweep(now);
+        let shard = &self.windows.shards[shard_of(key)];
         let mut map = shard.lock().unwrap_or_else(|p| p.into_inner());
         let w = map.entry(key.to_string()).or_insert(Window {
             started: now,
@@ -132,9 +184,9 @@ impl Plugin for LimitCount {
 
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _consumers: &Consumers) -> Outcome {
         let key = match self.key {
-            Key::RemoteAddr => req.client_ip,
+            Key::RemoteAddr => ctx.client_ip(req),
             // APISIX falls back to the client address when the key is empty
-            Key::ConsumerName => ctx.consumer_name().unwrap_or(req.client_ip),
+            Key::ConsumerName => ctx.consumer_name().unwrap_or(ctx.client_ip(req)),
         };
         let (allowed, remaining, reset) = self.take(key, Instant::now());
         let headers = if self.show_headers {
@@ -289,5 +341,17 @@ mod tests {
             LimitCount::from_conf(&json!({"count": 0, "time_window": 1})),
             Err(BuildError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn expired_windows_are_forgotten() {
+        let p = LimitCount::from_conf(&json!({"count": 5, "time_window": 1})).unwrap();
+        let t0 = Instant::now();
+        for i in 0..500 {
+            p.take(&format!("k{i}"), t0);
+        }
+        assert_eq!(p.stored(), 500);
+        p.take("late", t0 + Duration::from_secs(3));
+        assert_eq!(p.stored(), 1);
     }
 }
