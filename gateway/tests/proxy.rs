@@ -1381,3 +1381,89 @@ fn proxy_mirror_copies_requests_that_pass_the_plugins() {
     thread::sleep(Duration::from_millis(200));
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
+
+/// The JSON bodies the recorder got.
+fn recorded_json(seen: &std::sync::Mutex<Vec<String>>, n: usize) -> Vec<Value> {
+    wait_for(seen, n)
+        .iter()
+        .map(|raw| {
+            let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {raw}"))
+        })
+        .collect()
+}
+
+#[test]
+fn http_logger_sends_what_each_request_did() {
+    let upstream = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    let (sink, seen) = start_recorder();
+    let logger = |extra: Value| {
+        let mut conf = json!({"uri": format!("http://127.0.0.1:{sink}/log"), "batch_max_size": 1});
+        conf.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        conf
+    };
+    let gw = start_gateway(json!({"routes": [
+        {"id": "full", "uri": "/log/full", "upstream": up, "plugins": {
+            "http-logger": logger(json!({"include_req_body": true, "include_resp_body": true})),
+            "proxy-rewrite": {"headers": {"X-Added": "1"}}}},
+        {"id": "fmt", "uri": "/log/fmt", "upstream": up, "plugins": {
+            "http-logger": logger(json!({"log_format": {
+                "st": "$status", "m": "$request_method", "ua": "$http_user_agent",
+                "up": "$upstream_addr", "rt": "$request_time", "rb": "$request_body"}})),
+            "key-auth": {}}}
+    ], "consumers": [{"username": "ann", "plugins": {"key-auth": {"key": "ann-key"}}}]}));
+    let c = client();
+
+    let r = c
+        .post(format!("{}/log/full?a=1&a=2&b", gw.base))
+        .header("user-agent", "e2e")
+        .body("hello log")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed = r.text().unwrap();
+    let e = &recorded_json(&seen, 1)[0];
+    assert_eq!(e["route_id"], "full");
+    assert_eq!(e["request"]["method"], "POST");
+    assert_eq!(e["request"]["uri"], "/log/full?a=1&a=2&b");
+    assert_eq!(
+        e["request"]["querystring"],
+        json!({"a": ["1", "2"], "b": true})
+    );
+    assert_eq!(e["request"]["headers"]["x-added"], "1");
+    assert_eq!(e["request"]["headers"]["user-agent"], "e2e");
+    assert_eq!(e["request"]["body"], "hello log");
+    assert!(e["request"]["size"].as_u64().unwrap() > 9);
+    assert_eq!(e["response"]["status"], 200);
+    assert_eq!(e["response"]["body"], echoed);
+    assert!(e["response"]["size"].as_u64().unwrap() > echoed.len() as u64);
+    assert_eq!(e["upstream"], format!("127.0.0.1:{upstream}"));
+    assert_eq!(e["client_ip"], "127.0.0.1");
+    assert!(e["latency"].as_f64().unwrap() >= 0.0);
+    assert!(e["upstream_latency"].as_f64().is_some());
+
+    // a custom format; a request refused by a plugin is logged too
+    let r = c
+        .put(format!("{}/log/fmt", gw.base))
+        .header("apikey", "ann-key")
+        .body("xx")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = c.get(format!("{}/log/fmt", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    let logs = recorded_json(&seen, 3);
+    let ok = &logs[1];
+    assert_eq!(ok["st"], 200);
+    assert_eq!(ok["m"], "PUT");
+    assert_eq!(ok["up"], format!("127.0.0.1:{upstream}"));
+    assert_eq!(ok["rb"], "xx");
+    assert_eq!(ok["route_id"], "fmt");
+    assert!(ok["rt"].is_number());
+    let refused = &logs[2];
+    assert_eq!(refused["st"], 401);
+    assert!(refused.get("up").is_none());
+}

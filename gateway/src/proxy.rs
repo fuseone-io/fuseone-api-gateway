@@ -9,7 +9,7 @@ use crate::lb::{Balancer, PassHost};
 use crate::metrics::metrics;
 use crate::mirror;
 use crate::pipeline::{self, BodyFilters};
-use crate::plugins::{PluginCtx, Reply, RequestBody, RequestInfo};
+use crate::plugins::{observability, PluginCtx, Reply, RequestBody, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
 use async_trait::async_trait;
@@ -117,6 +117,18 @@ pub struct Ctx {
     gzip: Option<Gzip>,
     /// Copy of the request being put together (proxy-mirror).
     mirror: Option<mirror::Pending>,
+    /// Unix time the request started, for the loggers.
+    started_at: f64,
+    /// When the upstream was picked, and how long after that it was
+    /// connected, sent its headers and finished its response.
+    upstream_started: Option<Instant>,
+    upstream_connect: Option<Duration>,
+    upstream_header: Option<Duration>,
+    upstream_done: Option<Duration>,
+    /// Request headers sent upstream, kept for the loggers.
+    upstream_headers: Option<http::HeaderMap>,
+    /// `ip:port` of the upstream node.
+    upstream_addr: Option<String>,
 }
 
 impl Ctx {
@@ -167,6 +179,124 @@ fn request_info<'a>(
     }
 }
 
+/// Notes the encoding of a response body the loggers keep a copy of (call
+/// before the gateway compresses it).
+fn note_response_encoding(p: &mut PluginCtx, resp: &ResponseHeader) {
+    if p.capture_response_body > 0 {
+        p.captured_response_encoding = resp
+            .headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+    }
+}
+
+/// Keeps a copy of response body bytes for the loggers, up to what they
+/// asked for.
+fn capture_response_body(p: &mut PluginCtx, chunk: &[u8]) {
+    if p.capture_response_body == 0 {
+        return;
+    }
+    let room = p
+        .capture_response_body
+        .saturating_sub(p.captured_response_body.len());
+    p.captured_response_body
+        .extend_from_slice(&chunk[..chunk.len().min(room)]);
+}
+
+/// Bytes of a header block on the wire: start line, headers, blank line.
+fn header_bytes<'a>(start_line: usize, headers: impl Iterator<Item = (&'a str, usize)>) -> u64 {
+    let fields: usize = headers.map(|(k, v)| k.len() + 2 + v + 2).sum();
+    (start_line + 2 + fields + 2) as u64
+}
+
+fn version_name(v: http::Version) -> &'static str {
+    match v {
+        http::Version::HTTP_09 => "HTTP/0.9",
+        http::Version::HTTP_10 => "HTTP/1.0",
+        http::Version::HTTP_2 => "HTTP/2.0",
+        http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// The client's headers with the plugins' changes, for the log of a request
+/// that never reached the upstream.
+fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
+    let mut h = req.clone();
+    for name in &p.remove_headers {
+        h.remove(name.as_str());
+    }
+    for (k, v) in &p.set_headers {
+        if let (Ok(k), Ok(v)) = (
+            http::HeaderName::from_bytes(k.as_bytes()),
+            http::HeaderValue::from_str(v),
+        ) {
+            h.insert(k, v);
+        }
+    }
+    for (k, v) in &p.add_headers {
+        if let (Ok(k), Ok(v)) = (
+            http::HeaderName::from_bytes(k.as_bytes()),
+            http::HeaderValue::from_str(v),
+        ) {
+            h.append(k, v);
+        }
+    }
+    h
+}
+
+/// What the loggers know of a served request.
+fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
+    let req = session.req_header();
+    let resp = session.response_written();
+    let since = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+    let request_line = format!("{} {} {}", req.method, req.uri, version_name(req.version));
+    let request_length = header_bytes(
+        request_line.len(),
+        req.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
+    ) + session.body_bytes_read() as u64;
+    let body_bytes_sent = session.body_bytes_sent() as u64;
+    let bytes_sent = resp.map_or(0, |r| {
+        let reason = r.status.canonical_reason().unwrap_or("");
+        header_bytes(
+            "HTTP/1.1 200 ".len() + reason.len(),
+            r.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
+        )
+    }) + body_bytes_sent;
+    let request_headers = match ctx.upstream_headers.take() {
+        Some(mut h) => {
+            h.remove("x-forwarded-for");
+            h.remove("x-real-ip");
+            h
+        }
+        None => edited_headers(&req.headers, &ctx.plugin),
+    };
+    let inet = |a: Option<&pingora::protocols::l4::socket::SocketAddr>| {
+        a.and_then(|a| a.as_inet().copied())
+    };
+    let server = inet(session.server_addr());
+    observability::Served {
+        status: resp.map_or(0, |r| r.status.as_u16()),
+        response_headers: resp.map(|r| r.headers.clone()).unwrap_or_default(),
+        request_headers,
+        bytes_sent,
+        body_bytes_sent,
+        request_length,
+        upstream_addr: ctx.node.as_ref().and_then(|_| ctx.upstream_addr.clone()),
+        upstream_connect_time: since(ctx.upstream_connect),
+        upstream_header_time: since(ctx.upstream_header),
+        upstream_response_time: since(ctx.upstream_done.or(ctx.upstream_header)),
+        start: ctx.started_at,
+        request_time: ctx.started.elapsed().as_secs_f64(),
+        request_line,
+        protocol: version_name(req.version).to_string(),
+        server_addr: server.map(|a| a.ip().to_string()).unwrap_or_default(),
+        server_port: server.map_or(0, |a| a.port()),
+        remote_port: inet(session.client_addr()).map(|a| a.port()),
+    }
+}
+
 /// Answers with a reply produced by a plugin or the gateway. The response
 /// phases of the request's plugins run on it, as on a proxied response.
 async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Result<()> {
@@ -190,6 +320,8 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             body.truncate(filters.limit());
             filters.run(&mut body, &mut ctx.plugin);
         }
+        note_response_encoding(&mut ctx.plugin, &h);
+        capture_response_body(&mut ctx.plugin, &body);
         if let Some(level) = ctx.plugin.gzip {
             if gzip::applies(info.headers, info.http10, &h) {
                 gzip::prepare(&mut h);
@@ -224,6 +356,15 @@ impl ProxyHttp for Gateway {
             client_ip: String::new(),
             https: false,
             started: Instant::now(),
+            started_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64()),
+            upstream_started: None,
+            upstream_connect: None,
+            upstream_header: None,
+            upstream_done: None,
+            upstream_headers: None,
+            upstream_addr: None,
             body: None,
             gzip: None,
             mirror: None,
@@ -358,7 +499,23 @@ impl ProxyHttp for Gateway {
         peer.options.read_timeout = balancer.timeouts.read;
         ctx.node = Some(node);
         ctx.balancer = Some(balancer);
+        ctx.upstream_addr = Some(addr.to_string());
+        ctx.upstream_started = Some(Instant::now());
         Ok(Box::new(peer))
+    }
+
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&pingora::protocols::Digest>,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        ctx.upstream_connect = ctx.upstream_started.map(|t| t.elapsed());
+        Ok(())
     }
 
     async fn upstream_request_filter(
@@ -442,6 +599,9 @@ impl ProxyHttp for Gateway {
             up.remove_header("transfer-encoding");
             up.insert_header("content-length", body.len().to_string())?;
         }
+        if !ctx.plugin.responders.is_empty() {
+            ctx.upstream_headers = Some(up.headers.clone());
+        }
         if let Some(m) = ctx.mirror.as_mut() {
             m.set_request(&up.method, &up.headers);
             if m.ready() {
@@ -458,6 +618,14 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        let keep = ctx.plugin.capture_request_body;
+        if let (true, Some(chunk)) = (keep > ctx.plugin.captured_request_body.len(), body.as_ref())
+        {
+            let room = keep - ctx.plugin.captured_request_body.len();
+            ctx.plugin
+                .captured_request_body
+                .extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
         if let Some(m) = ctx.mirror.as_mut().filter(|m| m.collecting()) {
             if !m.push(body.as_deref().unwrap_or_default()) {
                 warn!(
@@ -531,6 +699,7 @@ impl ProxyHttp for Gateway {
         ctx: &mut Ctx,
     ) -> Result<()> {
         ctx.plugin.upstream_status = Some(resp.status.as_u16());
+        ctx.upstream_header = ctx.upstream_started.map(|t| t.elapsed());
         resp.insert_header("server", SERVER)?;
         apply_response_headers(resp, &ctx.plugin)?;
         let info = request_info(
@@ -547,6 +716,7 @@ impl ProxyHttp for Gateway {
             resp.insert_header("transfer-encoding", "chunked")?;
             ctx.body = Some((filters, Vec::new()));
         }
+        note_response_encoding(&mut ctx.plugin, resp);
         if let Some(level) = ctx.plugin.gzip {
             if gzip::applies(info.headers, info.http10, resp) {
                 gzip::prepare(resp);
@@ -577,6 +747,12 @@ impl ProxyHttp for Gateway {
                 *body = Some(Bytes::from(buf));
             }
         }
+        if let Some(chunk) = body.as_ref() {
+            capture_response_body(&mut ctx.plugin, chunk);
+        }
+        if end_of_stream {
+            ctx.upstream_done = ctx.upstream_started.map(|t| t.elapsed());
+        }
         // compression comes after the plugins' body filters, as in nginx
         if let Some(enc) = ctx.gzip.as_mut() {
             let mut out = body
@@ -600,6 +776,7 @@ impl ProxyHttp for Gateway {
             ctx.plugin.upstream_status = Some(status);
         }
         if !ctx.plugin.responders.is_empty() {
+            ctx.plugin.served = Some(Box::new(served(session, ctx)));
             let info = request_info(
                 session.req_header(),
                 &ctx.cfg,

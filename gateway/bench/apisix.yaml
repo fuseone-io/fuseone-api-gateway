@@ -54,6 +54,7 @@ plugins:
   - forward-auth
   - gzip
   - proxy-mirror
+  - http-logger
 plugin_attr:
   prometheus:
     export_addr:

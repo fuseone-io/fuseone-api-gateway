@@ -255,6 +255,15 @@ def block4_routes():
             "uri-blocker": {"block_rules": ["blocked"], "rejected_code": 403}}},
         "b4-gzip-fail": {"uri": "/conf/b4/gz-fail", "plugins": {"gzip": {"types": "*", "min_length": 1},
             "proxy-rewrite": {"uri": "/conf/b3/fail"}}},
+        "b4-log-full": {"uri": "/conf/b4/log-full", "plugins": {"key-auth": {}, "http-logger": {
+            "uri": "http://logsink/full", "batch_max_size": 1, "include_req_body": True,
+            "include_resp_body": True, "auth_header": "Bearer t"}}},
+        "b4-log-fmt": {"uri": "/conf/b4/log-fmt", "plugins": {"http-logger": {
+            "uri": "http://logsink/fmt", "batch_max_size": 1, "concat_method": "new_line",
+            "log_format": LOG_FORMAT}}},
+        "b4-log-extra": {"uri": "/conf/b4/log-extra", "plugins": {"http-logger": {
+            "uri": "http://logsink/extra", "batch_max_size": 1,
+            "log_format_extra": {"probe": "$http_x_probe", "route_id": "overridden"}}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -267,6 +276,17 @@ def block4_routes():
         "b4-fa-degrade": {"uri": "/conf/b4/fa-degrade", "plugins": {"forward-auth": {
             **down, "allow_degradation": True}}},
     }
+
+
+# Variables compared by value, and those compared by type only (times, sizes).
+LOG_VARS = ["status", "request_method", "uri", "request_uri", "args", "arg_q", "host", "scheme",
+            "is_args", "query_string", "http_x_probe", "upstream_status", "upstream_addr",
+            "remote_addr", "server_port", "server_protocol", "request", "route_id",
+            "consumer_name", "sent_http_content_type", "upstream_http_content_type"]
+LOG_TYPED = ["request_time", "upstream_response_time", "bytes_sent", "request_length", "msec",
+             "time_iso8601", "time_local", "body_bytes_sent"]
+LOG_FORMAT = {**{v: "$" + v for v in LOG_VARS + LOG_TYPED}, "lit": "x", "num": 5,
+              "nested": {"m": "$request_method", "rb": "$request_body"}, "missing": "$nope"}
 
 
 def block4_cases():
@@ -352,6 +372,92 @@ def block3b_cases():
         ("hmac body digest unsigned", "POST", "/conf/b3/hmac-body",
          hmac_headers("/conf/b3/hmac-body", "POST", body, ("date",)), body),
     ]
+
+
+def log_entries(offset, path):
+    """Entries the log sink got after `offset`, by X-Probe."""
+    out = {}
+    with open(LOG_FILE) as f:
+        f.seek(offset)
+        for line in f:
+            rec = json.loads(line)
+            if not rec["path"].startswith(path):
+                continue
+            for raw in rec["body"].split("\n"):
+                entry = json.loads(raw)
+                request = entry.get("request")
+                probe = entry.get("probe") or entry.get("http_x_probe") or (
+                    request["headers"].get("x-probe") if isinstance(request, dict) else None)
+                out[probe] = (entry, rec["headers"])
+    return out
+
+
+# Values that differ by nature: times, sizes, host names, the gateway's own
+# headers and the port the client used.
+DYNAMIC = {"latency", "upstream_latency", "apisix_latency", "start_time", "server", "size"}
+OWN_HEADERS = {"host", "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto", "x-real-ip",
+               "x-forwarded-for", "date", "server", "connection", "content-length",
+               "transfer-encoding", "user-agent", "accept-encoding"}
+
+
+def normalize_log(entry):
+    if isinstance(entry, dict):
+        out = {}
+        for k, v in entry.items():
+            if k in DYNAMIC:
+                out[k] = "number" if isinstance(v, (int, float)) else type(v).__name__
+            elif k == "headers":
+                out[k] = {h: x for h, x in v.items() if h not in OWN_HEADERS}
+                if "content-type" in out[k]:
+                    # see comparable(): JSON plugin replies are text/plain in APISIX
+                    media = out[k]["content-type"].split(";")[0]
+                    out[k]["content-type"] = "json-ish" if media in (
+                        "text/plain", "application/json") else media
+            elif k == "url":
+                out[k] = re.sub(r"://[^/]+", "://HOST", v)
+            elif k in LOG_TYPED:
+                out[k] = "time" if k in ("msec", "time_iso8601", "time_local") else (
+                    "number" if isinstance(v, (int, float)) else type(v).__name__)
+            else:
+                out[k] = normalize_log(v)
+        return out
+    return entry
+
+
+def log_crosscheck(args):
+    """Both gateways log the same requests the same way."""
+    import os
+    offset = os.path.getsize(LOG_FILE) if os.path.exists(LOG_FILE) else 0
+    requests = [
+        ("full", "POST", "/conf/b4/log-full?a=1&a=2&b&c=", {"apikey": "conf-ann-key"}, "hello"),
+        ("full refused", "GET", "/conf/b4/log-full", {}, None),
+        ("fmt", "PUT", "/conf/b4/log-fmt?q=1", {"Content-Type": "text/plain"}, "xx"),
+        ("fmt get", "GET", "/conf/b4/log-fmt", {}, None),
+        ("extra", "GET", "/conf/b4/log-extra", {}, None),
+    ]
+    for name, method, path, headers, body in requests:
+        for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+            http(method, base + path, {**headers, "X-Probe": f"{gw} {name}"}, body)
+    time.sleep(2)
+    entries = log_entries(offset, "/")
+    results = []
+    for name, *_ in requests:
+        a, g = entries.get(f"apisix {name}"), entries.get(f"gw {name}")
+        if not a or not g:
+            results.append((name, False, f"missing entry: apisix={bool(a)} gw={bool(g)}"))
+            continue
+        (ea, ha), (eg, hg) = a, g
+        for e in (ea, eg):
+            for k in ("probe", "http_x_probe"):
+                e.pop(k, None)
+            if isinstance(e.get("request"), dict):
+                e["request"]["headers"].pop("x-probe", None)
+        fa, fg = normalize_log(ea), normalize_log(eg)
+        sent = [ha.get("content-type") == hg.get("content-type"),
+                ha.get("authorization") == hg.get("authorization")]
+        ok = fa == fg and all(sent)
+        results.append((name, ok, "" if ok else f"\n       apisix:     {fa} {ha}\n       fuseone-gw: {fg} {hg}"))
+    return results
 
 
 def csrf_crosscheck(args):
@@ -490,6 +596,7 @@ JSON_ERROR = re.compile(r'^\{"(message|error_msg)":')
 SIGNATURE = re.compile(r"<hr><center>.*?</center>.*?</body>", re.S)
 
 
+LOG_FILE = __import__("os").path.join(__import__("os").path.dirname(__file__), ".logs", "sink.jsonl")
 TOKEN = re.compile(r"=[A-Za-z0-9+/]+=*;")
 
 
@@ -542,7 +649,11 @@ def main():
         ok = status == 200
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} csrf token {issuer} -> {checker}: {status} {body[:60]}")
-    total = len(cases()) + 2
+    logs = log_crosscheck(args)
+    for name, ok, detail in logs:
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
+    total = len(cases()) + 2 + len(logs)
     print(f"\n{total - failures}/{total} identical")
     sys.exit(1 if failures else 0)
 

@@ -98,13 +98,14 @@ by all its routes, and expired windows and buckets are forgotten.
 | proxy-mirror | ✅ | host, path (replace or prefix), sample_ratio; copies method, upstream headers and body in the background |
 | gzip | ✅ | types or `*`, min_length, comp_level, http_version, vary; compresses as nginx does (200/403/404, Accept-Encoding, no `Via`), streamed, plugin replies too |
 | forward-auth | ✅ | GET or POST (with body), extra headers (`$var`), request/upstream/client headers, timeout, keepalive pool, allow_degradation, status_on_error |
-| prometheus, opentelemetry, zipkin, http-logger, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
+| http-logger | ✅ | full log or `log_format`/`log_format_extra` (`$var`, nested), request/response bodies with expressions, `match`, json or new_line batches, auth_header; APISIX's batch processor (size, inactive_timeout, buffer_duration, retries, 8192 pending) |
+| prometheus, opentelemetry, zipkin, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-166/166 identical, plus csrf tokens issued by each gateway accepted by the other.
+171/171 identical (log entries included), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -149,6 +150,11 @@ error pages (502, 504) and run the response phases, as in APISIX.
   copied, and at most 1024 copies are in flight. The copy carries the headers sent
   upstream, `X-Forwarded-*` included. HTTPS mirrors verify the certificate (nginx's
   `proxy_ssl_verify` is off). gRPC mirrors are not supported (route answers 503).
+- Loggers: `server.version` is fuseone-gw's version; `request.headers` are the headers
+  sent upstream (as in APISIX) without the proxy's `X-Forwarded-For` and `X-Real-IP`;
+  `bytes_sent` and `request_length` are computed from the headers and body sizes.
+  Plugin metadata (`log_format` set for every route) is not supported yet. Requests
+  that match no route are not logged (APISIX runs global rules on them).
 - gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed
   bytes differ from zlib's (same content once decoded).
 - forward-auth: `uri` must be an absolute `http(s)://` URL. The auth service is called

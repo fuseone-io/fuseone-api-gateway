@@ -50,7 +50,7 @@ fn validator(which: &str, schema: Option<Value>) -> Result<Option<Validator>, Bu
 
 /// `ngx.decode_args`: `+` and `%XX` decoded, a name without `=` is `true`,
 /// repeated names give an array.
-fn decode_form(body: &[u8]) -> Value {
+pub(crate) fn decode_form(body: &[u8]) -> Value {
     fn unescape(s: &[u8]) -> String {
         let mut out = Vec::with_capacity(s.len());
         let mut i = 0;

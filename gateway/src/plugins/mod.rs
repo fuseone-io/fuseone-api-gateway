@@ -3,6 +3,7 @@
 //! parsing. Plugins run in descending priority, as in APISIX.
 
 pub mod auth;
+pub mod observability;
 pub mod security;
 pub mod traffic;
 pub mod transform;
@@ -181,6 +182,17 @@ pub struct PluginCtx {
     pub gzip: Option<u32>,
     /// URL the request is copied to (proxy-mirror); the proxy sends the copy.
     pub mirror: Option<String>,
+    /// The request as served, set by the proxy before the log phase.
+    pub served: Option<Box<observability::Served>>,
+    /// Request and response body bytes the loggers want a copy of (0:
+    /// none), and the copies kept by the proxy as the bodies stream.
+    pub capture_request_body: usize,
+    pub captured_request_body: Vec<u8>,
+    pub capture_response_body: usize,
+    pub captured_response_body: Vec<u8>,
+    /// Content encoding of the kept response body (before the gateway's
+    /// own compression).
+    pub captured_response_encoding: Option<String>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -506,7 +518,6 @@ pub const OBSERVABILITY_ONLY: &[&str] = &[
     "opentelemetry",
     "fuseone-timing",
     "zipkin",
-    "http-logger",
     "file-logger",
 ];
 
@@ -583,6 +594,9 @@ pub fn build(
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
         "proxy-mirror" => Ok(Some(Box::new(proxy_mirror::ProxyMirror::from_conf(conf)?))),
+        "http-logger" => Ok(Some(Box::new(
+            observability::http_logger::HttpLogger::from_conf(conf)?,
+        ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
