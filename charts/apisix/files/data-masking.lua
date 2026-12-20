@@ -215,9 +215,10 @@ local function parse_path(path)
 
     local segments = {}
     for segment in cleaned:gmatch("[^%.]+") do
-        -- Check for array wildcard
-        local field, wildcard = segment:match("^(.+)%[%*%]$")
-        if wildcard then
+        -- Check for array wildcard (the pattern has a single capture: the
+        -- field name before "[*]")
+        local field = segment:match("^(.+)%[%*%]$")
+        if field then
             segments[#segments + 1] = { field = field, wildcard = true }
         else
             segments[#segments + 1] = { field = segment, wildcard = false }
