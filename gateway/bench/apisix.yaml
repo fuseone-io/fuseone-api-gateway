@@ -1,6 +1,9 @@
 apisix:
   node_listen: 9080
   enable_admin: true
+  ssl:
+    # Certificate for clients that send no SNI (tls-bench.sh's openssl s_time).
+    fallback_sni: bench.test
 deployment:
   role: traditional
   role_traditional:

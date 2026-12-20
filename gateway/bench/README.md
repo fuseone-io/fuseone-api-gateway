@@ -3,12 +3,16 @@
 Runs APISIX 3.21 and fuseone-gw on the same routes. fuseone-gw reads its configuration
 from APISIX's Admin API, so a single setup drives both gateways.
 
-| Service    | CPUs  | Notes                                     |
-|------------|-------|-------------------------------------------|
-| apisix     | 0,1   | `worker_processes: 2`, access log off     |
-| fuseone-gw | 2,3   | `--threads 2`, mimalloc, no work-stealing, polls Admin API every 250ms |
-| upstream   | 4-7   | nginx returning a fixed 200               |
-| oha        | 8-11  | load generator, inside the compose network |
+| Service    | CPUs (one physical core = 2 SMT siblings) | Notes |
+|------------|------------|-------------------------------------------|
+| apisix     | 0,6        | `worker_processes: 2`, access log off     |
+| fuseone-gw | 1,7        | `--threads 2`, mimalloc, no work-stealing, polls Admin API every 250ms |
+| upstream   | 2,8        | nginx returning a fixed 200               |
+| oha        | 3-5,9-11   | load generator, inside the compose network |
+
+The defaults fit a 6-core/12-thread CPU where CPU n and n+6 share a core (`lscpu -e`).
+Override with `APISIX_CPUS`, `GW_CPUS`, `UPSTREAM_CPUS` and `CLIENT_CPUS`, keeping SMT
+siblings together.
 
 ```bash
 # binary (hosts without BuildKit; with BuildKit use GW_DOCKERFILE=../Dockerfile and context ..)
@@ -22,8 +26,52 @@ docker compose up -d --build
 ./propagation.sh    # Admin API write -> route served
 ./run.sh 20s 64     # load: plain, key-auth, key-auth + limit-count + proxy-rewrite
 ./matrix.sh 2 20s 64  # allocator x work-stealing (needs .bin/fuseone-gw-{glibc,jemalloc,mimalloc})
+./tls-bench.sh 15s 64 # HTTPS: new connection per request and keep-alive, PQ vs X25519
 docker compose down -v
 ```
+
+## Fair CPU layout and TLS (2026-12-20)
+
+Until this run the gateways were pinned to CPUs 0,1 and 2,3 and oha to 8-11. On this
+host CPU n and n+6 are SMT siblings, so fuseone-gw shared its two physical cores with the
+load generator while APISIX shared its cores with the lightly loaded upstream. That cost
+fuseone-gw up to 40% on TLS handshakes, where crypto saturates the core. Each gateway now
+gets one whole physical core; earlier sections below were measured with the old layout and
+understate fuseone-gw.
+
+`run.sh 15s 64`, one round:
+
+| scenario | apisix rps | fuseone-gw rps | apisix p99 ms | fuseone-gw p99 ms |
+|----------|-----------:|---------------:|--------------:|------------------:|
+| plain    |     28 843 |         40 468 |          4.82 |              2.71 |
+| auth     |     26 374 |         40 056 |          5.09 |              2.74 |
+| full     |     18 719 |         36 067 |          6.48 |              2.94 |
+
+fuseone-gw: +40% plain, +52% key-auth, +93% with key-auth + limit-count + proxy-rewrite.
+Absolute numbers are lower than in earlier runs because each gateway now has one physical
+core instead of two (shared) ones.
+
+`tls-bench.sh 15s 64`: HTTPS with SNI `bench.test` (P-256 certificate), both gateways
+negotiating X25519MLKEM768 with oha (rustls).
+
+| scenario                         | rps    | p50 ms | p99 ms |
+|----------------------------------|-------:|-------:|-------:|
+| new conn/req, apisix (PQ)        |  3 608 |  17.96 |  34.57 |
+| new conn/req, fuseone-gw (PQ)    |  3 307 |  19.35 |  32.86 |
+| new conn/req, fuseone-gw (X25519)|  3 987 |  15.92 |  28.19 |
+| keep-alive, apisix (PQ)          | 23 913 |   2.68 |   5.56 |
+| keep-alive, fuseone-gw (PQ)      | 30 143 |   2.09 |   3.66 |
+
+- Post-quantum costs fuseone-gw 17% of handshake throughput (3.3k vs 4.0k new
+  connections/s on one core); with keep-alive it does not show.
+- On handshakes fuseone-gw is 8% behind APISIX: CPU per new connection measured 414 µs
+  vs 375 µs (cgroup `usage_usec` over 20 000 requests). Same handshake bytes on the wire;
+  differences seen: OpenSSL default stateless tickets (233-byte tickets, APISIX uses a
+  session cache with 57-byte tickets) and the HTTP response split into two TLS records.
+- OpenSSL 4.1 (static, vendored by pingora-openssl) vs Debian's 3.5 shared library:
+  no measurable difference on handshakes or keep-alive (A/B, 2 rounds each).
+- Upstream pool contention shows in fuseone-gw logs under connection churn
+  (`failed to acquire reusable stream`); it does not lose requests.
 
 ## Allocator and threading (2026-12-20)
 

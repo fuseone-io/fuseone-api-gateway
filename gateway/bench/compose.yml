@@ -1,6 +1,10 @@
 # Side-by-side benchmark: APISIX 3.21 and fuseone-gw serving the same routes.
 # fuseone-gw reads its configuration from the APISIX Admin API.
-# Each gateway is pinned to two dedicated CPUs.
+# CPU layout: each gateway gets one whole physical core (both SMT siblings), the
+# upstream another and the load generator the rest. The defaults are for a
+# 6-core/12-thread CPU where CPU n and n+6 share a core (see `lscpu -e`); keep
+# siblings together on other hosts, or the gateway that shares a core with the
+# load generator loses up to 40% (measured).
 name: fogw-bench
 services:
   etcd:
@@ -15,13 +19,13 @@ services:
 
   upstream:
     image: nginx:1.27-alpine
-    cpuset: "4-7"
+    cpuset: "${UPSTREAM_CPUS:-2,8}"
     volumes:
       - ./upstream-nginx.conf:/etc/nginx/nginx.conf:ro
 
   apisix:
     image: apache/apisix:3.21.0-debian
-    cpuset: "0,1"
+    cpuset: "${APISIX_CPUS:-0,6}"
     depends_on:
       etcd:
         condition: service_healthy
@@ -36,19 +40,24 @@ services:
       context: .
       dockerfile: ${GW_DOCKERFILE:-Dockerfile.prebuilt}
     image: fuseone-gw:bench
-    cpuset: "2,3"
+    cpuset: "${GW_CPUS:-1,7}"
     depends_on: [apisix]
     restart: on-failure
     # Binary chosen at run time (GW_BIN), e.g. fuseone-gw-jemalloc; see matrix.sh.
     entrypoint: ["/opt/bin/${GW_BIN:-fuseone-gw}"]
     volumes:
       - ./.bin:/opt/bin:ro
+      - ./certs:/certs:ro
     environment:
       FUSEONE_GW_ADMIN_URL: http://apisix:9180
       FUSEONE_GW_ADMIN_KEY: bench-admin-key-0123456789abcdef
       FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
+      FUSEONE_GW_LISTEN_TLS: 0.0.0.0:9443
+      FUSEONE_GW_TLS_CERT_DIR: /certs
+      FUSEONE_GW_TLS_GROUPS: ${GW_TLS_GROUPS:-X25519MLKEM768/X25519:P-256:P-384}
+      FUSEONE_GW_TLS_FALLBACK_SNI: bench.test
       FUSEONE_GW_RELOAD_INTERVAL_MS: "250"
-      FUSEONE_GW_THREADS: "2"
+      FUSEONE_GW_THREADS: ${GW_THREADS:-2}
       FUSEONE_GW_WORK_STEALING: ${GW_WORK_STEALING:-false}
       RUST_LOG: warn
     ports:

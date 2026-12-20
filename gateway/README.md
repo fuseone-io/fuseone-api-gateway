@@ -28,8 +28,12 @@ fuseone-gw ... --listen-tls 0.0.0.0:9443 --tls-cert-dir /etc/fuseone/certs
   client that supports ML-KEM gets it even when it leads with a classical key share.
 - `fuseone_gw_tls_handshakes_total{version,group}` shows the share of post-quantum
   handshakes; `fuseone_gw_tls_sni_misses_total` counts refused SNIs.
-- Requires OpenSSL 3.5+: the image is built on Debian 13 (trixie) and runs on
-  `gcr.io/distroless/cc-debian13:nonroot` (no shell, no package manager, uid 65532).
+- OpenSSL is compiled in statically (pingora-openssl enables `vendored`): today 4.1.0,
+  pinned by `openssl-src` in `Cargo.lock`. OpenSSL security fixes therefore ship with a
+  `cargo update -p openssl-src` and a new binary, not with a base image rebuild. ML-KEM
+  needs OpenSSL 3.5+.
+- The image runs on `gcr.io/distroless/cc-debian13:nonroot` (no shell, no package manager,
+  uid 65532).
 - APISIX 3.21 also negotiates X25519MLKEM768 (its runtime bundles OpenSSL 3.5).
 - Certificates themselves are still classical (ECDSA/RSA): browsers do not accept
   ML-DSA certificates yet. Key exchange is what protects today's traffic against

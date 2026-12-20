@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
-# Debian trixie ships OpenSSL 3.5, which brings the post-quantum hybrid key
-# exchange X25519MLKEM768 (bookworm's OpenSSL 3.0 does not have it).
+# OpenSSL is compiled from source and linked statically (pingora-openssl turns
+# on openssl's `vendored` feature); its version is openssl-src in Cargo.lock.
 FROM rust:1-trixie AS build-env
 RUN rustup component add clippy rustfmt && apt-get update \
  && apt-get install -y --no-install-recommends cmake clang \
@@ -15,7 +15,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked; \
     cp target/release/fuseone-gw /fuseone-gw
 
-# Distroless: glibc, OpenSSL 3.5 and CA certificates only. No shell, no package
+# Distroless: glibc, libgcc and CA certificates. The image's own libssl is not
+# used (OpenSSL is static, see above). No shell, no package
 # manager; runs as uid 65532. For debugging use the :debug-nonroot variant or
 # an ephemeral container (kubectl debug).
 FROM gcr.io/distroless/cc-debian13:nonroot

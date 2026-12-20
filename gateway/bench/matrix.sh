@@ -3,7 +3,7 @@
 # Needs .bin/fuseone-gw-{glibc,jemalloc,mimalloc}. Usage: ./matrix.sh [rounds] [duration] [conns]
 set -euo pipefail
 ROUNDS=${1:-2}; DUR=${2:-20s}; CONC=${3:-64}
-OHA="docker run --rm --network fogw-bench_default --cpuset-cpus 8-11 ghcr.io/hatoo/oha:latest"
+OHA="docker run --rm --network fogw-bench_default --cpuset-cpus ${CLIENT_CPUS:-3-5,9-11} ghcr.io/hatoo/oha:latest"
 measure() { # label url
   $OHA -z 3s -c "$CONC" --no-tui -H 'apikey: bench-key' "$2" >/dev/null 2>&1 || true
   OHA_JSON=$($OHA -z "$DUR" -c "$CONC" --no-tui --output-format json -H 'apikey: bench-key' "$2") \

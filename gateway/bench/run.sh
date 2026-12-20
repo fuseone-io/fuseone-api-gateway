@@ -4,7 +4,7 @@ set -euo pipefail
 DUR=${1:-20s}; CONC=${2:-64}
 # Load is generated inside the compose network: host port mappings go through
 # docker-proxy, which would dominate the measurement.
-OHA="docker run --rm --network fogw-bench_default --cpuset-cpus 8-11 ghcr.io/hatoo/oha:latest"
+OHA="docker run --rm --network fogw-bench_default --cpuset-cpus ${CLIENT_CPUS:-3-5,9-11} ghcr.io/hatoo/oha:latest"
 printf '%-8s %-12s %10s %9s %9s %9s %8s\n' scenario gateway rps p50_ms p99_ms p999_ms ok%
 for sc in plain auth full; do
   path=/bench/$sc; [[ $sc == full ]] && path=/bench/full/x
