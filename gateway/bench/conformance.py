@@ -1,0 +1,1440 @@
+#!/usr/bin/env python3
+"""Sends the same requests to APISIX and fuseone-gw and compares status,
+body and selected headers. Creates its own routes and consumers (prefix
+/conf/) through the APISIX Admin API; fuseone-gw reads the same API.
+
+Usage: ./conformance.py [--apisix URL] [--gw URL] [--admin URL]
+"""
+import argparse, base64, gzip, hashlib, hmac, json, os, re, subprocess, sys, tempfile, time, \
+    urllib.error, urllib.parse, urllib.request
+
+ADMIN_KEY = "bench-admin-key-0123456789abcdef"
+COMPARED_HEADERS = [
+    "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining", "content-type", "location",
+    "vary", "access-control-allow-origin", "access-control-allow-methods",
+    "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
+    "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
+    "x-rewritten", "x-status", "x-break", "content-encoding", "set-cookie", "x-forwarded-seen",
+]
+# Random values: only their presence is compared.
+PRESENT_HEADERS = ["x-request-id"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+def b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode()
+
+
+def jwt(claims, secret=b"jwt-secret", alg="HS256"):
+    digest = {"HS256": hashlib.sha256, "HS512": hashlib.sha512}[alg]
+    head = b64url(json.dumps({"alg": alg, "typ": "JWT"}).encode())
+    body = b64url(json.dumps(claims).encode())
+    sig = hmac.new(secret, f"{head}.{body}".encode(), digest).digest()
+    return f"{head}.{body}.{b64url(sig)}"
+
+
+FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "tests", "fixtures")
+RSA_KEY = os.path.join(FIXTURES, "jwt-rs256-test.key")
+RSA_PUB = os.path.join(FIXTURES, "jwt-rs256-test.pub")
+OTHER_KEY = os.path.join(tempfile.gettempdir(), "conformance-other-rsa.key")
+
+
+def rs256(claims, kid="k1", key=RSA_KEY, alg="RS256"):
+    """An RS256 JWT signed with openssl (no Python crypto package needed)."""
+    if key == OTHER_KEY and not os.path.exists(OTHER_KEY):
+        subprocess.run(["openssl", "genrsa", "-out", OTHER_KEY, "2048"], check=True,
+                       capture_output=True)
+    head = {"alg": alg, "typ": "JWT"}
+    if kid:
+        head["kid"] = kid
+    signing = f"{b64url(json.dumps(head).encode())}.{b64url(json.dumps(claims).encode())}"
+    sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key], input=signing.encode(),
+                         capture_output=True, check=True).stdout
+    return f"{signing}.{b64url(sig)}"
+
+
+def basic(user_pass: str) -> str:
+    return "Basic " + base64.b64encode(user_pass.encode()).decode()
+
+
+def http(method, url, headers=None, body=None):
+    """Gzip bodies are decoded: the compressed bytes differ between zlib builds."""
+    req = urllib.request.Request(url, method=method, headers=headers or {},
+                                 data=body.encode() if body else None)
+    try:
+        r = OPENER.open(req, timeout=5)
+    except urllib.error.HTTPError as e:
+        r = e
+    with r:
+        headers = {k.lower(): v for k, v in r.headers.items()}
+        data = r.read()
+        if data and headers.get("content-encoding") == "gzip":
+            data = gzip.decompress(data)
+        return r.status if hasattr(r, "status") else r.code, headers, data.decode(errors="replace")
+
+
+def admin(base, path, value):
+    status, _, body = http("PUT", f"{base}/apisix/admin/{path}",
+                           {"X-API-KEY": ADMIN_KEY, "Content-Type": "application/json"},
+                           json.dumps(value))
+    if status >= 300:
+        sys.exit(f"admin {path}: {status} {body}")
+
+
+def setup(base):
+    up = {"upstream_id": "bench"}
+    admin(base, "consumer_groups/conf-trial", {"plugins": {"limit-count": {
+        "count": 1, "time_window": 60, "rejected_code": 429, "key": "consumer_name",
+        "group": "conf-trial"}}})
+    admin(base, "consumers", {"username": "confann", "plugins": {
+        "key-auth": {"key": "conf-ann-key"},
+        "basic-auth": {"username": "conf-ann", "password": "s3cret"},
+        "jwt-auth": {"key": "conf-ann-jwt", "secret": "jwt-secret"},
+        "hmac-auth": {"key_id": "conf-ann-hmac", "secret_key": "hmac-secret"}}})
+    admin(base, "consumers", {"username": "confbob", "group_id": "conf-trial", "plugins": {
+        "key-auth": {"key": "conf-bob-key"}}})
+    admin(base, "plugin_configs/conf-pc", {"plugins": {"key-auth": {}}})
+    routes = {
+        "conf-limited": {"uri": "/conf/limited", "plugins": {"limit-count": {
+            "count": 2, "time_window": 60, "rejected_code": 429, "policy": "local"}}},
+        "conf-rewrite": {"uri": "/conf/old/*", "plugins": {"proxy-rewrite": {
+            "regex_uri": ["^/conf/old/(.*)", "/new/$1"]}}},
+        "conf-key": {"uri": "/conf/key", "plugins": {"key-auth": {}}},
+        "conf-basic": {"uri": "/conf/basic", "plugins": {"basic-auth": {}}},
+        "conf-jwt": {"uri": "/conf/jwt", "plugins": {"jwt-auth": {}}},
+        "conf-jwt-exp": {"uri": "/conf/jwt-exp", "plugins": {"jwt-auth": {"claims_to_verify": ["exp"]}}},
+        "conf-white": {"uri": "/conf/white", "plugins": {"key-auth": {},
+            "consumer-restriction": {"whitelist": ["confann"]}}},
+        "conf-black": {"uri": "/conf/black", "plugins": {"key-auth": {},
+            "consumer-restriction": {"blacklist": ["confbob"], "rejected_code": 451,
+                                     "rejected_msg": "go away"}}},
+        "conf-route-id": {"uri": "/conf/route-id", "plugins": {
+            "consumer-restriction": {"type": "route_id", "blacklist": ["conf-route-id"]}}},
+        "conf-group": {"uri": "/conf/group", "plugins": {"key-auth": {}}},
+        "conf-pc": {"uri": "/conf/pc", "plugin_config_id": "conf-pc"},
+    }
+    routes.update(wave1_routes())
+    routes.update(block3_routes())
+    routes.update(block3b_routes())
+    routes.update(block4_routes())
+    routes.update(block5_routes())
+    routes.update(graphql_routes())
+    routes.update(threat_routes())
+    routes.update(masking_routes())
+    routes.update(callout_routes())
+    routes.update(composition_routes())
+    routes.update(otel_routes(base))
+    for rid, route in routes.items():
+        admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
+
+
+def wave1_routes():
+    cors_list = {"allow_origins": "https://a.test,https://b.test", "allow_methods": "GET,POST",
+                 "allow_headers": "x-a", "expose_headers": "x-b", "max_age": 60,
+                 "allow_credential": True, "timing_allow_origins": "https://a.test"}
+    return {
+        "w1-cors": {"uri": "/conf/w1/cors", "plugins": {"cors": {}}},
+        "w1-cors-list": {"uri": "/conf/w1/cors-list", "plugins": {"cors": cors_list}},
+        "w1-cors-regex": {"uri": "/conf/w1/cors-regex", "plugins": {"cors": {
+            "allow_origins_by_regex": [".*\\.example\\.com$"]}}},
+        "w1-cors-echo": {"uri": "/conf/w1/cors-echo", "plugins": {"cors": {
+            "allow_origins": "**", "allow_methods": "**", "allow_headers": "**"}}},
+        "w1-cors-auth": {"uri": "/conf/w1/cors-auth", "plugins": {
+            "cors": {"allow_origins": "https://a.test"}, "key-auth": {}}},
+        "w1-ip-white": {"uri": "/conf/w1/ip-white", "plugins": {
+            "real-ip": {"source": "http_x_real_ip"},
+            "ip-restriction": {"whitelist": ["203.0.113.0/24"]}}},
+        "w1-ip-black": {"uri": "/conf/w1/ip-black", "plugins": {"ip-restriction": {
+            "blacklist": ["0.0.0.0/0"], "message": "not you", "response_code": 404}}},
+        "w1-ua-deny": {"uri": "/conf/w1/ua-deny", "plugins": {"ua-restriction": {
+            "denylist": ["bad-bot", "^curl/"]}}},
+        "w1-ua-allow": {"uri": "/conf/w1/ua-allow", "plugins": {"ua-restriction": {
+            "allowlist": ["^Mozilla/"], "message": "browsers only"}}},
+        "w1-referer": {"uri": "/conf/w1/referer", "plugins": {"referer-restriction": {
+            "whitelist": ["good.test", "*.good.test"]}}},
+        "w1-referer-bypass": {"uri": "/conf/w1/referer-bypass", "plugins": {"referer-restriction": {
+            "blacklist": ["evil.test"], "bypass_missing": True, "message": "no evil"}}},
+        "w1-blocker": {"uri": "/conf/w1/blk/*", "plugins": {"uri-blocker": {
+            "block_rules": ["\\.php$", "/admin"], "case_insensitive": True}}},
+        "w1-blocker-msg": {"uri": "/conf/w1/blkmsg/*", "plugins": {"uri-blocker": {
+            "block_rules": ["secret"], "rejected_code": 410, "rejected_msg": "gone"}}},
+        "w1-limit-req": {"uri": "/conf/w1/limit-req", "plugins": {"limit-req": {
+            "rate": 0.1, "burst": 0, "key": "remote_addr", "nodelay": True, "rejected_code": 429}}},
+        "w1-limit-req-msg": {"uri": "/conf/w1/limit-req-msg", "plugins": {"limit-req": {
+            "rate": 0.1, "burst": 0, "key": "http_x_user", "rejected_msg": "slow"}}},
+        "w1-limit-conn": {"uri": "/conf/w1/limit-conn", "plugins": {"limit-conn": {
+            "conn": 1, "burst": 0, "default_conn_delay": 0.1, "key": "remote_addr"}}},
+        "w1-request-id": {"uri": "/conf/w1/request-id", "plugins": {"request-id": {}}},
+        "w1-mock": {"uri": "/conf/w1/mock", "plugins": {"mocking": {
+            "response_example": "id=$arg_id", "response_status": 201, "content_type": "text/plain",
+            "with_mock_header": False, "response_headers": {"x-mocked": "$arg_id"}}}},
+        "w1-redirect": {"uri": "/conf/w1/redirect", "plugins": {"redirect": {
+            "uri": "/new/$arg_to", "ret_code": 301, "append_query_string": True}}},
+        "w1-redirect-re": {"uri": "/conf/w1/redirect-re/*", "plugins": {"redirect": {
+            "regex_uri": ["^/conf/w1/redirect-re/(.*)", "/moved/$1"]}}},
+        "w1-https": {"uri": "/conf/w1/https", "plugins": {"redirect": {"http_to_https": True}}},
+        "w1-fault": {"uri": "/conf/w1/fault", "plugins": {"fault-injection": {"abort": {
+            "http_status": 418, "body": "nope $arg_x", "headers": {"x-fault": "yes"}}}}},
+        "w1-fault-bare": {"uri": "/conf/w1/fault-bare", "plugins": {"fault-injection": {"abort": {
+            "http_status": 503}}}},
+        "w1-fault-vars": {"uri": "/conf/w1/fault-vars", "plugins": {"fault-injection": {"abort": {
+            "http_status": 403, "vars": [[["arg_name", "==", "jack"]]]}}}},
+        "w1-vars-beta": {"uri": "/conf/w1/vars", "priority": 1, "vars": [["http_x_beta", "==", "1"]],
+            "plugins": {"mocking": {"response_example": "beta", "response_status": 202,
+                                    "content_type": "text/plain", "with_mock_header": False}}},
+        "w1-vars-stable": {"uri": "/conf/w1/vars"},
+        "w1-remote": {"uri": "/conf/w1/remote", "remote_addrs": ["10.255.255.1"]},
+    }
+
+
+RUN = str(int(time.time()))
+
+
+def block3_routes():
+    return {
+        "b3-rr-body": {"uri": "/conf/b3/rr-body", "plugins": {"response-rewrite": {
+            "body": "replaced\n", "status_code": 201, "headers": {"X-Rewritten": "yes"}}}},
+        "b3-rr-headers": {"uri": "/conf/b3/rr-headers", "plugins": {"response-rewrite": {
+            "headers": {"add": ["X-Rewritten: a"], "set": {"X-Status": "$status $uri"},
+                        "remove": ["Content-Type"]}}}},
+        "b3-rr-filter": {"uri": "/conf/b3/gz", "plugins": {"response-rewrite": {
+            "filters": [{"regex": "secret", "replace": "public", "scope": "global"},
+                        {"regex": "(a)(b)c", "replace": "$2$1"}]}}},
+        "b3-rr-vars": {"uri": "/conf/b3/rr-vars", "plugins": {"key-auth": {}, "response-rewrite": {
+            "vars": [["status", "==", 401]], "status_code": 403,
+            "body": "{\"error\":\"forbidden\"}\n"}}},
+        "b3-rr-b64": {"uri": "/conf/b3/rr-b64", "plugins": {"response-rewrite": {
+            "body": "aGVsbG8K", "body_base64": True}}},
+        "b3-breaker": {"uri": "/conf/b3/fail/*", "plugins": {"api-breaker": {
+            "break_response_code": 502, "break_response_body": "open\n",
+            "break_response_headers": [{"key": "X-Break", "value": "$uri"}],
+            "unhealthy": {"http_statuses": [500], "failures": 2}}}},
+        "b3-csrf": {"uri": "/conf/b3/csrf", "plugins": {"csrf": {"key": "conf-csrf-key"}}},
+    }
+
+
+def block3_cases():
+    fail = f"/conf/b3/fail/{RUN}"
+    forged = base64.b64encode(b'{"random":1,"expires":1,"sign":"x"}').decode()
+    csrf = "apisix-csrf-token"
+    return [
+        ("rewrite body and status", "GET", "/conf/b3/rr-body", {}),
+        ("rewrite headers", "GET", "/conf/b3/rr-headers", {}),
+        ("rewrite filters", "GET", "/conf/b3/gz", {}),
+        ("rewrite filters gzip", "GET", "/conf/b3/gz", {"Accept-Encoding": "gzip"}),
+        ("rewrite plugin reply", "GET", "/conf/b3/rr-vars", {}),
+        ("rewrite vars miss", "GET", "/conf/b3/rr-vars", {"apikey": "conf-ann-key"}),
+        ("rewrite base64 body", "GET", "/conf/b3/rr-b64", {}),
+        ("breaker failure #1", "GET", fail, {}),
+        ("breaker failure #2", "GET", fail, {}),
+        ("breaker open", "GET", fail, {}),
+        ("breaker other uri", "GET", fail + "-other", {}),
+        ("csrf GET", "GET", "/conf/b3/csrf", {}),
+        ("csrf POST no token", "POST", "/conf/b3/csrf", {}),
+        ("csrf POST no cookie", "POST", "/conf/b3/csrf", {csrf: forged}),
+        ("csrf POST mismatch", "POST", "/conf/b3/csrf", {csrf: "a", "Cookie": f"{csrf}={forged}"}),
+        ("csrf POST forged", "POST", "/conf/b3/csrf", {csrf: forged, "Cookie": f"{csrf}={forged}"}),
+    ]
+
+
+def block3b_routes():
+    dead = {"nodes": {"127.0.0.1:1": 1}}
+    order = {"type": "object", "required": ["item"], "properties": {
+        "item": {"type": "string", "minLength": 2},
+        "qty": {"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
+        "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": True}}}
+    return {
+        "b3-split": {"uri": "/conf/b3/split", "plugins": {"traffic-split": {"rules": [
+            {"match": [{"vars": [["http_x_canary", "==", "1"]]}],
+             "weighted_upstreams": [{"upstream": dead, "weight": 1}]}]}}},
+        "b3-split-missing": {"uri": "/conf/b3/split-missing", "plugins": {"traffic-split": {"rules": [
+            {"weighted_upstreams": [{"upstream_id": "conf-no-such-upstream"}]}]}}},
+        "b3-validate": {"uri": "/conf/b3/validate", "plugins": {"request-validation": {
+            "body_schema": order, "header_schema": {"required": ["x-client"]}}}},
+        "b3-validate-form": {"uri": "/conf/b3/validate-form", "plugins": {"request-validation": {
+            "body_schema": {"properties": {"a": {"type": "string", "enum": ["1", "2"]}}},
+            "rejected_code": 422, "rejected_msg": "bad form"}}},
+        "b3-client-control": {"uri": "/conf/b3/small", "plugins": {"client-control": {
+            "max_body_size": 10}}},
+        "b3-hmac": {"uri": "/conf/b3/hmac", "plugins": {"hmac-auth": {}}},
+        "b3-hmac-body": {"uri": "/conf/b3/hmac-body", "plugins": {"hmac-auth": {
+            "validate_request_body": True, "signed_headers": ["date", "digest"]}}},
+    }
+
+
+def block4_routes():
+    fa = {"uri": "http://upstream/auth/check", "request_headers": ["Authorization"],
+          "upstream_headers": ["X-User-ID"], "extra_headers": {"X-Extra": "$route_id"},
+          "client_headers": ["WWW-Authenticate", "X-Forwarded-Seen", "Location"]}
+    down = {"uri": "http://127.0.0.1:1/auth", "upstream_headers": ["X-User-ID"]}
+    gz = {"types": ["application/json"], "min_length": 1, "vary": True}
+    return {
+        "b4-gzip": {"uri": "/conf/b4/gz", "plugins": {"gzip": gz}},
+        "b4-gzip-default": {"uri": "/conf/b4/gz-default", "plugins": {"gzip": {}}},
+        "b4-gzip-min": {"uri": "/conf/b4/gz-min", "plugins": {"gzip": {**gz, "min_length": 100}}},
+        "b4-gzip-blocked": {"uri": "/conf/b4/gz-blocked", "plugins": {"gzip": {"types": "*"},
+            "uri-blocker": {"block_rules": ["blocked"], "rejected_code": 403}}},
+        "b4-gzip-fail": {"uri": "/conf/b4/gz-fail", "plugins": {"gzip": {"types": "*", "min_length": 1},
+            "proxy-rewrite": {"uri": "/conf/b3/fail"}}},
+        "b4-log-full": {"uri": "/conf/b4/log-full", "plugins": {"key-auth": {}, "http-logger": {
+            "uri": "http://logsink/full", "batch_max_size": 1, "include_req_body": True,
+            "include_resp_body": True, "auth_header": "Bearer t"}}},
+        "b4-log-fmt": {"uri": "/conf/b4/log-fmt", "plugins": {"http-logger": {
+            "uri": "http://logsink/fmt", "batch_max_size": 1, "concat_method": "new_line",
+            "log_format": LOG_FORMAT}}},
+        "b4-log-extra": {"uri": "/conf/b4/log-extra", "plugins": {"http-logger": {
+            "uri": "http://logsink/extra", "batch_max_size": 1,
+            "log_format_extra": {"probe": "$http_x_probe", "route_id": "overridden"}}}},
+        "b4-log-tcp": {"uri": "/conf/b4/log-tcp", "plugins": {"tcp-logger": {
+            "host": "logsink", "port": 5140, "batch_max_size": 1,
+            "log_format": {"probe": "$http_x_probe", "st": "$status", "u": "$uri"}}}},
+        "b4-log-udp": {"uri": "/conf/b4/log-udp", "plugins": {"udp-logger": {
+            "host": "logsink", "port": 5140, "batch_max_size": 1}}},
+        "b4-log-file": {"uri": "/conf/b4/log-file", "plugins": {"file-logger": {
+            "path": "/logs/file.log", "include_resp_body": True}}},
+        "b4-log-es": {"uri": "/conf/b4/log-es", "plugins": {"elasticsearch-logger": {
+            "endpoint_addr": "http://logsink/es", "field": {"index": "logs-{%Y}-$host"},
+            "auth": {"username": "u", "password": "p"}, "headers": {"X-Tenant": "t"},
+            "batch_max_size": 1, "log_format": {"probe": "$http_x_probe", "st": "$status"}}}},
+        "b4-log-ch": {"uri": "/conf/b4/log-ch", "plugins": {"clickhouse-logger": {
+            "endpoint_addr": "http://logsink/ch", "user": "u", "password": "p",
+            "database": "d", "logtable": "t", "batch_max_size": 1,
+            "log_format": {"probe": "$http_x_probe", "u": "$uri"}}}},
+        "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
+            "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
+        "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
+            "host": "http://upstream", "path_concat_mode": "prefix", "path": "/conf/b4"}}},
+        "b4-fa": {"uri": "/conf/b4/fa", "plugins": {"forward-auth": fa}},
+        "b4-fa-post": {"uri": "/conf/b4/fa-post", "plugins": {"forward-auth": {
+            **fa, "request_method": "POST"}}},
+        "b4-fa-down": {"uri": "/conf/b4/fa-down", "plugins": {"forward-auth": {
+            **down, "status_on_error": 503}}},
+        "b4-fa-degrade": {"uri": "/conf/b4/fa-degrade", "plugins": {"forward-auth": {
+            **down, "allow_degradation": True}}},
+    }
+
+
+def graphql_routes():
+    g = lambda path, plugins: {"uri": f"/conf/w2/gql/{path}", "plugins": plugins}
+    return {
+        "w2-depth": g("depth", {"graphql-depth-limit": {"max_depth": 3}}),
+        "w2-depth-log": g("depth-log", {"graphql-depth-limit": {"max_depth": 1, "action": "log"}}),
+        "w2-cx": g("cx", {"graphql-complexity": {"max_complexity": 5,
+            "field_costs": {"posts": 3, "free": 0}}}),
+        "w2-cx-list": g("cx-list", {"graphql-complexity": {"max_complexity": 50,
+            "list_size_argument": "limit"}}),
+        "w2-intro": g("intro", {"graphql-introspection-guard": {
+            "allowed_operation_names": ["IntrospectionQuery"]}}),
+        "w2-intro-off": g("intro-off", {"graphql-introspection-guard": {"block_introspection": False}}),
+        "w2-allow": g("allow", {"graphql-allowlist": {"enforce": True, "allowed_queries": [
+            {"name": "me", "hash": hashlib.md5(b"{ me { id } }").hexdigest()}]}}),
+        "w2-allow-log": g("allow-log", {"graphql-allowlist": {}}),
+        "w2-fuzz": g("fuzz", {"graphql-complexity": {"max_complexity": 1, "list_size_argument": "n",
+            "field_costs": {"b": 2}}, "graphql-depth-limit": {"max_depth": 100}}),
+        "w2-all": g("all", {"graphql-depth-limit": {"max_depth": 2},
+            "graphql-complexity": {"max_complexity": 3},
+            "graphql-introspection-guard": {}}),
+    }
+
+
+def graphql_cases():
+    q = lambda query, **extra: json.dumps({"query": query, **extra})
+    post = lambda name, path, body, ct="application/json": (
+        name, "POST", f"/conf/w2/gql/{path}", {"Content-Type": ct}, body)
+    deep = "{ a { b { c { d } } } }"
+    return [
+        post("gql depth ok", "depth", q("{ a { b { c } } }")),
+        post("gql depth exceeded", "depth", q(deep)),
+        post("gql depth braces in strings", "depth", q('{ a(s: "{{{{\\"{") { b } }')),
+        post("gql depth log only", "depth-log", q(deep)),
+        post("gql not json", "depth", "{ a { b { c { d } } } }", "text/plain"),
+        post("gql no query", "depth", json.dumps({"variables": {}})),
+        post("gql query not a string", "depth", json.dumps({"query": 5})),
+        post("gql json string", "depth", json.dumps("x")),
+        post("gql json number", "depth", "5"),
+        ("gql GET no body", "GET", "/conf/w2/gql/depth?query={a{b{c{d}}}}", {}),
+        post("gql complexity ok", "cx", q("{ me { id name } }")),
+        post("gql complexity exceeded", "cx", q("{ me { id name posts { title } } }")),
+        post("gql complexity zero cost", "cx", q("query Q { free free free free free free me }")),
+        post("gql complexity commas", "cx", q("{a,b,c,d,e,f}")),
+        post("gql complexity list arg", "cx-list", q("{ users(limit: 10) { id name } other }")),
+        post("gql complexity list later", "cx-list",
+             q("{ a b c d e f g h i j k { x(limit: 9) } }")),
+        post("gql complexity huge list", "cx-list", q("{ u(limit: 99999999999999999999) { id } }")),
+        post("gql introspection blocked", "intro", q("{ __schema { types { name } } }")),
+        post("gql introspection __type", "intro", q('{ __type(name: "User") { name } }')),
+        post("gql introspection allowed name", "intro",
+             q("query IntrospectionQuery { __schema { types { name } } }")),
+        post("gql introspection allowed by field", "intro",
+             q("{ __schema { types { name } } }", operationName="IntrospectionQuery")),
+        post("gql introspection other name", "intro",
+             q("query IntrospectionQuery { __schema { types { name } } }", operationName="Other")),
+        post("gql introspection null name", "intro",
+             q("query IntrospectionQuery { __schema { a } }", operationName=None)),
+        post("gql introspection plain query", "intro", q("{ me { id } }")),
+        post("gql introspection off", "intro-off", q("{ __schema { a } }")),
+        post("gql allowlist known", "allow", q("  {  me\n {\tid }   }  ")),
+        post("gql allowlist unknown", "allow", q("{ me { id name } }")),
+        post("gql allowlist log only", "allow-log", q("{ anything }")),
+        post("gql all depth first", "all", q("{ __schema { a { b } } }")),
+        post("gql all complexity", "all", q("{ a b c d }")),
+        post("gql all introspection", "all", q("{ __type }")),
+    ]
+
+
+def threat_routes():
+    t = lambda path, conf: {"uri": f"/conf/w2/tp/{path}", "plugins": {"threat-protection": conf}}
+    return {
+        "w2-tp": t("default", {}),
+        "w2-tp-limits": t("limits", {"json": {"max_depth": 3, "max_array_length": 3,
+            "max_object_entries": 3, "max_string_length": 5, "max_body_size": 200}}),
+        "w2-tp-headers": t("headers", {"injection": {"scan_headers": True}}),
+        "w2-tp-off": t("off", {"injection": {"sql_injection": False, "xss": False}}),
+        "w2-tp-xss-only": t("xss-only", {"injection": {"sql_injection": False, "scan_query": False}}),
+        "w2-tp-log": t("log", {"action": "log", "json": {"max_body_size": 10}}),
+    }
+
+
+def threat_cases():
+    js = {"Content-Type": "application/json"}
+    get = lambda name, path, headers=None: (name, "GET", f"/conf/w2/tp/{path}", headers or {})
+    post = lambda name, path, body, headers=js: (name, "POST", f"/conf/w2/tp/{path}", headers, body)
+    deep = lambda n: "[" * n + "]" * n
+    return [
+        get("tp clean", "default?q=hello&page=2"),
+        get("tp sql or", "default?user=%27%20OR%201%3D1"),
+        get("tp sql union", "default?q=1+UNION+SELECT+password"),
+        get("tp sql comment", "default?q=a--%20b"),
+        get("tp sql sleep case", "default?q=SlEeP(5)"),
+        get("tp xss script", "default?q=%3Cscript%3Ealert(1)"),
+        get("tp xss onerror", "default?q=x%20onerror%3Dalert"),
+        get("tp xss document", "default?q=document.cookie"),
+        get("tp valueless arg", "default?%3Cscript%3E"),
+        get("tp repeated arg", "default?a=1&a=%3Cscript"),
+        get("tp header ignored", "default", {"X-Q": "<script>"}),
+        get("tp header scanned", "headers", {"X-Q": "<script>"}),
+        get("tp header sql", "headers", {"X-Q": "1; DROP TABLE x"}),
+        get("tp header ok", "headers", {"X-Q": "plain value"}),
+        get("tp patterns off", "off?q=%3Cscript%3E%27%20OR%201%3D1"),
+        get("tp xss only query off", "xss-only?q=%3Cscript%3E"),
+        post("tp xss only body", "xss-only", '{"a":"<iframe src=x>"}'),
+        post("tp xss only sql body", "xss-only", '{"a":"x UNION SELECT y"}'),
+        post("tp body clean", "default", '{"a":[1,2,{"b":"c"}]}'),
+        post("tp body sql", "default", '{"q":"1 UNION SELECT 2"}'),
+        post("tp body xss", "default", "<svg x onload=1>", {"Content-Type": "text/plain"}),
+        post("tp body newline dot", "default", "/* a\n b */", {"Content-Type": "text/plain"}),
+        post("tp json depth", "limits", '{"a":{"b":{"c":1}}}'),
+        post("tp json depth ok", "limits", '{"a":{"b":1}}'),
+        post("tp json array", "limits", "[1,2,3,4]"),
+        post("tp json entries", "limits", '{"a":1,"b":2,"c":3,"d":4}'),
+        post("tp json string", "limits", '["abcdef"]'),
+        post("tp json key", "limits", '{"abcdef":1}'),
+        post("tp json not json type", "limits", '{"a":{"b":{"c":1}}}', {"Content-Type": "text/plain"}),
+        post("tp json charset", "limits", '{"a":{"b":{"c":1}}}',
+             {"Content-Type": "application/json; charset=utf-8"}),
+        post("tp json invalid", "limits", '{"a":{"b":{"c":', js),
+        post("tp body too large", "limits", "x" * 201, {"Content-Type": "text/plain"}),
+        post("tp body at limit", "limits", "x" * 200, {"Content-Type": "text/plain"}),
+        post("tp json very deep", "default", deep(30)),
+        post("tp json deeper than cjson", "default", deep(1001)),
+        post("tp json just under cjson", "default", deep(999)),
+        post("tp json at cjson limit", "default", deep(1000)),
+        post("tp log only", "log", '{"q":"<script>"}'),
+        get("tp log only query", "log?q=%3Cscript%3E"),
+    ]
+
+
+# logsink answers POSTs to /echo with their body and content type
+ECHO_SINK = {"type": "roundrobin", "nodes": {"logsink:80": 1}}
+
+
+def masking_routes():
+    m = lambda path, conf: {"uri": f"/conf/w2/dm/{path}", "plugins": {"data-masking": conf}}
+    rules = [
+        {"path": "$.cpf"}, {"path": "$.email", "strategy": "email"},
+        {"path": "$.phone", "strategy": "phone"},
+        {"path": "$.card", "strategy": "partial"}, {"path": "$.n", "strategy": "partial", "visible_chars": 2},
+        {"path": "$.nil", "replacement": "[null]"}, {"path": "$.short", "strategy": "partial"},
+        {"path": "$.url", "strategy": "hash"}, {"path": "$.pi", "strategy": "partial"},
+        {"path": "$.data[*].email", "strategy": "email"}, {"path": "$.tags[*]", "replacement": "[x]"},
+        {"path": "$.deep.inner.secret", "strategy": "hash"}, {"path": "$.missing.path"},
+        {"path": "$.ok", "strategy": "email"}, {"path": "$.uni", "strategy": "partial"},
+        {"path": "$.empty[*]"}, {"path": "$"},
+    ]
+    return {
+        "w2-dm": m("all", {"rules": rules}),
+        "w2-dm-debug": m("debug", {"rules": [{"path": "$.cpf"}], "enabled_for_debug": True}),
+        "w2-dm-types": m("types", {"rules": [{"path": "$.cpf"}], "content_types": ["text/html"]}),
+        "w2-dm-wild": m("wild", {"rules": [{"path": "$.data[*]"}, {"path": "deep.inner"},
+                                           {"path": "$.obj[*]"}, {"path": "$.phone[*]"}]}),
+        "w2-dm-phones": {"uri": "/conf/w2/dmp/*", "upstream": ECHO_SINK, "plugins": {"data-masking": {"rules": [
+            {"path": "$.a", "strategy": "phone"}, {"path": "$.b", "strategy": "phone"},
+            {"path": "$.c", "strategy": "phone"}, {"path": "$.d", "strategy": "phone"},
+            {"path": "$.e", "strategy": "email"}, {"path": "$.f", "strategy": "email"},
+            {"path": "$.g", "strategy": "partial", "visible_chars": 10}]}},
+        },
+    }
+
+
+def masking_cases():
+    return [
+        ("dm strategies", "GET", "/conf/w2/dm/all", {}),
+        ("dm debug bypass", "GET", "/conf/w2/dm/debug", {"X-FuseOne-Debug": "1"}),
+        ("dm debug not asked", "GET", "/conf/w2/dm/debug", {}),
+        ("dm other content type", "GET", "/conf/w2/dm/types", {}),
+        ("dm wildcards", "GET", "/conf/w2/dm/wild", {}),
+        ("dm HEAD", "HEAD", "/conf/w2/dm/all", {}),
+        ("dm not json", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"}, "not json"),
+        ("dm empty body", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"}),
+        ("dm root array", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"}, '[{"a":"1"}]'),
+        ("dm phones and emails", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"},
+         '{"a":"+55 (11) 9876-5432","b":"1234","c":"11987654321","d":"x+1-2-3-4-5",'
+         '"e":"@nowhere","f":"j@x","g":"short"}'),
+    ]
+
+
+CALLOUT = "http://logsink/callout"
+
+
+def callout_routes():
+    c = lambda path, conf: {"uri": f"/conf/w2/co/{path}", "plugins": {"http-callout": conf}}
+    extract = [{"source": "$.user.id", "target_header": "X-User"},
+               {"source": "$.items[*].id", "target_header": "X-Item"},
+               {"source": "$.n", "target_header": "X-N"}, {"source": "$.pi", "target_header": "X-Pi"},
+               {"source": "$.flag", "target_header": "X-Flag"}, {"source": "$.off", "target_header": "X-Off"},
+               {"source": "$.nil", "target_header": "X-Nil"},
+               {"source": "s", "target_header": "X-S"}, {"source": "$.missing.x", "target_header": "X-Q"},
+               {"source": "$.s[*]", "target_header": "X-All-Present"}]
+    down = "http://callout-nowhere.invalid/x"
+    return {
+        "w2-co": c("extract", {"uri": CALLOUT + "/ok?id=$arg_id&t=$http_x_tenant&none=$nope",
+            "headers": {"X-Tenant": "$http_x_tenant", "X-Num": 5, "X-Route": "$uri"},
+            "extract": extract}),
+        "w2-co-post": c("post", {"uri": CALLOUT + "/post", "method": "POST",
+            "body": '{"path":"$uri","m":"$request_method","q":"$args"}',
+            "headers": {"Content-Type": "application/x-custom"}}),
+        "w2-co-put": c("put", {"uri": CALLOUT + "/put", "method": "PUT"}),
+        "w2-co-401": c("401", {"uri": CALLOUT + "/status/401", "extract": extract}),
+        "w2-co-err": c("err", {"uri": CALLOUT + "/status/500", "exit_on_error": True}),
+        "w2-co-err-down": c("err-down", {"uri": down, "exit_on_error": True,
+            "error_status": 502, "error_message": "callout down"}),
+        "w2-co-status": c("status", {"uri": CALLOUT + "/status/401", "exit_on_status": [401, 403],
+            "error_status": 401, "error_message": "nope"}),
+        "w2-co-status-other": c("status-other", {"uri": CALLOUT + "/status/500",
+            "exit_on_status": [401]}),
+        "w2-co-status-down": c("status-down", {"uri": down, "exit_on_status": [401],
+            "exit_on_error": True}),
+        "w2-co-ssrf": c("ssrf", {"uri": "http://10.1.2.3/x", "exit_on_error": True}),
+        "w2-co-ssrf-embedded": c("ssrf-embedded", {"uri": "http://a.192.168.0.1.nip.io/x",
+            "exit_on_error": True}),
+        "w2-co-ssrf-var": c("ssrf-var", {"uri": "http://$http_x_target/x", "exit_on_error": True}),
+        "w2-co-notjson": c("notjson", {"uri": CALLOUT + "/notjson", "extract": extract}),
+        "w2-co-slow": c("slow", {"uri": CALLOUT + "/slow", "read_timeout": 500, "exit_on_error": True}),
+        "w2-co-fire": c("fire", {"uri": CALLOUT + "/fire?u=$uri", "fire_and_forget": True,
+            "method": "POST", "body": "$uri", "headers": {"X-Raw": "$uri"}}),
+        "w2-co-fire-ssrf": c("fire-ssrf", {"uri": "http://127.0.0.1/x", "fire_and_forget": True}),
+        "w2-co-cache": c("cache", {"uri": CALLOUT + "/cached?id=$arg_id", "cache_ttl": 60,
+            "extract": [{"source": "$.query", "target_header": "X-User"}]}),
+    }
+
+
+def callout_cases():
+    get = lambda name, path, headers=None: (name, "GET", f"/conf/w2/co/{path}", headers or {})
+    run = str(time.time_ns())
+    return [
+        get("callout extract", "extract?id=7", {"X-Tenant": "acme", "X-User": "spoof"}),
+        get("callout POST", "post?a=1"),
+        get("callout PUT", "put"),
+        get("callout 401 continues", "401"),
+        get("callout exit on error", "err"),
+        get("callout exit when down", "err-down"),
+        get("callout exit on status", "status"),
+        get("callout other status", "status-other"),
+        get("callout status mode down", "status-down"),
+        get("callout SSRF literal", "ssrf"),
+        get("callout SSRF embedded", "ssrf-embedded"),
+        get("callout SSRF from a var", "ssrf-var", {"X-Target": "192.168.1.1"}),
+        get("callout var host public", "ssrf-var", {"X-Target": "callout-nowhere.invalid"}),
+        get("callout not json", "notjson"),
+        get("callout read timeout", "slow"),
+        get("callout fire and forget", "fire"),
+        get("callout fire SSRF", "fire-ssrf"),
+        get("callout cached", f"cache?id={run}"),
+        get("callout cached again", f"cache?id={run}"),
+    ]
+
+
+def composition_routes():
+    c = lambda path, conf: {"uri": f"/conf/w2/ac/{path}", "plugins": {"api-composition": conf}}
+    extract = [{"source": "$.user.id", "target": "uid"}, {"source": "$.items[*]", "target": "items"},
+               {"source": "$.n", "target": "n"}, {"source": "$.pi", "target": "pi"},
+               {"source": "$.nil", "target": "nil"}, {"source": "$.off", "target": "off"},
+               {"source": "$.items[*].id", "target": "none"}, {"source": "$.items.2.id", "target": "second"},
+               {"source": "items.1", "target": "first"}, {"source": "$.user.1", "target": "none2"},
+               {"source": "$.empty[*]", "target": "empty"}, {"source": "$.user[*]", "target": "uw"}]
+    steps = [
+        {"id": "u", "uri": CALLOUT + "/ok?id=$arg_id", "extract": extract},
+        {"id": "p", "uri": CALLOUT + "/p?u=$ctx.uid&n=$ctx.n&pi=$ctx.pi&off=$ctx.off&r=$uri",
+         "method": "POST", "headers": {"X-U": "$ctx.uid", "X-Items": "$ctx.items"},
+         "body": '{"items":$ctx.items,"nil":"$ctx.nil","first":$ctx.first,"x":"$ctx.x$ctx"}'},
+        {"id": "t", "uri": CALLOUT + "/notjson"},
+        {"id": "e", "uri": CALLOUT + "/empty"},
+        {"id": "f", "uri": CALLOUT + "/false"},
+        {"id": "s", "uri": CALLOUT + "/status/500"},
+        {"id": "h", "uri": CALLOUT + "/head", "method": "HEAD"},
+        {"id": "put", "uri": CALLOUT + "/put", "method": "PUT", "headers": {"Content-Type": "text/x"}},
+    ]
+    template = ('{"uid": "$ctx.uid", "items": $ctx.items, "p": $ctx.p, "t": "$ctx.t", "e": "$ctx.e",'
+                ' "f": "$ctx.f", "s": $ctx.s, "second": $ctx.second, "empty": $ctx.empty, "uw": $ctx.uw,'
+                ' "none": "$ctx.none", "h": "$ctx.h", "uri": "$uri", "arg": "$arg_id"}')
+    abort = lambda uri, **kw: {"steps": [{"id": "x", "uri": uri, "on_error": "abort", **kw},
+                                         {"id": "after", "uri": CALLOUT + "/after"}]}
+    return {
+        "w2-ac-seq": c("seq", {"steps": steps, "response_template": template}),
+        "w2-ac-all": c("all", {"steps": steps}),
+        "w2-ac-par": c("par", {"steps": steps, "execution": "parallel", "response_template": template}),
+        "w2-ac-text": c("text", {"steps": [{"id": "u", "uri": CALLOUT + "/ok", "extract": extract}],
+            "response_template": "uid=$ctx.uid first=$ctx.first pi=$ctx.pi nil=$ctx.nil off=$ctx.off "
+                                 "missing=$ctx.missing uri=$uri raw=$ctx $1 $ctx.9",
+            "response_status": 203, "response_content_type": "text/plain"}),
+        "w2-ac-raw": c("raw", {"steps": [{"id": "r", "uri": CALLOUT + "/raw"},
+                                         {"id": "o", "uri": CALLOUT + "/one"}]}),
+        "w2-ac-onetext": c("onetext", {"steps": [{"id": "o", "uri": CALLOUT + "/one"}],
+            "response_template": "o=$ctx.o", "response_content_type": "text/plain"}),
+        "w2-ac-false": c("false", {"steps": [{"id": "o", "uri": CALLOUT + "/one"}],
+            "response_template": "false"}),
+        "w2-ac-fallback": c("fallback", {"steps": [
+            {"id": "a", "uri": "http://callout-nowhere.invalid/x"},
+            {"id": "b", "uri": "http://logsink:1/x", "on_error": "fallback", "fallback_value": '{"d": 1}'},
+            {"id": "c", "uri": "http://10.0.0.1/x", "on_error": "fallback", "fallback_value": "false"},
+            {"id": "d", "uri": "$arg_nope", "on_error": "fallback"},
+            {"id": "e", "uri": "$arg_nope", "on_error": "fallback", "fallback_value": "null"},
+            {"id": "f", "uri": "$arg_nope", "on_error": "fallback", "fallback_value": "[]"}]}),
+        "w2-ac-dns": c("dns", abort("http://callout-nowhere.invalid/x")),
+        "w2-ac-refused": c("refused", abort("http://logsink:1/x")),
+        "w2-ac-ssrf": c("ssrf", abort("http://10.1.2.3/x")),
+        "w2-ac-ssrf-name": c("ssrf-name", abort("http://10.1.2.3.invalid/x")),
+        "w2-ac-ssrf-var": c("ssrf-var", abort("http://$http_x_target/x")),
+        "w2-ac-empty": c("empty", abort("$arg_u")),
+        "w2-ac-baduri": c("baduri", abort("ftp://logsink/x")),
+        "w2-ac-slow": c("slow", abort(CALLOUT + "/slow", timeout=500)),
+        "w2-ac-par-abort": c("par-abort", {"execution": "parallel", "steps": [
+            {"id": "ok", "uri": CALLOUT + "/one"},
+            {"id": "x", "uri": "http://10.1.2.3/x", "on_error": "abort"}]}),
+    }
+
+
+OTEL_METADATA = {
+    "collector": {"address": "logsink:80", "request_headers": {"X-Bench": "otel"}},
+    "resource": {"service.name": "bench", "env": "conf", "n": 1, "on": True},
+    "batch_span_processor": {"inactive_timeout": 0.2, "batch_timeout": 0.4},
+    "trace_id_source": "x-request-id", "set_ngx_var": True,
+}
+
+
+def otel_routes(base):
+    admin(base, "plugin_metadata/opentelemetry", OTEL_METADATA)
+    admin(base, "services/conf-ot-svc", {"name": "otsvc"})
+    on = {"sampler": {"name": "always_on"}}
+    r = lambda path, plugins, **kw: {"uri": f"/conf/w2/ot/{path}", "upstream": ECHO_SINK,
+                                     "plugins": plugins, **kw}
+    return {
+        "w2-ot-on": r("on/*", {"fuseone-timing": {}, "proxy-rewrite": {"headers": {"set": {"x-rw": "1"}}},
+            "opentelemetry": {**on,
+                "additional_attributes": ["route_id", "upstream_status", "upstream_addr", "nope",
+                                          "http_x_tenant", "upstream_response_time"],
+                "additional_header_prefix_attributes": ["x-t*", "X_Other", "missing", "X-*"]}},
+            name="ot-on"),
+        "w2-ot-off": r("off", {"opentelemetry": {}}),
+        "w2-ot-parent": r("parent", {"opentelemetry": {"sampler": {"name": "parent_base"}}}),
+        "w2-ot-ratio": r("ratio", {"opentelemetry": {"sampler": {"name": "trace_id_ratio",
+                                                                  "options": {"fraction": 0.5}}}}),
+        "w2-ot-svc": r("svc", {"opentelemetry": on}, service_id="conf-ot-svc"),
+        "w2-ot-key": r("key", {"key-auth": {}, "opentelemetry": on}),
+        "w2-ot-fault": r("fault", {"opentelemetry": on, "fault-injection": {"abort": {
+            "http_status": 503, "body": "down"}}}),
+        "w2-ot-down": {"uri": "/conf/w2/ot/down", "upstream": {"type": "roundrobin",
+            "nodes": {"logsink:1": 1}}, "plugins": {"opentelemetry": on}},
+    }
+
+
+def otel_crosscheck(args):
+    """The spans each gateway exports, and the trace context its upstream
+    gets, for the same requests (trace ids differ per gateway)."""
+    import secrets
+    span_id = "b7ad6b7169203331"
+    # (name, path, headers(tid), sampled): tid is the trace id to expect
+    cases = [
+        ("sampled", "on/a?q=1", lambda t: {"X-Request-Id": t.upper(), "X-Tenant": "acme",
+                                           "X-Other": "o", "User-Agent": "bench"}, True),
+        ("remote parent", "on/b", lambda t: {"traceparent": f"00-{t}-{span_id}-00",
+                                             "tracestate": "a=1, b=2", "User-Agent": "bench"}, True),
+        ("bad tracestate", "on/b", lambda t: {"traceparent": f"00-{t}-{span_id}-01",
+                                              "tracestate": "A=1", "User-Agent": "bench"}, True),
+        ("always off", "off", lambda t: {"X-Request-Id": t}, False),
+        ("parent sampled", "parent", lambda t: {"traceparent": f"00-{t}-{span_id}-01"}, True),
+        ("parent not sampled", "parent", lambda t: {"traceparent": f"00-{t}-{span_id}-00"}, False),
+        ("no parent", "parent", lambda t: {"X-Request-Id": t}, False),
+        ("ratio low", "ratio", lambda t: {"X-Request-Id": "00000001" + t[8:]}, True),
+        ("ratio high", "ratio", lambda t: {"X-Request-Id": "ffffffff" + t[8:]}, False),
+        ("service", "svc", lambda t: {"X-Request-Id": t}, True),
+        ("plugin reply", "key", lambda t: {"X-Request-Id": t}, True),
+        ("plugin 5xx", "fault", lambda t: {"X-Request-Id": t}, True),
+        ("upstream down", "down", lambda t: {"X-Request-Id": t}, True),
+    ]
+    checks = []
+    for name, path, headers, sampled in cases:
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            tid = secrets.token_hex(16)
+            h = headers(tid)
+            tid = h.get("X-Request-Id", tid).lower()
+            offset = os.path.getsize(LOG_FILE)
+            status, _, body = http("GET", f"{base}/conf/w2/ot/{path}", h)
+            span = None
+            for _ in range(20 if sampled else 8):
+                time.sleep(0.15)
+                with open(LOG_FILE) as f:
+                    f.seek(offset)
+                    for line in f:
+                        rec = json.loads(line)
+                        if rec["path"] == "/v1/traces":
+                            for sp in json.loads(rec["body"]):
+                                if sp["trace_id"] == tid:
+                                    span = (sp, rec["headers"])
+                if span:
+                    break
+            upstream = json.loads(body) if status == 200 else {}
+            seen[gw] = otel_comparable(status, span, upstream, tid)
+        ok = seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((f"otel {name}", ok, detail))
+    return checks
+
+
+def otel_comparable(status, found, upstream, tid):
+    out = {"status": status}
+    parent = upstream.get("traceparent")
+    out["tracestate"] = upstream.get("tracestate")
+    if not found:
+        # not sampled: the context still goes upstream, flags 00
+        out["traceparent"] = parent and re.sub(r"-[0-9a-f]{16}-", "-SPAN-", parent.replace(tid, "TID"))
+        return out
+    span, headers = found
+    if parent:
+        out["traceparent"] = parent.replace(tid, "TID").replace(span["span_id"], "SPAN")
+    out["collector headers"] = {k: headers.get(k) for k in ("content-type", "x-bench")}
+    attrs = dict(span["attributes"])
+    for k in ("upstream_response_time", "fuseone.rewrite_ms", "fuseone.access_plus_upstream_ms",
+              "fuseone.header_filter_ms", "fuseone.plugin_timing"):
+        if k in attrs:
+            attrs[k] = "SET"
+    resource = {k: v for k, v in span["resource"].items() if not k.startswith("telemetry.sdk.")}
+    resource["hostname"] = "SET" if resource.get("hostname") else None
+    out.update({k: span[k] for k in ("name", "kind", "trace_state", "parent_span_id", "status")})
+    out.update(attributes=attrs, resource=resource, timed=span["end"] >= span["start"] > 0)
+    return out
+
+
+def composition_cases():
+    get = lambda name, path, headers=None: (name, "GET", f"/conf/w2/ac/{path}", headers or {})
+    return [
+        get("composition sequential", "seq?id=7"),
+        get("composition everything stored", "all?id=7"),
+        get("composition parallel", "par?id=7"),
+        get("composition text", "text"),
+        get("composition raw answers", "raw"),
+        get("composition object in text", "onetext"),
+        get("composition template false", "false"),
+        get("composition fallbacks", "fallback"),
+        get("composition abort dns", "dns"),
+        get("composition abort refused", "refused"),
+        get("composition abort SSRF", "ssrf"),
+        get("composition SSRF name", "ssrf-name"),
+        get("composition SSRF from a var", "ssrf-var", {"X-Target": "192.168.1.1"}),
+        get("composition empty URI", "empty"),
+        get("composition URI from a var", "empty?u=" + CALLOUT + "/one"),
+        get("composition bad URI", "baduri"),
+        get("composition timeout", "slow"),
+        get("composition parallel abort", "par-abort"),
+    ]
+
+
+IDP = "http://logsink/idp"
+
+
+def block5_routes():
+    base = {"client_id": "fuse-client", "discovery": f"{IDP}/.well-known/openid-configuration",
+            "bearer_only": True, "ssl_verify": False}
+    jwks = {**base, "use_jwks": True, "upstream_headers": [
+        {"header": "X-Sub", "path": ["sub"]}, {"header": "X-Roles", "path": ["realm_access", "roles"]},
+        {"header": "X-N", "path": ["n"]}, {"header": "X-Flag", "path": ["flag"]},
+        {"header": "X-Empty", "path": ["empty"]}, {"header": "X-Missing", "path": ["nope", "x"]}]}
+    intro = {**base, "client_secret": "s3cr:t/", "introspection_endpoint": f"{IDP}/introspect",
+             "introspection_addon_headers": ["X-Tenant"],
+             "upstream_headers": [{"header": "X-Sub", "path": ["sub"]}]}
+    with open(RSA_PUB) as f:
+        pub = f.read()
+    oidc = lambda path, conf: {"uri": f"/conf/b5/{path}", "plugins": {"openid-connect": conf}}
+    return {
+        "b5-jwks": oidc("jwks", jwks),
+        "b5-pk": oidc("pk", {**base, "public_key": pub, "realm": "fuse",
+                            "access_token_in_authorization_header": True, "set_userinfo_header": False,
+                            "claim_validator": {"issuer": {"valid_issuers": ["https://idp.example"]}}}),
+        "b5-scopes": oidc("scopes", {**jwks, "required_scopes": ["read", "admin"]}),
+        "b5-aud": oidc("aud", {**jwks, "claim_validator": {"audience": {"match_with_client_id": True}}}),
+        "b5-aud-req": oidc("aud-req", {**intro, "claim_validator": {"audience": {
+            "claim": "client_id", "required": True}}}),
+        "b5-schema": oidc("schema", {**jwks, "claim_schema": {"type": "object", "required": ["email"],
+            "properties": {"email": {"type": "string", "pattern": "@example\\.com$"}}}}),
+        "b5-no-token-header": oidc("no-token-header", {**jwks, "set_access_token_header": False}),
+        "b5-down": oidc("down", {**jwks, "discovery": f"{IDP}/missing"}),
+        "b5-intro": oidc("intro", intro),
+        "b5-intro-iss": oidc("intro-iss", {**intro, "claim_validator": {"issuer": {
+            "valid_issuers": ["https://idp.example"]}}}),
+        "b5-intro-post": oidc("intro-post", {**intro, "introspection_endpoint_auth_method":
+                                             "client_secret_post"}),
+        "b5-intro-down": oidc("intro-down", {**intro, "introspection_endpoint":
+                                             "http://127.0.0.1:1/introspect"}),
+    }
+
+
+def block5_cases():
+    now = int(time.time())
+    claims = {"iss": "https://idp.example", "sub": "u1", "aud": "fuse-client", "scope": "read write",
+              "email": "ann@example.com", "realm_access": {"roles": ["admin", "dev"]}, "n": 42,
+              "flag": True, "empty": [], "iat": now, "exp": now + 3600}
+    good = rs256(claims)
+    bearer = lambda t: {"Authorization": f"Bearer {t}"}
+    run = str(now)  # introspection results are cached per token
+    return [
+        ("oidc jwks valid", "GET", "/conf/b5/jwks", bearer(good)),
+        ("oidc jwks lowercase scheme", "GET", "/conf/b5/jwks", {"Authorization": f"bearer {good}"}),
+        ("oidc spoofed headers", "GET", "/conf/b5/jwks", {**bearer(good), "X-Userinfo": "x",
+         "X-ID-Token": "x", "X-Refresh-Token": "x", "X-Raw-ID-Token": "x", "X-Sub": "admin"}),
+        ("oidc no token", "GET", "/conf/b5/jwks", {"X-Sub": "admin"}),
+        ("oidc basic scheme", "GET", "/conf/b5/jwks", {"Authorization": "Basic YTpi"}),
+        ("oidc bare scheme", "GET", "/conf/b5/jwks", {"Authorization": "Bearer"}),
+        ("oidc empty token", "GET", "/conf/b5/jwks", {"Authorization": "Bearer "}),
+        ("oidc X-Access-Token", "GET", "/conf/b5/jwks", {"X-Access-Token": good}),
+        ("oidc expired", "GET", "/conf/b5/jwks", bearer(rs256({**claims, "exp": now - 1000}))),
+        ("oidc expired in slack", "GET", "/conf/b5/jwks", bearer(rs256({**claims, "exp": now - 30}))),
+        ("oidc not yet valid", "GET", "/conf/b5/jwks", bearer(rs256({**claims, "nbf": now + 1000}))),
+        ("oidc other issuer", "GET", "/conf/b5/jwks",
+         bearer(rs256({**claims, "iss": "https://evil.example"}))),
+        ("oidc no issuer", "GET", "/conf/b5/jwks",
+         bearer(rs256({k: v for k, v in claims.items() if k != "iss"}))),
+        ("oidc other key", "GET", "/conf/b5/jwks", bearer(rs256(claims, key=OTHER_KEY))),
+        ("oidc unknown kid", "GET", "/conf/b5/jwks", bearer(rs256(claims, kid="k9"))),
+        ("oidc no kid", "GET", "/conf/b5/jwks", bearer(rs256(claims, kid=None))),
+        ("oidc garbage token", "GET", "/conf/b5/jwks", bearer("abc")),
+        ("oidc bad base64", "GET", "/conf/b5/jwks", bearer("a.b.c")),
+        ("oidc HS256 token", "GET", "/conf/b5/jwks", bearer(jwt(claims))),
+        ("oidc alg none", "GET", "/conf/b5/jwks",
+         bearer(b64url(b'{"alg":"none"}') + "." + b64url(json.dumps(claims).encode()) + ".")),
+        ("oidc public key valid", "GET", "/conf/b5/pk", bearer(good)),
+        ("oidc public key no token", "GET", "/conf/b5/pk", {}),
+        ("oidc public key other issuer", "GET", "/conf/b5/pk",
+         bearer(rs256({**claims, "iss": "https://evil.example"}))),
+        ("oidc scopes missing", "GET", "/conf/b5/scopes", bearer(good)),
+        ("oidc scopes present", "GET", "/conf/b5/scopes",
+         bearer(rs256({**claims, "scope": "admin read"}))),
+        ("oidc audience match", "GET", "/conf/b5/aud", bearer(good)),
+        ("oidc audience list", "GET", "/conf/b5/aud",
+         bearer(rs256({**claims, "aud": ["x", "fuse-client"]}))),
+        ("oidc audience mismatch", "GET", "/conf/b5/aud", bearer(rs256({**claims, "aud": "x"}))),
+        ("oidc audience missing", "GET", "/conf/b5/aud",
+         bearer(rs256({k: v for k, v in claims.items() if k != "aud"}))),
+        ("oidc claim schema ok", "GET", "/conf/b5/schema", bearer(good)),
+        ("oidc claim schema missing", "GET", "/conf/b5/schema",
+         bearer(rs256({k: v for k, v in claims.items() if k != "email"}))),
+        ("oidc claim schema pattern", "GET", "/conf/b5/schema",
+         bearer(rs256({**claims, "email": "a@b.c"}))),
+        ("oidc no access token header", "GET", "/conf/b5/no-token-header", bearer(good)),
+        ("oidc discovery down", "GET", "/conf/b5/down", bearer(good)),
+        ("oidc introspection active", "GET", "/conf/b5/intro",
+         {**bearer(f"active-{run}"), "X-Tenant": "t1"}),
+        ("oidc introspection cached", "GET", "/conf/b5/intro", bearer(f"active-{run}")),
+        ("oidc introspection inactive", "GET", "/conf/b5/intro", bearer(f"inactive-{run}")),
+        ("oidc introspection error", "GET", "/conf/b5/intro", bearer(f"boom-{run}")),
+        ("oidc introspection not json", "GET", "/conf/b5/intro", bearer(f"notjson-{run}")),
+        ("oidc introspection no active", "GET", "/conf/b5/intro", bearer(f"noactive-{run}")),
+        ("oidc introspection no token", "GET", "/conf/b5/intro", {}),
+        ("oidc introspection X-Access-Token", "GET", "/conf/b5/intro", {"X-Access-Token": "active-x"}),
+        ("oidc introspection issuer ok", "GET", "/conf/b5/intro-iss", bearer(f"noexp-{run}")),
+        ("oidc introspection issuer bad", "GET", "/conf/b5/intro-iss", bearer(f"eviliss-{run}")),
+        ("oidc introspection audience", "GET", "/conf/b5/aud-req", bearer(f"noexp-a{run}")),
+        ("oidc introspection post auth", "GET", "/conf/b5/intro-post", bearer(f"noexp-p{run}")),
+        ("oidc introspection down", "GET", "/conf/b5/intro-down", bearer(f"active-{run}")),
+    ]
+
+
+# Variables compared by value, and those compared by type only (times, sizes).
+LOG_VARS = ["status", "request_method", "uri", "request_uri", "args", "arg_q", "host", "scheme",
+            "is_args", "query_string", "http_x_probe", "upstream_status", "upstream_addr",
+            "remote_addr", "server_port", "server_protocol", "request", "route_id",
+            "consumer_name", "sent_http_content_type", "upstream_http_content_type"]
+LOG_TYPED = ["request_time", "upstream_response_time", "bytes_sent", "request_length", "msec",
+             "time_iso8601", "time_local", "body_bytes_sent"]
+LOG_FORMAT = {**{v: "$" + v for v in LOG_VARS + LOG_TYPED}, "lit": "x", "num": 5,
+              "nested": {"m": "$request_method", "rb": "$request_body"}, "missing": "$nope"}
+
+
+def block4_cases():
+    good = {"Authorization": "Bearer good"}
+    return [
+        ("forward-auth allowed", "GET", "/conf/b4/fa", good),
+        ("forward-auth spoofed header", "GET", "/conf/b4/fa", {**good, "X-User-ID": "admin"}),
+        ("forward-auth denied", "GET", "/conf/b4/fa?a=1&b", {"Authorization": "Bearer bad"}),
+        ("forward-auth no credentials", "PUT", "/conf/b4/fa", {}),
+        ("forward-auth redirect", "GET", "/conf/b4/fa", {"Authorization": "Bearer redirect"}),
+        ("forward-auth POST allowed", "POST", "/conf/b4/fa-post", good, '{"a":1}'),
+        ("forward-auth POST denied", "POST", "/conf/b4/fa-post",
+         {"Content-Encoding": "identity"}, "hello"),
+        ("forward-auth service down", "GET", "/conf/b4/fa-down", {}),
+        ("forward-auth degraded", "GET", "/conf/b4/fa-degrade", {"X-User-ID": "admin"}),
+        ("mirror GET", "GET", "/conf/b4/mirror?a=1", {}),
+        ("mirror POST", "POST", "/conf/b4/mirror", {"Content-Type": "text/plain"}, "copy me"),
+        ("mirror prefix", "GET", "/conf/b4/mirror-prefix", {}),
+        ("gzip accepted", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip"}),
+        ("gzip uppercase", "GET", "/conf/b4/gz", {"Accept-Encoding": "br, GZIP"}),
+        ("gzip not accepted", "GET", "/conf/b4/gz", {}),
+        ("gzip q=0", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip;q=0"}),
+        ("gzip x-gzip", "GET", "/conf/b4/gz", {"Accept-Encoding": "x-gzip"}),
+        ("gzip via a proxy", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip", "Via": "1.1 p"}),
+        ("gzip HEAD", "HEAD", "/conf/b4/gz", {"Accept-Encoding": "gzip"}),
+        ("gzip default types", "GET", "/conf/b4/gz-default", {"Accept-Encoding": "gzip"}),
+        ("gzip min_length", "GET", "/conf/b4/gz-min", {"Accept-Encoding": "gzip"}),
+        ("gzip plugin reply", "GET", "/conf/b4/gz-blocked", {"Accept-Encoding": "gzip"}),
+        ("gzip upstream 500", "GET", "/conf/b4/gz-fail", {"Accept-Encoding": "gzip"}),
+    ]
+
+
+def hmac_headers(path, method="GET", body=None, headers=("date", "@request-target"), key="hmac-secret",
+                 alg="hmac-sha256"):
+    date = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+    values = {"date": date}
+    if body is not None:
+        values["digest"] = "SHA-256=" + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+    signing = "conf-ann-hmac\n"
+    for h in headers:
+        signing += f"{method} {path}\n" if h == "@request-target" else f"{h}: {values[h]}\n"
+    digest = {"hmac-sha256": hashlib.sha256, "hmac-sha1": hashlib.sha1}[alg]
+    sig = base64.b64encode(hmac.new(key.encode(), signing.encode(), digest).digest()).decode()
+    values["Authorization"] = (f'Signature keyId="conf-ann-hmac",algorithm="{alg}",'
+                               f'headers="{" ".join(headers)}",signature="{sig}"')
+    return {k.capitalize() if k != "Authorization" else k: v for k, v in values.items()}
+
+
+def block3b_cases():
+    js = {"Content-Type": "application/json", "X-Client": "c"}
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    signed = hmac_headers("/conf/b3/hmac?a=1")
+    body = '{"total":10}'
+    return [
+        ("split default upstream", "GET", "/conf/b3/split", {}),
+        ("split canary (dead) 502", "GET", "/conf/b3/split", {"X-Canary": "1"}),
+        ("split missing upstream_id", "GET", "/conf/b3/split-missing", {}),
+        ("validate ok", "POST", "/conf/b3/validate", js, '{"item": "book", "tags": ["a"]}'),
+        ("validate missing header", "POST", "/conf/b3/validate", {"Content-Type": "application/json"},
+         '{"item": "book"}'),
+        ("validate required", "POST", "/conf/b3/validate", js, '{"qty": 2}'),
+        ("validate minLength", "POST", "/conf/b3/validate", js, '{"item": "b"}'),
+        ("validate maximum", "POST", "/conf/b3/validate", js, '{"item": "book", "qty": 11}'),
+        ("validate integer", "POST", "/conf/b3/validate", js, '{"item": "book", "qty": 1.5}'),
+        ("validate unique", "POST", "/conf/b3/validate", js, '{"item": "book", "tags": ["a", "a"]}'),
+        ("validate item type", "POST", "/conf/b3/validate", js, '{"item": "book", "tags": ["a", 1]}'),
+        ("validate not object", "POST", "/conf/b3/validate", js, '[1]'),
+        ("validate no body", "POST", "/conf/b3/validate", js),
+        ("validate form ok", "POST", "/conf/b3/validate-form", form, "a=1&b=2"),
+        ("validate form bad", "POST", "/conf/b3/validate-form", form, "a=3"),
+        ("client-control ok", "POST", "/conf/b3/small", {}, "0123456789"),
+        ("client-control too large", "POST", "/conf/b3/small", {}, "0123456789x"),
+        ("hmac missing", "GET", "/conf/b3/hmac", {}),
+        ("hmac not signature", "GET", "/conf/b3/hmac", {"Authorization": "Basic x"}),
+        ("hmac valid", "GET", "/conf/b3/hmac?a=1", signed),
+        ("hmac tampered target", "GET", "/conf/b3/hmac?a=2", signed),
+        ("hmac wrong key", "GET", "/conf/b3/hmac", hmac_headers("/conf/b3/hmac", key="nope")),
+        ("hmac sha1", "GET", "/conf/b3/hmac", hmac_headers("/conf/b3/hmac", alg="hmac-sha1")),
+        ("hmac body ok", "POST", "/conf/b3/hmac-body",
+         hmac_headers("/conf/b3/hmac-body", "POST", body, ("date", "digest")), body),
+        ("hmac body tampered", "POST", "/conf/b3/hmac-body",
+         hmac_headers("/conf/b3/hmac-body", "POST", body, ("date", "digest")), '{"total":1}'),
+        ("hmac body digest unsigned", "POST", "/conf/b3/hmac-body",
+         hmac_headers("/conf/b3/hmac-body", "POST", body, ("date",)), body),
+    ]
+
+
+def log_entries(offset, path):
+    """Entries the log sink got after `offset`, by X-Probe."""
+    out = {}
+    with open(LOG_FILE) as f:
+        f.seek(offset)
+        for line in f:
+            rec = json.loads(line)
+            if not rec["path"].startswith(path) or not rec["body"]:
+                continue
+            body, headers = rec["body"], rec["headers"]
+            if rec["path"].startswith("/es/_bulk"):
+                # action and document lines: the action goes with the document
+                lines = [json.loads(l) for l in body.splitlines() if l]
+                for action, doc in zip(lines[::2], lines[1::2]):
+                    out[doc.get("probe")] = ({**doc, "_action": action}, headers)
+                continue
+            if body.startswith("INSERT INTO "):
+                statement, body = body.split(" FORMAT JSONEachRow ", 1)
+                headers = {**headers, "statement": statement}
+            for raw in body.split("\n"):
+                entry = json.loads(raw)
+                request = entry.get("request")
+                probe = entry.get("probe") or entry.get("http_x_probe") or (
+                    request["headers"].get("x-probe") if isinstance(request, dict) else None)
+                out[probe] = (entry, headers)
+    return out
+
+
+# Values that differ by nature: times, sizes, host names, the gateway's own
+# headers and the port the client used.
+DYNAMIC = {"latency", "upstream_latency", "apisix_latency", "start_time", "server", "size"}
+OWN_HEADERS = {"host", "x-forwarded-host", "x-forwarded-port", "x-forwarded-proto", "x-real-ip",
+               "x-forwarded-for", "date", "server", "connection", "content-length",
+               "transfer-encoding", "user-agent", "accept-encoding"}
+
+
+def normalize_log(entry):
+    if isinstance(entry, dict):
+        out = {}
+        for k, v in entry.items():
+            if k in DYNAMIC:
+                out[k] = "number" if isinstance(v, (int, float)) else type(v).__name__
+            elif k == "headers":
+                out[k] = {h: x for h, x in v.items() if h not in OWN_HEADERS}
+                if "content-type" in out[k]:
+                    # see comparable(): JSON plugin replies are text/plain in APISIX
+                    media = out[k]["content-type"].split(";")[0]
+                    out[k]["content-type"] = "json-ish" if media in (
+                        "text/plain", "application/json") else media
+            elif k == "url":
+                out[k] = re.sub(r"://[^/]+", "://HOST", v)
+            elif k in LOG_TYPED:
+                out[k] = "time" if k in ("msec", "time_iso8601", "time_local") else (
+                    "number" if isinstance(v, (int, float)) else type(v).__name__)
+            else:
+                out[k] = normalize_log(v)
+        return out
+    return entry
+
+
+def log_crosscheck(args):
+    """Both gateways log the same requests the same way."""
+    import os
+    offset = os.path.getsize(LOG_FILE) if os.path.exists(LOG_FILE) else 0
+    requests = [
+        ("full", "POST", "/conf/b4/log-full?a=1&a=2&b&c=", {"apikey": "conf-ann-key"}, "hello"),
+        ("full refused", "GET", "/conf/b4/log-full", {}, None),
+        ("fmt", "PUT", "/conf/b4/log-fmt?q=1", {"Content-Type": "text/plain"}, "xx"),
+        ("fmt get", "GET", "/conf/b4/log-fmt", {}, None),
+        ("extra", "GET", "/conf/b4/log-extra", {}, None),
+        ("tcp", "GET", "/conf/b4/log-tcp?x=1", {}, None),
+        ("udp", "POST", "/conf/b4/log-udp", {}, "u"),
+        ("file", "GET", "/conf/b4/log-file", {}, None),
+        ("elasticsearch", "GET", "/conf/b4/log-es", {}, None),
+        ("clickhouse", "GET", "/conf/b4/log-ch", {}, None),
+    ]
+    file_log = os.path.join(os.path.dirname(LOG_FILE), "file.log")
+    # both gateways (different users) append to it
+    open(file_log, "a").close()
+    os.chmod(file_log, 0o666)
+    file_offset = os.path.getsize(file_log)
+    for name, method, path, headers, body in requests:
+        for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+            http(method, base + path, {**headers, "X-Probe": f"{gw} {name}"}, body)
+    time.sleep(2)
+    entries = log_entries(offset, "")
+    with open(file_log) as f:
+        f.seek(file_offset)
+        for line in f:
+            entry = json.loads(line)
+            entries[entry["request"]["headers"].get("x-probe")] = (entry, {})
+    results = []
+    for name, *_ in requests:
+        a, g = entries.get(f"apisix {name}"), entries.get(f"gw {name}")
+        if not a or not g:
+            results.append((name, False, f"missing entry: apisix={bool(a)} gw={bool(g)}"))
+            continue
+        (ea, ha), (eg, hg) = a, g
+        for e in (ea, eg):
+            for k in ("probe", "http_x_probe"):
+                e.pop(k, None)
+            if isinstance(e.get("request"), dict):
+                e["request"]["headers"].pop("x-probe", None)
+        fa, fg = normalize_log(ea), normalize_log(eg)
+        # headers the loggers set (reqwest adds Accept: */* where APISIX sends none)
+        sent = [ha.get(h) == hg.get(h) for h in (
+            "content-type", "authorization", "x-tenant", "x-clickhouse-user",
+            "x-clickhouse-key", "x-clickhouse-database", "statement") + (
+            ("accept",) if "accept" in ha else ())]
+        ok = fa == fg and all(sent)
+        results.append((name, ok, "" if ok else f"\n       apisix:     {fa} {ha}\n       fuseone-gw: {fg} {hg}"))
+    return results
+
+
+def introspection_crosscheck(args):
+    """The requests the provider's introspection endpoint gets from each
+    gateway: credentials, content type, add-on headers and form."""
+    checks = []
+    for route, name in (("intro", "introspection basic credentials"),
+                        ("intro-post", "introspection posted credentials")):
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            token = f"noexp-x{gw}{time.time_ns()}"
+            offset = os.path.getsize(LOG_FILE)
+            http("GET", f"{base}/conf/b5/{route}", {"Authorization": f"Bearer {token}",
+                                                     "X-Tenant": "t1"})
+            rec = None
+            for _ in range(20):
+                with open(LOG_FILE) as f:
+                    f.seek(offset)
+                    found = [json.loads(l) for l in f if '"/idp/introspect' in l]
+                if found:
+                    rec = found[-1]
+                    break
+                time.sleep(0.1)
+            if rec is None:
+                seen[gw] = None
+                continue
+            form = urllib.parse.parse_qs(rec["body"])
+            form["token"] = ["TOKEN"] if form.get("token") == [token] else form.get("token")
+            h = rec["headers"]
+            seen[gw] = {"form": form, **{k: h.get(k) for k in
+                                         ("authorization", "content-type", "x-tenant")}}
+        ok = seen["apisix"] is not None and seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((name, ok, detail))
+    return checks
+
+
+def callout_crosscheck(args):
+    """The requests http-callout's service gets from each gateway."""
+    keys = (":method", "content-type", "content-length", "x-tenant", "x-num", "x-route", "x-raw")
+    checks = []
+    for name, path, headers in (("extract", "extract?id=7", {"X-Tenant": "acme"}),
+                                ("POST", "post?a=1", {}), ("PUT", "put", {}),
+                                ("fire and forget", "fire", {})):
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            offset = os.path.getsize(LOG_FILE)
+            http("GET", f"{base}/conf/w2/co/{path}", headers)
+            rec = None
+            for _ in range(30):
+                with open(LOG_FILE) as f:
+                    f.seek(offset)
+                    found = [json.loads(l) for l in f if '"/callout/' in l]
+                if found:
+                    rec = found[-1]
+                    break
+                time.sleep(0.1)
+            seen[gw] = rec and {"path": rec["path"], "body": rec["body"],
+                                **{k: rec["headers"].get(k) for k in keys}}
+        ok = seen["apisix"] is not None and seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((f"callout request {name}", ok, detail))
+    return checks
+
+
+def composition_crosscheck(args):
+    """The requests api-composition's steps send, in order."""
+    keys = (":method", "content-type", "content-length", "x-u", "x-items")
+    checks = []
+    for name, path in (("sequential", "seq?id=7"), ("parallel", "par?id=7"),
+                       ("abort", "ssrf"), ("parallel abort", "par-abort")):
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            offset = os.path.getsize(LOG_FILE)
+            http("GET", f"{base}/conf/w2/ac/{path}", {})
+            time.sleep(0.5)
+            with open(LOG_FILE) as f:
+                f.seek(offset)
+                found = [json.loads(l) for l in f if '"/callout/' in l]
+            recs = [{"path": r["path"], "body": r["body"], **{k: r["headers"].get(k) for k in keys}}
+                    for r in found]
+            if path.startswith("par"):
+                recs.sort(key=json.dumps)
+            seen[gw] = recs
+        ok = seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((f"composition requests {name}", ok, detail))
+    return checks
+
+
+def graphql_fuzz(args, count=200):
+    """Random query-like strings (fixed seed): the heuristic scans must
+    find the same complexity and depth on both gateways."""
+    import random
+    rnd = random.Random(7)
+    atoms = ["{", "}", "(", ")", ":", ",", " ", "\n", "\t", '"', '\\', "a", "b", "id", "on",
+             "query", "__type", "n", "5", "n: 3", "_x1", "$v", "@d", "...", "#"]
+    diffs = []
+    for i in range(count):
+        query = "".join(rnd.choice(atoms) for _ in range(rnd.randint(1, 40)))
+        body = json.dumps({"query": query})
+        answers = [http("POST", base + "/conf/w2/gql/fuzz", {"Content-Type": "application/json"}, body)
+                   for base in (args.apisix, args.gw)]
+        a, g = (comparable(r, True)[:2] for r in answers)
+        if a != g:
+            diffs.append(f"\n       {query!r}: apisix {a} fuseone-gw {g}")
+    return [("graphql fuzz", not diffs, f" ({count} queries)" + "".join(diffs[:5]))]
+
+
+def csrf_crosscheck(args):
+    """Tokens issued by one gateway are accepted by the other."""
+    name = "apisix-csrf-token"
+    results = []
+    for issuer, checker in [(args.apisix, args.gw), (args.gw, args.apisix)]:
+        _, headers, _ = http("GET", issuer + "/conf/b3/csrf")
+        token = headers["set-cookie"].split(";")[0].split("=", 1)[1]
+        status, _, body = http("POST", checker + "/conf/b3/csrf",
+                               {name: token, "Cookie": f"{name}={token}"})
+        results.append((issuer, checker, status, body))
+    return results
+
+
+def cases():
+    now = int(time.time())
+    ann = lambda **c: jwt({"key": "conf-ann-jwt", **c})
+    return [
+        ("unknown route", "GET", "/nope", {}),
+        ("plain", "GET", "/bench/plain", {}),
+        ("plain POST", "POST", "/bench/plain", {}),
+        ("limited #1", "GET", "/conf/limited", {}),
+        ("limited #2", "GET", "/conf/limited", {}),
+        ("limited #3", "GET", "/conf/limited", {}),
+        ("rewrite prefix", "GET", "/conf/old/users?id=7", {}),
+        # key-auth
+        ("key-auth missing", "GET", "/conf/key", {}),
+        ("key-auth invalid", "GET", "/conf/key", {"apikey": "nope"}),
+        ("key-auth header", "GET", "/conf/key", {"apikey": "conf-ann-key"}),
+        ("key-auth query", "GET", "/conf/key?apikey=conf-ann-key", {}),
+        # basic-auth
+        ("basic missing", "GET", "/conf/basic", {}),
+        ("basic bearer", "GET", "/conf/basic", {"Authorization": "Bearer x"}),
+        ("basic bad base64", "GET", "/conf/basic", {"Authorization": "Basic !!!"}),
+        ("basic no colon", "GET", "/conf/basic", {"Authorization": basic("conf-ann")}),
+        ("basic unknown user", "GET", "/conf/basic", {"Authorization": basic("x:y")}),
+        ("basic wrong password", "GET", "/conf/basic", {"Authorization": basic("conf-ann:nope")}),
+        ("basic valid", "GET", "/conf/basic", {"Authorization": basic("conf-ann:s3cret")}),
+        ("basic lowercase", "GET", "/conf/basic", {"Authorization": basic("conf-ann:s3cret").replace("Basic", "basic")}),
+        ("basic spaces", "GET", "/conf/basic", {"Authorization": basic("conf-ann: s3 cret")}),
+        # jwt-auth
+        ("jwt missing", "GET", "/conf/jwt", {}),
+        ("jwt garbage", "GET", "/conf/jwt", {"Authorization": "Bearer garbage"}),
+        ("jwt no key claim", "GET", "/conf/jwt", {"Authorization": "Bearer " + jwt({"sub": 1})}),
+        ("jwt unknown key", "GET", "/conf/jwt", {"Authorization": "Bearer " + jwt({"key": "zz"})}),
+        ("jwt wrong secret", "GET", "/conf/jwt", {"Authorization": "Bearer " + jwt({"key": "conf-ann-jwt"}, b"bad")}),
+        ("jwt alg mismatch", "GET", "/conf/jwt", {"Authorization": "Bearer " + jwt({"key": "conf-ann-jwt"}, alg="HS512")}),
+        ("jwt expired", "GET", "/conf/jwt", {"Authorization": "Bearer " + ann(exp=now - 100)}),
+        ("jwt not yet valid", "GET", "/conf/jwt", {"Authorization": "Bearer " + ann(nbf=now + 100)}),
+        ("jwt exp not a number", "GET", "/conf/jwt", {"Authorization": "Bearer " + ann(exp="x")}),
+        ("jwt valid bearer", "GET", "/conf/jwt", {"Authorization": "Bearer " + ann(exp=now + 100)}),
+        ("jwt valid raw", "GET", "/conf/jwt", {"Authorization": ann()}),
+        ("jwt valid query", "GET", "/conf/jwt?jwt=" + ann(), {}),
+        ("jwt valid cookie", "GET", "/conf/jwt", {"Cookie": "a=1; jwt=" + ann()}),
+        ("jwt required exp missing", "GET", "/conf/jwt-exp", {"Authorization": "Bearer " + ann()}),
+        ("jwt required exp ok", "GET", "/conf/jwt-exp", {"Authorization": "Bearer " + ann(exp=now + 100)}),
+        # consumer-restriction
+        ("whitelist allowed", "GET", "/conf/white", {"apikey": "conf-ann-key"}),
+        ("whitelist denied", "GET", "/conf/white", {"apikey": "conf-bob-key"}),
+        ("blacklist allowed", "GET", "/conf/black", {"apikey": "conf-ann-key"}),
+        ("blacklist custom", "GET", "/conf/black", {"apikey": "conf-bob-key"}),
+        ("route_id blacklist", "GET", "/conf/route-id", {}),
+        # consumer group plugins and plugin configs
+        ("group limit #1", "GET", "/conf/group", {"apikey": "conf-bob-key"}),
+        ("group limit #2", "GET", "/conf/group", {"apikey": "conf-bob-key"}),
+        ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
+        ("plugin config no key", "GET", "/conf/pc", {}),
+        ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases()
+
+
+def wave1_cases():
+    a, b, evil = {"Origin": "https://a.test"}, {"Origin": "https://b.test"}, {"Origin": "https://evil.test"}
+    return [
+        ("cors default", "GET", "/conf/w1/cors", a),
+        ("cors default no origin", "GET", "/conf/w1/cors", {}),
+        ("cors preflight", "OPTIONS", "/conf/w1/cors", a),
+        ("cors listed", "GET", "/conf/w1/cors-list", b),
+        ("cors listed timing", "GET", "/conf/w1/cors-list", a),
+        ("cors not listed", "GET", "/conf/w1/cors-list", evil),
+        ("cors listed preflight", "OPTIONS", "/conf/w1/cors-list", b),
+        ("cors regex match", "GET", "/conf/w1/cors-regex", {"Origin": "https://api.example.com"}),
+        ("cors regex miss", "GET", "/conf/w1/cors-regex", evil),
+        ("cors echo", "GET", "/conf/w1/cors-echo", {**a, "Access-Control-Request-Headers": "x-y"}),
+        ("cors on auth failure", "GET", "/conf/w1/cors-auth", a),
+        ("real-ip allowed", "GET", "/conf/w1/ip-white", {"X-Real-IP": "203.0.113.5"}),
+        ("real-ip denied", "GET", "/conf/w1/ip-white", {"X-Real-IP": "198.51.100.5"}),
+        ("real-ip bad header", "GET", "/conf/w1/ip-white", {"X-Real-IP": "nope"}),
+        ("ip blacklist", "GET", "/conf/w1/ip-black", {}),
+        ("ua denied", "GET", "/conf/w1/ua-deny", {"User-Agent": "bad-bot/1"}),
+        ("ua denied regex", "GET", "/conf/w1/ua-deny", {"User-Agent": "curl/8.0"}),
+        ("ua allowed", "GET", "/conf/w1/ua-deny", {"User-Agent": "Mozilla/5.0"}),
+        ("ua allowlist miss", "GET", "/conf/w1/ua-allow", {"User-Agent": "curl/8.0"}),
+        ("ua allowlist hit", "GET", "/conf/w1/ua-allow", {"User-Agent": "Mozilla/5.0"}),
+        ("referer allowed", "GET", "/conf/w1/referer", {"Referer": "https://good.test/x"}),
+        ("referer wildcard", "GET", "/conf/w1/referer", {"Referer": "https://a.good.test/"}),
+        ("referer denied", "GET", "/conf/w1/referer", {"Referer": "https://evil.test/"}),
+        ("referer missing", "GET", "/conf/w1/referer", {}),
+        ("referer malformed", "GET", "/conf/w1/referer", {"Referer": "garbage"}),
+        ("referer bypass missing", "GET", "/conf/w1/referer-bypass", {}),
+        ("referer blacklisted", "GET", "/conf/w1/referer-bypass", {"Referer": "http://evil.test"}),
+        ("uri blocked", "GET", "/conf/w1/blk/x.php", {}),
+        ("uri blocked case", "GET", "/conf/w1/blk/ADMIN/x", {}),
+        ("uri blocked query", "GET", "/conf/w1/blk/x?f=a.php", {}),
+        ("uri allowed", "GET", "/conf/w1/blk/x.html", {}),
+        ("uri blocked message", "GET", "/conf/w1/blkmsg/secret", {}),
+        ("limit-req #1", "GET", "/conf/w1/limit-req", {}),
+        ("limit-req #2", "GET", "/conf/w1/limit-req", {}),
+        ("limit-req msg #1", "GET", "/conf/w1/limit-req-msg", {"X-User": "u1"}),
+        ("limit-req msg #2", "GET", "/conf/w1/limit-req-msg", {"X-User": "u1"}),
+        ("limit-req other key", "GET", "/conf/w1/limit-req-msg", {"X-User": "u2"}),
+        ("limit-conn", "GET", "/conf/w1/limit-conn", {}),
+        ("request-id generated", "GET", "/conf/w1/request-id", {}),
+        ("request-id kept", "GET", "/conf/w1/request-id", {"X-Request-Id": "abc"}),
+        ("mocking", "GET", "/conf/w1/mock?id=42", {}),
+        ("redirect template", "GET", "/conf/w1/redirect?to=x&y=1", {}),
+        ("redirect regex", "GET", "/conf/w1/redirect-re/a/b?q=1", {}),
+        ("redirect regex miss", "GET", "/conf/w1/redirect-re", {}),
+        ("http to https GET", "GET", "/conf/w1/https?a=1", {}),
+        ("http to https POST", "POST", "/conf/w1/https", {}),
+        ("http to https behind TLS proxy", "GET", "/conf/w1/https", {"X-Forwarded-Proto": "https"}),
+        ("fault abort", "GET", "/conf/w1/fault?x=1", {}),
+        ("fault abort bare", "GET", "/conf/w1/fault-bare", {}),
+        ("fault vars hit", "GET", "/conf/w1/fault-vars?name=jack", {}),
+        ("fault vars miss", "GET", "/conf/w1/fault-vars?name=rose", {}),
+        ("route vars match", "GET", "/conf/w1/vars", {"X-Beta": "1"}),
+        ("route vars fallback", "GET", "/conf/w1/vars", {}),
+        ("route remote_addrs", "GET", "/conf/w1/remote", {}),
+    ]
+
+
+# Default error pages end with the server's signature ("openresty" and
+# "Powered by APISIX" vs "fuseone-gw"); everything before it must match.
+JSON_ERROR = re.compile(r'^\{"(message|error_msg)":')
+SIGNATURE = re.compile(r"<hr><center>.*?</center>.*?</body>", re.S)
+
+
+LOG_FILE = __import__("os").path.join(__import__("os").path.dirname(__file__), ".logs", "sink.jsonl")
+TOKEN = re.compile(r"=[A-Za-z0-9+/]+=*;")
+
+
+def json_normalized(resp):
+    """data-masking re-encodes JSON: key order is random on APISIX, and its
+    cjson keeps 14 significant digits (fuseone-gw keeps numbers exact)."""
+    status, headers, body = resp
+    def norm(v):
+        if isinstance(v, float) or (isinstance(v, int) and not isinstance(v, bool)):
+            return float("%.14g" % v)
+        if isinstance(v, list):
+            return [norm(x) for x in v]
+        if isinstance(v, dict):
+            return {k: norm(x) for k, x in v.items()}
+        return v
+    try:
+        return status, headers, json.dumps(norm(json.loads(body)), sort_keys=True)
+    except ValueError:
+        return resp
+
+
+def userinfo_decoded(resp):
+    """X-Userinfo is base64 JSON whose key order APISIX's Lua tables pick at
+    random: compare it decoded."""
+    status, headers, body = resp
+    try:
+        echoed = json.loads(body)
+        if echoed.get("userinfo"):
+            echoed["userinfo"] = json.loads(base64.b64decode(echoed["userinfo"]))
+        return status, headers, json.dumps(echoed, sort_keys=True)
+    except (ValueError, AttributeError):
+        return resp
+
+
+def comparable(resp, full=False):
+    """`full` compares proxied 200 bodies too (for plugins that rewrite them)."""
+    status, headers, body = resp
+    if body.startswith("{") and status != 200:
+        try:
+            # Lua tables encode their keys in random order
+            body = json.dumps(json.loads(body), sort_keys=True) + "\n" * body.endswith("\n")
+        except ValueError:
+            pass
+    body = SIGNATURE.sub("<hr>SIGNATURE</body>", body) if status != 200 or full else ""
+    compared = {h: headers.get(h) for h in COMPARED_HEADERS if headers.get(h) is not None}
+    # Deliberate differences: APISIX's nginx appends "; charset=utf-8" to text
+    # types (even the upstream's), and labels its JSON error bodies text/plain
+    # where fuseone-gw says application/json. Compare the media type of
+    # everything else.
+    if "content-type" in compared:
+        media = compared["content-type"].split(";")[0].strip()
+        if JSON_ERROR.match(body) or (media in ("text/plain", "application/json")
+                                      and body.startswith("{")):
+            # plugin replies, rewritten or not: JSON labeled text/plain by APISIX
+            del compared["content-type"]
+        else:
+            compared["content-type"] = compared["content-type"].split(";")[0].strip()
+    if "set-cookie" in compared:
+        # csrf: a random token and an expiry a second apart compare by shape
+        compared["set-cookie"] = re.sub(r"\d", "9", TOKEN.sub("=TOKEN;", compared["set-cookie"]))
+    present = [h for h in PRESENT_HEADERS if h in headers]
+    return status, body, compared, present
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--apisix", default="http://127.0.0.1:19080")
+    ap.add_argument("--gw", default="http://127.0.0.1:29080")
+    ap.add_argument("--admin", default="http://127.0.0.1:19180")
+    args = ap.parse_args()
+    setup(args.admin)
+    time.sleep(1.5)  # fuseone-gw polls the Admin API
+    failures = 0
+    for name, method, path, headers, *body in cases():
+        body = body[0] if body else None
+        a = http(method, args.apisix + path, headers, body)
+        g = http(method, args.gw + path, headers, body)
+        # bodies of proxied 200s come from the same upstream; compare errors
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/w2/"))
+        if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
+            a, g = json_normalized(a), json_normalized(g)
+        if path.startswith("/conf/b5/") and a[0] == 200:
+            a, g = userinfo_decoded(a), userinfo_decoded(g)
+        fields_a, fields_g = comparable(a, full), comparable(g, full)
+        if fields_a == fields_g:
+            print(f"  ok   {name:<28} {a[0]}")
+        else:
+            failures += 1
+            print(f"  DIFF {name:<28}\n       apisix:     {fields_a}\n       fuseone-gw: {fields_g}")
+    for issuer, checker, status, body in csrf_crosscheck(args):
+        ok = status == 200
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'DIFF'} csrf token {issuer} -> {checker}: {status} {body[:60]}")
+    logs = log_crosscheck(args)
+    for name, ok, detail in logs:
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
+    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    for name, ok, detail in intro:
+        failures += not ok
+        print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")
+    total = len(cases()) + 2 + len(logs) + len(intro)
+    print(f"\n{total - failures}/{total} identical")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

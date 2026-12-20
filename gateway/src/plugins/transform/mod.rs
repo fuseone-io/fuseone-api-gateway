@@ -1,0 +1,11 @@
+//! Plugins that change requests and responses, or answer in place of the upstream.
+
+pub mod data_masking;
+pub mod fault_injection;
+pub mod gzip;
+pub mod mocking;
+pub mod proxy_rewrite;
+pub mod real_ip;
+pub mod redirect;
+pub mod request_id;
+pub mod response_rewrite;

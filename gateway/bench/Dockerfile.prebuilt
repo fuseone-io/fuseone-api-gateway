@@ -1,0 +1,6 @@
+# Runtime image from a binary built by gateway/Dockerfile's build-env stage
+# (for hosts without BuildKit). See bench/README.md.
+FROM gcr.io/distroless/cc-debian13:nonroot
+COPY .bin/fuseone-gw /usr/local/bin/fuseone-gw
+EXPOSE 9080 9443 9091
+ENTRYPOINT ["/usr/local/bin/fuseone-gw"]

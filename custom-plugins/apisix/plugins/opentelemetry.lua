@@ -301,8 +301,11 @@ local function create_tracer_obj(conf, plugin_info)
     if sampler_name == "parent_base" then
         local root_sampler
         if sampler_options.root then
-            local name, fraction = sampler_options.root.name, sampler_options.root.options.fraction
-            root_sampler = sampler_factory[name](fraction)
+            -- [FuseOne fix] the schema's default root ({name = "always_off"})
+            -- has no options: indexing them failed every request with 500
+            local root = sampler_options.root
+            local fraction = root.options and root.options.fraction or 0
+            root_sampler = sampler_factory[root.name or "always_off"](fraction)
         else
             root_sampler = always_off_sampler_new()
         end

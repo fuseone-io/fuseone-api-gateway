@@ -96,13 +96,15 @@ local function jsonpath_extract(data, path)
             return nil
         end
 
-        -- Check for array wildcard: field[*]
-        local field, wildcard = segment:match("^(.+)%[%*%]$")
-        if wildcard then
+        -- Check for array wildcard: field[*] (the pattern has a single
+        -- capture: the field name)
+        local field = segment:match("^(.+)%[%*%]$")
+        if field then
             -- Access the field first, then collect from all array elements
-            if field and field ~= "" then
-                current = current[field]
+            if type(current) ~= "table" then
+                return nil
             end
+            current = current[field]
             if type(current) ~= "table" then
                 return nil
             end

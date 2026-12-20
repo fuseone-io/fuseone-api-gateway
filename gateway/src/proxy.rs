@@ -1,0 +1,813 @@
+//! The Pingora proxy: maps each request phase onto routing, the plugin chain
+//! and the selected upstream.
+
+use crate::config::Node;
+use crate::dns::DnsCache;
+use crate::engine::Compiled;
+use crate::gzip::{self, Gzip};
+use crate::lb::{Balancer, PassHost};
+use crate::metrics::metrics;
+use crate::mirror;
+use crate::pipeline::{self, BodyFilters};
+use crate::plugins::{observability, PluginCtx, Reply, RequestBody, RequestInfo};
+use crate::provider::Store;
+use crate::router::normalize_host;
+use async_trait::async_trait;
+use bytes::Bytes;
+use log::warn;
+use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::prelude::*;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub const SERVER: &str = "fuseone-gw";
+
+/// Largest request body that can be read before proxying and still be sent
+/// upstream: Pingora replays a body read early from its retry buffer, which
+/// holds 64 KiB.
+pub const REPLAY_LIMIT: usize = 64 * 1024;
+
+/// Reads the request body, up to `limit` bytes, for the plugins that need it.
+async fn read_body(session: &mut Session, limit: usize) -> Result<RequestBody> {
+    let declared = session
+        .req_header()
+        .headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    // Keep a copy Pingora sends upstream (see REPLAY_LIMIT).
+    session.enable_retry_buffering();
+    let mut data = Vec::new();
+    if declared.is_some_and(|d| d > limit as u64) {
+        return Ok(RequestBody {
+            data: Bytes::new(),
+            complete: false,
+            declared,
+        });
+    }
+    while let Some(chunk) = session.read_request_body().await? {
+        data.extend_from_slice(&chunk);
+        if data.len() > limit {
+            return Ok(RequestBody {
+                data: data.into(),
+                complete: false,
+                declared,
+            });
+        }
+    }
+    Ok(RequestBody {
+        data: data.into(),
+        complete: true,
+        declared,
+    })
+}
+
+const CONSUMER_HEADERS: [&str; 3] = [
+    "x-consumer-username",
+    "x-credential-identifier",
+    "x-consumer-custom-id",
+];
+
+/// `uri` without the query arguments named in `drop`.
+fn without_query_args(uri: &str, drop: &[String]) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    if drop.is_empty() {
+        return uri.to_string();
+    }
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            !drop.iter().any(|d| d == name)
+        })
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
+
+pub struct Gateway {
+    pub store: Store,
+    pub dns: Arc<DnsCache>,
+}
+
+pub struct Ctx {
+    cfg: Arc<Compiled>,
+    route: Option<usize>,
+    plugin: PluginCtx,
+    node: Option<Node>,
+    /// The upstream proxied to: the route's, or one chosen by a plugin.
+    balancer: Option<Arc<Balancer>>,
+    /// The Host header as sent, and normalized (no port, lowercase).
+    host: String,
+    norm_host: String,
+    client_ip: String,
+    /// The downstream connection is TLS.
+    https: bool,
+    started: Instant,
+    /// Request body bytes proxied so far (client-control).
+    body_bytes: u64,
+    /// Body being buffered for the plugins' body filters.
+    body: Option<(BodyFilters, Vec<u8>)>,
+    /// Encoder of a response being compressed (gzip plugin).
+    gzip: Option<Gzip>,
+    /// Copy of the request being put together (proxy-mirror).
+    mirror: Option<mirror::Pending>,
+    /// Unix time the request started, for the loggers.
+    started_at: f64,
+    /// When the upstream was picked, and how long after that it was
+    /// connected, sent its headers and finished its response.
+    upstream_started: Option<Instant>,
+    upstream_connect: Option<Duration>,
+    upstream_header: Option<Duration>,
+    upstream_done: Option<Duration>,
+    /// Request headers sent upstream, kept for the loggers.
+    upstream_headers: Option<http::HeaderMap>,
+    /// `ip:port` of the upstream node.
+    upstream_addr: Option<String>,
+}
+
+impl Ctx {
+    fn route_label(&self) -> &str {
+        self.route
+            .map(|i| self.cfg.routes[i].id.as_str())
+            .unwrap_or("")
+    }
+}
+
+/// Plugin header changes, in APISIX order: set, then add, then defaults.
+fn apply_response_headers(h: &mut ResponseHeader, p: &PluginCtx) -> Result<()> {
+    for (k, v) in &p.response_headers {
+        h.insert_header(k.clone(), v.as_str())?;
+    }
+    for (k, v) in &p.response_add_headers {
+        h.append_header(k.clone(), v.as_str())?;
+    }
+    for (k, v) in &p.response_default_headers {
+        if h.headers.get(k.as_str()).is_none_or(|v| v.is_empty()) {
+            h.insert_header(k.clone(), v.as_str())?;
+        }
+    }
+    Ok(())
+}
+
+/// The request as plugins see it, for the phases after routing.
+fn request_info<'a>(
+    req: &'a RequestHeader,
+    cfg: &'a Compiled,
+    route: Option<usize>,
+    host: &'a str,
+    client_ip: &'a str,
+    https: bool,
+) -> RequestInfo<'a> {
+    let route = route.map(|i| &cfg.routes[i]);
+    RequestInfo {
+        method: req.method.as_str(),
+        path: req.uri.path(),
+        query: req.uri.query(),
+        host,
+        headers: &req.headers,
+        client_ip,
+        https,
+        http10: req.version < http::Version::HTTP_11,
+        route_id: route.map_or("", |r| r.id.as_str()),
+        service_id: route.and_then(|r| r.service_id.as_deref()),
+    }
+}
+
+/// Notes the encoding of a response body the loggers keep a copy of (call
+/// before the gateway compresses it).
+fn note_response_encoding(p: &mut PluginCtx, resp: &ResponseHeader) {
+    if p.capture_response_body > 0 {
+        p.captured_response_encoding = resp
+            .headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+    }
+}
+
+/// Keeps a copy of response body bytes for the loggers, up to what they
+/// asked for.
+fn capture_response_body(p: &mut PluginCtx, chunk: &[u8]) {
+    if p.capture_response_body == 0 {
+        return;
+    }
+    let room = p
+        .capture_response_body
+        .saturating_sub(p.captured_response_body.len());
+    p.captured_response_body
+        .extend_from_slice(&chunk[..chunk.len().min(room)]);
+}
+
+/// Bytes of a header block on the wire: start line, headers, blank line.
+fn header_bytes<'a>(start_line: usize, headers: impl Iterator<Item = (&'a str, usize)>) -> u64 {
+    let fields: usize = headers.map(|(k, v)| k.len() + 2 + v + 2).sum();
+    (start_line + 2 + fields + 2) as u64
+}
+
+fn version_name(v: http::Version) -> &'static str {
+    match v {
+        http::Version::HTTP_09 => "HTTP/0.9",
+        http::Version::HTTP_10 => "HTTP/1.0",
+        http::Version::HTTP_2 => "HTTP/2.0",
+        http::Version::HTTP_3 => "HTTP/3.0",
+        _ => "HTTP/1.1",
+    }
+}
+
+/// The client's headers with the plugins' changes, for the log of a request
+/// that never reached the upstream.
+fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
+    let mut h = req.clone();
+    for name in &p.remove_headers {
+        h.remove(name.as_str());
+    }
+    for (k, v) in &p.set_headers {
+        if let (Ok(k), Ok(v)) = (
+            http::HeaderName::from_bytes(k.as_bytes()),
+            http::HeaderValue::from_str(v),
+        ) {
+            h.insert(k, v);
+        }
+    }
+    for (k, v) in &p.add_headers {
+        if let (Ok(k), Ok(v)) = (
+            http::HeaderName::from_bytes(k.as_bytes()),
+            http::HeaderValue::from_str(v),
+        ) {
+            h.append(k, v);
+        }
+    }
+    h
+}
+
+/// What the loggers know of a served request.
+fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
+    let req = session.req_header();
+    let resp = session.response_written();
+    let since = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+    let request_line = format!("{} {} {}", req.method, req.uri, version_name(req.version));
+    let request_length = header_bytes(
+        request_line.len(),
+        req.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
+    ) + session.body_bytes_read() as u64;
+    let body_bytes_sent = session.body_bytes_sent() as u64;
+    let bytes_sent = resp.map_or(0, |r| {
+        let reason = r.status.canonical_reason().unwrap_or("");
+        header_bytes(
+            "HTTP/1.1 200 ".len() + reason.len(),
+            r.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
+        )
+    }) + body_bytes_sent;
+    let request_headers = match ctx.upstream_headers.take() {
+        Some(mut h) => {
+            h.remove("x-forwarded-for");
+            h.remove("x-real-ip");
+            h
+        }
+        None => edited_headers(&req.headers, &ctx.plugin),
+    };
+    let inet = |a: Option<&pingora::protocols::l4::socket::SocketAddr>| {
+        a.and_then(|a| a.as_inet().copied())
+    };
+    let server = inet(session.server_addr());
+    observability::Served {
+        status: resp.map_or(0, |r| r.status.as_u16()),
+        response_headers: resp.map(|r| r.headers.clone()).unwrap_or_default(),
+        request_headers,
+        bytes_sent,
+        body_bytes_sent,
+        request_length,
+        upstream_addr: ctx.node.as_ref().and_then(|_| ctx.upstream_addr.clone()),
+        upstream_connect_time: since(ctx.upstream_connect),
+        upstream_header_time: since(ctx.upstream_header),
+        upstream_response_time: since(ctx.upstream_done.or(ctx.upstream_header)),
+        start: ctx.started_at,
+        request_time: ctx.started.elapsed().as_secs_f64(),
+        request_line,
+        protocol: version_name(req.version).to_string(),
+        server_addr: server.map(|a| a.ip().to_string()).unwrap_or_default(),
+        server_port: server.map_or(0, |a| a.port()),
+        remote_port: inet(session.client_addr()).map(|a| a.port()),
+    }
+}
+
+/// Answers with a reply produced by a plugin or the gateway. The response
+/// phases of the request's plugins run on it, as on a proxied response.
+async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Result<()> {
+    let mut h = ResponseHeader::build(reply.status, Some(reply.headers.len() + 4))?;
+    for (k, v) in &reply.headers {
+        h.append_header(k.clone(), v.as_str())?;
+    }
+    apply_response_headers(&mut h, &ctx.plugin)?;
+    h.insert_header("server", SERVER)?;
+    let mut body = reply.body.into_bytes();
+    {
+        let info = request_info(
+            session.req_header(),
+            &ctx.cfg,
+            ctx.route,
+            &ctx.norm_host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        if let Some(filters) = pipeline::header_filters(&info, &mut h, &mut ctx.plugin) {
+            body.truncate(filters.limit());
+            filters.run(&mut body, &mut ctx.plugin);
+        }
+        note_response_encoding(&mut ctx.plugin, &h);
+        capture_response_body(&mut ctx.plugin, &body);
+        if let Some(level) = ctx.plugin.gzip {
+            if gzip::applies(info.headers, info.http10, &h) {
+                gzip::prepare(&mut h);
+                body = gzip::compress(&body, level);
+            }
+        }
+    }
+    h.remove_header("transfer-encoding");
+    h.insert_header("content-length", body.len().to_string())?;
+    let empty = body.is_empty();
+    session.write_response_header(Box::new(h), empty).await?;
+    if !empty {
+        session
+            .write_response_body(Some(Bytes::from(body)), true)
+            .await?;
+    }
+    Ok(())
+}
+
+#[async_trait]
+impl ProxyHttp for Gateway {
+    type CTX = Ctx;
+
+    fn new_ctx(&self) -> Ctx {
+        Ctx {
+            cfg: self.store.load_full(),
+            route: None,
+            plugin: PluginCtx::default(),
+            node: None,
+            balancer: None,
+            host: String::new(),
+            client_ip: String::new(),
+            https: false,
+            started: Instant::now(),
+            started_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64()),
+            upstream_started: None,
+            upstream_connect: None,
+            upstream_header: None,
+            upstream_done: None,
+            upstream_headers: None,
+            upstream_addr: None,
+            body: None,
+            gzip: None,
+            mirror: None,
+            body_bytes: 0,
+            norm_host: String::new(),
+        }
+    }
+
+    async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        let req = session.req_header();
+        let host_header = req
+            .headers
+            .get("host")
+            .and_then(|h| h.to_str().ok())
+            .or_else(|| req.uri.host())
+            .unwrap_or_default();
+        ctx.host = host_header.to_string();
+        ctx.client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default();
+        ctx.https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
+        let host = normalize_host(host_header);
+        ctx.norm_host = host.to_string();
+        let req = session.req_header();
+        let method = req.method.as_str();
+        let path = req.uri.path();
+
+        let cfg = ctx.cfg.clone();
+        let routing = RequestInfo {
+            method,
+            path,
+            query: req.uri.query(),
+            host: &host,
+            headers: &req.headers,
+            client_ip: &ctx.client_ip,
+            https: ctx.https,
+            http10: req.version < http::Version::HTTP_11,
+            route_id: "",
+            service_id: None,
+        };
+        let found = cfg.router.find_where(&host, path, method, |i| {
+            cfg.routes[i].accepts(&routing, &ctx.plugin)
+        });
+        let Some(index) = found else {
+            send_reply(session, Reply::error(404, "404 Route Not Found"), ctx).await?;
+            return Ok(true);
+        };
+        ctx.route = Some(index);
+        let route = &cfg.routes[index];
+        if let Some(limit) = route.body_limit {
+            ctx.plugin.request_body = Some(read_body(session, limit).await?);
+        }
+        let req = session.req_header();
+        let info = RequestInfo {
+            method: req.method.as_str(),
+            path: req.uri.path(),
+            query: req.uri.query(),
+            host: &host,
+            headers: &req.headers,
+            client_ip: &ctx.client_ip,
+            https: ctx.https,
+            http10: req.version < http::Version::HTTP_11,
+            route_id: &route.id,
+            service_id: route.service_id.as_deref(),
+        };
+        let outcome = pipeline::run(&cfg, route, &info, &mut ctx.plugin).await;
+        if let Some(ip) = &ctx.plugin.client_ip {
+            ctx.client_ip = ip.clone();
+        }
+        if !ctx.plugin.delay.is_zero() {
+            tokio::time::sleep(ctx.plugin.delay).await;
+        }
+        if let Err(reply) = outcome {
+            send_reply(session, reply, ctx).await?;
+            return Ok(true);
+        }
+        if let Some(body) = &ctx.plugin.request_body {
+            let size = ctx
+                .plugin
+                .upstream_body
+                .as_ref()
+                .map_or(body.data.len(), Bytes::len);
+            if !body.complete || body.data.len() > REPLAY_LIMIT || size > REPLAY_LIMIT {
+                // The body was read for the plugins and cannot be sent on whole.
+                warn!(
+                    "route {}: request body over {REPLAY_LIMIT} bytes on a route whose plugins read it",
+                    route.id
+                );
+                send_reply(session, Reply::status_page(413), ctx).await?;
+                return Ok(true);
+            }
+        }
+        if let Some(url) = ctx.plugin.mirror.take() {
+            // the plugins let the request through: it is copied (nginx's
+            // mirror runs after the access phase)
+            let p = &ctx.plugin;
+            let read = p
+                .upstream_body
+                .as_deref()
+                .or(p.request_body.as_ref().map(|b| &b.data[..]));
+            let no_body = read.is_none() && session.is_body_empty();
+            ctx.mirror = Some(mirror::Pending::new(url, read, no_body));
+        }
+        Ok(false)
+    }
+
+    async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
+        let route = &ctx.cfg.routes[ctx.route.expect("routed")];
+        let balancer = match &ctx.plugin.upstream {
+            Some(b) => b.clone(),
+            None => route.balancer.clone().expect("checked in request_filter"),
+        };
+        let node = balancer.pick().clone();
+        // Resolve here, never inside HttpPeer::new: that would block the thread.
+        let addr = match self.dns.resolve(&node.host, node.port).await {
+            Ok(addr) => addr,
+            Err(e) => {
+                warn!("route {}: cannot resolve {}: {e}", route.id, node.host);
+                return Err(Error::explain(
+                    ErrorType::HTTPStatus(503),
+                    "upstream name resolution failed",
+                ));
+            }
+        };
+        let mut peer = HttpPeer::new(addr, balancer.tls, node.host.clone());
+        peer.options.verify_cert = balancer.verify;
+        peer.options.verify_hostname = balancer.verify;
+        peer.options.connection_timeout = balancer.timeouts.connect;
+        peer.options.write_timeout = balancer.timeouts.send;
+        peer.options.read_timeout = balancer.timeouts.read;
+        ctx.node = Some(node);
+        ctx.balancer = Some(balancer);
+        ctx.upstream_addr = Some(addr.to_string());
+        ctx.upstream_started = Some(Instant::now());
+        Ok(Box::new(peer))
+    }
+
+    async fn connected_to_upstream(
+        &self,
+        _session: &mut Session,
+        _reused: bool,
+        _peer: &HttpPeer,
+        #[cfg(unix)] _fd: std::os::unix::io::RawFd,
+        #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
+        _digest: Option<&pingora::protocols::Digest>,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        ctx.upstream_connect = ctx.upstream_started.map(|t| t.elapsed());
+        Ok(())
+    }
+
+    async fn upstream_request_filter(
+        &self,
+        _session: &mut Session,
+        up: &mut RequestHeader,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        let route = &ctx.cfg.routes[ctx.route.expect("routed")];
+        let balancer = ctx.balancer.as_ref().expect("set in upstream_peer");
+        let p = &ctx.plugin;
+
+        if let Some(m) = &p.upstream_method {
+            if let Ok(method) = m.parse() {
+                up.set_method(method);
+            }
+        }
+        if p.upstream_uri.is_some() || !p.remove_query_args.is_empty() {
+            let current = up.uri.to_string();
+            let uri = p.upstream_uri.as_deref().unwrap_or(&current);
+            let uri = without_query_args(uri, &p.remove_query_args);
+            match uri.parse() {
+                Ok(u) => up.set_uri(u),
+                Err(e) => warn!("route {}: invalid rewritten uri {uri}: {e}", route.id),
+            }
+        }
+
+        let host = match (&p.upstream_host, &balancer.pass_host, &ctx.node) {
+            (Some(h), _, _) => Some(h.clone()),
+            (None, PassHost::Pass, _) => None,
+            (None, PassHost::Node, Some(n)) => Some(match n.port {
+                80 | 443 => n.host.clone(),
+                port => format!("{}:{port}", n.host),
+            }),
+            (None, PassHost::Rewrite(h), _) => Some(h.clone()),
+            (None, PassHost::Node, None) => None,
+        };
+        if let Some(h) = host {
+            up.insert_header("host", h)?;
+        }
+
+        let xff = match up
+            .headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+        {
+            Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
+            _ => ctx.client_ip.clone(),
+        };
+        up.insert_header("x-forwarded-for", xff)?;
+        up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
+        up.insert_header(
+            "x-forwarded-proto",
+            if ctx.https { "https" } else { "http" },
+        )?;
+        if !ctx.host.is_empty() {
+            up.insert_header("x-forwarded-host", ctx.host.as_str())?;
+        }
+
+        // Never trust a consumer identity sent by the client. (APISIX only
+        // clears these on routes with an auth plugin.)
+        for h in CONSUMER_HEADERS {
+            up.remove_header(h);
+        }
+        if let Some(c) = &p.consumer {
+            up.insert_header(CONSUMER_HEADERS[0], c.username.as_str())?;
+            if let Some(id) = &c.custom_id {
+                up.insert_header(CONSUMER_HEADERS[2], id.as_str())?;
+            }
+        }
+        for name in &p.remove_headers {
+            up.remove_header(name.as_str());
+        }
+        for (k, v) in &p.set_headers {
+            up.insert_header(k.clone(), v.as_str())?;
+        }
+        for (k, v) in &p.add_headers {
+            up.append_header(k.clone(), v.as_str())?;
+        }
+        if let Some(body) = &p.upstream_body {
+            up.remove_header("transfer-encoding");
+            up.insert_header("content-length", body.len().to_string())?;
+        }
+        if !ctx.plugin.responders.is_empty() {
+            ctx.upstream_headers = Some(up.headers.clone());
+        }
+        if let Some(m) = ctx.mirror.as_mut() {
+            m.set_request(&up.method, &up.headers);
+            if m.ready() {
+                ctx.mirror.take().expect("checked").send();
+            }
+        }
+        Ok(())
+    }
+
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        let keep = ctx.plugin.capture_request_body;
+        if let (true, Some(chunk)) = (keep > ctx.plugin.captured_request_body.len(), body.as_ref())
+        {
+            let room = keep - ctx.plugin.captured_request_body.len();
+            ctx.plugin
+                .captured_request_body
+                .extend_from_slice(&chunk[..chunk.len().min(room)]);
+        }
+        if let Some(m) = ctx.mirror.as_mut().filter(|m| m.collecting()) {
+            if !m.push(body.as_deref().unwrap_or_default()) {
+                warn!(
+                    "proxy-mirror: request body over {} bytes, not copied",
+                    mirror::BODY_LIMIT
+                );
+                ctx.mirror = None;
+            } else if end_of_stream {
+                m.finish_body();
+                if m.ready() {
+                    ctx.mirror.take().expect("checked").send();
+                }
+            }
+        }
+        if let Some(replacement) = ctx.plugin.upstream_body.take() {
+            // The whole body was read before proxying: this is its replay.
+            *body = Some(replacement);
+            return Ok(());
+        }
+        if let (Some(max), Some(chunk)) = (ctx.plugin.client_max_body_size, body.as_ref()) {
+            ctx.body_bytes += chunk.len() as u64;
+            if max > 0 && ctx.body_bytes > max {
+                return Error::e_explain(
+                    ErrorType::HTTPStatus(413),
+                    "client-control max_body_size",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &pingora::Error,
+        ctx: &mut Ctx,
+    ) -> pingora::proxy::FailToProxy {
+        use pingora::ErrorSource;
+        let code = match e.etype() {
+            ErrorType::HTTPStatus(code) => *code,
+            ErrorType::ConnectTimedout | ErrorType::ReadTimedout | ErrorType::WriteTimedout
+                if e.esource() == &ErrorSource::Upstream =>
+            {
+                504
+            }
+            _ => match e.esource() {
+                ErrorSource::Upstream => 502,
+                ErrorSource::Downstream => match e.etype() {
+                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        if code > 0 && session.response_written().is_none() {
+            // An error page, like nginx's, through the response phases.
+            if let Err(err) = send_reply(session, Reply::status_page(code), ctx).await {
+                warn!("cannot send the error response: {err}");
+            }
+        }
+        pingora::proxy::FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
+    }
+
+    async fn response_filter(
+        &self,
+        session: &mut Session,
+        resp: &mut ResponseHeader,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        ctx.plugin.upstream_status = Some(resp.status.as_u16());
+        ctx.upstream_header = ctx.upstream_started.map(|t| t.elapsed());
+        resp.insert_header("server", SERVER)?;
+        apply_response_headers(resp, &ctx.plugin)?;
+        let info = request_info(
+            session.req_header(),
+            &ctx.cfg,
+            ctx.route,
+            &ctx.norm_host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        if let Some(filters) = pipeline::header_filters(&info, resp, &mut ctx.plugin) {
+            // The body changes: its length is known only once filtered.
+            resp.remove_header("content-length");
+            resp.insert_header("transfer-encoding", "chunked")?;
+            ctx.body = Some((filters, Vec::new()));
+        }
+        note_response_encoding(&mut ctx.plugin, resp);
+        if let Some(level) = ctx.plugin.gzip {
+            if gzip::applies(info.headers, info.http10, resp) {
+                gzip::prepare(resp);
+                if resp.headers.get("transfer-encoding").is_none() {
+                    resp.insert_header("transfer-encoding", "chunked")?;
+                }
+                ctx.gzip = Some(Gzip::new(level));
+            }
+        }
+        Ok(())
+    }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Duration>> {
+        if let Some((filters, buf)) = ctx.body.as_mut() {
+            if let Some(chunk) = body.take() {
+                let room = filters.limit().saturating_sub(buf.len());
+                buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+            }
+            if end_of_stream {
+                let (filters, mut buf) = ctx.body.take().expect("checked above");
+                filters.run(&mut buf, &mut ctx.plugin);
+                *body = Some(Bytes::from(buf));
+            }
+        }
+        if let Some(chunk) = body.as_ref() {
+            capture_response_body(&mut ctx.plugin, chunk);
+        }
+        if end_of_stream {
+            ctx.upstream_done = ctx.upstream_started.map(|t| t.elapsed());
+        }
+        // compression comes after the plugins' body filters, as in nginx
+        if let Some(enc) = ctx.gzip.as_mut() {
+            let mut out = body
+                .take()
+                .map(|chunk| enc.push(&chunk))
+                .unwrap_or_default();
+            if end_of_stream {
+                let tail = ctx.gzip.take().expect("checked above").finish();
+                out = [out, tail].concat().into();
+            }
+            // an empty chunk would end a chunked body early
+            *body = (!out.is_empty()).then_some(out);
+        }
+        Ok(None)
+    }
+
+    async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
+        let status = session.response_written().map_or(0, |r| r.status.as_u16());
+        if ctx.plugin.upstream_status.is_none() && ctx.node.is_some() && e.is_some() {
+            // the upstream could not be reached or did not answer in time
+            ctx.plugin.upstream_status = Some(status);
+        }
+        if !ctx.plugin.responders.is_empty() {
+            ctx.plugin.served = Some(Box::new(served(session, ctx)));
+            let info = request_info(
+                session.req_header(),
+                &ctx.cfg,
+                ctx.route,
+                &ctx.norm_host,
+                &ctx.client_ip,
+                ctx.https,
+            );
+            pipeline::log(&info, &mut ctx.plugin);
+        }
+        let route = ctx.route_label();
+        let m = metrics();
+        m.requests
+            .with_label_values(&[route, &status.to_string()])
+            .inc();
+        m.latency
+            .with_label_values(&[route])
+            .observe(ctx.started.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_query_args;
+
+    #[test]
+    fn drops_named_query_args() {
+        let drop = vec!["apikey".to_string()];
+        assert_eq!(without_query_args("/a?apikey=k&x=1", &drop), "/a?x=1");
+        assert_eq!(without_query_args("/a?apikey=k", &drop), "/a");
+        assert_eq!(without_query_args("/a?apikeyx=1", &drop), "/a?apikeyx=1");
+        assert_eq!(without_query_args("/a", &drop), "/a");
+    }
+}

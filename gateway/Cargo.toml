@@ -1,0 +1,53 @@
+[package]
+name = "fuseone-gw"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+description = "FuseOne API Gateway data plane (proof of concept) built on Pingora"
+publish = false
+
+[[bin]]
+name = "fuseone-gw"
+path = "src/main.rs"
+
+[dependencies]
+pingora = { version = "0.9.1", features = ["proxy", "openssl"] }
+pingora-prometheus = "0.9.1"
+prometheus = "0.14"
+async-trait = "0.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net"] }
+bytes = "1"
+http = "1"
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["unbounded_depth"] }
+arc-swap = "1"
+rand = "0.8"
+flate2 = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+clap = { version = "4", features = ["derive", "env"] }
+base64 = "0.22"
+openssl = "0.10"
+openssl-sys = "0.9"
+foreign-types = "0.3"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
+tikv-jemallocator = { version = "0.6", optional = true }
+mimalloc = { version = "0.1", optional = true, default-features = false }
+
+[features]
+# mimalloc measured fastest in bench/ (see bench/README.md). Build with
+# --no-default-features --features jemalloc, or with neither, to compare.
+default = ["mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

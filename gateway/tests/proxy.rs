@@ -1,0 +1,1708 @@
+//! End-to-end tests: run the gateway binary against an echo upstream and
+//! check behavior over real sockets.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Minimal HTTP/1.1 upstream that answers every request with a JSON echo of
+/// its method, path and headers. Supports keep-alive.
+fn start_echo_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || serve_connection(stream));
+        }
+    });
+    port
+}
+
+fn serve_connection(stream: TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut out = stream;
+    loop {
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let mut headers = serde_json::Map::new();
+        let mut content_length = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let line = line.trim_end();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let k = k.trim().to_ascii_lowercase();
+                if k == "content-length" {
+                    content_length = v.trim().parse().unwrap_or(0);
+                }
+                headers.insert(k, Value::String(v.trim().to_string()));
+            }
+        }
+        let mut body = vec![0; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            return;
+        }
+        if headers.get("transfer-encoding").and_then(Value::as_str) == Some("chunked") {
+            loop {
+                let mut size = String::new();
+                if reader.read_line(&mut size).unwrap_or(0) == 0 {
+                    return;
+                }
+                let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                let mut chunk = vec![0; n + 2];
+                if reader.read_exact(&mut chunk).is_err() {
+                    return;
+                }
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let payload =
+            json!({"method": method, "path": path, "headers": headers, "body": body}).to_string();
+        // /status/<code>/... answers with that status; /chunked/... streams
+        // the payload in two chunks; /gzip/... sends it gzip-encoded.
+        let status = path
+            .strip_prefix("/status/")
+            .and_then(|r| r.get(..3))
+            .unwrap_or("200");
+        let response = if path.starts_with("/gzip/") {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(payload.as_bytes()).unwrap();
+            let gz = enc.finish().unwrap();
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n",
+                gz.len()
+            );
+            if out.write_all(&[head.as_bytes(), &gz].concat()).is_err() {
+                return;
+            }
+            continue;
+        } else if path.starts_with("/chunked/") {
+            let (a, b) = payload.split_at(payload.len() / 2);
+            format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n\
+                 {:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n",
+                a.len(),
+                b.len()
+            )
+        } else {
+            // a forward-auth service: hands out the user it authenticated
+            let user = if path.contains("/auth/") {
+                "x-user-id: u-42\r\n"
+            } else {
+                ""
+            };
+            format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{user}content-length: {}\r\n\r\n{}",
+                payload.len(),
+                payload
+            )
+        };
+        if out.write_all(response.as_bytes()).is_err() {
+            return;
+        }
+    }
+}
+
+/// A port for the gateway to listen on. Ports come from a per-process
+/// counter below Linux's ephemeral range (32768+), so parallel tests never get
+/// the same one and client connections cannot take it.
+///
+/// The port is deliberately not probed with a bind: a probing listener can
+/// outlive its close inside a sibling test's fork (before exec), accept a
+/// readiness probe and make a test start before its gateway listens.
+fn free_port() -> u16 {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20000 + (std::process::id() % 1000) as u16 * 10;
+    base + NEXT.fetch_add(1, Ordering::Relaxed) % 2000
+}
+
+/// True once the gateway answers HTTP on `port` (any status). A bare TCP
+/// connect is not enough: see [`free_port`].
+fn answers_http(port: u16) -> bool {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    s.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    if s.write_all(b"GET /__ready HTTP/1.1\r\nHost: ready\r\nConnection: close\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = [0u8; 12];
+    s.read_exact(&mut buf).is_ok() && buf.starts_with(b"HTTP/1.1 ")
+}
+
+struct Gateway {
+    child: Child,
+    base: String,
+    metrics: String,
+    config: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        // A gateway that exited on its own is a bug: say how it ended.
+        if let Ok(Some(status)) = self.child.try_wait() {
+            eprintln!(
+                "gateway {} exited before the test ended: {status}",
+                self.base
+            );
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn write_config(path: &Path, v: &Value) {
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, v.to_string()).unwrap();
+    std::fs::rename(tmp, path).unwrap();
+}
+
+fn start_gateway(config: Value) -> Gateway {
+    start_gateway_with(config, &[])
+}
+
+fn start_gateway_with(config: Value, extra: &[&str]) -> Gateway {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    write_config(&path, &config);
+    let (port, mport) = (free_port(), free_port());
+    let child = Command::new(env!("CARGO_BIN_EXE_fuseone-gw"))
+        .args([
+            "--config",
+            path.to_str().unwrap(),
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--metrics-listen",
+            &format!("127.0.0.1:{mport}"),
+            "--reload-interval-ms",
+            "100",
+        ])
+        .args(extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !answers_http(port) || !answers_http(mport) {
+        assert!(Instant::now() < deadline, "gateway did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    Gateway {
+        child,
+        base: format!("http://127.0.0.1:{port}"),
+        metrics: format!("http://127.0.0.1:{mport}/metrics"),
+        config: path,
+        _dir: dir,
+    }
+}
+
+fn client() -> reqwest::blocking::Client {
+    reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+fn base_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "open", "uri": "/get", "upstream": up},
+            {"id": "secure", "uri": "/secure/*", "upstream_id": "u1",
+             "plugins": {"key-auth": {}}},
+            {"id": "limited", "uri": "/limited", "upstream_id": "u1",
+             "plugins": {"limit-count": {"count": 2, "time_window": 60, "rejected_code": 429}}},
+            {"id": "rewrite", "uri": "/old/*", "upstream_id": "u1",
+             "plugins": {"proxy-rewrite": {"regex_uri": ["^/old/(.*)", "/new/$1"],
+                                           "headers": {"set": {"X-Env": "demo"}}}}},
+            {"id": "unsupported", "uri": "/keycloak", "upstream_id": "u1",
+             "plugins": {"authz-keycloak": {}}}
+        ],
+        "upstreams": [{"id": "u1", "nodes": {format!("127.0.0.1:{upstream}"): 1}}],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+#[test]
+fn proxies_to_the_upstream_with_forwarding_headers() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let resp = client()
+        .get(format!("{}/get?x=1", gw.base))
+        .header("host", "api.example.com")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("server").unwrap(), "fuseone-gw");
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["path"], "/get?x=1");
+    assert_eq!(
+        echo["headers"]["host"], "api.example.com",
+        "pass_host defaults to pass"
+    );
+    assert_eq!(echo["headers"]["x-forwarded-for"], "127.0.0.1");
+    assert_eq!(echo["headers"]["x-forwarded-proto"], "http");
+}
+
+#[test]
+fn unknown_route_answers_404() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let resp = client().get(format!("{}/nope", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 404);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(body["error_msg"], "404 Route Not Found");
+}
+
+#[test]
+fn key_auth_rejects_and_identifies_consumers() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let c = client();
+    assert_eq!(
+        c.get(format!("{}/secure/x", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        c.get(format!("{}/secure/x", gw.base))
+            .header("apikey", "bad")
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    let resp = c
+        .get(format!("{}/secure/x", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["headers"]["x-consumer-username"], "alice");
+}
+
+#[test]
+fn limit_count_rejects_over_the_quota() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let c = client();
+    for remaining in ["1", "0"] {
+        let r = c.get(format!("{}/limited", gw.base)).send().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers().get("x-ratelimit-remaining").unwrap(), remaining);
+    }
+    assert_eq!(
+        c.get(format!("{}/limited", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        429
+    );
+}
+
+#[test]
+fn proxy_rewrite_changes_path_and_headers() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let echo: Value = client()
+        .get(format!("{}/old/users?id=7", gw.base))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(echo["path"], "/new/users?id=7");
+    assert_eq!(echo["headers"]["x-env"], "demo");
+}
+
+#[test]
+fn route_with_unsupported_plugin_fails_closed() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    assert_eq!(
+        client()
+            .get(format!("{}/keycloak", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        503
+    );
+}
+
+#[test]
+fn reloads_configuration_without_restart() {
+    let upstream = start_echo_upstream();
+    let gw = start_gateway(base_config(upstream));
+    let c = client();
+    assert_eq!(
+        c.get(format!("{}/added", gw.base)).send().unwrap().status(),
+        404
+    );
+
+    let mut cfg = base_config(upstream);
+    cfg["routes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id": "added", "uri": "/added", "upstream_id": "u1"}));
+    write_config(&gw.config, &cfg);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if c.get(format!("{}/added", gw.base)).send().unwrap().status() == 200 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "new route was not picked up");
+        thread::sleep(Duration::from_millis(100));
+    }
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    assert!(
+        metrics.contains("fuseone_gw_config_revision 2"),
+        "{metrics}"
+    );
+}
+
+#[test]
+fn exposes_request_metrics() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let c = client();
+    c.get(format!("{}/get", gw.base)).send().unwrap();
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    assert!(
+        metrics.contains(r#"fuseone_gw_requests_total{route="open",status="200"} 1"#),
+        "{metrics}"
+    );
+}
+
+#[test]
+fn resolves_upstream_node_names() {
+    let upstream = start_echo_upstream();
+    let gw = start_gateway(json!({
+        "routes": [
+            {"id": "named", "uri": "/named", "upstream": {
+                "nodes": {format!("localhost:{upstream}"): 1}, "pass_host": "node"}},
+            {"id": "dead", "uri": "/dead", "upstream": {
+                "nodes": {"no-such-host.invalid:80": 1}}}
+        ]
+    }));
+    for _ in 0..3 {
+        let resp = client().get(format!("{}/named", gw.base)).send().unwrap();
+        assert_eq!(resp.status(), 200);
+        let echo: Value = resp.json().unwrap();
+        assert_eq!(echo["headers"]["host"], format!("localhost:{upstream}"));
+    }
+    let resp = client().get(format!("{}/dead", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 503, "unresolvable upstream");
+}
+
+#[test]
+fn serves_with_work_stealing_enabled() {
+    let gw = start_gateway_with(
+        base_config(start_echo_upstream()),
+        &["--work-stealing", "true", "--threads", "2"],
+    );
+    for _ in 0..20 {
+        let resp = client().get(format!("{}/get", gw.base)).send().unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+}
+
+fn auth_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "basic", "uri": "/basic", "upstream": up,
+             "plugins": {"basic-auth": {"hide_credentials": true}}},
+            {"id": "jwt", "uri": "/jwt", "upstream": up,
+             "plugins": {"jwt-auth": {"hide_credentials": true}}},
+            {"id": "staff", "uri": "/staff", "upstream": up,
+             "plugins": {"key-auth": {}, "consumer-restriction": {"whitelist": ["ann"]}}},
+            {"id": "group", "uri": "/group", "upstream": up, "plugins": {"key-auth": {}}}
+        ],
+        "global_rules": [{"id": "g", "plugins": {
+            "proxy-rewrite": {"headers": {"set": {"x-global": "yes"}}}}}],
+        "consumer_groups": [{"id": "trial", "plugins": {
+            "limit-count": {"count": 1, "time_window": 60, "rejected_code": 429,
+                            "key": "consumer_name"}}}],
+        "consumers": [
+            {"username": "ann", "labels": {"custom_id": "emp-7"}, "plugins": {
+                "key-auth": {"key": "ann-key"},
+                "basic-auth": {"username": "ann", "password": "s3cret"},
+                "jwt-auth": {"key": "ann-jwt", "secret": "jwt-secret"}}},
+            {"username": "bob", "group_id": "trial", "plugins": {"key-auth": {"key": "bob-key"}}}
+        ]
+    })
+}
+
+#[test]
+fn basic_auth_end_to_end() {
+    let gw = start_gateway(auth_config(start_echo_upstream()));
+    let resp = client().get(format!("{}/basic", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.headers().get("www-authenticate").unwrap(),
+        "Basic realm=\"basic\""
+    );
+    let resp = client()
+        .get(format!("{}/basic", gw.base))
+        .basic_auth("ann", Some("s3cret"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["headers"]["x-consumer-username"], "ann");
+    assert_eq!(echo["headers"]["x-consumer-custom-id"], "emp-7");
+    assert_eq!(echo["headers"]["x-global"], "yes", "global rule ran");
+    assert!(echo["headers"].get("authorization").is_none(), "hidden");
+}
+
+#[test]
+fn jwt_auth_end_to_end_hides_query_token() {
+    let gw = start_gateway(auth_config(start_echo_upstream()));
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({"key": "ann-jwt"}),
+        &jsonwebtoken::EncodingKey::from_secret(b"jwt-secret"),
+    )
+    .unwrap();
+    let resp = client()
+        .get(format!("{}/jwt?a=1&jwt={token}&b=2", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["path"], "/jwt?a=1&b=2");
+    assert_eq!(echo["headers"]["x-consumer-username"], "ann");
+
+    let resp = client()
+        .get(format!("{}/jwt", gw.base))
+        .bearer_auth("not.a.jwt")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.text().unwrap(),
+        r#"{"message":"JWT token invalid"}"#.to_owned() + "\n"
+    );
+}
+
+#[test]
+fn consumer_restriction_and_consumer_group_limits() {
+    let gw = start_gateway(auth_config(start_echo_upstream()));
+    let get = |path: &str, key: &str| {
+        client()
+            .get(format!("{}{path}", gw.base))
+            .header("apikey", key)
+            .send()
+            .unwrap()
+            .status()
+    };
+    assert_eq!(get("/staff", "ann-key"), 200);
+    assert_eq!(get("/staff", "bob-key"), 403);
+    // bob's group allows one request a minute
+    assert_eq!(get("/group", "bob-key"), 200);
+    assert_eq!(get("/group", "bob-key"), 429);
+    assert_eq!(get("/group", "ann-key"), 200, "ann is not in the group");
+}
+
+#[test]
+fn spoofed_consumer_headers_are_dropped() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let echo: Value = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-consumer-username", "admin")
+        .header("x-consumer-custom-id", "1")
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(echo["headers"].get("x-consumer-username").is_none());
+    assert!(echo["headers"].get("x-consumer-custom-id").is_none());
+}
+
+// ---- TLS ----------------------------------------------------------------
+
+use fuseone_gw::tls::testcert::self_signed;
+use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+
+struct TlsGateway {
+    gw: Gateway,
+    tls_port: u16,
+    cert_dir: tempfile::TempDir,
+}
+
+fn write_cert(dir: &Path, file: &str, names: &[&str]) {
+    let (cert, key) = self_signed(names);
+    // key first: the gateway reads a pair when it sees the .crt
+    std::fs::write(dir.join(format!("{file}.key")), key).unwrap();
+    std::fs::write(dir.join(format!("{file}.crt")), cert).unwrap();
+}
+
+fn start_tls_gateway(extra: &[&str]) -> TlsGateway {
+    let cert_dir = tempfile::tempdir().unwrap();
+    write_cert(cert_dir.path(), "api", &["api.test"]);
+    write_cert(cert_dir.path(), "shop", &["*.shop.test"]);
+    let tls_port = free_port();
+    let listen = format!("127.0.0.1:{tls_port}");
+    let mut args = vec![
+        "--listen-tls",
+        listen.as_str(),
+        "--tls-cert-dir",
+        cert_dir.path().to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    let gw = start_gateway_with(base_config(start_echo_upstream()), &args);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while tls_get(tls_port, "api.test", "X25519", "/get").is_err() {
+        assert!(Instant::now() < deadline, "TLS listener did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    TlsGateway {
+        gw,
+        tls_port,
+        cert_dir,
+    }
+}
+
+struct TlsResponse {
+    status: u16,
+    body: String,
+    /// CN of the certificate the gateway presented
+    cert_cn: String,
+    /// key exchange group negotiated
+    group: String,
+}
+
+fn negotiated_group(ssl: &openssl::ssl::SslRef) -> String {
+    use foreign_types::ForeignTypeRef;
+    let name = unsafe { openssl_sys::SSL_get0_group_name(ssl.as_ptr()) };
+    if name.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// GET `path` over TLS with `sni`, offering only `groups`.
+fn tls_get(port: u16, sni: &str, groups: &str, path: &str) -> Result<TlsResponse, String> {
+    let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+    b.set_verify(SslVerifyMode::NONE);
+    b.set_groups_list(groups).unwrap();
+    let connector = b.build();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut cfg = connector.configure().unwrap();
+    cfg.set_verify_hostname(false);
+    let mut tls = cfg.connect(sni, tcp).map_err(|e| e.to_string())?;
+    let cert_cn = tls
+        .ssl()
+        .peer_certificate()
+        .and_then(|c| {
+            c.subject_name()
+                .entries()
+                .next()
+                .and_then(|e| e.data().to_string().ok())
+        })
+        .unwrap_or_default();
+    let group = negotiated_group(tls.ssl());
+    write!(
+        tls,
+        "GET {path} HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| e.to_string())?;
+    let mut raw = String::new();
+    let _ = tls.read_to_string(&mut raw);
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+    Ok(TlsResponse {
+        status,
+        body,
+        cert_cn,
+        group,
+    })
+}
+
+#[test]
+fn tls_picks_the_certificate_by_sni_and_forwards_https() {
+    let t = start_tls_gateway(&[]);
+    let r = tls_get(t.tls_port, "api.test", "X25519", "/get").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.cert_cn, "api.test");
+    let echo: Value = serde_json::from_str(&r.body).unwrap();
+    assert_eq!(echo["headers"]["x-forwarded-proto"], "https");
+
+    let r = tls_get(t.tls_port, "cart.shop.test", "X25519", "/get").unwrap();
+    assert_eq!(r.cert_cn, "*.shop.test");
+
+    assert!(
+        tls_get(t.tls_port, "unknown.test", "X25519", "/get").is_err(),
+        "no certificate for this SNI"
+    );
+}
+
+#[test]
+fn tls_negotiates_post_quantum_key_exchange() {
+    let t = start_tls_gateway(&[]);
+    // a client that offers only the hybrid ML-KEM group
+    let r = tls_get(t.tls_port, "api.test", "X25519MLKEM768", "/get").unwrap();
+    assert_eq!(r.status, 200);
+    assert_eq!(r.group, "X25519MLKEM768");
+    // a classical client still works (OpenSSL names this group in lowercase)
+    let r = tls_get(t.tls_port, "api.test", "X25519:P-256", "/get").unwrap();
+    assert_eq!(r.group, "x25519");
+    // a client offering both gets the post-quantum one
+    let r = tls_get(t.tls_port, "api.test", "X25519:X25519MLKEM768", "/get").unwrap();
+    assert_eq!(r.group, "X25519MLKEM768");
+
+    let metrics = client().get(&t.gw.metrics).send().unwrap().text().unwrap();
+    let pq = metrics
+        .lines()
+        .find(|l| l.starts_with("fuseone_gw_tls_handshakes_total") && l.contains("X25519MLKEM768"))
+        .unwrap_or_default();
+    assert!(pq.ends_with(" 2"), "two PQ handshakes: {pq}");
+}
+
+#[test]
+fn tls_groups_option_controls_key_exchange() {
+    let t = start_tls_gateway(&["--tls-groups", "X25519"]);
+    assert!(tls_get(t.tls_port, "api.test", "X25519MLKEM768", "/get").is_err());
+    assert_eq!(
+        tls_get(t.tls_port, "api.test", "X25519", "/get")
+            .unwrap()
+            .status,
+        200
+    );
+}
+
+#[test]
+fn tls_picks_up_new_certificates_without_restart() {
+    let t = start_tls_gateway(&[]);
+    assert!(tls_get(t.tls_port, "new.test", "X25519", "/get").is_err());
+    write_cert(t.cert_dir.path(), "new", &["new.test"]);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(r) = tls_get(t.tls_port, "new.test", "X25519", "/get") {
+            assert_eq!(r.cert_cn, "new.test");
+            break;
+        }
+        assert!(Instant::now() < deadline, "new certificate not served");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// HTTPS upstream that accepts only `groups` and answers with the key
+/// exchange group it negotiated.
+fn start_tls_upstream(groups: &str) -> u16 {
+    use openssl::ssl::SslAcceptor;
+    let (cert, key) = self_signed(&["backend.test"]);
+    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    b.set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+        .unwrap();
+    b.set_private_key(&openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap())
+        .unwrap();
+    b.set_groups_list(groups).unwrap();
+    let acceptor = std::sync::Arc::new(b.build());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let acceptor = acceptor.clone();
+            thread::spawn(move || {
+                let Ok(mut tls) = acceptor.accept(stream) else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && tls.read_exact(&mut byte).is_ok() {
+                    head.push(byte[0]);
+                }
+                let body = json!({"group": negotiated_group(tls.ssl())}).to_string();
+                let _ = write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn upstream_tls_uses_post_quantum_key_exchange() {
+    let backend = start_tls_upstream("X25519MLKEM768");
+    let up = |verify: Option<bool>| {
+        let mut u = json!({"scheme": "https", "nodes": {format!("127.0.0.1:{backend}"): 1}});
+        if let Some(v) = verify {
+            u["tls"] = json!({"verify": v});
+        }
+        u
+    };
+    let gw = start_gateway(json!({"routes": [
+        {"id": "pq", "uri": "/pq", "upstream": up(Some(false))},
+        {"id": "verified", "uri": "/verified", "upstream": up(None)}
+    ]}));
+    let resp = client().get(format!("{}/pq", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().unwrap();
+    assert_eq!(
+        body["group"], "X25519MLKEM768",
+        "gateway to backend is post-quantum"
+    );
+
+    // certificates are verified unless the upstream says otherwise
+    let resp = client()
+        .get(format!("{}/verified", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 502, "self-signed backend rejected");
+}
+
+fn wave1_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "cors-auth", "uri": "/cors/*", "upstream": up,
+             "plugins": {"cors": {"allow_origins": "https://app.test"}, "key-auth": {}}},
+            {"id": "real-ip", "uri": "/office/*", "upstream": up,
+             "plugins": {"real-ip": {"source": "http_x_forwarded_for", "trusted_addresses": ["127.0.0.0/8"]},
+                         "ip-restriction": {"whitelist": ["203.0.113.0/24"]}}},
+            {"id": "rid", "uri": "/rid", "upstream": up, "plugins": {"request-id": {}}},
+            {"id": "beta", "uri": "/feature", "priority": 1, "upstream": up,
+             "vars": [["http_x_beta", "==", "1"]],
+             "plugins": {"proxy-rewrite": {"headers": {"set": {"x-variant": "beta"}}}}},
+            {"id": "stable", "uri": "/feature", "upstream": up},
+            {"id": "lua", "uri": "/lua", "upstream": up, "filter_func": "function() return true end"},
+            {"id": "to-https", "uri": "/insecure", "upstream": up, "plugins": {"redirect": {"http_to_https": true}}},
+            {"id": "mock", "uri": "/mock", "upstream": up,
+             "plugins": {"mocking": {"response_example": "{\"id\":\"$arg_id\"}", "response_status": 201}}}
+        ],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+#[test]
+fn plugin_replies_carry_response_headers_like_cors() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = client();
+    // key-auth rejects, but the browser still gets the CORS headers
+    let r = c
+        .get(format!("{}/cors/x", gw.base))
+        .header("origin", "https://app.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.test"
+    );
+    assert_eq!(r.headers()["vary"], "Origin");
+    // preflight is answered before auth
+    let r = c
+        .request(reqwest::Method::OPTIONS, format!("{}/cors/x", gw.base))
+        .header("origin", "https://app.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.test"
+    );
+    // proxied responses too
+    let r = c
+        .get(format!("{}/cors/x", gw.base))
+        .header("origin", "https://app.test")
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.test"
+    );
+}
+
+#[test]
+fn real_ip_feeds_restrictions_and_the_upstream() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = client();
+    let r = c
+        .get(format!("{}/office/x", gw.base))
+        .header("x-forwarded-for", "198.51.100.1, 203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(
+        echo["headers"]["x-forwarded-for"],
+        "198.51.100.1, 203.0.113.9, 203.0.113.9"
+    );
+    let r = c
+        .get(format!("{}/office/x", gw.base))
+        .header("x-forwarded-for", "198.51.100.1")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"message\":\"Your IP address is not allowed\"}\n"
+    );
+}
+
+#[test]
+fn request_id_reaches_upstream_and_response() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let r = client().get(format!("{}/rid", gw.base)).send().unwrap();
+    let id = r.headers()["x-request-id"].to_str().unwrap().to_string();
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-request-id"], id.as_str());
+    assert_eq!(id.len(), 36);
+}
+
+#[test]
+fn route_vars_choose_the_route_and_filter_func_fails_closed() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = client();
+    let beta: Value = c
+        .get(format!("{}/feature", gw.base))
+        .header("x-beta", "1")
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(beta["headers"]["x-variant"], "beta");
+    let stable: Value = c
+        .get(format!("{}/feature", gw.base))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(stable["headers"]["x-variant"], Value::Null);
+    assert_eq!(
+        c.get(format!("{}/lua", gw.base)).send().unwrap().status(),
+        503
+    );
+}
+
+#[test]
+fn redirect_and_mocking_answer_without_the_upstream() {
+    let gw = start_gateway(wave1_config(start_echo_upstream()));
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let r = c
+        .get(format!("{}/insecure?a=1", gw.base))
+        .header("host", "shop.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 301);
+    assert_eq!(r.headers()["location"], "https://shop.test/insecure?a=1");
+    let r = c.get(format!("{}/mock?id=9", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.text().unwrap(), "{\"id\":\"9\"}");
+}
+
+fn block3_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "rewrite-body", "uri": "/chunked/*", "upstream": up,
+             "plugins": {"response-rewrite": {
+                 "filters": [{"regex": "\"method\":\"GET\"", "replace": "\"method\":\"HIDDEN\""}],
+                 "headers": {"set": {"x-status": "$status"}}}}},
+            {"id": "rewrite-reply", "uri": "/private", "upstream": up,
+             "plugins": {"key-auth": {},
+                         "response-rewrite": {"vars": [["status", "==", 401]], "status_code": 403,
+                                              "body": "{\"error\":\"forbidden\"}"}}},
+            {"id": "breaker", "uri": "/status/*", "upstream": up,
+             "plugins": {"api-breaker": {"break_response_code": 502, "break_response_body": "open",
+                                         "unhealthy": {"http_statuses": [500], "failures": 2}}}},
+            {"id": "csrf", "uri": "/form", "upstream": up,
+             "plugins": {"csrf": {"key": "s3cret", "name": "x-csrf"}}},
+            {"id": "split", "uri": "/split", "upstream": up,
+             "plugins": {"traffic-split": {"rules": [{
+                 "match": [{"vars": [["http_x_canary", "==", "1"]]}],
+                 "weighted_upstreams": [{"upstream": {
+                     "nodes": {format!("127.0.0.1:{upstream}"): 1},
+                     "pass_host": "rewrite", "upstream_host": "canary.internal"}}]}]}}}
+        ],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+#[test]
+fn response_rewrite_filters_a_streamed_body() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    for _ in 0..2 {
+        // twice on one keep-alive connection: the rewritten body is framed right
+        let r = c.get(format!("{}/chunked/a", gw.base)).send().unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["x-status"], "200");
+        assert!(r.headers().get("content-length").is_none());
+        let body: Value = r.json().unwrap();
+        assert_eq!(body["method"], "HIDDEN");
+        assert_eq!(body["path"], "/chunked/a");
+    }
+}
+
+#[test]
+fn response_rewrite_applies_to_plugin_replies() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let r = c.get(format!("{}/private", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.headers()["content-length"], "21");
+    assert_eq!(r.text().unwrap(), "{\"error\":\"forbidden\"}");
+    // an authorized request is proxied untouched
+    let r = c
+        .get(format!("{}/private", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[test]
+fn api_breaker_cuts_off_a_failing_upstream() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let get = |path: &str| c.get(format!("{}{path}", gw.base)).send().unwrap();
+    assert_eq!(get("/status/500/x").status(), 500);
+    assert_eq!(get("/status/500/x").status(), 500);
+    let r = get("/status/500/x");
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.text().unwrap(), "open");
+    assert_eq!(
+        get("/status/200/y").status(),
+        200,
+        "other URIs still served"
+    );
+}
+
+#[test]
+fn csrf_hands_out_tokens_and_checks_them() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let r = c.get(format!("{}/form", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let cookie = r.headers()["set-cookie"].to_str().unwrap().to_string();
+    let token = cookie
+        .strip_prefix("x-csrf=")
+        .and_then(|c| c.split(';').next())
+        .unwrap()
+        .to_string();
+    let r = c.post(format!("{}/form", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    assert!(
+        r.headers().get("set-cookie").is_some(),
+        "rejections get a token too"
+    );
+    let r = c
+        .post(format!("{}/form", gw.base))
+        .header("x-csrf", &token)
+        .header("cookie", format!("x-csrf={token}"))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+}
+
+#[test]
+fn traffic_split_sends_matching_requests_to_another_upstream() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let host = |canary: bool| {
+        let mut req = c.get(format!("{}/split", gw.base));
+        if canary {
+            req = req.header("x-canary", "1");
+        }
+        let body: Value = req.send().unwrap().json().unwrap();
+        body["headers"]["host"].as_str().unwrap().to_string()
+    };
+    assert_eq!(host(true), "canary.internal");
+    assert_ne!(
+        host(false),
+        "canary.internal",
+        "the route's upstream, pass_host pass"
+    );
+}
+
+fn body_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "validate", "uri": "/orders", "upstream": up,
+             "plugins": {"request-validation": {"body_schema": {
+                 "type": "object", "required": ["item"],
+                 "properties": {"item": {"type": "string"}, "qty": {"type": "integer", "default": 1}}}}}},
+            {"id": "small", "uri": "/small", "upstream": up,
+             "plugins": {"client-control": {"max_body_size": 10}}},
+            {"id": "signed", "uri": "/signed", "upstream": up,
+             "plugins": {"hmac-auth": {"validate_request_body": true}}},
+            {"id": "dead", "uri": "/dead", "upstream": {"nodes": {"127.0.0.1:1": 1}}}
+        ],
+        "consumers": [{"username": "ann", "plugins": {
+            "hmac-auth": {"key_id": "ann-key", "secret_key": "s3cret"}}}]
+    })
+}
+
+#[test]
+fn request_validation_checks_and_forwards_the_body() {
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let c = client();
+    let post = |body: String| {
+        c.post(format!("{}/orders", gw.base))
+            .body(body)
+            .send()
+            .unwrap()
+    };
+    let r = post(r#"{"item": "book"}"#.into());
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    let sent: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        json!({"item": "book", "qty": 1}),
+        "the validated JSON, defaults included"
+    );
+
+    let r = post(r#"{"qty": 2}"#.into());
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.text().unwrap(), "property \"item\" is required");
+
+    // a body read for the plugins is replayed from a 64 KiB buffer
+    let big = format!(r#"{{"item": "{}"}}"#, "x".repeat(70 * 1024));
+    assert_eq!(post(big).status(), 413);
+}
+
+#[test]
+fn client_control_limits_declared_and_streamed_bodies() {
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let c = client();
+    let url = format!("{}/small", gw.base);
+    assert_eq!(
+        c.post(&url).body("0123456789").send().unwrap().status(),
+        200
+    );
+    assert_eq!(
+        c.post(&url).body("0123456789x").send().unwrap().status(),
+        413
+    );
+    // chunked: no length up front, cut while streaming
+    let stream = reqwest::blocking::Body::new(std::io::Cursor::new(vec![b'a'; 4096]));
+    let r = c.post(&url).body(stream).send().unwrap();
+    assert_eq!(r.status(), 413);
+}
+
+#[test]
+fn hmac_auth_signs_headers_and_body() {
+    use base64::Engine;
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let body = r#"{"total":10}"#;
+    let digest = format!("SHA-256={}", b64(&openssl::sha::sha256(body.as_bytes())));
+    let date = httpdate_now();
+    let signing = format!("ann-key\ndate: {date}\ndigest: {digest}\n");
+    let key = PKey::hmac(b"s3cret").unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+    signer.update(signing.as_bytes()).unwrap();
+    let sig = b64(&signer.sign_to_vec().unwrap());
+    let auth = format!(
+        "Signature keyId=\"ann-key\",algorithm=\"hmac-sha256\",headers=\"date digest\",signature=\"{sig}\""
+    );
+    let c = client();
+    let send = |body: &str| {
+        c.post(format!("{}/signed", gw.base))
+            .header("authorization", &auth)
+            .header("date", &date)
+            .header("digest", &digest)
+            .body(body.to_string())
+            .send()
+            .unwrap()
+    };
+    let r = send(body);
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["headers"]["x-consumer-username"], "ann");
+    assert_eq!(
+        echoed["body"], body,
+        "the body reaches the upstream unchanged"
+    );
+    assert_eq!(
+        send(r#"{"total":1000}"#).status(),
+        401,
+        "body does not match the digest"
+    );
+}
+
+/// The current time as an HTTP date.
+fn httpdate_now() -> String {
+    let out = std::process::Command::new("date")
+        .args(["-u", "+%a, %d %b %Y %H:%M:%S GMT"])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn upstream_failures_answer_nginx_style_pages() {
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let r = client().get(format!("{}/dead", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 502);
+    let page = r.text().unwrap();
+    assert!(page.contains("<title>502 Bad Gateway</title>"), "{page}");
+}
+
+fn forward_auth_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    let auth = |path: &str| format!("http://127.0.0.1:{upstream}{path}");
+    json!({"routes": [
+        {"id": "fa", "uri": "/fa", "upstream": up, "plugins": {"forward-auth": {
+            "uri": auth("/auth/check"), "request_headers": ["Authorization"],
+            "upstream_headers": ["X-User-ID"]}}},
+        {"id": "fa-deny", "uri": "/fa-deny", "upstream": up, "plugins": {"forward-auth": {
+            "uri": auth("/status/401/auth/check"), "request_method": "POST",
+            "client_headers": ["Content-Type"]}}},
+        {"id": "fa-down", "uri": "/fa-down", "upstream": up, "plugins": {"forward-auth": {
+            "uri": "http://127.0.0.1:1/auth"}}}
+    ]})
+}
+
+#[test]
+fn forward_auth_asks_a_service_before_proxying() {
+    let gw = start_gateway(forward_auth_config(start_echo_upstream()));
+    let c = client();
+
+    // allowed: the upstream gets the service's user, not the client's
+    let r = c
+        .get(format!("{}/fa?q=1", gw.base))
+        .header("authorization", "Bearer t")
+        .header("x-user-id", "admin")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["path"], "/fa?q=1");
+    assert_eq!(echoed["headers"]["x-user-id"], "u-42");
+
+    // refused: the service's status and body go back; POST sends the body
+    let r = c
+        .post(format!("{}/fa-deny", gw.base))
+        .body("let me in")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let seen: Value = r.json().unwrap();
+    assert_eq!(seen["method"], "POST");
+    assert_eq!(seen["body"], "let me in");
+    assert_eq!(seen["headers"]["x-forwarded-method"], "POST");
+    assert_eq!(seen["headers"]["x-forwarded-uri"], "/fa-deny");
+
+    // the service is down: status_on_error
+    let r = c.get(format!("{}/fa-down", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+fn gunzip(data: &[u8]) -> String {
+    use std::io::Read;
+    let mut out = String::new();
+    flate2::read::GzDecoder::new(data)
+        .read_to_string(&mut out)
+        .expect("a gzip body");
+    out
+}
+
+#[test]
+fn gzip_compresses_proxied_streamed_and_plugin_responses() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gz = json!({"types": ["application/json"], "min_length": 1, "vary": true});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "gz", "uri": "/gz", "upstream": up, "plugins": {"gzip": gz}},
+        {"id": "gz-chunked", "uri": "/chunked/gz", "upstream": up, "plugins": {"gzip": gz,
+            "response-rewrite": {"filters": [{"regex": "chunked", "replace": "CHUNKED"}]}}},
+        {"id": "gz-blocked", "uri": "/gz-blocked", "upstream": up, "plugins": {"gzip": gz,
+            "uri-blocker": {"block_rules": ["blocked"], "rejected_code": 403,
+                            "rejected_msg": "no"}}},
+        {"id": "gz-fail", "uri": "/status/500/gz", "upstream": up, "plugins": {"gzip": gz}}
+    ]}));
+    let c = client();
+    let get = |path: &str, accept: Option<&str>| {
+        let mut r = c.get(format!("{}{path}", gw.base));
+        if let Some(a) = accept {
+            r = r.header("accept-encoding", a);
+        }
+        r.send().unwrap()
+    };
+
+    let r = get("/gz", Some("gzip"));
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    assert_eq!(r.headers()["vary"], "Accept-Encoding");
+    let echoed: Value = serde_json::from_str(&gunzip(&r.bytes().unwrap())).unwrap();
+    assert_eq!(echoed["path"], "/gz");
+
+    // the client does not take gzip: plain body, Vary still set
+    let r = get("/gz", None);
+    assert!(r.headers().get("content-encoding").is_none());
+    assert_eq!(r.headers()["vary"], "Accept-Encoding");
+    let _: Value = r.json().unwrap();
+
+    // a streamed body, filtered by response-rewrite first
+    let r = get("/chunked/gz", Some("gzip"));
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    let body = gunzip(&r.bytes().unwrap());
+    assert!(body.contains("/CHUNKED/gz"), "{body}");
+
+    // a plugin's reply is compressed too
+    let r = get("/gz-blocked", Some("gzip"));
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    assert!(gunzip(&r.bytes().unwrap()).contains("no"));
+
+    // nginx compresses only 200, 403 and 404
+    let r = get("/status/500/gz", Some("gzip"));
+    assert_eq!(r.status(), 500);
+    assert!(r.headers().get("content-encoding").is_none());
+}
+
+/// A server that records the raw requests it gets and answers 200.
+fn start_recorder() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    (port, seen)
+}
+
+/// Waits up to two seconds for `n` recorded requests.
+fn wait_for(seen: &std::sync::Mutex<Vec<String>>, n: usize) -> Vec<String> {
+    for _ in 0..200 {
+        if seen.lock().unwrap().len() >= n {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn proxy_mirror_copies_requests_that_pass_the_plugins() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let (shadow, seen) = start_recorder();
+    let host = format!("http://127.0.0.1:{shadow}");
+    let gw = start_gateway(json!({"routes": [
+        {"id": "m", "uri": "/m/*", "upstream": up, "plugins": {
+            "proxy-mirror": {"host": host},
+            "proxy-rewrite": {"headers": {"X-Rewritten": "1"}}}},
+        {"id": "m-path", "uri": "/m-path", "upstream": up, "plugins": {
+            "proxy-mirror": {"host": host, "path": "/shadow"}}},
+        {"id": "m-auth", "uri": "/m-auth", "upstream": up, "plugins": {
+            "proxy-mirror": {"host": host}, "key-auth": {}}}
+    ]}));
+    let c = client();
+
+    let r = c.get(format!("{}/m/a?q=1", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let copies = wait_for(&seen, 1);
+    let copy = copies[0].to_ascii_lowercase();
+    assert!(copy.starts_with("get /m/a?q=1 http/1.1\r\n"), "{copy}");
+    assert!(copy.contains("\r\nx-rewritten: 1\r\n"), "{copy}");
+
+    let r = c
+        .post(format!("{}/m/b", gw.base))
+        .body("mirrored body")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let copies = wait_for(&seen, 2);
+    assert!(copies[1].starts_with("POST /m/b HTTP/1.1"), "{}", copies[1]);
+    assert!(
+        copies[1].ends_with("\r\n\r\nmirrored body"),
+        "{}",
+        copies[1]
+    );
+
+    c.get(format!("{}/m-path?x=2", gw.base)).send().unwrap();
+    let copies = wait_for(&seen, 3);
+    assert!(
+        copies[2].starts_with("GET /shadow?x=2 HTTP/1.1"),
+        "{}",
+        copies[2]
+    );
+
+    // refused by a plugin: nothing is copied
+    let r = c.get(format!("{}/m-auth", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}
+
+/// The JSON bodies the recorder got.
+fn recorded_json(seen: &std::sync::Mutex<Vec<String>>, n: usize) -> Vec<Value> {
+    wait_for(seen, n)
+        .iter()
+        .map(|raw| {
+            let body = raw.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            serde_json::from_str(body).unwrap_or_else(|e| panic!("{e}: {raw}"))
+        })
+        .collect()
+}
+
+#[test]
+fn http_logger_sends_what_each_request_did() {
+    let upstream = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    let (sink, seen) = start_recorder();
+    let logger = |extra: Value| {
+        let mut conf = json!({"uri": format!("http://127.0.0.1:{sink}/log"), "batch_max_size": 1});
+        conf.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        conf
+    };
+    let gw = start_gateway(json!({"routes": [
+        {"id": "full", "uri": "/log/full", "upstream": up, "plugins": {
+            "http-logger": logger(json!({"include_req_body": true, "include_resp_body": true})),
+            "proxy-rewrite": {"headers": {"X-Added": "1"}}}},
+        {"id": "fmt", "uri": "/log/fmt", "upstream": up, "plugins": {
+            "http-logger": logger(json!({"log_format": {
+                "st": "$status", "m": "$request_method", "ua": "$http_user_agent",
+                "up": "$upstream_addr", "rt": "$request_time", "rb": "$request_body"}})),
+            "key-auth": {}}}
+    ], "consumers": [{"username": "ann", "plugins": {"key-auth": {"key": "ann-key"}}}]}));
+    let c = client();
+
+    let r = c
+        .post(format!("{}/log/full?a=1&a=2&b", gw.base))
+        .header("user-agent", "e2e")
+        .body("hello log")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed = r.text().unwrap();
+    let e = &recorded_json(&seen, 1)[0];
+    assert_eq!(e["route_id"], "full");
+    assert_eq!(e["request"]["method"], "POST");
+    assert_eq!(e["request"]["uri"], "/log/full?a=1&a=2&b");
+    assert_eq!(
+        e["request"]["querystring"],
+        json!({"a": ["1", "2"], "b": true})
+    );
+    assert_eq!(e["request"]["headers"]["x-added"], "1");
+    assert_eq!(e["request"]["headers"]["user-agent"], "e2e");
+    assert_eq!(e["request"]["body"], "hello log");
+    assert!(e["request"]["size"].as_u64().unwrap() > 9);
+    assert_eq!(e["response"]["status"], 200);
+    assert_eq!(e["response"]["body"], echoed);
+    assert!(e["response"]["size"].as_u64().unwrap() > echoed.len() as u64);
+    assert_eq!(e["upstream"], format!("127.0.0.1:{upstream}"));
+    assert_eq!(e["client_ip"], "127.0.0.1");
+    assert!(e["latency"].as_f64().unwrap() >= 0.0);
+    assert!(e["upstream_latency"].as_f64().is_some());
+
+    // a custom format; a request refused by a plugin is logged too
+    let r = c
+        .put(format!("{}/log/fmt", gw.base))
+        .header("apikey", "ann-key")
+        .body("xx")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = c.get(format!("{}/log/fmt", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    let logs = recorded_json(&seen, 3);
+    let ok = &logs[1];
+    assert_eq!(ok["st"], 200);
+    assert_eq!(ok["m"], "PUT");
+    assert_eq!(ok["up"], format!("127.0.0.1:{upstream}"));
+    assert_eq!(ok["rb"], "xx");
+    assert_eq!(ok["route_id"], "fmt");
+    assert!(ok["rt"].is_number());
+    let refused = &logs[2];
+    assert_eq!(refused["st"], 401);
+    assert!(refused.get("up").is_none());
+}
+
+#[test]
+fn openid_connect_lets_valid_bearer_tokens_through_with_their_claims() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let oidc = json!({"client_id": "c", "discovery": "http://127.0.0.1:1/disc",
+        "bearer_only": true, "public_key": include_str!("fixtures/jwt-rs256-test.pub"),
+        "claim_validator": {"issuer": {"valid_issuers": ["https://idp.example"]}},
+        "upstream_headers": [{"header": "X-Sub", "path": ["sub"]}]});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "oidc", "uri": "/oidc", "upstream": up, "plugins": {"openid-connect": oidc}}
+    ]}));
+    let c = client();
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let claims = json!({"iss": "https://idp.example", "sub": "u1", "exp": exp});
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_rsa_pem(include_bytes!("fixtures/jwt-rs256-test.key"))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let r = c
+        .get(format!("{}/oidc", gw.base))
+        .header("authorization", format!("Bearer {token}"))
+        .header("x-userinfo", "spoof")
+        .header("x-sub", "admin")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["headers"]["x-access-token"], token.as_str());
+    assert_eq!(echoed["headers"]["x-sub"], "u1");
+    use base64::Engine;
+    let info = base64::engine::general_purpose::STANDARD
+        .decode(echoed["headers"]["x-userinfo"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(serde_json::from_slice::<Value>(&info).unwrap(), claims);
+
+    let r = c.get(format!("{}/oidc", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    assert_eq!(r.headers()["www-authenticate"], "Bearer realm=\"apisix\"");
+}
+
+#[test]
+fn graphql_plugins_check_the_query_of_the_body() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "gql", "uri": "/graphql", "upstream": up, "plugins": {
+            "graphql-depth-limit": {"max_depth": 2},
+            "graphql-introspection-guard": {}}}
+    ]}));
+    let c = client();
+    let post = |query: &str| {
+        c.post(format!("{}/graphql", gw.base))
+            .header("content-type", "application/json")
+            .body(json!({ "query": query }).to_string())
+            .send()
+            .unwrap()
+    };
+    let r = post("{ me { id } }");
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    // the body read for the plugins still goes upstream
+    assert_eq!(
+        echoed["body"],
+        json!({"query": "{ me { id } }"}).to_string()
+    );
+    let r = post("{ a { b { c } } }");
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"message\":\"GraphQL query depth (3) exceeds maximum of 2\"}\n"
+    );
+    assert_eq!(post("{ __schema { types } }").status(), 403);
+}
+
+#[test]
+fn threat_protection_scans_queries_and_bodies() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "tp", "uri": "/tp", "upstream": up, "plugins": {
+            "threat-protection": {"json": {"max_depth": 2}}}}
+    ]}));
+    let c = client();
+    let r = c
+        .post(format!("{}/tp?q=fine", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"a":1}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["body"], r#"{"a":1}"#);
+    let r = c
+        .get(format!("{}/tp?q=%3Cscript%3E", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"message\":\"Threat detected: XSS pattern detected in query parameter 'q'\"}\n"
+    );
+    let r = c
+        .post(format!("{}/tp", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"a":{"b":1}}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+#[test]
+fn data_masking_masks_proxied_json_plain_chunked_or_gzipped() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let dm = json!({"rules": [{"path": "$.headers.x-cpf"},
+        {"path": "$.headers.x-mail", "strategy": "email"}]});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "dm", "uri": "/*", "upstream": up, "plugins": {"data-masking": dm}}
+    ]}));
+    let c = client();
+    for path in ["/plain", "/chunked/x", "/gzip/x"] {
+        let r = c
+            .get(format!("{}{path}", gw.base))
+            .header("x-cpf", "123.456.789-00")
+            .header("x-mail", "joana@example.com")
+            .header("accept-encoding", "identity")
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert!(r.headers().get("content-encoding").is_none(), "{path}");
+        let echoed: Value = r.json().unwrap();
+        assert_eq!(echoed["headers"]["x-cpf"], "***", "{path}");
+        assert_eq!(echoed["headers"]["x-mail"], "j****@example.com", "{path}");
+        assert_eq!(echoed["path"], path);
+    }
+}
+
+#[test]
+fn http_callout_enriches_the_request_with_the_answer() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    // a host name: private IPv4 literals are refused as SSRF
+    let co = json!({"uri": format!("http://localhost:{port}/lookup/$arg_id"),
+        "extract": [{"source": "$.path", "target_header": "X-Looked-Up"}]});
+    let blocked = json!({"uri": "http://127.0.0.1/x", "exit_on_error": true});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "co", "uri": "/co", "upstream": up, "plugins": {"http-callout": co}},
+        {"id": "co-ssrf", "uri": "/co-ssrf", "upstream": up, "plugins": {"http-callout": blocked}}
+    ]}));
+    let c = client();
+    let r = c.get(format!("{}/co?id=42", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["headers"]["x-looked-up"], "/lookup/42");
+    let r = c.get(format!("{}/co-ssrf", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 503);
+}
+
+#[test]
+fn api_composition_answers_from_the_steps() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    // host names: private IPv4 literals are refused as SSRF
+    let ac = json!({"steps": [
+            {"id": "a", "uri": format!("http://localhost:{port}/first/$arg_id"),
+             "extract": [{"source": "$.path", "target": "p"}]},
+            {"id": "b", "uri": format!("http://localhost:{port}/then$ctx.p")},
+            {"id": "c", "uri": "http://127.0.0.1/x", "on_error": "fallback",
+             "fallback_value": "{\"none\": true}"}],
+        "response_template": "{\"first\": \"$ctx.p\", \"then\": $ctx.b, \"c\": $ctx.c}",
+        "response_status": 201});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "ac", "uri": "/ac", "upstream": up, "plugins": {"api-composition": ac}}
+    ]}));
+    let r = client().get(format!("{}/ac?id=7", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let body: Value = r.json().unwrap();
+    assert_eq!(body["first"], "/first/7");
+    assert_eq!(body["then"]["path"], "/then/first/7");
+    assert_eq!(body["c"], json!({"none": true}));
+}
+
+#[test]
+fn opentelemetry_traces_requests_with_fuseone_timing() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    let (collector, seen) = start_recorder();
+    // printable trace id bytes: the recorder keeps text
+    let trace_id = "41424344454647484950515253545556";
+    let gw = start_gateway(json!({
+        "routes": [{"id": "ot", "name": "traced", "uri": "/ot/*", "upstream": up,
+            "plugins": {"opentelemetry": {"sampler": {"name": "always_on"}}}}],
+        "global_rules": [{"id": "g", "plugins": {"fuseone-timing": {}}}],
+        "plugin_metadata": [{"id": "opentelemetry", "trace_id_source": "x-request-id",
+            "collector": {"address": format!("127.0.0.1:{collector}")},
+            "batch_span_processor": {"inactive_timeout": 0.05}}]
+    }));
+    let r = client()
+        .get(format!("{}/ot/a", gw.base))
+        .header("x-request-id", trace_id)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    let parent = echoed["headers"]["traceparent"].as_str().unwrap();
+    assert!(
+        parent.starts_with(&format!("00-{trace_id}-")) && parent.ends_with("-01"),
+        "{parent}"
+    );
+    let export = &wait_for(&seen, 1)[0];
+    assert!(export.starts_with("POST /v1/traces "), "{export}");
+    for s in [
+        "ABCDEFGHIPQRSTUV",
+        "GET /ot/*",
+        "traced",
+        "fuseone.rewrite_ms",
+        "http.status_code",
+    ] {
+        assert!(export.contains(s), "{s} in {export}");
+    }
+}

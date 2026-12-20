@@ -63,6 +63,36 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 
 ---
 
+## fuseone-gw (experimental)
+
+> [!IMPORTANT]
+> **fuseone-gw is in development and not ready for production.** APISIX remains the default and recommended gateway. fuseone-gw is opt-in, for evaluation.
+
+[`gateway/`](gateway/) holds **fuseone-gw**, our own data plane written in Rust on Cloudflare's [Pingora](https://github.com/cloudflare/pingora). It is meant to replace APISIX (nginx/OpenResty) with a memory-safe gateway, configured from PostgreSQL through the backend, without etcd.
+
+What works today:
+
+- APISIX-compatible routing, upstreams, services, consumers, consumer groups, plugin configs, global rules and plugin metadata.
+- The APISIX plugins FuseOne uses (authentication including OpenID Connect bearer tokens, rate limiting, transformations, security, loggers) and all FuseOne plugins: the GraphQL guards, `threat-protection`, `data-masking`, `http-callout`, `api-composition`, `opentelemetry` and `fuseone-timing`.
+- TLS with SNI certificates and post-quantum key exchange (X25519MLKEM768).
+- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 364 out of 364 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
+
+What is missing:
+
+- Its own control plane: fuseone-gw still reads its configuration from APISIX's Admin API (or a JSON file), so **APISIX keeps running as the configuration source**. Running fuseone-gw alone, fed by the backend, is the next step.
+- A few plugins (Kafka, RocketMQ, SLS and SkyWalking loggers, Prometheus and Zipkin plugins) and loggers' plugin metadata.
+- Production hardening and a published image or Helm chart.
+
+To try it, start the platform with the `fuseone-gw` profile: it serves the same routes as APISIX on port **9081**.
+
+```bash
+docker compose --profile fuseone-gw up -d
+curl http://localhost:9081/your/route     # fuseone-gw
+curl http://localhost:9080/your/route     # APISIX
+```
+
+---
+
 ## Docker Images
 
 All images are published to Docker Hub under `devopsfuseone/`:
@@ -164,6 +194,7 @@ fuseone-api-gateway/
 │       └── types/        # TypeScript types
 ├── developer-portal/     # Next.js developer portal
 ├── event-gateway/        # Go event gateway (Kafka + NATS)
+├── gateway/              # fuseone-gw, Rust data plane (experimental)
 ├── custom-plugins/
 │   └── apisix/
 │       ├── Dockerfile    # Custom APISIX image
@@ -349,6 +380,7 @@ GitHub Actions workflows:
 | Workflow | Trigger | Action |
 |---|---|---|
 | `build-images.yml` | push to `main`, tags, PRs | Build & push 5 Docker images + Helm lint |
+| `gateway.yml` | changes under `gateway/` | fuseone-gw: format, clippy, tests and image build (not pushed) |
 | `helm-release.yml` | version tags (`v*`) | Package and upload Helm charts to GitHub Release |
 
 The frontend and developer-portal images pin pnpm (`12.30.1`) and declare dependency build scripts in `pnpm-workspace.yaml`, so new pnpm releases cannot break the build unannounced.

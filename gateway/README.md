@@ -1,0 +1,231 @@
+# fuseone-gw
+
+Data plane of the FuseOne API Gateway, built on [Pingora](https://github.com/cloudflare/pingora).
+It reads APISIX-compatible configuration (routes, services, upstreams, consumers,
+consumer groups, plugin configs, global rules, plugin metadata) from a JSON file or from the APISIX Admin
+API, so both gateways can run side by side during the migration.
+
+> [!IMPORTANT]
+> **In development, not ready for production.** APISIX remains the platform's default
+> gateway; fuseone-gw is opt-in (`docker compose --profile fuseone-gw up`, see the
+> [main README](../README.md#fuseone-gw-experimental)).
+
+Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
+its own control plane (configuration from the backend instead of APISIX's Admin API) is next.
+
+```bash
+fuseone-gw --admin-url http://apisix:9180 --admin-key "$KEY"   # or --config snapshot.json
+fuseone-gw ... --listen-tls 0.0.0.0:9443 --tls-cert-dir /etc/fuseone/certs
+```
+
+`--help` lists every option; each has a `FUSEONE_GW_*` environment variable.
+
+## TLS and post-quantum cryptography
+
+- HTTPS listener (`--listen-tls`) with TLS 1.2/1.3 and HTTP/2 via ALPN.
+- Certificates are chosen per handshake by SNI, with APISIX's rules: exact name, then
+  `*.parent` (one label), then `*`. They come from `--tls-cert-dir` (`<name>.crt` +
+  `<name>.key`, SNIs from the certificate's DNS names; works with cert-manager secrets
+  and certbot) or from `ssls` in a snapshot. Changes apply without a restart. The APISIX
+  Admin API never returns private keys, so it cannot be the certificate source.
+- Key exchange prefers the hybrid post-quantum group **X25519MLKEM768** (ML-KEM-768 +
+  X25519, as Chrome, Firefox and Cloudflare use), downstream and to HTTPS upstreams.
+  `--tls-groups` defaults to `X25519MLKEM768/X25519:P-256:P-384` (OpenSSL 3.5 tuples): a
+  client that supports ML-KEM gets it even when it leads with a classical key share.
+- `fuseone_gw_tls_handshakes_total{version,group}` shows the share of post-quantum
+  handshakes; `fuseone_gw_tls_sni_misses_total` counts refused SNIs.
+- OpenSSL is compiled in statically (pingora-openssl enables `vendored`): today 4.1.0,
+  pinned by `openssl-src` in `Cargo.lock`. OpenSSL security fixes therefore ship with a
+  `cargo update -p openssl-src` and a new binary, not with a base image rebuild. ML-KEM
+  needs OpenSSL 3.5+.
+- The image runs on `gcr.io/distroless/cc-debian13:nonroot` (no shell, no package manager,
+  uid 65532).
+- APISIX 3.21 also negotiates X25519MLKEM768 (its runtime bundles OpenSSL 3.5).
+- Certificates themselves are still classical (ECDSA/RSA): browsers do not accept
+  ML-DSA certificates yet. Key exchange is what protects today's traffic against
+  "harvest now, decrypt later".
+
+## Execution model
+
+Same order as APISIX 3.21:
+
+1. global rules, rewrite phase
+2. route plugins (route > plugin config > service), rewrite phase
+3. once an auth plugin identifies the consumer, its consumer group's and its own plugins
+   override the route's by name, and the rewrite phase of the plugins they add runs
+4. global rules, access phase
+5. merged plugins, access phase
+
+On the response, global rules then the request's chain (merged with the consumer's once
+known) run their header, body and log phases, on proxied responses and on replies from
+plugins alike. A plugin that rewrites the body gets it whole: it is buffered (up to the
+plugin's limit) and sent chunked.
+
+A route, global rule or consumer whose plugins cannot be built (unknown plugin, invalid
+configuration, missing plugin config or consumer group) answers 503 instead of running
+without them. Within a phase, plugins run by APISIX priority.
+
+Routes are chosen like APISIX: among the routes that match host, path and method, the
+first whose `vars` (lua-resty-expr) and `remote_addrs` accept the request wins; the
+others fall through. A route with an invalid condition, or with `filter_func` (Lua),
+answers 503 rather than serving everyone.
+
+Rate-limit state (limit-count, limit-req, limit-conn) is keyed by the plugin's owner and
+configuration: it survives unrelated configuration changes, a service's limit is shared
+by all its routes, and expired windows and buckets are forgotten.
+
+## Plugins
+
+| Plugin | Status | Notes |
+|---|---|---|
+| key-auth | ✅ | header/query, hide_credentials, realm, anonymous_consumer |
+| basic-auth | ✅ | hide_credentials, realm, anonymous_consumer |
+| jwt-auth | ✅ | header/query/cookie; HS*, RS*, PS*, ES256/384, EdDSA; claims_to_verify, grace period |
+| consumer-restriction | ✅ | consumer_name, consumer_group_id, route_id, service_id; allowed_by_methods |
+| limit-count | ✅ | local policy; keys remote_addr and consumer_name |
+| limit-req | ✅ | local policy; leaky bucket, delay or reject, `var` and `var_combination` keys |
+| limit-conn | ✅ | local policy; single form and rules, delay or reject, allow_degradation |
+| proxy-rewrite | ✅ | uri, regex_uri, host, method, headers |
+| real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin |
+| request-id | ✅ | uuid, uuidv7, nanoid, ksuid, range_id; header to upstream and client |
+| cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
+| ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist, CIDR, IPv6, rejected_code/msg |
+| uri-blocker | ✅ | block_rules (Rust regex), case_insensitive, rejected_code/msg |
+| redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
+| mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
+| fault-injection | ✅ | abort and delay, percentage, vars |
+| response-rewrite | ✅ | status, headers (`$var`), body or base64 body, filters (gzip bodies decoded), response `vars` |
+| api-breaker | ✅ | per host and URI, exponential break, healthy reset, break response body and headers |
+| csrf | ✅ | signed double-submit cookie; tokens interchangeable with APISIX's |
+| traffic-split | ✅ | rules with `vars` matches, weighted `upstream_id` or inline upstreams, route upstream by default |
+| request-validation | ✅ | header and body JSON Schemas (JSON or form bodies), APISIX's validator messages, defaults filled in |
+| client-control | ✅ | max_body_size from Content-Length and while streaming |
+| hmac-auth | ✅ | hmac-sha1/256/512, clock skew, signed headers, `@request-target`, body digest, anonymous_consumer |
+| proxy-mirror | ✅ | host, path (replace or prefix), sample_ratio; copies method, upstream headers and body in the background |
+| gzip | ✅ | types or `*`, min_length, comp_level, http_version, vary; compresses as nginx does (200/403/404, Accept-Encoding, no `Via`), streamed, plugin replies too |
+| forward-auth | ✅ | GET or POST (with body), extra headers (`$var`), request/upstream/client headers, timeout, keepalive pool, allow_degradation, status_on_error |
+| openid-connect | ✅ | `bearer_only`: JWTs checked with `public_key` or the provider's JWKS (cached, refetched for an unknown `kid`), or by token introspection (basic or posted credentials, add-on headers, cached until `exp`); issuer, audience, required_scopes, claim_schema; X-Access-Token or Authorization, X-Userinfo and `upstream_headers` to the upstream. The browser login is on the roadmap |
+| http-logger | ✅ | full log or `log_format`/`log_format_extra` (`$var`, nested), request/response bodies with expressions, `match`, json or new_line batches, auth_header; APISIX's batch processor (size, inactive_timeout, buffer_duration, retries, 8192 pending) |
+| tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name) |
+| elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
+| clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP, credentials in `X-ClickHouse-*` headers, several endpoints |
+| file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
+| graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
+| threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
+| data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
+| http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers; ignore errors, exit_on_error or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check |
+| api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
+| opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
+| fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
+| prometheus, zipkin | ⏭️ | ignored: the gateway has its own metrics |
+| everything else | ❌ | route answers 503 |
+
+`bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
+status, bodies and the headers that matter (auth, location, CORS, content type,
+request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
+364/364 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+
+Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
+`validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
+error pages (502, 504) and run the response phases, as in APISIX.
+
+## Deliberate differences from APISIX
+
+- `X-Consumer-Username`, `X-Consumer-Custom-ID` and `X-Credential-Identifier` sent by
+  the client are always removed. APISIX removes them only on routes with an auth plugin.
+- Default error pages carry no server signature ("openresty", "Powered by APISIX").
+- Upstream TLS certificates are verified unless the upstream sets `tls.verify: false`.
+  APISIX does not verify by default, so HTTPS upstreams with self-signed or internal-CA
+  certificates need `tls.verify: false` (or a trusted CA) here.
+- TLS: client certificate verification (`ssls[].client`, mTLS) is not supported yet;
+  certificates that require it are not served rather than served without it.
+  `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
+- Plugin answers in JSON (`{"message": ...}`, `{"error_msg": ...}`) are labeled
+  `application/json`; APISIX labels them `text/plain`. nginx also appends
+  `; charset=utf-8` to text types, including the upstream's; fuseone-gw passes the
+  upstream's content type unchanged.
+- mocking sends `x-mock-by: fuseone-gw/<version>` instead of `APISIX/<version>`.
+- Regexes (proxy-rewrite, redirect, uri-blocker, cors, `vars` `~~`/`~*`) use Rust's
+  `regex` engine: linear time, no lookaround or backreferences. A pattern it cannot
+  compile makes the route answer 503.
+- api-breaker forgets a host and URI after an hour without failures; APISIX's shared
+  dict keeps it until it needs the room.
+- response-rewrite decodes gzip bodies for `filters`; other encodings are passed through
+  unfiltered (APISIX also decodes Brotli when its library is installed).
+- A request body read for the plugins is sent upstream from Pingora's replay buffer,
+  which holds 64 KiB: on routes whose plugins read the body, larger bodies answer 413
+  (APISIX reads up to `max_req_body_size`, 64 MiB by default).
+- request-validation sends the validated JSON upstream re-encoded by serde (APISIX:
+  by cjson), so key order and number formatting may differ; the values do not. Malformed
+  JSON is rejected with serde's message instead of cjson's. When several properties fail,
+  the one reported may differ (Lua walks them in hash order). Values like `$env://...`
+  are validated (APISIX skips them as secret references).
+- client-control: a chunked body that goes over `max_body_size` is cut after the
+  upstream got the request headers; APISIX buffers the body and never contacts the
+  upstream. Bodies with a Content-Length are refused before proxying, as in APISIX.
+- proxy-mirror: copies are sent in the background and never hold the client's
+  connection (nginx keeps it until the mirror answers). Bodies over 1 MiB are not
+  copied, and at most 1024 copies are in flight. The copy carries the headers sent
+  upstream, `X-Forwarded-*` included. HTTPS mirrors verify the certificate (nginx's
+  `proxy_ssl_verify` is off). gRPC mirrors are not supported (route answers 503).
+- Loggers: `server.version` is fuseone-gw's version; `request.headers` are the headers
+  sent upstream (as in APISIX) without the proxy's `X-Forwarded-For` and `X-Real-IP`;
+  `bytes_sent` and `request_length` are computed from the headers and body sizes.
+  The loggers' plugin metadata (`log_format` or file-logger's `path` set for every
+  route) is not supported yet. file-logger's relative paths are relative to the gateway's working
+  directory (APISIX: its prefix); a moved file is noticed within a second. Requests
+  that match no route are not logged (APISIX runs global rules on them).
+- gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed
+  bytes differ from zlib's (same content once decoded).
+- forward-auth: `uri` must be an absolute `http(s)://` URL. The auth service is called
+  with Rust's HTTP client, which sends no `User-Agent` (lua-resty-http sends its own).
+  `ssl_verify` defaults to true, as in APISIX.
+- openid-connect: only `bearer_only: true` is supported. The browser login
+  (authorization code flow, session cookie, logout, PKCE, PAR, DPoP) is on the
+  roadmap; routes that ask for it answer 503, as do `proxy_opts` and introspection
+  with `private_key_jwt` or `client_secret_jwt`. JWTs signed with ES or PS algorithms
+  are refused, as lua-resty-openidc refuses them. Caches (discovery, JWKS,
+  introspection) are per gateway process; APISIX's are per nginx worker. The provider
+  is called with Rust's HTTP client (no `User-Agent`, an `Accept: */*`).
+- GraphQL plugins and threat-protection: a request body over 64 KiB answers 413 (see
+  the replay buffer above); the Lua plugins read any size. threat-protection reports
+  a chunked body over `max_body_size` as one byte over it (the rest is not read);
+  when several arguments, headers or JSON members are threats, the one reported may
+  differ (Lua walks them in hash order).
+- data-masking re-encodes the masked JSON with serde: numbers stay exact (the Lua
+  plugin's cjson keeps 14 significant digits and turns integers past 2^63 into
+  9.2233720368548e+18), keys come out sorted (Lua: hash order). Gzip responses are
+  decoded and masked; the Lua plugin drops their Content-Encoding and masks nothing.
+  Bodies are buffered whole, as in Lua.
+- opentelemetry: the resource and scope name fuseone-gw (APISIX: opentelemetry-lua),
+  and the default `service.name`, used when the metadata has a `resource` without one,
+  is fuseone-gw (APISIX: APISIX). Spans leave in batches as the loggers' entries do:
+  after `inactive_timeout` without spans or `batch_timeout`, sooner than APISIX's
+  timer. APISIX's internal spans (its `tracing` option, off by default) are not made.
+- fuseone-timing: plugins are timed by the pipeline around each plugin's phase;
+  `header_filter_ms` is 0 (the Lua plugin measures up to the first body chunk, under a
+  millisecond).
+- api-composition: a URL built from `$ctx` values is sent percent-encoded where it
+  must be (lua-resty-http puts a raw space in the request line, which breaks it).
+  Network errors are reported in lua-resty-http's and APISIX's words for timeouts,
+  refused connections and unknown names; other errors in the Rust client's words.
+- http-callout: answers are cached per gateway process (Lua: per nginx worker, 512 per
+  worker). `send_timeout` bounds the whole call with the other two (Rust's client has
+  no per-send timeout). The service is called without a `User-Agent`. Extracted
+  objects and arrays are sent as `table` (Lua: `table: 0x...`, an address).
+- `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
+  `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
+  redirect `http_to_https` loops.
+- Not supported: route `filter_func`, cors `allow_origins_by_metadata`, mocking XML
+  schemas, Redis policies of the limit plugins (all fail closed with 503).
+- Not yet: the consumer `credentials` resource (the dashboard stores credentials on the
+  consumer), jwt-auth ES512, `store_in_ctx`, limit-count Redis policies.
+
+## Development
+
+```bash
+cargo test            # unit tests and end-to-end tests against the real binary
+cargo clippy --all-targets
+```
+
+`bench/README.md` has the side-by-side benchmark against APISIX.

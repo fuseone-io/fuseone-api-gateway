@@ -1,0 +1,80 @@
+apisix:
+  node_listen: 9080
+  # FuseOne's own plugins (../../custom-plugins), as in the dashboard's compose
+  extra_lua_path: "/opt/custom-plugins/?.lua"
+  enable_admin: true
+  ssl:
+    # Certificate for clients that send no SNI (tls-bench.sh's openssl s_time).
+    fallback_sni: bench.test
+deployment:
+  role: traditional
+  role_traditional:
+    config_provider: etcd
+  admin:
+    admin_key:
+      - name: admin
+        key: bench-admin-key-0123456789abcdef
+        role: admin
+    allow_admin:
+      - 0.0.0.0/0
+  etcd:
+    host:
+      - "http://etcd:2379"
+    prefix: /apisix
+nginx_config:
+  worker_processes: 2
+  error_log_level: warn
+  http:
+    enable_access_log: false
+plugins:
+  - key-auth
+  - basic-auth
+  - jwt-auth
+  - consumer-restriction
+  - limit-count
+  - proxy-rewrite
+  - prometheus
+  - cors
+  - real-ip
+  - request-id
+  - ip-restriction
+  - ua-restriction
+  - referer-restriction
+  - uri-blocker
+  - limit-req
+  - limit-conn
+  - mocking
+  - redirect
+  - fault-injection
+  - response-rewrite
+  - api-breaker
+  - csrf
+  - traffic-split
+  - request-validation
+  - client-control
+  - hmac-auth
+  - forward-auth
+  - openid-connect
+  - graphql-allowlist
+  - graphql-depth-limit
+  - graphql-complexity
+  - graphql-introspection-guard
+  - threat-protection
+  - data-masking
+  - http-callout
+  - api-composition
+  - opentelemetry
+  - fuseone-timing
+  - gzip
+  - proxy-mirror
+  - http-logger
+  - tcp-logger
+  - udp-logger
+  - file-logger
+  - elasticsearch-logger
+  - clickhouse-logger
+plugin_attr:
+  prometheus:
+    export_addr:
+      ip: 0.0.0.0
+      port: 9091
