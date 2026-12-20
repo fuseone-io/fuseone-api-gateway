@@ -614,6 +614,9 @@ pub fn build(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
+        "data-masking" => Ok(Some(Box::new(
+            transform::data_masking::DataMasking::from_conf(conf)?,
+        ))),
         "threat-protection" => Ok(Some(Box::new(
             threat_protection::ThreatProtection::from_conf(conf)?,
         ))),

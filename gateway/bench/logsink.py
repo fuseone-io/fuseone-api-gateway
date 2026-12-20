@@ -73,6 +73,9 @@ class Http(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
         record(self.path, {k.lower(): v for k, v in self.headers.items()}, body.decode(errors="replace"))
+        if self.path.startswith("/conf/w2/dmp/echo"):
+            return self.answer(200, body.decode(errors="replace"),
+                               self.headers.get("content-type", "text/plain"))
         if self.path.startswith("/idp/introspect"):
             form = urllib.parse.parse_qs(body.decode())
             return self.answer(*introspect(form.get("token", [""])[0]))

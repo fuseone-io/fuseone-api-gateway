@@ -343,7 +343,7 @@ impl Filter {
 }
 
 /// The body without its content encoding, when this gateway can decode it.
-fn decode(encoding: &str, body: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn decode(encoding: &str, body: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match encoding.trim().to_ascii_lowercase().as_str() {
         "gzip" => flate2::read::MultiGzDecoder::new(body)

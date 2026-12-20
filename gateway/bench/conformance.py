@@ -77,7 +77,7 @@ def http(method, url, headers=None, body=None):
         data = r.read()
         if data and headers.get("content-encoding") == "gzip":
             data = gzip.decompress(data)
-        return r.status if hasattr(r, "status") else r.code, headers, data.decode()
+        return r.status if hasattr(r, "status") else r.code, headers, data.decode(errors="replace")
 
 
 def admin(base, path, value):
@@ -127,8 +127,9 @@ def setup(base):
     routes.update(block5_routes())
     routes.update(graphql_routes())
     routes.update(threat_routes())
+    routes.update(masking_routes())
     for rid, route in routes.items():
-        admin(base, f"routes/{rid}", {**route, **up})
+        admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
 
 def wave1_routes():
@@ -444,6 +445,55 @@ def threat_cases():
         post("tp json at cjson limit", "default", deep(1000)),
         post("tp log only", "log", '{"q":"<script>"}'),
         get("tp log only query", "log?q=%3Cscript%3E"),
+    ]
+
+
+# logsink answers POSTs to /echo with their body and content type
+ECHO_SINK = {"type": "roundrobin", "nodes": {"logsink:80": 1}}
+
+
+def masking_routes():
+    m = lambda path, conf: {"uri": f"/conf/w2/dm/{path}", "plugins": {"data-masking": conf}}
+    rules = [
+        {"path": "$.cpf"}, {"path": "$.email", "strategy": "email"},
+        {"path": "$.phone", "strategy": "phone"},
+        {"path": "$.card", "strategy": "partial"}, {"path": "$.n", "strategy": "partial", "visible_chars": 2},
+        {"path": "$.nil", "replacement": "[null]"}, {"path": "$.short", "strategy": "partial"},
+        {"path": "$.url", "strategy": "hash"}, {"path": "$.pi", "strategy": "partial"},
+        {"path": "$.data[*].email", "strategy": "email"}, {"path": "$.tags[*]", "replacement": "[x]"},
+        {"path": "$.deep.inner.secret", "strategy": "hash"}, {"path": "$.missing.path"},
+        {"path": "$.ok", "strategy": "email"}, {"path": "$.uni", "strategy": "partial"},
+        {"path": "$.empty[*]"}, {"path": "$"},
+    ]
+    return {
+        "w2-dm": m("all", {"rules": rules}),
+        "w2-dm-debug": m("debug", {"rules": [{"path": "$.cpf"}], "enabled_for_debug": True}),
+        "w2-dm-types": m("types", {"rules": [{"path": "$.cpf"}], "content_types": ["text/html"]}),
+        "w2-dm-wild": m("wild", {"rules": [{"path": "$.data[*]"}, {"path": "deep.inner"},
+                                           {"path": "$.obj[*]"}, {"path": "$.phone[*]"}]}),
+        "w2-dm-phones": {"uri": "/conf/w2/dmp/*", "upstream": ECHO_SINK, "plugins": {"data-masking": {"rules": [
+            {"path": "$.a", "strategy": "phone"}, {"path": "$.b", "strategy": "phone"},
+            {"path": "$.c", "strategy": "phone"}, {"path": "$.d", "strategy": "phone"},
+            {"path": "$.e", "strategy": "email"}, {"path": "$.f", "strategy": "email"},
+            {"path": "$.g", "strategy": "partial", "visible_chars": 10}]}},
+        },
+    }
+
+
+def masking_cases():
+    return [
+        ("dm strategies", "GET", "/conf/w2/dm/all", {}),
+        ("dm debug bypass", "GET", "/conf/w2/dm/debug", {"X-FuseOne-Debug": "1"}),
+        ("dm debug not asked", "GET", "/conf/w2/dm/debug", {}),
+        ("dm other content type", "GET", "/conf/w2/dm/types", {}),
+        ("dm wildcards", "GET", "/conf/w2/dm/wild", {}),
+        ("dm HEAD", "HEAD", "/conf/w2/dm/all", {}),
+        ("dm not json", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"}, "not json"),
+        ("dm empty body", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"}),
+        ("dm root array", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"}, '[{"a":"1"}]'),
+        ("dm phones and emails", "POST", "/conf/w2/dmp/echo", {"Content-Type": "application/json"},
+         '{"a":"+55 (11) 9876-5432","b":"1234","c":"11987654321","d":"x+1-2-3-4-5",'
+         '"e":"@nowhere","f":"j@x","g":"short"}'),
     ]
 
 
@@ -887,7 +937,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases()
 
 
 def wave1_cases():
@@ -960,6 +1010,24 @@ LOG_FILE = __import__("os").path.join(__import__("os").path.dirname(__file__), "
 TOKEN = re.compile(r"=[A-Za-z0-9+/]+=*;")
 
 
+def json_normalized(resp):
+    """data-masking re-encodes JSON: key order is random on APISIX, and its
+    cjson keeps 14 significant digits (fuseone-gw keeps numbers exact)."""
+    status, headers, body = resp
+    def norm(v):
+        if isinstance(v, float) or (isinstance(v, int) and not isinstance(v, bool)):
+            return float("%.14g" % v)
+        if isinstance(v, list):
+            return [norm(x) for x in v]
+        if isinstance(v, dict):
+            return {k: norm(x) for k, x in v.items()}
+        return v
+    try:
+        return status, headers, json.dumps(norm(json.loads(body)), sort_keys=True)
+    except ValueError:
+        return resp
+
+
 def userinfo_decoded(resp):
     """X-Userinfo is base64 JSON whose key order APISIX's Lua tables pick at
     random: compare it decoded."""
@@ -1018,6 +1086,8 @@ def main():
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
         full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/w2/"))
+        if path.startswith("/conf/w2/dm") and a[0] == 200:
+            a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
         fields_a, fields_g = comparable(a, full), comparable(g, full)

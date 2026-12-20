@@ -78,12 +78,24 @@ fn serve_connection(stream: TcpStream) {
         let payload =
             json!({"method": method, "path": path, "headers": headers, "body": body}).to_string();
         // /status/<code>/... answers with that status; /chunked/... streams
-        // the payload in two chunks.
+        // the payload in two chunks; /gzip/... sends it gzip-encoded.
         let status = path
             .strip_prefix("/status/")
             .and_then(|r| r.get(..3))
             .unwrap_or("200");
-        let response = if path.starts_with("/chunked/") {
+        let response = if path.starts_with("/gzip/") {
+            let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            enc.write_all(payload.as_bytes()).unwrap();
+            let gz = enc.finish().unwrap();
+            let head = format!(
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-encoding: gzip\r\ncontent-length: {}\r\n\r\n",
+                gz.len()
+            );
+            if out.write_all(&[head.as_bytes(), &gz].concat()).is_err() {
+                return;
+            }
+            continue;
+        } else if path.starts_with("/chunked/") {
             let (a, b) = payload.split_at(payload.len() / 2);
             format!(
                 "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\n\r\n\
@@ -1581,4 +1593,30 @@ fn threat_protection_scans_queries_and_bodies() {
         .send()
         .unwrap();
     assert_eq!(r.status(), 403);
+}
+
+#[test]
+fn data_masking_masks_proxied_json_plain_chunked_or_gzipped() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let dm = json!({"rules": [{"path": "$.headers.x-cpf"},
+        {"path": "$.headers.x-mail", "strategy": "email"}]});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "dm", "uri": "/*", "upstream": up, "plugins": {"data-masking": dm}}
+    ]}));
+    let c = client();
+    for path in ["/plain", "/chunked/x", "/gzip/x"] {
+        let r = c
+            .get(format!("{}{path}", gw.base))
+            .header("x-cpf", "123.456.789-00")
+            .header("x-mail", "joana@example.com")
+            .header("accept-encoding", "identity")
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert!(r.headers().get("content-encoding").is_none(), "{path}");
+        let echoed: Value = r.json().unwrap();
+        assert_eq!(echoed["headers"]["x-cpf"], "***", "{path}");
+        assert_eq!(echoed["headers"]["x-mail"], "j****@example.com", "{path}");
+        assert_eq!(echoed["path"], path);
+    }
 }
