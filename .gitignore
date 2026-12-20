@@ -35,3 +35,10 @@ backend/config.yaml
 
 # Docker
 docker-compose.override.yml
+
+# Claude Code local settings (machine-specific)
+.claude/settings.json
+.claude/settings.local.json
+
+# Compiled binaries
+/event-gateway/event-gateway

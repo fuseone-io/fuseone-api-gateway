@@ -132,7 +132,15 @@ make backend
 make frontend
 ```
 
-Access the dashboard at **http://localhost:3000** and log in with the default admin credentials set in `.env`.
+Access the dashboard at **http://localhost:3000** and log in with the default admin user (`admin` / `changeme`). Change this password right after the first login.
+
+> [!WARNING]
+> **Default credentials are for local development only.** Before exposing the platform to any network, change:
+>
+> - the default admin user password (`admin` / `changeme`)
+> - the gateway Admin API key (`fuseone-gateway-admin-key` in `apisix-config.yaml` and `backend.secrets.apisixApiKey` + `apisix.apisix.admin.credentials.admin` in the Helm chart), and restrict `deployment.admin.allow_admin` (default `0.0.0.0/0`) to trusted networks
+> - the database and ClickHouse passwords (`gateway` / `fuseone` in `docker-compose.yml`, `.env` and the Helm chart)
+> - `JWT_SECRET` (use a random value of at least 32 characters, e.g. `openssl rand -hex 32`)
 
 ---
 
@@ -189,10 +197,12 @@ fuseone-api-gateway/
 ### Install (full platform)
 
 ```bash
+ADMIN_KEY=$(openssl rand -hex 16)
 helm install fuseone charts/fuseone \
   --set backend.secrets.jwtSecret=$(openssl rand -hex 32) \
   --set backend.secrets.dbPassword=changeme \
-  --set backend.secrets.apisixApiKey=fuseone-gateway-admin-key \
+  --set backend.secrets.apisixApiKey=$ADMIN_KEY \
+  --set apisix.apisix.admin.credentials.admin=$ADMIN_KEY \
   --namespace fuseone --create-namespace
 ```
 
@@ -335,4 +345,6 @@ Required GitHub secrets:
 
 ## License
 
-Copyright © 2025 FuseOne. All rights reserved.
+This project is licensed under the [MIT License](LICENSE).
+
+Copyright © 2025 FuseOne.
