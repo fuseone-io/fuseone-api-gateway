@@ -27,6 +27,15 @@ arc-swap = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 clap = { version = "4", features = ["derive", "env"] }
+tikv-jemallocator = { version = "0.6", optional = true }
+mimalloc = { version = "0.1", optional = true, default-features = false }
+
+[features]
+# mimalloc measured fastest in bench/ (see bench/README.md). Build with
+# --no-default-features --features jemalloc, or with neither, to compare.
+default = ["mimalloc"]
+jemalloc = ["dep:tikv-jemallocator"]
+mimalloc = ["dep:mimalloc"]
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }

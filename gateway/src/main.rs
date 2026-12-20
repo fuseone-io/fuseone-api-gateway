@@ -44,10 +44,27 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_DNS_TTL_SECS", default_value_t = 10)]
     dns_ttl_secs: u64,
 
+    /// Let idle worker threads steal tasks from busy ones (tokio work-stealing).
+    /// Off by default: each thread runs its own runtime, like nginx workers,
+    /// which measured 20-40% faster in bench/.
+    #[arg(long, env = "FUSEONE_GW_WORK_STEALING", default_value_t = false, action = clap::ArgAction::Set)]
+    work_stealing: bool,
+
     /// Worker threads (default: number of CPUs).
     #[arg(long, env = "FUSEONE_GW_THREADS")]
     threads: Option<usize>,
 }
+
+#[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
+compile_error!("choose one allocator feature: jemalloc or mimalloc");
+
+#[cfg(feature = "jemalloc")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
@@ -77,6 +94,7 @@ fn main() {
         threads: args
             .threads
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())),
+        work_stealing: args.work_stealing,
         pid_file: format!("/tmp/fuseone-gw-{pid}.pid"),
         upgrade_sock: format!("/tmp/fuseone-gw-{pid}-upgrade.sock"),
         ..Default::default()

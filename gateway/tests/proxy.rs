@@ -98,6 +98,10 @@ fn write_config(path: &Path, v: &Value) {
 }
 
 fn start_gateway(config: Value) -> Gateway {
+    start_gateway_with(config, &[])
+}
+
+fn start_gateway_with(config: Value, extra: &[&str]) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     write_config(&path, &config);
@@ -113,6 +117,7 @@ fn start_gateway(config: Value) -> Gateway {
             "--reload-interval-ms",
             "100",
         ])
+        .args(extra)
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
         .spawn()
@@ -323,4 +328,16 @@ fn resolves_upstream_node_names() {
     }
     let resp = client().get(format!("{}/dead", gw.base)).send().unwrap();
     assert_eq!(resp.status(), 503, "unresolvable upstream");
+}
+
+#[test]
+fn serves_with_work_stealing_enabled() {
+    let gw = start_gateway_with(
+        base_config(start_echo_upstream()),
+        &["--work-stealing", "true", "--threads", "2"],
+    );
+    for _ in 0..20 {
+        let resp = client().get(format!("{}/get", gw.base)).send().unwrap();
+        assert_eq!(resp.status(), 200);
+    }
 }

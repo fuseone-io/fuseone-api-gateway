@@ -39,12 +39,17 @@ services:
     cpuset: "2,3"
     depends_on: [apisix]
     restart: on-failure
+    # Binary chosen at run time (GW_BIN), e.g. fuseone-gw-jemalloc; see matrix.sh.
+    entrypoint: ["/opt/bin/${GW_BIN:-fuseone-gw}"]
+    volumes:
+      - ./.bin:/opt/bin:ro
     environment:
       FUSEONE_GW_ADMIN_URL: http://apisix:9180
       FUSEONE_GW_ADMIN_KEY: bench-admin-key-0123456789abcdef
       FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
       FUSEONE_GW_RELOAD_INTERVAL_MS: "250"
       FUSEONE_GW_THREADS: "2"
+      FUSEONE_GW_WORK_STEALING: ${GW_WORK_STEALING:-false}
       RUST_LOG: warn
     ports:
       - "29080:9080"

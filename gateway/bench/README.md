@@ -6,7 +6,7 @@ from APISIX's Admin API, so a single setup drives both gateways.
 | Service    | CPUs  | Notes                                     |
 |------------|-------|-------------------------------------------|
 | apisix     | 0,1   | `worker_processes: 2`, access log off     |
-| fuseone-gw | 2,3   | `--threads 2`, polls Admin API every 250ms |
+| fuseone-gw | 2,3   | `--threads 2`, mimalloc, no work-stealing, polls Admin API every 250ms |
 | upstream   | 4-7   | nginx returning a fixed 200               |
 | oha        | 8-11  | load generator, inside the compose network |
 
@@ -21,10 +21,35 @@ docker compose up -d --build
 ./conformance.sh    # same request -> same status on both gateways
 ./propagation.sh    # Admin API write -> route served
 ./run.sh 20s 64     # load: plain, key-auth, key-auth + limit-count + proxy-rewrite
+./matrix.sh 2 20s 64  # allocator x work-stealing (needs .bin/fuseone-gw-{glibc,jemalloc,mimalloc})
 docker compose down -v
 ```
 
-## Results (2026-12-20, Ryzen 5 3600X, 2 CPUs per gateway)
+## Allocator and threading (2026-12-20)
+
+`matrix.sh`, 64 connections, 20s, mean of 2 rounds. APISIX ran at the start and end of each
+round as a drift control (plain 42.6k-45.8k, full 28.0k-28.5k across the 4 runs).
+
+| config                        | plain rps | full rps | full p99 ms |
+|-------------------------------|----------:|---------:|------------:|
+| apisix                        |    44 384 |   28 259 |        5.67 |
+| gw glibc, work-stealing       |    33 891 |   27 810 |        3.74 |
+| gw glibc, no stealing         |    45 382 |   39 775 |        3.26 |
+| gw jemalloc, work-stealing    |    42 481 |   38 126 |        3.39 |
+| gw jemalloc, no stealing      |    45 923 |   44 666 |        3.15 |
+| gw mimalloc, work-stealing    |    42 138 |   36 409 |        3.38 |
+| **gw mimalloc, no stealing**  | **50 550**| **47 312**|   **2.45** |
+
+Both changes help on their own and stack. mimalloc with one runtime per thread (the nginx
+worker model) is now the default: +14% over APISIX on the bare proxy path, +67% with
+key-auth + limit-count + proxy-rewrite, and less than half its p99. It was also the most
+stable between rounds (50.9k / 50.2k).
+
+Trade-off of no work-stealing: a connection stays on the thread that accepted it, so a few
+very heavy long-lived connections can load threads unevenly, as with nginx workers.
+`--work-stealing true` restores the tokio scheduler.
+
+## First run (before the allocator and threading change)
 
 Conformance: 12/12 checks identical (404, 401 missing/wrong key, 200 header/query key,
 limit-count 200/200/429, regex rewrite, POST).
@@ -49,8 +74,8 @@ Config propagation: APISIX ~10 ms (etcd watch), fuseone-gw 150-240 ms (250 ms po
 The planned control-plane stream removes the polling delay.
 
 Reading: plugins cost fuseone-gw little (-14% from plain to full vs -38% for APISIX),
-and tail latency is lower. APISIX is still ~17% ahead on the bare proxy path, which is
-where to look next (header handling, metrics labels, Pingora tuning).
+and tail latency is lower. APISIX was ~17% ahead on the bare proxy path; the allocator
+and threading change above closed that gap.
 
 Found by this bench: upstream node names were resolved with blocking `getaddrinfo`
 on every request (10.7k rps). Fixed with an async DNS cache (`src/dns.rs`).
