@@ -1,7 +1,7 @@
 annotations:
   artifacthub.io/prerelease: "false"
 apiVersion: v2
-appVersion: 3.15.0
+appVersion: 3.21.0
 dependencies:
 - condition: etcd.enabled
   name: etcd

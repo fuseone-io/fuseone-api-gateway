@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Enterprise API Gateway Platform — powered by Apache APISIX 3.15
+  Enterprise API Gateway Platform — powered by Apache APISIX 3.21
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/devopsfuseone/fuseone-api-gateway-backend">
     <img src="https://img.shields.io/docker/pulls/devopsfuseone/fuseone-api-gateway-backend?label=backend%20pulls" alt="Docker Pulls" />
   </a>
-  <img src="https://img.shields.io/badge/APISIX-3.15-blue" alt="APISIX 3.15" />
+  <img src="https://img.shields.io/badge/APISIX-3.21-blue" alt="APISIX 3.21" />
   <img src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go" alt="Go 1.24" />
   <img src="https://img.shields.io/badge/Next.js-16-black?logo=next.js" alt="Next.js 16" />
 </p>
@@ -76,7 +76,7 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 - **Backend (Go)** — REST API for the management console. Communicates with APISIX Admin API and PostgreSQL. Handles auth, RBAC, audit, tracing aggregation.
 - **Frontend (Next.js)** — Management dashboard. All API resources, monitoring, traces, alerts, settings.
 - **Developer Portal (Next.js)** — Self-service portal for API consumers: subscription, API key generation, documentation.
-- **Custom APISIX** — Apache APISIX 3.15 with FuseOne Lua plugins pre-baked in: `http-callout`, `data-masking`, `threat-protection`, `api-composition`, `fuseone-timing`, and a patched `opentelemetry` plugin.
+- **Custom APISIX** — Apache APISIX 3.21 with FuseOne Lua plugins pre-baked in: `http-callout`, `data-masking`, `threat-protection`, `api-composition`, `fuseone-timing`, and a patched `opentelemetry` plugin.
 - **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (PLAINTEXT, SASL_SSL, SCRAM) and NATS (Core, JetStream, TLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs.
 - **etcd** — State store for APISIX (routes, upstreams, plugins, consumers).
 - **PostgreSQL** — Auth, users, roles, audit log, dashboard settings.

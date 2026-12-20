@@ -27,7 +27,7 @@ FuseOne extends Apache APISIX with custom Lua plugins to close critical feature 
 # docker-compose.yml
 services:
   apisix:
-    image: apache/apisix:3.9-debian
+    image: apache/apisix:3.21.0-debian
     volumes:
       - ./custom-plugins:/opt/custom-plugins:ro
       - ./apisix-config.yaml:/usr/local/apisix/conf/config.yaml:ro
@@ -70,7 +70,7 @@ curl -X PUT http://127.0.0.1:9180/apisix/admin/plugins/reload \
 
 ```dockerfile
 # Dockerfile.apisix
-FROM apache/apisix:3.9-debian
+FROM apache/apisix:3.21.0-debian
 
 # Copy custom plugins
 COPY custom-plugins/ /opt/custom-plugins/

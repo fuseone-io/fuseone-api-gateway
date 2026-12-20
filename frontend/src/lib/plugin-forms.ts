@@ -972,17 +972,9 @@ const WOLF_RBAC: PluginFormDef = {
   groups: [
     {
       title: "Wolf RBAC",
+      description: "Wolf server and application ID are configured on the Consumer. The Route or Service only sets the identity header prefix.",
       fields: [
-        { key: "server", label: "Wolf Server URL", type: "string", required: true, placeholder: "http://wolf-server:12180", description: "Wolf RBAC server address" },
-        { key: "appid", label: "Application ID", type: "string", required: true, placeholder: "my-app", description: "Wolf application identifier" },
-      ],
-    },
-    {
-      title: "Options",
-      collapsible: true,
-      defaultOpen: false,
-      fields: [
-        { key: "header_prefix", label: "Header Prefix", type: "string", defaultValue: "X-", description: "Prefix for upstream auth headers" },
+        { key: "header_prefix", label: "Header Prefix", type: "string", defaultValue: "X-", description: "Prefix for the identity headers sent upstream ({prefix}UserId, {prefix}Username, {prefix}Nickname)" },
       ],
     },
   ],
@@ -1279,6 +1271,17 @@ const CAS_AUTH: PluginFormDef = {
         { key: "idp_uri", label: "CAS Server URI", type: "string", required: true, placeholder: "https://cas.example.com/cas", description: "Central Authentication Service endpoint" },
         { key: "cas_callback_uri", label: "Callback URI", type: "string", required: true, placeholder: "/cas/callback", description: "Redirect URI from CAS after login/logout" },
         { key: "logout_uri", label: "Logout URI", type: "string", required: true, placeholder: "/cas/logout", description: "URI to trigger CAS logout" },
+      ],
+    },
+    {
+      title: "Session Cookie",
+      fields: [
+        { key: "cookie.secret", label: "Cookie Secret", type: "password", required: true, placeholder: "At least 32 characters", description: "Secret used to sign the session cookie (minimum 32 characters). Supports secret reference." },
+        { key: "cookie.secure", label: "Secure Cookie", type: "boolean", defaultValue: true, description: "Only send the cookie over HTTPS" },
+        { key: "cookie.samesite", label: "SameSite", type: "enum", defaultValue: "Lax", options: [
+          { value: "Lax", label: "Lax" },
+          { value: "None", label: "None" },
+        ]},
       ],
     },
   ],
