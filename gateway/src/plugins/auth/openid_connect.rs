@@ -1260,9 +1260,11 @@ mod tests {
             check("a.b.c".into()),
             invalid("invalid jwt: invalid header: a")
         );
+        // a character inside the signature: the last one only carries 2 bits
         let mut tampered = sign(&claims(), Some("k1"));
-        tampered.pop();
-        tampered.push(if tampered.ends_with('A') { 'B' } else { 'A' });
+        let at = tampered.rfind('.').unwrap() + 10;
+        let flipped = if &tampered[at..=at] == "A" { "B" } else { "A" };
+        tampered.replace_range(at..=at, flipped);
         assert_eq!(check(tampered), failed("Verification failed"));
         let hs = encode(
             &Header::new(Algorithm::HS256),
