@@ -1,7 +1,7 @@
 # FuseOne API Gateway
 
 <p align="center">
-  <img src="https://fuseone.io/icon.png" alt="FuseOne" width="80" />
+  <img src="docs/assets/icon.svg" alt="FuseOne API Gateway" width="120" />
 </p>
 
 <p align="center">
@@ -9,8 +9,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/devopsfuseone/fuseone-api-gateway/actions/workflows/build-images.yml">
-    <img src="https://github.com/devopsfuseone/fuseone-api-gateway/actions/workflows/build-images.yml/badge.svg" alt="Build" />
+  <a href="https://github.com/fuseone-io/fuseone-api-gateway/actions/workflows/build-images.yml">
+    <img src="https://github.com/fuseone-io/fuseone-api-gateway/actions/workflows/build-images.yml/badge.svg" alt="Build" />
   </a>
   <a href="https://hub.docker.com/r/devopsfuseone/fuseone-api-gateway-backend">
     <img src="https://img.shields.io/docker/pulls/devopsfuseone/fuseone-api-gateway-backend?label=backend%20pulls" alt="Docker Pulls" />
@@ -107,7 +107,7 @@ All images are published to Docker Hub under `devopsfuseone/`:
 ### 1. Clone and configure
 
 ```bash
-git clone https://github.com/devopsfuseone/fuseone-api-gateway.git
+git clone https://github.com/fuseone-io/fuseone-api-gateway.git
 cd fuseone-api-gateway
 cp .env.example .env
 ```
