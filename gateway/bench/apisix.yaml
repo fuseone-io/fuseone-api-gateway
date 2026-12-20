@@ -55,6 +55,9 @@ plugins:
   - gzip
   - proxy-mirror
   - http-logger
+  - tcp-logger
+  - udp-logger
+  - file-logger
 plugin_attr:
   prometheus:
     export_addr:

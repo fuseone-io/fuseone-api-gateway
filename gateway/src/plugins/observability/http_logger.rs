@@ -3,9 +3,8 @@
 
 use super::batch::{Backlog, BatchConf, Batcher, Sink, SinkFuture};
 use super::logger::Logger;
-use crate::plugins::{
-    invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
-};
+use super::{object_or_array, BatchedLogger};
+use crate::plugins::{invalid, parse, BuildError};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -34,11 +33,8 @@ struct HttpSink {
 impl HttpSink {
     /// The request body: one object, a JSON array, or one object per line.
     fn encode(&self, entries: &[Value], batch_max_size: usize) -> String {
-        if batch_max_size == 1 {
-            return entries.first().map(Value::to_string).unwrap_or_default();
-        }
-        if self.json {
-            Value::from(entries.to_vec()).to_string()
+        if self.json || batch_max_size == 1 {
+            object_or_array(entries, batch_max_size)
         } else {
             entries
                 .iter()
@@ -85,14 +81,10 @@ impl Sink for HttpSink {
     }
 }
 
-#[derive(Debug)]
-pub struct HttpLogger {
-    logger: Logger,
-    batcher: Batcher,
-}
+pub struct HttpLogger;
 
 impl HttpLogger {
-    pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
+    pub fn from_conf(conf: &Value) -> Result<BatchedLogger, BuildError> {
         let c: Conf = parse(NAME, conf)?;
         let uri = reqwest::Url::parse(&c.uri)
             .ok()
@@ -125,7 +117,9 @@ impl HttpLogger {
             json,
             client,
         };
-        Ok(HttpLogger {
+        Ok(BatchedLogger {
+            name: NAME,
+            priority: 410,
             logger: Logger::from_conf(NAME, conf)?,
             batcher: Batcher::new(
                 BatchConf::from_conf(NAME, "http logger", conf)?,
@@ -133,36 +127,6 @@ impl HttpLogger {
                 &BACKLOG,
             ),
         })
-    }
-}
-
-impl Plugin for HttpLogger {
-    fn name(&self) -> &'static str {
-        NAME
-    }
-    fn priority(&self) -> i32 {
-        410
-    }
-    fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _: &Consumers) -> Outcome {
-        self.logger.access(req, ctx);
-        Outcome::Continue
-    }
-    fn on_response(&self) -> bool {
-        true
-    }
-    fn header_filter(
-        &self,
-        req: &RequestInfo,
-        resp: &mut ResponseHeader,
-        ctx: &mut PluginCtx,
-    ) -> Option<usize> {
-        self.logger.header_filter(req, resp, ctx);
-        None
-    }
-    fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
-        if let Some(entry) = self.logger.entry(req, ctx) {
-            self.batcher.push(entry);
-        }
     }
 }
 

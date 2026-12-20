@@ -2,13 +2,64 @@
 //! batch processor), and the variables of the log phase.
 
 pub mod batch;
+pub mod file_logger;
 pub mod http_logger;
 pub mod logger;
+pub mod tcp_logger;
+pub mod udp_logger;
 
-use crate::plugins::{PluginCtx, RequestInfo};
+use crate::plugins::{Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader};
 use http::HeaderMap;
 use serde_json::Value;
 use std::borrow::Cow;
+
+/// A logger that sends its entries in batches: http-, tcp- and udp-logger.
+#[derive(Debug)]
+pub struct BatchedLogger {
+    name: &'static str,
+    priority: i32,
+    logger: logger::Logger,
+    batcher: batch::Batcher,
+}
+
+impl Plugin for BatchedLogger {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn priority(&self) -> i32 {
+        self.priority
+    }
+    fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _: &Consumers) -> Outcome {
+        self.logger.access(req, ctx);
+        Outcome::Continue
+    }
+    fn on_response(&self) -> bool {
+        true
+    }
+    fn header_filter(
+        &self,
+        req: &RequestInfo,
+        resp: &mut ResponseHeader,
+        ctx: &mut PluginCtx,
+    ) -> Option<usize> {
+        self.logger.header_filter(req, resp, ctx);
+        None
+    }
+    fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
+        if let Some(entry) = self.logger.entry(req, ctx) {
+            self.batcher.push(entry);
+        }
+    }
+}
+
+/// A batch as one JSON object (single-entry batches) or a JSON array.
+pub fn object_or_array(entries: &[Value], batch_max_size: usize) -> String {
+    if batch_max_size == 1 {
+        entries.first().map(Value::to_string).unwrap_or_default()
+    } else {
+        Value::from(entries.to_vec()).to_string()
+    }
+}
 
 /// What the proxy knows of a request once it is served, for the loggers.
 #[derive(Debug, Clone, Default)]

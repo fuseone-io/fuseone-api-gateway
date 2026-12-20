@@ -513,13 +513,8 @@ pub enum BuildError {
 
 /// Plugins that only observe traffic. A route that lists them is served
 /// without them, because skipping them cannot weaken its security.
-pub const OBSERVABILITY_ONLY: &[&str] = &[
-    "prometheus",
-    "opentelemetry",
-    "fuseone-timing",
-    "zipkin",
-    "file-logger",
-];
+pub const OBSERVABILITY_ONLY: &[&str] =
+    &["prometheus", "opentelemetry", "fuseone-timing", "zipkin"];
 
 /// Upstreams by id, for plugins that send requests to other upstreams.
 pub type Upstreams<'a> = HashMap<&'a str, &'a crate::config::Upstream>;
@@ -594,6 +589,15 @@ pub fn build(
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
         "proxy-mirror" => Ok(Some(Box::new(proxy_mirror::ProxyMirror::from_conf(conf)?))),
+        "tcp-logger" => Ok(Some(Box::new(
+            observability::tcp_logger::TcpLogger::from_conf(conf)?,
+        ))),
+        "udp-logger" => Ok(Some(Box::new(
+            observability::udp_logger::UdpLogger::from_conf(conf)?,
+        ))),
+        "file-logger" => Ok(Some(Box::new(
+            observability::file_logger::FileLogger::from_conf(conf)?,
+        ))),
         "http-logger" => Ok(Some(Box::new(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),

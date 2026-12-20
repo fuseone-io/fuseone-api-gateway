@@ -264,6 +264,13 @@ def block4_routes():
         "b4-log-extra": {"uri": "/conf/b4/log-extra", "plugins": {"http-logger": {
             "uri": "http://logsink/extra", "batch_max_size": 1,
             "log_format_extra": {"probe": "$http_x_probe", "route_id": "overridden"}}}},
+        "b4-log-tcp": {"uri": "/conf/b4/log-tcp", "plugins": {"tcp-logger": {
+            "host": "logsink", "port": 5140, "batch_max_size": 1,
+            "log_format": {"probe": "$http_x_probe", "st": "$status", "u": "$uri"}}}},
+        "b4-log-udp": {"uri": "/conf/b4/log-udp", "plugins": {"udp-logger": {
+            "host": "logsink", "port": 5140, "batch_max_size": 1}}},
+        "b4-log-file": {"uri": "/conf/b4/log-file", "plugins": {"file-logger": {
+            "path": "/logs/file.log", "include_resp_body": True}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -381,7 +388,7 @@ def log_entries(offset, path):
         f.seek(offset)
         for line in f:
             rec = json.loads(line)
-            if not rec["path"].startswith(path):
+            if not rec["path"].startswith(path) or not rec["body"]:
                 continue
             for raw in rec["body"].split("\n"):
                 entry = json.loads(raw)
@@ -434,12 +441,25 @@ def log_crosscheck(args):
         ("fmt", "PUT", "/conf/b4/log-fmt?q=1", {"Content-Type": "text/plain"}, "xx"),
         ("fmt get", "GET", "/conf/b4/log-fmt", {}, None),
         ("extra", "GET", "/conf/b4/log-extra", {}, None),
+        ("tcp", "GET", "/conf/b4/log-tcp?x=1", {}, None),
+        ("udp", "POST", "/conf/b4/log-udp", {}, "u"),
+        ("file", "GET", "/conf/b4/log-file", {}, None),
     ]
+    file_log = os.path.join(os.path.dirname(LOG_FILE), "file.log")
+    # both gateways (different users) append to it
+    open(file_log, "a").close()
+    os.chmod(file_log, 0o666)
+    file_offset = os.path.getsize(file_log)
     for name, method, path, headers, body in requests:
         for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
             http(method, base + path, {**headers, "X-Probe": f"{gw} {name}"}, body)
     time.sleep(2)
-    entries = log_entries(offset, "/")
+    entries = log_entries(offset, "")
+    with open(file_log) as f:
+        f.seek(file_offset)
+        for line in f:
+            entry = json.loads(line)
+            entries[entry["request"]["headers"].get("x-probe")] = (entry, {})
     results = []
     for name, *_ in requests:
         a, g = entries.get(f"apisix {name}"), entries.get(f"gw {name}")

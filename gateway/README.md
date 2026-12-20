@@ -99,13 +99,15 @@ by all its routes, and expired windows and buckets are forgotten.
 | gzip | ✅ | types or `*`, min_length, comp_level, http_version, vary; compresses as nginx does (200/403/404, Accept-Encoding, no `Via`), streamed, plugin replies too |
 | forward-auth | ✅ | GET or POST (with body), extra headers (`$var`), request/upstream/client headers, timeout, keepalive pool, allow_degradation, status_on_error |
 | http-logger | ✅ | full log or `log_format`/`log_format_extra` (`$var`, nested), request/response bodies with expressions, `match`, json or new_line batches, auth_header; APISIX's batch processor (size, inactive_timeout, buffer_duration, retries, 8192 pending) |
-| prometheus, opentelemetry, zipkin, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
+| tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name) |
+| file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
+| prometheus, opentelemetry, zipkin, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-171/171 identical (log entries included), plus csrf tokens issued by each gateway accepted by the other.
+174/174 identical (http, tcp, udp and file log entries included), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -153,7 +155,9 @@ error pages (502, 504) and run the response phases, as in APISIX.
 - Loggers: `server.version` is fuseone-gw's version; `request.headers` are the headers
   sent upstream (as in APISIX) without the proxy's `X-Forwarded-For` and `X-Real-IP`;
   `bytes_sent` and `request_length` are computed from the headers and body sizes.
-  Plugin metadata (`log_format` set for every route) is not supported yet. Requests
+  Plugin metadata (`log_format` or file-logger's `path` set for every route) is not
+  supported yet. file-logger's relative paths are relative to the gateway's working
+  directory (APISIX: its prefix); a moved file is noticed within a second. Requests
   that match no route are not logged (APISIX runs global rules on them).
 - gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed
   bytes differ from zlib's (same content once decoded).
