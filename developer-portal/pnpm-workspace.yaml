@@ -1,0 +1,6 @@
+# Dependency build scripts are not run: prebuilt binaries are used instead.
+# pnpm >= 12.30 fails the install when a build script is neither allowed nor denied.
+allowBuilds:
+  msw: false
+  sharp: false
+  unrs-resolver: false

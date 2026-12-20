@@ -14,10 +14,11 @@
 -- See the License for the specific language governing permissions and
 -- limitations under the License.
 --
--- FuseOne patch: re-inject additional_attributes in log/body_filter phases
--- so that nginx upstream timing variables (upstream_response_time, etc.)
--- are included in spans. The original plugin only reads them in the rewrite
--- phase when they are not yet available.
+-- FuseOne patch (rebased on APISIX 3.21.0):
+-- inject per-phase and per-plugin timing collected by the fuseone-timing
+-- plugin into the request span. Upstream timing attributes
+-- (additional_attributes) are injected in the log phase by APISIX itself
+-- since 3.16, so the earlier "late attributes" patch is no longer needed.
 --
 local plugin_name = "opentelemetry"
 local core = require("apisix.core")
@@ -52,14 +53,39 @@ local type    = type
 local pairs   = pairs
 local ipairs  = ipairs
 local unpack  = unpack
-local tostring = tostring
 local string_format = string.format
+local string_lower = string.lower
+local update_time = ngx.update_time
+local tostring = tostring
 
 local lrucache = core.lrucache.new({
     type = 'plugin', count = 128, ttl = 24 * 60 * 60,
 })
 
 local asterisk = string.byte("*", 1)
+
+-- capture the library's default (random) generator once, so wrapping it below
+-- stays idempotent even when create_tracer_obj re-runs after cache expiry
+local original_new_ids = id_generator.new_ids
+
+
+-- expects an already-lowercased string
+local function is_valid_trace_id(trace_id)
+    if not trace_id or #trace_id ~= 32 then
+        return false
+    end
+
+    if not trace_id:match("^[0-9a-f]+$") then
+        return false
+    end
+
+    -- W3C Trace Context: all-zero trace_id is invalid
+    if trace_id == "00000000000000000000000000000000" then
+        return false
+    end
+
+    return true
+end
 
 local metadata_schema = {
     type = "object",
@@ -73,7 +99,9 @@ local metadata_schema = {
         resource = {
             type = "object",
             description = "additional resource",
-            additionalProperties = {{type = "boolean"}, {type = "number"}, {type = "string"}},
+            additionalProperties = {
+                oneOf = {{type = "boolean"}, {type = "number"}, {type = "string"}},
+            },
         },
         collector = {
             type = "object",
@@ -85,7 +113,7 @@ local metadata_schema = {
                     type = "object",
                     description = "http headers",
                     additionalProperties = {
-                        one_of = {{type = "boolean"},{type = "number"}, {type = "string"}},
+                        oneOf = {{type = "boolean"}, {type = "number"}, {type = "string"}},
                    },
                 }
             },
@@ -136,23 +164,23 @@ local schema = {
                 name = {
                     type = "string",
                     enum = {"always_on", "always_off", "trace_id_ratio", "parent_base"},
-                    title = "sampling strategy",
+                    description = "sampling strategy",
                     default = "always_off"
                 },
                 options = {
                     type = "object",
                     properties = {
                         fraction = {
-                            type = "number", title = "trace_id_ratio fraction", default = 0
+                            type = "number", description = "trace_id_ratio fraction", default = 0
                         },
                         root = {
                             type = "object",
-                            title = "parent_base root sampler",
+                            description = "parent_base root sampler",
                             properties = {
                                 name = {
                                     type = "string",
                                     enum = {"always_on", "always_off", "trace_id_ratio"},
-                                    title = "sampling strategy",
+                                    description = "sampling strategy",
                                     default = "always_off"
                                 },
                                 options = {
@@ -160,7 +188,7 @@ local schema = {
                                     properties = {
                                         fraction = {
                                             type = "number",
-                                            title = "trace_id_ratio fraction parameter",
+                                            description = "trace_id_ratio fraction parameter",
                                             default = 0,
                                         },
                                     },
@@ -235,10 +263,28 @@ end
 
 
 local function create_tracer_obj(conf, plugin_info)
+    -- id_generator is a shared module, so restore the default before applying
+    -- the override: without this, switching trace_id_source back to "random"
+    -- would keep honoring X-Request-Id until the worker restarts
+    id_generator.new_ids = original_new_ids
+
     if plugin_info.trace_id_source == "x-request-id" then
         id_generator.new_ids = function()
-            local trace_id = core.request.headers()["x-request-id"] or ngx_var.request_id
-            return trace_id, id_generator.new_span_id()
+            local trace_id = core.request.headers()["x-request-id"]
+                            or ngx_var.request_id
+
+            -- a duplicated X-Request-Id makes get_headers() return a table;
+            -- only a plain, valid 32-hex string can be used as a trace_id,
+            -- anything else (UUID, table, empty, ...) falls back to the
+            -- default generator instead of crashing the otlp encoder
+            if type(trace_id) == "string" then
+                trace_id = string_lower(trace_id)
+                if is_valid_trace_id(trace_id) then
+                    return trace_id, id_generator.new_span_id()
+                end
+            end
+
+            return original_new_ids()
         end
     end
     -- create exporter
@@ -291,6 +337,22 @@ local function create_tracer_obj(conf, plugin_info)
 end
 
 
+-- Coerce a header/var value to a string suitable for an OTel string attribute.
+-- ngx.req.get_headers() returns a Lua table for multi-value headers — running
+-- `tostring()` over a table emits "table: 0x..." which is useless in a span,
+-- so join multi-value entries instead. Returns nil when the value cannot be
+-- represented (caller should skip the attribute in that case).
+local function coerce_attr_value(val)
+    if val == nil then
+        return nil
+    end
+    if type(val) == "table" then
+        return table.concat(val, ", ")
+    end
+    return tostring(val)
+end
+
+
 local function inject_attributes(attributes, wanted_attributes, source, with_prefix)
     for _, key in ipairs(wanted_attributes) do
         local is_key_a_match = #key >= 2 and key:byte(-1) == asterisk and with_prefix
@@ -299,42 +361,41 @@ local function inject_attributes(attributes, wanted_attributes, source, with_pre
             local prefix = key:sub(0, -2)
             for possible_key, value in pairs(source) do
                 if core.string.has_prefix(possible_key, prefix) then
-                    core.table.insert(attributes, attr.string(possible_key, value))
+                    local coerced = coerce_attr_value(value)
+                    if coerced ~= nil then
+                        core.table.insert(attributes, attr.string(possible_key, coerced))
+                    end
                 end
             end
         else
+            -- ~= nil so boolean `false` survives instead of being silently dropped.
             local val = source[key]
-            if val then
-                core.table.insert(attributes, attr.string(key, val))
+            if val ~= nil then
+                local coerced = coerce_attr_value(val)
+                if coerced ~= nil then
+                    core.table.insert(attributes, attr.string(key, coerced))
+                end
             end
         end
     end
 end
 
 
--- [FuseOne patch] Re-inject additional_attributes that were nil during rewrite
--- phase but are now available (e.g. upstream_response_time, upstream_connect_time).
--- Values are converted to string to avoid OTLP exporter type errors.
-local function inject_late_attributes(span, conf, api_ctx)
-    if conf.additional_attributes then
-        for _, key in ipairs(conf.additional_attributes) do
-            local val = api_ctx.var[key]
-            if val then
-                span:set_attributes(attr.string(key, tostring(val)))
-            end
-        end
-    end
-    -- [FuseOne patch v2] inject per-phase and per-plugin timing from fuseone-timing plugin.
-    -- fuseone-timing runs at priority 15000 (first), so ctx.fuseone_timing is ready here.
+-- [FuseOne patch] per-phase and per-plugin timing from the fuseone-timing
+-- plugin (priority 15000, runs first, so ctx.fuseone_timing is ready here).
+local function inject_fuseone_timing(span, api_ctx)
     local ft = api_ctx.fuseone_timing
-    if ft then
-        span:set_attributes(attr.string("fuseone.rewrite_ms",               tostring(ft.rewrite_ms)))
-        span:set_attributes(attr.string("fuseone.access_plus_upstream_ms",  tostring(ft.access_plus_upstream_ms)))
-        span:set_attributes(attr.string("fuseone.header_filter_ms",         tostring(ft.header_filter_ms)))
-        -- Per-plugin timing: JSON array [{"n":"key-auth","o":5,"d":8}, ...]
-        if ft.plugin_timing_json then
-            span:set_attributes(attr.string("fuseone.plugin_timing", ft.plugin_timing_json))
-        end
+    if not ft then
+        return
+    end
+    span:set_attributes(
+        attr.string("fuseone.rewrite_ms", tostring(ft.rewrite_ms)),
+        attr.string("fuseone.access_plus_upstream_ms", tostring(ft.access_plus_upstream_ms)),
+        attr.string("fuseone.header_filter_ms", tostring(ft.header_filter_ms))
+    )
+    -- Per-plugin timing: JSON array [{"n":"key-auth","o":5,"d":8}, ...]
+    if ft.plugin_timing_json then
+        span:set_attributes(attr.string("fuseone.plugin_timing", ft.plugin_timing_json))
     end
 end
 
@@ -345,11 +406,11 @@ function _M.rewrite(conf, api_ctx)
         core.log.warn("plugin_metadata is required for opentelemetry plugin to working properly")
         return
     end
-    core.log.info("metadata: ", core.json.delay_encode(metadata))
     local plugin_info = metadata.value
     local vars = api_ctx.var
 
-    local tracer, err = core.lrucache.plugin_ctx(lrucache, api_ctx, nil,
+    -- key the cache on modifiedIndex so the tracer is rebuilt when metadata changes
+    local tracer, err = core.lrucache.plugin_ctx(lrucache, api_ctx, metadata.modifiedIndex,
                                                 create_tracer_obj, conf, plugin_info)
     if not tracer then
         core.log.error("failed to fetch tracer object: ", err)
@@ -360,10 +421,17 @@ function _M.rewrite(conf, api_ctx)
 
     local attributes = {
         attr.string("net.host.name", vars.host),
+        -- deprecated attributes
         attr.string("http.method", vars.method),
         attr.string("http.scheme", vars.scheme),
         attr.string("http.target", vars.request_uri),
         attr.string("http.user_agent", vars.http_user_agent),
+
+        -- new attributes
+        attr.string("http.request.method", vars.method),
+        attr.string("url.scheme", vars.scheme),
+        attr.string("url.path", vars.uri),
+        attr.string("user_agent.original", vars.http_user_agent),
     }
 
     if api_ctx.curr_req_matched then
@@ -376,19 +444,6 @@ function _M.rewrite(conf, api_ctx)
     if api_ctx.service_id then
         table.insert(attributes, attr.string("apisix.service_id", api_ctx.service_id))
         table.insert(attributes, attr.string("apisix.service_name", api_ctx.service_name))
-    end
-
-    if conf.additional_attributes then
-        inject_attributes(attributes, conf.additional_attributes, api_ctx.var, false)
-    end
-
-    if conf.additional_header_prefix_attributes then
-        inject_attributes(
-            attributes,
-            conf.additional_header_prefix_attributes,
-            core.request.headers(api_ctx),
-            true
-        )
     end
 
     -- extract trace context from the headers of downstream HTTP request
@@ -409,6 +464,10 @@ function _M.rewrite(conf, api_ctx)
       ngx_var.opentelemetry_span_id = span_context.span_id
     end
 
+    if not ctx:span():is_recording() and ngx.ctx.tracing then
+        ngx.ctx.tracing.skip = true
+    end
+
     api_ctx.otel_context_token = ctx:attach()
 
     -- inject trace context into the headers of upstream HTTP request
@@ -416,47 +475,114 @@ function _M.rewrite(conf, api_ctx)
 end
 
 
-function _M.delayed_body_filter(conf, api_ctx)
-    if api_ctx.otel_context_token and ngx.arg[2] then
-        local ctx = context:current()
-        ctx:detach(api_ctx.otel_context_token)
-        api_ctx.otel_context_token = nil
+local function create_child_span(tracer, parent_span_ctx, spans, span)
+    if not span or span.finished then
+        return
+    end
+    span.finished = true
+    local new_span_ctx, new_span = tracer:start(parent_span_ctx, span.name,
+                                    {
+                                        kind = span.kind,
+                                        attributes = span.attributes,
+                                    })
+    new_span.start_time = span.start_time
 
-        -- get span from current context
-        local span = ctx:span()
-        local upstream_status = core.response.get_upstream_status(api_ctx)
-        if upstream_status and upstream_status >= 500 then
-            span:set_status(span_status.ERROR,
-                            "upstream response status: " .. upstream_status)
-        end
+    for _, idx in ipairs(span.child_ids or {}) do
+        create_child_span(tracer, new_span_ctx, spans, spans[idx])
+    end
+    if span.status then
+        new_span:set_status(span.status.code, span.status.message)
+    end
+    new_span:finish(span.end_time)
+end
 
-        span:set_attributes(attr.int("http.status_code", upstream_status))
 
-        -- [FuseOne patch] inject upstream timing attributes now available
-        inject_late_attributes(span, conf, api_ctx)
+local function inject_core_spans(root_span_ctx, api_ctx, conf)
+    local tracing = api_ctx.ngx_ctx.tracing
+    if not tracing then
+        return
+    end
 
-        span:finish()
+    local span = root_span_ctx:span()
+
+    local metadata = plugin.plugin_metadata(plugin_name)
+    local plugin_info = metadata.value
+    if span and not span:is_recording() then
+        return
+    end
+    local inject_conf = {
+        sampler = {
+            name = "always_on",
+            options = conf.sampler.options
+        },
+        additional_attributes = conf.additional_attributes,
+        additional_header_prefix_attributes = conf.additional_header_prefix_attributes
+    }
+    -- separate key from the rewrite tracer; modifiedIndex rebuilds it on metadata change
+    local cache_key = "inject_core_spans#" .. tostring(metadata.modifiedIndex)
+    local tracer, err = core.lrucache.plugin_ctx(lrucache, api_ctx, cache_key,
+                                                create_tracer_obj, inject_conf, plugin_info)
+    if not tracer then
+        core.log.error("failed to fetch tracer object: ", err)
+        return
+    end
+
+    if #tracing.spans == 0 then
+        return
+    end
+    span.start_time = tracing.spans[1].start_time
+    local root_span = tracing.root_span
+    local spans = tracing.spans
+    for _, idx in ipairs(root_span.child_ids or {}) do
+        create_child_span(tracer, root_span_ctx, spans, spans[idx])
     end
 end
 
 
--- body_filter maybe not called because of empty http body response
--- so we need to check if the span has finished in log phase
 function _M.log(conf, api_ctx)
     if api_ctx.otel_context_token then
         -- ctx:detach() is not necessary, because of ctx is stored in ngx.ctx
-        local upstream_status = core.response.get_upstream_status(api_ctx)
+        local resp_source = core.response.get_response_source(api_ctx)
+        local status_code = ngx.status
 
         -- get span from current context
-        local span = context:current():span()
-        if upstream_status and upstream_status >= 500 then
+        local ctx = context:current()
+        local span = ctx:span()
+
+        span:set_attributes(attr.string("apisix.response_source", resp_source))
+
+        if status_code and status_code >= 500 then
             span:set_status(span_status.ERROR,
-                    "upstream response status: " .. upstream_status)
+                    resp_source .. " error: " .. status_code)
         end
 
-        -- [FuseOne patch] inject upstream timing attributes now available
-        inject_late_attributes(span, conf, api_ctx)
+        inject_core_spans(ctx, api_ctx, conf)
+        span:set_attributes(attr.int("http.status_code", status_code),
+                            attr.int("http.response.status_code", status_code))
 
+
+        local attributes = {}
+        if conf.additional_attributes then
+            inject_attributes(attributes, conf.additional_attributes, api_ctx.var, false)
+        end
+
+        if conf.additional_header_prefix_attributes then
+            inject_attributes(
+                attributes,
+                conf.additional_header_prefix_attributes,
+                core.request.headers(api_ctx),
+                true
+            )
+        end
+
+        for i = 1, #attributes do
+            span:set_attributes(attributes[i])
+        end
+
+        -- [FuseOne patch] phase and plugin timing
+        inject_fuseone_timing(span, api_ctx)
+
+        update_time()
         span:finish()
     end
 end

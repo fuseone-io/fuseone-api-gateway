@@ -9,7 +9,7 @@ apisix:
     port: 9090
 
 plugins:
-  # Built-in plugins (APISIX 3.15 defaults)
+  # Built-in plugins (APISIX 3.21 defaults)
   - real-ip
   - client-control
   - proxy-control
