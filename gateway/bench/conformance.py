@@ -128,6 +128,7 @@ def setup(base):
     routes.update(graphql_routes())
     routes.update(threat_routes())
     routes.update(masking_routes())
+    routes.update(callout_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
@@ -497,6 +498,77 @@ def masking_cases():
     ]
 
 
+CALLOUT = "http://logsink/callout"
+
+
+def callout_routes():
+    c = lambda path, conf: {"uri": f"/conf/w2/co/{path}", "plugins": {"http-callout": conf}}
+    extract = [{"source": "$.user.id", "target_header": "X-User"},
+               {"source": "$.items[*].id", "target_header": "X-Item"},
+               {"source": "$.n", "target_header": "X-N"}, {"source": "$.pi", "target_header": "X-Pi"},
+               {"source": "$.flag", "target_header": "X-Flag"}, {"source": "$.off", "target_header": "X-Off"},
+               {"source": "$.nil", "target_header": "X-Nil"},
+               {"source": "s", "target_header": "X-S"}, {"source": "$.missing.x", "target_header": "X-Q"},
+               {"source": "$.s[*]", "target_header": "X-All-Present"}]
+    down = "http://callout-nowhere.invalid/x"
+    return {
+        "w2-co": c("extract", {"uri": CALLOUT + "/ok?id=$arg_id&t=$http_x_tenant&none=$nope",
+            "headers": {"X-Tenant": "$http_x_tenant", "X-Num": 5, "X-Route": "$uri"},
+            "extract": extract}),
+        "w2-co-post": c("post", {"uri": CALLOUT + "/post", "method": "POST",
+            "body": '{"path":"$uri","m":"$request_method","q":"$args"}',
+            "headers": {"Content-Type": "application/x-custom"}}),
+        "w2-co-put": c("put", {"uri": CALLOUT + "/put", "method": "PUT"}),
+        "w2-co-401": c("401", {"uri": CALLOUT + "/status/401", "extract": extract}),
+        "w2-co-err": c("err", {"uri": CALLOUT + "/status/500", "exit_on_error": True}),
+        "w2-co-err-down": c("err-down", {"uri": down, "exit_on_error": True,
+            "error_status": 502, "error_message": "callout down"}),
+        "w2-co-status": c("status", {"uri": CALLOUT + "/status/401", "exit_on_status": [401, 403],
+            "error_status": 401, "error_message": "nope"}),
+        "w2-co-status-other": c("status-other", {"uri": CALLOUT + "/status/500",
+            "exit_on_status": [401]}),
+        "w2-co-status-down": c("status-down", {"uri": down, "exit_on_status": [401],
+            "exit_on_error": True}),
+        "w2-co-ssrf": c("ssrf", {"uri": "http://10.1.2.3/x", "exit_on_error": True}),
+        "w2-co-ssrf-embedded": c("ssrf-embedded", {"uri": "http://a.192.168.0.1.nip.io/x",
+            "exit_on_error": True}),
+        "w2-co-ssrf-var": c("ssrf-var", {"uri": "http://$http_x_target/x", "exit_on_error": True}),
+        "w2-co-notjson": c("notjson", {"uri": CALLOUT + "/notjson", "extract": extract}),
+        "w2-co-slow": c("slow", {"uri": CALLOUT + "/slow", "read_timeout": 500, "exit_on_error": True}),
+        "w2-co-fire": c("fire", {"uri": CALLOUT + "/fire?u=$uri", "fire_and_forget": True,
+            "method": "POST", "body": "$uri", "headers": {"X-Raw": "$uri"}}),
+        "w2-co-fire-ssrf": c("fire-ssrf", {"uri": "http://127.0.0.1/x", "fire_and_forget": True}),
+        "w2-co-cache": c("cache", {"uri": CALLOUT + "/cached?id=$arg_id", "cache_ttl": 60,
+            "extract": [{"source": "$.query", "target_header": "X-User"}]}),
+    }
+
+
+def callout_cases():
+    get = lambda name, path, headers=None: (name, "GET", f"/conf/w2/co/{path}", headers or {})
+    run = str(time.time_ns())
+    return [
+        get("callout extract", "extract?id=7", {"X-Tenant": "acme", "X-User": "spoof"}),
+        get("callout POST", "post?a=1"),
+        get("callout PUT", "put"),
+        get("callout 401 continues", "401"),
+        get("callout exit on error", "err"),
+        get("callout exit when down", "err-down"),
+        get("callout exit on status", "status"),
+        get("callout other status", "status-other"),
+        get("callout status mode down", "status-down"),
+        get("callout SSRF literal", "ssrf"),
+        get("callout SSRF embedded", "ssrf-embedded"),
+        get("callout SSRF from a var", "ssrf-var", {"X-Target": "192.168.1.1"}),
+        get("callout var host public", "ssrf-var", {"X-Target": "callout-nowhere.invalid"}),
+        get("callout not json", "notjson"),
+        get("callout read timeout", "slow"),
+        get("callout fire and forget", "fire"),
+        get("callout fire SSRF", "fire-ssrf"),
+        get("callout cached", f"cache?id={run}"),
+        get("callout cached again", f"cache?id={run}"),
+    ]
+
+
 IDP = "http://logsink/idp"
 
 
@@ -851,6 +923,34 @@ def introspection_crosscheck(args):
     return checks
 
 
+def callout_crosscheck(args):
+    """The requests http-callout's service gets from each gateway."""
+    keys = (":method", "content-type", "content-length", "x-tenant", "x-num", "x-route", "x-raw")
+    checks = []
+    for name, path, headers in (("extract", "extract?id=7", {"X-Tenant": "acme"}),
+                                ("POST", "post?a=1", {}), ("PUT", "put", {}),
+                                ("fire and forget", "fire", {})):
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            offset = os.path.getsize(LOG_FILE)
+            http("GET", f"{base}/conf/w2/co/{path}", headers)
+            rec = None
+            for _ in range(30):
+                with open(LOG_FILE) as f:
+                    f.seek(offset)
+                    found = [json.loads(l) for l in f if '"/callout/' in l]
+                if found:
+                    rec = found[-1]
+                    break
+                time.sleep(0.1)
+            seen[gw] = rec and {"path": rec["path"], "body": rec["body"],
+                                **{k: rec["headers"].get(k) for k in keys}}
+        ok = seen["apisix"] is not None and seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((f"callout request {name}", ok, detail))
+    return checks
+
+
 def graphql_fuzz(args, count=200):
     """Random query-like strings (fixed seed): the heuristic scans must
     find the same complexity and depth on both gateways."""
@@ -937,7 +1037,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases()
 
 
 def wave1_cases():
@@ -1104,7 +1204,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = introspection_crosscheck(args) + graphql_fuzz(args)
+    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

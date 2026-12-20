@@ -61,6 +61,20 @@ def introspect(token):
     return 200, json.dumps(claims)
 
 
+def callout(path):
+    """(status, content type, body) of the http-callout service at /callout/."""
+    route = urllib.parse.urlparse(path).path
+    if route.startswith("/callout/status/"):
+        return int(route.rsplit("/", 1)[1]), "application/json", '{"error":"no"}'
+    if route == "/callout/notjson":
+        return 200, "text/plain", "hello"
+    if route == "/callout/slow":
+        time.sleep(2)
+    return 200, "application/json", json.dumps({
+        "user": {"id": "u1", "name": "Ann"}, "items": [{"id": 7}, {"id": 8}], "n": 5, "pi": 0.5,
+        "flag": True, "off": False, "nil": None, "s": "text", "empty": [], "query": route})
+
+
 class Http(http.server.BaseHTTPRequestHandler):
     def answer(self, status, body, ctype="application/json"):
         body = body.encode()
@@ -70,7 +84,24 @@ class Http(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def callout(self):
+        """Any method on /callout/: recorded (method in the headers), answered."""
+        body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        record(self.path, {**headers, ":method": self.command}, body.decode(errors="replace"))
+        status, ctype, out = callout(self.path)
+        if self.command == "HEAD":
+            self.send_response(status)
+            self.send_header("content-length", "0")
+            self.end_headers()
+            return
+        self.answer(status, out, ctype)
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = callout
+
     def do_POST(self):
+        if self.path.startswith("/callout/"):
+            return self.callout()
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
         record(self.path, {k.lower(): v for k, v in self.headers.items()}, body.decode(errors="replace"))
         if self.path.startswith("/conf/w2/dmp/echo"):
@@ -85,6 +116,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path.startswith("/callout/"):
+            return self.callout()
         if self.path == "/idp/.well-known/openid-configuration":
             return self.answer(200, json.dumps(DISCOVERY))
         if self.path == "/idp/jwks":

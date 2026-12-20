@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod graphql;
+pub mod integration;
 pub mod observability;
 pub mod security;
 pub mod traffic;
@@ -614,6 +615,9 @@ pub fn build(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
+        "http-callout" => Ok(Some(Box::new(
+            integration::http_callout::HttpCallout::from_conf(conf)?,
+        ))),
         "data-masking" => Ok(Some(Box::new(
             transform::data_masking::DataMasking::from_conf(conf)?,
         ))),

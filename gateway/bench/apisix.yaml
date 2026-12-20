@@ -61,6 +61,7 @@ plugins:
   - graphql-introspection-guard
   - threat-protection
   - data-masking
+  - http-callout
   - gzip
   - proxy-mirror
   - http-logger

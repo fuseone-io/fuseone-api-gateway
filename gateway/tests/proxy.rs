@@ -1620,3 +1620,24 @@ fn data_masking_masks_proxied_json_plain_chunked_or_gzipped() {
         assert_eq!(echoed["path"], path);
     }
 }
+
+#[test]
+fn http_callout_enriches_the_request_with_the_answer() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    // a host name: private IPv4 literals are refused as SSRF
+    let co = json!({"uri": format!("http://localhost:{port}/lookup/$arg_id"),
+        "extract": [{"source": "$.path", "target_header": "X-Looked-Up"}]});
+    let blocked = json!({"uri": "http://127.0.0.1/x", "exit_on_error": true});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "co", "uri": "/co", "upstream": up, "plugins": {"http-callout": co}},
+        {"id": "co-ssrf", "uri": "/co-ssrf", "upstream": up, "plugins": {"http-callout": blocked}}
+    ]}));
+    let c = client();
+    let r = c.get(format!("{}/co?id=42", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["headers"]["x-looked-up"], "/lookup/42");
+    let r = c.get(format!("{}/co-ssrf", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 503);
+}
