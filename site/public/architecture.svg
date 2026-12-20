@@ -1,0 +1,122 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 820" width="1280" height="820" role="img">
+<defs>
+  <linearGradient id="gw" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#1673dc"/><stop offset="0.55" stop-color="#0f5fb8"/><stop offset="1" stop-color="#950fb8"/>
+  </linearGradient>
+  <radialGradient id="glow" cx="0.2" cy="0.1" r="0.9">
+    <stop offset="0" stop-color="#ffffff" stop-opacity="0.18"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="bgglow" cx="0.85" cy="0" r="0.8">
+    <stop offset="0" stop-color="#950fb8" stop-opacity="0.18"/><stop offset="1" stop-color="#950fb8" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="bgglow2" cx="0" cy="1" r="0.8">
+    <stop offset="0" stop-color="#0f5fb8" stop-opacity="0.22"/><stop offset="1" stop-color="#0f5fb8" stop-opacity="0"/>
+  </radialGradient>
+  <marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4f9dff"/></marker><marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#c77dff"/></marker><marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#7387a8"/></marker><marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ecf8e"/></marker><marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#f5b44a"/></marker>
+</defs>
+<rect width="1280" height="820" rx="24" fill="#0a1628"/>
+<rect width="1280" height="820" rx="24" fill="url(#bgglow)"/>
+<rect width="1280" height="820" rx="24" fill="url(#bgglow2)"/>
+<rect x="40" y="34" width="44" height="44" rx="11" fill="url(#gw)"/>
+<rect x="54" y="48" width="16" height="16" rx="4" fill="#fff" transform="rotate(45 62 56)"/>
+<text x="100" y="58" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#eef3fc" text-anchor="start">FuseOne API Gateway</text>
+<text x="100" y="80" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#93a7c8" text-anchor="start">Architecture overview</text>
+<line x1="800" y1="62" x2="828" y2="62" stroke="#4f9dff" stroke-width="2.4"/>
+<text x="836" y="67" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">API traffic</text>
+<line x1="950" y1="62" x2="978" y2="62" stroke="#c77dff" stroke-width="2.4"/>
+<text x="986" y="67" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Configuration</text>
+<line x1="1100" y1="62" x2="1128" y2="62" stroke="#7387a8" stroke-width="2.4" stroke-dasharray="5 5"/>
+<text x="1136" y="67" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Telemetry</text>
+<rect x="32" y="112" width="228" height="676" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#93a7c8" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="54" y="142" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#93a7c8" text-anchor="start" letter-spacing="1.6">CLIENTS</text>
+<rect x="284" y="112" width="556" height="298" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#93a7c8" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="306" y="142" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#93a7c8" text-anchor="start" letter-spacing="1.6">DATA PLANE</text>
+<rect x="864" y="112" width="384" height="298" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#93a7c8" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="886" y="142" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#93a7c8" text-anchor="start" letter-spacing="1.6">UPSTREAMS</text>
+<rect x="284" y="434" width="964" height="354" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#93a7c8" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="306" y="464" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#93a7c8" text-anchor="start" letter-spacing="1.6">CONTROL PLANE</text>
+<rect x="52" y="190" width="188" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="52" y="204" width="4" height="48" rx="2" fill="#4f9dff"/>
+<text x="72" y="220" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">API consumers</text>
+<text x="72" y="242" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Apps · devices · partners</text>
+<rect x="52" y="500" width="188" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="52" y="514" width="4" height="48" rx="2" fill="#3ecf8e"/>
+<text x="72" y="530" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Developers</text>
+<text x="72" y="552" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Discover &amp; subscribe</text>
+<rect x="52" y="650" width="188" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="52" y="664" width="4" height="48" rx="2" fill="#c77dff"/>
+<text x="72" y="680" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Platform team</text>
+<text x="72" y="702" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Operate &amp; govern</text>
+<rect x="320" y="162" width="484" height="218" rx="18" fill="url(#gw)"/>
+<rect x="320" y="162" width="484" height="218" rx="18" fill="url(#glow)"/>
+<text x="344" y="202" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#ffffff" text-anchor="start">API Gateway</text>
+<text x="344" y="226" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ffffff" fill-opacity="0.85" text-anchor="start">Apache APISIX 3.21 + FuseOne plugins</text>
+<text x="780" y="202" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#ffffff" fill-opacity="0.9" text-anchor="end">:9080 · :9443</text>
+<rect x="344" y="254" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="394.0" y="274.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Auth</text>
+<rect x="456" y="254" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="506.0" y="274.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Rate limit</text>
+<rect x="568" y="254" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="618.0" y="274.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">WAF rules</text>
+<rect x="680" y="254" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="730.0" y="274.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">GraphQL</text>
+<rect x="344" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="394.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Data masking</text>
+<rect x="456" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="506.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">AI proxy</text>
+<rect x="568" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="618.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Callouts</text>
+<rect x="680" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="730.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Tracing</text>
+<text x="344" y="358" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.8" text-anchor="start">60+ built-in plugins · custom Lua plugins · OpenTelemetry</text>
+<rect x="896" y="162" width="320" height="70" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="896" y="176" width="4" height="42" rx="2" fill="#4f9dff"/>
+<text x="916" y="192" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Your services</text>
+<text x="916" y="214" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">REST · gRPC · GraphQL · SOAP</text>
+<rect x="896" y="246" width="320" height="70" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="896" y="260" width="4" height="42" rx="2" fill="#4f9dff"/>
+<text x="916" y="276" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">AI providers</text>
+<text x="916" y="298" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">LLM APIs behind the AI proxy</text>
+<rect x="896" y="330" width="320" height="70" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="896" y="344" width="4" height="42" rx="2" fill="#f5b44a"/>
+<text x="916" y="360" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Event Gateway</text>
+<text x="916" y="382" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Kafka · NATS as REST · SSE · WS · webhooks</text>
+<path d="M240 228 L316 228" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M804 236 C850 236 850 197 892 197" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M804 271 C850 271 850 281 892 281" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M804 306 C850 306 850 365 892 365" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<rect x="320" y="500" width="200" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="320" y="514" width="4" height="48" rx="2" fill="#3ecf8e"/>
+<text x="340" y="530" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Developer Portal</text>
+<text x="340" y="552" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Next.js · :3001</text>
+<rect x="320" y="650" width="200" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="320" y="664" width="4" height="48" rx="2" fill="#c77dff"/>
+<text x="340" y="680" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Admin Console</text>
+<text x="340" y="702" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Next.js · :3000</text>
+<rect x="572" y="560" width="220" height="112" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="572" y="574" width="4" height="84" rx="2" fill="#4f9dff"/>
+<text x="592" y="590" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Backend API</text>
+<text x="592" y="612" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Go · :8080</text>
+<text x="592" y="632" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Auth · RBAC · audit</text>
+<text x="592" y="652" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Promotions · analytics</text>
+<rect x="850" y="476" width="176" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="850" y="490" width="4" height="48" rx="2" fill="#c77dff"/>
+<text x="870" y="506" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">etcd</text>
+<text x="870" y="528" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Gateway config store</text>
+<rect x="850" y="582" width="176" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="850" y="596" width="4" height="48" rx="2" fill="#4f9dff"/>
+<text x="870" y="612" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">PostgreSQL</text>
+<text x="870" y="634" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Users · audit · settings</text>
+<rect x="1056" y="476" width="168" height="282" rx="14" fill="#11223d" stroke="#24426e"/>
+<text x="1076" y="508" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Observability</text>
+<rect x="1074" y="530" width="132" height="30" rx="15.0" fill="#7387a8" fill-opacity="0.22"/><text x="1140.0" y="550.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Prometheus</text>
+<rect x="1074" y="574" width="132" height="30" rx="15.0" fill="#7387a8" fill-opacity="0.22"/><text x="1140.0" y="594.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">ClickHouse</text>
+<rect x="1074" y="618" width="132" height="30" rx="15.0" fill="#7387a8" fill-opacity="0.22"/><text x="1140.0" y="638.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Elasticsearch</text>
+<rect x="1074" y="662" width="132" height="30" rx="15.0" fill="#7387a8" fill-opacity="0.22"/><text x="1140.0" y="682.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">OpenTelemetry</text>
+<text x="1076" y="734" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Pluggable backends</text>
+<path d="M240 538 L316 538" fill="none" stroke="#3ecf8e" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M240 688 L316 688" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<path d="M520 538 C548 538 548 590 568 590" fill="none" stroke="#3ecf8e" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M520 688 C548 688 548 642 568 642" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<path d="M650 558 L650 384" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<rect x="593.5" y="455" width="113.0" height="22" rx="11" fill="#0a1628" stroke="#c77dff" stroke-opacity="0.5"/><text x="650.0" y="470" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#c77dff" text-anchor="middle">Admin API :9180</text>
+<path d="M740 384 L740 556" fill="none" stroke="#7387a8" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#a-gray)"/>
+<rect x="690.1" y="491" width="99.8" height="22" rx="11" fill="#0a1628" stroke="#93a7c8" stroke-opacity="0.5"/><text x="740.0" y="506" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#93a7c8" text-anchor="middle">traces · logs</text>
+<path d="M790 384 C800 440 938 420 938 472" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<rect x="846.5" y="431" width="47.0" height="22" rx="11" fill="#0a1628" stroke="#c77dff" stroke-opacity="0.5"/><text x="870.0" y="446" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#c77dff" text-anchor="middle">watch</text>
+<path d="M792 620 L846 620" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M804 358 L836 358 L836 422 L1140 422 L1140 472" fill="none" stroke="#7387a8" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#a-gray)"/>
+<rect x="1050.1" y="407" width="99.8" height="22" rx="11" fill="#0a1628" stroke="#93a7c8" stroke-opacity="0.5"/><text x="1100.0" y="422" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#93a7c8" text-anchor="middle">metrics :9091</text>
+</svg>

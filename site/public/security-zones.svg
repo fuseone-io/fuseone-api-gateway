@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 884" width="1280" height="884" role="img">
+<defs>
+  <linearGradient id="gw" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#1673dc"/><stop offset="0.55" stop-color="#0f5fb8"/><stop offset="1" stop-color="#950fb8"/>
+  </linearGradient>
+  <radialGradient id="glow" cx="0.2" cy="0.1" r="0.9">
+    <stop offset="0" stop-color="#ffffff" stop-opacity="0.18"/><stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="bgglow" cx="0.85" cy="0" r="0.8">
+    <stop offset="0" stop-color="#950fb8" stop-opacity="0.18"/><stop offset="1" stop-color="#950fb8" stop-opacity="0"/>
+  </radialGradient>
+  <radialGradient id="bgglow2" cx="0" cy="1" r="0.8">
+    <stop offset="0" stop-color="#0f5fb8" stop-opacity="0.22"/><stop offset="1" stop-color="#0f5fb8" stop-opacity="0"/>
+  </radialGradient>
+  <marker id="a-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#4f9dff"/></marker><marker id="a-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#c77dff"/></marker><marker id="a-gray" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#7387a8"/></marker><marker id="a-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#3ecf8e"/></marker><marker id="a-amber" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#f5b44a"/></marker>
+</defs>
+<rect width="1280" height="884" rx="24" fill="#0a1628"/>
+<rect width="1280" height="884" rx="24" fill="url(#bgglow)"/>
+<rect width="1280" height="884" rx="24" fill="url(#bgglow2)"/>
+<rect x="40" y="34" width="44" height="44" rx="11" fill="url(#gw)"/>
+<rect x="54" y="48" width="16" height="16" rx="4" fill="#fff" transform="rotate(45 62 56)"/>
+<text x="100" y="58" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="24" font-weight="700" fill="#eef3fc" text-anchor="start">Secure deployment model</text>
+<text x="100" y="80" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#93a7c8" text-anchor="start">Network zones and what each one exposes</text>
+<line x1="800" y1="62" x2="828" y2="62" stroke="#4f9dff" stroke-width="2.4"/>
+<text x="836" y="67" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Public traffic</text>
+<line x1="950" y1="62" x2="978" y2="62" stroke="#c77dff" stroke-width="2.4"/>
+<text x="986" y="67" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Admin traffic</text>
+<line x1="1100" y1="62" x2="1128" y2="62" stroke="#7387a8" stroke-width="2.4" stroke-dasharray="5 5"/>
+<text x="1136" y="67" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Internal only</text>
+<rect x="32" y="112" width="200" height="744" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#93a7c8" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="54" y="142" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#93a7c8" text-anchor="start" letter-spacing="1.6">INTERNET</text>
+<rect x="48" y="166" width="168" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="48" y="180" width="4" height="48" rx="2" fill="#4f9dff"/>
+<text x="68" y="196" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">API consumers</text>
+<text x="68" y="218" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Apps · partners</text>
+<rect x="48" y="262" width="168" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="48" y="276" width="4" height="48" rx="2" fill="#3ecf8e"/>
+<text x="68" y="292" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Developers</text>
+<text x="68" y="314" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Self-service</text>
+<rect x="48" y="440" width="168" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="48" y="454" width="4" height="48" rx="2" fill="#c77dff"/>
+<text x="68" y="470" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Platform team</text>
+<text x="68" y="492" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Admins · operators</text>
+<rect x="256" y="132" width="72" height="228" rx="16" fill="#4f9dff" fill-opacity="0.12" stroke="#4f9dff" stroke-opacity="0.5"/><text x="292.0" y="246.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#4f9dff" text-anchor="middle" letter-spacing="1.4" transform="rotate(-90 292.0 246.0)" dy="5">EDGE · WAF · TLS</text>
+<rect x="256" y="404" width="72" height="152" rx="16" fill="#c77dff" fill-opacity="0.12" stroke="#c77dff" stroke-opacity="0.5"/><text x="292.0" y="480.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="700" fill="#c77dff" text-anchor="middle" letter-spacing="1.4" transform="rotate(-90 292.0 480.0)" dy="5">VPN · ZTNA</text>
+<rect x="352" y="112" width="896" height="268" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#4f9dff" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="374" y="142" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#4f9dff" text-anchor="start" letter-spacing="1.6">PUBLIC ZONE</text>
+<rect x="1118" y="126" width="114" height="24" rx="12" fill="#4f9dff" fill-opacity="0.16"/>
+<text x="1175.0" y="143" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#4f9dff" text-anchor="middle">Internet-facing</text>
+<rect x="352" y="396" width="896" height="172" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#c77dff" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="374" y="426" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#c77dff" text-anchor="start" letter-spacing="1.6">RESTRICTED ZONE</text>
+<rect x="1125" y="410" width="107" height="24" rx="12" fill="#c77dff" fill-opacity="0.16"/>
+<text x="1178.5" y="427" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#c77dff" text-anchor="middle">VPN / SSO only</text>
+<rect x="352" y="584" width="896" height="272" rx="20" fill="#ffffff" fill-opacity="0.035" stroke="#7387a8" stroke-opacity="0.45" stroke-dasharray="6 6"/>
+<text x="374" y="614" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="700" fill="#7387a8" text-anchor="start" letter-spacing="1.6">PRIVATE ZONE</text>
+<rect x="1153" y="598" width="79" height="24" rx="12" fill="#7387a8" fill-opacity="0.16"/>
+<text x="1192.5" y="615" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="600" fill="#7387a8" text-anchor="middle">No ingress</text>
+<rect x="384" y="160" width="268" height="88" rx="14" fill="url(#gw)"/>
+<rect x="384" y="160" width="268" height="88" rx="14" fill="url(#glow)"/>
+<text x="404" y="190" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#ffffff" text-anchor="start">API Gateway</text>
+<text x="404" y="212" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.85" text-anchor="start">api.example.com · :443</text>
+<text x="404" y="232" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.85" text-anchor="start">Data plane only</text>
+<rect x="384" y="264" width="268" height="84" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="384" y="278" width="4" height="56" rx="2" fill="#3ecf8e"/>
+<text x="404" y="294" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Developer Portal</text>
+<text x="404" y="316" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">developers.example.com</text>
+<text x="404" y="336" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Static UI · no secrets</text>
+<rect x="684" y="264" width="320" height="84" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="684" y="278" width="4" height="56" rx="2" fill="#3ecf8e"/>
+<text x="704" y="294" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Backend · portal routes</text>
+<text x="704" y="316" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">/api/portal/*</text>
+<text x="704" y="336" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">/api/auth/login · refresh · oauth</text>
+<rect x="384" y="444" width="268" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="384" y="458" width="4" height="64" rx="2" fill="#c77dff"/>
+<text x="404" y="474" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Admin Console</text>
+<text x="404" y="496" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">console.internal.example.com</text>
+<text x="404" y="516" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">SSO · TOTP MFA</text>
+<rect x="684" y="444" width="320" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="684" y="458" width="4" height="64" rx="2" fill="#c77dff"/>
+<text x="704" y="474" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Backend · admin API</text>
+<text x="704" y="496" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">/api/*</text>
+<text x="704" y="516" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">RBAC · audit log · secret refs</text>
+<rect x="384" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="384" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="404" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Control &amp; metrics</text>
+<text x="404" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9090 · :9091</text>
+<text x="404" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Prometheus only</text>
+<rect x="600" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="600" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="620" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Backend internal</text>
+<text x="620" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">/internal/* · /v1/traces</text>
+<text x="620" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Gateway → backend only</text>
+<rect x="816" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="816" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="836" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Gateway Admin API</text>
+<text x="836" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9180</text>
+<text x="836" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">allow_admin: backend</text>
+<rect x="1032" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="1032" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="1052" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Upstream services</text>
+<text x="1052" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Private network</text>
+<text x="1052" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">mTLS where possible</text>
+<rect x="384" y="744" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="384" y="758" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="404" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">etcd</text>
+<text x="404" y="796" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:2379</text>
+<text x="404" y="816" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Gateway nodes only</text>
+<rect x="600" y="744" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="600" y="758" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="620" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">PostgreSQL</text>
+<text x="620" y="796" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:5432 · TLS</text>
+<text x="620" y="816" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Least-privilege user</text>
+<rect x="816" y="744" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="816" y="758" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="836" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Event Gateway</text>
+<text x="836" y="796" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:8090 · Kafka · NATS</text>
+<text x="836" y="816" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Reached via gateway</text>
+<rect x="1032" y="744" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
+<rect x="1032" y="758" width="4" height="64" rx="2" fill="#7387a8"/>
+<text x="1052" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Observability</text>
+<text x="1052" y="796" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Prometheus · ClickHouse</text>
+<text x="1052" y="816" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Elasticsearch · OTel</text>
+<path d="M216 204 L380 204" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M216 300 L380 300" fill="none" stroke="#3ecf8e" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M652 306 L680 306" fill="none" stroke="#3ecf8e" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
+<path d="M652 204 L1018 204 L1018 598 L1132 598 L1132 628" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<rect x="1030" y="471" width="119.6" height="22" rx="11" fill="#0a1628" stroke="#4f9dff" stroke-opacity="0.5"/><text x="1089.8" y="486" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#4f9dff" text-anchor="middle">proxied requests</text>
+<path d="M216 478 L380 478" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<path d="M652 490 L680 490" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<path d="M916 536 L916 628" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
+<circle cx="1066" cy="306" r="14" fill="#0a1628" stroke="#ff6b6b" stroke-width="2"/>
+<path d="M1056 316 L1076 296" stroke="#ff6b6b" stroke-width="2.4" stroke-linecap="round"/>
+<text x="1090" y="302" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#ff8f8f" text-anchor="start">/api/* blocked</text>
+<text x="1090" y="320" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ff8f8f" text-anchor="start">on public hosts</text>
+</svg>

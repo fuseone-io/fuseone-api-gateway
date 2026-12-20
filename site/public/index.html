@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FuseOne API Gateway</title>
+<meta name="description" content="Open source API gateway platform: routing, authentication, rate limiting, GraphQL guards, event APIs and tracing, with an admin console and a developer portal.">
+<meta property="og:title" content="FuseOne API Gateway">
+<meta property="og:description" content="Open source API gateway platform: routing, authentication, rate limiting, GraphQL guards, event APIs and tracing, with an admin console and a developer portal.">
+<meta property="og:type" content="website">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#f7f8fa}
+a{color:#0f5fb8}a:hover{color:#093f7c}
+a:focus-visible,button:focus-visible{outline:2px solid #6d9ad8;outline-offset:2px}
+.pk{animation:pk-flow 2.4s linear infinite both}
+.pk-bad{animation-name:pk-block}
+.gw-pulse{transform-box:fill-box;transform-origin:center;animation:gw-pulse 2.4s ease-out infinite}
+.gw-deny{animation:gw-deny 2.4s linear infinite;animation-delay:1.2s}
+@keyframes pk-flow{from{offset-distance:0%;opacity:0}12%{opacity:1}88%{opacity:1}to{offset-distance:100%;opacity:0}}
+@keyframes pk-block{from{offset-distance:0%;opacity:0}12%{opacity:1}70%{offset-distance:100%;opacity:1}to{offset-distance:100%;opacity:0}}
+@keyframes gw-pulse{from{transform:scale(0.9);opacity:0.8}to{transform:scale(1.6);opacity:0}}
+@keyframes gw-deny{0%,60%{opacity:0}70%,92%{opacity:1}to{opacity:0}}
+@media (prefers-reduced-motion: reduce){.pk,.gw-pulse,.gw-deny{animation:none}}
+.mono{font-family:'JetBrains Mono',ui-monospace,monospace}
+</style>
+<style>html{scroll-behavior:smooth}@media (prefers-reduced-motion: reduce){html{scroll-behavior:auto}}</style>
+</head>
+<body>
+<div style="font-family: Inter, system-ui, sans-serif; color: #111827; background: #f7f8fa; min-width: 0">
+
+<header style="background: #0a1628; border-bottom: 1px solid #1f2937">
+<nav aria-label="Main" style="max-width: 1200px; margin: 0 auto; padding: 16px 24px; display: flex; flex-wrap: wrap; align-items: center; gap: 16px 32px">
+<a href="#top" style="display: flex; align-items: center; gap: 12px; text-decoration: none; color: #eceef2; font-weight: 600; font-size: 17px; flex-grow: 1">
+<img src="/icon.svg" alt="" style="width: 36px; height: 36px">
+FuseOne API Gateway
+</a>
+<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px 28px; font-size: 15px">
+<a href="#features" style="color: #b8bfcc; text-decoration: none">Features</a>
+<a href="#architecture" style="color: #b8bfcc; text-decoration: none">Architecture</a>
+<a href="#fuseone-gw" style="color: #b8bfcc; text-decoration: none">fuseone-gw</a>
+<a href="https://docs.gateway.fuseone.io" style="color: #b8bfcc; text-decoration: none">Docs</a>
+<a href="https://github.com/fuseone-io/fuseone-api-gateway" style="display: inline-flex; align-items: center; min-height: 44px; padding: 0 18px; border-radius: 8px; background: #3d8be0; color: #011228; font-weight: 600; text-decoration: none">GitHub</a>
+</div>
+</nav>
+</header>
+
+<section id="top" style="background: #0a1628; color: #eceef2; padding: 96px 24px 112px">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 64px; align-items: center">
+<div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #9dbbe0">Open source · MIT licensed</p>
+<h1 style="margin: 0; font-size: 60px; line-height: 1.05; font-weight: 700; letter-spacing: -0.025em">The API gateway platform you run yourself</h1>
+<p style="margin: 0; font-size: 20px; line-height: 1.55; color: #b8bfcc; max-width: 560px">Routing, authentication, rate limiting, GraphQL guards, event APIs and tracing, managed from one console and a self-service developer portal. Powered by Apache APISIX today, with a memory-safe Rust data plane on the way.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 12px; padding-top: 8px">
+<a href="https://docs.gateway.fuseone.io/start/quick-start/" style="display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; border-radius: 8px; background: #3d8be0; color: #011228; font-weight: 600; font-size: 16px; text-decoration: none">Get started</a>
+<a href="https://github.com/fuseone-io/fuseone-api-gateway" style="display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; border-radius: 8px; border: 1px solid #64707f; color: #eceef2; font-weight: 600; font-size: 16px; text-decoration: none">View on GitHub</a>
+</div>
+</div>
+<div style="flex: 1 1 460px; min-width: 0; display: flex; justify-content: center">
+<svg viewBox="0 0 560 440" role="img" aria-label="Requests from web, mobile, partner and IoT clients pass through the API Gateway to upstream services, and a malicious request is blocked at the gateway" style="width: 100%; max-width: 600px; height: auto; overflow: visible">
+<defs><linearGradient id="gwfill" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1673dc"></stop><stop offset="0.55" stop-color="#0f5fb8"></stop><stop offset="1" stop-color="#950fb8"></stop></linearGradient><radialGradient id="gwglow" cx="0.5" cy="0.5" r="0.5"><stop offset="0" stop-color="#3d8be0" stop-opacity="0.45"></stop><stop offset="1" stop-color="#3d8be0" stop-opacity="0"></stop></radialGradient></defs>
+<circle cx="280" cy="220" r="170" fill="url(#gwglow)"></circle>
+<path d="M112 70 C190 70 200 220 236 220" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<path d="M112 170 C190 170 200 220 236 220" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<path d="M112 270 C190 270 200 220 236 220" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<path d="M112 370 C190 370 200 220 236 220" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<path d="M324 220 C384 220 392 110 452 110" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<path d="M324 220 C384 220 392 220 452 220" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<path d="M324 220 C384 220 392 330 452 330" fill="none" stroke="#2c3e5c" stroke-width="2.5"></path>
+<rect x="8" y="50" width="104" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="60" y="75" text-anchor="middle" font-family="Inter, sans-serif" font-size="14" fill="#b8bfcc">Web app</text>
+<rect x="8" y="150" width="104" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="60" y="175" text-anchor="middle" font-family="Inter, sans-serif" font-size="14" fill="#b8bfcc">Mobile</text>
+<rect x="8" y="250" width="104" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="60" y="275" text-anchor="middle" font-family="Inter, sans-serif" font-size="14" fill="#b8bfcc">Partner</text>
+<rect x="8" y="350" width="104" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="60" y="375" text-anchor="middle" font-family="Inter, sans-serif" font-size="14" fill="#b8bfcc">IoT</text>
+<rect x="452" y="90" width="100" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="502" y="115" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" fill="#b8bfcc">orders</text>
+<rect x="452" y="200" width="100" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="502" y="225" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" fill="#b8bfcc">users</text>
+<rect x="452" y="310" width="100" height="40" rx="10" fill="#111827" stroke="#31415a"></rect><text x="502" y="335" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" fill="#b8bfcc">payments</text>
+<circle class="gw-pulse" cx="280" cy="220" r="62" fill="none" stroke="#3d8be0" stroke-width="2"></circle>
+<rect x="236" y="176" width="88" height="88" rx="22" fill="url(#gwfill)" transform="rotate(45 280 220)"></rect>
+<rect x="262" y="202" width="36" height="36" rx="9" fill="#ffffff" transform="rotate(45 280 220)"></rect>
+<text x="280" y="318" text-anchor="middle" font-family="Inter, sans-serif" font-size="15" font-weight="600" fill="#eceef2">API Gateway</text>
+<text x="280" y="340" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="12" fill="#9dbbe0">auth · limits · masking · trace</text>
+<text class="gw-deny" x="280" y="132" text-anchor="middle" font-family="JetBrains Mono, monospace" font-size="13" font-weight="500" fill="#cf9de0">403 blocked</text>
+<circle class="pk pk-in" r="7" fill="#9dbbe0" style="offset-path: path('M112 70 C190 70 200 220 236 220'); offset-distance: 50%; animation-delay: 0s"></circle>
+<circle class="pk pk-in" r="7" fill="#9dbbe0" style="offset-path: path('M112 170 C190 170 200 220 236 220'); offset-distance: 50%; animation-delay: 0.6s"></circle>
+<circle class="pk pk-bad" r="8" fill="#c04fe0" style="offset-path: path('M112 270 C190 270 200 220 236 220'); offset-distance: 60%; animation-delay: 1.2s"></circle>
+<circle class="pk pk-in" r="7" fill="#9dbbe0" style="offset-path: path('M112 370 C190 370 200 220 236 220'); offset-distance: 50%; animation-delay: 1.8s"></circle>
+<circle class="pk pk-out" r="7" fill="#3d8be0" style="offset-path: path('M324 220 C384 220 392 110 452 110'); offset-distance: 50%; animation-delay: 1.2s"></circle>
+<circle class="pk pk-out" r="7" fill="#3d8be0" style="offset-path: path('M324 220 C384 220 392 220 452 220'); offset-distance: 50%; animation-delay: 1.8s"></circle>
+<circle class="pk pk-out" r="7" fill="#3d8be0" style="offset-path: path('M324 220 C384 220 392 330 452 330'); offset-distance: 50%; animation-delay: 2.4s"></circle>
+</svg>
+</div>
+</div>
+</section>
+
+<section id="features" style="padding: 96px 24px">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 48px">
+<div style="display: flex; flex-direction: column; gap: 12px; max-width: 720px">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">What you get</p>
+<h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Everything between your clients and your services</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">One deployment gives the platform team a console to run the gateway and gives API consumers a portal to find and use the APIs.</p>
+</div>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 20px">
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">API management</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Routes, upstreams, services and consumers, with environments you promote from dev to staging to production.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 11V8a5 5 0 0 1 10 0v3M5 11h14v10H5z"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Authentication</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">JWT, API key, Basic, OAuth2 and OpenID Connect, HMAC and LDAP, per route or per consumer.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 9 9M12 12l5-5"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Rate limiting</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Request, count and connection limits per consumer, per route or per IP.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 20h18M6 16v-5M11 16V6M16 16v-8M21 16v-3"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Observability</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">OpenTelemetry traces with a per-phase timing waterfall, and Prometheus metrics.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 3v18"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">GraphQL guards</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Depth limits, complexity budgets, operation allowlists and introspection control.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 3L5 14h6l-1 7 8-11h-6z"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Event Gateway</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Kafka topics and NATS subjects as REST, SSE, WebSocket and webhook APIs.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M7 7h10v10H7z"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">AI Gateway</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">LLM proxy with prompt injection protection and semantic caching.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5h16v12H4zM8 21h8M12 17v4"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Developer Portal</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Self-service subscriptions, API keys and documentation for the people who call your APIs.</p>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 12px">
+<div aria-hidden="true" style="width: 40px; height: 40px; border-radius: 10px; background: #e8f0fb; display: flex; align-items: center; justify-content: center">
+<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="#0f5fb8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6z"></path></svg>
+</div>
+<h3 style="margin: 0; font-size: 18px; font-weight: 600">Audit and RBAC</h3>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Fine-grained read and write permissions per resource, and an audit trail of every change.</p>
+</div>
+</div>
+</div>
+</section>
+
+<section id="architecture" style="padding: 96px 24px; background: #ffffff; border-top: 1px solid #d8dce4; border-bottom: 1px solid #d8dce4">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 48px">
+<div style="display: flex; flex-direction: column; gap: 12px; max-width: 720px">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Architecture</p>
+<h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">A data plane that serves, a control plane that decides</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Requests never touch the console. The backend configures the gateway through its Admin API and keeps users, roles and the audit trail in PostgreSQL.</p>
+</div>
+<img src="/architecture.svg" alt="FuseOne API Gateway architecture: clients reach the API Gateway, which serves upstream services; the backend configures the gateway and receives its telemetry; the Admin Console and Developer Portal call the backend" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 820; border-radius: 16px; border: 1px solid #d8dce4">
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
+<div style="border: 1px solid #d8dce4; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px">
+<p class="mono" style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Control plane</p>
+<p style="margin: 0; font-size: 17px; font-weight: 600">Admin Console</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Next.js console for routes, upstreams, consumers, plugins, traces and alerts.</p>
+</div>
+<div style="border: 1px solid #d8dce4; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px">
+<p class="mono" style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Control plane</p>
+<p style="margin: 0; font-size: 17px; font-weight: 600">Backend</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Go API with RBAC and audit. The only component that changes gateway configuration.</p>
+</div>
+<div style="border: 1px solid #d8dce4; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px">
+<p class="mono" style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Consumers</p>
+<p style="margin: 0; font-size: 17px; font-weight: 600">Developer Portal</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Self-service subscriptions, API keys and docs, on its own host.</p>
+</div>
+<div style="border: 1px solid #d8dce4; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px">
+<p class="mono" style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #4b5563">Storage</p>
+<p style="margin: 0; font-size: 17px; font-weight: 600">PostgreSQL and etcd</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Private network only. No ingress to the Admin API or the stores.</p>
+</div>
+</div>
+</div>
+</section>
+
+<section style="padding: 96px 24px">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 48px">
+<div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">FuseOne plugins</p>
+<h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Built-in plugins, plus the ones we needed</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Every standard gateway plugin, and FuseOne plugins baked into the image. No ConfigMap mounts.</p>
+</div>
+<div style="flex: 1 1 520px; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px">
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">threat-protection</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Inspects payloads for injection and oversized input</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">data-masking</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Redacts sensitive fields from responses</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">http-callout</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Calls an external service during the request</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">api-composition</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Fans out to several upstreams and merges the answers</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">graphql-depth-limit</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Rejects queries nested too deep</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">graphql-complexity</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Blocks queries over a cost budget</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">graphql-allowlist</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Allows only known operations</span>
+</div>
+<div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
+<code class="mono" style="font-size: 14px; color: #0f5fb8; font-weight: 500">fuseone-timing</code>
+<span style="font-size: 14px; line-height: 1.5; color: #4b5563">Times each phase and plugin for the trace waterfall</span>
+</div>
+</div>
+</div>
+</section>
+
+<section id="fuseone-gw" style="padding: 96px 24px; background: #0a1628; color: #eceef2">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px">
+<div style="display: flex; flex-direction: column; gap: 16px; max-width: 760px">
+<div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #cf9de0">fuseone-gw</p>
+<span style="font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 6px; background: #78350f; color: #fef3c7">Experimental</span>
+</div>
+<h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Our own data plane, in Rust</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #b8bfcc">fuseone-gw is a memory-safe gateway built on Pingora. It reads the same routes, services, consumers and plugin settings as the current gateway, and answers the same way. It is opt-in, for evaluation, and not ready for production.</p>
+</div>
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
+<div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 44px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: #9dbbe0">364 / 364</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">conformance cases answered identically to the current gateway</p>
+</div>
+<div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 18px; font-weight: 600">Post-quantum TLS</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">SNI certificates with the <span class="mono">X25519MLKEM768</span> hybrid key exchange.</p>
+</div>
+<div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 18px; font-weight: 600">Every FuseOne plugin</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">GraphQL guards, threat protection, data masking, callouts, composition and tracing, ported and tested.</p>
+</div>
+<div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 18px; font-weight: 600">Next: no etcd</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">Configuration from PostgreSQL through the backend, pushed to the data planes. They hold no database credentials.</p>
+</div>
+</div>
+<pre class="mono" style="margin: 0; padding: 20px 24px; border-radius: 12px; background: #011228; border: 1px solid #1f2937; font-size: 14px; line-height: 1.8; color: #eceef2; overflow-x: auto">docker compose --profile fuseone-gw up -d
+curl http://localhost:9081/your/route   <span style="color: #8e98a8"># fuseone-gw</span>
+curl http://localhost:9080/your/route   <span style="color: #8e98a8"># current gateway</span></pre>
+</div>
+</section>
+
+<section style="padding: 96px 24px">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-direction: column; gap: 40px">
+<div style="display: flex; flex-direction: column; gap: 12px; max-width: 720px">
+<p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Secure by layout</p>
+<h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Three network zones, one platform</h2>
+</div>
+<img src="/security-zones.svg" alt="Secure deployment model: the API Gateway and Developer Portal in the public zone, the Admin Console in the restricted zone, and the Admin API, etcd and databases in the private zone" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 884; border-radius: 16px; border: 1px solid #d8dce4">
+<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px">
+<div style="border-radius: 12px; padding: 24px; background: #d1fae5; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 18px; font-weight: 600; color: #064e3b">Public</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #064e3b">API Gateway and Developer Portal, behind your load balancer and WAF.</p>
+</div>
+<div style="border-radius: 12px; padding: 24px; background: #fef3c7; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 18px; font-weight: 600; color: #78350f">Restricted</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #78350f">Admin Console and backend, reachable only by the platform team over VPN or SSO.</p>
+</div>
+<div style="border-radius: 12px; padding: 24px; background: #eceef2; display: flex; flex-direction: column; gap: 8px">
+<p style="margin: 0; font-size: 18px; font-weight: 600; color: #111827">Private</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #111827">Gateway Admin API, etcd and PostgreSQL. No ingress at all.</p>
+</div>
+</div>
+</div>
+</section>
+
+<section style="padding: 0 24px 96px">
+<div style="max-width: 1200px; margin: 0 auto; border-radius: 16px; padding: 56px 48px; background: #0a1628; color: #eceef2; display: flex; flex-wrap: wrap; gap: 32px; align-items: center">
+<div style="flex: 1 1 420px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
+<h2 style="margin: 0; font-size: 36px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Run it on your laptop or your cluster</h2>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #b8bfcc">Docker Compose for a first look, a Helm chart for Kubernetes with full, gateway-only and console-only modes.</p>
+<div style="display: flex; flex-wrap: wrap; gap: 12px; padding-top: 12px">
+<a href="https://docs.gateway.fuseone.io/install/helm/" style="display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; border-radius: 8px; background: #3d8be0; color: #011228; font-weight: 600; font-size: 16px; text-decoration: none">Install with Helm</a>
+<a href="https://docs.gateway.fuseone.io" style="display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; border-radius: 8px; border: 1px solid #64707f; color: #eceef2; font-weight: 600; font-size: 16px; text-decoration: none">Read the docs</a>
+</div>
+</div>
+<div style="flex: 1 1 480px; min-width: 0; background: #011228; border: 1px solid #1f2937; border-radius: 12px; overflow: hidden">
+<div style="display: flex; gap: 8px; padding: 14px 16px; border-bottom: 1px solid #1f2937; align-items: center">
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #3d8be0"></span>
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #c04fe0"></span>
+<span aria-hidden="true" style="width: 10px; height: 10px; border-radius: 50%; background: #64707f"></span>
+<span class="mono" style="margin-left: 8px; font-size: 13px; color: #8e98a8">quick start</span>
+</div>
+<pre class="mono" style="margin: 0; padding: 24px; font-size: 14px; line-height: 1.8; color: #eceef2; overflow-x: auto; white-space: pre"><span style="color: #8e98a8"># clone and configure</span>
+git clone https://github.com/fuseone-io/fuseone-api-gateway
+cd fuseone-api-gateway &amp;&amp; cp .env.example .env
+
+<span style="color: #8e98a8"># gateway, etcd and PostgreSQL</span>
+make infra
+
+<span style="color: #8e98a8"># console on http://localhost:3000</span>
+make backend &amp;&amp; make frontend</pre>
+</div>
+</div>
+</section>
+
+<footer style="border-top: 1px solid #d8dce4; padding: 32px 24px">
+<div style="max-width: 1200px; margin: 0 auto; display: flex; flex-wrap: wrap; gap: 16px 32px; align-items: center; font-size: 14px; color: #4b5563">
+<span style="flex-grow: 1">FuseOne API Gateway is open source under the MIT license. Built by FuseOne.</span>
+<a href="https://github.com/fuseone-io/fuseone-api-gateway">GitHub</a>
+<a href="https://docs.gateway.fuseone.io">Documentation</a>
+<a href="https://github.com/fuseone-io/fuseone-api-gateway/blob/main/LICENSE">License</a>
+</div>
+</footer>
+
+</div>
+</body>
+</html>
