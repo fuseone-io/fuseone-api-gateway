@@ -1514,3 +1514,36 @@ fn openid_connect_lets_valid_bearer_tokens_through_with_their_claims() {
     assert_eq!(r.status(), 401);
     assert_eq!(r.headers()["www-authenticate"], "Bearer realm=\"apisix\"");
 }
+
+#[test]
+fn graphql_plugins_check_the_query_of_the_body() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "gql", "uri": "/graphql", "upstream": up, "plugins": {
+            "graphql-depth-limit": {"max_depth": 2},
+            "graphql-introspection-guard": {}}}
+    ]}));
+    let c = client();
+    let post = |query: &str| {
+        c.post(format!("{}/graphql", gw.base))
+            .header("content-type", "application/json")
+            .body(json!({ "query": query }).to_string())
+            .send()
+            .unwrap()
+    };
+    let r = post("{ me { id } }");
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    // the body read for the plugins still goes upstream
+    assert_eq!(
+        echoed["body"],
+        json!({"query": "{ me { id } }"}).to_string()
+    );
+    let r = post("{ a { b { c } } }");
+    assert_eq!(r.status(), 400);
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"message\":\"GraphQL query depth (3) exceeds maximum of 2\"}\n"
+    );
+    assert_eq!(post("{ __schema { types } }").status(), 403);
+}

@@ -3,6 +3,7 @@
 //! parsing. Plugins run in descending priority, as in APISIX.
 
 pub mod auth;
+pub mod graphql;
 pub mod observability;
 pub mod security;
 pub mod traffic;
@@ -611,6 +612,18 @@ pub fn build(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
+        "graphql-allowlist" => Ok(Some(Box::new(graphql::allowlist::Allowlist::from_conf(
+            conf,
+        )?))),
+        "graphql-depth-limit" => Ok(Some(Box::new(graphql::depth_limit::DepthLimit::from_conf(
+            conf,
+        )?))),
+        "graphql-complexity" => Ok(Some(Box::new(graphql::complexity::Complexity::from_conf(
+            conf,
+        )?))),
+        "graphql-introspection-guard" => Ok(Some(Box::new(
+            graphql::introspection_guard::IntrospectionGuard::from_conf(conf)?,
+        ))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]

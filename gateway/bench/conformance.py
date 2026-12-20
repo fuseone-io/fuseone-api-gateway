@@ -125,6 +125,7 @@ def setup(base):
     routes.update(block3b_routes())
     routes.update(block4_routes())
     routes.update(block5_routes())
+    routes.update(graphql_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
 
@@ -313,6 +314,74 @@ def block4_routes():
         "b4-fa-degrade": {"uri": "/conf/b4/fa-degrade", "plugins": {"forward-auth": {
             **down, "allow_degradation": True}}},
     }
+
+
+def graphql_routes():
+    g = lambda path, plugins: {"uri": f"/conf/w2/gql/{path}", "plugins": plugins}
+    return {
+        "w2-depth": g("depth", {"graphql-depth-limit": {"max_depth": 3}}),
+        "w2-depth-log": g("depth-log", {"graphql-depth-limit": {"max_depth": 1, "action": "log"}}),
+        "w2-cx": g("cx", {"graphql-complexity": {"max_complexity": 5,
+            "field_costs": {"posts": 3, "free": 0}}}),
+        "w2-cx-list": g("cx-list", {"graphql-complexity": {"max_complexity": 50,
+            "list_size_argument": "limit"}}),
+        "w2-intro": g("intro", {"graphql-introspection-guard": {
+            "allowed_operation_names": ["IntrospectionQuery"]}}),
+        "w2-intro-off": g("intro-off", {"graphql-introspection-guard": {"block_introspection": False}}),
+        "w2-allow": g("allow", {"graphql-allowlist": {"enforce": True, "allowed_queries": [
+            {"name": "me", "hash": hashlib.md5(b"{ me { id } }").hexdigest()}]}}),
+        "w2-allow-log": g("allow-log", {"graphql-allowlist": {}}),
+        "w2-fuzz": g("fuzz", {"graphql-complexity": {"max_complexity": 1, "list_size_argument": "n",
+            "field_costs": {"b": 2}}, "graphql-depth-limit": {"max_depth": 100}}),
+        "w2-all": g("all", {"graphql-depth-limit": {"max_depth": 2},
+            "graphql-complexity": {"max_complexity": 3},
+            "graphql-introspection-guard": {}}),
+    }
+
+
+def graphql_cases():
+    q = lambda query, **extra: json.dumps({"query": query, **extra})
+    post = lambda name, path, body, ct="application/json": (
+        name, "POST", f"/conf/w2/gql/{path}", {"Content-Type": ct}, body)
+    deep = "{ a { b { c { d } } } }"
+    return [
+        post("gql depth ok", "depth", q("{ a { b { c } } }")),
+        post("gql depth exceeded", "depth", q(deep)),
+        post("gql depth braces in strings", "depth", q('{ a(s: "{{{{\\"{") { b } }')),
+        post("gql depth log only", "depth-log", q(deep)),
+        post("gql not json", "depth", "{ a { b { c { d } } } }", "text/plain"),
+        post("gql no query", "depth", json.dumps({"variables": {}})),
+        post("gql query not a string", "depth", json.dumps({"query": 5})),
+        post("gql json string", "depth", json.dumps("x")),
+        post("gql json number", "depth", "5"),
+        ("gql GET no body", "GET", "/conf/w2/gql/depth?query={a{b{c{d}}}}", {}),
+        post("gql complexity ok", "cx", q("{ me { id name } }")),
+        post("gql complexity exceeded", "cx", q("{ me { id name posts { title } } }")),
+        post("gql complexity zero cost", "cx", q("query Q { free free free free free free me }")),
+        post("gql complexity commas", "cx", q("{a,b,c,d,e,f}")),
+        post("gql complexity list arg", "cx-list", q("{ users(limit: 10) { id name } other }")),
+        post("gql complexity list later", "cx-list",
+             q("{ a b c d e f g h i j k { x(limit: 9) } }")),
+        post("gql complexity huge list", "cx-list", q("{ u(limit: 99999999999999999999) { id } }")),
+        post("gql introspection blocked", "intro", q("{ __schema { types { name } } }")),
+        post("gql introspection __type", "intro", q('{ __type(name: "User") { name } }')),
+        post("gql introspection allowed name", "intro",
+             q("query IntrospectionQuery { __schema { types { name } } }")),
+        post("gql introspection allowed by field", "intro",
+             q("{ __schema { types { name } } }", operationName="IntrospectionQuery")),
+        post("gql introspection other name", "intro",
+             q("query IntrospectionQuery { __schema { types { name } } }", operationName="Other")),
+        post("gql introspection null name", "intro",
+             q("query IntrospectionQuery { __schema { a } }", operationName=None)),
+        post("gql introspection plain query", "intro", q("{ me { id } }")),
+        post("gql introspection off", "intro-off", q("{ __schema { a } }")),
+        post("gql allowlist known", "allow", q("  {  me\n {\tid }   }  ")),
+        post("gql allowlist unknown", "allow", q("{ me { id name } }")),
+        post("gql allowlist log only", "allow-log", q("{ anything }")),
+        post("gql all depth first", "all", q("{ __schema { a { b } } }")),
+        post("gql all complexity", "all", q("{ a b c d }")),
+        post("gql all introspection", "all", q("{ __type }")),
+    ]
 
 
 IDP = "http://logsink/idp"
@@ -638,7 +707,8 @@ def introspection_crosscheck(args):
     """The requests the provider's introspection endpoint gets from each
     gateway: credentials, content type, add-on headers and form."""
     checks = []
-    for route, name in (("intro", "basic credentials"), ("intro-post", "posted credentials")):
+    for route, name in (("intro", "introspection basic credentials"),
+                        ("intro-post", "introspection posted credentials")):
         seen = {}
         for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
             token = f"noexp-x{gw}{time.time_ns()}"
@@ -666,6 +736,25 @@ def introspection_crosscheck(args):
         detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
         checks.append((name, ok, detail))
     return checks
+
+
+def graphql_fuzz(args, count=200):
+    """Random query-like strings (fixed seed): the heuristic scans must
+    find the same complexity and depth on both gateways."""
+    import random
+    rnd = random.Random(7)
+    atoms = ["{", "}", "(", ")", ":", ",", " ", "\n", "\t", '"', '\\', "a", "b", "id", "on",
+             "query", "__type", "n", "5", "n: 3", "_x1", "$v", "@d", "...", "#"]
+    diffs = []
+    for i in range(count):
+        query = "".join(rnd.choice(atoms) for _ in range(rnd.randint(1, 40)))
+        body = json.dumps({"query": query})
+        answers = [http("POST", base + "/conf/w2/gql/fuzz", {"Content-Type": "application/json"}, body)
+                   for base in (args.apisix, args.gw)]
+        a, g = (comparable(r, True)[:2] for r in answers)
+        if a != g:
+            diffs.append(f"\n       {query!r}: apisix {a} fuseone-gw {g}")
+    return [("graphql fuzz", not diffs, f" ({count} queries)" + "".join(diffs[:5]))]
 
 
 def csrf_crosscheck(args):
@@ -735,7 +824,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases()
 
 
 def wave1_cases():
@@ -824,6 +913,12 @@ def userinfo_decoded(resp):
 def comparable(resp, full=False):
     """`full` compares proxied 200 bodies too (for plugins that rewrite them)."""
     status, headers, body = resp
+    if body.startswith("{") and status != 200:
+        try:
+            # Lua tables encode their keys in random order
+            body = json.dumps(json.loads(body), sort_keys=True) + "\n" * body.endswith("\n")
+        except ValueError:
+            pass
     body = SIGNATURE.sub("<hr>SIGNATURE</body>", body) if status != 200 or full else ""
     compared = {h: headers.get(h) for h in COMPARED_HEADERS if headers.get(h) is not None}
     # Deliberate differences: APISIX's nginx appends "; charset=utf-8" to text
@@ -859,7 +954,7 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/"))
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/w2/"))
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
         fields_a, fields_g = comparable(a, full), comparable(g, full)
@@ -876,10 +971,10 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = introspection_crosscheck(args)
+    intro = introspection_crosscheck(args) + graphql_fuzz(args)
     for name, ok, detail in intro:
         failures += not ok
-        print(f"  {'ok  ' if ok else 'DIFF'} introspection {name}{detail}")
+        print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")
     total = len(cases()) + 2 + len(logs) + len(intro)
     print(f"\n{total - failures}/{total} identical")
     sys.exit(1 if failures else 0)

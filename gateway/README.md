@@ -104,13 +104,14 @@ by all its routes, and expired windows and buckets are forgotten.
 | elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
 | clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP, credentials in `X-ClickHouse-*` headers, several endpoints |
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
+| graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | prometheus, opentelemetry, zipkin, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-225/225 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too), plus csrf tokens issued by each gateway accepted by the other.
+257/257 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -174,6 +175,8 @@ error pages (502, 504) and run the response phases, as in APISIX.
   are refused, as lua-resty-openidc refuses them. Caches (discovery, JWKS,
   introspection) are per gateway process; APISIX's are per nginx worker. The provider
   is called with Rust's HTTP client (no `User-Agent`, an `Accept: */*`).
+- GraphQL plugins: a request body over 64 KiB answers 413 (see the replay buffer
+  above); the Lua plugins read any size.
 - `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
   `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
   redirect `http_to_https` loops.
