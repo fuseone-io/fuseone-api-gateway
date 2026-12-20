@@ -91,13 +91,21 @@ by all its routes, and expired windows and buckets are forgotten.
 | response-rewrite | ✅ | status, headers (`$var`), body or base64 body, filters (gzip bodies decoded), response `vars` |
 | api-breaker | ✅ | per host and URI, exponential break, healthy reset, break response body and headers |
 | csrf | ✅ | signed double-submit cookie; tokens interchangeable with APISIX's |
+| traffic-split | ✅ | rules with `vars` matches, weighted `upstream_id` or inline upstreams, route upstream by default |
+| request-validation | ✅ | header and body JSON Schemas (JSON or form bodies), APISIX's validator messages, defaults filled in |
+| client-control | ✅ | max_body_size from Content-Length and while streaming |
+| hmac-auth | ✅ | hmac-sha1/256/512, clock skew, signed headers, `@request-target`, body digest, anonymous_consumer |
 | prometheus, opentelemetry, zipkin, http-logger, file-logger, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-117/117 identical, plus csrf tokens issued by each gateway accepted by the other.
+143/143 identical, plus csrf tokens issued by each gateway accepted by the other.
+
+Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
+`validate_request_body`) get it before any plugin runs. Upstream failures answer nginx's
+error pages (502, 504) and run the response phases, as in APISIX.
 
 ## Deliberate differences from APISIX
 
@@ -122,6 +130,17 @@ request id, cookies) and, for plugins that rewrite them, the bodies of proxied r
   dict keeps it until it needs the room.
 - response-rewrite decodes gzip bodies for `filters`; other encodings are passed through
   unfiltered (APISIX also decodes Brotli when its library is installed).
+- A request body read for the plugins is sent upstream from Pingora's replay buffer,
+  which holds 64 KiB: on routes whose plugins read the body, larger bodies answer 413
+  (APISIX reads up to `max_req_body_size`, 64 MiB by default).
+- request-validation sends the validated JSON upstream re-encoded by serde (APISIX:
+  by cjson), so key order and number formatting may differ; the values do not. Malformed
+  JSON is rejected with serde's message instead of cjson's. When several properties fail,
+  the one reported may differ (Lua walks them in hash order). Values like `$env://...`
+  are validated (APISIX skips them as secret references).
+- client-control: a chunked body that goes over `max_body_size` is cut after the
+  upstream got the request headers; APISIX buffers the body and never contacts the
+  upstream. Bodies with a Content-Length are refused before proxying, as in APISIX.
 - `X-Forwarded-Proto` is trusted only from `--trusted-addresses` (APISIX 3.21's
   `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
   redirect `http_to_https` loops.

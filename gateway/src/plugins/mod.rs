@@ -5,10 +5,12 @@
 pub mod api_breaker;
 pub mod auth;
 pub mod basic_auth;
+pub mod client_control;
 pub mod consumer_restriction;
 pub mod cors;
 pub mod csrf;
 pub mod fault_injection;
+pub mod hmac_auth;
 pub mod jwt_auth;
 pub mod key_auth;
 pub mod limit_conn;
@@ -19,9 +21,11 @@ pub mod proxy_rewrite;
 pub mod real_ip;
 pub mod redirect;
 pub mod request_id;
+pub mod request_validation;
 pub mod response_rewrite;
 pub mod restrictions;
 pub mod state;
+pub mod traffic_split;
 
 use http::HeaderMap;
 pub use pingora::http::ResponseHeader;
@@ -121,6 +125,17 @@ impl PartialEq for Consumer {
     }
 }
 
+/// The request body, read before the plugins run when one of them needs it
+/// (see [`Plugin::request_body_limit`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestBody {
+    pub data: bytes::Bytes,
+    /// False when reading stopped at the gateway's limit.
+    pub complete: bool,
+    /// The Content-Length sent by the client.
+    pub declared: Option<u64>,
+}
+
 /// State that plugins hand to later phases of the same request.
 #[derive(Default)]
 pub struct PluginCtx {
@@ -155,6 +170,15 @@ pub struct PluginCtx {
     pub responders: Vec<PluginRef>,
     /// Status answered by the upstream, once proxied.
     pub upstream_status: Option<u16>,
+    /// The request body, when a plugin of the route needs it.
+    pub request_body: Option<RequestBody>,
+    /// Body sent upstream instead of the client's (request-validation sends
+    /// the JSON it validated).
+    pub upstream_body: Option<bytes::Bytes>,
+    /// Largest request body allowed (client-control); checked as it streams.
+    pub client_max_body_size: Option<u64>,
+    /// Upstream chosen by a plugin (traffic-split) instead of the route's.
+    pub upstream: Option<Arc<crate::lb::Balancer>>,
     /// Content encoding of a response whose body a plugin rewrites (the
     /// header is removed; the body filter decodes the body).
     pub response_encoding: Option<String>,
@@ -174,6 +198,24 @@ impl fmt::Debug for PluginCtx {
 impl PluginCtx {
     pub fn consumer_name(&self) -> Option<&str> {
         self.consumer.as_deref().map(|c| c.username.as_str())
+    }
+
+    /// The body as APISIX's `core.request.get_body(max)` returns it: `None`
+    /// when empty or not read, an error when larger than `max`.
+    pub fn body(&self, max: usize) -> Result<Option<&[u8]>, String> {
+        let Some(b) = &self.request_body else {
+            return Ok(None);
+        };
+        let too_large = |size: u64| {
+            format!("request size {size} is greater than the maximum size {max} allowed")
+        };
+        if let Some(declared) = b.declared.filter(|d| *d > max as u64) {
+            return Err(too_large(declared));
+        }
+        if !b.complete || b.data.len() > max {
+            return Err(too_large(b.data.len() as u64));
+        }
+        Ok((!b.data.is_empty()).then_some(&b.data[..]))
     }
 
     /// The client address: real-ip's when set, else the connection's.
@@ -265,6 +307,8 @@ pub struct Consumers {
     pub by_basic_user: HashMap<String, (Arc<Consumer>, String)>,
     /// jwt-auth key -> consumer and verification settings
     pub by_jwt_key: HashMap<String, (Arc<Consumer>, Arc<jwt_auth::Credential>)>,
+    /// hmac-auth key_id -> consumer and secret key
+    pub by_hmac_key: HashMap<String, (Arc<Consumer>, String)>,
 }
 
 impl Consumers {
@@ -291,6 +335,12 @@ pub trait Plugin: Send + Sync {
         false
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome;
+
+    /// How many request body bytes the plugin reads, if it reads the body.
+    /// The body is then read before any plugin runs.
+    fn request_body_limit(&self) -> Option<usize> {
+        None
+    }
 
     /// Whether the plugin has a response phase ([`Self::header_filter`],
     /// [`Self::body_filter`] or [`Self::log`]).
@@ -339,6 +389,7 @@ pub fn index_credential(
         "key-auth" => key_auth::index(conf, consumer, index),
         "basic-auth" => basic_auth::index(conf, consumer, index),
         "jwt-auth" => jwt_auth::index(conf, consumer, index),
+        "hmac-auth" => hmac_auth::index(conf, consumer, index),
         // Credentials of auth plugins this gateway does not run yet: routes
         // that use those plugins already fail closed.
         _ => Ok(()),
@@ -424,6 +475,9 @@ pub const OBSERVABILITY_ONLY: &[&str] = &[
     "file-logger",
 ];
 
+/// Upstreams by id, for plugins that send requests to other upstreams.
+pub type Upstreams<'a> = HashMap<&'a str, &'a crate::config::Upstream>;
+
 /// Key of a plugin's state in [`state`]: who configured it, and how.
 pub fn state_key(owner: &str, name: &str, conf: &Value) -> String {
     format!("{owner}|{name}|{conf}")
@@ -434,7 +488,12 @@ pub fn state_key(owner: &str, name: &str, conf: &Value) -> String {
 /// with state share it per owner and configuration, across revisions.
 /// Returns `Ok(None)` for observability-only plugins, which this gateway
 /// replaces with its own metrics.
-pub fn build(name: &str, conf: &Value, owner: &str) -> Result<Option<Box<dyn Plugin>>, BuildError> {
+pub fn build(
+    name: &str,
+    conf: &Value,
+    owner: &str,
+    upstreams: &Upstreams,
+) -> Result<Option<Box<dyn Plugin>>, BuildError> {
     let key = state_key(owner, name, conf);
     match name {
         "key-auth" => Ok(Some(Box::new(key_auth::KeyAuth::from_conf(conf)?))),
@@ -474,6 +533,16 @@ pub fn build(name: &str, conf: &Value, owner: &str) -> Result<Option<Box<dyn Plu
         )?))),
         "api-breaker" => Ok(Some(Box::new(api_breaker::ApiBreaker::from_conf(conf)?))),
         "csrf" => Ok(Some(Box::new(csrf::Csrf::from_conf(conf)?))),
+        "traffic-split" => Ok(Some(Box::new(traffic_split::TrafficSplit::from_conf(
+            conf, upstreams,
+        )?))),
+        "client-control" => Ok(Some(Box::new(client_control::ClientControl::from_conf(
+            conf,
+        )?))),
+        "request-validation" => Ok(Some(Box::new(
+            request_validation::RequestValidation::from_conf(conf)?,
+        ))),
+        "hmac-auth" => Ok(Some(Box::new(hmac_auth::HmacAuth::from_conf(conf)?))),
         "response-rewrite" => Ok(Some(Box::new(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
@@ -521,6 +590,8 @@ pub(crate) mod testutil {
         response: bool,
         /// Body bytes wanted by the body filter.
         body: Option<usize>,
+        /// Request body bytes read.
+        request_body: Option<usize>,
     }
 
     impl Recorder {
@@ -537,6 +608,7 @@ pub(crate) mod testutil {
                 reject: conf["reject"].as_bool().unwrap_or(false),
                 response: conf["response"].as_bool().unwrap_or(false),
                 body: conf["body"].as_u64().map(|n| n as usize),
+                request_body: conf["request_body"].as_u64().map(|n| n as usize),
             }
         }
     }
@@ -560,6 +632,9 @@ pub(crate) mod testutil {
         }
         fn on_response(&self) -> bool {
             self.response
+        }
+        fn request_body_limit(&self) -> Option<usize> {
+            self.request_body
         }
         fn header_filter(
             &self,
@@ -644,7 +719,7 @@ mod tests {
 
     #[test]
     fn unknown_plugins_are_reported_as_unsupported() {
-        let err = build("authz-keycloak", &json!({}), "route:1")
+        let err = build("authz-keycloak", &json!({}), "route:1", &Upstreams::new())
             .err()
             .unwrap();
         assert_eq!(err, BuildError::Unsupported("authz-keycloak".into()));
@@ -652,9 +727,11 @@ mod tests {
 
     #[test]
     fn observability_plugins_are_skipped() {
-        assert!(build("prometheus", &json!({}), "route:1")
-            .unwrap()
-            .is_none());
+        assert!(
+            build("prometheus", &json!({}), "route:1", &Upstreams::new())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -708,6 +785,39 @@ mod tests {
         // only the first match is replaced, the rest of the subject is kept
         let re = regex::Regex::new("o").unwrap();
         assert_eq!(ngx_sub(&re, "foo", "0").as_deref(), Some("f0o"));
+    }
+
+    #[test]
+    fn request_body_like_core_request_get_body() {
+        let with = |data: &'static [u8], complete: bool, declared: Option<u64>| PluginCtx {
+            request_body: Some(RequestBody {
+                data: bytes::Bytes::from_static(data),
+                complete,
+                declared,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(PluginCtx::default().body(10), Ok(None), "not read: no body");
+        assert_eq!(
+            with(b"", true, Some(0)).body(10),
+            Ok(None),
+            "empty: no body"
+        );
+        assert_eq!(with(b"abc", true, None).body(10), Ok(Some(&b"abc"[..])));
+        let too_large = "request size 11 is greater than the maximum size 10 allowed";
+        assert_eq!(
+            with(b"", false, Some(11)).body(10),
+            Err(too_large.to_string())
+        );
+        assert_eq!(
+            with(b"0123456789x", true, None).body(10),
+            Err(too_large.to_string())
+        );
+        // read until the gateway's own limit: the size is at least what was read
+        assert_eq!(
+            with(b"0123456789xy", false, None).body(10),
+            Err("request size 12 is greater than the maximum size 10 allowed".to_string())
+        );
     }
 
     #[test]

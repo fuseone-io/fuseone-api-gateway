@@ -57,7 +57,26 @@ fn serve_connection(stream: TcpStream) {
         if content_length > 0 && reader.read_exact(&mut body).is_err() {
             return;
         }
-        let payload = json!({"method": method, "path": path, "headers": headers}).to_string();
+        if headers.get("transfer-encoding").and_then(Value::as_str) == Some("chunked") {
+            loop {
+                let mut size = String::new();
+                if reader.read_line(&mut size).unwrap_or(0) == 0 {
+                    return;
+                }
+                let n = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+                let mut chunk = vec![0; n + 2];
+                if reader.read_exact(&mut chunk).is_err() {
+                    return;
+                }
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+        }
+        let body = String::from_utf8_lossy(&body).into_owned();
+        let payload =
+            json!({"method": method, "path": path, "headers": headers, "body": body}).to_string();
         // /status/<code>/... answers with that status; /chunked/... streams
         // the payload in two chunks.
         let status = path
@@ -906,7 +925,13 @@ fn block3_config(upstream: u16) -> Value {
              "plugins": {"api-breaker": {"break_response_code": 502, "break_response_body": "open",
                                          "unhealthy": {"http_statuses": [500], "failures": 2}}}},
             {"id": "csrf", "uri": "/form", "upstream": up,
-             "plugins": {"csrf": {"key": "s3cret", "name": "x-csrf"}}}
+             "plugins": {"csrf": {"key": "s3cret", "name": "x-csrf"}}},
+            {"id": "split", "uri": "/split", "upstream": up,
+             "plugins": {"traffic-split": {"rules": [{
+                 "match": [{"vars": [["http_x_canary", "==", "1"]]}],
+                 "weighted_upstreams": [{"upstream": {
+                     "nodes": {format!("127.0.0.1:{upstream}"): 1},
+                     "pass_host": "rewrite", "upstream_host": "canary.internal"}}]}]}}}
         ],
         "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
     })
@@ -987,4 +1012,152 @@ fn csrf_hands_out_tokens_and_checks_them() {
         .send()
         .unwrap();
     assert_eq!(r.status(), 200);
+}
+
+#[test]
+fn traffic_split_sends_matching_requests_to_another_upstream() {
+    let gw = start_gateway(block3_config(start_echo_upstream()));
+    let c = client();
+    let host = |canary: bool| {
+        let mut req = c.get(format!("{}/split", gw.base));
+        if canary {
+            req = req.header("x-canary", "1");
+        }
+        let body: Value = req.send().unwrap().json().unwrap();
+        body["headers"]["host"].as_str().unwrap().to_string()
+    };
+    assert_eq!(host(true), "canary.internal");
+    assert_ne!(
+        host(false),
+        "canary.internal",
+        "the route's upstream, pass_host pass"
+    );
+}
+
+fn body_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "validate", "uri": "/orders", "upstream": up,
+             "plugins": {"request-validation": {"body_schema": {
+                 "type": "object", "required": ["item"],
+                 "properties": {"item": {"type": "string"}, "qty": {"type": "integer", "default": 1}}}}}},
+            {"id": "small", "uri": "/small", "upstream": up,
+             "plugins": {"client-control": {"max_body_size": 10}}},
+            {"id": "signed", "uri": "/signed", "upstream": up,
+             "plugins": {"hmac-auth": {"validate_request_body": true}}},
+            {"id": "dead", "uri": "/dead", "upstream": {"nodes": {"127.0.0.1:1": 1}}}
+        ],
+        "consumers": [{"username": "ann", "plugins": {
+            "hmac-auth": {"key_id": "ann-key", "secret_key": "s3cret"}}}]
+    })
+}
+
+#[test]
+fn request_validation_checks_and_forwards_the_body() {
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let c = client();
+    let post = |body: String| {
+        c.post(format!("{}/orders", gw.base))
+            .body(body)
+            .send()
+            .unwrap()
+    };
+    let r = post(r#"{"item": "book"}"#.into());
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    let sent: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        json!({"item": "book", "qty": 1}),
+        "the validated JSON, defaults included"
+    );
+
+    let r = post(r#"{"qty": 2}"#.into());
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.text().unwrap(), "property \"item\" is required");
+
+    // a body read for the plugins is replayed from a 64 KiB buffer
+    let big = format!(r#"{{"item": "{}"}}"#, "x".repeat(70 * 1024));
+    assert_eq!(post(big).status(), 413);
+}
+
+#[test]
+fn client_control_limits_declared_and_streamed_bodies() {
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let c = client();
+    let url = format!("{}/small", gw.base);
+    assert_eq!(
+        c.post(&url).body("0123456789").send().unwrap().status(),
+        200
+    );
+    assert_eq!(
+        c.post(&url).body("0123456789x").send().unwrap().status(),
+        413
+    );
+    // chunked: no length up front, cut while streaming
+    let stream = reqwest::blocking::Body::new(std::io::Cursor::new(vec![b'a'; 4096]));
+    let r = c.post(&url).body(stream).send().unwrap();
+    assert_eq!(r.status(), 413);
+}
+
+#[test]
+fn hmac_auth_signs_headers_and_body() {
+    use base64::Engine;
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let body = r#"{"total":10}"#;
+    let digest = format!("SHA-256={}", b64(&openssl::sha::sha256(body.as_bytes())));
+    let date = httpdate_now();
+    let signing = format!("ann-key\ndate: {date}\ndigest: {digest}\n");
+    let key = PKey::hmac(b"s3cret").unwrap();
+    let mut signer = Signer::new(MessageDigest::sha256(), &key).unwrap();
+    signer.update(signing.as_bytes()).unwrap();
+    let sig = b64(&signer.sign_to_vec().unwrap());
+    let auth = format!(
+        "Signature keyId=\"ann-key\",algorithm=\"hmac-sha256\",headers=\"date digest\",signature=\"{sig}\""
+    );
+    let c = client();
+    let send = |body: &str| {
+        c.post(format!("{}/signed", gw.base))
+            .header("authorization", &auth)
+            .header("date", &date)
+            .header("digest", &digest)
+            .body(body.to_string())
+            .send()
+            .unwrap()
+    };
+    let r = send(body);
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["headers"]["x-consumer-username"], "ann");
+    assert_eq!(
+        echoed["body"], body,
+        "the body reaches the upstream unchanged"
+    );
+    assert_eq!(
+        send(r#"{"total":1000}"#).status(),
+        401,
+        "body does not match the digest"
+    );
+}
+
+/// The current time as an HTTP date.
+fn httpdate_now() -> String {
+    let out = std::process::Command::new("date")
+        .args(["-u", "+%a, %d %b %Y %H:%M:%S GMT"])
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn upstream_failures_answer_nginx_style_pages() {
+    let gw = start_gateway(body_config(start_echo_upstream()));
+    let r = client().get(format!("{}/dead", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 502);
+    let page = r.text().unwrap();
+    assert!(page.contains("<title>502 Bad Gateway</title>"), "{page}");
 }

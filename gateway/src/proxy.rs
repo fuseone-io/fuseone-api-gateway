@@ -4,10 +4,10 @@
 use crate::config::Node;
 use crate::dns::DnsCache;
 use crate::engine::Compiled;
-use crate::lb::PassHost;
+use crate::lb::{Balancer, PassHost};
 use crate::metrics::metrics;
 use crate::pipeline::{self, BodyFilters};
-use crate::plugins::{PluginCtx, Reply, RequestInfo};
+use crate::plugins::{PluginCtx, Reply, RequestBody, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
 use async_trait::async_trait;
@@ -19,6 +19,46 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const SERVER: &str = "fuseone-gw";
+
+/// Largest request body that can be read before proxying and still be sent
+/// upstream: Pingora replays a body read early from its retry buffer, which
+/// holds 64 KiB.
+pub const REPLAY_LIMIT: usize = 64 * 1024;
+
+/// Reads the request body, up to `limit` bytes, for the plugins that need it.
+async fn read_body(session: &mut Session, limit: usize) -> Result<RequestBody> {
+    let declared = session
+        .req_header()
+        .headers
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    // Keep a copy Pingora sends upstream (see REPLAY_LIMIT).
+    session.enable_retry_buffering();
+    let mut data = Vec::new();
+    if declared.is_some_and(|d| d > limit as u64) {
+        return Ok(RequestBody {
+            data: Bytes::new(),
+            complete: false,
+            declared,
+        });
+    }
+    while let Some(chunk) = session.read_request_body().await? {
+        data.extend_from_slice(&chunk);
+        if data.len() > limit {
+            return Ok(RequestBody {
+                data: data.into(),
+                complete: false,
+                declared,
+            });
+        }
+    }
+    Ok(RequestBody {
+        data: data.into(),
+        complete: true,
+        declared,
+    })
+}
 
 const CONSUMER_HEADERS: [&str; 3] = [
     "x-consumer-username",
@@ -58,6 +98,8 @@ pub struct Ctx {
     route: Option<usize>,
     plugin: PluginCtx,
     node: Option<Node>,
+    /// The upstream proxied to: the route's, or one chosen by a plugin.
+    balancer: Option<Arc<Balancer>>,
     /// The Host header as sent, and normalized (no port, lowercase).
     host: String,
     norm_host: String,
@@ -65,6 +107,8 @@ pub struct Ctx {
     /// The downstream connection is TLS.
     https: bool,
     started: Instant,
+    /// Request body bytes proxied so far (client-control).
+    body_bytes: u64,
     /// Body being buffered for the plugins' body filters.
     body: Option<(BodyFilters, Vec<u8>)>,
 }
@@ -162,11 +206,13 @@ impl ProxyHttp for Gateway {
             route: None,
             plugin: PluginCtx::default(),
             node: None,
+            balancer: None,
             host: String::new(),
             client_ip: String::new(),
             https: false,
             started: Instant::now(),
             body: None,
+            body_bytes: 0,
             norm_host: String::new(),
         }
     }
@@ -213,10 +259,20 @@ impl ProxyHttp for Gateway {
         };
         ctx.route = Some(index);
         let route = &cfg.routes[index];
+        if let Some(limit) = route.body_limit {
+            ctx.plugin.request_body = Some(read_body(session, limit).await?);
+        }
+        let req = session.req_header();
         let info = RequestInfo {
+            method: req.method.as_str(),
+            path: req.uri.path(),
+            query: req.uri.query(),
+            host: &host,
+            headers: &req.headers,
+            client_ip: &ctx.client_ip,
+            https: ctx.https,
             route_id: &route.id,
             service_id: route.service_id.as_deref(),
-            ..routing
         };
         let outcome = pipeline::run(&cfg, route, &info, &mut ctx.plugin);
         if let Some(ip) = &ctx.plugin.client_ip {
@@ -229,12 +285,31 @@ impl ProxyHttp for Gateway {
             send_reply(session, reply, ctx).await?;
             return Ok(true);
         }
+        if let Some(body) = &ctx.plugin.request_body {
+            let size = ctx
+                .plugin
+                .upstream_body
+                .as_ref()
+                .map_or(body.data.len(), Bytes::len);
+            if !body.complete || body.data.len() > REPLAY_LIMIT || size > REPLAY_LIMIT {
+                // The body was read for the plugins and cannot be sent on whole.
+                warn!(
+                    "route {}: request body over {REPLAY_LIMIT} bytes on a route whose plugins read it",
+                    route.id
+                );
+                send_reply(session, Reply::status_page(413), ctx).await?;
+                return Ok(true);
+            }
+        }
         Ok(false)
     }
 
     async fn upstream_peer(&self, _session: &mut Session, ctx: &mut Ctx) -> Result<Box<HttpPeer>> {
         let route = &ctx.cfg.routes[ctx.route.expect("routed")];
-        let balancer = route.balancer.as_ref().expect("checked in request_filter");
+        let balancer = match &ctx.plugin.upstream {
+            Some(b) => b.clone(),
+            None => route.balancer.clone().expect("checked in request_filter"),
+        };
         let node = balancer.pick().clone();
         // Resolve here, never inside HttpPeer::new: that would block the thread.
         let addr = match self.dns.resolve(&node.host, node.port).await {
@@ -254,6 +329,7 @@ impl ProxyHttp for Gateway {
         peer.options.write_timeout = balancer.timeouts.send;
         peer.options.read_timeout = balancer.timeouts.read;
         ctx.node = Some(node);
+        ctx.balancer = Some(balancer);
         Ok(Box::new(peer))
     }
 
@@ -264,7 +340,7 @@ impl ProxyHttp for Gateway {
         ctx: &mut Ctx,
     ) -> Result<()> {
         let route = &ctx.cfg.routes[ctx.route.expect("routed")];
-        let balancer = route.balancer.as_ref().expect("checked in request_filter");
+        let balancer = ctx.balancer.as_ref().expect("set in upstream_peer");
         let p = &ctx.plugin;
 
         if let Some(m) = &p.upstream_method {
@@ -334,7 +410,70 @@ impl ProxyHttp for Gateway {
         for (k, v) in &p.add_headers {
             up.append_header(k.clone(), v.as_str())?;
         }
+        if let Some(body) = &p.upstream_body {
+            up.remove_header("transfer-encoding");
+            up.insert_header("content-length", body.len().to_string())?;
+        }
         Ok(())
+    }
+
+    async fn request_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+        ctx: &mut Ctx,
+    ) -> Result<()> {
+        if let Some(replacement) = ctx.plugin.upstream_body.take() {
+            // The whole body was read before proxying: this is its replay.
+            *body = Some(replacement);
+            return Ok(());
+        }
+        if let (Some(max), Some(chunk)) = (ctx.plugin.client_max_body_size, body.as_ref()) {
+            ctx.body_bytes += chunk.len() as u64;
+            if max > 0 && ctx.body_bytes > max {
+                return Error::e_explain(
+                    ErrorType::HTTPStatus(413),
+                    "client-control max_body_size",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &pingora::Error,
+        ctx: &mut Ctx,
+    ) -> pingora::proxy::FailToProxy {
+        use pingora::ErrorSource;
+        let code = match e.etype() {
+            ErrorType::HTTPStatus(code) => *code,
+            ErrorType::ConnectTimedout | ErrorType::ReadTimedout | ErrorType::WriteTimedout
+                if e.esource() == &ErrorSource::Upstream =>
+            {
+                504
+            }
+            _ => match e.esource() {
+                ErrorSource::Upstream => 502,
+                ErrorSource::Downstream => match e.etype() {
+                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+        if code > 0 && session.response_written().is_none() {
+            // An error page, like nginx's, through the response phases.
+            if let Err(err) = send_reply(session, Reply::status_page(code), ctx).await {
+                warn!("cannot send the error response: {err}");
+            }
+        }
+        pingora::proxy::FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
     }
 
     async fn response_filter(

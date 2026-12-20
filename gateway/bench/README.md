@@ -101,7 +101,7 @@ very heavy long-lived connections can load threads unevenly, as with nginx worke
 
 Conformance: 12/12 checks identical (404, 401 missing/wrong key, 200 header/query key,
 limit-count 200/200/429, regex rewrite, POST). Since wave 1 started, `conformance.py`
-covers 99 cases (see the gateway README for the current count).
+covers 143 cases (see the gateway README for the current count).
 
 64 connections, 20s:
 

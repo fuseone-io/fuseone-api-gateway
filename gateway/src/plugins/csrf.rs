@@ -6,6 +6,7 @@ use super::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
     ResponseHeader,
 };
+use crate::lua::lua_number;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine;
@@ -50,29 +51,6 @@ pub(crate) fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-/// Lua's `tostring` of a number (`%.14g`), which APISIX signs.
-fn lua_number(x: f64) -> String {
-    if x == 0.0 {
-        return "0".into();
-    }
-    let sci = format!("{x:.13e}");
-    let (mantissa, exp) = sci.split_once('e').expect("exponent");
-    let exp: i32 = exp.parse().expect("exponent");
-    let trim = |s: &str| {
-        if s.contains('.') {
-            s.trim_end_matches('0').trim_end_matches('.').to_string()
-        } else {
-            s.to_string()
-        }
-    };
-    if !(-4..14).contains(&exp) {
-        let sign = if exp < 0 { '-' } else { '+' };
-        format!("{}e{sign}{:02}", trim(mantissa), exp.abs())
-    } else {
-        trim(&format!("{x:.*}", (13 - exp) as usize))
-    }
 }
 
 /// nginx's `ngx.cookie_time`: two-digit years up to 2037.
@@ -271,16 +249,6 @@ mod tests {
             r = r.header("cookie", &format!("other=1; tok={c}"));
         }
         r
-    }
-
-    #[test]
-    fn lua_formats_numbers_with_14_significant_digits() {
-        assert_eq!(lua_number(0.5), "0.5");
-        assert_eq!(lua_number(0.123_456_789_012_345_67), "0.12345678901235");
-        assert_eq!(lua_number(1734700000.0), "1734700000");
-        assert_eq!(lua_number(0.00001234), "1.234e-05");
-        assert_eq!(lua_number(1e15), "1e+15");
-        assert_eq!(lua_number(0.0), "0");
     }
 
     #[test]

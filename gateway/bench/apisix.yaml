@@ -47,6 +47,10 @@ plugins:
   - response-rewrite
   - api-breaker
   - csrf
+  - traffic-split
+  - request-validation
+  - client-control
+  - hmac-auth
 plugin_attr:
   prometheus:
     export_addr:

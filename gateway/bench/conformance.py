@@ -69,7 +69,8 @@ def setup(base):
     admin(base, "consumers", {"username": "confann", "plugins": {
         "key-auth": {"key": "conf-ann-key"},
         "basic-auth": {"username": "conf-ann", "password": "s3cret"},
-        "jwt-auth": {"key": "conf-ann-jwt", "secret": "jwt-secret"}}})
+        "jwt-auth": {"key": "conf-ann-jwt", "secret": "jwt-secret"},
+        "hmac-auth": {"key_id": "conf-ann-hmac", "secret_key": "hmac-secret"}}})
     admin(base, "consumers", {"username": "confbob", "group_id": "conf-trial", "plugins": {
         "key-auth": {"key": "conf-bob-key"}}})
     admin(base, "plugin_configs/conf-pc", {"plugins": {"key-auth": {}}})
@@ -94,6 +95,7 @@ def setup(base):
     }
     routes.update(wave1_routes())
     routes.update(block3_routes())
+    routes.update(block3b_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", {**route, **up})
 
@@ -207,6 +209,86 @@ def block3_cases():
     ]
 
 
+def block3b_routes():
+    dead = {"nodes": {"127.0.0.1:1": 1}}
+    order = {"type": "object", "required": ["item"], "properties": {
+        "item": {"type": "string", "minLength": 2},
+        "qty": {"type": "integer", "minimum": 1, "maximum": 10, "default": 1},
+        "tags": {"type": "array", "items": {"type": "string"}, "uniqueItems": True}}}
+    return {
+        "b3-split": {"uri": "/conf/b3/split", "plugins": {"traffic-split": {"rules": [
+            {"match": [{"vars": [["http_x_canary", "==", "1"]]}],
+             "weighted_upstreams": [{"upstream": dead, "weight": 1}]}]}}},
+        "b3-split-missing": {"uri": "/conf/b3/split-missing", "plugins": {"traffic-split": {"rules": [
+            {"weighted_upstreams": [{"upstream_id": "conf-no-such-upstream"}]}]}}},
+        "b3-validate": {"uri": "/conf/b3/validate", "plugins": {"request-validation": {
+            "body_schema": order, "header_schema": {"required": ["x-client"]}}}},
+        "b3-validate-form": {"uri": "/conf/b3/validate-form", "plugins": {"request-validation": {
+            "body_schema": {"properties": {"a": {"type": "string", "enum": ["1", "2"]}}},
+            "rejected_code": 422, "rejected_msg": "bad form"}}},
+        "b3-client-control": {"uri": "/conf/b3/small", "plugins": {"client-control": {
+            "max_body_size": 10}}},
+        "b3-hmac": {"uri": "/conf/b3/hmac", "plugins": {"hmac-auth": {}}},
+        "b3-hmac-body": {"uri": "/conf/b3/hmac-body", "plugins": {"hmac-auth": {
+            "validate_request_body": True, "signed_headers": ["date", "digest"]}}},
+    }
+
+
+def hmac_headers(path, method="GET", body=None, headers=("date", "@request-target"), key="hmac-secret",
+                 alg="hmac-sha256"):
+    date = time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+    values = {"date": date}
+    if body is not None:
+        values["digest"] = "SHA-256=" + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+    signing = "conf-ann-hmac\n"
+    for h in headers:
+        signing += f"{method} {path}\n" if h == "@request-target" else f"{h}: {values[h]}\n"
+    digest = {"hmac-sha256": hashlib.sha256, "hmac-sha1": hashlib.sha1}[alg]
+    sig = base64.b64encode(hmac.new(key.encode(), signing.encode(), digest).digest()).decode()
+    values["Authorization"] = (f'Signature keyId="conf-ann-hmac",algorithm="{alg}",'
+                               f'headers="{" ".join(headers)}",signature="{sig}"')
+    return {k.capitalize() if k != "Authorization" else k: v for k, v in values.items()}
+
+
+def block3b_cases():
+    js = {"Content-Type": "application/json", "X-Client": "c"}
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    signed = hmac_headers("/conf/b3/hmac?a=1")
+    body = '{"total":10}'
+    return [
+        ("split default upstream", "GET", "/conf/b3/split", {}),
+        ("split canary (dead) 502", "GET", "/conf/b3/split", {"X-Canary": "1"}),
+        ("split missing upstream_id", "GET", "/conf/b3/split-missing", {}),
+        ("validate ok", "POST", "/conf/b3/validate", js, '{"item": "book", "tags": ["a"]}'),
+        ("validate missing header", "POST", "/conf/b3/validate", {"Content-Type": "application/json"},
+         '{"item": "book"}'),
+        ("validate required", "POST", "/conf/b3/validate", js, '{"qty": 2}'),
+        ("validate minLength", "POST", "/conf/b3/validate", js, '{"item": "b"}'),
+        ("validate maximum", "POST", "/conf/b3/validate", js, '{"item": "book", "qty": 11}'),
+        ("validate integer", "POST", "/conf/b3/validate", js, '{"item": "book", "qty": 1.5}'),
+        ("validate unique", "POST", "/conf/b3/validate", js, '{"item": "book", "tags": ["a", "a"]}'),
+        ("validate item type", "POST", "/conf/b3/validate", js, '{"item": "book", "tags": ["a", 1]}'),
+        ("validate not object", "POST", "/conf/b3/validate", js, '[1]'),
+        ("validate no body", "POST", "/conf/b3/validate", js),
+        ("validate form ok", "POST", "/conf/b3/validate-form", form, "a=1&b=2"),
+        ("validate form bad", "POST", "/conf/b3/validate-form", form, "a=3"),
+        ("client-control ok", "POST", "/conf/b3/small", {}, "0123456789"),
+        ("client-control too large", "POST", "/conf/b3/small", {}, "0123456789x"),
+        ("hmac missing", "GET", "/conf/b3/hmac", {}),
+        ("hmac not signature", "GET", "/conf/b3/hmac", {"Authorization": "Basic x"}),
+        ("hmac valid", "GET", "/conf/b3/hmac?a=1", signed),
+        ("hmac tampered target", "GET", "/conf/b3/hmac?a=2", signed),
+        ("hmac wrong key", "GET", "/conf/b3/hmac", hmac_headers("/conf/b3/hmac", key="nope")),
+        ("hmac sha1", "GET", "/conf/b3/hmac", hmac_headers("/conf/b3/hmac", alg="hmac-sha1")),
+        ("hmac body ok", "POST", "/conf/b3/hmac-body",
+         hmac_headers("/conf/b3/hmac-body", "POST", body, ("date", "digest")), body),
+        ("hmac body tampered", "POST", "/conf/b3/hmac-body",
+         hmac_headers("/conf/b3/hmac-body", "POST", body, ("date", "digest")), '{"total":1}'),
+        ("hmac body digest unsigned", "POST", "/conf/b3/hmac-body",
+         hmac_headers("/conf/b3/hmac-body", "POST", body, ("date",)), body),
+    ]
+
+
 def csrf_crosscheck(args):
     """Tokens issued by one gateway are accepted by the other."""
     name = "apisix-csrf-token"
@@ -274,7 +356,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases()
 
 
 def wave1_cases():
@@ -379,9 +461,10 @@ def main():
     setup(args.admin)
     time.sleep(1.5)  # fuseone-gw polls the Admin API
     failures = 0
-    for name, method, path, headers in cases():
-        a = http(method, args.apisix + path, headers)
-        g = http(method, args.gw + path, headers)
+    for name, method, path, headers, *body in cases():
+        body = body[0] if body else None
+        a = http(method, args.apisix + path, headers, body)
+        g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
         full = path.startswith("/conf/b3/")
         fields_a, fields_g = comparable(a, full), comparable(g, full)

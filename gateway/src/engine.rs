@@ -1,7 +1,7 @@
 //! Compiles a configuration snapshot into what the request path uses: the
 //! router, each route's plugin chain and balancer, and the consumer index.
 
-use crate::config::{PluginSet, Snapshot, Upstream};
+use crate::config::{PluginSet, Snapshot};
 use crate::lb::Balancer;
 use crate::plugins::{self, BuildError, Consumer, Consumers, PluginRef, AUTH_PLUGINS};
 use crate::router::{RouteSpec, Router};
@@ -25,6 +25,9 @@ pub struct CompiledRoute {
     /// Route, plugin config and service plugins merged, by descending priority.
     pub plugins: Vec<PluginRef>,
     pub balancer: Option<Arc<Balancer>>,
+    /// Request body bytes to read before the plugins run, when a plugin that
+    /// may run for this route reads the body.
+    pub body_limit: Option<usize>,
     /// Set when the route cannot be served safely. The route stays in the
     /// router and answers 503, so its traffic never falls through to a
     /// broader route that lacks its plugins.
@@ -83,6 +86,7 @@ fn build_chain(
     set: &Map<String, Value>,
     owner: impl Fn(&str) -> String,
     skip: impl Fn(&str) -> bool,
+    upstreams: &plugins::Upstreams,
     errors: &mut Vec<String>,
 ) -> Vec<PluginRef> {
     let mut chain: Vec<PluginRef> = Vec::new();
@@ -90,7 +94,7 @@ fn build_chain(
         if skip(name) || disabled(conf) {
             continue;
         }
-        match plugins::build(name, conf, &owner(name)) {
+        match plugins::build(name, conf, &owner(name), upstreams) {
             Ok(Some(p)) => chain.push(p.into()),
             Ok(None) => {}
             Err(BuildError::Unsupported(what)) => {
@@ -110,7 +114,7 @@ fn by_id(sets: &[PluginSet]) -> HashMap<&str, &PluginSet> {
 pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     plugins::state::prune();
     let mut warnings = Vec::new();
-    let upstreams: HashMap<&str, &Upstream> = s
+    let upstreams: plugins::Upstreams = s
         .upstreams
         .iter()
         .filter_map(|u| u.id.as_deref().map(|id| (id, u)))
@@ -167,7 +171,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 format!("service:{}", r.service_id.as_deref().unwrap_or_default())
             }
         };
-        let chain = build_chain(&merged, owner, |_| false, &mut errors);
+        let chain = build_chain(&merged, owner, |_| false, &upstreams, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
         let upstream = r
@@ -238,6 +242,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             service_id: r.service_id.clone(),
             plugins: chain,
             balancer,
+            body_limit: None,
             error,
         });
     }
@@ -248,7 +253,13 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     for rule in &s.global_rules {
         let mut errors = Vec::new();
         let owner = |_: &str| format!("global_rule:{}", rule.id);
-        global.extend(build_chain(&rule.plugins, owner, |_| false, &mut errors));
+        global.extend(build_chain(
+            &rule.plugins,
+            owner,
+            |_| false,
+            &upstreams,
+            &mut errors,
+        ));
         global_errors.extend(
             errors
                 .into_iter()
@@ -258,7 +269,28 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     warnings.extend(global_errors.iter().cloned());
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
-    let consumers = compile_consumers(s, &mut warnings);
+    let consumers = compile_consumers(s, &upstreams, &mut warnings);
+
+    // Which routes read the request body: their own plugins, global rules,
+    // and, behind an auth plugin, any consumer's.
+    let limit = |plugins: &[PluginRef]| plugins.iter().filter_map(|p| p.request_body_limit()).max();
+    let global_limit = limit(&global);
+    let consumer_limit = consumers
+        .by_name
+        .values()
+        .filter_map(|c| limit(&c.plugins))
+        .max();
+    for r in &mut routes {
+        let auth = r.plugins.iter().any(|p| p.is_auth());
+        r.body_limit = [
+            limit(&r.plugins),
+            global_limit,
+            consumer_limit.filter(|_| auth),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+    }
     let tls = CertStore::compile(&s.ssls, &mut warnings);
 
     Compiled {
@@ -275,7 +307,11 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
 
 /// Each consumer gets its group's plugins overridden by its own (auth
 /// credentials excluded), and its credentials go to the auth indexes.
-fn compile_consumers(s: &Snapshot, warnings: &mut Vec<String>) -> Consumers {
+fn compile_consumers(
+    s: &Snapshot,
+    upstreams: &plugins::Upstreams,
+    warnings: &mut Vec<String>,
+) -> Consumers {
     let groups = by_id(&s.consumer_groups);
     let is_auth = |name: &str| AUTH_PLUGINS.contains(&name);
     let mut index = Consumers::default();
@@ -295,7 +331,7 @@ fn compile_consumers(s: &Snapshot, warnings: &mut Vec<String>) -> Consumers {
             Some(g) if !c.plugins.contains_key(name) => format!("consumer_group:{g}"),
             _ => format!("consumer:{}", c.username),
         };
-        let plugins = build_chain(&merged, owner, is_auth, &mut errors);
+        let plugins = build_chain(&merged, owner, is_auth, upstreams, &mut errors);
         let error = (!errors.is_empty()).then(|| errors.join("; "));
         if let Some(e) = &error {
             warnings.push(format!("consumer {}: {e}", c.username));
@@ -539,5 +575,36 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("share a key-auth key")));
+    }
+
+    #[test]
+    fn routes_know_whether_to_read_the_request_body() {
+        let reader = |n: u64| json!({"tag": "r", "request_body": n});
+        let c = compile(
+            &snapshot(json!({
+                "routes": [
+                    {"id": "own", "uri": "/own", "upstream_id": "u1",
+                     "plugins": {"test-recorder": reader(10)}},
+                    {"id": "plain", "uri": "/plain", "upstream_id": "u1"},
+                    {"id": "auth", "uri": "/auth", "upstream_id": "u1", "plugins": {"key-auth": {}}}
+                ],
+                "upstreams": [{"id": "u1", "nodes": {"a:80": 1}}],
+                "consumers": [{"username": "ann", "plugins": {
+                    "key-auth": {"key": "k"}, "test-recorder": reader(30)}}],
+                "global_rules": [{"id": "g", "plugins": {"test-recorder-b": reader(20)}}]
+            })),
+            1,
+        );
+        assert_eq!(
+            route(&c, "/own").body_limit,
+            Some(20),
+            "route and global rules"
+        );
+        assert_eq!(route(&c, "/plain").body_limit, Some(20), "global rules");
+        assert_eq!(
+            route(&c, "/auth").body_limit,
+            Some(30),
+            "a consumer's plugins may run"
+        );
     }
 }
