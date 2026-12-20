@@ -6,6 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -68,12 +69,19 @@ fn serve_connection(stream: TcpStream) {
     }
 }
 
+/// A port for the gateway to listen on. Ports come from a per-process
+/// counter below Linux's ephemeral range (32768+), so parallel tests never get
+/// the same one and client connections cannot take it before the gateway
+/// binds it.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20000 + (std::process::id() % 1000) as u16 * 10;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::Relaxed) % 2000;
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 struct Gateway {
@@ -340,4 +348,117 @@ fn serves_with_work_stealing_enabled() {
         let resp = client().get(format!("{}/get", gw.base)).send().unwrap();
         assert_eq!(resp.status(), 200);
     }
+}
+
+fn auth_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "basic", "uri": "/basic", "upstream": up,
+             "plugins": {"basic-auth": {"hide_credentials": true}}},
+            {"id": "jwt", "uri": "/jwt", "upstream": up,
+             "plugins": {"jwt-auth": {"hide_credentials": true}}},
+            {"id": "staff", "uri": "/staff", "upstream": up,
+             "plugins": {"key-auth": {}, "consumer-restriction": {"whitelist": ["ann"]}}},
+            {"id": "group", "uri": "/group", "upstream": up, "plugins": {"key-auth": {}}}
+        ],
+        "global_rules": [{"id": "g", "plugins": {
+            "proxy-rewrite": {"headers": {"set": {"x-global": "yes"}}}}}],
+        "consumer_groups": [{"id": "trial", "plugins": {
+            "limit-count": {"count": 1, "time_window": 60, "rejected_code": 429,
+                            "key": "consumer_name"}}}],
+        "consumers": [
+            {"username": "ann", "labels": {"custom_id": "emp-7"}, "plugins": {
+                "key-auth": {"key": "ann-key"},
+                "basic-auth": {"username": "ann", "password": "s3cret"},
+                "jwt-auth": {"key": "ann-jwt", "secret": "jwt-secret"}}},
+            {"username": "bob", "group_id": "trial", "plugins": {"key-auth": {"key": "bob-key"}}}
+        ]
+    })
+}
+
+#[test]
+fn basic_auth_end_to_end() {
+    let gw = start_gateway(auth_config(start_echo_upstream()));
+    let resp = client().get(format!("{}/basic", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.headers().get("www-authenticate").unwrap(),
+        "Basic realm=\"basic\""
+    );
+    let resp = client()
+        .get(format!("{}/basic", gw.base))
+        .basic_auth("ann", Some("s3cret"))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["headers"]["x-consumer-username"], "ann");
+    assert_eq!(echo["headers"]["x-consumer-custom-id"], "emp-7");
+    assert_eq!(echo["headers"]["x-global"], "yes", "global rule ran");
+    assert!(echo["headers"].get("authorization").is_none(), "hidden");
+}
+
+#[test]
+fn jwt_auth_end_to_end_hides_query_token() {
+    let gw = start_gateway(auth_config(start_echo_upstream()));
+    let token = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &json!({"key": "ann-jwt"}),
+        &jsonwebtoken::EncodingKey::from_secret(b"jwt-secret"),
+    )
+    .unwrap();
+    let resp = client()
+        .get(format!("{}/jwt?a=1&jwt={token}&b=2", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["path"], "/jwt?a=1&b=2");
+    assert_eq!(echo["headers"]["x-consumer-username"], "ann");
+
+    let resp = client()
+        .get(format!("{}/jwt", gw.base))
+        .bearer_auth("not.a.jwt")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    assert_eq!(
+        resp.text().unwrap(),
+        r#"{"message":"JWT token invalid"}"#.to_owned() + "\n"
+    );
+}
+
+#[test]
+fn consumer_restriction_and_consumer_group_limits() {
+    let gw = start_gateway(auth_config(start_echo_upstream()));
+    let get = |path: &str, key: &str| {
+        client()
+            .get(format!("{}{path}", gw.base))
+            .header("apikey", key)
+            .send()
+            .unwrap()
+            .status()
+    };
+    assert_eq!(get("/staff", "ann-key"), 200);
+    assert_eq!(get("/staff", "bob-key"), 403);
+    // bob's group allows one request a minute
+    assert_eq!(get("/group", "bob-key"), 200);
+    assert_eq!(get("/group", "bob-key"), 429);
+    assert_eq!(get("/group", "ann-key"), 200, "ann is not in the group");
+}
+
+#[test]
+fn spoofed_consumer_headers_are_dropped() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let echo: Value = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-consumer-username", "admin")
+        .header("x-consumer-custom-id", "1")
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(echo["headers"].get("x-consumer-username").is_none());
+    assert!(echo["headers"].get("x-consumer-custom-id").is_none());
 }

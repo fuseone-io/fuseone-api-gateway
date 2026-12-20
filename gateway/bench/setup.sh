@@ -15,8 +15,4 @@ put routes/full  '{"uri":"/bench/full/*","upstream_id":"bench","plugins":{
   "key-auth":{},
   "limit-count":{"count":100000000,"time_window":60,"key_type":"var","key":"remote_addr","rejected_code":429,"policy":"local"},
   "proxy-rewrite":{"regex_uri":["^/bench/full/(.*)","/$1"],"headers":{"set":{"x-env":"bench"}}}}}'
-# conformance-only routes
-put routes/limited '{"uri":"/conf/limited","upstream_id":"bench","plugins":{
-  "limit-count":{"count":2,"time_window":60,"key_type":"var","key":"remote_addr","rejected_code":429,"policy":"local"}}}'
-put routes/rewrite '{"uri":"/conf/old/*","upstream_id":"bench","plugins":{"proxy-rewrite":{"regex_uri":["^/conf/old/(.*)","/new/$1"]}}}'
 echo "routes created"

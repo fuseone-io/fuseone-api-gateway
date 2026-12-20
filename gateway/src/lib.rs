@@ -3,6 +3,7 @@ pub mod dns;
 pub mod engine;
 pub mod lb;
 pub mod metrics;
+pub mod pipeline;
 pub mod plugins;
 pub mod provider;
 pub mod proxy;

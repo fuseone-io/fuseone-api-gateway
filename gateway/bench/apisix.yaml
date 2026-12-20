@@ -23,6 +23,9 @@ nginx_config:
     enable_access_log: false
 plugins:
   - key-auth
+  - basic-auth
+  - jwt-auth
+  - consumer-restriction
   - limit-count
   - proxy-rewrite
   - prometheus

@@ -6,7 +6,8 @@ use crate::dns::DnsCache;
 use crate::engine::Compiled;
 use crate::lb::PassHost;
 use crate::metrics::metrics;
-use crate::plugins::{Outcome, PluginCtx, Reply, RequestInfo};
+use crate::pipeline;
+use crate::plugins::{PluginCtx, Reply, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
 use async_trait::async_trait;
@@ -18,6 +19,34 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub const SERVER: &str = "fuseone-gw";
+
+const CONSUMER_HEADERS: [&str; 3] = [
+    "x-consumer-username",
+    "x-credential-identifier",
+    "x-consumer-custom-id",
+];
+
+/// `uri` without the query arguments named in `drop`.
+fn without_query_args(uri: &str, drop: &[String]) -> String {
+    let Some((path, query)) = uri.split_once('?') else {
+        return uri.to_string();
+    };
+    if drop.is_empty() {
+        return uri.to_string();
+    }
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            !drop.iter().any(|d| d == name)
+        })
+        .collect();
+    if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    }
+}
 
 pub struct Gateway {
     pub store: Store,
@@ -39,14 +68,6 @@ impl Ctx {
         self.route
             .map(|i| self.cfg.routes[i].id.as_str())
             .unwrap_or("")
-    }
-}
-
-fn json_error(status: u16, msg: &str) -> Reply {
-    Reply {
-        status,
-        headers: vec![("content-type".into(), "application/json".into())],
-        body: serde_json::json!({ "error_msg": msg }).to_string(),
     }
 }
 
@@ -103,18 +124,12 @@ impl ProxyHttp for Gateway {
         let path = req.uri.path();
 
         let Some(index) = ctx.cfg.router.find(&host, path, method) else {
-            send_reply(session, json_error(404, "404 Route Not Found"), &[]).await?;
+            send_reply(session, Reply::error(404, "404 Route Not Found"), &[]).await?;
             return Ok(true);
         };
         ctx.route = Some(index);
         let cfg = ctx.cfg.clone();
         let route = &cfg.routes[index];
-        if let Some(err) = &route.error {
-            warn!("route {} refused: {err}", route.id);
-            send_reply(session, json_error(503, "503 Service Unavailable"), &[]).await?;
-            return Ok(true);
-        }
-
         let info = RequestInfo {
             method,
             path,
@@ -122,15 +137,10 @@ impl ProxyHttp for Gateway {
             host: &host,
             headers: &req.headers,
             client_ip: &ctx.client_ip,
+            route_id: &route.id,
+            service_id: route.service_id.as_deref(),
         };
-        let mut outcome = Outcome::Continue;
-        for plugin in &route.plugins {
-            outcome = plugin.access(&info, &mut ctx.plugin, &cfg.consumers);
-            if outcome != Outcome::Continue {
-                break;
-            }
-        }
-        if let Outcome::Reply(reply) = outcome {
+        if let Err(reply) = pipeline::run(&cfg, route, &info, &mut ctx.plugin) {
             send_reply(session, reply, &[]).await?;
             return Ok(true);
         }
@@ -175,7 +185,10 @@ impl ProxyHttp for Gateway {
                 up.set_method(method);
             }
         }
-        if let Some(uri) = &p.upstream_uri {
+        if p.upstream_uri.is_some() || !p.remove_query_args.is_empty() {
+            let current = up.uri.to_string();
+            let uri = p.upstream_uri.as_deref().unwrap_or(&current);
+            let uri = without_query_args(uri, &p.remove_query_args);
             match uri.parse() {
                 Ok(u) => up.set_uri(u),
                 Err(e) => warn!("route {}: invalid rewritten uri {uri}: {e}", route.id),
@@ -211,10 +224,16 @@ impl ProxyHttp for Gateway {
             up.insert_header("x-forwarded-host", ctx.host.as_str())?;
         }
 
-        // Never trust a consumer identity sent by the client.
-        up.remove_header("x-consumer-username");
+        // Never trust a consumer identity sent by the client. (APISIX only
+        // clears these on routes with an auth plugin.)
+        for h in CONSUMER_HEADERS {
+            up.remove_header(h);
+        }
         if let Some(c) = &p.consumer {
-            up.insert_header("x-consumer-username", c.as_str())?;
+            up.insert_header(CONSUMER_HEADERS[0], c.username.as_str())?;
+            if let Some(id) = &c.custom_id {
+                up.insert_header(CONSUMER_HEADERS[2], id.as_str())?;
+            }
         }
         for name in &p.remove_headers {
             up.remove_header(name.as_str());
@@ -251,5 +270,19 @@ impl ProxyHttp for Gateway {
         m.latency
             .with_label_values(&[route])
             .observe(ctx.started.elapsed().as_secs_f64());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_query_args;
+
+    #[test]
+    fn drops_named_query_args() {
+        let drop = vec!["apikey".to_string()];
+        assert_eq!(without_query_args("/a?apikey=k&x=1", &drop), "/a?x=1");
+        assert_eq!(without_query_args("/a?apikey=k", &drop), "/a");
+        assert_eq!(without_query_args("/a?apikeyx=1", &drop), "/a?apikeyx=1");
+        assert_eq!(without_query_args("/a", &drop), "/a");
     }
 }

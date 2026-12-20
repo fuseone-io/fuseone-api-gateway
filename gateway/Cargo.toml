@@ -27,6 +27,8 @@ arc-swap = "1"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 clap = { version = "4", features = ["derive", "env"] }
+base64 = "0.22"
+jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 tikv-jemallocator = { version = "0.6", optional = true }
 mimalloc = { version = "0.1", optional = true, default-features = false }
 

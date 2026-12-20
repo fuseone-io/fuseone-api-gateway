@@ -1,9 +1,9 @@
 //! Compiles a configuration snapshot into what the request path uses: the
 //! router, each route's plugin chain and balancer, and the consumer index.
 
-use crate::config::{Snapshot, Upstream};
+use crate::config::{PluginSet, Snapshot, Upstream};
 use crate::lb::Balancer;
-use crate::plugins::{self, BuildError, Consumers, Plugin};
+use crate::plugins::{self, BuildError, Consumer, Consumers, Plugin, AUTH_PLUGINS};
 use crate::router::{RouteSpec, Router};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -11,6 +11,8 @@ use std::sync::Arc;
 
 pub struct CompiledRoute {
     pub id: String,
+    pub service_id: Option<String>,
+    /// Route, plugin config and service plugins merged, by descending priority.
     pub plugins: Vec<Box<dyn Plugin>>,
     pub balancer: Option<Arc<Balancer>>,
     /// Set when the route cannot be served safely. The route stays in the
@@ -23,9 +25,49 @@ pub struct Compiled {
     pub revision: u64,
     pub router: Router,
     pub routes: Vec<CompiledRoute>,
+    /// Plugins of all global rules, rule by rule, each rule by priority.
+    pub global: Vec<Box<dyn Plugin>>,
+    /// Set when a global rule cannot be built: every request answers 503.
+    pub global_error: Option<String>,
     pub consumers: Consumers,
     /// Problems found while compiling, for logs and the status endpoint.
     pub warnings: Vec<String>,
+}
+
+fn disabled(conf: &Value) -> bool {
+    conf.get("_meta")
+        .and_then(|m| m.get("disable"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+/// Builds the plugins of `set`, sorted by descending priority. Problems are
+/// appended to `errors`.
+fn build_chain(
+    set: &Map<String, Value>,
+    skip: impl Fn(&str) -> bool,
+    errors: &mut Vec<String>,
+) -> Vec<Box<dyn Plugin>> {
+    let mut chain: Vec<Box<dyn Plugin>> = Vec::new();
+    for (name, conf) in set {
+        if skip(name) || disabled(conf) {
+            continue;
+        }
+        match plugins::build(name, conf) {
+            Ok(Some(p)) => chain.push(p),
+            Ok(None) => {}
+            Err(BuildError::Unsupported(what)) => {
+                errors.push(format!("plugin {what} is not supported yet"))
+            }
+            Err(BuildError::Invalid(why)) => errors.push(why),
+        }
+    }
+    chain.sort_by_key(|p| std::cmp::Reverse(p.priority()));
+    chain
+}
+
+fn by_id(sets: &[PluginSet]) -> HashMap<&str, &PluginSet> {
+    sets.iter().map(|s| (s.id.as_str(), s)).collect()
 }
 
 pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
@@ -40,50 +82,41 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .iter()
         .map(|svc| (svc.id.as_str(), svc))
         .collect();
+    let plugin_configs = by_id(&s.plugin_configs);
 
     let mut specs = Vec::new();
     let mut routes = Vec::new();
     for r in s.routes.iter().filter(|r| r.enabled()) {
+        let mut errors = Vec::new();
         let service = match r.service_id.as_deref() {
-            Some(id) => match services.get(id) {
-                Some(svc) => Some(*svc),
-                None => {
-                    warnings.push(format!("route {}: service {id} not found", r.id));
-                    None
+            Some(id) => {
+                let svc = services.get(id).copied();
+                if svc.is_none() {
+                    errors.push(format!("service {id} not found"));
                 }
-            },
+                svc
+            }
             None => None,
         };
-        let mut errors = Vec::new();
-        if r.service_id.is_some() && service.is_none() {
-            errors.push("service not found".to_string());
-        }
 
-        // Plugins: the service's, overridden by the route's.
+        // Plugins: service < plugin config < route.
         let mut merged: Map<String, Value> = service.map(|s| s.plugins.clone()).unwrap_or_default();
+        if let Some(id) = r.plugin_config_id.as_deref() {
+            match plugin_configs.get(id) {
+                Some(pc) => {
+                    for (k, v) in &pc.plugins {
+                        if !r.plugins.contains_key(k) {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+                None => errors.push(format!("plugin config {id} not found")),
+            }
+        }
         for (k, v) in &r.plugins {
             merged.insert(k.clone(), v.clone());
         }
-        let mut chain: Vec<Box<dyn Plugin>> = Vec::new();
-        for (name, conf) in &merged {
-            if conf
-                .get("_meta")
-                .and_then(|m| m.get("disable"))
-                .and_then(Value::as_bool)
-                == Some(true)
-            {
-                continue;
-            }
-            match plugins::build(name, conf) {
-                Ok(Some(p)) => chain.push(p),
-                Ok(None) => {}
-                Err(BuildError::Unsupported(what)) => {
-                    errors.push(format!("plugin {what} is not supported yet"))
-                }
-                Err(BuildError::Invalid(why)) => errors.push(why),
-            }
-        }
-        chain.sort_by_key(|p| std::cmp::Reverse(p.priority()));
+        let chain = build_chain(&merged, |_| false, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
         let upstream = r
@@ -132,39 +165,79 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         });
         routes.push(CompiledRoute {
             id: r.id.clone(),
+            service_id: r.service_id.clone(),
             plugins: chain,
             balancer,
             error,
         });
     }
 
-    let mut consumers = Consumers::default();
-    for c in &s.consumers {
-        if let Some(key) = c
-            .plugins
-            .get("key-auth")
-            .and_then(|k| k.get("key"))
-            .and_then(Value::as_str)
-        {
-            if let Some(prev) = consumers
-                .by_api_key
-                .insert(key.to_string(), c.username.clone())
-            {
-                warnings.push(format!(
-                    "consumers {prev} and {} share a key-auth key",
-                    c.username
-                ));
-            }
-        }
+    // Global rules, in order.
+    let mut global = Vec::new();
+    let mut global_errors = Vec::new();
+    for rule in &s.global_rules {
+        let mut errors = Vec::new();
+        global.extend(build_chain(&rule.plugins, |_| false, &mut errors));
+        global_errors.extend(
+            errors
+                .into_iter()
+                .map(|e| format!("global rule {}: {e}", rule.id)),
+        );
     }
+    warnings.extend(global_errors.iter().cloned());
+    let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
+
+    let consumers = compile_consumers(s, &mut warnings);
 
     Compiled {
         revision,
         router: Router::new(&specs),
         routes,
+        global,
+        global_error,
         consumers,
         warnings,
     }
+}
+
+/// Each consumer gets its group's plugins overridden by its own (auth
+/// credentials excluded), and its credentials go to the auth indexes.
+fn compile_consumers(s: &Snapshot, warnings: &mut Vec<String>) -> Consumers {
+    let groups = by_id(&s.consumer_groups);
+    let is_auth = |name: &str| AUTH_PLUGINS.contains(&name);
+    let mut index = Consumers::default();
+    for c in &s.consumers {
+        let mut errors = Vec::new();
+        let mut merged = Map::new();
+        if let Some(gid) = c.group_id.as_deref() {
+            match groups.get(gid) {
+                Some(g) => merged.extend(g.plugins.clone()),
+                None => errors.push(format!("consumer group {gid} not found")),
+            }
+        }
+        for (k, v) in &c.plugins {
+            merged.insert(k.clone(), v.clone());
+        }
+        let plugins = build_chain(&merged, is_auth, &mut errors);
+        let error = (!errors.is_empty()).then(|| errors.join("; "));
+        if let Some(e) = &error {
+            warnings.push(format!("consumer {}: {e}", c.username));
+        }
+        let consumer = Arc::new(Consumer {
+            username: c.username.clone(),
+            group_id: c.group_id.clone(),
+            custom_id: c.custom_id().map(str::to_string),
+            plugins,
+            error,
+        });
+        index.by_name.insert(c.username.clone(), consumer.clone());
+        for (name, conf) in c.plugins.iter().filter(|(n, _)| is_auth(n)) {
+            if let Err(e) = plugins::index_credential(name, conf, &consumer, &mut index) {
+                warnings.push(format!("consumer {}: {e}", c.username));
+            }
+        }
+    }
+    index
 }
 
 #[cfg(test)]
@@ -260,7 +333,10 @@ mod tests {
             1,
         );
         assert_eq!(
-            c.consumers.by_api_key.get("k3").map(String::as_str),
+            c.consumers
+                .by_api_key
+                .get("k3")
+                .map(|c| c.username.as_str()),
             Some("carol")
         );
         assert!(c

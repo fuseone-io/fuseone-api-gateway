@@ -3,7 +3,7 @@
 //! `regex_uri`, `host`, `method`, `headers` with `set`/`add`/`remove`, or the
 //! legacy flat header map).
 
-use super::{BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo};
+use super::{BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use regex::Regex;
 use serde_json::Value;
 
@@ -97,6 +97,10 @@ impl Plugin for ProxyRewrite {
 
     fn priority(&self) -> i32 {
         1008
+    }
+
+    fn phase(&self) -> Phase {
+        Phase::Rewrite
     }
 
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _consumers: &Consumers) -> Outcome {

@@ -2,6 +2,10 @@
 //! its APISIX-compatible JSON configuration, so the request path does no
 //! parsing. Plugins run in descending priority, as in APISIX.
 
+pub mod auth;
+pub mod basic_auth;
+pub mod consumer_restriction;
+pub mod jwt_auth;
 pub mod key_auth;
 pub mod limit_count;
 pub mod proxy_rewrite;
@@ -9,6 +13,17 @@ pub mod proxy_rewrite;
 use http::HeaderMap;
 use serde_json::Value;
 use std::collections::HashMap;
+use std::fmt;
+use std::sync::Arc;
+
+/// The APISIX phase a plugin runs in. All rewrite-phase plugins run before
+/// any access-phase plugin, whatever their priorities; consumer plugins are
+/// merged in between, once an auth plugin has identified the consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Rewrite,
+    Access,
+}
 
 /// Read-only view of the downstream request.
 pub struct RequestInfo<'a> {
@@ -18,11 +33,26 @@ pub struct RequestInfo<'a> {
     pub host: &'a str,
     pub headers: &'a HeaderMap,
     pub client_ip: &'a str,
+    pub route_id: &'a str,
+    pub service_id: Option<&'a str>,
 }
 
 impl RequestInfo<'_> {
     pub fn header(&self, name: &str) -> Option<&str> {
         self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// Value of a cookie from the Cookie header(s).
+    pub fn cookie(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get_all("cookie")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(';'))
+            .find_map(|pair| {
+                let (k, v) = pair.trim().split_once('=')?;
+                (k == name).then_some(v)
+            })
     }
 
     pub fn query_param(&self, name: &str) -> Option<&str> {
@@ -33,10 +63,51 @@ impl RequestInfo<'_> {
     }
 }
 
+/// A consumer, with the plugins of its group and its own (its own win),
+/// compiled once per configuration revision. Credentials of auth plugins are
+/// not in `plugins`: they live in the [`Consumers`] indexes.
+pub struct Consumer {
+    pub username: String,
+    pub group_id: Option<String>,
+    pub custom_id: Option<String>,
+    pub plugins: Vec<Box<dyn Plugin>>,
+    /// Set when those plugins cannot be built: requests by this consumer
+    /// answer 503 rather than run without them.
+    pub error: Option<String>,
+}
+
+impl Consumer {
+    pub fn new(username: &str) -> Self {
+        Consumer {
+            username: username.to_string(),
+            group_id: None,
+            custom_id: None,
+            plugins: Vec::new(),
+            error: None,
+        }
+    }
+}
+
+impl fmt::Debug for Consumer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Consumer")
+            .field("username", &self.username)
+            .field("group_id", &self.group_id)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PartialEq for Consumer {
+    fn eq(&self, other: &Self) -> bool {
+        self.username == other.username
+    }
+}
+
 /// State that plugins hand to later phases of the same request.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct PluginCtx {
-    pub consumer: Option<String>,
+    /// Set by the auth plugin that identified the request.
+    pub consumer: Option<Arc<Consumer>>,
     /// Path and query sent upstream, when a plugin rewrites it.
     pub upstream_uri: Option<String>,
     pub upstream_host: Option<String>,
@@ -44,8 +115,16 @@ pub struct PluginCtx {
     pub set_headers: Vec<(String, String)>,
     pub add_headers: Vec<(String, String)>,
     pub remove_headers: Vec<String>,
+    /// Query arguments dropped before proxying (hide_credentials).
+    pub remove_query_args: Vec<String>,
     /// Headers added to the response sent downstream.
     pub response_headers: Vec<(String, String)>,
+}
+
+impl PluginCtx {
+    pub fn consumer_name(&self) -> Option<&str> {
+        self.consumer.as_deref().map(|c| c.username.as_str())
+    }
 }
 
 /// A response produced by a plugin instead of proxying.
@@ -62,8 +141,41 @@ impl Reply {
         Reply {
             status,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: serde_json::json!({ "message": message }).to_string(),
+            body: format!("{}\n", serde_json::json!({ "message": message })),
         }
+    }
+
+    /// JSON body `{"error_msg": ...}`, as APISIX answers its own errors.
+    pub fn error(status: u16, message: &str) -> Self {
+        Reply {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: format!("{}\n", serde_json::json!({ "error_msg": message })),
+        }
+    }
+
+    /// The page answered when a plugin rejects with a status only, shaped
+    /// like nginx's default error page (APISIX answers that page).
+    pub fn status_page(status: u16) -> Self {
+        let reason = http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("");
+        let line = format!("{status} {reason}");
+        Reply {
+            status,
+            headers: vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            body: format!(
+                "<html>\r\n<head><title>{line}</title></head>\r\n<body>\r\n\
+                 <center><h1>{line}</h1></center>\r\n<hr><center>fuseone-gw</center>\r\n\
+                 </body>\r\n</html>\r\n"
+            ),
+        }
+    }
+
+    pub fn with_header(mut self, name: &str, value: impl Into<String>) -> Self {
+        self.headers.push((name.to_string(), value.into()));
+        self
     }
 }
 
@@ -76,14 +188,66 @@ pub enum Outcome {
 /// Consumers indexed by credential, shared by the auth plugins.
 #[derive(Debug, Default)]
 pub struct Consumers {
-    /// key-auth key -> consumer username
-    pub by_api_key: HashMap<String, String>,
+    pub by_name: HashMap<String, Arc<Consumer>>,
+    /// key-auth key
+    pub by_api_key: HashMap<String, Arc<Consumer>>,
+    /// basic-auth username -> consumer and password
+    pub by_basic_user: HashMap<String, (Arc<Consumer>, String)>,
+    /// jwt-auth key -> consumer and verification settings
+    pub by_jwt_key: HashMap<String, (Arc<Consumer>, Arc<jwt_auth::Credential>)>,
+}
+
+impl Consumers {
+    /// Test and setup helper: a consumer without plugins.
+    pub fn add(&mut self, username: &str) -> Arc<Consumer> {
+        let c = Arc::new(Consumer::new(username));
+        self.by_name.insert(username.to_string(), c.clone());
+        c
+    }
 }
 
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &'static str;
     fn priority(&self) -> i32;
+    fn phase(&self) -> Phase {
+        Phase::Access
+    }
+    /// Auth plugins identify the consumer. They are never re-run from a
+    /// consumer's own plugin list.
+    fn is_auth(&self) -> bool {
+        false
+    }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome;
+}
+
+/// Auth plugins whose consumer configuration holds credentials rather than
+/// a plugin to run.
+pub const AUTH_PLUGINS: &[&str] = &[
+    "key-auth",
+    "basic-auth",
+    "jwt-auth",
+    "hmac-auth",
+    "ldap-auth",
+    "wolf-rbac",
+    "multi-auth",
+    "jwe-decrypt",
+];
+
+/// Adds a consumer's credential for `plugin` to the indexes.
+pub fn index_credential(
+    plugin: &str,
+    conf: &Value,
+    consumer: &Arc<Consumer>,
+    index: &mut Consumers,
+) -> Result<(), String> {
+    match plugin {
+        "key-auth" => key_auth::index(conf, consumer, index),
+        "basic-auth" => basic_auth::index(conf, consumer, index),
+        "jwt-auth" => jwt_auth::index(conf, consumer, index),
+        // Credentials of auth plugins this gateway does not run yet: routes
+        // that use those plugins already fail closed.
+        _ => Ok(()),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -111,11 +275,26 @@ pub const OBSERVABILITY_ONLY: &[&str] = &[
 pub fn build(name: &str, conf: &Value) -> Result<Option<Box<dyn Plugin>>, BuildError> {
     match name {
         "key-auth" => Ok(Some(Box::new(key_auth::KeyAuth::from_conf(conf)?))),
+        "basic-auth" => Ok(Some(Box::new(basic_auth::BasicAuth::from_conf(conf)?))),
+        "jwt-auth" => Ok(Some(Box::new(jwt_auth::JwtAuth::from_conf(conf)?))),
+        "consumer-restriction" => Ok(Some(Box::new(
+            consumer_restriction::ConsumerRestriction::from_conf(conf)?,
+        ))),
         "limit-count" => Ok(Some(Box::new(limit_count::LimitCount::from_conf(conf)?))),
         "proxy-rewrite" => Ok(Some(Box::new(proxy_rewrite::ProxyRewrite::from_conf(
             conf,
         )?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
+        #[cfg(test)]
+        "test-recorder" => Ok(Some(Box::new(testutil::Recorder::from_conf(
+            "test-recorder",
+            conf,
+        )))),
+        #[cfg(test)]
+        "test-recorder-b" => Ok(Some(Box::new(testutil::Recorder::from_conf(
+            "test-recorder-b",
+            conf,
+        )))),
         other => Err(BuildError::Unsupported(other.to_string())),
     }
 }
@@ -131,6 +310,62 @@ pub(crate) mod testutil {
         pub host: String,
         pub headers: HeaderMap,
         pub client_ip: String,
+        pub route_id: String,
+        pub service_id: Option<String>,
+    }
+
+    /// Test plugin: appends its tag to the `x-order` upstream header, and
+    /// answers 418 when `reject` is set.
+    pub struct Recorder {
+        name: &'static str,
+        tag: String,
+        priority: i32,
+        phase: Phase,
+        reject: bool,
+    }
+
+    impl Recorder {
+        pub fn from_conf(name: &'static str, conf: &Value) -> Self {
+            Recorder {
+                name,
+                tag: conf["tag"].as_str().unwrap_or("?").to_string(),
+                priority: conf["priority"].as_i64().unwrap_or(0) as i32,
+                phase: if conf["phase"] == "rewrite" {
+                    Phase::Rewrite
+                } else {
+                    Phase::Access
+                },
+                reject: conf["reject"].as_bool().unwrap_or(false),
+            }
+        }
+    }
+
+    impl Plugin for Recorder {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+        fn priority(&self) -> i32 {
+            self.priority
+        }
+        fn phase(&self) -> Phase {
+            self.phase
+        }
+        fn access(&self, _: &RequestInfo, ctx: &mut PluginCtx, _: &Consumers) -> Outcome {
+            ctx.add_headers.push(("x-order".into(), self.tag.clone()));
+            if self.reject {
+                return Outcome::Reply(Reply::message(418, &self.tag));
+            }
+            Outcome::Continue
+        }
+    }
+
+    /// Tags recorded by [`Recorder`] plugins, in execution order.
+    pub fn order(ctx: &PluginCtx) -> Vec<&str> {
+        ctx.add_headers
+            .iter()
+            .filter(|(k, _)| k == "x-order")
+            .map(|(_, v)| v.as_str())
+            .collect()
     }
 
     impl Req {
@@ -146,11 +381,18 @@ pub(crate) mod testutil {
                 host: "api.example.com".into(),
                 headers: HeaderMap::new(),
                 client_ip: "10.0.0.1".into(),
+                route_id: "r1".into(),
+                service_id: None,
             }
         }
 
         pub fn header(mut self, k: &'static str, v: &str) -> Self {
-            self.headers.insert(k, v.parse().unwrap());
+            self.headers.append(k, v.parse().unwrap());
+            self
+        }
+
+        pub fn method(mut self, m: &str) -> Self {
+            self.method = m.into();
             self
         }
 
@@ -167,6 +409,8 @@ pub(crate) mod testutil {
                 host: &self.host,
                 headers: &self.headers,
                 client_ip: &self.client_ip,
+                route_id: &self.route_id,
+                service_id: self.service_id.as_deref(),
             }
         }
     }
@@ -186,6 +430,35 @@ mod tests {
     #[test]
     fn observability_plugins_are_skipped() {
         assert!(build("prometheus", &json!({})).unwrap().is_none());
+    }
+
+    #[test]
+    fn replies_match_apisix_bodies() {
+        let r = Reply::message(401, "Missing API key in request");
+        assert_eq!(r.body, "{\"message\":\"Missing API key in request\"}\n");
+        assert_eq!(
+            Reply::error(404, "404 Route Not Found").body,
+            "{\"error_msg\":\"404 Route Not Found\"}\n"
+        );
+
+        let page = Reply::status_page(429);
+        assert_eq!(page.status, 429);
+        assert!(page.body.contains("<title>429 Too Many Requests</title>"));
+        assert!(page.body.contains("<h1>429 Too Many Requests</h1>"));
+        assert!(!page.body.contains("APISIX") && !page.body.contains("openresty"));
+        assert!(page
+            .headers
+            .contains(&("content-type".into(), "text/html; charset=utf-8".into())));
+    }
+
+    #[test]
+    fn cookie_lookup() {
+        let r = testutil::Req::get("/")
+            .header("cookie", "a=1; jwt=tok.en")
+            .header("cookie", "b=2");
+        assert_eq!(r.info().cookie("jwt"), Some("tok.en"));
+        assert_eq!(r.info().cookie("b"), Some("2"));
+        assert_eq!(r.info().cookie("zz"), None);
     }
 
     #[test]

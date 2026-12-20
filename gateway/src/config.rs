@@ -15,6 +15,19 @@ pub struct Snapshot {
     pub services: Vec<Service>,
     pub upstreams: Vec<Upstream>,
     pub consumers: Vec<Consumer>,
+    pub plugin_configs: Vec<PluginSet>,
+    pub global_rules: Vec<PluginSet>,
+    pub consumer_groups: Vec<PluginSet>,
+}
+
+/// A named set of plugins: plugin configs, global rules and consumer groups
+/// all share this shape.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PluginSet {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub plugins: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -35,6 +48,8 @@ pub struct Route {
     pub upstream_id: Option<String>,
     pub upstream: Option<Upstream>,
     pub plugins: Map<String, Value>,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub plugin_config_id: Option<String>,
     /// 1 enabled, 0 disabled (APISIX semantics). Defaults to enabled.
     pub status: Option<i64>,
 }
@@ -112,6 +127,16 @@ pub struct Timeout {
 pub struct Consumer {
     pub username: String,
     pub plugins: Map<String, Value>,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub group_id: Option<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Consumer {
+    /// APISIX sends the `custom_id` label upstream as X-Consumer-Custom-ID.
+    pub fn custom_id(&self) -> Option<&str> {
+        self.labels.get("custom_id").map(String::as_str)
+    }
 }
 
 impl Snapshot {
@@ -201,6 +226,30 @@ fn split_host_port(addr: &str) -> Result<(String, u16), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn parses_plugin_configs_global_rules_and_consumer_groups() {
+        let s = Snapshot::from_json(
+            &json!({
+                "routes": [{"id": "r", "uri": "/x", "plugin_config_id": 3}],
+                "plugin_configs": [{"id": 3, "plugins": {"cors": {}}}],
+                "global_rules": [{"id": "g", "plugins": {"ip-restriction": {"blacklist": ["1.2.3.4"]}}}],
+                "consumer_groups": [{"id": "gold", "plugins": {"limit-count": {"count": 9, "time_window": 60}}}],
+                "consumers": [{"username": "ann", "group_id": "gold",
+                               "labels": {"custom_id": "c-1"}, "plugins": {}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(s.routes[0].plugin_config_id.as_deref(), Some("3"));
+        assert_eq!(s.plugin_configs[0].id, "3");
+        assert!(s.plugin_configs[0].plugins.contains_key("cors"));
+        assert_eq!(s.global_rules[0].id, "g");
+        assert_eq!(s.consumer_groups[0].id, "gold");
+        let ann = &s.consumers[0];
+        assert_eq!(ann.group_id.as_deref(), Some("gold"));
+        assert_eq!(ann.custom_id(), Some("c-1"));
+    }
 
     #[test]
     fn parses_route_with_inline_upstream_node_map() {

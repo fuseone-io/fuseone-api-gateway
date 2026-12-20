@@ -48,17 +48,31 @@ impl Source {
                             .map_err(|e| format!("{resource}: {e}"))
                     }
                 };
-                let (routes, services, upstreams, consumers) = tokio::try_join!(
+                let (
+                    routes,
+                    services,
+                    upstreams,
+                    consumers,
+                    plugin_configs,
+                    global_rules,
+                    consumer_groups,
+                ) = tokio::try_join!(
                     get("routes"),
                     get("services"),
                     get("upstreams"),
-                    get("consumers")
+                    get("consumers"),
+                    get("plugin_configs"),
+                    get("global_rules"),
+                    get("consumer_groups")
                 )?;
                 Ok(Snapshot {
                     routes: parse_admin_list(&routes)?,
                     services: parse_admin_list(&services)?,
                     upstreams: parse_admin_list(&upstreams)?,
                     consumers: parse_admin_list(&consumers)?,
+                    plugin_configs: parse_admin_list(&plugin_configs)?,
+                    global_rules: parse_admin_list(&global_rules)?,
+                    consumer_groups: parse_admin_list(&consumer_groups)?,
                 })
             }
         }

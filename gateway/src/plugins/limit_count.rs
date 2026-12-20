@@ -134,7 +134,7 @@ impl Plugin for LimitCount {
         let key = match self.key {
             Key::RemoteAddr => req.client_ip,
             // APISIX falls back to the client address when the key is empty
-            Key::ConsumerName => ctx.consumer.as_deref().unwrap_or(req.client_ip),
+            Key::ConsumerName => ctx.consumer_name().unwrap_or(req.client_ip),
         };
         let (allowed, remaining, reset) = self.take(key, Instant::now());
         let headers = if self.show_headers {
@@ -152,11 +152,7 @@ impl Plugin for LimitCount {
         }
         let mut reply = match &self.rejected_msg {
             Some(msg) => Reply::message(self.rejected_code, msg),
-            None => Reply {
-                status: self.rejected_code,
-                headers: vec![],
-                body: String::new(),
-            },
+            None => Reply::status_page(self.rejected_code),
         };
         reply.headers.extend(headers);
         Outcome::Reply(reply)
@@ -245,13 +241,13 @@ mod tests {
         let p =
             LimitCount::from_conf(&json!({"count": 1, "time_window": 60, "key": "consumer_name"}))
                 .unwrap();
-        let c = Consumers::default();
+        let mut c = Consumers::default();
         let mut alice = PluginCtx {
-            consumer: Some("alice".into()),
+            consumer: Some(c.add("alice")),
             ..Default::default()
         };
         let mut bob = PluginCtx {
-            consumer: Some("bob".into()),
+            consumer: Some(c.add("bob")),
             ..Default::default()
         };
         assert_eq!(
