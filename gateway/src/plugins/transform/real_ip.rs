@@ -3,8 +3,8 @@
 //! upstream request. With `trusted_addresses`, only connections from those
 //! addresses may set it.
 
-use super::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use crate::ipmatch::IpMatcher;
+use crate::plugins::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use serde::Deserialize;
 use serde_json::Value;
 use std::net::IpAddr;
@@ -27,16 +27,21 @@ pub struct RealIp {
 }
 
 impl RealIp {
-    pub fn from_conf(conf: &Value) -> Result<Self, super::BuildError> {
+    pub fn from_conf(conf: &Value) -> Result<Self, crate::plugins::BuildError> {
         let c: Conf = parse(NAME, conf)?;
         if c.source.is_empty() {
-            return Err(super::invalid(NAME, "source must not be empty"));
+            return Err(crate::plugins::invalid(NAME, "source must not be empty"));
         }
         let trusted = match c.trusted_addresses {
             Some(list) if list.is_empty() => {
-                return Err(super::invalid(NAME, "trusted_addresses must not be empty"))
+                return Err(crate::plugins::invalid(
+                    NAME,
+                    "trusted_addresses must not be empty",
+                ))
             }
-            Some(list) => Some(IpMatcher::new(&list).map_err(|e| super::invalid(NAME, e))?),
+            Some(list) => {
+                Some(IpMatcher::new(&list).map_err(|e| crate::plugins::invalid(NAME, e))?)
+            }
             None => None,
         };
         Ok(RealIp {

@@ -6,7 +6,7 @@
 //! request through with the service's `upstream_headers`; any other status
 //! is sent back to the client with the service's body and `client_headers`.
 
-use super::{
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use crate::vars::Template;

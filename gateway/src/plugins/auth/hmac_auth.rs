@@ -2,7 +2,7 @@
 //! (`Authorization: Signature keyId=...,algorithm=...,headers=...,signature=...`).
 //! Compatible with the APISIX 3.21 plugin.
 
-use super::{
+use crate::plugins::{
     auth, invalid, parse, BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx,
     Reply, RequestInfo,
 };
@@ -372,7 +372,7 @@ impl Plugin for HmacAuth {
         self.body
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome {
-        self.check(req, ctx, consumers, super::csrf::now())
+        self.check(req, ctx, consumers, crate::plugins::csrf::now())
     }
 }
 

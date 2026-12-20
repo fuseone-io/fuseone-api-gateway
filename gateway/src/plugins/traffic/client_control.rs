@@ -1,7 +1,7 @@
 //! `client-control`: caps the request body size (nginx's
 //! client_max_body_size, per route).
 
-use super::{
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use serde::Deserialize;

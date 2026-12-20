@@ -2,7 +2,9 @@
 //! Requests over `rate` per second wait (up to `burst` of them) unless
 //! `nodelay`; beyond the burst they are rejected.
 
-use super::{parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo};
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use crate::vars::Template;
 use serde::Deserialize;
 use serde_json::Value;
@@ -54,7 +56,10 @@ impl LimitKey {
         match key_type {
             "var" => Ok(LimitKey::Var(key.to_string())),
             "var_combination" => Ok(LimitKey::Combination(Template::parse(key))),
-            other => Err(super::invalid(plugin, format!("unknown key_type {other}"))),
+            other => Err(crate::plugins::invalid(
+                plugin,
+                format!("unknown key_type {other}"),
+            )),
         }
     }
 
@@ -116,7 +121,10 @@ impl LimitReq {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: Conf = parse(NAME, conf)?;
         if c.rate <= 0.0 || c.burst < 0.0 {
-            return Err(super::invalid(NAME, "rate must be > 0 and burst >= 0"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "rate must be > 0 and burst >= 0",
+            ));
         }
         if c.policy != "local" {
             return Err(BuildError::Unsupported(format!(
@@ -125,7 +133,10 @@ impl LimitReq {
             )));
         }
         if !(200..=599).contains(&c.rejected_code) {
-            return Err(super::invalid(NAME, "rejected_code must be 200 to 599"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "rejected_code must be 200 to 599",
+            ));
         }
         Ok(LimitReq {
             rate: c.rate * 1000.0,
@@ -138,9 +149,9 @@ impl LimitReq {
         })
     }
 
-    /// Uses the buckets stored under `key` (see [`super::state`]).
+    /// Uses the buckets stored under `key` (see [`crate::plugins::state`]).
     pub fn shared(mut self, key: &str) -> Self {
-        self.buckets = super::state::shared(key, new_buckets);
+        self.buckets = crate::plugins::state::shared(key, new_buckets);
         self
     }
 

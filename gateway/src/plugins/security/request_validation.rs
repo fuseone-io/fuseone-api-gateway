@@ -1,10 +1,10 @@
 //! `request-validation`: checks request headers and body against JSON
 //! schemas, answering with the validator's message as APISIX does.
 
-use super::{
+use crate::jsonschema::Validator;
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
 };
-use crate::jsonschema::Validator;
 use log::warn;
 use serde::Deserialize;
 use serde_json::{Map, Value};

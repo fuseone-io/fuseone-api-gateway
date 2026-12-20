@@ -4,7 +4,7 @@
 //! As in APISIX, the state is keyed by host and URI only, so it is shared by
 //! every route (and configuration) that uses the plugin for them.
 
-use super::{
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use crate::vars::Template;
@@ -105,7 +105,7 @@ impl Breakers {
     }
 
     fn shard(&self, key: &str) -> std::sync::MutexGuard<'_, HashMap<String, Entry>> {
-        self.shards[super::limit_req::shard_of(key, SHARDS)]
+        self.shards[crate::plugins::limit_req::shard_of(key, SHARDS)]
             .lock()
             .unwrap_or_else(|p| p.into_inner())
     }
@@ -195,7 +195,7 @@ impl ApiBreaker {
             failures: c.unhealthy.failures,
             healthy: c.healthy.http_statuses,
             successes: c.healthy.successes,
-            state: super::state::shared(NAME, Breakers::new),
+            state: crate::plugins::state::shared(NAME, Breakers::new),
         })
     }
 
@@ -286,7 +286,7 @@ mod tests {
         ApiBreaker::from_conf(&conf).unwrap()
     }
 
-    fn status(r: &Option<super::super::Reply>) -> Option<u16> {
+    fn status(r: &Option<crate::plugins::Reply>) -> Option<u16> {
         r.as_ref().map(|r| r.status)
     }
 

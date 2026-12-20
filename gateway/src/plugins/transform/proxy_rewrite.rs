@@ -3,7 +3,7 @@
 //! `regex_uri`, `host`, `method`, `headers` with `set`/`add`/`remove`, or the
 //! legacy flat header map).
 
-use super::{BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::plugins::{BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use regex::Regex;
 use serde_json::Value;
 
@@ -106,7 +106,7 @@ impl Plugin for ProxyRewrite {
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _consumers: &Consumers) -> Outcome {
         let new_path = match (&self.uri, &self.regex_uri) {
             (Some(uri), _) => Some(uri.clone()),
-            (None, Some((re, rep))) => super::ngx_sub(re, req.path, rep),
+            (None, Some((re, rep))) => crate::plugins::ngx_sub(re, req.path, rep),
             _ => None,
         };
         if let Some(path) = new_path {

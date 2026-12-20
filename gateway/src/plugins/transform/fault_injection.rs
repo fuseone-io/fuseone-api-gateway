@@ -1,8 +1,10 @@
 //! `fault-injection`: delays and/or aborts a share of requests, optionally
 //! only those matching `vars` expressions.
 
-use super::{parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo};
 use crate::expr::Expr;
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use crate::vars::Template;
 use rand::Rng;
 use serde::Deserialize;
@@ -57,15 +59,15 @@ pub struct FaultInjection {
 
 fn when(percentage: Option<u8>, vars: Option<Vec<Value>>) -> Result<When, BuildError> {
     if percentage.is_some_and(|p| p > 100) {
-        return Err(super::invalid(NAME, "percentage must be 0 to 100"));
+        return Err(crate::plugins::invalid(NAME, "percentage must be 0 to 100"));
     }
     if vars.as_ref().is_some_and(|v| v.len() > 20) {
-        return Err(super::invalid(NAME, "at most 20 vars expressions"));
+        return Err(crate::plugins::invalid(NAME, "at most 20 vars expressions"));
     }
     let vars = vars
         .map(|list| {
             list.iter()
-                .map(|e| Expr::compile(e).map_err(|err| super::invalid(NAME, err)))
+                .map(|e| Expr::compile(e).map_err(|err| crate::plugins::invalid(NAME, err)))
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?;
@@ -76,12 +78,15 @@ impl FaultInjection {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: Conf = parse(NAME, conf)?;
         if c.abort.is_none() && c.delay.is_none() {
-            return Err(super::invalid(NAME, "set abort or delay"));
+            return Err(crate::plugins::invalid(NAME, "set abort or delay"));
         }
         let abort = match c.abort {
             Some(a) => {
                 if a.http_status < 200 {
-                    return Err(super::invalid(NAME, "http_status must be 200 or more"));
+                    return Err(crate::plugins::invalid(
+                        NAME,
+                        "http_status must be 200 or more",
+                    ));
                 }
                 let mut headers = Vec::new();
                 for (k, v) in a.headers.unwrap_or_default() {
@@ -89,7 +94,7 @@ impl FaultInjection {
                         Value::String(s) => s,
                         Value::Number(n) => n.to_string(),
                         _ => {
-                            return Err(super::invalid(
+                            return Err(crate::plugins::invalid(
                                 NAME,
                                 format!("header {k} must be a string or number"),
                             ))
@@ -108,7 +113,7 @@ impl FaultInjection {
         };
         let delay = match c.delay {
             Some(d) if d.duration < 0.0 => {
-                return Err(super::invalid(NAME, "duration must be >= 0"))
+                return Err(crate::plugins::invalid(NAME, "duration must be >= 0"))
             }
             Some(d) => Some((
                 Duration::from_secs_f64(d.duration),

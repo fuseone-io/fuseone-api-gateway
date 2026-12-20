@@ -1,7 +1,7 @@
 //! `request-id`: gives every request an ID header (kept when the client
 //! sent one), passed upstream and, by default, returned in the response.
 
-use super::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::plugins::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use rand::Rng;
 use serde::Deserialize;
 use serde_json::Value;
@@ -61,7 +61,7 @@ pub struct RequestId {
 }
 
 impl RequestId {
-    pub fn from_conf(conf: &Value) -> Result<Self, super::BuildError> {
+    pub fn from_conf(conf: &Value) -> Result<Self, crate::plugins::BuildError> {
         let c: Conf = parse(NAME, conf)?;
         let algorithm = match c.algorithm.as_str() {
             "uuid" => Algorithm::Uuid,
@@ -74,7 +74,7 @@ impl RequestId {
                     char_set: default_chars(),
                 });
                 if r.length < 6 || r.char_set.len() < 6 {
-                    return Err(super::invalid(
+                    return Err(crate::plugins::invalid(
                         NAME,
                         "range_id needs length and char_set of 6 or more",
                     ));
@@ -84,7 +84,12 @@ impl RequestId {
                     chars: r.char_set.into_bytes(),
                 }
             }
-            other => return Err(super::invalid(NAME, format!("unknown algorithm {other}"))),
+            other => {
+                return Err(crate::plugins::invalid(
+                    NAME,
+                    format!("unknown algorithm {other}"),
+                ))
+            }
         };
         Ok(RequestId {
             header: c.header_name,

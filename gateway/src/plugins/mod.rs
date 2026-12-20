@@ -2,32 +2,21 @@
 //! its APISIX-compatible JSON configuration, so the request path does no
 //! parsing. Plugins run in descending priority, as in APISIX.
 
-pub mod api_breaker;
 pub mod auth;
-pub mod basic_auth;
-pub mod client_control;
-pub mod consumer_restriction;
-pub mod cors;
-pub mod csrf;
-pub mod fault_injection;
-pub mod forward_auth;
-pub mod gzip;
-pub mod hmac_auth;
-pub mod jwt_auth;
-pub mod key_auth;
-pub mod limit_conn;
-pub mod limit_count;
-pub mod limit_req;
-pub mod mocking;
-pub mod proxy_rewrite;
-pub mod real_ip;
-pub mod redirect;
-pub mod request_id;
-pub mod request_validation;
-pub mod response_rewrite;
-pub mod restrictions;
-pub mod state;
-pub mod traffic_split;
+pub mod security;
+pub mod traffic;
+pub mod transform;
+
+// Plugins live in a folder per category; the registry below addresses them
+// by name only.
+pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth};
+pub use security::{consumer_restriction, cors, csrf, request_validation, restrictions};
+pub use traffic::{
+    api_breaker, client_control, limit_conn, limit_count, limit_req, state, traffic_split,
+};
+pub use transform::{
+    fault_injection, gzip, mocking, proxy_rewrite, real_ip, redirect, request_id, response_rewrite,
+};
 
 use http::HeaderMap;
 pub use pingora::http::ResponseHeader;

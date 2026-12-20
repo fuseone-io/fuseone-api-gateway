@@ -4,7 +4,9 @@
 //! `allow_origins_by_metadata` needs plugin metadata, which this gateway does
 //! not load yet: routes using it fail closed.
 
-use super::{parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo};
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -69,7 +71,10 @@ fn origins_list(plugin: &str, field: &str, v: &str) -> Result<Origins, BuildErro
         Regex::new(r"^(\*|\*\*|null|\w+://[^,]+(,\w+://[^,]+)*)$").expect("valid regex")
     });
     if !pattern.is_match(v) {
-        return Err(super::invalid(plugin, format!("invalid {field}: {v}")));
+        return Err(crate::plugins::invalid(
+            plugin,
+            format!("invalid {field}: {v}"),
+        ));
     }
     Ok(if v.contains(',') {
         Origins::List(v.split(',').map(str::to_string).collect())
@@ -80,9 +85,12 @@ fn origins_list(plugin: &str, field: &str, v: &str) -> Result<Origins, BuildErro
 
 fn origins_regex(rules: &[String]) -> Result<Origins, BuildError> {
     for r in rules {
-        super::regex(NAME, r)?;
+        crate::plugins::regex(NAME, r)?;
     }
-    Ok(Origins::Regex(super::regex(NAME, &rules.join("|"))?))
+    Ok(Origins::Regex(crate::plugins::regex(
+        NAME,
+        &rules.join("|"),
+    )?))
 }
 
 impl Cors {
@@ -100,14 +108,14 @@ impl Cors {
                 .chain(c.timing_allow_origins.as_ref())
                 .any(|v| v == "*")
         {
-            return Err(super::invalid(
+            return Err(crate::plugins::invalid(
                 NAME,
                 "you can not set '*' for other option when 'allow_credential' is true",
             ));
         }
         let origins = match &c.allow_origins_by_regex {
             Some(rules) if rules.is_empty() => {
-                return Err(super::invalid(
+                return Err(crate::plugins::invalid(
                     NAME,
                     "allow_origins_by_regex must not be empty",
                 ))

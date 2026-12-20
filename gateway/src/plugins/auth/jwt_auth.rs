@@ -2,8 +2,10 @@
 //! claim names the consumer, whose credential holds the secret or public key.
 //! Compatible with the APISIX 3.21 plugin.
 
-use super::auth;
-use super::{BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::plugins::auth;
+use crate::plugins::{
+    BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo,
+};
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;
@@ -341,8 +343,8 @@ mod tests {
     use jsonwebtoken::{encode, EncodingKey, Header};
     use serde_json::json;
 
-    const RSA_PRIVATE: &str = include_str!("../../tests/fixtures/jwt-rs256-test.key");
-    const RSA_PUBLIC: &str = include_str!("../../tests/fixtures/jwt-rs256-test.pub");
+    const RSA_PRIVATE: &str = include_str!("../../../tests/fixtures/jwt-rs256-test.key");
+    const RSA_PUBLIC: &str = include_str!("../../../tests/fixtures/jwt-rs256-test.pub");
 
     fn now() -> i64 {
         SystemTime::now()

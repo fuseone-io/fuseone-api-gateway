@@ -2,11 +2,11 @@
 //! unsafe methods must echo it in a header. Tokens are compatible with
 //! APISIX's, both ways.
 
-use super::{
+use crate::lua::lua_number;
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
     ResponseHeader,
 };
-use crate::lua::lua_number;
 use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
 use base64::engine::DecodePaddingMode;
 use base64::Engine;

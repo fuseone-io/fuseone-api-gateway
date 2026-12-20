@@ -2,8 +2,10 @@
 //! `${request_uri}`...), to `regex_uri` applied to the path, or from HTTP to
 //! HTTPS.
 
-use super::{parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo};
 use crate::ipmatch::IpMatcher;
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -140,29 +142,34 @@ impl Redirect {
             c.http_to_https.is_some(),
         ];
         if set.iter().filter(|s| **s).count() != 1 {
-            return Err(super::invalid(
+            return Err(crate::plugins::invalid(
                 NAME,
                 "set exactly one of uri, regex_uri and http_to_https",
             ));
         }
         if c.ret_code < 200 {
-            return Err(super::invalid(NAME, "ret_code must be 200 or more"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "ret_code must be 200 or more",
+            ));
         }
         let http_to_https = c.http_to_https.unwrap_or(false);
         if http_to_https && c.append_query_string {
-            return Err(super::invalid(
+            return Err(crate::plugins::invalid(
                 NAME,
                 "only one of `http_to_https` and `append_query_string` can be configured.",
             ));
         }
         let target = match (c.uri, c.regex_uri) {
-            (Some(u), _) if u.len() < 2 => return Err(super::invalid(NAME, "uri is too short")),
+            (Some(u), _) if u.len() < 2 => {
+                return Err(crate::plugins::invalid(NAME, "uri is too short"))
+            }
             (Some(u), _) => Target::Uri(parse_uri_template(&u)),
             (None, Some(r)) if r.len() == 2 => {
-                Target::Regex(super::regex(NAME, &r[0])?, r[1].clone())
+                Target::Regex(crate::plugins::regex(NAME, &r[0])?, r[1].clone())
             }
             (None, Some(_)) => {
-                return Err(super::invalid(
+                return Err(crate::plugins::invalid(
                     NAME,
                     "regex_uri must be [pattern, replacement]",
                 ))
@@ -220,7 +227,7 @@ impl Plugin for Redirect {
         } else {
             match &self.target {
                 Target::Uri(segs) => expand(segs, req, ctx),
-                Target::Regex(re, rep) => match super::ngx_sub(re, req.path, rep) {
+                Target::Regex(re, rep) => match crate::plugins::ngx_sub(re, req.path, rep) {
                     Some(uri) => uri,
                     None => return Outcome::Continue,
                 },

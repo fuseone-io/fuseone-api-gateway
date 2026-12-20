@@ -1,12 +1,12 @@
 //! `traffic-split`: sends a weighted share of the requests matching a rule
 //! to other upstreams (canary, blue-green, A/B).
 
-use super::{
+use crate::expr::Expr;
+use crate::lb::Balancer;
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
     Upstreams,
 };
-use crate::expr::Expr;
-use crate::lb::Balancer;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};

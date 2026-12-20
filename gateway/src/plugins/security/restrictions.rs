@@ -2,8 +2,10 @@
 //! (User-Agent regexes), `referer-restriction` (Referer host) and
 //! `uri-blocker` (request URI regexes).
 
-use super::{parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo};
 use crate::ipmatch::IpMatcher;
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,7 +20,7 @@ fn one_of<T>(
     match (allow, deny) {
         (Some(a), None) => Ok((a, true)),
         (None, Some(d)) => Ok((d, false)),
-        _ => Err(super::invalid(
+        _ => Err(crate::plugins::invalid(
             plugin,
             format!("set exactly one of {} and {}", names.0, names.1),
         )),
@@ -27,7 +29,7 @@ fn one_of<T>(
 
 fn non_empty<T>(plugin: &str, list: &Option<Vec<T>>) -> Result<(), BuildError> {
     if list.as_ref().is_some_and(Vec::is_empty) {
-        return Err(super::invalid(plugin, "lists must not be empty"));
+        return Err(crate::plugins::invalid(plugin, "lists must not be empty"));
     }
     Ok(())
 }
@@ -59,16 +61,22 @@ impl IpRestriction {
         let (list, allow) = one_of(NAME, c.whitelist, c.blacklist, ("whitelist", "blacklist"))?;
         let code = c.response_code.unwrap_or(403);
         if !(403..=404).contains(&code) {
-            return Err(super::invalid(NAME, "response_code must be 403 or 404"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "response_code must be 403 or 404",
+            ));
         }
         let message = c
             .message
             .unwrap_or_else(|| "Your IP address is not allowed".into());
         if message.is_empty() || message.len() > 1024 {
-            return Err(super::invalid(NAME, "message must be 1 to 1024 characters"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "message must be 1 to 1024 characters",
+            ));
         }
         Ok(IpRestriction {
-            matcher: IpMatcher::new(&list).map_err(|e| super::invalid(NAME, e))?,
+            matcher: IpMatcher::new(&list).map_err(|e| crate::plugins::invalid(NAME, e))?,
             allow,
             message,
             code,
@@ -119,7 +127,7 @@ impl UaRestriction {
         let (list, allow) = one_of(NAME, c.allowlist, c.denylist, ("allowlist", "denylist"))?;
         let rules = list
             .iter()
-            .map(|r| super::regex(NAME, r))
+            .map(|r| crate::plugins::regex(NAME, r))
             .collect::<Result<_, _>>()?;
         Ok(UaRestriction {
             rules,
@@ -266,10 +274,13 @@ impl UriBlocker {
         let c: UriConf = parse(NAME, conf)?;
         let code = c.rejected_code.unwrap_or(403);
         if code < 200 {
-            return Err(super::invalid(NAME, "rejected_code must be 200 or more"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "rejected_code must be 200 or more",
+            ));
         }
         for r in &c.block_rules {
-            super::regex(NAME, r)?;
+            crate::plugins::regex(NAME, r)?;
         }
         let joined = c.block_rules.join("|");
         let pattern = if c.case_insensitive {
@@ -278,7 +289,7 @@ impl UriBlocker {
             joined
         };
         Ok(UriBlocker {
-            rules: super::regex(NAME, &pattern)?,
+            rules: crate::plugins::regex(NAME, &pattern)?,
             code,
             message: c.rejected_msg,
         })

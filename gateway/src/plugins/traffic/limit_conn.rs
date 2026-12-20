@@ -3,8 +3,10 @@
 //! `default_conn_delay` per `conn` already running; the rest are rejected.
 //! A request's count is released when the request ends.
 
-use super::limit_req::{shard_of, LimitKey};
-use super::{parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo};
+use crate::plugins::limit_req::{shard_of, LimitKey};
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use crate::vars::Template;
 use serde::Deserialize;
 use serde_json::Value;
@@ -63,12 +65,12 @@ impl Amount {
             Value::String(s) => Ok(Amount::Template(Template::parse(s))),
             Value::Number(n) => match n.as_i64() {
                 Some(n) if n > 0 || (allow_zero && n == 0) => Ok(Amount::Fixed(n)),
-                _ => Err(super::invalid(
+                _ => Err(crate::plugins::invalid(
                     NAME,
                     format!("conn and burst must be integers > 0 (burst >= 0), got {n}"),
                 )),
             },
-            other => Err(super::invalid(
+            other => Err(crate::plugins::invalid(
                 NAME,
                 format!("conn and burst must be integers or strings, got {other}"),
             )),
@@ -150,10 +152,16 @@ impl LimitConn {
             )));
         }
         if c.default_conn_delay <= 0.0 {
-            return Err(super::invalid(NAME, "default_conn_delay must be > 0"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "default_conn_delay must be > 0",
+            ));
         }
         if !(200..=599).contains(&c.rejected_code) {
-            return Err(super::invalid(NAME, "rejected_code must be 200 to 599"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "rejected_code must be 200 to 599",
+            ));
         }
         let single = (c.conn.as_ref(), c.burst.as_ref(), c.key.as_ref());
         let (rules, is_single) = match (single, c.rules) {
@@ -179,7 +187,7 @@ impl LimitConn {
                 false,
             ),
             _ => {
-                return Err(super::invalid(
+                return Err(crate::plugins::invalid(
                     NAME,
                     "set either conn, burst and key, or rules",
                 ))
@@ -196,9 +204,9 @@ impl LimitConn {
         })
     }
 
-    /// Uses the counts stored under `key` (see [`super::state`]).
+    /// Uses the counts stored under `key` (see [`crate::plugins::state`]).
     pub fn shared(mut self, key: &str) -> Self {
-        self.counts = super::state::shared(key, new_counts);
+        self.counts = crate::plugins::state::shared(key, new_counts);
         self
     }
 

@@ -1,8 +1,10 @@
 //! `basic-auth`: HTTP Basic authentication against consumer credentials.
 //! Compatible with the APISIX 3.21 plugin.
 
-use super::auth;
-use super::{BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::plugins::auth;
+use crate::plugins::{
+    BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo,
+};
 use base64::alphabet;
 use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 use base64::Engine;

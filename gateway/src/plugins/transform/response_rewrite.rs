@@ -1,10 +1,10 @@
 //! `response-rewrite`: changes the status, headers and body of responses,
 //! proxied or answered by a plugin, optionally only those matching `vars`.
 
-use super::{
+use crate::expr::Expr;
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
-use crate::expr::Expr;
 use crate::vars::Template;
 use base64::Engine;
 use log::warn;

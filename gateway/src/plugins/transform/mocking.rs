@@ -2,7 +2,9 @@
 //! `response_example` may reference variables (`$arg_id`); `response_schema`
 //! generates random JSON (XML generation is not supported yet).
 
-use super::{parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo};
+use crate::plugins::{
+    parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
+};
 use crate::vars::Template;
 use rand::Rng;
 use serde::Deserialize;
@@ -63,11 +65,14 @@ impl Mocking {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: Conf = parse(NAME, conf)?;
         if c.response_status < 100 {
-            return Err(super::invalid(NAME, "response_status must be 100 or more"));
+            return Err(crate::plugins::invalid(
+                NAME,
+                "response_status must be 100 or more",
+            ));
         }
         let media = c.content_type.split(';').next().unwrap_or_default();
         if !SUPPORTED.contains(&media) {
-            return Err(super::invalid(NAME, "unsupported content type!"));
+            return Err(crate::plugins::invalid(NAME, "unsupported content type!"));
         }
         let body = match (c.response_example, c.response_schema) {
             (Some(e), _) => Body::Example(Template::parse(&e)),
@@ -78,7 +83,7 @@ impl Mocking {
             }
             (None, Some(s)) => Body::Schema(s),
             (None, None) => {
-                return Err(super::invalid(
+                return Err(crate::plugins::invalid(
                     NAME,
                     "set response_example or response_schema",
                 ))
@@ -87,13 +92,16 @@ impl Mocking {
         let mut headers = Vec::new();
         for (k, v) in c.response_headers.unwrap_or_default() {
             if k.contains(':') {
-                return Err(super::invalid(NAME, format!("invalid header name {k}")));
+                return Err(crate::plugins::invalid(
+                    NAME,
+                    format!("invalid header name {k}"),
+                ));
             }
             let v = match v {
                 Value::String(s) => s,
                 Value::Number(n) => n.to_string(),
                 _ => {
-                    return Err(super::invalid(
+                    return Err(crate::plugins::invalid(
                         NAME,
                         format!("header {k} must be a string or number"),
                     ))

@@ -1,8 +1,10 @@
 //! `key-auth`: authenticates a consumer by API key, from a header or a query
 //! parameter. Compatible with the APISIX 3.21 plugin.
 
-use super::auth;
-use super::{BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::plugins::auth;
+use crate::plugins::{
+    BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;

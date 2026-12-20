@@ -1,7 +1,7 @@
 //! `gzip`: turns on response compression for the content types listed, as
 //! APISIX's gzip plugin does (the compression itself: [`crate::gzip`]).
 
-use super::{
+use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
 use serde::Deserialize;

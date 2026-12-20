@@ -1,7 +1,7 @@
 //! `limit-count`: fixed-window request counting per key (local policy).
 //! Compatible with the APISIX plugin configuration for `policy: local`.
 
-use super::{BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo};
+use crate::plugins::{BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -109,9 +109,9 @@ impl LimitCount {
         })
     }
 
-    /// Uses the counters stored under `key` (see [`super::state`]).
+    /// Uses the counters stored under `key` (see [`crate::plugins::state`]).
     pub fn shared(mut self, key: &str) -> Self {
-        self.windows = super::state::shared(key, new_windows);
+        self.windows = crate::plugins::state::shared(key, new_windows);
         self
     }
 
