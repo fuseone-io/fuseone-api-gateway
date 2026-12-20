@@ -197,6 +197,14 @@ pub struct PluginCtx {
     /// Content encoding of the kept response body (before the gateway's
     /// own compression).
     pub captured_response_encoding: Option<String>,
+    /// Plugin metadata by plugin name (set by the pipeline).
+    pub plugin_metadata: Arc<HashMap<String, Value>>,
+    /// The matched route's labels (set by the pipeline).
+    pub route_meta: Option<Arc<crate::engine::RouteMeta>>,
+    /// Phase and plugin times, when fuseone-timing runs for the request.
+    pub timing: Option<Box<observability::fuseone_timing::Timing>>,
+    /// The request's span, once opentelemetry started it.
+    pub span: Option<Box<observability::opentelemetry::ActiveSpan>>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -517,8 +525,7 @@ pub enum BuildError {
 
 /// Plugins that only observe traffic. A route that lists them is served
 /// without them, because skipping them cannot weaken its security.
-pub const OBSERVABILITY_ONLY: &[&str] =
-    &["prometheus", "opentelemetry", "fuseone-timing", "zipkin"];
+pub const OBSERVABILITY_ONLY: &[&str] = &["prometheus", "zipkin"];
 
 /// Upstreams by id, for plugins that send requests to other upstreams.
 pub type Upstreams<'a> = HashMap<&'a str, &'a crate::config::Upstream>;
@@ -615,6 +622,12 @@ pub fn build(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
+        "fuseone-timing" => Ok(Some(Box::new(
+            observability::fuseone_timing::FuseOneTiming::from_conf(conf)?,
+        ))),
+        "opentelemetry" => Ok(Some(Box::new(
+            observability::opentelemetry::OpenTelemetry::from_conf(conf)?,
+        ))),
         "api-composition" => Ok(Some(Box::new(
             integration::api_composition::ApiComposition::from_conf(conf)?,
         ))),

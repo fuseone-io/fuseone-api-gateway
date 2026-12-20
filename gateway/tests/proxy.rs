@@ -1666,3 +1666,43 @@ fn api_composition_answers_from_the_steps() {
     assert_eq!(body["then"]["path"], "/then/first/7");
     assert_eq!(body["c"], json!({"none": true}));
 }
+
+#[test]
+fn opentelemetry_traces_requests_with_fuseone_timing() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    let (collector, seen) = start_recorder();
+    // printable trace id bytes: the recorder keeps text
+    let trace_id = "41424344454647484950515253545556";
+    let gw = start_gateway(json!({
+        "routes": [{"id": "ot", "name": "traced", "uri": "/ot/*", "upstream": up,
+            "plugins": {"opentelemetry": {"sampler": {"name": "always_on"}}}}],
+        "global_rules": [{"id": "g", "plugins": {"fuseone-timing": {}}}],
+        "plugin_metadata": [{"id": "opentelemetry", "trace_id_source": "x-request-id",
+            "collector": {"address": format!("127.0.0.1:{collector}")},
+            "batch_span_processor": {"inactive_timeout": 0.05}}]
+    }));
+    let r = client()
+        .get(format!("{}/ot/a", gw.base))
+        .header("x-request-id", trace_id)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    let parent = echoed["headers"]["traceparent"].as_str().unwrap();
+    assert!(
+        parent.starts_with(&format!("00-{trace_id}-")) && parent.ends_with("-01"),
+        "{parent}"
+    );
+    let export = &wait_for(&seen, 1)[0];
+    assert!(export.starts_with("POST /v1/traces "), "{export}");
+    for s in [
+        "ABCDEFGHIPQRSTUV",
+        "GET /ot/*",
+        "traced",
+        "fuseone.rewrite_ms",
+        "http.status_code",
+    ] {
+        assert!(export.contains(s), "{s} in {export}");
+    }
+}

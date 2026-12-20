@@ -34,6 +34,17 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
         "service_id" => req.service_id.map(b),
         "consumer_name" => ctx.consumer_name().map(b),
         "consumer_group_id" => ctx.consumer.as_deref()?.group_id.as_deref().map(b),
+        // declared by APISIX's nginx.conf, set by opentelemetry's set_ngx_var
+        "opentelemetry_context_traceparent"
+        | "opentelemetry_trace_id"
+        | "opentelemetry_span_id" => {
+            let span = ctx.span.as_deref().filter(|s| s.set_ngx_var);
+            Some(Cow::Owned(span.map_or_else(String::new, |s| match name {
+                "opentelemetry_trace_id" => s.trace_id.clone(),
+                "opentelemetry_span_id" => s.span_id.clone(),
+                _ => s.traceparent(),
+            })))
+        }
         _ => None,
     }
 }

@@ -130,6 +130,7 @@ def setup(base):
     routes.update(masking_routes())
     routes.update(callout_routes())
     routes.update(composition_routes())
+    routes.update(otel_routes(base))
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
@@ -628,6 +629,118 @@ def composition_routes():
             {"id": "ok", "uri": CALLOUT + "/one"},
             {"id": "x", "uri": "http://10.1.2.3/x", "on_error": "abort"}]}),
     }
+
+
+OTEL_METADATA = {
+    "collector": {"address": "logsink:80", "request_headers": {"X-Bench": "otel"}},
+    "resource": {"service.name": "bench", "env": "conf", "n": 1, "on": True},
+    "batch_span_processor": {"inactive_timeout": 0.2, "batch_timeout": 0.4},
+    "trace_id_source": "x-request-id", "set_ngx_var": True,
+}
+
+
+def otel_routes(base):
+    admin(base, "plugin_metadata/opentelemetry", OTEL_METADATA)
+    admin(base, "services/conf-ot-svc", {"name": "otsvc"})
+    on = {"sampler": {"name": "always_on"}}
+    r = lambda path, plugins, **kw: {"uri": f"/conf/w2/ot/{path}", "upstream": ECHO_SINK,
+                                     "plugins": plugins, **kw}
+    return {
+        "w2-ot-on": r("on/*", {"fuseone-timing": {}, "proxy-rewrite": {"headers": {"set": {"x-rw": "1"}}},
+            "opentelemetry": {**on,
+                "additional_attributes": ["route_id", "upstream_status", "upstream_addr", "nope",
+                                          "http_x_tenant", "upstream_response_time"],
+                "additional_header_prefix_attributes": ["x-t*", "X_Other", "missing", "X-*"]}},
+            name="ot-on"),
+        "w2-ot-off": r("off", {"opentelemetry": {}}),
+        "w2-ot-parent": r("parent", {"opentelemetry": {"sampler": {"name": "parent_base"}}}),
+        "w2-ot-ratio": r("ratio", {"opentelemetry": {"sampler": {"name": "trace_id_ratio",
+                                                                  "options": {"fraction": 0.5}}}}),
+        "w2-ot-svc": r("svc", {"opentelemetry": on}, service_id="conf-ot-svc"),
+        "w2-ot-key": r("key", {"key-auth": {}, "opentelemetry": on}),
+        "w2-ot-fault": r("fault", {"opentelemetry": on, "fault-injection": {"abort": {
+            "http_status": 503, "body": "down"}}}),
+        "w2-ot-down": {"uri": "/conf/w2/ot/down", "upstream": {"type": "roundrobin",
+            "nodes": {"logsink:1": 1}}, "plugins": {"opentelemetry": on}},
+    }
+
+
+def otel_crosscheck(args):
+    """The spans each gateway exports, and the trace context its upstream
+    gets, for the same requests (trace ids differ per gateway)."""
+    import secrets
+    span_id = "b7ad6b7169203331"
+    # (name, path, headers(tid), sampled): tid is the trace id to expect
+    cases = [
+        ("sampled", "on/a?q=1", lambda t: {"X-Request-Id": t.upper(), "X-Tenant": "acme",
+                                           "X-Other": "o", "User-Agent": "bench"}, True),
+        ("remote parent", "on/b", lambda t: {"traceparent": f"00-{t}-{span_id}-00",
+                                             "tracestate": "a=1, b=2", "User-Agent": "bench"}, True),
+        ("bad tracestate", "on/b", lambda t: {"traceparent": f"00-{t}-{span_id}-01",
+                                              "tracestate": "A=1", "User-Agent": "bench"}, True),
+        ("always off", "off", lambda t: {"X-Request-Id": t}, False),
+        ("parent sampled", "parent", lambda t: {"traceparent": f"00-{t}-{span_id}-01"}, True),
+        ("parent not sampled", "parent", lambda t: {"traceparent": f"00-{t}-{span_id}-00"}, False),
+        ("no parent", "parent", lambda t: {"X-Request-Id": t}, False),
+        ("ratio low", "ratio", lambda t: {"X-Request-Id": "00000001" + t[8:]}, True),
+        ("ratio high", "ratio", lambda t: {"X-Request-Id": "ffffffff" + t[8:]}, False),
+        ("service", "svc", lambda t: {"X-Request-Id": t}, True),
+        ("plugin reply", "key", lambda t: {"X-Request-Id": t}, True),
+        ("plugin 5xx", "fault", lambda t: {"X-Request-Id": t}, True),
+        ("upstream down", "down", lambda t: {"X-Request-Id": t}, True),
+    ]
+    checks = []
+    for name, path, headers, sampled in cases:
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            tid = secrets.token_hex(16)
+            h = headers(tid)
+            tid = h.get("X-Request-Id", tid).lower()
+            offset = os.path.getsize(LOG_FILE)
+            status, _, body = http("GET", f"{base}/conf/w2/ot/{path}", h)
+            span = None
+            for _ in range(20 if sampled else 8):
+                time.sleep(0.15)
+                with open(LOG_FILE) as f:
+                    f.seek(offset)
+                    for line in f:
+                        rec = json.loads(line)
+                        if rec["path"] == "/v1/traces":
+                            for sp in json.loads(rec["body"]):
+                                if sp["trace_id"] == tid:
+                                    span = (sp, rec["headers"])
+                if span:
+                    break
+            upstream = json.loads(body) if status == 200 else {}
+            seen[gw] = otel_comparable(status, span, upstream, tid)
+        ok = seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((f"otel {name}", ok, detail))
+    return checks
+
+
+def otel_comparable(status, found, upstream, tid):
+    out = {"status": status}
+    parent = upstream.get("traceparent")
+    out["tracestate"] = upstream.get("tracestate")
+    if not found:
+        # not sampled: the context still goes upstream, flags 00
+        out["traceparent"] = parent and re.sub(r"-[0-9a-f]{16}-", "-SPAN-", parent.replace(tid, "TID"))
+        return out
+    span, headers = found
+    if parent:
+        out["traceparent"] = parent.replace(tid, "TID").replace(span["span_id"], "SPAN")
+    out["collector headers"] = {k: headers.get(k) for k in ("content-type", "x-bench")}
+    attrs = dict(span["attributes"])
+    for k in ("upstream_response_time", "fuseone.rewrite_ms", "fuseone.access_plus_upstream_ms",
+              "fuseone.header_filter_ms", "fuseone.plugin_timing"):
+        if k in attrs:
+            attrs[k] = "SET"
+    resource = {k: v for k, v in span["resource"].items() if not k.startswith("telemetry.sdk.")}
+    resource["hostname"] = "SET" if resource.get("hostname") else None
+    out.update({k: span[k] for k in ("name", "kind", "trace_state", "parent_span_id", "status")})
+    out.update(attributes=attrs, resource=resource, timed=span["end"] >= span["start"] > 0)
+    return out
 
 
 def composition_cases():
@@ -1314,7 +1427,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args)
+    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

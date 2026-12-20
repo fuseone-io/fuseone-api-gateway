@@ -57,6 +57,7 @@ impl Source {
                     plugin_configs,
                     global_rules,
                     consumer_groups,
+                    plugin_metadata,
                 ) = tokio::try_join!(
                     get("routes"),
                     get("services"),
@@ -64,7 +65,8 @@ impl Source {
                     get("consumers"),
                     get("plugin_configs"),
                     get("global_rules"),
-                    get("consumer_groups")
+                    get("consumer_groups"),
+                    get("plugin_metadata")
                 )?;
                 Ok(Snapshot {
                     routes: parse_admin_list(&routes)?,
@@ -74,6 +76,7 @@ impl Source {
                     plugin_configs: parse_admin_list(&plugin_configs)?,
                     global_rules: parse_admin_list(&global_rules)?,
                     consumer_groups: parse_admin_list(&consumer_groups)?,
+                    plugin_metadata: parse_admin_list(&plugin_metadata)?,
                     // The Admin API never returns private keys: certificates
                     // come from --tls-cert-dir.
                     ssls: Vec::new(),

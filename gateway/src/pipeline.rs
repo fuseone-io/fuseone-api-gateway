@@ -11,10 +11,12 @@
 //! rules and of the request's chain.
 
 use crate::engine::{Compiled, CompiledRoute};
+use crate::plugins::observability::fuseone_timing;
 use crate::plugins::{
     Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo, ResponseHeader,
 };
 use log::warn;
+use std::time::Instant;
 
 fn unavailable() -> Reply {
     Reply::status_page(503)
@@ -27,18 +29,38 @@ async fn step<'a>(
     ctx: &mut PluginCtx,
     consumers: &Consumers,
 ) -> Result<(), Reply> {
-    for p in plugins.filter(|p| p.phase() == phase) {
+    for p in plugins {
+        if phase == Phase::Access && p.name() == fuseone_timing::NAME {
+            // fuseone-timing's access: the first of its chain's access phase
+            if let Some(t) = ctx.timing.as_mut() {
+                t.t1 = Some(Instant::now());
+            }
+        }
+        if p.phase() != phase {
+            continue;
+        }
+        let started = ctx.timing.is_some().then(Instant::now);
         // Only network-bound plugins pay for a boxed future.
         let out = if p.is_io() {
             p.access_io(req, ctx, consumers).await
         } else {
             p.access(req, ctx, consumers)
         };
+        timed(ctx, p.name(), started);
         if let Outcome::Reply(r) = out {
             return Err(r);
         }
     }
     Ok(())
+}
+
+/// Records how long a plugin took, when fuseone-timing times the request.
+fn timed(ctx: &mut PluginCtx, plugin: &'static str, started: Option<Instant>) {
+    if let (Some(started), Some(t)) = (started, ctx.timing.as_mut()) {
+        if plugin != fuseone_timing::NAME {
+            t.record(plugin, started, Instant::now());
+        }
+    }
 }
 
 /// Route plugins overridden by name with the consumer's, by priority.
@@ -76,6 +98,12 @@ pub async fn run(
         return Err(unavailable());
     }
     let consumers = &cfg.consumers;
+    ctx.plugin_metadata = cfg.plugin_metadata.clone();
+    ctx.route_meta = Some(route.meta.clone());
+    let timing = cfg.global.iter().chain(&route.plugins);
+    if ctx.timing.is_none() && timing.into_iter().any(|p| p.name() == fuseone_timing::NAME) {
+        ctx.timing = Some(Box::default());
+    }
     let global = || cfg.global.iter().map(|p| p.as_ref());
     let own = || route.plugins.iter().map(|p| p.as_ref());
     ctx.responders = responders(&cfg.global, route.plugins.iter());
@@ -154,7 +182,10 @@ pub fn header_filters(
     let plugins = std::mem::take(&mut ctx.responders);
     let mut wanted = Vec::new();
     for (i, p) in plugins.iter().enumerate() {
-        if let Some(limit) = p.header_filter(req, resp, ctx) {
+        let started = ctx.timing.is_some().then(Instant::now);
+        let limit = p.header_filter(req, resp, ctx);
+        timed(ctx, p.name(), started);
+        if let Some(limit) = limit {
             wanted.push((i, limit));
         }
     }
@@ -220,6 +251,29 @@ mod tests {
             .filter(|(k, _)| k == "x-io")
             .collect();
         assert_eq!(io.len(), 1);
+    }
+
+    #[test]
+    fn fuseone_timing_times_the_other_plugins() {
+        let (out, ctx) = exec(
+            json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": rec("route-rewrite", 9000, "rewrite"),
+                "test-recorder-b": rec("route-access", 100, "access"),
+            }}],
+            "global_rules": [{"id": "g", "plugins": {"fuseone-timing": {}}}]}),
+            Req::get("/x"),
+        );
+        assert!(out.is_ok());
+        let t = ctx.timing.as_deref().expect("timed");
+        assert!(t.t0.is_some() && t.t1.is_some() && t.t1 >= t.t0);
+        assert_eq!(t.timed_plugins(), ["test-recorder", "test-recorder-b"]);
+        // no fuseone-timing: nothing is timed
+        let (_, ctx) = exec(
+            json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": rec("a", 1, "access")}}]}),
+            Req::get("/x"),
+        );
+        assert!(ctx.timing.is_none());
     }
 
     #[test]

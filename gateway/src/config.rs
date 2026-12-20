@@ -19,6 +19,18 @@ pub struct Snapshot {
     pub global_rules: Vec<PluginSet>,
     pub consumer_groups: Vec<PluginSet>,
     pub ssls: Vec<Ssl>,
+    pub plugin_metadata: Vec<PluginMetadata>,
+}
+
+/// A plugin's metadata (the APISIX `plugin_metadata` resource): settings
+/// shared by every use of the plugin, keyed by the plugin's name.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PluginMetadata {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    #[serde(flatten)]
+    pub conf: Map<String, Value>,
 }
 
 /// A TLS certificate (the APISIX `ssls` resource). Keys must be PEM: the

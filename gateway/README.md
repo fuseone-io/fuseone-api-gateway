@@ -2,10 +2,10 @@
 
 Data plane of the FuseOne API Gateway, built on [Pingora](https://github.com/cloudflare/pingora).
 It reads APISIX-compatible configuration (routes, services, upstreams, consumers,
-consumer groups, plugin configs, global rules) from a JSON file or from the APISIX Admin
+consumer groups, plugin configs, global rules, plugin metadata) from a JSON file or from the APISIX Admin
 API, so both gateways can run side by side during the migration.
 
-Status: proof of concept, wave 1 of the plugin work in progress.
+Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done.
 
 ```bash
 fuseone-gw --admin-url http://apisix:9180 --admin-key "$KEY"   # or --config snapshot.json
@@ -109,13 +109,15 @@ by all its routes, and expired windows and buckets are forgotten.
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers; ignore errors, exit_on_error or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check |
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
-| prometheus, opentelemetry, zipkin, fuseone-timing | ⏭️ | ignored: the gateway has its own metrics |
+| opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
+| fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
+| prometheus, zipkin | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-351/351 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+364/364 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -163,8 +165,8 @@ error pages (502, 504) and run the response phases, as in APISIX.
 - Loggers: `server.version` is fuseone-gw's version; `request.headers` are the headers
   sent upstream (as in APISIX) without the proxy's `X-Forwarded-For` and `X-Real-IP`;
   `bytes_sent` and `request_length` are computed from the headers and body sizes.
-  Plugin metadata (`log_format` or file-logger's `path` set for every route) is not
-  supported yet. file-logger's relative paths are relative to the gateway's working
+  The loggers' plugin metadata (`log_format` or file-logger's `path` set for every
+  route) is not supported yet. file-logger's relative paths are relative to the gateway's working
   directory (APISIX: its prefix); a moved file is noticed within a second. Requests
   that match no route are not logged (APISIX runs global rules on them).
 - gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed
@@ -189,6 +191,14 @@ error pages (502, 504) and run the response phases, as in APISIX.
   9.2233720368548e+18), keys come out sorted (Lua: hash order). Gzip responses are
   decoded and masked; the Lua plugin drops their Content-Encoding and masks nothing.
   Bodies are buffered whole, as in Lua.
+- opentelemetry: the resource and scope name fuseone-gw (APISIX: opentelemetry-lua),
+  and the default `service.name`, used when the metadata has a `resource` without one,
+  is fuseone-gw (APISIX: APISIX). Spans leave in batches as the loggers' entries do:
+  after `inactive_timeout` without spans or `batch_timeout`, sooner than APISIX's
+  timer. APISIX's internal spans (its `tracing` option, off by default) are not made.
+- fuseone-timing: plugins are timed by the pipeline around each plugin's phase;
+  `header_filter_ms` is 0 (the Lua plugin measures up to the first body chunk, under a
+  millisecond).
 - api-composition: a URL built from `$ctx` values is sent percent-encoded where it
   must be (lua-resty-http puts a raw space in the request line, which breaks it).
   Network errors are reported in lua-resty-http's and APISIX's words for timeouts,

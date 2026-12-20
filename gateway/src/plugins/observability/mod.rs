@@ -5,8 +5,11 @@ pub mod batch;
 pub mod clickhouse_logger;
 pub mod elasticsearch_logger;
 pub mod file_logger;
+pub mod fuseone_timing;
 pub mod http_logger;
 pub mod logger;
+pub mod opentelemetry;
+pub mod otlp;
 pub mod tcp_logger;
 pub mod udp_logger;
 

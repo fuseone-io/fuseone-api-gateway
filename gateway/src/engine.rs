@@ -17,8 +17,30 @@ pub struct RouteMatch {
     pub remote_addrs: Option<crate::ipmatch::IpMatcher>,
 }
 
+/// What the tracing plugins tell about a route.
+#[derive(Debug, Default)]
+pub struct RouteMeta {
+    pub name: Option<String>,
+    pub service_name: Option<String>,
+    pub uris: Vec<String>,
+}
+
+impl RouteMeta {
+    /// The route `uri` that matched `path`, as APISIX's matched `_path`.
+    pub fn matched_path<'a>(&'a self, path: &'a str) -> &'a str {
+        self.uris
+            .iter()
+            .find(|u| match u.strip_suffix('*') {
+                Some(prefix) => path.starts_with(prefix),
+                None => u.as_str() == path,
+            })
+            .map_or(path, String::as_str)
+    }
+}
+
 pub struct CompiledRoute {
     pub id: String,
+    pub meta: Arc<RouteMeta>,
     /// `vars` and `remote_addrs`; candidates that fail them are skipped.
     pub matcher: RouteMatch,
     pub service_id: Option<String>,
@@ -70,6 +92,8 @@ pub struct Compiled {
     pub tls: CertStore,
     /// Problems found while compiling, for logs and the status endpoint.
     pub warnings: Vec<String>,
+    /// Plugin metadata by plugin name.
+    pub plugin_metadata: Arc<HashMap<String, Value>>,
 }
 
 fn disabled(conf: &Value) -> bool {
@@ -238,6 +262,11 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         });
         routes.push(CompiledRoute {
             id: r.id.clone(),
+            meta: Arc::new(RouteMeta {
+                name: r.name.clone(),
+                service_name: service.and_then(|s| s.name.clone()),
+                uris: r.all_uris(),
+            }),
             matcher,
             service_id: r.service_id.clone(),
             plugins: chain,
@@ -302,6 +331,12 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         consumers,
         tls,
         warnings,
+        plugin_metadata: Arc::new(
+            s.plugin_metadata
+                .iter()
+                .map(|m| (m.id.clone(), Value::Object(m.conf.clone())))
+                .collect(),
+        ),
     }
 }
 
@@ -398,6 +433,35 @@ mod tests {
                 c.routes[i].accepts(&info, &ctx)
             })
             .map(|i| c.routes[i].id.clone())
+    }
+
+    #[test]
+    fn plugin_metadata_and_route_labels_reach_the_plugins() {
+        use crate::plugins::{testutil::Req, PluginCtx};
+        let c = compile(
+            &snapshot(json!({
+                "routes": [{"id": "r", "name": "orders", "uris": ["/o", "/o/*"],
+                            "service_id": "s", "upstream_id": "u"}],
+                "services": [{"id": "s", "name": "shop"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}],
+                "plugin_metadata": [{"id": "opentelemetry", "collector": {"address": "c:4318"}}]
+            })),
+            1,
+        );
+        let r = route(&c, "/o/1");
+        let mut ctx = PluginCtx::default();
+        let req = Req::get("/o/1");
+        crate::plugins::testutil::block_on(crate::pipeline::run(&c, r, &req.info(), &mut ctx))
+            .unwrap();
+        assert_eq!(
+            ctx.plugin_metadata.get("opentelemetry"),
+            Some(&json!({"collector": {"address": "c:4318"}}))
+        );
+        let meta = ctx.route_meta.as_deref().unwrap();
+        assert_eq!(meta.name.as_deref(), Some("orders"));
+        assert_eq!(meta.service_name.as_deref(), Some("shop"));
+        assert_eq!(meta.matched_path("/o/1"), "/o/*");
+        assert_eq!(meta.matched_path("/o"), "/o");
     }
 
     #[test]

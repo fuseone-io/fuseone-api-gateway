@@ -9,7 +9,7 @@ It is also the OpenID Connect provider of the openid-connect cases, under
 /idp/: discovery, JWKS (kid k1 is tests/fixtures/jwt-rs256-test.pub) and a
 token introspection endpoint whose answer depends on the token (see INTROSPECT);
 introspection requests are recorded too."""
-import http.server, json, socket, socketserver, sys, threading, time, urllib.parse
+import http.server, json, socket, socketserver, struct, sys, threading, time, urllib.parse
 
 LOCK = threading.Lock()
 
@@ -59,6 +59,90 @@ def introspect(token):
     if kind == "noexp":
         del claims["exp"]
     return 200, json.dumps(claims)
+
+
+def pb_fields(b):
+    """A protobuf message's fields: [(number, wire type, value)]."""
+    out, i = [], 0
+    def varint():
+        nonlocal i
+        n = shift = 0
+        while True:
+            byte = b[i]
+            i += 1
+            n |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return n
+    while i < len(b):
+        key = varint()
+        num, wire = key >> 3, key & 7
+        if wire == 0:
+            v = varint()
+        elif wire == 1:
+            v, i = b[i:i + 8], i + 8
+        elif wire == 2:
+            n = varint()
+            v, i = b[i:i + n], i + n
+        elif wire == 5:
+            v, i = b[i:i + 4], i + 4
+        else:
+            raise ValueError(f"wire type {wire}")
+        out.append((num, wire, v))
+    return out
+
+
+def pb_attrs(kvs):
+    """KeyValue messages as {key: value} (None: an empty AnyValue)."""
+    out = {}
+    for kv in kvs:
+        f = pb_fields(kv)
+        key = next((v.decode() for n, _, v in f if n == 1), "")
+        value = None
+        for n, _, any_ in ((n, w, v) for n, w, v in f if n == 2):
+            for vn, _, vv in pb_fields(any_):
+                value = {1: lambda x: x.decode(), 2: bool,
+                         3: lambda x: x - (1 << 64) if x >= 1 << 63 else x,
+                         4: lambda x: struct.unpack("<d", x)[0]}.get(vn, repr)(vv)
+        out[key] = value
+    return out
+
+
+def otlp_traces(body):
+    """An OTLP ExportTraceServiceRequest, decoded."""
+    spans = []
+    for n, _, rs in pb_fields(body):
+        if n != 1:
+            continue
+        rsf = pb_fields(rs)
+        resource = {}
+        for rn, _, r in rsf:
+            if rn == 1:
+                resource = pb_attrs([v for k, _, v in pb_fields(r) if k == 1])
+        for rn, _, ss in rsf:
+            if rn != 2:
+                continue
+            ssf = pb_fields(ss)
+            scope = [pb_fields(v) for k, _, v in ssf if k == 1]
+            scope = {k: v.decode() for k, _, v in scope[0]} if scope else {}
+            for k, _, sp in ssf:
+                if k != 2:
+                    continue
+                f = pb_fields(sp)
+                one = lambda num, conv=lambda x: x: next((conv(v) for n2, _, v in f if n2 == num), None)
+                status = one(15, pb_fields)
+                spans.append({
+                    "resource": resource, "scope": scope,
+                    "trace_id": (one(1) or b"").hex(), "span_id": (one(2) or b"").hex(),
+                    "trace_state": (one(3) or b"").decode(), "parent_span_id": (one(4) or b"").hex(),
+                    "name": (one(5) or b"").decode(), "kind": one(6),
+                    "start": struct.unpack("<Q", one(7))[0] if one(7) else 0,
+                    "end": struct.unpack("<Q", one(8))[0] if one(8) else 0,
+                    "attributes": pb_attrs([v for n2, _, v in f if n2 == 9]),
+                    "status": status and {{2: "message", 3: "code"}.get(n2, n2): (v.decode() if n2 == 2 else v)
+                                          for n2, _, v in status},
+                })
+    return spans
 
 
 def callout(path):
@@ -111,6 +195,12 @@ class Http(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if self.path.startswith("/callout/"):
             return self.callout()
+        if self.path == "/v1/traces":
+            # opentelemetry's collector: spans decoded into the log
+            body = self.rfile.read(int(self.headers.get("content-length", 0)))
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            record(self.path, headers, json.dumps(otlp_traces(body)))
+            return self.answer(200, "", "application/x-protobuf")
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
         record(self.path, {k.lower(): v for k, v in self.headers.items()}, body.decode(errors="replace"))
         if self.path.startswith("/conf/w2/dmp/echo"):
@@ -127,6 +217,9 @@ class Http(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.startswith("/callout/"):
             return self.callout()
+        if self.path.startswith("/conf/w2/ot/"):
+            # opentelemetry's upstream: the request headers, echoed
+            return self.answer(200, json.dumps({k.lower(): v for k, v in self.headers.items()}))
         if self.path == "/idp/.well-known/openid-configuration":
             return self.answer(200, json.dumps(DISCOVERY))
         if self.path == "/idp/jwks":

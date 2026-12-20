@@ -63,6 +63,8 @@ plugins:
   - data-masking
   - http-callout
   - api-composition
+  - opentelemetry
+  - fuseone-timing
   - gzip
   - proxy-mirror
   - http-logger
