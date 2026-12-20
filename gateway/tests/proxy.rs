@@ -1280,3 +1280,104 @@ fn gzip_compresses_proxied_streamed_and_plugin_responses() {
     assert_eq!(r.status(), 500);
     assert!(r.headers().get("content-encoding").is_none());
 }
+
+/// A server that records the raw requests it gets and answers 200.
+fn start_recorder() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf).to_ascii_lowercase();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let len = text[..end]
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    if buf.len() >= end + 4 + len {
+                        break;
+                    }
+                }
+            }
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        }
+    });
+    (port, seen)
+}
+
+/// Waits up to two seconds for `n` recorded requests.
+fn wait_for(seen: &std::sync::Mutex<Vec<String>>, n: usize) -> Vec<String> {
+    for _ in 0..200 {
+        if seen.lock().unwrap().len() >= n {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn proxy_mirror_copies_requests_that_pass_the_plugins() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let (shadow, seen) = start_recorder();
+    let host = format!("http://127.0.0.1:{shadow}");
+    let gw = start_gateway(json!({"routes": [
+        {"id": "m", "uri": "/m/*", "upstream": up, "plugins": {
+            "proxy-mirror": {"host": host},
+            "proxy-rewrite": {"headers": {"X-Rewritten": "1"}}}},
+        {"id": "m-path", "uri": "/m-path", "upstream": up, "plugins": {
+            "proxy-mirror": {"host": host, "path": "/shadow"}}},
+        {"id": "m-auth", "uri": "/m-auth", "upstream": up, "plugins": {
+            "proxy-mirror": {"host": host}, "key-auth": {}}}
+    ]}));
+    let c = client();
+
+    let r = c.get(format!("{}/m/a?q=1", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let copies = wait_for(&seen, 1);
+    let copy = copies[0].to_ascii_lowercase();
+    assert!(copy.starts_with("get /m/a?q=1 http/1.1\r\n"), "{copy}");
+    assert!(copy.contains("\r\nx-rewritten: 1\r\n"), "{copy}");
+
+    let r = c
+        .post(format!("{}/m/b", gw.base))
+        .body("mirrored body")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let copies = wait_for(&seen, 2);
+    assert!(copies[1].starts_with("POST /m/b HTTP/1.1"), "{}", copies[1]);
+    assert!(
+        copies[1].ends_with("\r\n\r\nmirrored body"),
+        "{}",
+        copies[1]
+    );
+
+    c.get(format!("{}/m-path?x=2", gw.base)).send().unwrap();
+    let copies = wait_for(&seen, 3);
+    assert!(
+        copies[2].starts_with("GET /shadow?x=2 HTTP/1.1"),
+        "{}",
+        copies[2]
+    );
+
+    // refused by a plugin: nothing is copied
+    let r = c.get(format!("{}/m-auth", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 401);
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(seen.lock().unwrap().len(), 3);
+}

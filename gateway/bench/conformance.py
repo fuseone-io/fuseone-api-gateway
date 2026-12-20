@@ -255,6 +255,10 @@ def block4_routes():
             "uri-blocker": {"block_rules": ["blocked"], "rejected_code": 403}}},
         "b4-gzip-fail": {"uri": "/conf/b4/gz-fail", "plugins": {"gzip": {"types": "*", "min_length": 1},
             "proxy-rewrite": {"uri": "/conf/b3/fail"}}},
+        "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
+            "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
+        "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
+            "host": "http://upstream", "path_concat_mode": "prefix", "path": "/conf/b4"}}},
         "b4-fa": {"uri": "/conf/b4/fa", "plugins": {"forward-auth": fa}},
         "b4-fa-post": {"uri": "/conf/b4/fa-post", "plugins": {"forward-auth": {
             **fa, "request_method": "POST"}}},
@@ -278,6 +282,9 @@ def block4_cases():
          {"Content-Encoding": "identity"}, "hello"),
         ("forward-auth service down", "GET", "/conf/b4/fa-down", {}),
         ("forward-auth degraded", "GET", "/conf/b4/fa-degrade", {"X-User-ID": "admin"}),
+        ("mirror GET", "GET", "/conf/b4/mirror?a=1", {}),
+        ("mirror POST", "POST", "/conf/b4/mirror", {"Content-Type": "text/plain"}, "copy me"),
+        ("mirror prefix", "GET", "/conf/b4/mirror-prefix", {}),
         ("gzip accepted", "GET", "/conf/b4/gz", {"Accept-Encoding": "gzip"}),
         ("gzip uppercase", "GET", "/conf/b4/gz", {"Accept-Encoding": "br, GZIP"}),
         ("gzip not accepted", "GET", "/conf/b4/gz", {}),

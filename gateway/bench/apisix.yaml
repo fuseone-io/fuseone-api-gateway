@@ -53,6 +53,7 @@ plugins:
   - hmac-auth
   - forward-auth
   - gzip
+  - proxy-mirror
 plugin_attr:
   prometheus:
     export_addr:

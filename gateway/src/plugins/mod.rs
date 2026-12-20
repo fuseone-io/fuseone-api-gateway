@@ -12,7 +12,8 @@ pub mod transform;
 pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth};
 pub use security::{consumer_restriction, cors, csrf, request_validation, restrictions};
 pub use traffic::{
-    api_breaker, client_control, limit_conn, limit_count, limit_req, state, traffic_split,
+    api_breaker, client_control, limit_conn, limit_count, limit_req, proxy_mirror, state,
+    traffic_split,
 };
 pub use transform::{
     fault_injection, gzip, mocking, proxy_rewrite, real_ip, redirect, request_id, response_rewrite,
@@ -178,6 +179,8 @@ pub struct PluginCtx {
     /// Compression level asked by the gzip plugin for the response; the
     /// proxy compresses when nginx's gzip filter would.
     pub gzip: Option<u32>,
+    /// URL the request is copied to (proxy-mirror); the proxy sends the copy.
+    pub mirror: Option<String>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -579,6 +582,7 @@ pub fn build(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
+        "proxy-mirror" => Ok(Some(Box::new(proxy_mirror::ProxyMirror::from_conf(conf)?))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),

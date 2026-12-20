@@ -7,6 +7,7 @@ use crate::engine::Compiled;
 use crate::gzip::{self, Gzip};
 use crate::lb::{Balancer, PassHost};
 use crate::metrics::metrics;
+use crate::mirror;
 use crate::pipeline::{self, BodyFilters};
 use crate::plugins::{PluginCtx, Reply, RequestBody, RequestInfo};
 use crate::provider::Store;
@@ -114,6 +115,8 @@ pub struct Ctx {
     body: Option<(BodyFilters, Vec<u8>)>,
     /// Encoder of a response being compressed (gzip plugin).
     gzip: Option<Gzip>,
+    /// Copy of the request being put together (proxy-mirror).
+    mirror: Option<mirror::Pending>,
 }
 
 impl Ctx {
@@ -223,6 +226,7 @@ impl ProxyHttp for Gateway {
             started: Instant::now(),
             body: None,
             gzip: None,
+            mirror: None,
             body_bytes: 0,
             norm_host: String::new(),
         }
@@ -313,6 +317,17 @@ impl ProxyHttp for Gateway {
                 send_reply(session, Reply::status_page(413), ctx).await?;
                 return Ok(true);
             }
+        }
+        if let Some(url) = ctx.plugin.mirror.take() {
+            // the plugins let the request through: it is copied (nginx's
+            // mirror runs after the access phase)
+            let p = &ctx.plugin;
+            let read = p
+                .upstream_body
+                .as_deref()
+                .or(p.request_body.as_ref().map(|b| &b.data[..]));
+            let no_body = read.is_none() && session.is_body_empty();
+            ctx.mirror = Some(mirror::Pending::new(url, read, no_body));
         }
         Ok(false)
     }
@@ -427,6 +442,12 @@ impl ProxyHttp for Gateway {
             up.remove_header("transfer-encoding");
             up.insert_header("content-length", body.len().to_string())?;
         }
+        if let Some(m) = ctx.mirror.as_mut() {
+            m.set_request(&up.method, &up.headers);
+            if m.ready() {
+                ctx.mirror.take().expect("checked").send();
+            }
+        }
         Ok(())
     }
 
@@ -434,9 +455,23 @@ impl ProxyHttp for Gateway {
         &self,
         _session: &mut Session,
         body: &mut Option<Bytes>,
-        _end_of_stream: bool,
+        end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        if let Some(m) = ctx.mirror.as_mut().filter(|m| m.collecting()) {
+            if !m.push(body.as_deref().unwrap_or_default()) {
+                warn!(
+                    "proxy-mirror: request body over {} bytes, not copied",
+                    mirror::BODY_LIMIT
+                );
+                ctx.mirror = None;
+            } else if end_of_stream {
+                m.finish_body();
+                if m.ready() {
+                    ctx.mirror.take().expect("checked").send();
+                }
+            }
+        }
         if let Some(replacement) = ctx.plugin.upstream_body.take() {
             // The whole body was read before proxying: this is its replay.
             *body = Some(replacement);

@@ -8,6 +8,7 @@ pub mod jsonschema;
 pub mod lb;
 pub mod lua;
 pub mod metrics;
+pub mod mirror;
 pub mod pipeline;
 pub mod plugins;
 pub mod provider;
