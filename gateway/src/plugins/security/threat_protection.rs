@@ -64,7 +64,6 @@ static SQL: LazyLock<RegexSet> = LazyLock::new(|| set(SQL_PATTERNS));
 static XSS: LazyLock<RegexSet> = LazyLock::new(|| set(XSS_PATTERNS));
 
 /// Nesting cjson decodes (its `decode_max_depth`).
-const CJSON_MAX_DEPTH: usize = 1000;
 /// Arguments and headers ngx.req.get_uri_args and get_headers return.
 const NGX_MAX_ARGS: usize = 100;
 
@@ -297,7 +296,7 @@ impl ThreatProtection {
         let json = req
             .header("content-type")
             .is_some_and(|ct| ct.contains("application/json"));
-        if json && nesting(&body.data) <= CJSON_MAX_DEPTH {
+        if json && crate::lua::nesting(&body.data) <= crate::lua::CJSON_MAX_DEPTH {
             let mut de = serde_json::Deserializer::from_slice(&body.data);
             de.disable_recursion_limit();
             let parsed = serde::Deserialize::deserialize(&mut de).and_then(|v: Value| {
@@ -310,33 +309,6 @@ impl ThreatProtection {
         }
         None
     }
-}
-
-/// The deepest nesting of arrays and objects in a JSON text (strings
-/// skipped), counted to decide whether cjson would decode it.
-fn nesting(data: &[u8]) -> usize {
-    let (mut depth, mut max, mut in_string, mut escaped) = (0usize, 0usize, false, false);
-    for &b in data {
-        if in_string {
-            match b {
-                _ if escaped => escaped = false,
-                b'\\' => escaped = true,
-                b'"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'[' | b'{' => {
-                depth += 1;
-                max = max.max(depth);
-            }
-            b']' | b'}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-    max
 }
 
 impl Plugin for ThreatProtection {

@@ -227,37 +227,9 @@ fn mask_at(data: &mut Value, segments: &[Segment], rule: &Rule) {
     }
 }
 
-/// The body with control characters inside strings escaped: cjson accepts
-/// them raw, serde_json does not.
-fn escape_controls(body: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    if !body.iter().any(|b| *b < 0x20) {
-        return body.into();
-    }
-    let mut out = Vec::with_capacity(body.len() + 16);
-    let (mut in_string, mut escaped) = (false, false);
-    for &b in body {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            } else if b < 0x20 {
-                out.extend_from_slice(format!("\\u{b:04x}").as_bytes());
-                continue;
-            }
-        } else if b == b'"' {
-            in_string = true;
-        }
-        out.push(b);
-    }
-    out.into()
-}
-
 impl DataMasking {
     pub(crate) fn mask_body(&self, body: &[u8]) -> Option<Vec<u8>> {
-        let mut doc: Value = serde_json::from_slice(&escape_controls(body)).ok()?;
+        let mut doc: Value = serde_json::from_slice(&crate::lua::escape_controls(body)).ok()?;
         for rule in self.rules.iter().filter(|r| !r.segments.is_empty()) {
             mask_at(&mut doc, &rule.segments, rule);
         }

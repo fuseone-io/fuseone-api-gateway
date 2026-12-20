@@ -70,6 +70,15 @@ def callout(path):
         return 200, "text/plain", "hello"
     if route == "/callout/slow":
         time.sleep(2)
+    if route == "/callout/empty":
+        return 200, "application/json", ""
+    if route == "/callout/false":
+        return 200, "application/json", "false"
+    if route == "/callout/raw":
+        # cjson takes the raw TAB; the big number keeps 14 digits there
+        return 200, "application/json", '{"t":"a\tb","big":12345678901234567,"url":"a/b"}'
+    if route == "/callout/one":
+        return 200, "application/json", '{"u":"a/b"}'
     return 200, "application/json", json.dumps({
         "user": {"id": "u1", "name": "Ann"}, "items": [{"id": 7}, {"id": 8}], "n": 5, "pi": 0.5,
         "flag": True, "off": False, "nil": None, "s": "text", "empty": [], "query": route})

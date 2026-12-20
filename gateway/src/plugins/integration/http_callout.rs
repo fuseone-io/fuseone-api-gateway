@@ -176,8 +176,14 @@ pub(crate) fn private_target(uri: &str) -> bool {
     let Some(octets) = IPV4.captures(host.as_str()) else {
         return false;
     };
+    private_ipv4([&octets[1], &octets[2], &octets[3], &octets[4]])
+}
+
+/// Whether the four decimal octets (not range-checked, as in the Lua
+/// plugins) fall in a private, loopback, link-local or unspecified range.
+pub(crate) fn private_ipv4(octets: [&str; 4]) -> bool {
     let o = |i: usize| octets[i].parse::<f64>().unwrap_or(f64::INFINITY);
-    let num = o(1) * 16_777_216.0 + o(2) * 65_536.0 + o(3) * 256.0 + o(4);
+    let num = o(0) * 16_777_216.0 + o(1) * 65_536.0 + o(2) * 256.0 + o(3);
     let ip = |a: f64, b: f64, c: f64, d: f64| a * 16_777_216.0 + b * 65_536.0 + c * 256.0 + d;
     [
         (ip(127., 0., 0., 0.), ip(127., 255., 255., 255.)),

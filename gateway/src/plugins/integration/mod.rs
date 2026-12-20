@@ -1,6 +1,7 @@
 //! FuseOne's plugins that call other services while serving a request
 //! (wave 2), ported from `custom-plugins/`.
 
+pub mod api_composition;
 pub mod http_callout;
 
 use crate::plugins::{PluginCtx, RequestInfo};

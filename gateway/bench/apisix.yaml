@@ -62,6 +62,7 @@ plugins:
   - threat-protection
   - data-masking
   - http-callout
+  - api-composition
   - gzip
   - proxy-mirror
   - http-logger

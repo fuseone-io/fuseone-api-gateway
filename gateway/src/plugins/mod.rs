@@ -615,6 +615,9 @@ pub fn build(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
+        "api-composition" => Ok(Some(Box::new(
+            integration::api_composition::ApiComposition::from_conf(conf)?,
+        ))),
         "http-callout" => Ok(Some(Box::new(
             integration::http_callout::HttpCallout::from_conf(conf)?,
         ))),

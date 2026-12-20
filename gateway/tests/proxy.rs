@@ -1641,3 +1641,28 @@ fn http_callout_enriches_the_request_with_the_answer() {
     let r = c.get(format!("{}/co-ssrf", gw.base)).send().unwrap();
     assert_eq!(r.status(), 503);
 }
+
+#[test]
+fn api_composition_answers_from_the_steps() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    // host names: private IPv4 literals are refused as SSRF
+    let ac = json!({"steps": [
+            {"id": "a", "uri": format!("http://localhost:{port}/first/$arg_id"),
+             "extract": [{"source": "$.path", "target": "p"}]},
+            {"id": "b", "uri": format!("http://localhost:{port}/then$ctx.p")},
+            {"id": "c", "uri": "http://127.0.0.1/x", "on_error": "fallback",
+             "fallback_value": "{\"none\": true}"}],
+        "response_template": "{\"first\": \"$ctx.p\", \"then\": $ctx.b, \"c\": $ctx.c}",
+        "response_status": 201});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "ac", "uri": "/ac", "upstream": up, "plugins": {"api-composition": ac}}
+    ]}));
+    let r = client().get(format!("{}/ac?id=7", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 201);
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let body: Value = r.json().unwrap();
+    assert_eq!(body["first"], "/first/7");
+    assert_eq!(body["then"]["path"], "/then/first/7");
+    assert_eq!(body["c"], json!({"none": true}));
+}

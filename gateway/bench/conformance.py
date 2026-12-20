@@ -129,6 +129,7 @@ def setup(base):
     routes.update(threat_routes())
     routes.update(masking_routes())
     routes.update(callout_routes())
+    routes.update(composition_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
@@ -569,6 +570,90 @@ def callout_cases():
     ]
 
 
+def composition_routes():
+    c = lambda path, conf: {"uri": f"/conf/w2/ac/{path}", "plugins": {"api-composition": conf}}
+    extract = [{"source": "$.user.id", "target": "uid"}, {"source": "$.items[*]", "target": "items"},
+               {"source": "$.n", "target": "n"}, {"source": "$.pi", "target": "pi"},
+               {"source": "$.nil", "target": "nil"}, {"source": "$.off", "target": "off"},
+               {"source": "$.items[*].id", "target": "none"}, {"source": "$.items.2.id", "target": "second"},
+               {"source": "items.1", "target": "first"}, {"source": "$.user.1", "target": "none2"},
+               {"source": "$.empty[*]", "target": "empty"}, {"source": "$.user[*]", "target": "uw"}]
+    steps = [
+        {"id": "u", "uri": CALLOUT + "/ok?id=$arg_id", "extract": extract},
+        {"id": "p", "uri": CALLOUT + "/p?u=$ctx.uid&n=$ctx.n&pi=$ctx.pi&off=$ctx.off&r=$uri",
+         "method": "POST", "headers": {"X-U": "$ctx.uid", "X-Items": "$ctx.items"},
+         "body": '{"items":$ctx.items,"nil":"$ctx.nil","first":$ctx.first,"x":"$ctx.x$ctx"}'},
+        {"id": "t", "uri": CALLOUT + "/notjson"},
+        {"id": "e", "uri": CALLOUT + "/empty"},
+        {"id": "f", "uri": CALLOUT + "/false"},
+        {"id": "s", "uri": CALLOUT + "/status/500"},
+        {"id": "h", "uri": CALLOUT + "/head", "method": "HEAD"},
+        {"id": "put", "uri": CALLOUT + "/put", "method": "PUT", "headers": {"Content-Type": "text/x"}},
+    ]
+    template = ('{"uid": "$ctx.uid", "items": $ctx.items, "p": $ctx.p, "t": "$ctx.t", "e": "$ctx.e",'
+                ' "f": "$ctx.f", "s": $ctx.s, "second": $ctx.second, "empty": $ctx.empty, "uw": $ctx.uw,'
+                ' "none": "$ctx.none", "h": "$ctx.h", "uri": "$uri", "arg": "$arg_id"}')
+    abort = lambda uri, **kw: {"steps": [{"id": "x", "uri": uri, "on_error": "abort", **kw},
+                                         {"id": "after", "uri": CALLOUT + "/after"}]}
+    return {
+        "w2-ac-seq": c("seq", {"steps": steps, "response_template": template}),
+        "w2-ac-all": c("all", {"steps": steps}),
+        "w2-ac-par": c("par", {"steps": steps, "execution": "parallel", "response_template": template}),
+        "w2-ac-text": c("text", {"steps": [{"id": "u", "uri": CALLOUT + "/ok", "extract": extract}],
+            "response_template": "uid=$ctx.uid first=$ctx.first pi=$ctx.pi nil=$ctx.nil off=$ctx.off "
+                                 "missing=$ctx.missing uri=$uri raw=$ctx $1 $ctx.9",
+            "response_status": 203, "response_content_type": "text/plain"}),
+        "w2-ac-raw": c("raw", {"steps": [{"id": "r", "uri": CALLOUT + "/raw"},
+                                         {"id": "o", "uri": CALLOUT + "/one"}]}),
+        "w2-ac-onetext": c("onetext", {"steps": [{"id": "o", "uri": CALLOUT + "/one"}],
+            "response_template": "o=$ctx.o", "response_content_type": "text/plain"}),
+        "w2-ac-false": c("false", {"steps": [{"id": "o", "uri": CALLOUT + "/one"}],
+            "response_template": "false"}),
+        "w2-ac-fallback": c("fallback", {"steps": [
+            {"id": "a", "uri": "http://callout-nowhere.invalid/x"},
+            {"id": "b", "uri": "http://logsink:1/x", "on_error": "fallback", "fallback_value": '{"d": 1}'},
+            {"id": "c", "uri": "http://10.0.0.1/x", "on_error": "fallback", "fallback_value": "false"},
+            {"id": "d", "uri": "$arg_nope", "on_error": "fallback"},
+            {"id": "e", "uri": "$arg_nope", "on_error": "fallback", "fallback_value": "null"},
+            {"id": "f", "uri": "$arg_nope", "on_error": "fallback", "fallback_value": "[]"}]}),
+        "w2-ac-dns": c("dns", abort("http://callout-nowhere.invalid/x")),
+        "w2-ac-refused": c("refused", abort("http://logsink:1/x")),
+        "w2-ac-ssrf": c("ssrf", abort("http://10.1.2.3/x")),
+        "w2-ac-ssrf-name": c("ssrf-name", abort("http://10.1.2.3.invalid/x")),
+        "w2-ac-ssrf-var": c("ssrf-var", abort("http://$http_x_target/x")),
+        "w2-ac-empty": c("empty", abort("$arg_u")),
+        "w2-ac-baduri": c("baduri", abort("ftp://logsink/x")),
+        "w2-ac-slow": c("slow", abort(CALLOUT + "/slow", timeout=500)),
+        "w2-ac-par-abort": c("par-abort", {"execution": "parallel", "steps": [
+            {"id": "ok", "uri": CALLOUT + "/one"},
+            {"id": "x", "uri": "http://10.1.2.3/x", "on_error": "abort"}]}),
+    }
+
+
+def composition_cases():
+    get = lambda name, path, headers=None: (name, "GET", f"/conf/w2/ac/{path}", headers or {})
+    return [
+        get("composition sequential", "seq?id=7"),
+        get("composition everything stored", "all?id=7"),
+        get("composition parallel", "par?id=7"),
+        get("composition text", "text"),
+        get("composition raw answers", "raw"),
+        get("composition object in text", "onetext"),
+        get("composition template false", "false"),
+        get("composition fallbacks", "fallback"),
+        get("composition abort dns", "dns"),
+        get("composition abort refused", "refused"),
+        get("composition abort SSRF", "ssrf"),
+        get("composition SSRF name", "ssrf-name"),
+        get("composition SSRF from a var", "ssrf-var", {"X-Target": "192.168.1.1"}),
+        get("composition empty URI", "empty"),
+        get("composition URI from a var", "empty?u=" + CALLOUT + "/one"),
+        get("composition bad URI", "baduri"),
+        get("composition timeout", "slow"),
+        get("composition parallel abort", "par-abort"),
+    ]
+
+
 IDP = "http://logsink/idp"
 
 
@@ -951,6 +1036,31 @@ def callout_crosscheck(args):
     return checks
 
 
+def composition_crosscheck(args):
+    """The requests api-composition's steps send, in order."""
+    keys = (":method", "content-type", "content-length", "x-u", "x-items")
+    checks = []
+    for name, path in (("sequential", "seq?id=7"), ("parallel", "par?id=7"),
+                       ("abort", "ssrf"), ("parallel abort", "par-abort")):
+        seen = {}
+        for gw, base in (("apisix", args.apisix), ("fuseone-gw", args.gw)):
+            offset = os.path.getsize(LOG_FILE)
+            http("GET", f"{base}/conf/w2/ac/{path}", {})
+            time.sleep(0.5)
+            with open(LOG_FILE) as f:
+                f.seek(offset)
+                found = [json.loads(l) for l in f if '"/callout/' in l]
+            recs = [{"path": r["path"], "body": r["body"], **{k: r["headers"].get(k) for k in keys}}
+                    for r in found]
+            if path.startswith("par"):
+                recs.sort(key=json.dumps)
+            seen[gw] = recs
+        ok = seen["apisix"] == seen["fuseone-gw"]
+        detail = "" if ok else f"\n       apisix:     {seen['apisix']}\n       fuseone-gw: {seen['fuseone-gw']}"
+        checks.append((f"composition requests {name}", ok, detail))
+    return checks
+
+
 def graphql_fuzz(args, count=200):
     """Random query-like strings (fixed seed): the heuristic scans must
     find the same complexity and depth on both gateways."""
@@ -1037,7 +1147,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases()
 
 
 def wave1_cases():
@@ -1186,7 +1296,7 @@ def main():
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
         full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/w2/"))
-        if path.startswith("/conf/w2/dm") and a[0] == 200:
+        if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
             a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
@@ -1204,7 +1314,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args)
+    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")
