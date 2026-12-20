@@ -5,7 +5,13 @@ It reads APISIX-compatible configuration (routes, services, upstreams, consumers
 consumer groups, plugin configs, global rules, plugin metadata) from a JSON file or from the APISIX Admin
 API, so both gateways can run side by side during the migration.
 
-Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done.
+> [!IMPORTANT]
+> **In development, not ready for production.** APISIX remains the platform's default
+> gateway; fuseone-gw is opt-in (`docker compose --profile fuseone-gw up`, see the
+> [main README](../README.md#fuseone-gw-experimental)).
+
+Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
+its own control plane (configuration from the backend instead of APISIX's Admin API) is next.
 
 ```bash
 fuseone-gw --admin-url http://apisix:9180 --admin-key "$KEY"   # or --config snapshot.json

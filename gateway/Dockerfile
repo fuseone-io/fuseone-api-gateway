@@ -10,10 +10,8 @@ WORKDIR /src
 FROM build-env AS build
 COPY Cargo.toml Cargo.lock* ./
 COPY src ./src
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked; \
-    cp target/release/fuseone-gw /fuseone-gw
+# No BuildKit cache mounts: the image also builds with Docker's classic builder.
+RUN cargo build --release --locked && cp target/release/fuseone-gw /fuseone-gw
 
 # Distroless: glibc, libgcc and CA certificates. The image's own libssl is not
 # used (OpenSSL is static, see above). No shell, no package

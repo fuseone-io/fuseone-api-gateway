@@ -36,6 +36,29 @@ services:
       timeout: 5s
       retries: 5
 
+  # --- fuseone-gw (EXPERIMENTAL, start with: docker compose --profile fuseone-gw up) ---
+  # Our own data plane (Rust/Pingora, see gateway/README.md). It serves the same
+  # routes as APISIX on port 9081, reading their configuration from APISIX's
+  # Admin API: APISIX still runs as the configuration source. Not for production.
+
+  fuseone-gw:
+    build: ./gateway
+    profiles: [fuseone-gw]
+    depends_on:
+      apisix:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    restart: on-failure
+    ports:
+      - "9081:9080"   # HTTP (APISIX: 9080)
+      - "9095:9091"   # Prometheus metrics
+    environment:
+      FUSEONE_GW_ADMIN_URL: http://apisix:9180
+      FUSEONE_GW_ADMIN_KEY: ${APISIX_API_KEY:-fuseone-gateway-admin-key}
+      FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
+      RUST_LOG: warn
+
   postgres:
     image: postgres:16-alpine
     environment:

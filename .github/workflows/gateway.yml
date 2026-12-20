@@ -1,0 +1,63 @@
+name: fuseone-gw
+
+# fuseone-gw (gateway/) is experimental: checked on every change, its image is
+# built but not pushed.
+on:
+  push:
+    branches: [main]
+    paths: ['gateway/**', '.github/workflows/gateway.yml']
+  pull_request:
+    branches: [main]
+    paths: ['gateway/**', '.github/workflows/gateway.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # the toolchain of gateway/Dockerfile's build stage (vendored OpenSSL needs cmake and clang)
+    container: rust:1-trixie
+    defaults:
+      run:
+        working-directory: gateway
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake clang
+          rustup component add clippy rustfmt
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: gateway
+
+      - name: Format
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --locked
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: gateway
+          push: false
+          cache-from: type=gha,scope=fuseone-gw
+          cache-to: type=gha,mode=max,scope=fuseone-gw
