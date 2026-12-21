@@ -75,7 +75,7 @@ What works today:
 - APISIX-compatible routing, upstreams, services, consumers, consumer groups, plugin configs, global rules and plugin metadata.
 - The APISIX plugins FuseOne uses (authentication including OpenID Connect bearer tokens, rate limiting, transformations, security, loggers) and all FuseOne plugins: the GraphQL guards, `threat-protection`, `data-masking`, `http-callout`, `api-composition`, `opentelemetry` and `fuseone-timing`.
 - TLS with SNI certificates and post-quantum key exchange (X25519MLKEM768).
-- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 364 out of 364 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
+- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 373 out of 373 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
 
 What is missing:
 

@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod graphql;
 pub mod integration;
+pub mod meta_filter;
 pub mod observability;
 pub mod security;
 pub mod traffic;
@@ -205,6 +206,8 @@ pub struct PluginCtx {
     pub timing: Option<Box<observability::fuseone_timing::Timing>>,
     /// The request's span, once opentelemetry started it.
     pub span: Option<Box<observability::opentelemetry::ActiveSpan>>,
+    /// `_meta.filter` decisions made for this request, by plugin instance.
+    pub meta_filter: Vec<(usize, bool)>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -380,6 +383,13 @@ pub trait Plugin: Send + Sync {
         false
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome;
+    /// Whether the APISIX plugin has a request phase (rewrite or access).
+    /// A plugin with response phases only (response-rewrite...) has a no-op
+    /// [`Self::access`], and its `_meta.filter` is first evaluated in its
+    /// first response phase.
+    fn request_phase(&self) -> bool {
+        true
+    }
 
     /// Plugins that wait on the network (forward-auth) run through
     /// [`Self::access_io`], awaited by the pipeline, instead of `access`.
@@ -706,6 +716,8 @@ pub(crate) mod testutil {
         request_body: Option<usize>,
         /// Runs through access_io, yielding to the runtime first.
         io: bool,
+        /// Has no request phase (its access only records, as a no-op would).
+        response_only: bool,
     }
 
     impl Recorder {
@@ -724,6 +736,7 @@ pub(crate) mod testutil {
                 body: conf["body"].as_u64().map(|n| n as usize),
                 request_body: conf["request_body"].as_u64().map(|n| n as usize),
                 io: conf["io"].as_bool().unwrap_or(false),
+                response_only: conf["response_only"].as_bool().unwrap_or(false),
             }
         }
     }
@@ -747,6 +760,9 @@ pub(crate) mod testutil {
         }
         fn is_io(&self) -> bool {
             self.io
+        }
+        fn request_phase(&self) -> bool {
+            !self.response_only
         }
         fn access_io<'a>(
             &'a self,

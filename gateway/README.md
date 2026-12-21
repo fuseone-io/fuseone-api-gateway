@@ -65,6 +65,12 @@ A route, global rule or consumer whose plugins cannot be built (unknown plugin, 
 configuration, missing plugin config or consumer group) answers 503 instead of running
 without them. Within a phase, plugins run by APISIX priority.
 
+A plugin's `_meta.disable` drops it; its `_meta.filter` (lua-resty-expr) runs it only on
+the requests that match. As APISIX, the filter is evaluated once per request, in the
+first phase the plugin has (the request phase, or the header phase for response-only
+plugins such as response-rewrite, where `status` is known), and the decision holds for
+its later phases. An invalid filter is a configuration error (503).
+
 Routes are chosen like APISIX: among the routes that match host, path and method, the
 first whose `vars` (lua-resty-expr) and `remote_addrs` accept the request wins; the
 others fall through. A route with an invalid condition, or with `filter_func` (Lua),
@@ -123,7 +129,7 @@ by all its routes, and expired windows and buckets are forgotten.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-364/364 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+373/373 identical (http, tcp, udp, file, Elasticsearch and ClickHouse log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -220,14 +226,14 @@ error pages (502, 504) and run the response phases, as in APISIX.
   schemas, Redis policies of the limit plugins (all fail closed with 503).
 - Not yet: the consumer `credentials` resource (the dashboard stores credentials on the
   consumer), jwt-auth ES512, `store_in_ctx`, limit-count Redis policies.
-- Not yet, and **not** fail-closed: a plugin's `_meta.filter` is ignored, so the plugin
-  runs on every request instead of only the matching ones.
 - A client that closes its connection is logged at info (nginx: "client prematurely
   closed connection"). nginx's `mirror`, behind APISIX's proxy-mirror, does this to
   every mirrored request: it reads the response headers only.
-- Under load, Pingora's upstream pool logs `failed to acquire reusable stream` (error
-  level, in pingora-core) when a pooled connection is still held by its idle watcher;
-  the request opens a new connection. Harmless.
+- Under load, Pingora 0.9.1's upstream pool logs `failed to acquire reusable stream`
+  (error level, in pingora-core): a race with the pool's idle watcher
+  ([cloudflare/pingora#998](https://github.com/cloudflare/pingora/issues/998)) makes it
+  drop a healthy pooled connection, and the request opens a new one. Harmless; fixed on
+  Pingora's main branch, not yet released.
 
 ## Development
 

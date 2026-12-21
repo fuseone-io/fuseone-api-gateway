@@ -311,6 +311,37 @@ mod tests {
     }
 
     #[test]
+    fn meta_filter_skips_a_plugin_on_the_other_requests() {
+        let mut filtered = rec("filtered", 10, "access");
+        filtered["_meta"] = json!({"filter": [["arg_v", "==", "2"]]});
+        let snap = json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+            "test-recorder": filtered, "test-recorder-b": rec("always", 1, "access")}}]});
+        let mut v2 = Req::get("/x");
+        v2.query = Some("v=2".into());
+        let (out, ctx) = exec(snap.clone(), v2);
+        assert!(out.is_ok());
+        assert_eq!(order(&ctx), ["filtered", "always"]);
+        let (_, ctx) = exec(snap, Req::get("/x"));
+        assert_eq!(order(&ctx), ["always"]);
+    }
+
+    #[test]
+    fn an_invalid_meta_filter_is_a_route_error() {
+        let mut bad = rec("bad", 10, "access");
+        bad["_meta"] = json!({"filter": "not a list"});
+        let snap = json!({"routes": [{"id": "r", "uri": "/x", "upstream": {"nodes": {"up:80": 1}},
+            "plugins": {"test-recorder": bad}}]});
+        let cfg = compile(&Snapshot::from_json(&snap.to_string()).unwrap(), 1);
+        assert!(
+            cfg.warnings
+                .iter()
+                .any(|w| w.contains("failed to validate the 'vars' expression")),
+            "{:?}",
+            cfg.warnings
+        );
+    }
+
+    #[test]
     fn a_rejecting_plugin_stops_the_chain() {
         let mut stop = rec("stop", 10, "rewrite");
         stop["reject"] = json!(true);

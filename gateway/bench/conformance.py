@@ -14,7 +14,7 @@ COMPARED_HEADERS = [
     "vary", "access-control-allow-origin", "access-control-allow-methods",
     "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
     "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
-    "x-rewritten", "x-status", "x-break", "content-encoding", "set-cookie", "x-forwarded-seen",
+    "x-rewritten", "x-status", "x-break", "x-filtered", "content-encoding", "set-cookie", "x-forwarded-seen",
 ]
 # Random values: only their presence is compared.
 PRESENT_HEADERS = ["x-request-id"]
@@ -130,6 +130,7 @@ def setup(base):
     routes.update(masking_routes())
     routes.update(callout_routes())
     routes.update(composition_routes())
+    routes.update(meta_filter_routes())
     routes.update(otel_routes(base))
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
@@ -1260,8 +1261,44 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
 
+
+
+def meta_filter_routes():
+    hdr = lambda v: {"headers": {"set": {"X-Filtered": v}}}
+    return {
+        # decided in the access phase, on a query arg
+        "mf-arg": {"uri": "/conf/mf/arg", "plugins": {"key-auth": {
+            "_meta": {"filter": [["arg_auth", "==", "yes"]]}}}},
+        # a response-only plugin: decided in header_filter, where status is known
+        "mf-status": {"uri": "/conf/mf/status", "plugins": {"response-rewrite": {
+            **hdr("status-200"), "_meta": {"filter": [["status", "==", 200]]}}}},
+        "mf-status-500": {"uri": "/conf/b3/fail/mf-status", "plugins": {"response-rewrite": {
+            **hdr("status-200"), "_meta": {"filter": [["status", "==", 200]]}}}},
+        # decided in access (status unknown there), and kept for header_filter
+        "mf-sticky": {"uri": "/conf/mf/sticky", "plugins": {
+            "proxy-rewrite": {"headers": {"set": {"X-Up": "1"}},
+                              "_meta": {"filter": [["status", "==", 200]]}},
+            "response-rewrite": hdr("always")}},
+        "mf-or": {"uri": "/conf/mf/or", "plugins": {"limit-count": {
+            "count": 1, "time_window": 60, "rejected_code": 429,
+            "_meta": {"filter": ["OR", ["http_x_tier", "==", "free"], ["arg_tier", "==", "free"]]}}}},
+    }
+
+
+def meta_filter_cases():
+    return [
+        ("meta filter auth skipped", "GET", "/conf/mf/arg", {}),
+        ("meta filter auth applies", "GET", "/conf/mf/arg?auth=yes", {}),
+        ("meta filter response status 200", "GET", "/conf/mf/status", {}),
+        ("meta filter response status 500", "GET", "/conf/b3/fail/mf-status", {}),
+        ("meta filter decided in access", "GET", "/conf/mf/sticky", {}),
+        ("meta filter limit free #1", "GET", f"/conf/mf/or?tier=free&r={RUN}", {}),
+        ("meta filter limit free #2", "GET", f"/conf/mf/or?tier=free&r={RUN}", {}),
+        ("meta filter limit paid", "GET", "/conf/mf/or", {"X-Tier": "paid"}),
+        ("meta filter limit paid again", "GET", "/conf/mf/or", {"X-Tier": "paid"}),
+    ]
 
 def wave1_cases():
     a, b, evil = {"Origin": "https://a.test"}, {"Origin": "https://b.test"}, {"Origin": "https://evil.test"}

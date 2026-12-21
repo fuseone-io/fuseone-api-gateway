@@ -385,11 +385,17 @@ fn exposes_request_metrics() {
     let gw = start_gateway(base_config(start_echo_upstream()));
     let c = client();
     c.get(format!("{}/get", gw.base)).send().unwrap();
-    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
-    assert!(
-        metrics.contains(r#"fuseone_gw_requests_total{route="open",status="200"} 1"#),
-        "{metrics}"
-    );
+    // Counted in the log phase, after the response went out: wait for it.
+    let want = r#"fuseone_gw_requests_total{route="open",status="200"} 1"#;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let metrics = loop {
+        let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+        if metrics.contains(want) || Instant::now() > deadline {
+            break metrics;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert!(metrics.contains(want), "{metrics}");
 }
 
 #[test]

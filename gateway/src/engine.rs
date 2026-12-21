@@ -119,7 +119,10 @@ fn build_chain(
             continue;
         }
         match plugins::build(name, conf, &owner(name), upstreams) {
-            Ok(Some(p)) => chain.push(p.into()),
+            Ok(Some(p)) => match plugins::meta_filter::wrap(p.into(), conf) {
+                Ok(p) => chain.push(p),
+                Err(why) => errors.push(format!("plugin {name}: {why}")),
+            },
             Ok(None) => {}
             Err(BuildError::Unsupported(what)) => {
                 errors.push(format!("plugin {what} is not supported yet"))

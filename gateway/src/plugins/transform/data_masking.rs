@@ -247,6 +247,9 @@ impl Plugin for DataMasking {
     fn access(&self, _: &RequestInfo, _: &mut PluginCtx, _: &Consumers) -> Outcome {
         Outcome::Continue
     }
+    fn request_phase(&self) -> bool {
+        false
+    }
     fn on_response(&self) -> bool {
         true
     }
