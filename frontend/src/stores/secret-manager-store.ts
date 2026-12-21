@@ -6,6 +6,8 @@ import type { GatewaySecretManager, SaveSecretManagerRequest } from "@/types/api
 interface SecretManagerState {
   managers: GatewaySecretManager[]
   loading: boolean
+  /** Whether `managers` was read in this environment. */
+  loaded: boolean
 
   fetchManagers: () => Promise<void>
   /** Creates or replaces `<type>/<name>`. */
@@ -20,13 +22,14 @@ const managersRead = latestOnly()
 export const useSecretManagerStore = create<SecretManagerState>((set) => ({
   managers: [],
   loading: false,
+  loaded: false,
 
   fetchManagers: async () => {
     const current = managersRead()
     set({ loading: true })
     try {
       const managers = await api.listSecretManagers()
-      if (current()) set({ managers: [...(managers || [])].sort(byId) })
+      if (current()) set({ managers: [...(managers || [])].sort(byId), loaded: true })
     } catch (err) {
       if (current() && !isEnvironmentChange(err)) throw err
     } finally {
@@ -49,4 +52,4 @@ export const useSecretManagerStore = create<SecretManagerState>((set) => ({
 }))
 
 // The managers belong to the environment left
-onEnvironmentChange(() => useSecretManagerStore.setState({ managers: [], loading: false }))
+onEnvironmentChange(() => useSecretManagerStore.setState({ managers: [], loading: false, loaded: false }))

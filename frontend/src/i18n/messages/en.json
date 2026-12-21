@@ -1670,6 +1670,8 @@
     "descriptionLabel": "Description",
     "optional": "optional",
     "keptPlaceholder": "Stored. Leave empty to keep it",
+    "removeCredential": "Remove the stored value",
+    "managerExists": "A manager of this type with this name exists",
     "invalidField": "Missing or invalid value",
     "serviceAccountHint": "Paste the service account key file (JSON). Only its email, project and private key are stored.",
     "field": {

@@ -145,9 +145,13 @@ func validateManager(typ string, conf map[string]any) error {
 	case "aws":
 		return need(conf, "region", "access_key_id", "secret_access_key")
 	case "gcp":
+		// the service account is either carried or read by the gateway from a file
+		if _, carried := conf["auth_config"]; !carried && str(conf, "auth_file") != "" {
+			return nil
+		}
 		auth, ok := conf["auth_config"].(map[string]any)
 		if !ok {
-			return fmt.Errorf("auth_config (the service account) is required")
+			return fmt.Errorf("auth_config (the service account) or auth_file is required")
 		}
 		return need(auth, "client_email", "private_key", "project_id")
 	}
@@ -199,7 +203,7 @@ func (h *GatewaySecretManagerHandler) List(c *gin.Context) {
 }
 
 // Save creates or replaces secrets/<type>/<name>. Credentials left out (or
-// empty) keep their stored values.
+// empty) keep their stored values; those named in "clear" are removed.
 func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	typ, name := c.Param("type"), c.Param("name")
 	id := typ + "/" + name
@@ -214,11 +218,26 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	var req struct {
 		Desc   string         `json:"desc"`
 		Config map[string]any `json:"config"`
+		// Credentials to remove, as dotted paths (session_token).
+		Clear []string `json:"clear"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Config == nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", "expected {\"config\": {...}}"))
 		return
 	}
+	cleared := map[string]bool{}
+	for _, field := range req.Clear {
+		known := false
+		for _, path := range managerSecrets[typ] {
+			known = known || strings.Join(path, ".") == field
+		}
+		if !known {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", field+" is not a credential of "+typ))
+			return
+		}
+		cleared[field] = true
+	}
+	kept := func(path []string) bool { return !cleared[strings.Join(path, ".")] }
 	client, ok := h.client(c)
 	if !ok {
 		return
@@ -233,7 +252,7 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	// keep the stored credentials the request left out
 	if missing := func() bool {
 		for _, path := range managerSecrets[typ] {
-			if _, has := lookup(conf, path); !has {
+			if _, has := lookup(conf, path); !has && kept(path) {
 				return true
 			}
 		}
@@ -246,7 +265,7 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 		}
 		if prev, found := all[id]; found {
 			for _, path := range managerSecrets[typ] {
-				if _, has := lookup(conf, path); !has {
+				if _, has := lookup(conf, path); !has && kept(path) {
 					if v, ok := lookup(prev, path); ok {
 						set(conf, path, v)
 					}

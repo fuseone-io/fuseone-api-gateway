@@ -1670,6 +1670,8 @@
     "descriptionLabel": "Descrição",
     "optional": "opcional",
     "keptPlaceholder": "Armazenado. Deixe vazio para manter",
+    "removeCredential": "Remover o valor armazenado",
+    "managerExists": "Já existe um gerenciador deste tipo com este nome",
     "invalidField": "Valor ausente ou inválido",
     "serviceAccountHint": "Cole o arquivo de chave da service account (JSON). Só o e-mail, o projeto e a chave privada são armazenados.",
     "field": {

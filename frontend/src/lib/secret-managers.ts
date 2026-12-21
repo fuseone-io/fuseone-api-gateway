@@ -48,16 +48,24 @@ export interface ManagerForm {
   serviceAccount: string
   /** Editing a stored manager: credentials left empty are kept. */
   editing?: { secretsSet: string[]; authConfig?: Record<string, unknown> }
+  /** Settings the form does not show (timeout, ssl_verify, auth_file...): kept as they are. */
+  extra: Record<string, unknown>
+  /** Optional credentials to remove. */
+  clear: string[]
 }
 
 export function emptyManagerForm(): ManagerForm {
-  return { type: "vault", name: "", desc: "", fields: {}, serviceAccount: "" }
+  return { type: "vault", name: "", desc: "", fields: {}, serviceAccount: "", extra: {}, clear: [] }
 }
 
 export function formFromManager(m: GatewaySecretManager): ManagerForm {
   const fields: Record<string, string> = {}
+  const extra: Record<string, unknown> = {}
+  const shown = new Set(MANAGER_FIELDS[m.type].map((f) => f.key))
   for (const [k, v] of Object.entries(m.config)) {
-    if (typeof v === "string") fields[k] = v
+    if (k === "id" || k === "auth_config") continue
+    if (shown.has(k) && typeof v === "string") fields[k] = v
+    else extra[k] = v
   }
   return {
     type: m.type,
@@ -65,6 +73,8 @@ export function formFromManager(m: GatewaySecretManager): ManagerForm {
     desc: m.desc ?? "",
     fields,
     serviceAccount: "",
+    extra,
+    clear: [],
     editing: {
       secretsSet: m.secrets_set,
       authConfig: m.config.auth_config as Record<string, unknown> | undefined,
@@ -84,11 +94,13 @@ export function managerRequest(
   | { ok: false; field: ManagerFormField } {
   const name = form.name.trim()
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return { ok: false, field: "name" }
-  const config: Record<string, unknown> = {}
+  const config: Record<string, unknown> = { ...form.extra }
   if (form.type === "gcp") {
     const text = form.serviceAccount.trim()
     if (!text && form.editing?.authConfig) {
       config.auth_config = form.editing.authConfig
+    } else if (!text && typeof form.extra.auth_file === "string") {
+      // the gateway reads the key from a file: nothing to send
     } else {
       let sa: Record<string, unknown>
       try {
@@ -113,7 +125,9 @@ export function managerRequest(
       config[f.key] = v
     }
   }
-  return { ok: true, type: form.type, name, body: { desc: form.desc.trim(), config } }
+  const body: SaveSecretManagerRequest = { desc: form.desc.trim(), config }
+  if (form.clear.length > 0) body.clear = form.clear
+  return { ok: true, type: form.type, name, body }
 }
 
 /** How a policy or a certificate references a secret of this manager. */
