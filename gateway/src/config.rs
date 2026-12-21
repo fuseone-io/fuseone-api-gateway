@@ -371,7 +371,11 @@ mod tests {
             Snapshot::from_json(&serde_json::json!({ "platform_flows": [flow] }).to_string())
         };
         for flow in contract["accepted"].as_array().unwrap() {
-            assert!(parse(flow).is_ok(), "refused {flow}: {:?}", parse(flow).err());
+            assert!(
+                parse(flow).is_ok(),
+                "refused {flow}: {:?}",
+                parse(flow).err()
+            );
         }
         for flow in contract["unparseable"].as_array().unwrap() {
             assert!(parse(flow).is_err(), "parsed {flow}");
