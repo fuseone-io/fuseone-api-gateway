@@ -436,15 +436,17 @@ impl ProxyHttp for Gateway {
             route_id: "",
             service_id: None,
         };
-        let found = cfg.router.find_where(&host, path, method, |i| {
+        let found = cfg.router.match_where(&host, path, method, |i| {
             cfg.routes[i].accepts(&routing, &ctx.plugin)
         });
-        let Some(index) = found else {
+        let Some(found) = found else {
             send_reply(session, Reply::error(404, "404 Route Not Found"), ctx).await?;
             return Ok(true);
         };
+        let index = found.index;
         ctx.route = Some(index);
-        ctx.plugin.uri_params = cfg.router.params(index, &ctx.path);
+        ctx.plugin.uri_params = found.params;
+        ctx.plugin.route_uri = Some(found.uri);
         let route = &cfg.routes[index];
         // The platform flows of this request, chosen once: they decide, with
         // the route, whether the body is read, then run.

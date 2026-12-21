@@ -141,6 +141,8 @@ pub struct RequestBody {
 pub struct PluginCtx {
     /// The parameters the route's URI captured (`uri_param_<name>`).
     pub uri_params: Vec<(String, String)>,
+    /// The route URI that matched (`/users/:id`), for traces.
+    pub route_uri: Option<Arc<str>>,
     /// Set by the auth plugin that identified the request.
     pub consumer: Option<Arc<Consumer>>,
     /// Path and query sent upstream, when a plugin rewrites it.

@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 static URI_PARAMS: AtomicBool = AtomicBool::new(false);
 
@@ -30,6 +31,8 @@ pub struct RouteSpec {
 #[derive(Debug, Clone)]
 struct Entry {
     index: usize,
+    /// The route URI this entry stands for.
+    uri: Arc<str>,
     hosts: Vec<HostPattern>,
     methods: Vec<String>,
     priority: i64,
@@ -139,6 +142,17 @@ impl Params {
     }
 }
 
+/// The route serving a request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Match {
+    pub index: usize,
+    /// The route URI that matched, as APISIX's matched `_path`: `/users/:id`,
+    /// `/files/*`.
+    pub uri: Arc<str>,
+    /// What its parameters captured (`uri_param_<name>`).
+    pub params: Vec<(String, String)>,
+}
+
 #[derive(Debug, Default)]
 pub struct Router {
     exact: HashMap<String, Vec<Entry>>,
@@ -158,11 +172,16 @@ impl Router {
         for r in routes {
             let entry = Entry {
                 index: r.index,
+                uri: Arc::from(""),
                 hosts: r.hosts.iter().map(|h| HostPattern::parse(h)).collect(),
                 methods: r.methods.iter().map(|m| m.to_ascii_uppercase()).collect(),
                 priority: r.priority,
             };
             for uri in &r.uris {
+                let entry = Entry {
+                    uri: Arc::from(uri.as_str()),
+                    ..entry.clone()
+                };
                 if let Some(pos) = uri.find(':').filter(|_| params) {
                     let params = Params::parse(uri);
                     router
@@ -201,8 +220,40 @@ impl Router {
         router
     }
 
-    /// Like [`Router::find`], skipping candidates `accept` refuses (routes
-    /// whose `vars` or `remote_addrs` do not match).
+    /// The route serving a request, skipping candidates `accept` refuses
+    /// (routes whose `vars` or `remote_addrs` do not match).
+    pub fn match_where(
+        &self,
+        host: &str,
+        path: &str,
+        method: &str,
+        accept: impl Fn(usize) -> bool,
+    ) -> Option<Match> {
+        let ok = |e: &Entry| e.matches(host, method) && accept(e.index);
+        if let Some(e) = self
+            .exact
+            .get(path)
+            .and_then(|es| es.iter().find(|e| ok(e)))
+        {
+            return Some(Match {
+                index: e.index,
+                uri: e.uri.clone(),
+                params: Vec::new(),
+            });
+        }
+        self.prefixes.iter().find_map(|(prefix, params, e)| {
+            if !path.starts_with(prefix.as_str()) || !ok(e) {
+                return None;
+            }
+            params.captures(path).map(|params| Match {
+                index: e.index,
+                uri: e.uri.clone(),
+                params,
+            })
+        })
+    }
+
+    /// Like [`Router::match_where`], the route's index only.
     pub fn find_where(
         &self,
         host: &str,
@@ -210,29 +261,8 @@ impl Router {
         method: &str,
         accept: impl Fn(usize) -> bool,
     ) -> Option<usize> {
-        let ok = |e: &Entry| e.matches(host, method) && accept(e.index);
-        if let Some(e) = self
-            .exact
-            .get(path)
-            .and_then(|es| es.iter().find(|e| ok(e)))
-        {
-            return Some(e.index);
-        }
-        self.prefixes
-            .iter()
-            .find(|(prefix, params, e)| {
-                path.starts_with(prefix.as_str()) && ok(e) && params.captures(path).is_some()
-            })
-            .map(|(_, _, e)| e.index)
-    }
-
-    /// The parameters route `index` captures from `path` (`uri_param_*`).
-    pub fn params(&self, index: usize, path: &str) -> Vec<(String, String)> {
-        self.prefixes
-            .iter()
-            .filter(|(prefix, _, e)| e.index == index && path.starts_with(prefix.as_str()))
-            .find_map(|(_, params, _)| params.captures(path))
-            .unwrap_or_default()
+        self.match_where(host, path, method, accept)
+            .map(|m| m.index)
     }
 
     /// Returns the index of the matching route.
@@ -259,6 +289,33 @@ pub fn normalize_host(host: &str) -> String {
 mod tests {
     use super::*;
 
+    /// The parameters the route serving `path` captured.
+    fn params(r: &Router, path: &str) -> Vec<(String, String)> {
+        r.match_where("h", path, "GET", |_| true).unwrap().params
+    }
+
+    #[test]
+    fn a_match_carries_the_winning_uri_and_its_captures() {
+        let r = Router::with_params(
+            &[
+                spec(0, &["/users/me", "/users/:id"], &[], &[], 0),
+                spec(1, &["/files/*"], &[], &[], 0),
+            ],
+            true,
+        );
+        // the exact URI wins: nothing captured, even though /users/:id
+        // of the same route would capture "me"
+        let m = r.match_where("h", "/users/me", "GET", |_| true).unwrap();
+        assert_eq!((m.index, &*m.uri, m.params), (0, "/users/me", vec![]));
+        let m = r.match_where("h", "/users/7", "GET", |_| true).unwrap();
+        assert_eq!(
+            (m.index, &*m.uri, m.params),
+            (0, "/users/:id", vec![("id".to_string(), "7".to_string())])
+        );
+        let m = r.match_where("h", "/files/a", "GET", |_| true).unwrap();
+        assert_eq!((m.index, &*m.uri), (1, "/files/*"));
+    }
+
     #[test]
     fn colons_are_plain_without_uri_params() {
         // APISIX's default router: `:` is a character; `*` patterns still work
@@ -272,7 +329,7 @@ mod tests {
         assert_eq!(r.find("h", "/users/7", "GET"), None);
         assert_eq!(r.find("h", "/users/:id", "GET"), Some(0));
         assert_eq!(r.find("h", "/files/a/b", "GET"), Some(1));
-        assert_eq!(r.params(1, "/files/a/b")[0], ("path".into(), "a/b".into()));
+        assert_eq!(params(&r, "/files/a/b")[0], ("path".into(), "a/b".into()));
     }
 
     #[test]
@@ -290,7 +347,7 @@ mod tests {
         );
         assert_eq!(r.find("h", "/users/7", "GET"), Some(0));
         assert_eq!(
-            r.params(0, "/users/7"),
+            params(&r, "/users/7"),
             vec![("id".to_string(), "7".to_string())]
         );
         // exact first; a parameter is one whole segment
@@ -298,12 +355,12 @@ mod tests {
         assert_eq!(r.find("h", "/users/7/x", "GET"), Some(5));
         assert_eq!(r.find("h", "/users/7/orders/9", "GET"), Some(1));
         assert_eq!(
-            r.params(1, "/users/7/orders/9"),
+            params(&r, "/users/7/orders/9"),
             vec![("id".into(), "7".into()), ("order".into(), "9".into())]
         );
         assert_eq!(r.find("h", "/files/a/b.txt", "GET"), Some(2));
         assert_eq!(
-            r.params(2, "/files/a/b.txt")[0],
+            params(&r, "/files/a/b.txt")[0],
             ("path".into(), "a/b.txt".into())
         );
         assert_eq!(r.find("h", "/a/x/y/b", "GET"), Some(4));

@@ -581,7 +581,8 @@ impl Plugin for OpenTelemetry {
             ("user_agent.original".into(), text(user_agent.as_deref())),
         ];
         if let Some(meta) = ctx.route_meta.as_deref() {
-            let path = meta.matched_path(req.path);
+            // the route's URI, not the request's: /users/:id, not /users/7
+            let path = ctx.route_uri.as_deref().unwrap_or(req.path);
             attributes.push(("apisix.route_id".into(), text(Some(req.route_id))));
             attributes.push(("apisix.route_name".into(), text(meta.name.as_deref())));
             attributes.push(("http.route".into(), text(Some(path))));
@@ -760,6 +761,7 @@ mod tests {
                 service_name: None,
                 uris: vec!["/o/*".into()],
             })),
+            route_uri: Some("/o/*".into()),
             ..PluginCtx::default()
         }
     }

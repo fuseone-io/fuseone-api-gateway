@@ -186,19 +186,7 @@ impl Redirect {
     }
 }
 
-/// nginx's `ngx_escape_uri` (NGX_ESCAPE_URI): control characters, space,
-/// `#`, `%`, `?`, DEL and non-ASCII bytes.
-fn escape_uri(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        if !(0x20..0x7f).contains(&b) || matches!(b, b' ' | b'#' | b'%' | b'?') {
-            out.push_str(&format!("%{b:02X}"));
-        } else {
-            out.push(b as char);
-        }
-    }
-    out
-}
+use crate::uri::escape_uri;
 
 impl Plugin for Redirect {
     fn name(&self) -> &'static str {
