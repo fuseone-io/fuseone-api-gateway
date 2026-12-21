@@ -3,3 +3,5 @@ certs/
 generated/
 credentials.txt
 __pycache__/
+pki/
+dp/

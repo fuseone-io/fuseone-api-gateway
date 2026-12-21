@@ -17,13 +17,15 @@ if [ -z "${NO_BUILD:-}" ]; then
 	build frontend --build-arg NEXT_PUBLIC_API_URL=https://gateway-console.fuseone.io frontend
 	build developer-portal --build-arg NEXT_PUBLIC_API_URL=https://gateway-developers.fuseone.io developer-portal
 	build fuseone-gw gateway
+	build control-plane --target control-plane backend
 fi
 
 images=()
-for s in apisix backend frontend developer-portal fuseone-gw; do images+=("fuseone-gw-demo/$s:$tag"); done
+for s in apisix backend frontend developer-portal fuseone-gw control-plane; do images+=("fuseone-gw-demo/$s:$tag"); done
 docker save "${images[@]}" | gzip -1 | $ssh_cmd 'gunzip | docker load'
 
 $ssh_cmd "install -d -m 755 $dest"
-tar -C deploy/demo --exclude=.env --exclude=certs --exclude=generated --exclude=credentials.txt -cf - . |
+tar -C deploy/demo --exclude=.env --exclude=certs --exclude=generated --exclude=credentials.txt \
+	--exclude=pki --exclude=dp -cf - . |
 	$ssh_cmd "tar -C $dest --no-same-owner -xf -"
 echo "shipped $tag; on the host: $dest/install.sh $tag"
