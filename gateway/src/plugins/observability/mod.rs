@@ -10,6 +10,7 @@ pub mod http_logger;
 pub mod logger;
 pub mod opentelemetry;
 pub mod otlp;
+pub mod skywalking_logger;
 pub mod tcp_logger;
 pub mod udp_logger;
 

@@ -631,6 +631,9 @@ pub fn build(
         "http-logger" => Ok(Some(Box::new(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
+        "skywalking-logger" => Ok(Some(Box::new(
+            observability::skywalking_logger::SkywalkingLogger::from_conf(conf)?,
+        ))),
         "gzip" => Ok(Some(Box::new(gzip::Gzip::from_conf(conf)?))),
         "fuseone-timing" => Ok(Some(Box::new(
             observability::fuseone_timing::FuseOneTiming::from_conf(conf)?,

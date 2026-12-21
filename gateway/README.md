@@ -156,6 +156,7 @@ by all its routes, and expired windows and buckets are forgotten.
 | tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name) |
 | elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
 | clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP, credentials in `X-ClickHouse-*` headers, several endpoints |
+| skywalking-logger | ✅ | SkyWalking OAP `/v3/logs`: the log as a JSON string, service and instance names (`$hostname`), the URI as endpoint, trace context from `sw8` |
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
@@ -222,6 +223,8 @@ error pages (502, 504) and run the response phases, as in APISIX.
   route) is not supported yet. file-logger's relative paths are relative to the gateway's working
   directory (APISIX: its prefix); a moved file is noticed within a second. Requests
   that match no route are not logged (APISIX runs global rules on them).
+  skywalking-logger uses TLS for an `https` endpoint_addr and the scheme's default
+  port when it has none (APISIX speaks plain HTTP and fails without a port).
 - gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed
   bytes differ from zlib's (same content once decoded).
 - forward-auth: `uri` must be an absolute `http(s)://` URL. The auth service is called

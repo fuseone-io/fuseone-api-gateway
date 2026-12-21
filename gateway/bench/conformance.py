@@ -308,6 +308,9 @@ def block4_routes():
             "endpoint_addr": "http://logsink/ch", "user": "u", "password": "p",
             "database": "d", "logtable": "t", "batch_max_size": 1,
             "log_format": {"probe": "$http_x_probe", "u": "$uri"}}}},
+        "w3-log-sw": {"uri": "/conf/w3/log-sw", "plugins": {"proxy-rewrite": {"uri": "/conf/w3/rewritten"},
+            "skywalking-logger": {"endpoint_addr": "http://logsink:80/ignored", "batch_max_size": 1,
+                                  "service_name": "bench", "service_instance_name": "edge"}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -989,6 +992,12 @@ def log_entries(offset, path):
                 for action, doc in zip(lines[::2], lines[1::2]):
                     out[doc.get("probe")] = ({**doc, "_action": action}, headers)
                 continue
+            if rec["path"] == "/v3/logs":
+                # skywalking-logger: each entry carries the log as a JSON string
+                for sw in json.loads(body):
+                    entry = json.loads(sw.pop("body")["json"]["json"])
+                    out[entry["request"]["headers"].get("x-probe")] = ({**entry, "_sw": sw}, headers)
+                continue
             if body.startswith("INSERT INTO "):
                 statement, body = body.split(" FORMAT JSONEachRow ", 1)
                 headers = {**headers, "statement": statement}
@@ -1048,6 +1057,9 @@ def log_crosscheck(args):
         ("file", "GET", "/conf/b4/log-file", {}, None),
         ("elasticsearch", "GET", "/conf/b4/log-es", {}, None),
         ("clickhouse", "GET", "/conf/b4/log-ch", {}, None),
+        ("skywalking", "GET", "/conf/w3/log-sw?k=v",
+         {"sw8": "1-YWJj-c2VnMQ==-3-c3Zj-aW5z-L3A=-MTI3LjAuMC4xOjgw"}, None),
+        ("skywalking no trace", "GET", "/conf/w3/log-sw", {"sw8": "1-YW+j-c2Vn-x-a-b-c-d"}, None),
     ]
     file_log = os.path.join(os.path.dirname(LOG_FILE), "file.log")
     # both gateways (different users) append to it

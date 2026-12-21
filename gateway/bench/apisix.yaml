@@ -73,6 +73,10 @@ plugins:
   - file-logger
   - elasticsearch-logger
   - clickhouse-logger
+  - skywalking-logger
+  - sls-logger
+  - kafka-logger
+  - rocketmq-logger
 plugin_attr:
   prometheus:
     export_addr:
