@@ -128,7 +128,7 @@ func dpIssue(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}
 	fmt.Fprintf(out, "data plane %s of %s: serial %s, valid until %s, files in %s\n",
-		*name, env.Slug, serial, cert.NotAfter.Format(time.DateOnly), *outDir)
+		*name, env.Slug, serial, cert.NotAfter.UTC().Format(time.DateOnly)+" UTC", *outDir)
 	return nil
 }
 
@@ -181,12 +181,12 @@ func dpList(ctx context.Context, args []string, out io.Writer) error {
 		return err
 	}
 	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(w, "NAME\tSERIAL\tEXPIRES\tSTATUS\tLAST SEEN\tREVISION\tADDRESS\tVERSION")
+	fmt.Fprintln(w, "NAME\tSERIAL\tEXPIRES (UTC)\tSTATUS\tLAST SEEN (UTC)\tREVISION\tADDRESS\tVERSION")
 	stamp := func(t *time.Time) string {
 		if t == nil {
 			return "-"
 		}
-		return t.Format(time.DateTime)
+		return t.UTC().Format(time.DateTime)
 	}
 	for _, d := range dps {
 		state := "active"
@@ -194,7 +194,7 @@ func dpList(ctx context.Context, args []string, out io.Writer) error {
 			state = "revoked " + stamp(d.RevokedAt)
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", d.Name, d.CertSerial,
-			d.CertExpiresAt.Format(time.DateOnly), state, stamp(d.LastSeenAt), d.LastRevision,
+			d.CertExpiresAt.UTC().Format(time.DateOnly), state, stamp(d.LastSeenAt), d.LastRevision,
 			orDash(d.LastAddr), orDash(d.Version))
 	}
 	return w.Flush()

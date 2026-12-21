@@ -1,0 +1,952 @@
+//! The control plane source: one gRPC `Watch` stream to the control plane,
+//! which answers with this data plane's environment configuration, then with
+//! every new revision. The data plane is known by its client certificate.
+//!
+//! TLS is the proxy's own OpenSSL (vendored, static), TLS 1.3 only, with the
+//! hybrid post-quantum X25519MLKEM768 preferred; only the control plane's CA
+//! is trusted, never the system's.
+//!
+//! The last snapshot received can be kept in a cache file, so that a data
+//! plane restarted while the control plane is unreachable still serves its
+//! last configuration.
+
+use crate::config::Snapshot;
+use crate::engine::compile;
+use crate::metrics::metrics;
+use crate::provider::{publish, Compose, Store};
+use arc_swap::ArcSwap;
+use hyper_util::rt::TokioIo;
+use log::{error, info, warn};
+use openssl::ssl::{SslConnector, SslFiletype, SslMethod, SslVersion};
+use openssl::x509::store::X509StoreBuilder;
+use openssl::x509::X509;
+use pb::config_discovery_client::ConfigDiscoveryClient;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::Instant;
+use tonic::transport::{Channel, Endpoint, Uri};
+
+pub mod pb {
+    tonic::include_proto!("fuseone.controlplane.v1");
+}
+
+/// Where the control plane is and how to reach it.
+#[derive(Debug, Clone)]
+pub struct ControlPlane {
+    /// `host:port`.
+    pub endpoint: String,
+    /// The name the server certificate must carry; default: the endpoint's host.
+    pub server_name: Option<String>,
+    /// The control plane's CA, the only one trusted.
+    pub ca: PathBuf,
+    /// This data plane's certificate and key.
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    /// TLS key exchange groups, OpenSSL syntax, most preferred first.
+    pub groups: String,
+    /// Where to keep the last snapshot received.
+    pub cache: Option<PathBuf>,
+    /// How long to wait for the control plane at startup before falling back
+    /// to the cache.
+    pub startup_timeout: Duration,
+}
+
+/// Snapshots up to this size are accepted (tonic's default is 4 MiB).
+const MAX_SNAPSHOT: usize = 256 << 20;
+const MAX_BACKOFF: Duration = Duration::from_secs(30);
+const TIMED_OUT: &str = "timed out";
+
+impl ControlPlane {
+    /// The TLS client: TLS 1.3, this data plane's certificate, and only the
+    /// control plane's CA trusted (`SslConnector` would also trust the
+    /// system's).
+    fn connector(&self) -> Result<SslConnector, String> {
+        let e = |what: &str, path: &std::path::Path| {
+            let what = what.to_string();
+            let path = path.display().to_string();
+            move |err: openssl::error::ErrorStack| format!("{what} {path}: {err}")
+        };
+        let mut b = SslConnector::builder(SslMethod::tls_client()).map_err(|e| e.to_string())?;
+        b.set_min_proto_version(Some(SslVersion::TLS1_3))
+            .map_err(|e| e.to_string())?;
+        let pem = std::fs::read(&self.ca)
+            .map_err(|err| format!("control plane CA {}: {err}", self.ca.display()))?;
+        let mut store = X509StoreBuilder::new().map_err(|e| e.to_string())?;
+        let cas = X509::stack_from_pem(&pem).map_err(e("control plane CA", &self.ca))?;
+        if cas.is_empty() {
+            return Err(format!(
+                "control plane CA {}: no certificate",
+                self.ca.display()
+            ));
+        }
+        for ca in cas {
+            store
+                .add_cert(ca)
+                .map_err(e("control plane CA", &self.ca))?;
+        }
+        b.set_cert_store(store.build());
+        b.set_certificate_chain_file(&self.cert)
+            .map_err(e("data plane certificate", &self.cert))?;
+        b.set_private_key_file(&self.key, SslFiletype::PEM)
+            .map_err(e("data plane key", &self.key))?;
+        b.check_private_key()
+            .map_err(e("data plane key does not match", &self.cert))?;
+        b.set_groups_list(&self.groups)
+            .map_err(|err| format!("TLS groups {}: {err}", self.groups))?;
+        b.set_alpn_protos(b"\x02h2").map_err(|e| e.to_string())?;
+        Ok(b.build())
+    }
+
+    fn server_name(&self) -> String {
+        if let Some(name) = &self.server_name {
+            return name.clone();
+        }
+        let host = self
+            .endpoint
+            .rsplit_once(':')
+            .map_or(&*self.endpoint, |(h, _)| h);
+        host.trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string()
+    }
+
+    /// An HTTP/2 channel over OpenSSL. It connects lazily and reconnects
+    /// with every new stream.
+    fn channel(&self, connector: Arc<SslConnector>) -> Result<Channel, String> {
+        let endpoint = self.endpoint.clone();
+        let name = self.server_name();
+        // The scheme only labels requests: TLS is done by the connector.
+        let channel = Endpoint::from_shared(format!("http://{}", self.endpoint))
+            .map_err(|e| format!("control plane endpoint {}: {e}", self.endpoint))?
+            .connect_timeout(Duration::from_secs(10))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(20))
+            .keep_alive_while_idle(true)
+            .connect_with_connector_lazy(tower::service_fn(move |_: Uri| {
+                let (connector, endpoint, name) =
+                    (connector.clone(), endpoint.clone(), name.clone());
+                async move {
+                    let tcp = tokio::net::TcpStream::connect(&endpoint).await?;
+                    tcp.set_nodelay(true)?;
+                    let ssl = connector
+                        .configure()
+                        .and_then(|c| c.into_ssl(&name))
+                        .map_err(std::io::Error::other)?;
+                    let mut tls =
+                        tokio_openssl::SslStream::new(ssl, tcp).map_err(std::io::Error::other)?;
+                    Pin::new(&mut tls)
+                        .connect()
+                        .await
+                        .map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>(TokioIo::new(tls))
+                }
+            }));
+        Ok(channel)
+    }
+}
+
+/// The cache file: the last snapshot received, as received.
+#[derive(Serialize, Deserialize)]
+struct Cached {
+    revision: u64,
+    environment: String,
+    config: Box<RawValue>,
+}
+
+/// Follows the control plane: what it sent last, and what is served.
+struct Follower {
+    compose: Compose,
+    store: Store,
+    cache: Option<PathBuf>,
+    /// The control plane revision received last.
+    known: u64,
+    environment: String,
+    received: Option<Snapshot>,
+    served: Option<Snapshot>,
+    /// The gateway's own revision, counting what it served.
+    revision: u64,
+}
+
+impl Follower {
+    /// Takes a snapshot from the control plane (or the cache) and serves it.
+    async fn accept(
+        &mut self,
+        revision: u64,
+        environment: &str,
+        config: &[u8],
+        from_cache: bool,
+    ) -> Result<(), String> {
+        let text =
+            std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
+        let mut snapshot = Snapshot::from_json(text)?;
+        if !snapshot.ssls.is_empty() {
+            // The control plane forwards ssls as APISIX keeps them, keys
+            // encrypted with APISIX's keyring. Certificates come from
+            // --tls-cert-dir until keys are delivered in the clear.
+            if self.received.is_none() {
+                warn!(
+                    "ignoring {} certificates of the control plane: their keys are encrypted; use --tls-cert-dir",
+                    snapshot.ssls.len()
+                );
+            }
+            snapshot.ssls.clear();
+        }
+        if !from_cache {
+            if let Some(path) = &self.cache {
+                if let Err(e) = write_cache(path, revision, environment, text).await {
+                    warn!("writing the config cache {}: {e}", path.display());
+                }
+            }
+        }
+        info!("control plane revision {revision} of environment {environment}");
+        self.known = revision;
+        self.environment = environment.to_string();
+        self.received = Some(snapshot);
+        self.refresh().await
+    }
+
+    /// Serves what was received, with the certificate directory read again.
+    async fn refresh(&mut self) -> Result<(), String> {
+        let Some(received) = &self.received else {
+            return Ok(());
+        };
+        let snapshot = self.compose.apply(received.clone()).await?;
+        if self.served.as_ref() != Some(&snapshot) {
+            self.revision += 1;
+            publish(&self.store, &snapshot, self.revision);
+            metrics().config_reloads.with_label_values(&["ok"]).inc();
+            self.served = Some(snapshot);
+        }
+        Ok(())
+    }
+
+    /// Serves the cache, if there is one. Returns whether it did.
+    async fn load_cache(&mut self) -> Result<bool, String> {
+        let Some(path) = self.cache.clone() else {
+            return Ok(false);
+        };
+        let text = match tokio::fs::read_to_string(&path).await {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let cached: Cached =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.accept(
+            cached.revision,
+            &cached.environment,
+            cached.config.get().as_bytes(),
+            true,
+        )
+        .await?;
+        Ok(true)
+    }
+}
+
+/// Writes the cache atomically: a crash never leaves half a file.
+async fn write_cache(
+    path: &std::path::Path,
+    revision: u64,
+    environment: &str,
+    config: &str,
+) -> Result<(), String> {
+    let cached = Cached {
+        revision,
+        environment: environment.to_string(),
+        config: RawValue::from_string(config.to_string()).map_err(|e| e.to_string())?,
+    };
+    let body = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("tmp");
+    tokio::fs::write(&tmp, body)
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::fs::rename(&tmp, path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .or_else(|| std::fs::read_to_string("/proc/sys/kernel/hostname").ok())
+        .map(|h| h.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// Until the first snapshot is served: where to say so, and by when.
+struct Startup {
+    ready: SyncSender<Result<(), String>>,
+    deadline: Instant,
+}
+
+/// One Watch stream, followed until it ends. Returns whether a snapshot came.
+async fn watch(
+    channel: Channel,
+    f: &mut Follower,
+    tick: &mut tokio::time::Interval,
+    startup: &mut Option<Startup>,
+) -> (bool, String) {
+    let deadline = startup.as_ref().map(|s| s.deadline);
+    let until_deadline = async {
+        match deadline {
+            Some(d) => tokio::time::sleep_until(d).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(until_deadline);
+
+    let mut client = ConfigDiscoveryClient::new(channel).max_decoding_message_size(MAX_SNAPSHOT);
+    let request = pb::WatchRequest {
+        known_revision: f.known,
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        hostname: hostname(),
+    };
+    let mut stream = tokio::select! {
+        r = client.watch(request) => match r {
+            Ok(r) => r.into_inner(),
+            Err(e) => return (false, describe(&e)),
+        },
+        _ = &mut until_deadline => return (false, TIMED_OUT.into()),
+    };
+    let mut got = false;
+    loop {
+        tokio::select! {
+            msg = stream.message() => match msg {
+                Ok(Some(snap)) => {
+                    got = true;
+                    match f.accept(snap.revision, &snap.environment, &snap.config, false).await {
+                        Ok(()) => {
+                            if let Some(s) = startup.take() {
+                                let _ = s.ready.send(Ok(()));
+                            }
+                        }
+                        Err(e) => {
+                            error!("control plane revision {} not served, keeping the last one: {e}", snap.revision);
+                            metrics().config_reloads.with_label_values(&["error"]).inc();
+                        }
+                    }
+                }
+                Ok(None) => return (got, "the control plane ended the stream".into()),
+                Err(e) => return (got, describe(&e)),
+            },
+            _ = tick.tick() => {
+                if let Err(e) = f.refresh().await {
+                    error!("config refresh failed, keeping revision {}: {e}", f.revision);
+                    metrics().config_reloads.with_label_values(&["error"]).inc();
+                }
+            }
+            _ = &mut until_deadline, if startup.is_some() => return (got, TIMED_OUT.into()),
+        }
+    }
+}
+
+fn describe(status: &tonic::Status) -> String {
+    use std::error::Error;
+    let mut text = format!("{:?}: {}", status.code(), status.message());
+    // Sources often repeat what their wrapper already said.
+    let mut source = status.source();
+    while let Some(e) = source {
+        let said = e.to_string();
+        if !text.contains(&said) {
+            text = format!("{text}: {said}");
+        }
+        source = e.source();
+    }
+    text
+}
+
+async fn follow(
+    cp: ControlPlane,
+    connector: Arc<SslConnector>,
+    mut f: Follower,
+    interval: Duration,
+    mut startup: Option<Startup>,
+) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut backoff = Duration::from_secs(1);
+    // Why the previous attempt failed: a timeout alone says little.
+    let mut last_why: Option<String> = None;
+    loop {
+        let (got, mut why) = match cp.channel(connector.clone()) {
+            Ok(channel) => watch(channel, &mut f, &mut tick, &mut startup).await,
+            Err(e) => (false, e),
+        };
+        if got {
+            backoff = Duration::from_secs(1);
+        }
+        if why == TIMED_OUT {
+            if let Some(last) = last_why.take() {
+                why = format!("{last}, then {TIMED_OUT}");
+            }
+        }
+        last_why = Some(why.clone());
+        if let Some(s) = startup.take() {
+            if Instant::now() < s.deadline {
+                startup = Some(s);
+            } else {
+                let fallback = match f.load_cache().await {
+                    Ok(true) => {
+                        warn!(
+                            "control plane {} unreachable ({why}): serving the cached revision {}",
+                            cp.endpoint, f.known
+                        );
+                        Ok(())
+                    }
+                    Ok(false) => Err(format!(
+                        "control plane {} unreachable and no cache: {why}",
+                        cp.endpoint
+                    )),
+                    Err(e) => Err(format!(
+                        "control plane {} unreachable ({why}), and the cache failed: {e}",
+                        cp.endpoint
+                    )),
+                };
+                let failed = fallback.is_err();
+                let _ = s.ready.send(fallback);
+                if failed {
+                    return;
+                }
+            }
+        }
+        warn!(
+            "control plane {}: {why}; reconnecting in {backoff:?}",
+            cp.endpoint
+        );
+        let mut wait = backoff;
+        if let Some(s) = &startup {
+            wait = wait.min(s.deadline.saturating_duration_since(Instant::now()));
+        }
+        tokio::time::sleep(wait).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+pub(crate) fn start(
+    cp: ControlPlane,
+    compose: Compose,
+    interval: Duration,
+) -> Result<Store, String> {
+    let connector = Arc::new(cp.connector()?);
+    let store: Store = Arc::new(ArcSwap::from_pointee(compile(&Snapshot::default(), 0)));
+    let follower = Follower {
+        compose,
+        store: store.clone(),
+        cache: cp.cache.clone(),
+        known: 0,
+        environment: String::new(),
+        received: None,
+        served: None,
+        revision: 0,
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let (ready, started) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("control-plane".into())
+        .spawn(move || {
+            let startup = Startup {
+                ready,
+                deadline: Instant::now() + cp.startup_timeout,
+            };
+            rt.block_on(follow(cp, connector, follower, interval, Some(startup)));
+        })
+        .map_err(|e| e.to_string())?;
+    started
+        .recv()
+        .map_err(|_| "the control plane client stopped".to_string())??;
+    Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::pb::config_discovery_server::{ConfigDiscovery, ConfigDiscoveryServer};
+    use super::pb::{ConfigSnapshot, WatchRequest};
+    use super::*;
+    use crate::provider::{self, Source};
+    use openssl::asn1::Asn1Time;
+    use openssl::bn::{BigNum, MsbOption};
+    use openssl::ec::{EcGroup, EcKey};
+    use openssl::hash::MessageDigest;
+    use openssl::nid::Nid;
+    use openssl::pkey::{PKey, Private};
+    use openssl::ssl::{
+        select_next_proto, AlpnError, SslAcceptor, SslFiletype, SslMethod, SslVerifyMode,
+    };
+    use openssl::x509::extension::{
+        BasicConstraints, ExtendedKeyUsage, KeyUsage, SubjectAlternativeName,
+    };
+    use openssl::x509::{X509NameBuilder, X509};
+    use std::path::Path;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll};
+    use std::time::Instant;
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::mpsc;
+    use tokio_stream::wrappers::{ReceiverStream, UnboundedReceiverStream};
+    use tonic::transport::server::Connected;
+    use tonic::{Request, Response, Status};
+
+    // --- a test PKI ------------------------------------------------------
+
+    struct Ca {
+        cert: X509,
+        key: PKey<Private>,
+    }
+
+    fn p256() -> PKey<Private> {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap()
+    }
+
+    fn name(cn: &str) -> openssl::x509::X509Name {
+        let mut n = X509NameBuilder::new().unwrap();
+        n.append_entry_by_text("CN", cn).unwrap();
+        n.build()
+    }
+
+    fn serial() -> openssl::asn1::Asn1Integer {
+        let mut bn = BigNum::new().unwrap();
+        bn.rand(127, MsbOption::MAYBE_ZERO, false).unwrap();
+        bn.to_asn1_integer().unwrap()
+    }
+
+    impl Ca {
+        fn new(cn: &str) -> Ca {
+            let key = p256();
+            let mut b = X509::builder().unwrap();
+            b.set_version(2).unwrap();
+            b.set_serial_number(&serial()).unwrap();
+            b.set_subject_name(&name(cn)).unwrap();
+            b.set_issuer_name(&name(cn)).unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            b.append_extension(BasicConstraints::new().critical().ca().build().unwrap())
+                .unwrap();
+            b.append_extension(KeyUsage::new().critical().key_cert_sign().build().unwrap())
+                .unwrap();
+            b.sign(&key, MessageDigest::sha256()).unwrap();
+            Ca {
+                cert: b.build(),
+                key,
+            }
+        }
+
+        /// A leaf for `cn`: a server certificate for 127.0.0.1, or a client one.
+        fn issue(&self, cn: &str, server: bool) -> (Vec<u8>, Vec<u8>) {
+            let key = p256();
+            let mut b = X509::builder().unwrap();
+            b.set_version(2).unwrap();
+            b.set_serial_number(&serial()).unwrap();
+            b.set_subject_name(&name(cn)).unwrap();
+            b.set_issuer_name(self.cert.subject_name()).unwrap();
+            b.set_pubkey(&key).unwrap();
+            b.set_not_before(&Asn1Time::days_from_now(0).unwrap())
+                .unwrap();
+            b.set_not_after(&Asn1Time::days_from_now(1).unwrap())
+                .unwrap();
+            let mut eku = ExtendedKeyUsage::new();
+            if server {
+                eku.server_auth();
+                let san = SubjectAlternativeName::new()
+                    .ip("127.0.0.1")
+                    .build(&b.x509v3_context(Some(&self.cert), None))
+                    .unwrap();
+                b.append_extension(san).unwrap();
+            } else {
+                eku.client_auth();
+            }
+            b.append_extension(eku.build().unwrap()).unwrap();
+            b.sign(&self.key, MessageDigest::sha256()).unwrap();
+            (
+                b.build().to_pem().unwrap(),
+                key.private_key_to_pem_pkcs8().unwrap(),
+            )
+        }
+    }
+
+    struct Pki {
+        dir: tempfile::TempDir,
+    }
+
+    impl Pki {
+        /// The control plane's CA, its server certificate (signed by
+        /// `server_ca`, the same CA unless given) and data plane edge-1's.
+        fn new(server_ca: Option<&Ca>) -> Pki {
+            let dir = tempfile::tempdir().unwrap();
+            let ca = Ca::new("control plane CA");
+            let (crt, key) = server_ca.unwrap_or(&ca).issue("control plane", true);
+            std::fs::write(dir.path().join("server.crt"), crt).unwrap();
+            std::fs::write(dir.path().join("server.key"), key).unwrap();
+            let (crt, key) = ca.issue("edge-1", false);
+            std::fs::write(dir.path().join("edge-1.crt"), crt).unwrap();
+            std::fs::write(dir.path().join("edge-1.key"), key).unwrap();
+            std::fs::write(dir.path().join("ca.crt"), ca.cert.to_pem().unwrap()).unwrap();
+            Pki { dir }
+        }
+
+        fn path(&self, f: &str) -> PathBuf {
+            self.dir.path().join(f)
+        }
+
+        fn data_plane(&self, endpoint: &str, timeout: Duration) -> ControlPlane {
+            ControlPlane {
+                endpoint: endpoint.into(),
+                server_name: None,
+                ca: self.path("ca.crt"),
+                cert: self.path("edge-1.crt"),
+                key: self.path("edge-1.key"),
+                groups: crate::tls::DEFAULT_GROUPS.into(),
+                cache: Some(self.path("cache.json")),
+                startup_timeout: timeout,
+            }
+        }
+    }
+
+    // --- a fake control plane over OpenSSL mutual TLS ----------------------
+
+    #[derive(Clone)]
+    struct ClientCn(String);
+
+    struct Tls(tokio_openssl::SslStream<TcpStream>, String);
+
+    impl Connected for Tls {
+        type ConnectInfo = ClientCn;
+        fn connect_info(&self) -> ClientCn {
+            ClientCn(self.1.clone())
+        }
+    }
+
+    impl AsyncRead for Tls {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_read(cx, buf)
+        }
+    }
+
+    impl AsyncWrite for Tls {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Pin::new(&mut self.get_mut().0).poll_write(cx, buf)
+        }
+        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_flush(cx)
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Pin::new(&mut self.get_mut().0).poll_shutdown(cx)
+        }
+    }
+
+    /// One Watch call: what the data plane said and who it is, and where to
+    /// push further snapshots (dropping it ends the stream).
+    struct Call {
+        req: WatchRequest,
+        cn: String,
+        tls13_group: String,
+        tx: mpsc::Sender<Result<ConfigSnapshot, Status>>,
+    }
+
+    #[derive(Clone)]
+    struct Fake {
+        current: Arc<Mutex<Option<ConfigSnapshot>>>,
+        calls: mpsc::UnboundedSender<Call>,
+    }
+
+    #[tonic::async_trait]
+    impl ConfigDiscovery for Fake {
+        type WatchStream = ReceiverStream<Result<ConfigSnapshot, Status>>;
+
+        async fn watch(
+            &self,
+            req: Request<WatchRequest>,
+        ) -> Result<Response<Self::WatchStream>, Status> {
+            let info = req
+                .extensions()
+                .get::<ClientCn>()
+                .cloned()
+                .expect("connect info");
+            let (cn, group) = info.0.split_once('|').unwrap();
+            let (tx, rx) = mpsc::channel(8);
+            let current = self.current.lock().unwrap().clone();
+            if let Some(snap) = current {
+                tx.send(Ok(snap)).await.unwrap();
+            }
+            let _ = self.calls.send(Call {
+                req: req.into_inner(),
+                cn: cn.into(),
+                tls13_group: group.into(),
+                tx,
+            });
+            Ok(Response::new(ReceiverStream::new(rx)))
+        }
+    }
+
+    struct Server {
+        rt: tokio::runtime::Runtime,
+        addr: String,
+        current: Arc<Mutex<Option<ConfigSnapshot>>>,
+        calls: mpsc::UnboundedReceiver<Call>,
+    }
+
+    impl Server {
+        fn start(pki: &Pki, first: Option<ConfigSnapshot>) -> Server {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            let mut acc = SslAcceptor::mozilla_modern_v5(SslMethod::tls_server()).unwrap();
+            acc.set_certificate_chain_file(pki.path("server.crt"))
+                .unwrap();
+            acc.set_private_key_file(pki.path("server.key"), SslFiletype::PEM)
+                .unwrap();
+            acc.set_ca_file(pki.path("ca.crt")).unwrap();
+            acc.set_verify(SslVerifyMode::PEER | SslVerifyMode::FAIL_IF_NO_PEER_CERT);
+            acc.set_alpn_select_callback(|_, client| {
+                select_next_proto(b"\x02h2", client).ok_or(AlpnError::NOACK)
+            });
+            let acc = Arc::new(acc.build());
+            let listener = rt.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            let (conns_tx, conns_rx) = mpsc::unbounded_channel::<std::io::Result<Tls>>();
+            rt.spawn(async move {
+                loop {
+                    let Ok((tcp, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let acc = acc.clone();
+                    let conns_tx = conns_tx.clone();
+                    tokio::spawn(async move {
+                        let ssl = openssl::ssl::Ssl::new(acc.context()).unwrap();
+                        let mut s = tokio_openssl::SslStream::new(ssl, tcp).unwrap();
+                        if Pin::new(&mut s).accept().await.is_err() {
+                            return; // e.g. no or untrusted client certificate
+                        }
+                        let cn = s
+                            .ssl()
+                            .peer_certificate()
+                            .and_then(|c| {
+                                c.subject_name()
+                                    .entries_by_nid(Nid::COMMONNAME)
+                                    .next()
+                                    .map(|e| {
+                                        String::from_utf8_lossy(e.data().as_slice()).into_owned()
+                                    })
+                            })
+                            .unwrap_or_default();
+                        let info = format!(
+                            "{cn}|{}",
+                            s.ssl().version_str().to_owned()
+                                + " "
+                                + &crate::tls::negotiated_group(s.ssl()).unwrap_or_default()
+                        );
+                        let _ = conns_tx.send(Ok(Tls(s, info)));
+                    });
+                }
+            });
+            let current = Arc::new(Mutex::new(first));
+            let (calls_tx, calls) = mpsc::unbounded_channel();
+            let fake = Fake {
+                current: current.clone(),
+                calls: calls_tx,
+            };
+            rt.spawn(
+                tonic::transport::Server::builder()
+                    .add_service(ConfigDiscoveryServer::new(fake))
+                    .serve_with_incoming(UnboundedReceiverStream::new(conns_rx)),
+            );
+            Server {
+                rt,
+                addr,
+                current,
+                calls,
+            }
+        }
+
+        fn next_call(&mut self) -> Call {
+            self.rt
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), self.calls.recv()).await
+                })
+                .expect("no Watch call")
+                .unwrap()
+        }
+
+        /// Makes `snap` current and pushes it on `call`'s stream.
+        fn push(&self, call: &Call, snap: ConfigSnapshot) {
+            *self.current.lock().unwrap() = Some(snap.clone());
+            self.rt.block_on(call.tx.send(Ok(snap))).unwrap();
+        }
+    }
+
+    fn routes(revision: u64, ids: &[&str]) -> ConfigSnapshot {
+        let routes: Vec<_> = ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({"id": id, "uri": format!("/{id}"),
+                    "upstream": {"type": "roundrobin", "nodes": {"127.0.0.1:1": 1}}})
+            })
+            .collect();
+        ConfigSnapshot {
+            revision,
+            environment: "prod".into(),
+            config: serde_json::to_vec(&serde_json::json!({"routes": routes, "services": [],
+                "upstreams": [], "consumers": [], "plugin_configs": [], "global_rules": [],
+                "consumer_groups": [], "ssls": [], "plugin_metadata": []}))
+            .unwrap(),
+        }
+    }
+
+    fn served(store: &Store) -> Vec<String> {
+        let mut ids: Vec<_> = store.load().routes.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    fn eventually(store: &Store, want: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while served(store) != want {
+            assert!(
+                Instant::now() < deadline,
+                "serving {:?}, want {want:?}",
+                served(store)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn start_dp(cp: ControlPlane) -> Result<Store, String> {
+        provider::start(
+            Source::ControlPlane(cp),
+            None,
+            vec![],
+            Duration::from_millis(100),
+        )
+    }
+
+    fn closed_port() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().to_string()
+    }
+
+    #[test]
+    fn follows_the_control_plane_over_mutual_post_quantum_tls() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served(&store), ["a"]);
+
+        let call = cp.next_call();
+        assert_eq!(call.cn, "edge-1");
+        assert_eq!(call.tls13_group, "TLSv1.3 X25519MLKEM768");
+        assert_eq!(call.req.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(call.req.known_revision, 0);
+
+        cp.push(&call, routes(8, &["a", "b"]));
+        eventually(&store, &["a", "b"]);
+    }
+
+    #[test]
+    fn reconnects_saying_which_revision_it_serves() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        drop(cp.next_call()); // the stream ends
+
+        let again = cp.next_call();
+        assert_eq!(again.req.known_revision, 7);
+        cp.push(&again, routes(9, &["c"]));
+        eventually(&store, &["c"]);
+    }
+
+    #[test]
+    fn starts_from_the_cache_while_the_control_plane_is_down() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        cp.push(&call, routes(8, &["a", "b"]));
+        eventually(&store, &["a", "b"]);
+        // The cache is written before the new revision is served.
+
+        let down = pki.data_plane(&closed_port(), Duration::from_millis(500));
+        let store = start_dp(down).unwrap();
+        assert_eq!(served(&store), ["a", "b"]);
+    }
+
+    #[test]
+    fn without_a_cache_an_unreachable_control_plane_fails_the_start() {
+        let pki = Pki::new(None);
+        let started = Instant::now();
+        let err = start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500)))
+            .err()
+            .expect("started");
+        assert!(err.contains("control plane"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn trusts_only_the_control_planes_ca() {
+        let pki = Pki::new(Some(&Ca::new("someone else")));
+        let cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let err = start_dp(pki.data_plane(&cp.addr, Duration::from_millis(1500)))
+            .err()
+            .expect("started");
+        assert!(err.contains("certificate verify failed"), "{err}");
+    }
+
+    #[test]
+    fn ignores_certificates_whose_keys_it_cannot_read() {
+        // The APISIX Admin API hands out ssls with encrypted keys.
+        let pki = Pki::new(None);
+        let mut snap = routes(7, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["ssls"] = serde_json::json!([{"id": "1", "cert": "-----BEGIN CERTIFICATE-----",
+            "key": "c2VjcmV0", "snis": ["example.com"]}]);
+        snap.config = serde_json::to_vec(&config).unwrap();
+        let _cp = Server::start(&pki, Some(snap));
+        let store = start_dp(pki.data_plane(&_cp.addr, Duration::from_secs(10))).unwrap();
+        assert!(
+            store.load().warnings.is_empty(),
+            "{:?}",
+            store.load().warnings
+        );
+        assert_eq!(served(&store), ["a"]);
+    }
+
+    #[test]
+    fn failures_are_described_once() {
+        let io = std::io::Error::other("failed to lookup address information");
+        let status = tonic::Status::from_error(Box::new(io));
+        let text = describe(&status);
+        assert_eq!(text.matches("failed to lookup").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn a_bad_certificate_file_fails_at_once() {
+        let pki = Pki::new(None);
+        let mut cp = pki.data_plane("127.0.0.1:1", Duration::from_secs(30));
+        cp.key = Path::new("/nonexistent").into();
+        let started = Instant::now();
+        assert!(start_dp(cp).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+}

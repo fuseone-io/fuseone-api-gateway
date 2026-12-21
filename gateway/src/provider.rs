@@ -2,15 +2,15 @@
 //! compiles a new revision only when the snapshot changed and swaps it in
 //! atomically, so requests in flight keep the revision they started with.
 //!
-//! Sources in this proof of concept:
+//! Sources:
 //! - a JSON snapshot file;
 //! - the APISIX Admin API, polled, to run side by side with APISIX on the
-//!   same routes.
-//!
-//! The target design is a stream from the control plane (Postgres as the
-//! source of truth); it plugs in here as another source.
+//!   same routes;
+//! - the control plane: a gRPC stream of the environment's configuration,
+//!   kept in Postgres (see `controlplane`).
 
 use crate::config::{parse_admin_list, Snapshot};
+use crate::controlplane::{self, ControlPlane};
 use crate::engine::{compile, Compiled};
 use crate::metrics::metrics;
 use crate::tls;
@@ -24,6 +24,7 @@ use std::time::Duration;
 pub enum Source {
     File(PathBuf),
     AdminApi { url: String, key: String },
+    ControlPlane(ControlPlane),
 }
 
 impl Source {
@@ -82,23 +83,24 @@ impl Source {
                     ssls: Vec::new(),
                 })
             }
+            Source::ControlPlane(_) => Err("the control plane streams, it is not polled".into()),
         }
     }
 }
 
 pub type Store = Arc<ArcSwap<Compiled>>;
 
-/// The configuration source plus the certificate directory, read together so
-/// that certificate changes go through the same compile-and-swap.
-struct Sources {
-    source: Source,
-    cert_dir: Option<PathBuf>,
-    skip_plugins: Vec<String>,
+/// What the gateway adds to and removes from every snapshot, whatever its
+/// source: the certificates of the certificate directory, read with each
+/// snapshot so that their changes go through the same compile-and-swap, and
+/// the skipped plugins.
+pub(crate) struct Compose {
+    pub(crate) cert_dir: Option<PathBuf>,
+    pub(crate) skip_plugins: Vec<String>,
 }
 
-impl Sources {
-    async fn fetch(&self, http: &reqwest::Client) -> Result<Snapshot, String> {
-        let mut snapshot = self.source.fetch(http).await?;
+impl Compose {
+    pub(crate) async fn apply(&self, mut snapshot: Snapshot) -> Result<Snapshot, String> {
         if let Some(dir) = &self.cert_dir {
             let dir = dir.clone();
             let ssls = tokio::task::spawn_blocking(move || tls::load_dir(&dir))
@@ -111,7 +113,7 @@ impl Sources {
     }
 }
 
-fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
+pub(crate) fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
     let compiled = compile(snapshot, revision);
     for w in &compiled.warnings {
         warn!("config revision {revision}: {w}");
@@ -124,20 +126,27 @@ fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
     metrics().config_revision.set(revision as i64);
 }
 
-/// Loads the first snapshot, then watches the source in a background thread.
+/// Loads the first snapshot, then follows the source in a background thread.
 /// Fails when the first load fails, so a misconfigured gateway does not
-/// start serving 404 for everything.
+/// start serving 404 for everything. `interval` is how often a polled source,
+/// and the certificate directory, are read again.
 pub fn start(
     source: Source,
     cert_dir: Option<PathBuf>,
     skip_plugins: Vec<String>,
     interval: Duration,
 ) -> Result<Store, String> {
-    let source = Sources {
-        source,
+    let compose = Compose {
         cert_dir,
         skip_plugins,
     };
+    match source {
+        Source::ControlPlane(cp) => controlplane::start(cp, compose, interval),
+        source => poll(source, compose, interval),
+    }
+}
+
+fn poll(source: Source, compose: Compose, interval: Duration) -> Result<Store, String> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -146,7 +155,10 @@ pub fn start(
         .timeout(Duration::from_secs(10))
         .build()
         .map_err(|e| e.to_string())?;
-    let first = rt.block_on(source.fetch(&http))?;
+    let fetch = move |rt: &tokio::runtime::Runtime| {
+        rt.block_on(async { compose.apply(source.fetch(&http).await?).await })
+    };
+    let first = fetch(&rt)?;
     let store: Store = Arc::new(ArcSwap::from_pointee(compile(&Snapshot::default(), 0)));
     publish(&store, &first, 1);
     metrics().config_reloads.with_label_values(&["ok"]).inc();
@@ -159,7 +171,7 @@ pub fn start(
             let mut revision = 1;
             loop {
                 std::thread::sleep(interval);
-                match rt.block_on(source.fetch(&http)) {
+                match fetch(&rt) {
                     Ok(snapshot) if snapshot != last => {
                         revision += 1;
                         publish(&watched, &snapshot, revision);

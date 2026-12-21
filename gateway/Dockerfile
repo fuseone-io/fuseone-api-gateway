@@ -9,6 +9,8 @@ WORKDIR /src
 
 FROM build-env AS build
 COPY Cargo.toml Cargo.lock* ./
+COPY build.rs ./
+COPY proto ./proto
 COPY src ./src
 # No BuildKit cache mounts: the image also builds with Docker's classic builder.
 RUN cargo build --release --locked && cp target/release/fuseone-gw /fuseone-gw

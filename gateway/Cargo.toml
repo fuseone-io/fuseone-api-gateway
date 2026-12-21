@@ -22,7 +22,7 @@ http = "1"
 log = "0.4"
 env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["unbounded_depth"] }
+serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 arc-swap = "1"
 rand = "0.8"
 flate2 = "1"
@@ -36,6 +36,14 @@ foreign-types = "0.3"
 jsonwebtoken = { version = "9", default-features = false, features = ["use_pem"] }
 tikv-jemallocator = { version = "0.6", optional = true }
 mimalloc = { version = "0.1", optional = true, default-features = false }
+# Control plane client: gRPC over the same (vendored) OpenSSL as the proxy.
+tonic = { version = "0.14", default-features = false, features = ["codegen", "transport", "router"] }
+tonic-prost = "0.14"
+prost = "0.14"
+tokio-openssl = "0.6"
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+tokio-stream = { version = "0.1", features = ["net"] }
 
 [features]
 # mimalloc measured fastest in bench/ (see bench/README.md). Build with
@@ -43,6 +51,11 @@ mimalloc = { version = "0.1", optional = true, default-features = false }
 default = ["mimalloc"]
 jemalloc = ["dep:tikv-jemallocator"]
 mimalloc = ["dep:mimalloc"]
+
+[build-dependencies]
+# protox compiles the .proto in Rust: no protoc needed to build.
+protox = "0.10"
+tonic-prost-build = "0.14"
 
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
