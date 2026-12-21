@@ -376,7 +376,7 @@ fn decode_answer(body: &[u8]) -> Option<Value> {
 }
 
 /// A network error as lua-resty-http reports it.
-fn describe(e: &reqwest::Error) -> String {
+pub(crate) fn describe(e: &reqwest::Error) -> String {
     if e.is_timeout() {
         return "timeout".into();
     }

@@ -1,0 +1,179 @@
+{
+  "realm": "bench",
+  "enabled": true,
+  "sslRequired": "none",
+  "accessTokenLifespan": 3600,
+  "roles": {
+    "realm": [
+      {
+        "name": "admin"
+      },
+      {
+        "name": "member"
+      }
+    ],
+    "client": {
+      "fuse": [
+        {
+          "name": "uma_protection"
+        }
+      ]
+    }
+  },
+  "users": [
+    {
+      "username": "ann",
+      "enabled": true,
+      "email": "ann@example.com",
+      "emailVerified": true,
+      "firstName": "Ann",
+      "lastName": "Bench",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "ann-pw",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "admin",
+        "member"
+      ]
+    },
+    {
+      "username": "bob",
+      "enabled": true,
+      "email": "bob@example.com",
+      "emailVerified": true,
+      "firstName": "Bob",
+      "lastName": "Bench",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "bob-pw",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "member"
+      ]
+    },
+    {
+      "username": "service-account-fuse",
+      "enabled": true,
+      "serviceAccountClientId": "fuse",
+      "clientRoles": {
+        "fuse": [
+          "uma_protection"
+        ]
+      }
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "fuse",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "fuse-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": true,
+      "authorizationServicesEnabled": true,
+      "authorizationSettings": {
+        "allowRemoteResourceManagement": true,
+        "policyEnforcementMode": "ENFORCING",
+        "decisionStrategy": "UNANIMOUS",
+        "scopes": [
+          {
+            "name": "GET"
+          },
+          {
+            "name": "POST"
+          },
+          {
+            "name": "view"
+          }
+        ],
+        "resources": [
+          {
+            "name": "orders",
+            "uris": [
+              "/conf/b6/kc-lazy/orders/*"
+            ],
+            "scopes": [
+              {
+                "name": "GET"
+              },
+              {
+                "name": "POST"
+              }
+            ]
+          },
+          {
+            "name": "reports",
+            "uris": [
+              "/conf/b6/kc-lazy/reports"
+            ],
+            "scopes": [
+              {
+                "name": "view"
+              }
+            ]
+          }
+        ],
+        "policies": [
+          {
+            "name": "member",
+            "type": "role",
+            "logic": "POSITIVE",
+            "decisionStrategy": "UNANIMOUS",
+            "config": {
+              "roles": "[{\"id\": \"member\", \"required\": false}]"
+            }
+          },
+          {
+            "name": "admin",
+            "type": "role",
+            "logic": "POSITIVE",
+            "decisionStrategy": "UNANIMOUS",
+            "config": {
+              "roles": "[{\"id\": \"admin\", \"required\": false}]"
+            }
+          },
+          {
+            "name": "orders-read",
+            "type": "scope",
+            "logic": "POSITIVE",
+            "decisionStrategy": "UNANIMOUS",
+            "config": {
+              "resources": "[\"orders\"]",
+              "applyPolicies": "[\"member\"]",
+              "scopes": "[\"GET\"]"
+            }
+          },
+          {
+            "name": "orders-write",
+            "type": "scope",
+            "logic": "POSITIVE",
+            "decisionStrategy": "UNANIMOUS",
+            "config": {
+              "resources": "[\"orders\"]",
+              "applyPolicies": "[\"admin\"]",
+              "scopes": "[\"POST\"]"
+            }
+          },
+          {
+            "name": "reports",
+            "type": "resource",
+            "logic": "POSITIVE",
+            "decisionStrategy": "UNANIMOUS",
+            "config": {
+              "resources": "[\"reports\"]",
+              "applyPolicies": "[\"admin\"]"
+            }
+          }
+        ]
+      }
+    }
+  ]
+}

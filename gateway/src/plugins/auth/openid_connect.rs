@@ -339,7 +339,7 @@ fn now() -> i64 {
 }
 
 /// `ngx.escape_uri`: everything but unreserved characters is %-escaped.
-fn escape_uri(s: &str) -> String {
+pub(crate) fn escape_uri(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {

@@ -14,7 +14,8 @@ pub mod transform;
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
 pub use auth::{
-    basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, ldap_auth, opa, openid_connect,
+    authz_keycloak, basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, ldap_auth, opa,
+    openid_connect,
 };
 pub use security::{
     consumer_restriction, cors, csrf, request_validation, restrictions, threat_protection,
@@ -627,6 +628,9 @@ pub fn build(
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
         "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
         "ldap-auth" => Ok(Some(Box::new(ldap_auth::LdapAuth::from_conf(conf)?))),
+        "authz-keycloak" => Ok(Some(Box::new(authz_keycloak::AuthzKeycloak::from_conf(
+            conf,
+        )?))),
         "openid-connect" => Ok(Some(Box::new(openid_connect::OpenidConnect::from_conf(
             conf,
         )?))),
@@ -962,10 +966,10 @@ mod tests {
 
     #[test]
     fn unknown_plugins_are_reported_as_unsupported() {
-        let err = build("authz-keycloak", &json!({}), "route:1", &Upstreams::new())
+        let err = build("wolf-rbac", &json!({}), "route:1", &Upstreams::new())
             .err()
             .unwrap();
-        assert_eq!(err, BuildError::Unsupported("authz-keycloak".into()));
+        assert_eq!(err, BuildError::Unsupported("wolf-rbac".into()));
     }
 
     #[test]

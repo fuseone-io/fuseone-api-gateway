@@ -75,6 +75,20 @@ services:
     volumes:
       - ./opa:/policies:ro
 
+  # authz-keycloak's server: realm bench (keycloak/bench-realm.json). Tokens
+  # name http://keycloak:8080 as issuer however they are asked for (18180 on
+  # the host).
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.3
+    command: ["start-dev", "--import-realm", "--hostname=http://keycloak:8080", "--http-port=8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "18180:8080"
+
   # ldap-auth's directory: users ann and bob under ou=users,dc=example,dc=org
   ldap:
     image: bitnamilegacy/openldap:2.6

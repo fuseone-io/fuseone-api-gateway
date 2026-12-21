@@ -238,8 +238,8 @@ fn base_config(upstream: u16) -> Value {
             {"id": "rewrite", "uri": "/old/*", "upstream_id": "u1",
              "plugins": {"proxy-rewrite": {"regex_uri": ["^/old/(.*)", "/new/$1"],
                                            "headers": {"set": {"X-Env": "demo"}}}}},
-            {"id": "unsupported", "uri": "/keycloak", "upstream_id": "u1",
-             "plugins": {"authz-keycloak": {}}}
+            {"id": "unsupported", "uri": "/unsupported", "upstream_id": "u1",
+             "plugins": {"wolf-rbac": {}}}
         ],
         "upstreams": [{"id": "u1", "nodes": {format!("127.0.0.1:{upstream}"): 1}}],
         "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
@@ -369,7 +369,7 @@ fn route_with_unsupported_plugin_fails_closed() {
     let gw = start_gateway(base_config(start_echo_upstream()));
     assert_eq!(
         client()
-            .get(format!("{}/keycloak", gw.base))
+            .get(format!("{}/unsupported", gw.base))
             .send()
             .unwrap()
             .status(),

@@ -1016,11 +1016,106 @@ def block6_routes(base):
         "b6-ldap-hide": route("ldap-hide", {**ldap, "hide_credentials": True, "realm": "corp"}),
         "b6-ldap-uid": route("ldap-uid", {**ldap, "uid": "uid"}),
         "b6-ldap-down": route("ldap-down", {**ldap, "ldap_uri": "127.0.0.1:1"}),
+        **keycloak_routes(),
         "b6-ldaps": route("ldaps", {**ldap, "ldap_uri": "ldap:1636", "use_tls": True}),
         # the certificate is self-signed
         "b6-ldaps-verify": route("ldaps-verify", {**ldap, "ldap_uri": "ldap:1636", "use_tls": True,
                                                   "tls_verify": True}),
     }
+
+
+KC = "http://keycloak:8080/realms/bench"
+KC_HOST = "http://127.0.0.1:18180/realms/bench"
+
+
+def keycloak_routes():
+    """authz-keycloak against Keycloak (keycloak/bench-realm.json): bob is a
+    member (orders GET), ann an admin too (orders POST, reports)."""
+    token = f"{KC}/protocol/openid-connect/token"
+    kc = {"client_id": "fuse", "token_endpoint": token}
+    lazy = {"client_id": "fuse", "client_secret": "fuse-secret",
+            "discovery": f"{KC}/.well-known/uma2-configuration", "lazy_load_paths": True}
+    route = lambda path, conf, uri=None: {"uri": uri or f"/conf/b6/{path}",
+                                          "plugins": {"authz-keycloak": conf}}
+    return {
+        "b6-kc-read": route("kc-read", {**kc, "permissions": ["orders#GET"]}),
+        "b6-kc-write": route("kc-write", {**kc, "permissions": ["orders#POST"]}),
+        "b6-kc-both": route("kc-both", {**kc, "permissions": ["orders#GET, POST"]}),
+        "b6-kc-two": route("kc-two", {**kc, "permissions": ["orders#GET", "reports"]}),
+        "b6-kc-method": route("kc-method", {**kc, "permissions": ["orders"], "http_method_as_scope": True}),
+        "b6-kc-redirect": route("kc-redirect", {**kc, "permissions": ["reports"],
+                                                "access_denied_redirect_uri": "https://example.com/denied"}),
+        "b6-kc-none": route("kc-none", kc),
+        "b6-kc-permissive": route("kc-permissive", {**kc, "policy_enforcement_mode": "PERMISSIVE"}),
+        "b6-kc-disc": route("kc-disc", {"client_id": "fuse", "permissions": ["reports"],
+                                        "discovery": f"{KC}/.well-known/openid-configuration"}),
+        "b6-kc-lazy": route("kc-lazy", {**lazy, "http_method_as_scope": True}, "/conf/b6/kc-lazy/*"),
+        # the service account token is kept per token endpoint and client:
+        # the secret is not asked for again
+        "b6-kc-lazy-bad": route("kc-lazy-bad", {**lazy, "client_secret": "wrong"}),
+        "b6-kc-lazy-unknown": route("kc-lazy-unknown", {**lazy, "client_id": "nobody"}),
+        "b6-kc-login": route("kc-login", {**kc, "client_secret": "fuse-secret", "permissions": ["orders#GET"],
+            "password_grant_token_generation_incoming_uri": "/conf/b6/kc-login"}),
+        "b6-kc-down": route("kc-down", {**kc, "token_endpoint": "http://127.0.0.1:1/token",
+                                        "permissions": ["a"]}),
+        "b6-kc-disc-down": route("kc-disc-down", {"client_id": "fuse", "permissions": ["a"],
+            "discovery": "http://127.0.0.1:1/.well-known/openid-configuration"}),
+        "b6-kc-disc-404": route("kc-disc-404", {"client_id": "fuse", "permissions": ["a"],
+            "discovery": f"{KC}/.well-known/nothing"}),
+    }
+
+
+def keycloak_token(user):
+    form = urllib.parse.urlencode({"grant_type": "password", "client_id": "fuse",
+                                   "client_secret": "fuse-secret", "username": user,
+                                   "password": f"{user}-pw"}).encode()
+    with urllib.request.urlopen(f"{KC_HOST}/protocol/openid-connect/token", form) as r:
+        return json.loads(r.read())["access_token"]
+
+
+def keycloak_cases():
+    ann, bob = keycloak_token("ann"), keycloak_token("bob")
+    as_ = lambda t: {"Authorization": f"Bearer {t}"}
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    return [
+        ("kc read", "GET", "/conf/b6/kc-read", as_(bob)),
+        ("kc bare token", "GET", "/conf/b6/kc-read", {"Authorization": bob}),
+        ("kc lowercase bearer", "GET", "/conf/b6/kc-read", {"Authorization": f"bearer {bob}"}),
+        ("kc no token", "GET", "/conf/b6/kc-read", {}),
+        ("kc bad token", "GET", "/conf/b6/kc-read", as_("not-a-token")),
+        ("kc write, admin", "GET", "/conf/b6/kc-write", as_(ann)),
+        ("kc write, member", "GET", "/conf/b6/kc-write", as_(bob)),
+        ("kc both scopes, admin", "GET", "/conf/b6/kc-both", as_(ann)),
+        ("kc both scopes, member", "GET", "/conf/b6/kc-both", as_(bob)),
+        ("kc two permissions, admin", "GET", "/conf/b6/kc-two", as_(ann)),
+        ("kc two permissions, member", "GET", "/conf/b6/kc-two", as_(bob)),
+        ("kc method scope GET", "GET", "/conf/b6/kc-method", as_(bob)),
+        ("kc method scope POST", "POST", "/conf/b6/kc-method", as_(bob), "x"),
+        ("kc method scope POST admin", "POST", "/conf/b6/kc-method", as_(ann), "x"),
+        ("kc denied, redirect", "GET", "/conf/b6/kc-redirect", as_(bob)),
+        ("kc allowed, redirect", "GET", "/conf/b6/kc-redirect", as_(ann)),
+        ("kc no permissions", "GET", "/conf/b6/kc-none", as_(ann)),
+        ("kc permissive", "GET", "/conf/b6/kc-permissive", as_(bob)),
+        ("kc discovery", "GET", "/conf/b6/kc-disc", as_(ann)),
+        ("kc discovery, denied", "GET", "/conf/b6/kc-disc", as_(bob)),
+        ("kc lazy orders GET", "GET", "/conf/b6/kc-lazy/orders/7", as_(bob)),
+        ("kc lazy orders POST", "POST", "/conf/b6/kc-lazy/orders/7", as_(bob), "x"),
+        ("kc lazy orders POST admin", "POST", "/conf/b6/kc-lazy/orders/7", as_(ann), "x"),
+        ("kc lazy reports", "GET", "/conf/b6/kc-lazy/reports", as_(bob)),
+        ("kc lazy unknown path", "GET", "/conf/b6/kc-lazy/other", as_(ann)),
+        ("kc lazy, kept service token", "GET", "/conf/b6/kc-lazy-bad", as_(ann)),
+        ("kc lazy unknown client", "GET", "/conf/b6/kc-lazy-unknown", as_(ann)),
+        ("kc login", "POST", "/conf/b6/kc-login", form, "username=bob&password=bob-pw"),
+        ("kc login wrong password", "POST", "/conf/b6/kc-login", form, "username=bob&password=nope"),
+        ("kc login no username", "POST", "/conf/b6/kc-login", form, "password=bob-pw"),
+        ("kc login no password", "POST", "/conf/b6/kc-login", form, "username=bob"),
+        ("kc login other type", "POST", "/conf/b6/kc-login",
+         {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}, "username=bob&password=bob-pw"),
+        ("kc login GET", "GET", "/conf/b6/kc-login", as_(bob)),
+        ("kc token endpoint down", "GET", "/conf/b6/kc-down", as_(bob)),
+        ("kc discovery down", "GET", "/conf/b6/kc-disc-down", as_(bob)),
+        ("kc discovery 404", "GET", "/conf/b6/kc-disc-404", as_(bob)),
+    ]
 
 
 def block6_cases():
@@ -1048,7 +1143,7 @@ def block6_cases():
         ("ldaps valid", "GET", "/conf/b6/ldaps", basic("ann:ann-pw")),
         ("ldaps wrong password", "GET", "/conf/b6/ldaps", basic("ann:nope")),
         ("ldaps untrusted certificate", "GET", "/conf/b6/ldaps-verify", basic("ann:ann-pw")),
-    ]
+    ] + keycloak_cases()
 
 
 def block5_cases():
@@ -1800,6 +1895,20 @@ def json_normalized(resp):
         return resp
 
 
+def tokens_masked(resp):
+    """Keycloak's token answers: each token is new, compare the fields."""
+    status, headers, body = resp
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return resp
+    if isinstance(answer, dict):
+        for k in ("access_token", "refresh_token", "id_token", "session_state"):
+            if k in answer:
+                answer[k] = "<token>"
+    return status, headers, json.dumps(answer, sort_keys=True)
+
+
 def userinfo_decoded(resp):
     """X-Userinfo is base64 JSON whose key order APISIX's Lua tables pick at
     random: compare it decoded."""
@@ -1857,7 +1966,9 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/w2/"))
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/w2/"))
+        if path.startswith("/conf/b6/kc-login"):
+            a, g = tokens_masked(a), tokens_masked(g)
         if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
             a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
