@@ -1,0 +1,71 @@
+import { describe, it, expect, beforeEach, vi } from "vitest"
+import { dataPlaneStatus, ONLINE_WITHIN_MS } from "@/lib/data-planes"
+import type { DataPlane } from "@/types/data-plane"
+
+vi.mock("@/lib/api-client", () => ({
+  api: { listDataPlanes: vi.fn(), revokeDataPlane: vi.fn() },
+}))
+
+import { api } from "@/lib/api-client"
+import { useDataPlaneStore } from "@/stores/data-plane-store"
+
+const now = new Date("2026-12-21T12:00:00Z").getTime()
+const ago = (ms: number) => new Date(now - ms).toISOString()
+const dp = (patch: Partial<DataPlane>): DataPlane => ({
+  id: "1",
+  environment: "default",
+  name: "edge-1",
+  cert_serial: "aa",
+  cert_expires_at: "2027-12-21T00:00:00Z",
+  created_at: ago(86_400_000),
+  revoked_at: null,
+  last_seen_at: ago(10_000),
+  last_revision: 42,
+  last_addr: "10.0.0.1:5000",
+  version: "0.1.0",
+  hostname: "gw-1",
+  ...patch,
+})
+
+describe("dataPlaneStatus", () => {
+  it("tells connected, in-sync data planes", () => {
+    expect(dataPlaneStatus(dp({}), 42, now)).toEqual({ state: "online", inSync: true, expiresSoon: false })
+  })
+
+  it("tells a data plane behind the environment's revision", () => {
+    expect(dataPlaneStatus(dp({ last_revision: 40 }), 42, now)).toMatchObject({ state: "online", inSync: false })
+  })
+
+  it("tells offline, never connected, revoked and expired data planes", () => {
+    expect(dataPlaneStatus(dp({ last_seen_at: ago(ONLINE_WITHIN_MS + 1) }), 42, now).state).toBe("offline")
+    expect(dataPlaneStatus(dp({ last_seen_at: null, last_revision: 0 }), 42, now).state).toBe("never")
+    expect(dataPlaneStatus(dp({ revoked_at: ago(1000) }), 42, now).state).toBe("revoked")
+    expect(dataPlaneStatus(dp({ cert_expires_at: ago(1000) }), 42, now).state).toBe("expired")
+  })
+
+  it("warns when the certificate expires within 30 days", () => {
+    const soon = new Date(now + 10 * 86_400_000).toISOString()
+    expect(dataPlaneStatus(dp({ cert_expires_at: soon }), 42, now).expiresSoon).toBe(true)
+  })
+})
+
+describe("useDataPlaneStore", () => {
+  beforeEach(() => {
+    useDataPlaneStore.setState({ dataPlanes: [], revision: 0, loading: false })
+    vi.mocked(api.listDataPlanes).mockReset()
+    vi.mocked(api.revokeDataPlane).mockReset()
+  })
+
+  it("fetches and revokes", async () => {
+    vi.mocked(api.listDataPlanes).mockResolvedValue({ revision: 42, data_planes: [dp({})] })
+    await useDataPlaneStore.getState().fetchDataPlanes()
+    expect(useDataPlaneStore.getState().revision).toBe(42)
+    expect(useDataPlaneStore.getState().dataPlanes).toHaveLength(1)
+
+    vi.mocked(api.revokeDataPlane).mockResolvedValue(undefined)
+    vi.mocked(api.listDataPlanes).mockResolvedValue({ revision: 42, data_planes: [dp({ revoked_at: ago(0) })] })
+    await useDataPlaneStore.getState().revoke("edge-1")
+    expect(api.revokeDataPlane).toHaveBeenCalledWith("edge-1")
+    expect(useDataPlaneStore.getState().dataPlanes[0].revoked_at).not.toBeNull()
+  })
+})

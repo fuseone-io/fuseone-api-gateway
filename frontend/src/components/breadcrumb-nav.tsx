@@ -23,6 +23,7 @@ const SEGMENT_KEY_MAP: Record<string, string> = {
   "plugin-configs": "pluginConfigs",
   "global-rules": "globalRules",
   "platform-flows": "platformFlows",
+  "data-planes": "dataPlanes",
   ssl: "ssl",
   "stream-routes": "streamRoutes",
   secrets: "secrets",

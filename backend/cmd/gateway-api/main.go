@@ -205,20 +205,24 @@ func main() {
 	backupHandler := handler.NewBackupHandler(backupService, settingsRepo, cryptoService, auditLogger, logger)
 
 	// Platform flows: fuseone-gw only, kept in the control plane's store.
-	platformFlowHandler := handler.NewPlatformFlowHandler(gatewayConfigRepo,
-		func(ctx context.Context, env uuid.UUID) (uuid.UUID, error) {
-			if env != uuid.Nil {
-				return env, nil
-			}
-			def, err := envRepo.GetDefault(ctx)
-			if err != nil {
-				return uuid.Nil, err
-			}
-			if def == nil {
-				return uuid.Nil, fmt.Errorf("no default environment")
-			}
-			return def.ID, nil
-		}, auditLogger)
+	// The request's environment; uuid.Nil means the default one.
+	envOf := func(ctx context.Context, env uuid.UUID) (uuid.UUID, error) {
+		if env != uuid.Nil {
+			return env, nil
+		}
+		def, err := envRepo.GetDefault(ctx)
+		if err != nil {
+			return uuid.Nil, err
+		}
+		if def == nil {
+			return uuid.Nil, fmt.Errorf("no default environment")
+		}
+		return def.ID, nil
+	}
+	platformFlowHandler := handler.NewPlatformFlowHandler(gatewayConfigRepo, envOf, auditLogger)
+	// fuseone-gw data planes: listed and revoked here, issued with the CLI.
+	dataPlaneHandler := handler.NewDataPlaneHandler(repository.NewDataPlaneRepository(pool),
+		gatewayConfigRepo, envOf, auditLogger)
 
 	// Environment handler
 	envHandler := handler.NewEnvironmentHandler(envRepo, auditLogger, logger)
@@ -388,6 +392,10 @@ func main() {
 		registerResourceRoutes(api, "apisix/plugin-metadata", pluginMetadataHandler, "plugins")
 		registerResourceRoutes(api, "apisix/stream-routes", streamRouteHandler, "stream_routes")
 		registerResourceRoutes(api, "apisix/secrets", apisixSecretHandler, "secrets")
+
+		// Data planes: anyone who sees monitoring sees them; revoking is an admin's.
+		api.GET("/data-planes", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.List)
+		api.POST("/data-planes/:name/revoke", middleware.RequirePermission("settings:write"), dataPlaneHandler.Revoke)
 
 		// Platform flows run around every route, like global rules: same permissions.
 		flows := api.Group("/platform-flows")

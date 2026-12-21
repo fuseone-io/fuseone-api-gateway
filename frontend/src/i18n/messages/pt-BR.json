@@ -95,6 +95,7 @@
     "observability": "Observabilidade",
     "testing": "Testes",
     "monitoring": "Monitoramento",
+    "dataPlanes": "Data Planes",
     "reports": "Relatórios",
     "administration": "Administração",
     "auditLog": "Log de Auditoria",
@@ -114,6 +115,7 @@
     "streamRoutes": "Stream Proxy",
     "secrets": "Segredos",
     "monitoring": "Monitoramento",
+    "dataPlanes": "Data Planes",
     "audit": "Log de Auditoria",
     "settings": "Configurações",
     "users": "Usuários",
@@ -2619,6 +2621,35 @@
       "hosts": "Host inválido.",
       "vars": "Uma lista JSON de expressões.",
       "plugins": "Um objeto JSON."
+    }
+  },
+  "dataPlanes": {
+    "title": "Data Planes",
+    "description": "Os nós do API Gateway que servem o tráfego e seguem a configuração deste ambiente",
+    "refresh": "Atualizar",
+    "currentRevision": "Revisão atual da configuração",
+    "issueHint": "Um data plane recebe o certificado do control plane, cuja chave da CA fica offline. Emita no host do control plane:",
+    "name": "Nome",
+    "status": "Status",
+    "revision": "Revisão",
+    "lastSeen": "Último contato",
+    "version": "Versão",
+    "certificate": "Certificado",
+    "empty": "Nenhum data plane ainda",
+    "never": "nunca",
+    "behind": "{n} atrás",
+    "expires": "expira {when}",
+    "revoke": "Revogar",
+    "revokeTitle": "Revogar {name}?",
+    "revokeConfirm": "A conexão termina na hora e o certificado passa a ser recusado. Ele continua servindo a última configuração recebida até ser reiniciado; para voltar, é preciso emitir um novo certificado.",
+    "revoked": "{name} revogado",
+    "revokeFailed": "Falha ao revogar",
+    "state": {
+      "online": "Conectado",
+      "offline": "Desconectado",
+      "never": "Nunca conectou",
+      "revoked": "Revogado",
+      "expired": "Certificado expirado"
     }
   }
 }

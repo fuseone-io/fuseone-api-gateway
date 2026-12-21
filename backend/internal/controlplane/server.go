@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -51,10 +52,12 @@ type Server struct {
 	hub    *Hub
 	dps    DataPlanes
 	logger *zap.Logger
+	// Heartbeat is how often a live stream's contact is recorded.
+	Heartbeat time.Duration
 }
 
 func NewServer(hub *Hub, dps DataPlanes, logger *zap.Logger) *Server {
-	return &Server{hub: hub, dps: dps, logger: logger}
+	return &Server{hub: hub, dps: dps, logger: logger, Heartbeat: time.Minute}
 }
 
 // dataPlane identifies the caller by its verified client certificate.
@@ -113,8 +116,16 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		return err
 	}
 	sent := snap.Revision
+	// While the stream lives, contact is recorded every Heartbeat: the
+	// console tells connected data planes from the others by it.
+	beat := time.NewTicker(s.Heartbeat)
+	defer beat.Stop()
 	for {
 		select {
+		case <-beat.C:
+			if err := s.dps.Seen(ctx, dp.ID, sent, addr, req.Version, req.Hostname); err != nil {
+				s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
+			}
 		case <-ctx.Done():
 			s.logger.Info("data plane disconnected", zap.String("name", dp.Name),
 				zap.String("environment", dp.EnvironmentSlug))

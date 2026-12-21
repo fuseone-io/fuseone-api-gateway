@@ -221,3 +221,18 @@ func TestGatewayOnlyKindsAreKeptAndSurviveAnImport(t *testing.T) {
 		t.Fatal("listed an unknown kind")
 	}
 }
+
+func TestGatewayConfigRevision(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	if rev, err := repo.Revision(ctx, env); err != nil || rev != 0 {
+		t.Fatalf("new environment: %d %v", rev, err)
+	}
+	_, _ = repo.Put(ctx, env, "routes", "1", raw(`{"id":"1"}`))
+	_, _ = repo.Put(ctx, env, "routes", "2", raw(`{"id":"2"}`))
+	if rev, err := repo.Revision(ctx, env); err != nil || rev != 2 {
+		t.Fatalf("after two changes: %d %v", rev, err)
+	}
+}

@@ -21,6 +21,7 @@ import {
   ScrollText,
   Settings,
   ShieldCheck,
+  Server,
   Waypoints,
   SlidersHorizontal,
   Wifi,
@@ -116,6 +117,7 @@ const navGroups: NavGroup[] = [
     items: [
       { path: "/testing", labelKey: "testing", icon: FlaskConical },
       { path: "/monitoring", labelKey: "monitoring", icon: Activity, badge: "firing" },
+      { path: "/data-planes", labelKey: "dataPlanes", icon: Server },
       { path: "/reports", labelKey: "reports", icon: FileBarChart },
     ],
   },
