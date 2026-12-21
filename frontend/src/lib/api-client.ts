@@ -1,3 +1,5 @@
+import { activeEnvironmentId } from "@/lib/active-environment"
+
 const BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"
 
 function getToken(): string | null {
@@ -23,11 +25,6 @@ function clearTokens() {
   localStorage.removeItem("refresh_token")
 }
 
-function getActiveEnvironmentId(): string | null {
-  if (typeof document === "undefined") return null
-  const match = document.cookie.match(/(?:^|;\s*)active_environment_id=([^;]*)/)
-  return match ? decodeURIComponent(match[1]) : null
-}
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken()
@@ -40,7 +37,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     ;(headers as Record<string, string>)["Authorization"] = `Bearer ${token}`
   }
 
-  const envId = getActiveEnvironmentId()
+  const envId = activeEnvironmentId()
   if (envId) {
     ;(headers as Record<string, string>)["X-Environment-ID"] = envId
   }
@@ -59,6 +56,12 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
 
   const data = await res.json()
+
+  if (activeEnvironmentId() !== envId) {
+    // The tab switched environment while this was in flight: the answer
+    // belongs to the one left, and must not fill (or fail) the new one.
+    return new Promise<T>(() => {})
+  }
 
   if (!res.ok) {
     const msg = data?.error?.message || `Request failed (${res.status})`

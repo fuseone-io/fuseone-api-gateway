@@ -69,22 +69,14 @@ import type { Secret, GatewaySecretManager } from "@/types/api"
 import { useSecretManagerStore } from "@/stores/secret-manager-store"
 import {
   MANAGER_FIELDS,
+  MANAGER_TYPE_LABELS,
   emptyManagerForm,
+  isManagerType,
   formFromManager,
   managerRequest,
   referenceExample,
   type ManagerForm,
-  type ManagerType,
 } from "@/lib/secret-managers"
-
-// --- Secret Manager type labels ---
-
-const MANAGER_TYPE_LABELS: Record<string, { label: string; description: string }> = {
-  vault: { label: "HashiCorp Vault", description: "Store secrets in HashiCorp Vault" },
-  aws: { label: "AWS Secrets Manager", description: "Store secrets in AWS Secrets Manager" },
-  gcp: { label: "GCP Secret Manager", description: "Store secrets in Google Cloud Secret Manager" },
-  env: { label: "Environment Variables", description: "Reference environment variables on the gateway" },
-}
 
 // --- Main Page ---
 
@@ -555,7 +547,7 @@ function SecretManagersTab() {
                 <div className="flex items-center gap-2">
                   <h4 className="text-sm font-semibold">{manager.name}</h4>
                   <Badge variant="outline" className="text-[10px] uppercase">
-                    {MANAGER_TYPE_LABELS[manager.type]?.label ?? manager.type}
+                    {isManagerType(manager.type) ? MANAGER_TYPE_LABELS[manager.type].label : manager.type}
                   </Badge>
                   {manager.desc && (
                     <span className="truncate text-xs text-muted-foreground">{manager.desc}</span>
@@ -679,7 +671,7 @@ function ManagerFormDialog({
               <Select
                 value={form.type}
                 disabled={isEdit}
-                onValueChange={(v) => setForm({ ...form, type: v as ManagerType, fields: {} })}
+                onValueChange={(v) => isManagerType(v) && setForm({ ...form, type: v, fields: {} })}
               >
                 <SelectTrigger>
                   <SelectValue />

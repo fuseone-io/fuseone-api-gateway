@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { api } from "@/lib/api-client"
+import { onEnvironmentChange } from "@/lib/active-environment"
 import type { PlatformFlow } from "@/types/platform-flow"
 
 interface PlatformFlowState {
@@ -41,3 +42,6 @@ export const usePlatformFlowStore = create<PlatformFlowState>((set) => ({
     set((s) => ({ flows: s.flows.filter((f) => f.id !== id) }))
   },
 }))
+
+// The flows belong to the environment left
+onEnvironmentChange(() => usePlatformFlowStore.setState({ flows: [], loading: false }))

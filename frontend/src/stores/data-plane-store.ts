@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { api } from "@/lib/api-client"
+import { onEnvironmentChange } from "@/lib/active-environment"
 import type { DataPlane } from "@/types/data-plane"
 
 interface DataPlaneState {
@@ -32,3 +33,6 @@ export const useDataPlaneStore = create<DataPlaneState>((set, get) => ({
     await get().fetchDataPlanes()
   },
 }))
+
+// The data planes belong to the environment left
+onEnvironmentChange(() => useDataPlaneStore.setState({ dataPlanes: [], revision: 0, loading: false }))

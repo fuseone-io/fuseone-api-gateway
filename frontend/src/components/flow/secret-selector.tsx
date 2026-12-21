@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { api } from "@/lib/api-client"
+import { onEnvironmentChange } from "@/lib/active-environment"
 import type { Secret, GatewaySecretManager as SecretManager } from "@/types/api"
 
 // --- Module-level cache for secrets and managers ---
@@ -73,6 +74,13 @@ async function ensureSecretsLoaded() {
 
   await secretsFetchPromise
 }
+
+// The managers are the environment's: read them again in another one
+onEnvironmentChange(() => {
+  secretsCache = null
+  managersCache = null
+  secretsFetchPromise = null
+})
 
 // Invalidate cache when a new secret is created
 function invalidateSecretsCache() {

@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { api } from "@/lib/api-client"
+import { onEnvironmentChange } from "@/lib/active-environment"
 import type { GatewaySecretManager, SaveSecretManagerRequest } from "@/types/api"
 
 interface SecretManagerState {
@@ -41,3 +42,6 @@ export const useSecretManagerStore = create<SecretManagerState>((set) => ({
     set((s) => ({ managers: s.managers.filter((m) => m.id !== `${type}/${name}`) }))
   },
 }))
+
+// The managers belong to the environment left
+onEnvironmentChange(() => useSecretManagerStore.setState({ managers: [], loading: false }))
