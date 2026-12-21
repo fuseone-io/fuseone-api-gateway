@@ -156,3 +156,50 @@ func TestRefreshAllCatchesUpMissedChanges(t *testing.T) {
 		t.Fatalf("got %d", got.Revision)
 	}
 }
+
+// A data plane reconnecting: its new stream subscribes while the old one,
+// the environment's last, goes away. The new one must stay registered and
+// get the next revision.
+func TestAReconnectingSubscriberKeepsGettingUpdates(t *testing.T) {
+	src := &fakeSource{revs: map[uuid.UUID]int64{}}
+	hub := NewHub(src)
+	ctx := context.Background()
+	env := uuid.New()
+	src.set(env, 1)
+
+	old, _, err := hub.Subscribe(ctx, env, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5000; i++ {
+		var fresh *Sub
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); hub.Unsubscribe(old) }()
+		go func() {
+			defer wg.Done()
+			s, _, err := hub.Subscribe(ctx, env, "s")
+			if err != nil {
+				t.Error(err)
+			}
+			fresh = s
+		}()
+		wg.Wait()
+		hub.mu.Lock()
+		registered := false
+		if st, ok := hub.envs[env]; ok {
+			_, registered = st.subs[fresh]
+		}
+		hub.mu.Unlock()
+		if !registered {
+			src.set(env, int64(i+2))
+			hub.RefreshAll(ctx)
+			select {
+			case <-fresh.Updates():
+			case <-time.After(100 * time.Millisecond):
+				t.Fatalf("after %d reconnections the new subscriber gets no updates", i+1)
+			}
+		}
+		old = fresh
+	}
+}
