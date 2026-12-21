@@ -182,6 +182,18 @@ func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Read
 	return resp, nil
 }
 
+// GatewayError is the gateway's answer to a request it refused. Its message
+// may repeat what it was sent, so it goes back to the caller but never into
+// the audit log.
+type GatewayError struct {
+	Status  int
+	Message string
+}
+
+func (e *GatewayError) Error() string {
+	return fmt.Sprintf("APISIX error (%d): %s", e.Status, e.Message)
+}
+
 func (c *APISIXClient) readResponse(resp *http.Response) (json.RawMessage, error) {
 	defer resp.Body.Close()
 	bodyBytes, err := io.ReadAll(resp.Body)
@@ -192,9 +204,9 @@ func (c *APISIXClient) readResponse(resp *http.Response) (json.RawMessage, error
 	if resp.StatusCode >= 400 {
 		var apiErr APISIXErrorResponse
 		if json.Unmarshal(bodyBytes, &apiErr) == nil && apiErr.ErrorMsg != "" {
-			return nil, fmt.Errorf("APISIX error (%d): %s", resp.StatusCode, apiErr.ErrorMsg)
+			return nil, &GatewayError{Status: resp.StatusCode, Message: apiErr.ErrorMsg}
 		}
-		return nil, fmt.Errorf("APISIX error (%d): %s", resp.StatusCode, string(bodyBytes))
+		return nil, &GatewayError{Status: resp.StatusCode, Message: string(bodyBytes)}
 	}
 
 	return bodyBytes, nil

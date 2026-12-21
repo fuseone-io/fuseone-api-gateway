@@ -265,7 +265,7 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	result, err := client.CreateWithID(c.Request.Context(), "secrets/"+typ, name, body)
 	details := fmt.Sprintf(`{"type":%q,"name":%q}`, typ, name)
 	if err != nil {
-		h.audit.LogError(c, "UPDATE", "secret_manager", &id, details, err.Error())
+		h.audit.LogError(c, "UPDATE", "secret_manager", &id, details, auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("GATEWAY_ERROR", err.Error()))
 		return
 	}
@@ -290,7 +290,7 @@ func (h *GatewaySecretManagerHandler) Delete(c *gin.Context) {
 		return
 	}
 	if err := client.Delete(c.Request.Context(), "secrets/"+typ, name); err != nil {
-		h.audit.LogError(c, "DELETE", "secret_manager", &id, "", err.Error())
+		h.audit.LogError(c, "DELETE", "secret_manager", &id, "", auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("GATEWAY_ERROR", err.Error()))
 		return
 	}

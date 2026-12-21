@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -50,14 +51,24 @@ func (f *fakeFlowStore) Delete(_ context.Context, env uuid.UUID, kind, id string
 	return 1, nil
 }
 
-type fakeAuditor struct{ actions []string }
-
-func (a *fakeAuditor) LogSuccess(_ *gin.Context, action, _ string, _ *string, _ string) {
-	a.actions = append(a.actions, action)
+type fakeAuditor struct {
+	mu      sync.Mutex
+	actions []string
+	details []string // what each entry would store
 }
 
-func (a *fakeAuditor) LogError(_ *gin.Context, action, _ string, _ *string, _, _ string) {
+func (a *fakeAuditor) LogSuccess(_ *gin.Context, action, _ string, _ *string, details string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.actions = append(a.actions, action)
+	a.details = append(a.details, details)
+}
+
+func (a *fakeAuditor) LogError(_ *gin.Context, action, _ string, _ *string, details, errMsg string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	a.actions = append(a.actions, action+"!")
+	a.details = append(a.details, details+" "+errMsg)
 }
 
 func flowRouter(t *testing.T) (*gin.Engine, *fakeFlowStore, *fakeAuditor) {

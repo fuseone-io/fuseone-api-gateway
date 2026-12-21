@@ -170,11 +170,11 @@ func (h *PlatformFlowHandler) save(c *gin.Context, id, action string, status int
 		return
 	}
 	if _, err := h.store.Put(c.Request.Context(), env, platformFlowKind, id, flow); err != nil {
-		h.audit.LogError(c, action, platformFlowKind, &id, string(flow), err.Error())
+		h.audit.LogError(c, action, platformFlowKind, &id, auditSummary(flow), auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
 	}
-	h.audit.LogSuccess(c, action, platformFlowKind, &id, string(flow))
+	h.audit.LogSuccess(c, action, platformFlowKind, &id, auditSummary(flow))
 	c.JSON(status, model.NewDataResponse(flow))
 }
 
@@ -209,7 +209,7 @@ func (h *PlatformFlowHandler) Delete(c *gin.Context) {
 	}
 	id := c.Param("id")
 	if _, err := h.store.Delete(c.Request.Context(), env, platformFlowKind, id); err != nil {
-		h.audit.LogError(c, "DELETE", platformFlowKind, &id, "", err.Error())
+		h.audit.LogError(c, "DELETE", platformFlowKind, &id, "", auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
 	}

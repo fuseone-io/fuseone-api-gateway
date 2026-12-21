@@ -17,3 +17,17 @@ func TestAuditDetailsAreAlwaysJSON(t *testing.T) {
 		}
 	}
 }
+
+// Postgres refuses NUL in JSONB (SQLSTATE 22P05): the entry would be lost.
+func TestAuditDetailsHaveNoNUL(t *testing.T) {
+	for in, want := range map[string]string{
+		"a\x00b":                 `"a\ufffdb"`,
+		`{"k":"a\u0000b"}`:       `{"k":"a\ufffdb"}`,
+		`{"a\u0000":["\u0000"]}`: `{"a\ufffd":["\ufffd"]}`,
+		`{"k":"a\\u0000b"}`:      `{"k":"a\\u0000b"}`, // the text \u0000, not NUL
+	} {
+		if got := auditDetails(in); got != want {
+			t.Errorf("auditDetails(%q) = %s, want %s", in, got, want)
+		}
+	}
+}

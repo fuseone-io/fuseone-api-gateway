@@ -65,9 +65,33 @@ func auditDetails(details string) string {
 	if strings.TrimSpace(details) == "" {
 		return "{}"
 	}
-	if json.Valid([]byte(details)) {
-		return details
+	if !json.Valid([]byte(details)) {
+		b, _ := json.Marshal(details)
+		details = string(b)
 	}
-	b, _ := json.Marshal(details)
-	return string(b)
+	return withoutNUL(details)
+}
+
+// withoutNUL replaces the escape \u0000 in JSON text with \ufffd: Postgres
+// refuses NUL in JSONB. An escaped backslash followed by "u0000" is text and
+// stays.
+func withoutNUL(text string) string {
+	if !strings.Contains(text, `\u0000`) {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\\' || i+1 >= len(text) {
+			b.WriteByte(text[i])
+			continue
+		}
+		if strings.HasPrefix(text[i:], `\u0000`) {
+			b.WriteString(`\ufffd`)
+			i += len(`\u0000`) - 1
+			continue
+		}
+		b.WriteString(text[i : i+2]) // an escape: \\, \", \n...
+		i++
+	}
+	return b.String()
 }
