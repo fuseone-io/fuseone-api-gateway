@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/uuid"
@@ -20,8 +21,19 @@ import (
 
 // permissiveAdmin is an Admin API that stores nothing and accepts every write.
 func permissiveAdmin(t *testing.T) *httptest.Server {
+	return countingAdmin(t, nil)
+}
+
+// countingAdmin is permissiveAdmin, counting the creations (POST) per path.
+func countingAdmin(t *testing.T, created map[string]int) *httptest.Server {
+	var mu sync.Mutex
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if r.Method == http.MethodPost && created != nil {
+			mu.Lock()
+			created[r.URL.Path]++
+			mu.Unlock()
+		}
 		switch r.Method {
 		case http.MethodGet:
 			if strings.Count(strings.TrimPrefix(r.URL.Path, "/apisix/admin/"), "/") == 0 {
@@ -86,5 +98,60 @@ func TestDeployWithoutAnEnvironmentIsRecordedOnTheDefault(t *testing.T) {
 	list, _ := deployments.ListByAPI(ctx, def.ID)
 	if len(list) != 1 || list[0].EnvironmentID != defaultEnv {
 		t.Fatalf("deployments %+v", list)
+	}
+}
+
+// A deployment the database could not record is not reported as synced, and
+// deploying again reuses what the first attempt created on the gateway.
+func TestADeploymentNotRecordedIsNotSynced(t *testing.T) {
+	pool, _ := testdb.Pool(t)
+	ctx := context.Background()
+	created := map[string]int{}
+	admin := countingAdmin(t, created)
+	if _, err := pool.Exec(ctx, `UPDATE environments SET admin_url = $1 WHERE is_default`, admin.URL); err != nil {
+		t.Fatal(err)
+	}
+	registry := NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool),
+		&config.APISIXConfig{AdminURL: "http://127.0.0.1:1"}, zap.NewNop())
+	defs := repository.NewApiDefinitionRepository(pool)
+	svc := NewApiDefinitionService(defs, repository.NewApiDeploymentRepository(pool), registry, nil, zap.NewNop())
+	def := &model.ApiDefinition{
+		Name: "orders", SyncStatus: "draft", Version: "v1", LifecycleStatus: model.LifecycleDraft,
+		Definition: json.RawMessage(`{"name":"orders","context_path":"/orders",
+			"endpoint":{"nodes":{"backend:80":1}},
+			"flows":[{"id":"f1","name":"list","entrypoint":{"path":"/list","methods":["GET"]},"policies":[]}]}`),
+	}
+	if err := defs.Create(ctx, def); err != nil {
+		t.Fatal(err)
+	}
+
+	// the record cannot be written
+	if _, err := pool.Exec(ctx, `ALTER TABLE api_deployments RENAME TO api_deployments_away`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Deploy(ctx, def.ID, uuid.Nil, nil); err == nil {
+		t.Fatal("deploy succeeded without its record")
+	}
+	got, err := defs.GetByID(ctx, def.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.SyncStatus == "synced" {
+		t.Fatal("reported synced without a deployment record")
+	}
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE api_deployments_away RENAME TO api_deployments`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Deploy(ctx, def.ID, uuid.Nil, nil); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if got, _ = defs.GetByID(ctx, def.ID); got.SyncStatus != "synced" {
+		t.Fatalf("status after retry %q", got.SyncStatus)
+	}
+	for path, n := range created {
+		if n != 1 {
+			t.Errorf("%s created %d times", path, n)
+		}
 	}
 }

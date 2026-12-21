@@ -147,6 +147,19 @@ func (r *ApiDefinitionRepository) Update(ctx context.Context, id uuid.UUID, name
 	return nil
 }
 
+// SetGatewayIDs remembers the service and routes a deployment created on the
+// gateway, before it is recorded as done, so that deploying again updates
+// them instead of creating others.
+func (r *ApiDefinitionRepository) SetGatewayIDs(ctx context.Context, id uuid.UUID, serviceID string, routeIDs []string) error {
+	routeIDsJSON, _ := json.Marshal(routeIDs)
+	if _, err := r.pool.Exec(ctx,
+		`UPDATE api_definitions SET apisix_service_id = $2, apisix_route_ids = $3, updated_at = NOW() WHERE id = $1`,
+		id, serviceID, routeIDsJSON); err != nil {
+		return fmt.Errorf("setting api definition gateway ids: %w", err)
+	}
+	return nil
+}
+
 func (r *ApiDefinitionRepository) SetDeployed(ctx context.Context, id uuid.UUID, serviceID string, routeIDs []string) error {
 	routeIDsJSON, _ := json.Marshal(routeIDs)
 	_, err := r.pool.Exec(ctx,
