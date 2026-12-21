@@ -782,13 +782,16 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
-        let status = session.response_written().map_or(0, |r| r.status.as_u16());
+        let written = session.response_written().map(|r| r.status.as_u16());
         if ctx.plugin.upstream_status.is_none() && ctx.node.is_some() && e.is_some() {
             // the upstream could not be reached or did not answer in time
-            ctx.plugin.upstream_status = Some(status);
+            ctx.plugin.upstream_status = Some(written.unwrap_or(0));
         }
+        let status = logged_status(written, e);
         if !ctx.plugin.responders.is_empty() {
-            ctx.plugin.served = Some(Box::new(served(session, ctx)));
+            let mut served = served(session, ctx);
+            served.status = status;
+            ctx.plugin.served = Some(Box::new(served));
             let info = request_info(
                 session.req_header(),
                 &ctx.cfg,
@@ -810,6 +813,16 @@ impl ProxyHttp for Gateway {
     }
 }
 
+/// The status a request is logged and counted with: the response's, or as
+/// nginx's `$status`, 499 when the client left before any response was sent.
+fn logged_status(written: Option<u16>, e: Option<&pingora::Error>) -> u16 {
+    match written {
+        Some(status) => status,
+        None if e.is_some_and(client_went_away) => 499,
+        None => 0,
+    }
+}
+
 /// Whether the error is the client's connection dying (it closed, or reading
 /// from or writing to it failed): nothing to answer and nothing to fix.
 fn client_went_away(e: &pingora::Error) -> bool {
@@ -822,6 +835,22 @@ fn client_went_away(e: &pingora::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn logged_status_is_499_when_the_client_left_before_any_response() {
+        use super::logged_status;
+        use pingora::{Error, ErrorType};
+        let gone = Error::new(ErrorType::ConnectionClosed).into_down();
+        let upstream_down = Error::new(ErrorType::ConnectionClosed).into_up();
+        // nginx: the client closed before a response => 499 ...
+        assert_eq!(logged_status(None, Some(&gone)), 499);
+        // ... but once the response started, its status stands.
+        assert_eq!(logged_status(Some(200), Some(&gone)), 200);
+        assert_eq!(logged_status(Some(502), Some(&upstream_down)), 502);
+        assert_eq!(logged_status(None, Some(&upstream_down)), 0);
+        assert_eq!(logged_status(Some(204), None), 204);
+        assert_eq!(logged_status(None, None), 0);
+    }
 
     #[test]
     fn client_went_away_is_only_a_dead_downstream() {

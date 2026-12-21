@@ -75,7 +75,7 @@ docker compose exec logsink wget -qO- 127.0.0.1:8080/mismatches
 
 `agree`/`disagree` count requests both gateways answered, by status code.
 `apisix_only` is a request the mirror did not deliver (or fuseone-gw did not
-log) within 30 s; `fuseone_gw_only` includes traffic sent straight to
+log) within 120 s; `fuseone_gw_only` includes traffic sent straight to
 `gateway-next`. Every disagreement is also appended to `mismatches.jsonl` in
 the `logsink_data` volume.
 

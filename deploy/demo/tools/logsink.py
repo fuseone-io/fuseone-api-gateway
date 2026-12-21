@@ -18,7 +18,9 @@ from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SIDES = {os.environ["APISIX_ADDR"]: "apisix", os.environ["FUSEONE_GW_ADDR"]: "fuseone_gw"}
-PAIR_WAIT = 30  # seconds to wait for the other side before counting a request as unpaired
+# Seconds to wait for the other side before counting a request as unpaired:
+# the two gateways' log batches leave at different times.
+PAIR_WAIT = 120
 MISMATCH_FILE = "/data/mismatches.jsonl"
 MISMATCH_FILE_MAX = 20 << 20
 

@@ -136,7 +136,7 @@ def comparison_rule():
     call("PUT", APISIX_ADMIN + "/apisix/admin/global_rules/fuseone-gw-demo", {
         "plugins": {
             "proxy-mirror": {"host": "http://fuseone-gw:9080"},
-            "http-logger": {"uri": "http://logsink:8080/log", "batch_max_size": 100,
+            "http-logger": {"uri": "http://logsink:8080/log", "batch_max_size": 20,
                             "inactive_timeout": 2, "timeout": 5},
         }
     }, {"X-API-KEY": APISIX_KEY})

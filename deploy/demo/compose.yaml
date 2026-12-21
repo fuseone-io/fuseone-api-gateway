@@ -11,7 +11,12 @@
 
 name: fuseone-gw-demo
 
+# The host's resolv.conf searches "localhost fuseone.io", and Docker copies
+# that in: APISIX's resolver then turns fuseone-gw into fuseone-gw.localhost
+# (127.0.0.1, so the mirror loops into APISIX itself) and logsink into
+# logsink.localhost. "." clears the search list: compose names only.
 x-hardened: &hardened
+  dns_search: .
   cap_drop: [ALL]
   security_opt:
     - "no-new-privileges:true"
@@ -19,6 +24,7 @@ x-hardened: &hardened
 
 services:
   etcd:
+    dns_search: .
     image: bitnamilegacy/etcd:3.5
     environment:
       ALLOW_NONE_AUTHENTICATION: "yes"
@@ -35,6 +41,7 @@ services:
     restart: unless-stopped
 
   postgres:
+    dns_search: .
     image: postgres:16-alpine
     environment:
       POSTGRES_DB: fuseone_gateway
@@ -52,6 +59,7 @@ services:
     restart: unless-stopped
 
   apisix:
+    dns_search: .
     image: fuseone-gw-demo/apisix:${TAG:?run install.sh}
     depends_on:
       etcd:
@@ -209,6 +217,7 @@ services:
   # One-shot: admin password, environment row, sample APIs, global rule.
   # Run by install.sh/update.sh: docker compose run --rm bootstrap
   bootstrap:
+    dns_search: .
     image: python:3.13-alpine
     profiles: [bootstrap]
     command: ["python", "-I", "/tools/bootstrap.py"]
