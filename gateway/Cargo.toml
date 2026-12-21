@@ -69,3 +69,10 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# pingora 0.9.1 drops healthy pooled upstream connections (cloudflare/pingora#998,
+# "failed to acquire reusable stream"). The fix, upstream commits 80b68c3 and 56965c3,
+# is applied to copies of the two crates it touches. Remove when pingora > 0.9.1 ships it.
+[patch.crates-io]
+pingora-core = { path = "vendor/pingora-core" }
+pingora-pool = { path = "vendor/pingora-pool" }

@@ -9,6 +9,8 @@ WORKDIR /src
 
 FROM build-env AS build
 COPY Cargo.toml Cargo.lock* ./
+# Patched copies of pingora crates ([patch.crates-io] in Cargo.toml)
+COPY vendor ./vendor
 COPY build.rs ./
 COPY proto ./proto
 COPY src ./src
