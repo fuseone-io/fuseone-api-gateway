@@ -102,6 +102,10 @@ pub struct Ctx {
     node: Option<Node>,
     /// The upstream proxied to: the route's, or one chosen by a plugin.
     balancer: Option<Arc<Balancer>>,
+    /// The request path normalized (nginx's `$uri`), and what to send
+    /// upstream instead of the client's path, if anything (see `uri`).
+    path: String,
+    forward_path: Option<String>,
     /// The Host header as sent, and normalized (no port, lowercase).
     host: String,
     norm_host: String,
@@ -160,6 +164,7 @@ fn request_info<'a>(
     req: &'a RequestHeader,
     cfg: &'a Compiled,
     route: Option<usize>,
+    path: &'a str,
     host: &'a str,
     client_ip: &'a str,
     https: bool,
@@ -167,7 +172,7 @@ fn request_info<'a>(
     let route = route.map(|i| &cfg.routes[i]);
     RequestInfo {
         method: req.method.as_str(),
-        path: req.uri.path(),
+        path,
         query: req.uri.query(),
         host,
         headers: &req.headers,
@@ -312,6 +317,7 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             session.req_header(),
             &ctx.cfg,
             ctx.route,
+            &ctx.path,
             &ctx.norm_host,
             &ctx.client_ip,
             ctx.https,
@@ -352,6 +358,8 @@ impl ProxyHttp for Gateway {
             plugin: PluginCtx::default(),
             node: None,
             balancer: None,
+            path: String::new(),
+            forward_path: None,
             host: String::new(),
             client_ip: String::new(),
             https: false,
@@ -391,8 +399,15 @@ impl ProxyHttp for Gateway {
         let host = normalize_host(host_header);
         ctx.norm_host = host.to_string();
         let req = session.req_header();
+        let Some(normalized) = crate::uri::normalize(req.uri.path()) else {
+            send_reply(session, Reply::status_page(400), ctx).await?;
+            return Ok(true);
+        };
+        ctx.path = normalized.uri;
+        ctx.forward_path = normalized.forward;
+        let req = session.req_header();
         let method = req.method.as_str();
-        let path = req.uri.path();
+        let path = ctx.path.as_str();
 
         let cfg = ctx.cfg.clone();
         let routing = RequestInfo {
@@ -415,6 +430,7 @@ impl ProxyHttp for Gateway {
             return Ok(true);
         };
         ctx.route = Some(index);
+        ctx.plugin.uri_params = cfg.router.params(index, &ctx.path);
         let route = &cfg.routes[index];
         if let Some(limit) = route.body_limit {
             ctx.plugin.request_body = Some(read_body(session, limit).await?);
@@ -422,7 +438,7 @@ impl ProxyHttp for Gateway {
         let req = session.req_header();
         let info = RequestInfo {
             method: req.method.as_str(),
-            path: req.uri.path(),
+            path: &ctx.path,
             query: req.uri.query(),
             host: &host,
             headers: &req.headers,
@@ -531,6 +547,17 @@ impl ProxyHttp for Gateway {
         if let Some(m) = &p.upstream_method {
             if let Ok(method) = m.parse() {
                 up.set_method(method);
+            }
+        }
+        if let Some(path) = &ctx.forward_path {
+            // a dot segment was resolved: the upstream gets the resolved path
+            let uri = match up.uri.query() {
+                Some(q) => format!("{path}?{q}"),
+                None => path.clone(),
+            };
+            match uri.parse() {
+                Ok(u) => up.set_uri(u),
+                Err(e) => warn!("route {}: invalid normalized uri {uri}: {e}", route.id),
             }
         }
         if p.upstream_uri.is_some() || !p.remove_query_args.is_empty() {
@@ -718,6 +745,7 @@ impl ProxyHttp for Gateway {
             session.req_header(),
             &ctx.cfg,
             ctx.route,
+            &ctx.path,
             &ctx.norm_host,
             &ctx.client_ip,
             ctx.https,
@@ -796,6 +824,7 @@ impl ProxyHttp for Gateway {
                 session.req_header(),
                 &ctx.cfg,
                 ctx.route,
+                &ctx.path,
                 &ctx.norm_host,
                 &ctx.client_ip,
                 ctx.https,

@@ -139,6 +139,8 @@ pub struct RequestBody {
 /// State that plugins hand to later phases of the same request.
 #[derive(Default)]
 pub struct PluginCtx {
+    /// The parameters the route's URI captured (`uri_param_<name>`).
+    pub uri_params: Vec<(String, String)>,
     /// Set by the auth plugin that identified the request.
     pub consumer: Option<Arc<Consumer>>,
     /// Path and query sent upstream, when a plugin rewrites it.
