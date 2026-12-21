@@ -13,7 +13,9 @@ pub mod transform;
 
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
-pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, opa, openid_connect};
+pub use auth::{
+    basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, ldap_auth, opa, openid_connect,
+};
 pub use security::{
     consumer_restriction, cors, csrf, request_validation, restrictions, threat_protection,
 };
@@ -365,6 +367,8 @@ pub struct Consumers {
     pub by_jwt_key: HashMap<String, (Arc<Consumer>, Arc<jwt_auth::Credential>)>,
     /// hmac-auth key_id -> consumer and secret key
     pub by_hmac_key: HashMap<String, (Arc<Consumer>, String)>,
+    /// ldap-auth user_dn -> consumer
+    pub by_ldap_dn: HashMap<String, Arc<Consumer>>,
 }
 
 impl Consumers {
@@ -470,6 +474,7 @@ pub fn index_credential(
         "basic-auth" => basic_auth::index(conf, consumer, index),
         "jwt-auth" => jwt_auth::index(conf, consumer, index),
         "hmac-auth" => hmac_auth::index(conf, consumer, index),
+        "ldap-auth" => ldap_auth::index(conf, consumer, index),
         // Credentials of auth plugins this gateway does not run yet: routes
         // that use those plugins already fail closed.
         _ => Ok(()),
@@ -621,6 +626,7 @@ pub fn build(
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
         "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
+        "ldap-auth" => Ok(Some(Box::new(ldap_auth::LdapAuth::from_conf(conf)?))),
         "openid-connect" => Ok(Some(Box::new(openid_connect::OpenidConnect::from_conf(
             conf,
         )?))),

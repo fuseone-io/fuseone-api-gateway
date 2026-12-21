@@ -264,6 +264,7 @@ def setup(base):
     routes.update(block4_routes())
     routes.update(opa_routes(base))
     routes.update(block5_routes())
+    routes.update(block6_routes(base))
     routes.update(graphql_routes())
     routes.update(threat_routes())
     routes.update(masking_routes())
@@ -1002,6 +1003,54 @@ def block5_routes():
     }
 
 
+def block6_routes(base):
+    """External auth against real servers: ldap-auth against OpenLDAP (users
+    ann and bob; only ann is a consumer). The upstream echoes the credentials
+    and consumer under /conf/b6/."""
+    admin(base, "consumers", {"username": "confldap", "plugins": {
+        "ldap-auth": {"user_dn": "cn=ann,ou=users,dc=example,dc=org"}}})
+    ldap = {"ldap_uri": "ldap:1389", "base_dn": "ou=users,dc=example,dc=org"}
+    route = lambda path, conf: {"uri": f"/conf/b6/{path}", "plugins": {"ldap-auth": conf}}
+    return {
+        "b6-ldap": route("ldap", ldap),
+        "b6-ldap-hide": route("ldap-hide", {**ldap, "hide_credentials": True, "realm": "corp"}),
+        "b6-ldap-uid": route("ldap-uid", {**ldap, "uid": "uid"}),
+        "b6-ldap-down": route("ldap-down", {**ldap, "ldap_uri": "127.0.0.1:1"}),
+        "b6-ldaps": route("ldaps", {**ldap, "ldap_uri": "ldap:1636", "use_tls": True}),
+        # the certificate is self-signed
+        "b6-ldaps-verify": route("ldaps-verify", {**ldap, "ldap_uri": "ldap:1636", "use_tls": True,
+                                                  "tls_verify": True}),
+    }
+
+
+def block6_cases():
+    basic = lambda s: {"Authorization": "Basic " + base64.b64encode(s.encode()).decode(),
+                       "X-Consumer-Username": "spoof", "X-Credential-Identifier": "spoof"}
+    return [
+        ("ldap valid", "GET", "/conf/b6/ldap", basic("ann:ann-pw")),
+        ("ldap valid, credentials hidden", "GET", "/conf/b6/ldap-hide", basic("ann:ann-pw")),
+        ("ldap wrong password", "GET", "/conf/b6/ldap", basic("ann:nope")),
+        ("ldap wrong password, realm", "GET", "/conf/b6/ldap-hide", basic("ann:nope")),
+        ("ldap empty password", "GET", "/conf/b6/ldap", basic("ann:")),
+        ("ldap empty fields at the end", "GET", "/conf/b6/ldap", basic("ann::")),
+        ("ldap whitespace password", "GET", "/conf/b6/ldap", basic("ann: ")),
+        ("ldap no colon", "GET", "/conf/b6/ldap", basic("ann")),
+        ("ldap whitespace removed", "GET", "/conf/b6/ldap", basic(" an n : ann-pw ")),
+        ("ldap cut at the second colon", "GET", "/conf/b6/ldap", basic("ann:ann-pw:more")),
+        ("ldap lowercase scheme", "GET", "/conf/b6/ldap",
+         {"Authorization": "basic " + base64.b64encode(b"ann:ann-pw").decode()}),
+        ("ldap bound, not a consumer", "GET", "/conf/b6/ldap", basic("bob:bob-pw")),
+        ("ldap no authorization", "GET", "/conf/b6/ldap", {}),
+        ("ldap bearer", "GET", "/conf/b6/ldap", {"Authorization": "Bearer x"}),
+        ("ldap bad base64", "GET", "/conf/b6/ldap", {"Authorization": "Basic %%%"}),
+        ("ldap other uid", "GET", "/conf/b6/ldap-uid", basic("ann:ann-pw")),
+        ("ldap server down", "GET", "/conf/b6/ldap-down", basic("ann:ann-pw")),
+        ("ldaps valid", "GET", "/conf/b6/ldaps", basic("ann:ann-pw")),
+        ("ldaps wrong password", "GET", "/conf/b6/ldaps", basic("ann:nope")),
+        ("ldaps untrusted certificate", "GET", "/conf/b6/ldaps-verify", basic("ann:ann-pw")),
+    ]
+
+
 def block5_cases():
     now = int(time.time())
     claims = {"iss": "https://idp.example", "sub": "u1", "aud": "fuse-client", "scope": "read write",
@@ -1624,7 +1673,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
 
 
 

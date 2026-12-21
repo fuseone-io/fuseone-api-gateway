@@ -75,6 +75,23 @@ services:
     volumes:
       - ./opa:/policies:ro
 
+  # ldap-auth's directory: users ann and bob under ou=users,dc=example,dc=org
+  ldap:
+    image: bitnamilegacy/openldap:2.6
+    environment:
+      LDAP_ROOT: dc=example,dc=org
+      LDAP_ADMIN_USERNAME: admin
+      LDAP_ADMIN_PASSWORD: admin-pw
+      LDAP_USERS: ann,bob
+      LDAP_PASSWORDS: ann-pw,bob-pw
+      # ldaps on 1636 (use_tls), with the bench's self-signed certificate
+      LDAP_ENABLE_TLS: "yes"
+      LDAP_TLS_CERT_FILE: /certs/bench.crt
+      LDAP_TLS_KEY_FILE: /certs/bench.key
+      LDAP_TLS_CA_FILE: /certs/bench.crt
+    volumes:
+      - ./certs:/certs:ro
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]
