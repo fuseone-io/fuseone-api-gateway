@@ -12,8 +12,6 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
-	"github.com/fuseone/api-gateway/internal/service"
-	"go.uber.org/zap"
 )
 
 func init() {
@@ -38,8 +36,7 @@ func setupHealthTest(controlHandler http.HandlerFunc) (*UpstreamHealthHandler, *
 		APIKey:     "test-key",
 		ControlURL: controlServer.URL,
 	}
-	logger := zap.NewNop()
-	client := service.NewAPISIXClient(cfg, logger)
+	client := fallbackRegistry(cfg)
 
 	handler := NewUpstreamHealthHandler(client, &mockApiDefReaderForHealth{})
 	return handler, controlServer
@@ -53,8 +50,7 @@ func setupHealthTestWithApiDefs(controlHandler http.HandlerFunc, apiDef *model.A
 		APIKey:     "test-key",
 		ControlURL: controlServer.URL,
 	}
-	logger := zap.NewNop()
-	client := service.NewAPISIXClient(cfg, logger)
+	client := fallbackRegistry(cfg)
 
 	handler := NewUpstreamHealthHandler(client, &mockApiDefReaderForHealth{result: apiDef})
 	return handler, controlServer
@@ -151,8 +147,7 @@ func TestGetHealth_ConnectionRefused(t *testing.T) {
 		APIKey:     "test-key",
 		ControlURL: "http://localhost:1",
 	}
-	logger := zap.NewNop()
-	client := service.NewAPISIXClient(cfg, logger)
+	client := fallbackRegistry(cfg)
 	handler := NewUpstreamHealthHandler(client, &mockApiDefReaderForHealth{})
 
 	w := httptest.NewRecorder()

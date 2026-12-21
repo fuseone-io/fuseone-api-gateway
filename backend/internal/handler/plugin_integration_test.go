@@ -22,7 +22,6 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/service"
-	"go.uber.org/zap"
 )
 
 // --- Test Helpers ---
@@ -120,7 +119,7 @@ func newMockAPISIXClient(url string) *service.APISIXClient {
 		APIKey:     "test-key",
 		ControlURL: "http://localhost:9090",
 	}
-	return service.NewAPISIXClient(cfg, zap.NewNop())
+	return fallbackRegistry(cfg).Fallback()
 }
 
 func baseUpstream() map[string]interface{} {
@@ -150,10 +149,10 @@ func TestPluginThreatProtection_SQLInjectionConfig(t *testing.T) {
 				"action": "reject",
 				"injection": map[string]interface{}{
 					"sql_injection": true,
-					"xss":          true,
-					"scan_query":   true,
-					"scan_body":    true,
-					"scan_headers": false,
+					"xss":           true,
+					"scan_query":    true,
+					"scan_body":     true,
+					"scan_headers":  false,
 				},
 				"json": map[string]interface{}{
 					"max_depth":          20,
@@ -201,8 +200,8 @@ func TestPluginThreatProtection_XSSOnlyConfig(t *testing.T) {
 				"action": "reject",
 				"injection": map[string]interface{}{
 					"sql_injection": false,
-					"xss":          true,
-					"scan_body":    true,
+					"xss":           true,
+					"scan_body":     true,
 				},
 			},
 		},
@@ -234,7 +233,7 @@ func TestPluginThreatProtection_LogMode(t *testing.T) {
 				"action": "log",
 				"injection": map[string]interface{}{
 					"sql_injection": true,
-					"xss":          true,
+					"xss":           true,
 				},
 			},
 		},
@@ -300,10 +299,10 @@ func TestPluginThreatProtection_FullScanEnabled(t *testing.T) {
 				"action": "reject",
 				"injection": map[string]interface{}{
 					"sql_injection": true,
-					"xss":          true,
-					"scan_headers": true,
-					"scan_query":   true,
-					"scan_body":    true,
+					"xss":           true,
+					"scan_headers":  true,
+					"scan_query":    true,
+					"scan_body":     true,
 				},
 			},
 		},
