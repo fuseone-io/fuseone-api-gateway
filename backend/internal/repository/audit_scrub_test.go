@@ -16,7 +16,8 @@ func TestOldAuditEntriesLoseTheirValues(t *testing.T) {
 	insert := func(kind, details string) {
 		t.Helper()
 		if _, err := pool.Exec(ctx,
-			`INSERT INTO audit_logs (user_id, user_name, action, resource_type, details, status) SELECT id, 'admin', 'UPDATE', $1, $2, 'success' FROM users LIMIT 1`,
+			`INSERT INTO audit_logs (user_id, user_name, action, resource_type, details, status, error_message)
+			 SELECT id, 'admin', 'UPDATE', $1, $2, 'error', 'APISIX error (400): SECRET-echoed' FROM users LIMIT 1`,
 			kind, details); err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +36,7 @@ func TestOldAuditEntriesLoseTheirValues(t *testing.T) {
 		t.Fatalf("migration: %v", err)
 	}
 
-	rows, err := pool.Query(ctx, `SELECT resource_type, details::text FROM audit_logs ORDER BY id`)
+	rows, err := pool.Query(ctx, `SELECT resource_type, details::text || error_message FROM audit_logs WHERE resource_type <> 'user' ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,13 +54,17 @@ func TestOldAuditEntriesLoseTheirValues(t *testing.T) {
 			t.Errorf("%s keeps a value: %s", kind, d)
 		}
 	}
-	if got["ssls"] != `{"fields": ["cert", "key", "snis"], "redacted": true}` {
+	if got["ssls"] != `{"fields": ["cert", "key", "snis"], "redacted": true}redacted` {
 		t.Errorf("ssls: %s", got["ssls"])
 	}
-	if got["secrets"] != `{"fields": [], "redacted": true}` {
+	if got["secrets"] != `{"fields": [], "redacted": true}redacted` {
 		t.Errorf("secrets: %s", got["secrets"])
 	}
-	if got["user"] != `{"note": "kept"}` {
-		t.Errorf("other entries change: %s", got["user"])
+	var user string
+	if err := pool.QueryRow(ctx, `SELECT details::text || error_message FROM audit_logs WHERE resource_type = 'user'`).Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	if user != `{"note": "kept"}APISIX error (400): SECRET-echoed` {
+		t.Errorf("other entries change: %s", user)
 	}
 }

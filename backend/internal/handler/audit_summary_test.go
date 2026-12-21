@@ -2,6 +2,8 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,13 +13,14 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/service"
 )
 
 // Bodies the console sends, each with secrets marked SECRET.
 var sensitiveBodies = map[string]string{
 	"ssls": `{"id":"api","snis":["api.example.com"],"cert":"-----BEGIN CERTIFICATE-----SECRET-cert",` +
 		`"key":"-----BEGIN PRIVATE KEY-----SECRET-key","certs":["SECRET-c2"],"keys":["SECRET-k2"]}`,
-	"consumers": `{"username":"alice","desc":"Alice","plugins":{"key-auth":{"key":"SECRET-apikey"},` +
+	"consumers": `{"username":"alice","desc":"SECRET-free-text","plugins":{"key-auth":{"key":"SECRET-apikey"},` +
 		`"basic-auth":{"username":"alice","password":"SECRET-pass"},"jwt-auth":{"key":"k","secret":"SECRET-jwt"}}}`,
 	"secrets": `{"uri":"https://vault.example.com","prefix":"kv","token":"SECRET-vault"}`,
 	"routes": `{"id":"r1","name":"Orders","uris":["/orders/*"],"methods":["GET"],"hosts":["api.example.com"],` +
@@ -55,7 +58,7 @@ func TestAuditSummaryTellsWhatChanged(t *testing.T) {
 		!sameStrings(ssl["fields"], "cert", "certs", "id", "key", "keys", "snis") {
 		t.Errorf("ssl summary %v", ssl)
 	}
-	if consumer["username"] != "alice" || consumer["desc"] != "Alice" ||
+	if consumer["username"] != "alice" ||
 		!sameStrings(consumer["plugins"], "basic-auth", "jwt-auth", "key-auth") {
 		t.Errorf("consumer summary %v", consumer)
 	}
@@ -93,7 +96,8 @@ func TestGatewayResourceAuditKeepsNoSecrets(t *testing.T) {
 		body, _ := io.ReadAll(r.Body)
 		if strings.Contains(r.URL.Path, "/fail") {
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error_msg":"invalid configuration"}`))
+			// an error that repeats what it was sent
+			_, _ = w.Write([]byte(`{"error_msg":"invalid key SECRET-echoed"}`))
 			return
 		}
 		_, _ = w.Write([]byte(`{"key":"/apisix/x","value":` + string(body) + `}`))
@@ -128,14 +132,34 @@ func TestGatewayResourceAuditKeepsNoSecrets(t *testing.T) {
 
 func TestPlatformFlowAuditKeepsNoSecrets(t *testing.T) {
 	r, _, audit := flowRouter(t)
-	call(r, "PUT", "/platform-flows/auth", sensitiveBodies["platform_flows"])
-	call(r, "POST", "/platform-flows", sensitiveBodies["platform_flows"])
+	if w := call(r, "POST", "/platform-flows", sensitiveBodies["platform_flows"]); w.Code != http.StatusCreated {
+		t.Fatalf("create: got HTTP %d, want 201", w.Code)
+	}
+	if w := call(r, "PUT", "/platform-flows/auth", sensitiveBodies["platform_flows"]); w.Code != http.StatusOK {
+		t.Fatalf("update: got HTTP %d, want 200", w.Code)
+	}
 	if len(audit.details) != 2 {
 		t.Fatalf("audit entries %v", audit.actions)
 	}
 	for _, d := range audit.details {
 		if strings.Contains(d, "SECRET") {
 			t.Errorf("audit keeps a secret: %s", d)
+		}
+	}
+}
+
+func TestAuditErrorKeepsOnlyWhatHappened(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{&service.GatewayError{Status: 400, Message: "invalid key SECRET-echoed"}, "gateway refused the request (HTTP 400)"},
+		{fmt.Errorf("creating routes: %w", &service.GatewayError{Status: 409, Message: "SECRET"}), "gateway refused the request (HTTP 409)"},
+		{errors.New("dial tcp: SECRET-host"), "request failed"},
+	}
+	for _, tc := range cases {
+		if got := auditError(tc.err); got != tc.want {
+			t.Errorf("auditError(%v) = %q, want %q", tc.err, got, tc.want)
 		}
 	}
 }

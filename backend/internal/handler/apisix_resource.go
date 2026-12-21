@@ -76,7 +76,7 @@ func (h *APISIXResourceHandler) Create(c *gin.Context) {
 
 	result, err := client.Create(c.Request.Context(), h.resourceName, body)
 	if err != nil {
-		h.audit.LogError(c, "CREATE", h.resourceName, nil, auditSummary(body), err.Error())
+		h.audit.LogError(c, "CREATE", h.resourceName, nil, auditSummary(body), auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}
@@ -101,7 +101,7 @@ func (h *APISIXResourceHandler) Update(c *gin.Context) {
 
 	result, err := client.Update(c.Request.Context(), h.resourceName, id, body)
 	if err != nil {
-		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), err.Error())
+		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}
@@ -126,7 +126,7 @@ func (h *APISIXResourceHandler) Patch(c *gin.Context) {
 
 	result, err := client.Patch(c.Request.Context(), h.resourceName, id, body)
 	if err != nil {
-		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), err.Error())
+		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}
@@ -145,7 +145,7 @@ func (h *APISIXResourceHandler) Delete(c *gin.Context) {
 	id := c.Param("id")
 
 	if err := client.Delete(c.Request.Context(), h.resourceName, id); err != nil {
-		h.audit.LogError(c, "DELETE", h.resourceName, &id, "", err.Error())
+		h.audit.LogError(c, "DELETE", h.resourceName, &id, "", auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}

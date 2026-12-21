@@ -2,14 +2,18 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"sort"
+
+	"github.com/fuseone/api-gateway/internal/service"
 )
 
 // auditNames are the fields an audit entry repeats: they say which resource
 // changed and where it applies. Values outside this list (certificate keys,
 // plugin settings, credentials, upstream TLS) are never recorded.
 var auditNames = []string{
-	"id", "name", "desc", "username", "type", "status", "priority", "stage",
+	"id", "name", "username", "type", "status", "priority", "stage",
 	"uri", "uris", "host", "hosts", "methods", "sni", "snis",
 	"service_id", "upstream_id", "plugin_config_id", "group_id",
 }
@@ -62,4 +66,15 @@ func plainValue(v any) (any, bool) {
 		return v, true
 	}
 	return nil, false
+}
+
+// auditError says what went wrong without repeating the error's text: the
+// gateway may echo back the values it refused, and a store error may carry
+// them too.
+func auditError(err error) string {
+	var refused *service.GatewayError
+	if errors.As(err, &refused) {
+		return fmt.Sprintf("gateway refused the request (HTTP %d)", refused.Status)
+	}
+	return "request failed"
 }
