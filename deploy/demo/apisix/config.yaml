@@ -86,6 +86,8 @@ deployment:
     https_admin: false
     allow_admin:
       - 172.30.70.0/24
+      # The internal data network: control-plane import (install.sh).
+      - 172.30.71.0/24
 
   etcd:
     host:

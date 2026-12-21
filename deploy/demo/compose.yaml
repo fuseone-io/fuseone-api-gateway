@@ -125,7 +125,7 @@ services:
       RUST_LOG: info
     volumes:
       - ./dp:/dp:ro
-      - gw_cache:/cache
+      - ./cache:/cache
     networks:
       front:
         ipv4_address: 172.30.70.21
@@ -280,7 +280,6 @@ networks:
         - subnet: 172.30.71.0/24
 
 volumes:
-  gw_cache:
   etcd_data:
   pg_data:
   caddy_data:
