@@ -85,6 +85,8 @@ impl Source {
                     // The Admin API never returns private keys: certificates
                     // come from --tls-cert-dir.
                     ssls: Vec::new(),
+                    // Not an APISIX resource.
+                    platform_flows: Vec::new(),
                 })
             }
             Source::ControlPlane(_) => Err("the control plane streams, it is not polled".into()),

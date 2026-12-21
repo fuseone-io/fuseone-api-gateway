@@ -1,0 +1,167 @@
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+)
+
+type fakeFlowStore struct {
+	env   uuid.UUID
+	items map[string]json.RawMessage
+}
+
+func (f *fakeFlowStore) check(env uuid.UUID, kind string) {
+	if env != f.env || kind != "platform_flows" {
+		panic("wrong environment or kind")
+	}
+}
+
+func (f *fakeFlowStore) List(_ context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error) {
+	f.check(env, kind)
+	out := []json.RawMessage{}
+	for _, v := range f.items {
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func (f *fakeFlowStore) Get(_ context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
+	f.check(env, kind)
+	v, ok := f.items[id]
+	return v, ok, nil
+}
+
+func (f *fakeFlowStore) Put(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
+	f.check(env, kind)
+	f.items[id] = value
+	return 1, nil
+}
+
+func (f *fakeFlowStore) Delete(_ context.Context, env uuid.UUID, kind, id string) (int64, error) {
+	f.check(env, kind)
+	delete(f.items, id)
+	return 1, nil
+}
+
+type fakeAuditor struct{ actions []string }
+
+func (a *fakeAuditor) LogSuccess(_ *gin.Context, action, _ string, _ *string, _ string) {
+	a.actions = append(a.actions, action)
+}
+
+func (a *fakeAuditor) LogError(_ *gin.Context, action, _ string, _ *string, _, _ string) {
+	a.actions = append(a.actions, action+"!")
+}
+
+func flowRouter(t *testing.T) (*gin.Engine, *fakeFlowStore, *fakeAuditor) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	env := uuid.New()
+	store := &fakeFlowStore{env: env, items: map[string]json.RawMessage{}}
+	audit := &fakeAuditor{}
+	h := NewPlatformFlowHandler(store, func(context.Context, uuid.UUID) (uuid.UUID, error) { return env, nil }, audit)
+	r := gin.New()
+	g := r.Group("/platform-flows")
+	g.GET("", h.List)
+	g.GET("/:id", h.Get)
+	g.POST("", h.Create)
+	g.PUT("/:id", h.Update)
+	g.DELETE("/:id", h.Delete)
+	return r, store, audit
+}
+
+func call(r *gin.Engine, method, path, body string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+	return w
+}
+
+func TestPlatformFlowsCRUD(t *testing.T) {
+	r, store, audit := flowRouter(t)
+
+	w := call(r, "PUT", "/platform-flows/deny-internal",
+		`{"name":"Deny internal","stage":"pre","uris":["/internal/*"],"plugins":{"ip-restriction":{"blacklist":["10.0.0.0/8"]}}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("put: %d %s", w.Code, w.Body)
+	}
+	var stored map[string]any
+	_ = json.Unmarshal(store.items["deny-internal"], &stored)
+	if stored["id"] != "deny-internal" || stored["name"] != "Deny internal" {
+		t.Fatalf("stored %v", stored)
+	}
+
+	w = call(r, "POST", "/platform-flows", `{"plugins":{}}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("post: %d %s", w.Code, w.Body)
+	}
+	var created struct{ Data map[string]any }
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	if id, _ := created.Data["id"].(string); id == "" || store.items[id] == nil {
+		t.Fatalf("created %v", created.Data)
+	}
+
+	w = call(r, "GET", "/platform-flows", "")
+	var list struct {
+		Data struct {
+			List  []map[string]any `json:"list"`
+			Total int              `json:"total"`
+		}
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &list)
+	if w.Code != http.StatusOK || list.Data.Total != 2 || len(list.Data.List) != 2 {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+
+	if w = call(r, "GET", "/platform-flows/deny-internal", ""); w.Code != http.StatusOK {
+		t.Fatalf("get: %d", w.Code)
+	}
+	if w = call(r, "GET", "/platform-flows/nope", ""); w.Code != http.StatusNotFound {
+		t.Fatalf("get missing: %d", w.Code)
+	}
+	if w = call(r, "DELETE", "/platform-flows/deny-internal", ""); w.Code != http.StatusOK {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	if _, ok := store.items["deny-internal"]; ok {
+		t.Fatal("not deleted")
+	}
+	if got := strings.Join(audit.actions, ","); got != "UPDATE,CREATE,DELETE" {
+		t.Fatalf("audit %s", got)
+	}
+}
+
+func TestPlatformFlowsAreValidated(t *testing.T) {
+	r, store, _ := flowRouter(t)
+	for _, body := range []string{
+		`not json`,
+		`[]`,
+		`{"plugins":[]}`,
+		`{"stage":"middle","plugins":{}}`,
+		`{"status":2,"plugins":{}}`,
+		`{"uris":"/x","plugins":{}}`,
+		`{"uris":["x"],"plugins":{}}`,
+		`{"methods":["FETCH"],"plugins":{}}`,
+		`{"priority":1.5,"plugins":{}}`,
+		`{"vars":"x","plugins":{}}`,
+	} {
+		if w := call(r, "PUT", "/platform-flows/f", body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d", body, w.Code)
+		}
+	}
+	if w := call(r, "PUT", "/platform-flows/bad%20id", `{"plugins":{}}`); w.Code != http.StatusBadRequest {
+		t.Errorf("bad id: %d", w.Code)
+	}
+	if len(store.items) != 0 {
+		t.Fatalf("stored %v", store.items)
+	}
+	// plugins defaults to none
+	if w := call(r, "PUT", "/platform-flows/f", `{"vars":[["arg_a","==","1"]]}`); w.Code != http.StatusOK {
+		t.Fatalf("minimal flow: %d %s", w.Code, w.Body)
+	}
+}

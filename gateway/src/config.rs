@@ -23,6 +23,39 @@ pub struct Snapshot {
     /// Secret managers (`vault/1`, `aws/1`, `gcp/1`...), for the
     /// `$secret://` references of plugin settings (see `secrets`).
     pub secrets: Vec<SecretManager>,
+    /// Policies run around every matching route (see [`PlatformFlow`]).
+    pub platform_flows: Vec<PlatformFlow>,
+}
+
+/// A platform flow: plugins the platform runs on every request that matched
+/// a route and meets the flow's conditions, before (`pre`) or after (`post`)
+/// the route's own plugins. Routes cannot override nor disable them. Not an
+/// APISIX resource: it comes from the control plane or a snapshot file.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PlatformFlow {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub name: Option<String>,
+    pub desc: Option<String>,
+    /// 1 enabled, 0 disabled. Defaults to enabled.
+    pub status: Option<i64>,
+    /// Higher runs first; ties by id.
+    pub priority: i64,
+    /// `pre` (default) or `post`.
+    pub stage: Option<String>,
+    /// Conditions, as on routes; empty means any.
+    pub hosts: Vec<String>,
+    pub uris: Vec<String>,
+    pub methods: Vec<String>,
+    pub vars: Option<Value>,
+    pub plugins: Map<String, Value>,
+}
+
+impl PlatformFlow {
+    pub fn enabled(&self) -> bool {
+        self.status.unwrap_or(1) == 1
+    }
 }
 
 /// A secret manager's settings (the APISIX `secrets` resource), keyed by
@@ -232,6 +265,7 @@ impl Snapshot {
             .map(|r| &mut r.plugins)
             .chain(self.services.iter_mut().map(|s| &mut s.plugins))
             .chain(self.consumers.iter_mut().map(|c| &mut c.plugins))
+            .chain(self.platform_flows.iter_mut().map(|f| &mut f.plugins))
             .chain(
                 self.plugin_configs
                     .iter_mut()
@@ -337,7 +371,8 @@ mod tests {
                 "consumers": [{"username": "ann", "plugins": {"proxy-mirror": {}, "key-auth": {"key": "k"}}}],
                 "plugin_configs": [{"id": 1, "plugins": {"proxy-mirror": {}}}],
                 "global_rules": [{"id": "g", "plugins": {"proxy-mirror": {"host": "http://gw:9080"}, "request-id": {}}}],
-                "consumer_groups": [{"id": "gold", "plugins": {"proxy-mirror": {}, "limit-count": {"count": 1, "time_window": 1}}}]
+                "consumer_groups": [{"id": "gold", "plugins": {"proxy-mirror": {}, "limit-count": {"count": 1, "time_window": 1}}}],
+                "platform_flows": [{"id": "f", "plugins": {"proxy-mirror": {}, "cors": {}}}]
             })
             .to_string(),
         )
@@ -360,6 +395,10 @@ mod tests {
         assert_eq!(
             s.consumer_groups[0].plugins.keys().collect::<Vec<_>>(),
             ["limit-count"]
+        );
+        assert_eq!(
+            s.platform_flows[0].plugins.keys().collect::<Vec<_>>(),
+            ["cors"]
         );
     }
 

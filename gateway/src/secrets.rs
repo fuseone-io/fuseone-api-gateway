@@ -734,6 +734,7 @@ fn for_each_conf(s: &mut Snapshot, mut f: impl FnMut(&mut Value)) {
         .map(|r| &mut r.plugins)
         .chain(s.services.iter_mut().map(|x| &mut x.plugins))
         .chain(s.consumers.iter_mut().map(|c| &mut c.plugins))
+        .chain(s.platform_flows.iter_mut().map(|f| &mut f.plugins))
         .chain(
             s.plugin_configs
                 .iter_mut()

@@ -18,6 +18,13 @@ var ConfigKinds = []string{
 	"global_rules", "consumer_groups", "ssls", "plugin_metadata", "secrets",
 }
 
+// GatewayOnlyKinds are resources only fuseone-gw has: kept in Postgres
+// alone, never in APISIX, and left alone by an import from APISIX.
+var GatewayOnlyKinds = []string{"platform_flows"}
+
+// allKinds are the kinds a snapshot carries.
+func allKinds() []string { return append(slices.Clone(ConfigKinds), GatewayOnlyKinds...) }
+
 // ConfigChannel is the LISTEN/NOTIFY channel announcing a changed
 // environment (payload: its id).
 const ConfigChannel = "gateway_config"
@@ -40,7 +47,7 @@ func NewGatewayConfigRepository(pool *pgxpool.Pool) *GatewayConfigRepository {
 }
 
 func checkKind(kind string) error {
-	if !slices.Contains(ConfigKinds, kind) {
+	if !slices.Contains(allKinds(), kind) {
 		return fmt.Errorf("unknown gateway resource kind %q", kind)
 	}
 	return nil
@@ -116,8 +123,9 @@ func (r *GatewayConfigRepository) Delete(ctx context.Context, env uuid.UUID, kin
 	})
 }
 
-// ReplaceAll makes the environment's configuration exactly `all` (kind ->
-// id -> value), in one revision; nothing moves if it already was.
+// ReplaceAll makes the environment's resources of the kinds in `all` exactly
+// `all` (kind -> id -> value), in one revision; nothing moves if they already
+// were. Kinds absent from `all` are left alone.
 func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error) {
 	for kind := range all {
 		if err := checkKind(kind); err != nil {
@@ -148,7 +156,8 @@ func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID,
 				rows.Close()
 				return false, err
 			}
-			if _, keep := all[k.kind][k.id]; !keep {
+			byID, replaced := all[k.kind]
+			if _, keep := byID[k.id]; replaced && !keep {
 				gone = append(gone, k)
 			}
 		}
@@ -181,8 +190,8 @@ func (r *GatewayConfigRepository) Snapshot(ctx context.Context, env uuid.UUID) (
 	if err != nil && err != pgx.ErrNoRows {
 		return ConfigSnapshot{}, err
 	}
-	out := make(map[string][]json.RawMessage, len(ConfigKinds))
-	for _, kind := range ConfigKinds {
+	out := make(map[string][]json.RawMessage, len(allKinds()))
+	for _, kind := range allKinds() {
 		out[kind] = []json.RawMessage{}
 	}
 	rows, err := tx.Query(ctx, `SELECT kind, value FROM gateway_resources
@@ -204,4 +213,40 @@ func (r *GatewayConfigRepository) Snapshot(ctx context.Context, env uuid.UUID) (
 	}
 	snap.JSON, err = json.Marshal(out)
 	return snap, err
+}
+
+// List reads the environment's resources of one kind, by id.
+func (r *GatewayConfigRepository) List(ctx context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error) {
+	if err := checkKind(kind); err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `SELECT value FROM gateway_resources
+		WHERE environment_id = $1 AND kind = $2 ORDER BY resource_id`, env, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []json.RawMessage{}
+	for rows.Next() {
+		var value json.RawMessage
+		if err := rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		out = append(out, value)
+	}
+	return out, rows.Err()
+}
+
+// Get reads one resource; found is false when there is none.
+func (r *GatewayConfigRepository) Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
+	if err := checkKind(kind); err != nil {
+		return nil, false, err
+	}
+	var value json.RawMessage
+	err := r.pool.QueryRow(ctx, `SELECT value FROM gateway_resources
+		WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, kind, id).Scan(&value)
+	if err == pgx.ErrNoRows {
+		return nil, false, nil
+	}
+	return value, err == nil, err
 }

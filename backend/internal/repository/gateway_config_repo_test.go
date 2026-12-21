@@ -174,3 +174,50 @@ func TestGatewayConfigChangesAreNotified(t *testing.T) {
 		t.Fatalf("payload %q, want the environment id", n.Payload)
 	}
 }
+
+func TestGatewayOnlyKindsAreKeptAndSurviveAnImport(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+
+	if _, err := repo.Put(ctx, env, "platform_flows", "f1", raw(`{"id":"f1","plugins":{}}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = repo.Put(ctx, env, "routes", "old", raw(`{"id":"old"}`))
+	// an import from APISIX replaces the APISIX kinds only
+	all := map[string]map[string]json.RawMessage{}
+	for _, kind := range ConfigKinds {
+		all[kind] = map[string]json.RawMessage{}
+	}
+	all["routes"]["new"] = raw(`{"id":"new"}`)
+	if _, err := repo.ReplaceAll(ctx, env, all); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := repo.List(ctx, env, "platform_flows")
+	if err != nil || len(got) != 1 {
+		t.Fatalf("platform flows after an import: %s, %v", got, err)
+	}
+	routes, _ := repo.List(ctx, env, "routes")
+	if len(routes) != 1 || string(routes[0]) != `{"id": "new"}` {
+		t.Fatalf("routes: %s", routes)
+	}
+	one, found, err := repo.Get(ctx, env, "platform_flows", "f1")
+	if err != nil || !found || string(one) != `{"id": "f1", "plugins": {}}` {
+		t.Fatalf("get: %s %v %v", one, found, err)
+	}
+	if _, found, _ := repo.Get(ctx, env, "platform_flows", "nope"); found {
+		t.Fatal("found a missing flow")
+	}
+
+	snap, _ := repo.Snapshot(ctx, env)
+	var s map[string][]map[string]any
+	_ = json.Unmarshal(snap.JSON, &s)
+	if len(s["platform_flows"]) != 1 {
+		t.Fatalf("snapshot platform_flows: %v", s["platform_flows"])
+	}
+	if _, err := repo.List(ctx, env, "nope"); err == nil {
+		t.Fatal("listed an unknown kind")
+	}
+}
