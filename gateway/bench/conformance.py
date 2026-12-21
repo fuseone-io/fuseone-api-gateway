@@ -311,6 +311,10 @@ def block4_routes():
         "w3-log-sw": {"uri": "/conf/w3/log-sw", "plugins": {"proxy-rewrite": {"uri": "/conf/w3/rewritten"},
             "skywalking-logger": {"endpoint_addr": "http://logsink:80/ignored", "batch_max_size": 1,
                                   "service_name": "bench", "service_instance_name": "edge"}}},
+        "w3-log-sls": {"uri": "/conf/w3/log-sls", "plugins": {"sls-logger": {
+            "host": "logsink", "port": 5141, "project": "proj", "logstore": "store",
+            "access_key_id": "id", "access_key_secret": "secret", "ssl_verify": False,
+            "batch_max_size": 1, "include_req_body": True}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -992,6 +996,18 @@ def log_entries(offset, path):
                 for action, doc in zip(lines[::2], lines[1::2]):
                     out[doc.get("probe")] = ({**doc, "_action": action}, headers)
                 continue
+            if rec["path"] == "sls":
+                # sls-logger: RFC 5424 with the credentials as structured data;
+                # the time and the process id differ by nature
+                m = re.match(r"<(\d+)>1 (\S+) (\S+) (\S+) (\d+) - (\[logservice[^\]]*\]) (.*)$", body)
+                if not m:
+                    out[body] = ({"unparsed": body}, headers)
+                    continue
+                entry = json.loads(m.group(7))
+                syslog = {"pri": m.group(1), "host": m.group(3), "app": m.group(4), "sd": m.group(6),
+                          "time": bool(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", m.group(2)))}
+                out[entry["request"]["headers"].get("x-probe")] = ({**entry, "_syslog": syslog}, headers)
+                continue
             if rec["path"] == "/v3/logs":
                 # skywalking-logger: each entry carries the log as a JSON string
                 for sw in json.loads(body):
@@ -1059,6 +1075,7 @@ def log_crosscheck(args):
         ("clickhouse", "GET", "/conf/b4/log-ch", {}, None),
         ("skywalking", "GET", "/conf/w3/log-sw?k=v",
          {"sw8": "1-YWJj-c2VnMQ==-3-c3Zj-aW5z-L3A=-MTI3LjAuMC4xOjgw"}, None),
+        ("sls", "POST", "/conf/w3/log-sls?a=1", {"Host": "api.bench.test"}, "payload"),
         ("skywalking no trace", "GET", "/conf/w3/log-sw", {"sw8": "1-YW+j-c2Vn-x-a-b-c-d"}, None),
     ]
     file_log = os.path.join(os.path.dirname(LOG_FILE), "file.log")

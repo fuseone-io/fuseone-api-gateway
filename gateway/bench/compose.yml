@@ -30,6 +30,7 @@ services:
     volumes:
       - ./logsink.py:/logsink.py:ro
       - ./.logs:/logs
+      - ./certs:/certs:ro
 
   apisix:
     image: apache/apisix:3.21.0-debian

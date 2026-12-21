@@ -3,13 +3,14 @@ file as {"path", "headers", "body"}:
 - HTTP POSTs on port 80 (path is the request path; ?status= picks the answer;
   a GET answers as Elasticsearch 8 does to its version probe),
 - TCP connections on 5140 (path "tcp"; body is what the connection sent),
-- UDP datagrams on 5140 (path "udp").
+- UDP datagrams on 5140 (path "udp"),
+- syslog lines over TLS on 5141 (path "sls"; one record per line).
 
 It is also the OpenID Connect provider of the openid-connect cases, under
 /idp/: discovery, JWKS (kid k1 is tests/fixtures/jwt-rs256-test.pub) and a
 token introspection endpoint whose answer depends on the token (see INTROSPECT);
 introspection requests are recorded too."""
-import http.server, json, socket, socketserver, struct, sys, threading, time, urllib.parse
+import http.server, json, socket, socketserver, ssl, struct, sys, threading, time, urllib.parse
 
 LOCK = threading.Lock()
 
@@ -246,6 +247,30 @@ class Tcp(socketserver.BaseRequestHandler):
         record("tcp", {}, data.decode(errors="replace"))
 
 
+class SyslogTls(socketserver.BaseRequestHandler):
+    """sls-logger: syslog lines over TLS. APISIX keeps the connection
+    open, so each line is recorded as it arrives."""
+    def handle(self):
+        ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        ctx.load_cert_chain("/certs/bench.crt", "/certs/bench.key")
+        try:
+            conn = ctx.wrap_socket(self.request, server_side=True)
+        except (ssl.SSLError, OSError):
+            return
+        buf = b""
+        while True:
+            try:
+                chunk = conn.recv(65536)
+            except (ssl.SSLError, OSError):
+                break
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                record("sls", {}, line.decode(errors="replace"))
+
+
 def udp():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", 5140))
@@ -256,5 +281,7 @@ def udp():
 
 threading.Thread(target=udp, daemon=True).start()
 tcp = socketserver.ThreadingTCPServer(("0.0.0.0", 5140), Tcp)
+sls = socketserver.ThreadingTCPServer(("0.0.0.0", 5141), SyslogTls)
+threading.Thread(target=sls.serve_forever, daemon=True).start()
 threading.Thread(target=tcp.serve_forever, daemon=True).start()
 http.server.ThreadingHTTPServer(("0.0.0.0", 80), Http).serve_forever()
