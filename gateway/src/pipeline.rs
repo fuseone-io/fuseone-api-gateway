@@ -102,9 +102,12 @@ fn respond<'a>(
     )
 }
 
+/// Runs the plugins of a request; `flows` are the platform flows that apply
+/// to it ([`Compiled::flows_for`]).
 pub async fn run(
     cfg: &Compiled,
     route: &CompiledRoute,
+    flows: &[&CompiledFlow],
     req: &RequestInfo<'_>,
     ctx: &mut PluginCtx,
 ) -> Result<(), Reply> {
@@ -112,7 +115,6 @@ pub async fn run(
         warn!("route {} refused: {err}", route.id);
         return Err(unavailable());
     }
-    let flows: Vec<&CompiledFlow> = cfg.flows.iter().filter(|f| f.applies(req, ctx)).collect();
     if let Some(f) = flows.iter().find(|f| f.error.is_some()) {
         warn!(
             "route {} refused: platform flow {}: {}",
@@ -144,7 +146,7 @@ pub async fn run(
     let post = || staged(true).map(|p| p.as_ref());
     let global = || cfg.global.iter().map(|p| p.as_ref());
     let own = || route.plugins.iter().map(|p| p.as_ref());
-    ctx.responders = respond(cfg, &flows, route.plugins.iter());
+    ctx.responders = respond(cfg, flows, route.plugins.iter());
 
     step(global(), Phase::Rewrite, req, ctx, consumers).await?;
     step(pre(), Phase::Rewrite, req, ctx, consumers).await?;
@@ -167,7 +169,7 @@ pub async fn run(
                     !p.is_auth() && !route.plugins.iter().any(|r| r.name() == p.name())
                 });
             let merged = merge(&route.plugins, &c.plugins);
-            ctx.responders = respond(cfg, &flows, merged.iter().copied());
+            ctx.responders = respond(cfg, flows, merged.iter().copied());
             step(added, Phase::Rewrite, req, ctx, consumers).await?;
             Some(merged)
         }
@@ -269,7 +271,9 @@ mod tests {
         let mut req = req;
         req.route_id = route.id.clone();
         let mut ctx = PluginCtx::default();
-        let out = crate::plugins::testutil::block_on(run(&cfg, route, &req.info(), &mut ctx));
+        let flows = cfg.flows_for(&req.info(), &ctx);
+        let out =
+            crate::plugins::testutil::block_on(run(&cfg, route, &flows, &req.info(), &mut ctx));
         (out, ctx)
     }
 
@@ -480,7 +484,9 @@ mod tests {
         let call = |key: &str| {
             let req = Req::get("/x").header("apikey", key);
             let mut ctx = PluginCtx::default();
-            let out = crate::plugins::testutil::block_on(run(&cfg, route, &req.info(), &mut ctx));
+            let flows = cfg.flows_for(&req.info(), &ctx);
+            let out =
+                crate::plugins::testutil::block_on(run(&cfg, route, &flows, &req.info(), &mut ctx));
             (out, ctx)
         };
 
