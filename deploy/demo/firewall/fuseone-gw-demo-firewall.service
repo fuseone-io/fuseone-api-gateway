@@ -1,0 +1,13 @@
+[Unit]
+Description=FuseOne API Gateway demo: Caddy port from Cloudflare only, no egress from br-fogw
+Wants=network-pre.target
+After=network-pre.target
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f @NFT_FILE@
+
+[Install]
+WantedBy=multi-user.target

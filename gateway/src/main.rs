@@ -76,6 +76,13 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_TRUSTED_ADDRESSES", value_delimiter = ',')]
     trusted_addresses: Vec<String>,
 
+    /// Plugins (comma-separated) to drop from the configuration before it is
+    /// compiled, wherever they appear. For a shadow gateway that reads the
+    /// same config as the primary, e.g. `proxy-mirror`, so it does not mirror
+    /// traffic to itself.
+    #[arg(long, env = "FUSEONE_GW_SKIP_PLUGINS", value_delimiter = ',')]
+    skip_plugins: Vec<String>,
+
     /// Worker threads (default: number of CPUs).
     #[arg(long, env = "FUSEONE_GW_THREADS")]
     threads: Option<usize>,
@@ -115,6 +122,7 @@ fn main() {
     let store = match provider::start(
         source,
         args.tls_cert_dir.clone(),
+        args.skip_plugins.clone(),
         Duration::from_millis(args.reload_interval_ms),
     ) {
         Ok(s) => s,

@@ -1,0 +1,246 @@
+# FuseOne API Gateway demo: APISIX and fuseone-gw side by side.
+#
+# APISIX serves the demo traffic and mirrors every request to fuseone-gw
+# (global rule written by tools/bootstrap.py). Both send their access logs to
+# logsink, which pairs them by X-Request-Id and counts disagreements.
+#
+# Only Caddy publishes a port (2087, Cloudflare only: see firewall/apply.sh).
+# Postgres and etcd sit on an internal network the edge cannot reach.
+#
+# Images are built off the server and loaded with `docker load` (see README).
+
+name: fuseone-gw-demo
+
+x-hardened: &hardened
+  cap_drop: [ALL]
+  security_opt:
+    - "no-new-privileges:true"
+  restart: unless-stopped
+
+services:
+  etcd:
+    image: bitnamilegacy/etcd:3.5
+    environment:
+      ALLOW_NONE_AUTHENTICATION: "yes"
+      ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
+    volumes:
+      - etcd_data:/bitnami/etcd
+    networks: [data]
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    mem_limit: 256m
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: fuseone_gateway
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run install.sh}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d fuseone_gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 512m
+    restart: unless-stopped
+
+  apisix:
+    image: fuseone-gw-demo/apisix:${TAG:?run install.sh}
+    depends_on:
+      etcd:
+        condition: service_healthy
+    environment:
+      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY}
+      APISIX_KEYRING: ${APISIX_KEYRING}
+    volumes:
+      - ./apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+    networks:
+      front:
+        ipv4_address: 172.30.70.20
+      data: {}
+    healthcheck:
+      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/9080"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 1g
+    restart: unless-stopped
+
+  # Shadow data plane. Reads the same config from APISIX's Admin API and
+  # drops proxy-mirror from it, so it does not mirror to itself.
+  fuseone-gw:
+    <<: *hardened
+    image: fuseone-gw-demo/fuseone-gw:${TAG}
+    depends_on:
+      apisix:
+        condition: service_healthy
+    environment:
+      FUSEONE_GW_ADMIN_URL: http://apisix:9180
+      FUSEONE_GW_ADMIN_KEY: ${APISIX_ADMIN_KEY}
+      FUSEONE_GW_SKIP_PLUGINS: proxy-mirror
+      FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
+      RUST_LOG: info
+    networks:
+      front:
+        ipv4_address: 172.30.70.21
+    read_only: true
+    mem_limit: 512m
+
+  backend:
+    <<: *hardened
+    image: fuseone-gw-demo/backend:${TAG}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      apisix:
+        condition: service_healthy
+    environment:
+      DB_HOST: postgres
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      APISIX_ADMIN_URL: http://apisix:9180
+      APISIX_CONTROL_URL: http://apisix:9090
+      APISIX_API_KEY: ${APISIX_ADMIN_KEY}
+      METRICS_SCRAPE_URL: http://apisix:9091/apisix/prometheus/metrics
+      DEBUG_CALLBACK_URL: http://backend:8080/internal/debug-logs
+      TRACING_COLLECTOR_ADDRESS: backend:8080
+      JWT_SECRET: ${JWT_SECRET}
+      SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY}
+      SERVER_CORS_ORIGINS: https://gateway-console.fuseone.io,https://gateway-developers.fuseone.io
+    networks:
+      front:
+        ipv4_address: 172.30.70.30
+      data: {}
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 512m
+
+  frontend:
+    <<: *hardened
+    image: fuseone-gw-demo/frontend:${TAG}
+    depends_on: [backend]
+    networks:
+      front:
+        ipv4_address: 172.30.70.31
+    mem_limit: 512m
+
+  developer-portal:
+    <<: *hardened
+    image: fuseone-gw-demo/developer-portal:${TAG}
+    depends_on: [backend]
+    networks:
+      front:
+        ipv4_address: 172.30.70.32
+    mem_limit: 384m
+
+  caddy:
+    <<: *hardened
+    image: caddy@sha256:4c6e91c6ed0e2fa03efd5b44747b625fec79bc9cd06ac5235a779726618e530d # 2.10.2-alpine
+    depends_on: [frontend, developer-portal, apisix, fuseone-gw]
+    ports:
+      - "2087:2087"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./generated/cloudflare-ips.caddy:/etc/caddy/cloudflare-ips.caddy:ro
+      - ./certs:/certs:ro
+      - caddy_data:/data
+    networks:
+      front:
+        ipv4_address: 172.30.70.10
+    # The image's caddy binary carries the cap_net_bind_service file capability;
+    # under no-new-privileges, exec fails unless that capability is allowed.
+    cap_add: [NET_BIND_SERVICE]
+    mem_limit: 256m
+
+  # --- demo tooling (python stdlib only) ---
+
+  # The API behind the sample APIs: orders, customers (personal data for
+  # data-masking), payments. Deterministic, so both gateways see the same.
+  upstream:
+    <<: *hardened
+    image: python:3.13-alpine
+    command: ["python", "-I", "/tools/upstream.py"]
+    volumes:
+      - ./tools:/tools:ro
+    networks:
+      front:
+        ipv4_address: 172.30.70.40
+    read_only: true
+    mem_limit: 128m
+
+  # Receives http-logger batches from both gateways, pairs them by request id.
+  logsink:
+    <<: *hardened
+    image: python:3.13-alpine
+    command: ["python", "-I", "/tools/logsink.py"]
+    environment:
+      APISIX_ADDR: 172.30.70.20
+      FUSEONE_GW_ADDR: 172.30.70.21
+    volumes:
+      - ./tools:/tools:ro
+      - logsink_data:/data
+    networks:
+      front:
+        ipv4_address: 172.30.70.41
+    mem_limit: 256m
+
+  # Steady background traffic through APISIX (and so through the mirror).
+  loadgen:
+    <<: *hardened
+    image: python:3.13-alpine
+    command: ["python", "-I", "/tools/loadgen.py"]
+    environment:
+      TARGET: http://apisix:9080
+      RPS: ${LOADGEN_RPS:-5}
+    volumes:
+      - ./tools:/tools:ro
+    networks:
+      front:
+        ipv4_address: 172.30.70.42
+    read_only: true
+    mem_limit: 128m
+
+  # One-shot: admin password, environment row, sample APIs, global rule.
+  # Run by install.sh/update.sh: docker compose run --rm bootstrap
+  bootstrap:
+    image: python:3.13-alpine
+    profiles: [bootstrap]
+    command: ["python", "-I", "/tools/bootstrap.py"]
+    environment:
+      BACKEND: http://backend:8080
+      APISIX_ADMIN: http://apisix:9180
+      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+    volumes:
+      - ./tools:/tools:ro
+    networks: [front]
+    cap_drop: [ALL]
+    security_opt:
+      - "no-new-privileges:true"
+
+networks:
+  front:
+    driver_opts:
+      com.docker.network.bridge.name: br-fogw
+    ipam:
+      config:
+        - subnet: 172.30.70.0/24
+  data:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-fogwdb
+    ipam:
+      config:
+        - subnet: 172.30.71.0/24
+
+volumes:
+  etcd_data:
+  pg_data:
+  caddy_data:
+  logsink_data:

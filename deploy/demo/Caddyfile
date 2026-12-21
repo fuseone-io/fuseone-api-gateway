@@ -1,0 +1,105 @@
+{
+	auto_https off
+	admin off
+	servers {
+		# Cloudflare ranges, written by firewall/apply.sh. The client IP the
+		# backend and the gateways see comes from CF-Connecting-IP only
+		# through them.
+		import /etc/caddy/cloudflare-ips.caddy
+		client_ip_headers CF-Connecting-IP
+	}
+}
+
+# Paths that never leave the compose network: the gateways' debug-log and
+# trace callbacks, and the health probes.
+(internal_only) {
+	@internal path /internal/* /v1/traces /v1/traces/* /health/*
+	respond @internal 404
+}
+
+# Each site's directives sit in a `route`, which runs them in the order
+# written: otherwise Caddy runs `handle` before `respond`, and the Access and
+# internal-path checks would never fire.
+
+(to_backend) {
+	reverse_proxy backend:8080 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+# Only these names are served: any other hostname gets its connection closed
+# (the catch-all at the end).
+
+# Admin console, for the team only.
+https://gateway-console.fuseone.io:2087 {
+	tls /certs/origin.pem /certs/origin.key
+
+	# Cloudflare Access adds this header to every request it lets through.
+	# Caddy checks that it is present, not its signature: the firewall already
+	# limits the port to Cloudflare, and this stops requests that reach the
+	# origin through Cloudflare without passing the Access policy.
+	@no_access not header Cf-Access-Jwt-Assertion *
+	encode zstd gzip
+	route {
+		respond @no_access "Forbidden" 403
+		import internal_only
+		handle /api/* {
+			import to_backend
+		}
+		handle {
+			reverse_proxy frontend:3000
+		}
+	}
+}
+
+# Developer portal, public. Of the backend it reaches only the portal API and
+# login; the admin API stays behind the console's Access policy.
+https://gateway-developers.fuseone.io:2087 {
+	tls /certs/origin.pem /certs/origin.key
+
+	encode zstd gzip
+	@portal_api path /api/portal/* /api/auth/login /api/auth/refresh /api/auth/logout /api/auth/oauth/*
+	route {
+		import internal_only
+		handle @portal_api {
+			import to_backend
+		}
+		handle /api/* {
+			respond 404
+		}
+		handle {
+			reverse_proxy developer-portal:3000
+		}
+	}
+}
+
+# Demo traffic through APISIX, which mirrors it to fuseone-gw.
+https://gateway-demo.fuseone.io:2087 {
+	tls /certs/origin.pem /certs/origin.key
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy apisix:9080 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+# The same routes served directly by fuseone-gw (experimental).
+https://gateway-next.fuseone.io:2087 {
+	tls /certs/origin.pem /certs/origin.key
+	request_body {
+		max_size 1MB
+	}
+	reverse_proxy fuseone-gw:9080 {
+		header_up X-Forwarded-For {client_ip}
+		header_up X-Forwarded-Proto https
+	}
+}
+
+# Any other hostname: close the connection (Caddy would answer an empty 200).
+https://:2087 {
+	tls /certs/origin.pem /certs/origin.key
+	abort
+}

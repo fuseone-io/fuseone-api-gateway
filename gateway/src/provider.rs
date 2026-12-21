@@ -93,6 +93,7 @@ pub type Store = Arc<ArcSwap<Compiled>>;
 struct Sources {
     source: Source,
     cert_dir: Option<PathBuf>,
+    skip_plugins: Vec<String>,
 }
 
 impl Sources {
@@ -105,6 +106,7 @@ impl Sources {
                 .map_err(|e| e.to_string())??;
             snapshot.ssls.extend(ssls);
         }
+        snapshot.remove_plugins(&self.skip_plugins);
         Ok(snapshot)
     }
 }
@@ -128,9 +130,14 @@ fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
 pub fn start(
     source: Source,
     cert_dir: Option<PathBuf>,
+    skip_plugins: Vec<String>,
     interval: Duration,
 ) -> Result<Store, String> {
-    let source = Sources { source, cert_dir };
+    let source = Sources {
+        source,
+        cert_dir,
+        skip_plugins,
+    };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

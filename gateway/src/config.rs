@@ -204,6 +204,33 @@ impl Snapshot {
     pub fn from_json(text: &str) -> Result<Self, String> {
         serde_json::from_str(text).map_err(|e| format!("invalid snapshot: {e}"))
     }
+
+    /// Removes the named plugins from every plugin map, as if they had never
+    /// been configured. Lets a shadow data plane that reads the same config
+    /// drop plugins it must not run, e.g. `proxy-mirror` pointing at itself.
+    pub fn remove_plugins(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let maps = self
+            .routes
+            .iter_mut()
+            .map(|r| &mut r.plugins)
+            .chain(self.services.iter_mut().map(|s| &mut s.plugins))
+            .chain(self.consumers.iter_mut().map(|c| &mut c.plugins))
+            .chain(
+                self.plugin_configs
+                    .iter_mut()
+                    .chain(&mut self.global_rules)
+                    .chain(&mut self.consumer_groups)
+                    .map(|p| &mut p.plugins),
+            );
+        for map in maps {
+            for name in names {
+                map.remove(name);
+            }
+        }
+    }
 }
 
 /// Parses an APISIX Admin API list response (`{"total": n, "list": [{"value": {...}}]}`)
@@ -286,6 +313,41 @@ fn split_host_port(addr: &str) -> Result<(String, u16), String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn without_plugins_drops_named_plugins_everywhere() {
+        let mut s = Snapshot::from_json(
+            &json!({
+                "routes": [{"id": "r", "uri": "/x", "plugins": {"proxy-mirror": {}, "cors": {}}}],
+                "services": [{"id": "s", "plugins": {"proxy-mirror": {}, "key-auth": {}}}],
+                "consumers": [{"username": "ann", "plugins": {"proxy-mirror": {}, "key-auth": {"key": "k"}}}],
+                "plugin_configs": [{"id": 1, "plugins": {"proxy-mirror": {}}}],
+                "global_rules": [{"id": "g", "plugins": {"proxy-mirror": {"host": "http://gw:9080"}, "request-id": {}}}],
+                "consumer_groups": [{"id": "gold", "plugins": {"proxy-mirror": {}, "limit-count": {"count": 1, "time_window": 1}}}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        s.remove_plugins(&["proxy-mirror".to_string()]);
+        assert_eq!(s.routes[0].plugins.keys().collect::<Vec<_>>(), ["cors"]);
+        assert_eq!(
+            s.services[0].plugins.keys().collect::<Vec<_>>(),
+            ["key-auth"]
+        );
+        assert_eq!(
+            s.consumers[0].plugins.keys().collect::<Vec<_>>(),
+            ["key-auth"]
+        );
+        assert!(s.plugin_configs[0].plugins.is_empty());
+        assert_eq!(
+            s.global_rules[0].plugins.keys().collect::<Vec<_>>(),
+            ["request-id"]
+        );
+        assert_eq!(
+            s.consumer_groups[0].plugins.keys().collect::<Vec<_>>(),
+            ["limit-count"]
+        );
+    }
 
     #[test]
     fn parses_plugin_configs_global_rules_and_consumer_groups() {
