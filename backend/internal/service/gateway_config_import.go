@@ -9,17 +9,19 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 // ConfigReplacer replaces an environment's whole gateway configuration.
 type ConfigReplacer interface {
 	ReplaceAll(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error)
+	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
 }
 
 // ImportGatewayConfig copies every gateway resource of the APISIX behind
 // `client` into `store` for `env`, as one revision: the first migration of an
 // environment, and a resync if a write-through ever failed. Kinds absent from
-// APISIX are emptied. Returns the revision and the count per kind.
+// APISIX are emptied; certificates keep their recorded (sealed) keys. Returns the revision and the count per kind.
 func ImportGatewayConfig(ctx context.Context, client *APISIXClient, store ConfigReplacer, env uuid.UUID) (int64, map[string]int, error) {
 	all := make(map[string]map[string]json.RawMessage, len(repository.ConfigKinds))
 	counts := make(map[string]int, len(repository.ConfigKinds))
@@ -38,7 +40,18 @@ func ImportGatewayConfig(ctx context.Context, client *APISIXClient, store Config
 			if id == "" {
 				continue
 			}
-			byID[id] = node.Value
+			value := node.Value
+			if kind == "ssls" {
+				// APISIX never returns private keys: keep the recorded ones.
+				previous, found, err := store.Get(ctx, env, kind, id)
+				if err != nil {
+					return 0, nil, fmt.Errorf("reading ssl %s: %w", id, err)
+				}
+				if found {
+					value = sealing.KeepSSLKeys(value, previous)
+				}
+			}
+			byID[id] = value
 		}
 		all[kind] = byID
 		counts[kind] = len(byID)

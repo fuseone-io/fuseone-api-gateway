@@ -90,6 +90,9 @@ type DebugConfig struct {
 
 type SecretsConfig struct {
 	EncryptionKey string `mapstructure:"encryption_key"`
+	// GatewayConfigKey seals the certificate keys of the gateway
+	// configuration kept for the control plane, which needs the same value.
+	GatewayConfigKey string `mapstructure:"gateway_config_key"`
 }
 
 type ServerConfig struct {
@@ -204,6 +207,7 @@ func Load() (*Config, error) {
 	v.BindEnv("server.port", "SERVER_PORT")
 	v.BindEnv("server.cors_origins", "SERVER_CORS_ORIGINS")
 	v.BindEnv("secrets.encryption_key", "SECRET_ENCRYPTION_KEY")
+	v.BindEnv("secrets.gateway_config_key", "GATEWAY_CONFIG_KEY")
 	v.BindEnv("metrics.enabled", "METRICS_ENABLED")
 	v.BindEnv("metrics.scrape_url", "METRICS_SCRAPE_URL")
 	v.BindEnv("metrics.scrape_interval_sec", "METRICS_SCRAPE_INTERVAL_SEC")

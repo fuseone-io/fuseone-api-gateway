@@ -15,6 +15,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 // fakeAdmin is a minimal APISIX Admin API: PUT/POST/PATCH store, GET reads
@@ -62,7 +63,14 @@ func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			var list []map[string]any
 			for key, v := range f.objs {
 				if strings.HasPrefix(key, path+"/") {
-					list = append(list, map[string]any{"key": "/apisix/" + key, "value": v})
+					shown := map[string]any{}
+					for k, val := range v {
+						// APISIX never returns a certificate's private keys
+						if path != "ssls" || (k != "key" && k != "keys") {
+							shown[k] = val
+						}
+					}
+					list = append(list, map[string]any{"key": "/apisix/" + key, "value": shown})
 				}
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"list": list, "total": len(list)})
@@ -76,6 +84,10 @@ func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		out := map[string]any{"update_time": 1}
 		for k, val := range v {
+			// APISIX never returns a certificate's private keys
+			if strings.HasPrefix(path, "ssls/") && (k == "key" || k == "keys") {
+				continue
+			}
 			out[k] = val
 		}
 		reply(path, out)
@@ -107,6 +119,22 @@ func (r *fakeRecorder) Put(_ context.Context, env uuid.UUID, kind, id string, va
 	_ = json.Unmarshal(value, &v)
 	r.got = append(r.got, recorded{"put", kind, id, env, v})
 	return int64(len(r.got)), nil
+}
+
+func (r *fakeRecorder) Get(_ context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for i := len(r.got) - 1; i >= 0; i-- {
+		g := r.got[i]
+		if g.env == env && g.kind == kind && g.id == id {
+			if g.op == "delete" {
+				return nil, false, nil
+			}
+			b, _ := json.Marshal(g.value)
+			return b, true, nil
+		}
+	}
+	return nil, false, nil
 }
 
 func (r *fakeRecorder) Delete(_ context.Context, env uuid.UUID, kind, id string) (int64, error) {
@@ -227,5 +255,41 @@ func TestWithoutAnEnvironmentNothingIsRecorded(t *testing.T) {
 	}
 	if len(rec.got) != 0 {
 		t.Fatalf("recorded %+v", rec.got)
+	}
+}
+
+func TestCertificateKeysAreRecordedSealed(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	sealer := sealing.New("config-key")
+	c.SetSealer(sealer)
+	ctx := context.Background()
+
+	if _, err := c.CreateWithID(ctx, "ssls", "s1",
+		json.RawMessage(`{"cert":"CERT","key":"PRIVATE","snis":["a.example.com"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Patch(ctx, "ssls", "s1", json.RawMessage(`{"snis":["b.example.com"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	for i, got := range rec.got {
+		key, _ := got.value["key"].(string)
+		plain, err := sealer.Open(key)
+		if err != nil || plain != "PRIVATE" {
+			t.Fatalf("change %d: key %q (%v)", i, key, err)
+		}
+	}
+	if snis := rec.got[1].value["snis"].([]any); snis[0] != "b.example.com" {
+		t.Fatalf("snis %v", snis)
+	}
+}
+
+func TestCertificateKeysAreNotRecordedWithoutASealer(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	if _, err := c.CreateWithID(context.Background(), "ssls", "s1",
+		json.RawMessage(`{"cert":"CERT","key":"PRIVATE"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, has := rec.got[0].value["key"]; has {
+		t.Fatalf("recorded %v", rec.got[0].value)
 	}
 }

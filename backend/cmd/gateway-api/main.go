@@ -20,6 +20,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/handler"
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/service"
 )
 
@@ -86,6 +87,12 @@ func main() {
 	// configuration the control plane streams to fuseone-gw data planes.
 	gatewayConfigRepo := repository.NewGatewayConfigRepository(pool)
 	registry.SetRecorder(gatewayConfigRepo)
+	// Certificates are recorded with their keys, sealed for the control plane.
+	if cfg.Secrets.GatewayConfigKey != "" {
+		registry.SetSealer(sealing.New(cfg.Secrets.GatewayConfigKey))
+	} else {
+		logger.Warn("GATEWAY_CONFIG_KEY is not set: certificates reach fuseone-gw data planes without their keys")
+	}
 
 	// Initialize services (domain)
 	secretResolver := service.NewSecretResolver(secretRepo, cryptoService)

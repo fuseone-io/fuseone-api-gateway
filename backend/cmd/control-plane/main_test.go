@@ -21,6 +21,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/controlplane/pb"
 	"github.com/fuseone/api-gateway/internal/controlplane/pki"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
@@ -178,6 +179,11 @@ func TestServeStreamsTheConfigToAnIssuedDataPlane(t *testing.T) {
 	if _, err := store.Put(ctx, env, "routes", "r1", json.RawMessage(`{"uri":"/one"}`)); err != nil {
 		t.Fatal(err)
 	}
+	sealedKey, _ := sealing.New("config-key").Seal("PRIVATE-KEY")
+	if _, err := store.Put(ctx, env, "ssls", "s1",
+		json.RawMessage(`{"id":"s1","cert":"CERT","key":"`+sealedKey+`"}`)); err != nil {
+		t.Fatal(err)
+	}
 	dir, out := t.TempDir(), t.TempDir()
 	must(t, "ca", "init", "--dir", dir)
 	must(t, "server-cert", "--dir", dir, "--hosts", "127.0.0.1")
@@ -188,7 +194,7 @@ func TestServeStreamsTheConfigToAnIssuedDataPlane(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		var buf bytes.Buffer
-		done <- run(sctx, []string{"serve", "--database-url", dsn, "--dir", dir, "--listen", addr}, &buf)
+		done <- run(sctx, []string{"serve", "--database-url", dsn, "--dir", dir, "--listen", addr, "--config-key", "config-key"}, &buf)
 	}()
 	t.Cleanup(func() {
 		stop()
@@ -234,6 +240,9 @@ func TestServeStreamsTheConfigToAnIssuedDataPlane(t *testing.T) {
 	}
 	if first.Environment != "prod" || !strings.Contains(string(first.Config), "/one") {
 		t.Fatalf("first snapshot: %s %s", first.Environment, first.Config)
+	}
+	if !strings.Contains(string(first.Config), `"key":"PRIVATE-KEY"`) {
+		t.Fatalf("the certificate key is not opened: %s", first.Config)
 	}
 
 	if _, err := store.Put(ctx, env, "routes", "r2", json.RawMessage(`{"uri":"/two"}`)); err != nil {

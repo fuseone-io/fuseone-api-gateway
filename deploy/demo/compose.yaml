@@ -97,6 +97,8 @@ services:
         condition: service_started
     environment:
       DATABASE_URL: postgres://gateway:${POSTGRES_PASSWORD}@postgres:5432/fuseone_gateway?sslmode=disable
+      # opens the certificate keys the backend sealed
+      GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY}
     volumes:
       - ./pki/ca.crt:/pki/ca.crt:ro
       - ./pki/server.crt:/pki/server.crt:ro
@@ -151,6 +153,7 @@ services:
       TRACING_COLLECTOR_ADDRESS: backend:8080
       JWT_SECRET: ${JWT_SECRET}
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY}
+      GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY}
       SERVER_CORS_ORIGINS: https://gateway-console.fuseone.io,https://gateway-developers.fuseone.io
     networks:
       front:

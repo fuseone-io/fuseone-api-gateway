@@ -48,8 +48,14 @@ console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
 - **Outages.** Data planes keep serving their last revision while the control plane is
   away, and reconnect by themselves. With `--control-plane-cache`, a data plane restarted
   during an outage serves the cached revision (after `--control-plane-startup-timeout-secs`).
-- **Certificates.** `ssls` from the control plane are ignored for now (APISIX keeps their
-  keys encrypted); downstream certificates come from `--tls-cert-dir`.
+- **Certificates.** Certificates managed in the console reach the data planes with their
+  keys. The APISIX Admin API never returns a private key, so the gateway-api records the
+  key it was sent, sealed (AES-256-GCM) with `GATEWAY_CONFIG_KEY`. The control plane,
+  given the same value, opens it just before streaming the snapshot over mTLS; Postgres
+  and backups only ever hold sealed keys. Without the key, or if it cannot open one, the
+  certificate is streamed without its key and data planes skip it (with a warning).
+  The cache file (`--control-plane-cache`) holds the keys, so it is written mode 0600.
+  `--tls-cert-dir` still adds certificates of its own.
 
 Setting it up, with the gateway-api's database:
 
@@ -58,7 +64,7 @@ control-plane ca init                            # pki/ca.crt, pki/ca.key (keep 
 control-plane server-cert --hosts cp.example.com
 control-plane import --env prod                  # first copy of the environment from APISIX
 control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.crt
-control-plane serve                              # :9443
+GATEWAY_CONFIG_KEY=... control-plane serve       # :9443, same key as the gateway-api
 ```
 
 ## Request paths
@@ -132,8 +138,9 @@ authenticates anyone.
 - Certificates are chosen per handshake by SNI, with APISIX's rules: exact name, then
   `*.parent` (one label), then `*`. They come from `--tls-cert-dir` (`<name>.crt` +
   `<name>.key`, SNIs from the certificate's DNS names; works with cert-manager secrets
-  and certbot) or from `ssls` in a snapshot. Changes apply without a restart. The APISIX
-  Admin API never returns private keys, so it cannot be the certificate source.
+  and certbot), from `ssls` in a snapshot, or from the control plane (see above). Changes
+  apply without a restart. The APISIX Admin API never returns private keys, so it cannot
+  be the certificate source.
 - Key exchange prefers the hybrid post-quantum group **X25519MLKEM768** (ML-KEM-768 +
   X25519, as Chrome, Firefox and Cloudflare use), downstream and to HTTPS upstreams.
   `--tls-groups` defaults to `X25519MLKEM768/X25519:P-256:P-384` (OpenSSL 3.5 tuples): a

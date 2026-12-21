@@ -24,6 +24,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/controlplane/pb"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/service"
 )
 
@@ -243,6 +244,8 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	dir, db := dirFlag(fs), dbFlag(fs)
 	listen := fs.String("listen", envOr("CONTROL_PLANE_LISTEN", ":9443"), "gRPC address (CONTROL_PLANE_LISTEN)")
 	resync := fs.Duration("resync", 5*time.Minute, "reload every watched environment this often besides notifications")
+	configKey := fs.String("config-key", os.Getenv("GATEWAY_CONFIG_KEY"),
+		"passphrase the backend seals certificate keys with (GATEWAY_CONFIG_KEY); without it certificates reach the data planes without keys")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -272,7 +275,15 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	logger := newLogger()
 	defer logger.Sync() //nolint:errcheck // nothing to do about it
 
-	hub := controlplane.NewHub(repository.NewGatewayConfigRepository(pool))
+	var sealer *sealing.Sealer
+	if *configKey != "" {
+		sealer = sealing.New(*configKey)
+	} else {
+		logger.Warn("no GATEWAY_CONFIG_KEY: certificates are streamed without their keys")
+	}
+	snapshots := controlplane.Opened(repository.NewGatewayConfigRepository(pool), sealer,
+		func(m string) { logger.Warn("certificate key not streamed", zap.String("why", m)) })
+	hub := controlplane.NewHub(snapshots)
 	srv := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsConf)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: time.Minute, Timeout: 20 * time.Second}),
