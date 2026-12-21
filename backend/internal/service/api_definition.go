@@ -132,6 +132,9 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		return nil, fmt.Errorf("not found")
 	}
 
+	// One environment for the gateway and the deployment record: without
+	// one named, the default.
+	envID = s.registry.Environment(ctx, envID)
 	client, err := s.getClient(ctx, envID)
 	if err != nil {
 		return nil, fmt.Errorf("resolving APISIX client: %w", err)
@@ -417,7 +420,7 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 	}
 
 	// Record deployment in api_deployments table
-	if s.deployRepo != nil {
+	if s.deployRepo != nil && envID != uuid.Nil {
 		if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
 			s.logger.Warn("failed to record deployment", zap.Error(err))
 		}

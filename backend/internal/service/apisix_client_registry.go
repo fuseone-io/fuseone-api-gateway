@@ -62,16 +62,26 @@ func NewAPISIXClientRegistry(envRepo repository.EnvironmentQuerier, fallbackCfg 
 	}
 }
 
+// Environment is the environment a request naming envID works on: envID
+// itself, or the default one when envID is uuid.Nil. uuid.Nil when there is
+// no default environment (the client configured in the config file serves).
+func (r *APISIXClientRegistry) Environment(ctx context.Context, envID uuid.UUID) uuid.UUID {
+	if envID != uuid.Nil {
+		return envID
+	}
+	env, err := r.envRepo.GetDefault(ctx)
+	if err != nil || env == nil {
+		return uuid.Nil
+	}
+	return env.ID
+}
+
 // GetClient returns the APISIX client for the given environment.
 // If envID is uuid.Nil, the default environment is used.
 func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (*APISIXClient, error) {
-	if envID == uuid.Nil {
-		env, err := r.envRepo.GetDefault(ctx)
-		if err != nil || env == nil {
-			// Fall back to config-based client
-			return r.fallback, nil
-		}
-		envID = env.ID
+	if envID = r.Environment(ctx, envID); envID == uuid.Nil {
+		// Fall back to config-based client
+		return r.fallback, nil
 	}
 
 	// Check cache
