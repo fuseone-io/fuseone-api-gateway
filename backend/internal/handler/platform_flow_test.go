@@ -5,12 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"testing"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+
+	"github.com/fuseone/api-gateway/internal/repository"
 )
 
 type fakeFlowStore struct {
@@ -41,6 +44,15 @@ func (f *fakeFlowStore) Get(_ context.Context, env uuid.UUID, kind, id string) (
 
 func (f *fakeFlowStore) Put(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
 	f.check(env, kind)
+	f.items[id] = value
+	return 1, nil
+}
+
+func (f *fakeFlowStore) Insert(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
+	f.check(env, kind)
+	if _, ok := f.items[id]; ok {
+		return 0, repository.ErrExists
+	}
 	f.items[id] = value
 	return 1, nil
 }
@@ -174,5 +186,70 @@ func TestPlatformFlowsAreValidated(t *testing.T) {
 	// plugins defaults to none
 	if w := call(r, "PUT", "/platform-flows/f", `{"vars":[["arg_a","==","1"]]}`); w.Code != http.StatusOK {
 		t.Fatalf("minimal flow: %d %s", w.Code, w.Body)
+	}
+}
+
+// The flows fuseone-gw cannot read would stop it from loading any later
+// configuration: the console refuses them (gateway/tests/contract).
+func TestPlatformFlowsFollowTheGatewayContract(t *testing.T) {
+	raw, err := os.ReadFile("../../../gateway/tests/contract/platform_flows.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var contract struct {
+		Accepted    []json.RawMessage `json:"accepted"`
+		Unparseable []json.RawMessage `json:"unparseable"`
+	}
+	if err := json.Unmarshal(raw, &contract); err != nil {
+		t.Fatal(err)
+	}
+	r, store, _ := flowRouter(t)
+	for _, flow := range contract.Unparseable {
+		if w := call(r, "PUT", "/platform-flows/f", string(flow)); w.Code != http.StatusBadRequest {
+			t.Errorf("accepted %s: %d", flow, w.Code)
+		}
+		if w := call(r, "POST", "/platform-flows", string(flow)); w.Code != http.StatusBadRequest {
+			t.Errorf("created %s: %d", flow, w.Code)
+		}
+	}
+	if len(store.items) != 0 {
+		t.Fatalf("stored %v", store.items)
+	}
+	for _, flow := range contract.Accepted {
+		if w := call(r, "PUT", "/platform-flows/f", string(flow)); w.Code != http.StatusOK {
+			t.Errorf("refused %s: %d %s", flow, w.Code, w.Body)
+		}
+	}
+}
+
+func TestNullPluginsAreStoredAsNone(t *testing.T) {
+	r, store, _ := flowRouter(t)
+	if w := call(r, "PUT", "/platform-flows/f", `{"plugins":null}`); w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	var stored map[string]any
+	_ = json.Unmarshal(store.items["f"], &stored)
+	if p, ok := stored["plugins"].(map[string]any); !ok || len(p) != 0 {
+		t.Fatalf("stored %s", store.items["f"])
+	}
+}
+
+// Creating never replaces a flow: an id in use answers 409.
+func TestCreatingAFlowWithAnIDInUse(t *testing.T) {
+	r, store, _ := flowRouter(t)
+	if w := call(r, "POST", "/platform-flows", `{"id":"auth","name":"First"}`); w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if w := call(r, "POST", "/platform-flows", `{"id":"auth","name":"Second"}`); w.Code != http.StatusConflict {
+		t.Fatalf("second create: %d %s", w.Code, w.Body)
+	}
+	var stored map[string]any
+	_ = json.Unmarshal(store.items["auth"], &stored)
+	if stored["name"] != "First" {
+		t.Fatalf("replaced: %s", store.items["auth"])
+	}
+	// an update still replaces
+	if w := call(r, "PUT", "/platform-flows/auth", `{"name":"Edited"}`); w.Code != http.StatusOK {
+		t.Fatalf("update: %d", w.Code)
 	}
 }

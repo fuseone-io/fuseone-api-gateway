@@ -1,0 +1,31 @@
+{
+  "_doc": "Platform flows the console stores and fuseone-gw reads. Every 'accepted' flow must parse in fuseone-gw (gateway/src/config.rs) and be accepted by the console (backend/internal/handler/platform_flow.go). Every 'unparseable' one would stop fuseone-gw from loading the whole snapshot: the console must refuse it. The id comes from the path.",
+  "accepted": [
+    {},
+    {"name": "Auth", "desc": "Every API needs a key", "status": 1, "priority": 10, "stage": "pre",
+     "hosts": ["api.example.com"], "uris": ["/v1/*"], "methods": ["GET", "POST"],
+     "vars": [["arg_debug", "==", "1"]], "plugins": {"key-auth": {}}},
+    {"name": null, "desc": null},
+    {"status": 0, "stage": "post", "priority": -5},
+    {"priority": 9007199254740991},
+    {"unknown_field": {"kept": true}}
+  ],
+  "unparseable": [
+    {"name": 42},
+    {"desc": true},
+    {"name": ["a"]},
+    {"priority": 1.5},
+    {"priority": "1"},
+    {"priority": null},
+    {"priority": 1e20},
+    {"status": "1"},
+    {"status": 1.5},
+    {"stage": 1},
+    {"hosts": "a.example.com"},
+    {"hosts": null},
+    {"uris": [1]},
+    {"methods": null},
+    {"plugins": []},
+    {"plugins": "key-auth"}
+  ]
+}

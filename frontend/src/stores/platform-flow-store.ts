@@ -8,8 +8,10 @@ interface PlatformFlowState {
   loading: boolean
 
   fetchFlows: () => Promise<void>
-  /** Creates or replaces the flow with this id. */
+  /** Replaces the flow with this id. */
   saveFlow: (flow: PlatformFlow) => Promise<PlatformFlow>
+  /** Creates a flow; fails if its id is in use. */
+  createFlow: (flow: PlatformFlow) => Promise<PlatformFlow>
   deleteFlow: (id: string) => Promise<void>
 }
 
@@ -41,6 +43,12 @@ export const usePlatformFlowStore = create<PlatformFlowState>((set) => ({
         : [...s.flows, saved],
     }))
     return saved
+  },
+
+  createFlow: async (flow) => {
+    const created = await api.createPlatformFlow(flow)
+    set((s) => ({ flows: [...s.flows.filter((f) => f.id !== created.id), created] }))
+    return created
   },
 
   deleteFlow: async (id) => {

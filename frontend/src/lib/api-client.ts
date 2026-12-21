@@ -209,6 +209,13 @@ export const api = {
       { method: "PUT", body: JSON.stringify(flow) },
     ).then((r) => r.data),
 
+  /** Creates a flow; refused (409) if its id is in use. */
+  createPlatformFlow: (flow: import("@/types/platform-flow").PlatformFlow) =>
+    request<{ data: import("@/types/platform-flow").PlatformFlow }>("/api/platform-flows", {
+      method: "POST",
+      body: JSON.stringify(flow),
+    }).then((r) => r.data),
+
   deletePlatformFlow: (id: string) =>
     request<{ data: unknown }>(`/api/platform-flows/${encodeURIComponent(id)}`, {
       method: "DELETE",
