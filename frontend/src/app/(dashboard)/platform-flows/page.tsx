@@ -77,7 +77,7 @@ function conditions(f: PlatformFlow, any: string): string[] {
 export default function PlatformFlowsPage() {
   const t = useTranslations("platformFlows")
   const tc = useTranslations("common")
-  const { flows, loading, fetchFlows, saveFlow, deleteFlow } = usePlatformFlowStore()
+  const { flows, loading, fetchFlows, saveFlow, createFlow, deleteFlow } = usePlatformFlowStore()
   // Local, short-lived UI state: the open editor and the pending deletion.
   const [editing, setEditing] = useState<{ form: FlowForm; isNew: boolean } | null>(null)
   const [invalid, setInvalid] = useState<FlowField | null>(null)
@@ -109,7 +109,7 @@ export default function PlatformFlowsPage() {
     }
     setSaving(true)
     try {
-      await saveFlow(r.flow)
+      await (editing.isNew ? createFlow(r.flow) : saveFlow(r.flow))
       toast.success(t("saved"))
       setEditing(null)
     } catch (err) {

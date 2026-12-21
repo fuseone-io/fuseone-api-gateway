@@ -3,6 +3,8 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -234,5 +236,29 @@ func TestGatewayConfigRevision(t *testing.T) {
 	_, _ = repo.Put(ctx, env, "routes", "2", raw(`{"id":"2"}`))
 	if rev, err := repo.Revision(ctx, env); err != nil || rev != 2 {
 		t.Fatalf("after two changes: %d %v", rev, err)
+	}
+}
+
+func TestGatewayConfigInsertNeverReplaces(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	other := newEnv(t, pool, "b")
+
+	if rev, err := repo.Insert(ctx, env, "platform_flows", "f", raw(`{"id":"f","name":"first"}`)); err != nil || rev != 1 {
+		t.Fatalf("insert: rev %d, err %v", rev, err)
+	}
+	if _, err := repo.Insert(ctx, env, "platform_flows", "f", raw(`{"id":"f","name":"second"}`)); !errors.Is(err, ErrExists) {
+		t.Fatalf("second insert: %v", err)
+	}
+	if v, _, _ := repo.Get(ctx, env, "platform_flows", "f"); !strings.Contains(string(v), "first") {
+		t.Fatalf("replaced: %s", v)
+	}
+	if rev, _ := repo.Revision(ctx, env); rev != 1 {
+		t.Fatalf("a refused insert moved the revision to %d", rev)
+	}
+	if _, err := repo.Insert(ctx, other, "platform_flows", "f", raw(`{"id":"f"}`)); err != nil {
+		t.Fatalf("same id in another environment: %v", err)
 	}
 }

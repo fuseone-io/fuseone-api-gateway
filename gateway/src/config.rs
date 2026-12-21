@@ -359,6 +359,25 @@ fn split_host_port(addr: &str) -> Result<(String, u16), String> {
 
 #[cfg(test)]
 mod tests {
+    /// The console validates platform flows with the same examples
+    /// (backend/internal/handler/platform_flow_test.go).
+    #[test]
+    fn platform_flow_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../tests/contract/platform_flows.json")).unwrap();
+        let parse = |flow: &Value| {
+            let mut flow = flow.clone();
+            flow["id"] = Value::from("f");
+            Snapshot::from_json(&serde_json::json!({ "platform_flows": [flow] }).to_string())
+        };
+        for flow in contract["accepted"].as_array().unwrap() {
+            assert!(parse(flow).is_ok(), "refused {flow}: {:?}", parse(flow).err());
+        }
+        for flow in contract["unparseable"].as_array().unwrap() {
+            assert!(parse(flow).is_err(), "parsed {flow}");
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
