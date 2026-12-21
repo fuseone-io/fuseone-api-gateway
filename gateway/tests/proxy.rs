@@ -1823,3 +1823,57 @@ fn platform_flows_apply_to_every_matching_route() {
         "flows run only on requests that matched a route"
     );
 }
+
+/// Requests one connection serves: sends GETs one after the other until the
+/// gateway closes it.
+fn requests_per_connection(base: &str) -> usize {
+    use std::io::{BufRead as _, Read as _, Write as _};
+    let s = TcpStream::connect(base.trim_start_matches("http://")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut w = s.try_clone().unwrap();
+    let mut r = BufReader::new(s);
+    for served in 0..10 {
+        if w.write_all(b"GET /get HTTP/1.1\r\nHost: x\r\n\r\n")
+            .is_err()
+        {
+            return served;
+        }
+        let mut status = String::new();
+        if r.read_line(&mut status).unwrap_or(0) == 0 {
+            return served;
+        }
+        assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+        let (mut length, mut close) = (0usize, false);
+        loop {
+            let mut line = String::new();
+            r.read_line(&mut line).unwrap();
+            let line = line.trim_end().to_ascii_lowercase();
+            if line.is_empty() {
+                break;
+            }
+            if let Some(v) = line.strip_prefix("content-length:") {
+                length = v.trim().parse().unwrap();
+            }
+            close |= line == "connection: close";
+        }
+        let mut body = vec![0; length];
+        r.read_exact(&mut body).unwrap();
+        if close {
+            return served + 1;
+        }
+    }
+    10
+}
+
+#[test]
+fn keepalive_requests_is_the_number_of_requests_a_connection_serves() {
+    let up = start_echo_upstream();
+    for (limit, served) in [("1", 1), ("2", 2), ("3", 3)] {
+        let gw = start_gateway_with(base_config(up), &["--keepalive-requests", limit]);
+        assert_eq!(
+            requests_per_connection(&gw.base),
+            served,
+            "--keepalive-requests {limit}"
+        );
+    }
+}

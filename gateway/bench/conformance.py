@@ -238,6 +238,12 @@ def setup(base):
             "count": 2, "time_window": 60, "rejected_code": 429, "policy": "local"}}},
         "conf-rewrite": {"uri": "/conf/old/*", "plugins": {"proxy-rewrite": {
             "regex_uri": ["^/conf/old/(.*)", "/new/$1"]}}},
+        # the context-path rewrite the console adds to an API; the upstream
+        # answers the URI it received
+        "conf-ctx": {"uri": "/conf/w2/ctx/*", "plugins": {"proxy-rewrite": {
+            "regex_uri": ["^/conf/w2/ctx(?:/(.*))?$", "/conf/w2/echo/$1"]}}},
+        "conf-ctx-query": {"uri": "/conf/w2/cq/*", "plugins": {"proxy-rewrite": {
+            "regex_uri": ["^/conf/w2/cq/(.*)", "/conf/w2/echo/q?id=$1"]}}},
         "conf-key": {"uri": "/conf/key", "plugins": {"key-auth": {}}},
         "conf-basic": {"uri": "/conf/basic", "plugins": {"basic-auth": {}}},
         "conf-jwt": {"uri": "/conf/jwt", "plugins": {"jwt-auth": {}}},
@@ -1524,6 +1530,16 @@ def cases():
         ("limited #2", "GET", "/conf/limited", {}),
         ("limited #3", "GET", "/conf/limited", {}),
         ("rewrite prefix", "GET", "/conf/old/users?id=7", {}),
+        # decoded characters are escaped again, not taken as separators
+        ("rewrite ctx", "GET", "/conf/w2/ctx/a?x=1", {}),
+        ("rewrite ctx %3F", "GET", "/conf/w2/ctx/a%3Fb?x=1", {}),
+        ("rewrite ctx %23", "GET", "/conf/w2/ctx/a%23b?x=1", {}),
+        ("rewrite ctx %20", "GET", "/conf/w2/ctx/a%20b?x=1", {}),
+        ("rewrite ctx %25", "GET", "/conf/w2/ctx/a%25b?x=1", {}),
+        ("rewrite ctx utf-8", "GET", "/conf/w2/ctx/%C3%BC?x=1", {}),
+        ("rewrite ctx root", "GET", "/conf/w2/ctx/", {}),
+        ("rewrite own query", "GET", "/conf/w2/cq/7?a=1", {}),
+        ("rewrite own query, %3F", "GET", "/conf/w2/cq/a%3Fb", {}),
         # key-auth
         ("key-auth missing", "GET", "/conf/key", {}),
         ("key-auth invalid", "GET", "/conf/key", {"apikey": "nope"}),

@@ -150,7 +150,13 @@ fn merge_slashes(b: &[u8]) -> Vec<u8> {
     out
 }
 
-/// nginx's proxy_pass escaping of a changed URI (`NGX_ESCAPE_URI`).
+/// nginx's `ngx_escape_uri` (`NGX_ESCAPE_URI`), as proxy_pass escapes a
+/// changed URI: control characters, space, `#`, `%`, `?`, DEL and non-ASCII
+/// bytes.
+pub fn escape_uri(s: &str) -> String {
+    escape(s.as_bytes())
+}
+
 fn escape(b: &[u8]) -> String {
     let mut out = String::with_capacity(b.len());
     for &c in b {

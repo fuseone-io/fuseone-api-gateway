@@ -25,19 +25,6 @@ pub struct RouteMeta {
     pub uris: Vec<String>,
 }
 
-impl RouteMeta {
-    /// The route `uri` that matched `path`, as APISIX's matched `_path`.
-    pub fn matched_path<'a>(&'a self, path: &'a str) -> &'a str {
-        self.uris
-            .iter()
-            .find(|u| match u.strip_suffix('*') {
-                Some(prefix) => path.starts_with(prefix),
-                None => u.as_str() == path,
-            })
-            .map_or(path, String::as_str)
-    }
-}
-
 pub struct CompiledRoute {
     pub id: String,
     pub meta: Arc<RouteMeta>,
@@ -565,8 +552,6 @@ mod tests {
         let meta = ctx.route_meta.as_deref().unwrap();
         assert_eq!(meta.name.as_deref(), Some("orders"));
         assert_eq!(meta.service_name.as_deref(), Some("shop"));
-        assert_eq!(meta.matched_path("/o/1"), "/o/*");
-        assert_eq!(meta.matched_path("/o"), "/o");
     }
 
     #[test]

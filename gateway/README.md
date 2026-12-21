@@ -100,7 +100,7 @@ requests and slow clients):
 |---|---|---|
 | Request headers sent within | 60s, from the connection or the request's first byte (`client_header_timeout`; a byte now and then does not keep a connection) | `--client-header-timeout-secs` |
 | Idle kept-alive connection | 60s, HTTP/2 included (`keepalive_timeout`) | `--keepalive-timeout-secs` |
-| Requests per connection | 1000 (`keepalive_requests`) | `--keepalive-requests` |
+| Requests per HTTP/1.1 connection | 1000 (`keepalive_requests`); HTTP/2 connections are limited by idle time only | `--keepalive-requests` |
 | Request line, a header line, all headers | 8 KiB / 8 KiB / 32 KiB: 414 or 400 | |
 
 A `Transfer-Encoding` other than `chunked` is answered 501 and the connection
@@ -294,7 +294,7 @@ APISIX Admin API source has none.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-459/459 identical (request paths with traversal and encoding variations, route parameters; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+468/468 identical (request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's

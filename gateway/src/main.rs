@@ -124,8 +124,8 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_KEEPALIVE_TIMEOUT_SECS", default_value_t = 60)]
     keepalive_timeout_secs: u64,
 
-    /// Requests a client connection serves before it is closed (nginx's
-    /// `keepalive_requests`).
+    /// Requests an HTTP/1.1 client connection serves before it is closed
+    /// (nginx's `keepalive_requests`). HTTP/2 connections are not limited.
     #[arg(long, env = "FUSEONE_GW_KEEPALIVE_REQUESTS", default_value_t = 1000)]
     keepalive_requests: u32,
 
@@ -257,7 +257,9 @@ fn main() {
         },
     );
     let mut options = HttpServerOptions::default();
-    options.keepalive_request_limit = Some(args.keepalive_requests);
+    // Pingora counts the reuses left after the first request: a connection
+    // serving N requests is reused N - 1 times (0 serves one, as nginx).
+    options.keepalive_request_limit = Some(args.keepalive_requests.saturating_sub(1));
     options.h2_idle_timeout = Some(Duration::from_secs(args.keepalive_timeout_secs));
     app.server_options = Some(options);
     let mut proxy = Service::new(

@@ -4,6 +4,7 @@
 //! legacy flat header map).
 
 use crate::plugins::{BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::uri::escape_uri;
 use regex::Regex;
 use serde_json::Value;
 
@@ -90,6 +91,20 @@ impl ProxyRewrite {
     }
 }
 
+/// Control characters %-escaped, the rest kept: the query the configuration
+/// wrote keeps its `?`, `=` and `&` (APISIX's escape_uri_control_chars).
+fn escape_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_ascii_control() {
+            out.push_str(&format!("%{:02X}", c as u8));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl Plugin for ProxyRewrite {
     fn name(&self) -> &'static str {
         "proxy-rewrite"
@@ -104,16 +119,28 @@ impl Plugin for ProxyRewrite {
     }
 
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _consumers: &Consumers) -> Outcome {
+        // As APISIX: the rewrite works on the decoded path, then the result is
+        // escaped again. A `?` separates a query only when the configuration
+        // wrote it, not when the client's path brought one (`%3F`).
         let new_path = match (&self.uri, &self.regex_uri) {
-            (Some(uri), _) => Some(uri.clone()),
-            (None, Some((re, rep))) => crate::plugins::ngx_sub(re, req.path, rep),
+            (Some(uri), _) => Some((uri.clone(), true)),
+            (None, Some((re, rep))) => crate::plugins::ngx_sub(re, req.path, rep)
+                .map(|path| (path, !req.path.contains('?'))),
             _ => None,
         };
-        if let Some(path) = new_path {
-            ctx.upstream_uri = Some(match req.query {
-                Some(q) if !q.is_empty() && !path.contains('?') => format!("{path}?{q}"),
-                _ => path,
-            });
+        if let Some((path, own_query)) = new_path {
+            let (path, query) = match path.split_once('?').filter(|_| own_query) {
+                Some((p, q)) => (p, Some(escape_controls(q))),
+                None => (path.as_str(), None),
+            };
+            let mut uri = escape_uri(path);
+            match (query, req.query) {
+                (Some(own), Some(args)) => uri = format!("{uri}?{own}&{args}"),
+                (Some(own), None) => uri = format!("{uri}?{own}"),
+                (None, Some(args)) => uri = format!("{uri}?{args}"),
+                (None, None) => {}
+            }
+            ctx.upstream_uri = Some(uri);
         }
         if let Some(h) = &self.host {
             ctx.upstream_host = Some(h.clone());
@@ -163,6 +190,67 @@ mod tests {
         // nginx semantics: $1 followed by text
         let ctx = run(json!({"regex_uri": ["^/old/(.*)", "/new/$1x"]}), "/old/a");
         assert_eq!(ctx.upstream_uri.as_deref(), Some("/new/ax"));
+    }
+
+    /// The upstream URI for a decoded `path` and a raw `query`.
+    fn rewritten(conf: Value, path: &str, query: Option<&str>) -> Option<String> {
+        let p = ProxyRewrite::from_conf(&conf).unwrap();
+        let mut req = Req::get("/");
+        req.path = path.to_string();
+        req.query = query.map(str::to_string);
+        let mut ctx = PluginCtx::default();
+        p.access(&req.info(), &mut ctx, &Consumers::default());
+        ctx.upstream_uri
+    }
+
+    #[test]
+    fn decoded_characters_are_escaped_again_as_apisix_does() {
+        // the context-path rewrite the console adds to an API
+        let strip = json!({"regex_uri": ["^/orders(?:/(.*))?$", "/$1"]});
+        let cases = [
+            ("/orders/a", "/a?x=1"),
+            // %3F, %23, %20, %25 and UTF-8 decoded in the path: not separators
+            ("/orders/a?b", "/a%3Fb?x=1"),
+            ("/orders/a#b", "/a%23b?x=1"),
+            ("/orders/a b", "/a%20b?x=1"),
+            ("/orders/a%b", "/a%25b?x=1"),
+            ("/orders/\u{fc}", "/%C3%BC?x=1"),
+        ];
+        for (path, want) in cases {
+            assert_eq!(
+                rewritten(strip.clone(), path, Some("x=1")).as_deref(),
+                Some(want),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            rewritten(strip, "/orders/a b", None).as_deref(),
+            Some("/a%20b")
+        );
+    }
+
+    #[test]
+    fn a_query_the_configuration_writes_is_kept() {
+        let conf = json!({"regex_uri": ["^/old/(.*)", "/new?id=$1"]});
+        assert_eq!(
+            rewritten(conf.clone(), "/old/7", Some("a=1")).as_deref(),
+            Some("/new?id=7&a=1")
+        );
+        assert_eq!(
+            rewritten(conf, "/old/7", None).as_deref(),
+            Some("/new?id=7")
+        );
+        // but not one the client's decoded path brings
+        let conf = json!({"regex_uri": ["^/old/(.*)", "/new/$1"]});
+        assert_eq!(
+            rewritten(conf, "/old/a?b", Some("a=1")).as_deref(),
+            Some("/new/a%3Fb?a=1")
+        );
+        let fixed = json!({"uri": "/x?k=v"});
+        assert_eq!(
+            rewritten(fixed, "/old", Some("a=1")).as_deref(),
+            Some("/x?k=v&a=1")
+        );
     }
 
     #[test]
