@@ -91,6 +91,10 @@ pub struct CompiledFlow {
     pub plugins: Vec<PluginRef>,
     /// Set when the flow cannot be built: requests it applies to answer 503.
     pub error: Option<String>,
+    /// How much request body its plugins read, if any.
+    pub body_limit: Option<usize>,
+    /// Whether it authenticates: consumers' plugins may then run.
+    pub auth: bool,
 }
 
 impl CompiledFlow {
@@ -112,6 +116,30 @@ impl CompiledFlow {
     }
 }
 
+impl Compiled {
+    /// The platform flows that apply to a request, in the order they run.
+    pub fn flows_for(
+        &self,
+        req: &crate::plugins::RequestInfo,
+        ctx: &crate::plugins::PluginCtx,
+    ) -> Vec<&CompiledFlow> {
+        self.flows.iter().filter(|f| f.applies(req, ctx)).collect()
+    }
+
+    /// How much request body to read for `route` and the `flows` applying.
+    pub fn body_limit(&self, route: &CompiledRoute, flows: &[&CompiledFlow]) -> Option<usize> {
+        let auth = flows.iter().any(|f| f.auth);
+        [
+            route.body_limit,
+            flows.iter().filter_map(|f| f.body_limit).max(),
+            self.consumer_body_limit.filter(|_| auth),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+}
+
 pub struct Compiled {
     pub revision: u64,
     pub router: Router,
@@ -129,6 +157,8 @@ pub struct Compiled {
     pub warnings: Vec<String>,
     /// Plugin metadata by plugin name.
     pub plugin_metadata: Arc<HashMap<String, Value>>,
+    /// The most request body consumers' plugins read.
+    pub consumer_body_limit: Option<usize>,
 }
 
 fn disabled(conf: &Value) -> bool {
@@ -340,20 +370,18 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let consumers = compile_consumers(s, &upstreams, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
-    // and, behind an auth plugin, any consumer's.
-    let limit = |plugins: &[PluginRef]| plugins.iter().filter_map(|p| p.request_body_limit()).max();
-    // Platform flows may apply to any route.
-    let global_limit = limit(&global).max(flows.iter().filter_map(|f| limit(&f.plugins)).max());
-    let flow_auth = flows.iter().any(|f| f.plugins.iter().any(|p| p.is_auth()));
+    // and, behind an auth plugin, any consumer's. Platform flows add theirs
+    // per request, where they apply (Compiled::body_limit).
+    let global_limit = body_limit(&global);
     let consumer_limit = consumers
         .by_name
         .values()
-        .filter_map(|c| limit(&c.plugins))
+        .filter_map(|c| body_limit(&c.plugins))
         .max();
     for r in &mut routes {
-        let auth = flow_auth || r.plugins.iter().any(|p| p.is_auth());
+        let auth = r.plugins.iter().any(|p| p.is_auth());
         r.body_limit = [
-            limit(&r.plugins),
+            body_limit(&r.plugins),
             global_limit,
             consumer_limit.filter(|_| auth),
         ]
@@ -364,6 +392,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let tls = CertStore::compile(&s.ssls, &mut warnings);
 
     Compiled {
+        consumer_body_limit: consumer_limit,
         revision,
         router: Router::new(&specs),
         routes,
@@ -385,6 +414,11 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
 /// Each consumer gets its group's plugins overridden by its own (auth
 /// credentials excluded), and its credentials go to the auth indexes.
 /// The enabled platform flows, by descending priority then id.
+/// The most request body any of `plugins` reads.
+fn body_limit(plugins: &[PluginRef]) -> Option<usize> {
+    plugins.iter().filter_map(|p| p.request_body_limit()).max()
+}
+
 fn compile_flows(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
@@ -440,6 +474,8 @@ fn compile_flows(
                 post,
                 router,
                 vars,
+                body_limit: body_limit(&plugins),
+                auth: plugins.iter().any(|p| p.is_auth()),
                 plugins,
                 error,
             }
@@ -515,8 +551,14 @@ mod tests {
         req.route_id = r.id.clone();
         req.service_id = r.service_id.clone();
         let mut ctx = PluginCtx::default();
-        match crate::plugins::testutil::block_on(crate::pipeline::run(c, r, &req.info(), &mut ctx))
-        {
+        let flows = c.flows_for(&req.info(), &ctx);
+        match crate::plugins::testutil::block_on(crate::pipeline::run(
+            c,
+            r,
+            &flows,
+            &req.info(),
+            &mut ctx,
+        )) {
             Ok(()) => 0,
             Err(reply) => reply.status,
         }
@@ -556,8 +598,15 @@ mod tests {
         let r = route(&c, "/o/1");
         let mut ctx = PluginCtx::default();
         let req = Req::get("/o/1");
-        crate::plugins::testutil::block_on(crate::pipeline::run(&c, r, &req.info(), &mut ctx))
-            .unwrap();
+        let flows = c.flows_for(&req.info(), &ctx);
+        crate::plugins::testutil::block_on(crate::pipeline::run(
+            &c,
+            r,
+            &flows,
+            &req.info(),
+            &mut ctx,
+        ))
+        .unwrap();
         assert_eq!(
             ctx.plugin_metadata.get("opentelemetry"),
             Some(&json!({"collector": {"address": "c:4318"}}))
@@ -783,12 +832,13 @@ mod tests {
         let reader = |n: u64| json!({"tag": "r", "request_body": n});
         let c = compile(
             &snapshot(json!({
-                "routes": [{"id": "plain", "uri": "/plain", "upstream_id": "u1"}],
+                "routes": [{"id": "plain", "uri": "/plain", "upstream_id": "u1"},
+                           {"id": "x", "uri": "/x/*", "upstream_id": "u1"}],
                 "upstreams": [{"id": "u1", "nodes": {"a:80": 1}}],
                 "consumers": [{"username": "ann", "plugins": {
                     "key-auth": {"key": "k"}, "test-recorder": reader(30)}}],
                 "platform_flows": [
-                    {"id": "b", "plugins": {"test-recorder": reader(10)}},
+                    {"id": "b", "methods": ["POST"], "plugins": {"test-recorder": reader(10)}},
                     {"id": "a", "stage": "post", "plugins": {}},
                     {"id": "auth", "priority": 5, "uris": ["/x/*"], "plugins": {"key-auth": {}}},
                     {"id": "off", "status": 0, "plugins": {"nope": {}}},
@@ -800,7 +850,7 @@ mod tests {
         let ids: Vec<_> = c.flows.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["auth", "a", "b", "bad"]);
         assert!(c.flows[1].post && !c.flows[2].post);
-        assert!(c.flows[0].router.is_some() && c.flows[2].router.is_none());
+        assert!(c.flows[0].router.is_some() && c.flows[1].router.is_none());
         assert!(c.flows[3]
             .error
             .as_deref()
@@ -810,7 +860,23 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.starts_with("platform flow bad:")));
-        // a flow may authenticate any route: consumers' plugins may run
-        assert_eq!(route(&c, "/plain").body_limit, Some(30));
+        // a route's own limit leaves flows out: it depends on the request
+        assert_eq!(route(&c, "/plain").body_limit, None);
+        let limit = |method: &str, path: &str| {
+            use crate::plugins::{testutil::Req, PluginCtx};
+            let mut req = Req::get(path);
+            req.method = method.to_string();
+            let ctx = PluginCtx::default();
+            let flows = c.flows_for(&req.info(), &ctx);
+            c.body_limit(route(&c, path), &flows)
+        };
+        assert_eq!(
+            limit("GET", "/plain"),
+            None,
+            "no flow reading bodies applies"
+        );
+        assert_eq!(limit("POST", "/plain"), Some(10), "flow b applies");
+        // where a flow authenticates, consumers' plugins may run
+        assert_eq!(limit("GET", "/x/1"), Some(30));
     }
 }
