@@ -88,8 +88,81 @@ def admin(base, path, value):
         sys.exit(f"admin {path}: {status} {body}")
 
 
+VAULT = ["docker", "exec", "-e", "VAULT_ADDR=http://127.0.0.1:8200", "-e", "VAULT_TOKEN=bench-root",
+         "fogw-bench-vault-1", "vault"]
+SECRET_REF = "$secret://vault/bench/consumers/secmissing/key"
+
+
+def secret_stores(base):
+    """The values behind the secret references, then the managers' settings
+    (before the consumers: a reference resolved too early stays unresolved
+    for a minute)."""
+    subprocess.run(VAULT + ["secrets", "enable", "-version=1", "-path=kv", "kv"], capture_output=True)
+    for path, field in (("consumers/secvault", "key=vault-key-1"), ("app", "header=from-vault")):
+        subprocess.run(VAULT + ["kv", "put", f"kv/apisix/{path}", field], capture_output=True, check=True)
+    key = subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+                         capture_output=True, text=True, check=True).stdout
+    admin(base, "secrets/vault/bench", {"uri": "http://vault:8200", "prefix": "kv/apisix",
+                                        "token": "$ENV://BENCH_VAULT_TOKEN"})
+    admin(base, "secrets/aws/bench", {"access_key_id": "AK", "secret_access_key": "SK",
+                                      "region": "us-east-1", "endpoint_url": "http://logsink:80"})
+    admin(base, "secrets/gcp/bench", {"auth_config": {
+        "client_email": "bench@bench.iam.gserviceaccount.com", "private_key": key, "project_id": "bench",
+        "token_uri": "http://logsink/gcp/token", "entries_uri": "http://logsink/gcp/v1"}})
+    for name, plugins in (
+        ("secvault", {"key-auth": {"key": "$secret://vault/bench/consumers/secvault/key"}}),
+        ("secgcp", {"key-auth": {"key": "$secret://gcp/bench/bench-key"}}),
+        ("secenv", {"key-auth": {"key": "$ENV://BENCH_SECRET_ENV/token"}}),
+        ("secaws", {"basic-auth": {"username": "secaws", "password": "$secret://aws/bench/bench/basic/password"}}),
+        ("secmissing", {"key-auth": {"key": SECRET_REF}}),
+    ):
+        admin(base, "consumers", {"username": name, "plugins": plugins})
+
+
+def secret_routes():
+    def header(ref):
+        return {"response-rewrite": {"headers": {"set": {"x-rewritten": ref}}}}
+    return {
+        "sec-key": {"uri": "/conf/sec/key", "plugins": {"key-auth": {}}},
+        "sec-basic": {"uri": "/conf/sec/basic", "plugins": {"basic-auth": {}}},
+        "sec-vault": {"uri": "/conf/sec/vault", "plugins": header("$secret://vault/bench/app/header")},
+        "sec-aws": {"uri": "/conf/sec/aws", "plugins": header("$secret://aws/bench/bench-raw")},
+        "sec-gcp": {"uri": "/conf/sec/gcp", "plugins": header("$secret://gcp/bench/bench-conf/header")},
+        "sec-env": {"uri": "/conf/sec/env", "plugins": header("$env://BENCH_SECRET_ENV/token")},
+        "sec-none": {"uri": "/conf/sec/none", "plugins": header("$secret://vault/bench/app/nothing")},
+    }
+
+
+def secrets_crosscheck(args):
+    """Secret references: both gateways answer alike, and as expected (a
+    reference resolved by neither would pass a mere comparison)."""
+    checks = [
+        ("vault key", "/conf/sec/key", {"apikey": "vault-key-1"}, 200, None),
+        ("gcp key", "/conf/sec/key", {"apikey": "gcp-key-1"}, 200, None),
+        ("env key", "/conf/sec/key", {"apikey": "env-key-1"}, 200, None),
+        ("aws basic", "/conf/sec/basic", {"Authorization": basic("secaws:aws-pass")}, 200, None),
+        ("reference is no key", "/conf/sec/key", {"apikey": SECRET_REF}, 401, None),
+        ("vault header", "/conf/sec/vault", {}, 200, "from-vault"),
+        ("aws header", "/conf/sec/aws", {}, 200, "aws-raw-1"),
+        ("gcp header", "/conf/sec/gcp", {}, 200, "from-gcp"),
+        ("env header", "/conf/sec/env", {}, 200, "env-key-1"),
+        # kept as is, then read by response-rewrite as the (empty) variable $secret
+        ("unresolved header", "/conf/sec/none", {}, 200, "://vault/bench/app/nothing"),
+    ]
+    results = []
+    for name, path, headers, status, header in checks:
+        a = http("GET", args.apisix + path, headers)
+        g = http("GET", args.gw + path, headers)
+        seen = [(r[0], r[1].get("x-rewritten")) for r in (a, g)]
+        ok = seen[0] == seen[1] == (status, header)
+        results.append((f"secret {name}", ok, "" if ok else
+                        f"\n       want:       {(status, header)}\n       apisix:     {seen[0]}\n       fuseone-gw: {seen[1]}"))
+    return results
+
+
 def setup(base):
     up = {"upstream_id": "bench"}
+    secret_stores(base)
     admin(base, "consumer_groups/conf-trial", {"plugins": {"limit-count": {
         "count": 1, "time_window": 60, "rejected_code": 429, "key": "consumer_name",
         "group": "conf-trial"}}})
@@ -132,6 +205,7 @@ def setup(base):
     routes.update(composition_routes())
     routes.update(meta_filter_routes())
     routes.update(otel_routes(base))
+    routes.update(secret_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
@@ -1624,7 +1698,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    intro = secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

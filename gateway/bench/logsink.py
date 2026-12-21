@@ -10,7 +10,7 @@ It is also the OpenID Connect provider of the openid-connect cases, under
 /idp/: discovery, JWKS (kid k1 is tests/fixtures/jwt-rs256-test.pub) and a
 token introspection endpoint whose answer depends on the token (see INTROSPECT);
 introspection requests are recorded too."""
-import http.server, json, socket, socketserver, ssl, struct, sys, threading, time, urllib.parse
+import base64, hashlib, hmac, http.server, json, re, socket, socketserver, ssl, struct, sys, threading, time, urllib.parse
 
 LOCK = threading.Lock()
 
@@ -169,6 +169,53 @@ def callout(path):
         "flag": True, "off": False, "nil": None, "s": "text", "empty": [], "query": route})
 
 
+# GCP Secret Manager's stand-in (secrets of the project "bench"): the token
+# endpoint takes any service account assertion.
+GCP_SECRETS = {"bench-key": "gcp-key-1", "bench-conf": '{"header":"from-gcp"}'}
+
+
+def gcp_secret(path):
+    m = re.match(r"^/gcp/v1/projects/bench/secrets/([^/]+)/versions/latest:access$", path)
+    if not m or m.group(1) not in GCP_SECRETS:
+        return 404, json.dumps({"error": {"code": 404, "status": "NOT_FOUND"}})
+    data = base64.b64encode(GCP_SECRETS[m.group(1)].encode()).decode()
+    return 200, json.dumps({"name": m.group(1), "payload": {"data": data}})
+
+
+# AWS Secrets Manager's stand-in: GetSecretValue for requests signed (SigV4)
+# with the access key AK and the secret key SK.
+AWS_SECRETS = {"bench/basic": '{"password":"aws-pass"}', "bench-raw": "aws-raw-1"}
+
+
+def sigv4_ok(method, path, headers, body):
+    """Whether the request's SigV4 signature is SK's, over the headers it signed."""
+    auth = headers.get("authorization", "")
+    m = re.match(r"AWS4-HMAC-SHA256 Credential=AK/(\d{8})/([^/]+)/([^/]+)/aws4_request, "
+                 r"SignedHeaders=([^,]+), Signature=([0-9a-f]+)$", auth)
+    if not m:
+        return False
+    day, region, service, signed, signature = m.groups()
+    names = signed.split(";")
+    canonical = "\n".join([method, path, "", "".join(f"{n}:{headers.get(n, '').strip()}\n" for n in names),
+                           signed, hashlib.sha256(body).hexdigest()])
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", headers.get("x-amz-date", ""), scope,
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+    key = b"AWS4SK"
+    for part in (day, region, service, "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return hmac.compare_digest(hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest(), signature)
+
+
+def aws_secret(headers, body):
+    if not sigv4_ok("POST", "/", headers, body):
+        return 400, json.dumps({"__type": "InvalidSignatureException", "message": "bad signature"})
+    name = json.loads(body).get("SecretId")
+    if name not in AWS_SECRETS:
+        return 400, json.dumps({"__type": "ResourceNotFoundException", "message": "not found"})
+    return 200, json.dumps({"Name": name, "SecretString": AWS_SECRETS[name], "VersionStages": ["AWSCURRENT"]})
+
+
 class Http(http.server.BaseHTTPRequestHandler):
     def answer(self, status, body, ctype="application/json"):
         body = body.encode()
@@ -203,10 +250,18 @@ class Http(http.server.BaseHTTPRequestHandler):
             record(self.path, headers, json.dumps(otlp_traces(body)))
             return self.answer(200, "", "application/x-protobuf")
         body = self.rfile.read(int(self.headers.get("content-length", 0)))
+        if self.headers.get("x-amz-target") == "secretsmanager.GetSecretValue":
+            headers = {k.lower(): v for k, v in self.headers.items()}
+            return self.answer(*aws_secret(headers, body), "application/x-amz-json-1.1")
         record(self.path, {k.lower(): v for k, v in self.headers.items()}, body.decode(errors="replace"))
         if self.path.startswith("/conf/w2/dmp/echo"):
             return self.answer(200, body.decode(errors="replace"),
                                self.headers.get("content-type", "text/plain"))
+        if self.path == "/gcp/token":
+            form = urllib.parse.parse_qs(body.decode())
+            ok = form.get("grant_type") == ["urn:ietf:params:oauth:grant-type:jwt-bearer"] and form.get("assertion")
+            return self.answer(200 if ok else 400, json.dumps(
+                {"access_token": "gcp-bench-token", "token_type": "Bearer", "expires_in": 3600}))
         if self.path.startswith("/idp/introspect"):
             form = urllib.parse.parse_qs(body.decode())
             return self.answer(*introspect(form.get("token", [""])[0]))
@@ -221,6 +276,10 @@ class Http(http.server.BaseHTTPRequestHandler):
         if self.path.startswith("/conf/w2/ot/"):
             # opentelemetry's upstream: the request headers, echoed
             return self.answer(200, json.dumps({k.lower(): v for k, v in self.headers.items()}))
+        if self.path.startswith("/gcp/"):
+            if self.headers.get("authorization") != "Bearer gcp-bench-token":
+                return self.answer(401, "{}")
+            return self.answer(*gcp_secret(self.path))
         if self.path == "/idp/.well-known/openid-configuration":
             return self.answer(200, json.dumps(DISCOVERY))
         if self.path == "/idp/jwks":

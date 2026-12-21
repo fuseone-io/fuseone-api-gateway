@@ -20,6 +20,20 @@ pub struct Snapshot {
     pub consumer_groups: Vec<PluginSet>,
     pub ssls: Vec<Ssl>,
     pub plugin_metadata: Vec<PluginMetadata>,
+    /// Secret managers (`vault/1`, `aws/1`, `gcp/1`...), for the
+    /// `$secret://` references of plugin settings (see `secrets`).
+    pub secrets: Vec<SecretManager>,
+}
+
+/// A secret manager's settings (the APISIX `secrets` resource), keyed by
+/// `<manager>/<id>`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct SecretManager {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    #[serde(flatten)]
+    pub conf: Map<String, Value>,
 }
 
 /// A plugin's metadata (the APISIX `plugin_metadata` resource): settings

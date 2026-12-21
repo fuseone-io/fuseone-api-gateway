@@ -61,6 +61,30 @@ control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.cr
 control-plane serve                              # :9443
 ```
 
+## Secrets
+
+Plugin settings and certificates can name a secret instead of holding it, as in
+APISIX: `$env://NAME` (`$env://NAME/field` for a field of a JSON value) or
+`$secret://<manager>/<id>/<key>`, the manager's settings being the `secrets`
+resource `<manager>/<id>`:
+
+| Manager | Settings | Key |
+|---|---|---|
+| `vault` | `uri`, `prefix`, `token`, `namespace` | `<path>/<field>` of the KV engine under `prefix` |
+| `aws` | `access_key_id`, `secret_access_key`, `session_token`, `region`, `endpoint_url` | `<secret>` or `<secret>/<field>` (Secrets Manager, SigV4) |
+| `gcp` | `auth_config` (service account) or `auth_file`, `ssl_verify` | `<secret>` or `<secret>/<field>` (Secret Manager, latest version) |
+
+A manager's credentials can themselves be `$env://` references, so that
+neither etcd nor Postgres holds them. With the control plane, Postgres keeps
+the references and each data plane resolves them.
+
+References are resolved when a configuration is composed, so plugins only see
+values. Values are kept 300 seconds, a missing one 60 (APISIX's defaults). A
+value whose refresh fails is kept until the manager answers again. A reference
+that cannot be resolved is left as it is, as in APISIX. The exception is a
+consumer's credential: that consumer loses it, so the reference itself never
+authenticates anyone.
+
 ## TLS and post-quantum cryptography
 
 - HTTPS listener (`--listen-tls`) with TLS 1.2/1.3 and HTTP/2 via ALPN.
@@ -174,7 +198,7 @@ by all its routes, and expired windows and buckets are forgotten.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-381/381 identical (http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+391/391 identical (http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -236,6 +260,10 @@ error pages (502, 504) and run the response phases, as in APISIX.
   every 30 seconds and after a failed send (APISIX keeps a pool and its first route).
   sls-logger opens one connection per batch (APISIX keeps it alive); its APP-NAME
   stays `apisix`, so existing queries keep matching.
+- Secrets: references are resolved with each configuration, not with each
+  request, and a manager that fails keeps the last value it gave. Vault's KV
+  version 2 answers (`data.data`) are read too (APISIX reads version 1 only).
+  `$secret://` references in plugin metadata are not resolved, as in APISIX.
 - gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed
   bytes differ from zlib's (same content once decoded).
 - forward-auth: `uri` must be an absolute `http(s)://` URL. The auth service is called

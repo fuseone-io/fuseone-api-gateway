@@ -22,6 +22,10 @@ deployment:
       - "http://etcd:2379"
     prefix: /apisix
 nginx_config:
+  # $ENV:// references (see conformance.py's secrets)
+  envs:
+    - BENCH_VAULT_TOKEN
+    - BENCH_SECRET_ENV
   worker_processes: 2
   error_log_level: warn
   http:

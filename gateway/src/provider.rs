@@ -13,6 +13,7 @@ use crate::config::{parse_admin_list, Snapshot};
 use crate::controlplane::{self, ControlPlane};
 use crate::engine::{compile, Compiled};
 use crate::metrics::metrics;
+use crate::secrets::Resolver;
 use crate::tls;
 use arc_swap::ArcSwap;
 use log::{error, info, warn};
@@ -59,6 +60,7 @@ impl Source {
                     global_rules,
                     consumer_groups,
                     plugin_metadata,
+                    secrets,
                 ) = tokio::try_join!(
                     get("routes"),
                     get("services"),
@@ -67,7 +69,8 @@ impl Source {
                     get("plugin_configs"),
                     get("global_rules"),
                     get("consumer_groups"),
-                    get("plugin_metadata")
+                    get("plugin_metadata"),
+                    get("secrets")
                 )?;
                 Ok(Snapshot {
                     routes: parse_admin_list(&routes)?,
@@ -78,6 +81,7 @@ impl Source {
                     global_rules: parse_admin_list(&global_rules)?,
                     consumer_groups: parse_admin_list(&consumer_groups)?,
                     plugin_metadata: parse_admin_list(&plugin_metadata)?,
+                    secrets: parse_admin_list(&secrets)?,
                     // The Admin API never returns private keys: certificates
                     // come from --tls-cert-dir.
                     ssls: Vec::new(),
@@ -93,10 +97,11 @@ pub type Store = Arc<ArcSwap<Compiled>>;
 /// What the gateway adds to and removes from every snapshot, whatever its
 /// source: the certificates of the certificate directory, read with each
 /// snapshot so that their changes go through the same compile-and-swap, and
-/// the skipped plugins.
+/// the skipped plugins, and the values of secret references.
 pub(crate) struct Compose {
     pub(crate) cert_dir: Option<PathBuf>,
     pub(crate) skip_plugins: Vec<String>,
+    pub(crate) secrets: Resolver,
 }
 
 impl Compose {
@@ -109,6 +114,7 @@ impl Compose {
             snapshot.ssls.extend(ssls);
         }
         snapshot.remove_plugins(&self.skip_plugins);
+        self.secrets.resolve(&mut snapshot).await;
         Ok(snapshot)
     }
 }
@@ -139,6 +145,7 @@ pub fn start(
     let compose = Compose {
         cert_dir,
         skip_plugins,
+        secrets: Resolver::default(),
     };
     match source {
         Source::ControlPlane(cp) => controlplane::start(cp, compose, interval),

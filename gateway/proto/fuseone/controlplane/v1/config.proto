@@ -33,6 +33,6 @@ message ConfigSnapshot {
   string environment = 2;
   // The whole configuration as JSON: one list per kind (routes, services,
   // upstreams, consumers, plugin_configs, global_rules, consumer_groups,
-  // ssls, plugin_metadata), as the APISIX Admin API returns them.
+  // ssls, plugin_metadata, secrets), as the APISIX Admin API returns them.
   bytes config = 3;
 }
