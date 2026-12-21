@@ -1,4 +1,5 @@
 use clap::Parser;
+use fuseone_gw::controlplane::ControlPlane;
 use fuseone_gw::dns::DnsCache;
 use fuseone_gw::provider::{self, Source};
 use fuseone_gw::proxy::Gateway;
@@ -15,16 +16,61 @@ use std::time::Duration;
 #[command(version)]
 struct Args {
     /// JSON snapshot with routes, services, upstreams and consumers.
-    #[arg(long, env = "FUSEONE_GW_CONFIG", conflicts_with = "admin_url")]
+    #[arg(long, env = "FUSEONE_GW_CONFIG", conflicts_with_all = ["admin_url", "control_plane"])]
     config: Option<PathBuf>,
 
     /// APISIX Admin API to read the configuration from, e.g. http://apisix:9180.
-    #[arg(long, env = "FUSEONE_GW_ADMIN_URL", requires = "admin_key")]
+    #[arg(
+        long,
+        env = "FUSEONE_GW_ADMIN_URL",
+        requires = "admin_key",
+        conflicts_with = "control_plane"
+    )]
     admin_url: Option<String>,
 
     /// APISIX Admin API key.
     #[arg(long, env = "FUSEONE_GW_ADMIN_KEY")]
     admin_key: Option<String>,
+
+    /// Control plane to stream the configuration from, host:port. The data
+    /// plane is known by its certificate (`control-plane dp issue`).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_CONTROL_PLANE",
+        requires_all = ["control_plane_ca", "control_plane_cert", "control_plane_key"]
+    )]
+    control_plane: Option<String>,
+
+    /// The control plane's CA certificate, the only one trusted for it.
+    #[arg(long, env = "FUSEONE_GW_CONTROL_PLANE_CA")]
+    control_plane_ca: Option<PathBuf>,
+
+    /// This data plane's certificate.
+    #[arg(long, env = "FUSEONE_GW_CONTROL_PLANE_CERT")]
+    control_plane_cert: Option<PathBuf>,
+
+    /// This data plane's private key.
+    #[arg(long, env = "FUSEONE_GW_CONTROL_PLANE_KEY")]
+    control_plane_key: Option<PathBuf>,
+
+    /// Name the control plane's certificate must carry (default: the host of
+    /// --control-plane).
+    #[arg(long, env = "FUSEONE_GW_CONTROL_PLANE_SERVER_NAME")]
+    control_plane_server_name: Option<String>,
+
+    /// File keeping the last configuration received, served at startup when
+    /// the control plane is unreachable.
+    #[arg(long, env = "FUSEONE_GW_CONTROL_PLANE_CACHE")]
+    control_plane_cache: Option<PathBuf>,
+
+    /// How long to wait for the control plane at startup before falling back
+    /// to the cache, in seconds.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_CONTROL_PLANE_STARTUP_TIMEOUT_SECS",
+        default_value_t = 30
+    )]
+    control_plane_startup_timeout_secs: u64,
 
     /// Proxy listener.
     #[arg(long, env = "FUSEONE_GW_LISTEN", default_value = "0.0.0.0:9080")]
@@ -108,14 +154,32 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
 
-    let source = match (&args.config, &args.admin_url, &args.admin_key) {
-        (Some(path), _, _) => Source::File(path.clone()),
-        (None, Some(url), Some(key)) => Source::AdminApi {
+    let source = match (
+        &args.config,
+        &args.admin_url,
+        &args.admin_key,
+        &args.control_plane,
+    ) {
+        (Some(path), _, _, _) => Source::File(path.clone()),
+        (None, Some(url), Some(key), _) => Source::AdminApi {
             url: url.clone(),
             key: key.clone(),
         },
+        (None, None, _, Some(endpoint)) => Source::ControlPlane(ControlPlane {
+            endpoint: endpoint.clone(),
+            server_name: args.control_plane_server_name.clone(),
+            // clap enforces these three with --control-plane.
+            ca: args.control_plane_ca.clone().unwrap_or_default(),
+            cert: args.control_plane_cert.clone().unwrap_or_default(),
+            key: args.control_plane_key.clone().unwrap_or_default(),
+            groups: args.tls_groups.clone(),
+            cache: args.control_plane_cache.clone(),
+            startup_timeout: Duration::from_secs(args.control_plane_startup_timeout_secs),
+        }),
         _ => {
-            eprintln!("either --config or --admin-url with --admin-key is required");
+            eprintln!(
+                "one of --config, --admin-url with --admin-key, or --control-plane is required"
+            );
             std::process::exit(2);
         }
     };

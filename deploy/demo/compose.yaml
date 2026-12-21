@@ -4,6 +4,10 @@
 # (global rule written by tools/bootstrap.py). Both send their access logs to
 # logsink, which pairs them by X-Request-Id and counts disagreements.
 #
+# fuseone-gw reads its configuration from the control plane, not from APISIX:
+# the backend writes every change through to Postgres, and the control plane
+# streams it over mutual TLS (certificates made by install.sh in pki/ and dp/).
+#
 # Only Caddy publishes a port (2087, Cloudflare only: see firewall/apply.sh).
 # Postgres and etcd sit on an internal network the edge cannot reach.
 #
@@ -81,20 +85,47 @@ services:
     mem_limit: 1g
     restart: unless-stopped
 
-  # Shadow data plane. Reads the same config from APISIX's Admin API and
-  # drops proxy-mirror from it, so it does not mirror to itself.
+  # Streams the configuration in Postgres to the data planes (gRPC, mTLS).
+  # Only the CA certificate is mounted: the CA key stays on the host.
+  control-plane:
+    <<: *hardened
+    image: fuseone-gw-demo/control-plane:${TAG}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    environment:
+      DATABASE_URL: postgres://gateway:${POSTGRES_PASSWORD}@postgres:5432/fuseone_gateway?sslmode=disable
+    volumes:
+      - ./pki/ca.crt:/pki/ca.crt:ro
+      - ./pki/server.crt:/pki/server.crt:ro
+      - ./pki/server.key:/pki/server.key:ro
+    networks:
+      front:
+        ipv4_address: 172.30.70.22
+      data: {}
+    read_only: true
+    mem_limit: 128m
+
+  # Shadow data plane. Follows the control plane and drops proxy-mirror from
+  # the configuration, so it does not mirror to itself.
   fuseone-gw:
     <<: *hardened
     image: fuseone-gw-demo/fuseone-gw:${TAG}
-    depends_on:
-      apisix:
-        condition: service_healthy
+    depends_on: [control-plane]
     environment:
-      FUSEONE_GW_ADMIN_URL: http://apisix:9180
-      FUSEONE_GW_ADMIN_KEY: ${APISIX_ADMIN_KEY}
+      FUSEONE_GW_CONTROL_PLANE: control-plane:9443
+      FUSEONE_GW_CONTROL_PLANE_CA: /dp/ca.crt
+      FUSEONE_GW_CONTROL_PLANE_CERT: /dp/demo-gw.crt
+      FUSEONE_GW_CONTROL_PLANE_KEY: /dp/demo-gw.key
+      FUSEONE_GW_CONTROL_PLANE_CACHE: /cache/config.json
       FUSEONE_GW_SKIP_PLUGINS: proxy-mirror
       FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
       RUST_LOG: info
+    volumes:
+      - ./dp:/dp:ro
+      - ./cache:/cache
     networks:
       front:
         ipv4_address: 172.30.70.21

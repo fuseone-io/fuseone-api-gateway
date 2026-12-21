@@ -1,0 +1,134 @@
+package controlplane
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+
+	"github.com/fuseone/api-gateway/internal/controlplane/pb"
+	"github.com/fuseone/api-gateway/internal/controlplane/pki"
+	"github.com/fuseone/api-gateway/internal/repository"
+)
+
+// DataPlanes is what the server needs of the data plane registry.
+type DataPlanes interface {
+	BySerial(ctx context.Context, serial string) (*repository.DataPlane, error)
+	Seen(ctx context.Context, id uuid.UUID, revision int64, addr, version, hostname string) error
+}
+
+// ServerTLS is the control plane's TLS: 1.3 only, the client certificate
+// required and verified against the control plane's CA, and the hybrid
+// post-quantum key exchange X25519MLKEM768 preferred.
+func ServerTLS(certPEM, keyPEM, caPEM []byte) (*tls.Config, error) {
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		return nil, err
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("no CA certificate in the CA PEM")
+	}
+	return &tls.Config{
+		Certificates:     []tls.Certificate{pair},
+		ClientCAs:        pool,
+		ClientAuth:       tls.RequireAndVerifyClientCert,
+		MinVersion:       tls.VersionTLS13,
+		CurvePreferences: []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256},
+	}, nil
+}
+
+// Server serves ConfigDiscovery.
+type Server struct {
+	pb.UnimplementedConfigDiscoveryServer
+	hub    *Hub
+	dps    DataPlanes
+	logger *zap.Logger
+}
+
+func NewServer(hub *Hub, dps DataPlanes, logger *zap.Logger) *Server {
+	return &Server{hub: hub, dps: dps, logger: logger}
+}
+
+// dataPlane identifies the caller by its verified client certificate.
+func (s *Server) dataPlane(ctx context.Context) (*repository.DataPlane, string, error) {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil, "", status.Error(codes.Unauthenticated, "no peer")
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(info.State.VerifiedChains) == 0 || len(info.State.VerifiedChains[0]) == 0 {
+		return nil, "", status.Error(codes.Unauthenticated, "a client certificate is required")
+	}
+	serial := pki.SerialOf(info.State.VerifiedChains[0][0])
+	dp, err := s.dps.BySerial(ctx, serial)
+	if err != nil {
+		return nil, "", status.Error(codes.Unavailable, "data plane registry unavailable")
+	}
+	if dp == nil {
+		return nil, "", status.Errorf(codes.PermissionDenied, "unknown data plane certificate %s", serial)
+	}
+	if dp.RevokedAt != nil {
+		return nil, "", status.Errorf(codes.PermissionDenied, "certificate %s of %s is revoked", serial, dp.Name)
+	}
+	return dp, p.Addr.String(), nil
+}
+
+// Watch streams the data plane's environment: its current configuration,
+// then every newer revision.
+func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServer) error {
+	ctx := stream.Context()
+	dp, addr, err := s.dataPlane(ctx)
+	if err != nil {
+		return err
+	}
+	sub, snap, err := s.hub.Subscribe(ctx, dp.EnvironmentID, dp.CertSerial)
+	if err != nil {
+		s.logger.Error("loading configuration", zap.String("environment", dp.EnvironmentSlug), zap.Error(err))
+		return status.Error(codes.Unavailable, "configuration unavailable")
+	}
+	defer s.hub.Unsubscribe(sub)
+	s.logger.Info("data plane connected", zap.String("name", dp.Name),
+		zap.String("environment", dp.EnvironmentSlug), zap.String("addr", addr),
+		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", req.Version))
+
+	send := func(snap repository.ConfigSnapshot) error {
+		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
+			Environment: dp.EnvironmentSlug, Config: snap.JSON}); err != nil {
+			return err
+		}
+		if err := s.dps.Seen(ctx, dp.ID, snap.Revision, addr, req.Version, req.Hostname); err != nil {
+			s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
+		}
+		return nil
+	}
+	if err := send(snap); err != nil {
+		return err
+	}
+	sent := snap.Revision
+	for {
+		select {
+		case <-ctx.Done():
+			s.logger.Info("data plane disconnected", zap.String("name", dp.Name),
+				zap.String("environment", dp.EnvironmentSlug))
+			return nil
+		case <-sub.Kicked():
+			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
+		case snap := <-sub.Updates():
+			if snap.Revision <= sent {
+				continue
+			}
+			if err := send(snap); err != nil {
+				return err
+			}
+			sent = snap.Revision
+		}
+	}
+}

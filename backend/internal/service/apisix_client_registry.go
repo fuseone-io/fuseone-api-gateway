@@ -20,6 +20,24 @@ type APISIXClientRegistry struct {
 	envRepo  repository.EnvironmentQuerier
 	fallback *APISIXClient
 	logger   *zap.Logger
+	recorder ConfigRecorder
+}
+
+// SetRecorder makes the clients record the gateway resources they write (see
+// APISIXClient.SetRecorder): each environment's client under its own
+// environment, the config.yaml fallback under the default environment.
+func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
+	r.mu.Lock()
+	r.recorder = rec
+	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.mu.Unlock()
+	r.fallback.SetRecorder(rec, func(ctx context.Context) (uuid.UUID, bool) {
+		env, err := r.envRepo.GetDefault(ctx)
+		if err != nil || env == nil {
+			return uuid.Nil, false
+		}
+		return env.ID, true
+	})
 }
 
 // NewAPISIXClientRegistry creates a registry with a fallback client from config.yaml.
@@ -69,6 +87,10 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 	client := NewAPISIXClient(cfg, r.logger)
 
 	r.mu.Lock()
+	if r.recorder != nil {
+		id := envID
+		client.SetRecorder(r.recorder, func(context.Context) (uuid.UUID, bool) { return id, true })
+	}
 	r.clients[envID] = client
 	r.mu.Unlock()
 

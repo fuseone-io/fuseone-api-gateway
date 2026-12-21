@@ -1,0 +1,38 @@
+// Control plane <-> data plane contract.
+//
+// A fuseone-gw data plane opens one Watch stream to the control plane, over
+// TLS with its own client certificate: the certificate identifies the data
+// plane, and through it its environment. The control plane answers with the
+// environment's configuration, then with every new revision. Data planes open
+// no port to the control plane and hold no database credentials.
+syntax = "proto3";
+
+package fuseone.controlplane.v1;
+
+option go_package = "github.com/fuseone/api-gateway/internal/controlplane/pb;pb";
+
+service ConfigDiscovery {
+  // The current configuration first, then each new revision, until the
+  // stream ends (data plane gone, control plane restarting, certificate
+  // revoked).
+  rpc Watch(WatchRequest) returns (stream ConfigSnapshot);
+}
+
+message WatchRequest {
+  // The revision the data plane already serves (from its cache), 0 if none.
+  uint64 known_revision = 1;
+  // fuseone-gw version and host, shown in the console.
+  string version = 2;
+  string hostname = 3;
+}
+
+message ConfigSnapshot {
+  // The environment's revision: grows with every change.
+  uint64 revision = 1;
+  // The environment's slug.
+  string environment = 2;
+  // The whole configuration as JSON: one list per kind (routes, services,
+  // upstreams, consumers, plugin_configs, global_rules, consumer_groups,
+  // ssls, plugin_metadata), as the APISIX Admin API returns them.
+  bytes config = 3;
+}

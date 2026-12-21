@@ -1,0 +1,176 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/fuseone/api-gateway/internal/testdb"
+)
+
+func testPool(t *testing.T) (*pgxpool.Pool, string) { return testdb.Pool(t) }
+
+func newEnv(t *testing.T, pool *pgxpool.Pool, slug string) uuid.UUID {
+	return testdb.Env(t, pool, slug)
+}
+
+func raw(s string) json.RawMessage { return json.RawMessage(s) }
+
+func TestGatewayConfigPutBumpsTheRevisionOnlyOnChange(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+
+	rev, err := repo.Put(ctx, env, "routes", "1", raw(`{"id":"1","uri":"/a"}`))
+	if err != nil || rev != 1 {
+		t.Fatalf("first put: rev %d, err %v", rev, err)
+	}
+	if rev, _ = repo.Put(ctx, env, "routes", "1", raw(`{"uri": "/a", "id": "1"}`)); rev != 1 {
+		t.Fatalf("same value (other formatting) bumped the revision to %d", rev)
+	}
+	if rev, _ = repo.Put(ctx, env, "routes", "1", raw(`{"id":"1","uri":"/b"}`)); rev != 2 {
+		t.Fatalf("changed value: rev %d, want 2", rev)
+	}
+	if rev, _ = repo.Put(ctx, env, "upstreams", "u", raw(`{"id":"u"}`)); rev != 3 {
+		t.Fatalf("second resource: rev %d, want 3", rev)
+	}
+
+	snap, err := repo.Snapshot(ctx, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Revision != 3 {
+		t.Fatalf("snapshot revision %d", snap.Revision)
+	}
+	var got map[string][]map[string]any
+	if err := json.Unmarshal(snap.JSON, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got["routes"]) != 1 || got["routes"][0]["uri"] != "/b" {
+		t.Fatalf("routes: %v", got["routes"])
+	}
+	if len(got["upstreams"]) != 1 {
+		t.Fatalf("upstreams: %v", got["upstreams"])
+	}
+	for _, kind := range ConfigKinds {
+		if _, ok := got[kind]; !ok {
+			t.Errorf("snapshot lacks %q (an empty list is expected)", kind)
+		}
+	}
+}
+
+func TestGatewayConfigDeleteBumpsOnlyWhenSomethingWentAway(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+
+	_, _ = repo.Put(ctx, env, "routes", "1", raw(`{"id":"1"}`))
+	if rev, err := repo.Delete(ctx, env, "routes", "1"); err != nil || rev != 2 {
+		t.Fatalf("delete: rev %d, err %v", rev, err)
+	}
+	if rev, _ := repo.Delete(ctx, env, "routes", "1"); rev != 2 {
+		t.Fatalf("deleting a missing resource bumped the revision to %d", rev)
+	}
+	snap, _ := repo.Snapshot(ctx, env)
+	if string(snap.JSON) == "" || snap.Revision != 2 {
+		t.Fatalf("snapshot %+v", snap)
+	}
+	var got map[string][]json.RawMessage
+	_ = json.Unmarshal(snap.JSON, &got)
+	if len(got["routes"]) != 0 {
+		t.Fatalf("deleted route still there: %s", snap.JSON)
+	}
+}
+
+func TestGatewayConfigEnvironmentsAreSeparate(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	a, b := newEnv(t, pool, "a"), newEnv(t, pool, "b")
+
+	_, _ = repo.Put(ctx, a, "routes", "1", raw(`{"id":"1"}`))
+	snap, err := repo.Snapshot(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got map[string][]json.RawMessage
+	_ = json.Unmarshal(snap.JSON, &got)
+	if snap.Revision != 0 || len(got["routes"]) != 0 {
+		t.Fatalf("environment b sees a's config: rev %d %s", snap.Revision, snap.JSON)
+	}
+}
+
+func TestGatewayConfigRejectsUnknownKinds(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	env := newEnv(t, pool, "a")
+	if _, err := repo.Put(context.Background(), env, "stream_routes", "1", raw(`{}`)); err == nil {
+		t.Fatal("stream_routes accepted")
+	}
+}
+
+func TestGatewayConfigReplaceAllIsOneRevision(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	_, _ = repo.Put(ctx, env, "routes", "old", raw(`{"id":"old"}`))
+
+	all := map[string]map[string]json.RawMessage{
+		"routes":   {"1": raw(`{"id":"1"}`), "2": raw(`{"id":"2"}`)},
+		"services": {"s": raw(`{"id":"s"}`)},
+	}
+	rev, err := repo.ReplaceAll(ctx, env, all)
+	if err != nil || rev != 2 {
+		t.Fatalf("replace: rev %d, err %v", rev, err)
+	}
+	if rev, _ = repo.ReplaceAll(ctx, env, all); rev != 2 {
+		t.Fatalf("replacing with the same set bumped the revision to %d", rev)
+	}
+	snap, _ := repo.Snapshot(ctx, env)
+	var got map[string][]map[string]any
+	_ = json.Unmarshal(snap.JSON, &got)
+	if len(got["routes"]) != 2 || len(got["services"]) != 1 {
+		t.Fatalf("after replace: %s", snap.JSON)
+	}
+	for _, r := range got["routes"] {
+		if r["id"] == "old" {
+			t.Fatal("old route survived the replace")
+		}
+	}
+}
+
+func TestGatewayConfigChangesAreNotified(t *testing.T) {
+	pool, dsn := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, "LISTEN "+ConfigChannel); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Put(ctx, env, "routes", "1", raw(`{"id":"1"}`)); err != nil {
+		t.Fatal(err)
+	}
+	wctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	n, err := conn.WaitForNotification(wctx)
+	if err != nil {
+		t.Fatalf("no notification: %v", err)
+	}
+	if n.Payload != env.String() {
+		t.Fatalf("payload %q, want the environment id", n.Payload)
+	}
+}

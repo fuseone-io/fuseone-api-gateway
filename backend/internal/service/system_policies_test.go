@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"go.uber.org/zap"
@@ -23,7 +24,8 @@ func TestEnsureSystemGlobalRules_CreatesWhenMissing(t *testing.T) {
 			w.Write([]byte(`{"list":[],"total":0}`))
 			return
 		}
-		if r.Method == http.MethodPut {
+		// The opentelemetry plugin_metadata is PUT too; only the rule counts here.
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/global_rules/") {
 			putCalls = append(putCalls, r.URL.Path)
 			body := json.RawMessage{}
 			json.NewDecoder(r.Body).Decode(&body)
@@ -37,7 +39,7 @@ func TestEnsureSystemGlobalRules_CreatesWhenMissing(t *testing.T) {
 	defer mock.Close()
 
 	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
-	sp := NewSystemPolicies(client, zap.NewNop())
+	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
 	if err != nil {
@@ -88,7 +90,7 @@ func TestEnsureSystemGlobalRules_SkipsWhenExists(t *testing.T) {
 	defer mock.Close()
 
 	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
-	sp := NewSystemPolicies(client, zap.NewNop())
+	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
 	if err != nil {
@@ -109,7 +111,7 @@ func TestEnsureSystemGlobalRules_RequestIdConfig(t *testing.T) {
 			w.Write([]byte(`{"list":[],"total":0}`))
 			return
 		}
-		if r.Method == http.MethodPut {
+		if r.Method == http.MethodPut && strings.Contains(r.URL.Path, "/global_rules/") {
 			json.NewDecoder(r.Body).Decode(&putBody)
 			w.WriteHeader(http.StatusCreated)
 			w.Write([]byte(`{"key":"/apisix/global_rules/fuseone_platform","value":{}}`))
@@ -120,7 +122,7 @@ func TestEnsureSystemGlobalRules_RequestIdConfig(t *testing.T) {
 	defer mock.Close()
 
 	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
-	sp := NewSystemPolicies(client, zap.NewNop())
+	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
 	if err != nil {
@@ -152,7 +154,7 @@ func TestEnsureSystemGlobalRules_HandlesAPIError(t *testing.T) {
 	defer mock.Close()
 
 	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
-	sp := NewSystemPolicies(client, zap.NewNop())
+	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
 	// Should not return error — system policies are best-effort on startup

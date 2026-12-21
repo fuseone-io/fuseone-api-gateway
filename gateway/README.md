@@ -2,8 +2,8 @@
 
 Data plane of the FuseOne API Gateway, built on [Pingora](https://github.com/cloudflare/pingora).
 It reads APISIX-compatible configuration (routes, services, upstreams, consumers,
-consumer groups, plugin configs, global rules, plugin metadata) from a JSON file or from the APISIX Admin
-API, so both gateways can run side by side during the migration.
+consumer groups, plugin configs, global rules, plugin metadata) from the FuseOne control plane,
+from a JSON file, or from the APISIX Admin API, so both gateways can run side by side during the migration.
 
 > [!IMPORTANT]
 > **In development, not ready for production.** APISIX remains the platform's default
@@ -11,14 +11,55 @@ API, so both gateways can run side by side during the migration.
 > [main README](../README.md#fuseone-gw-experimental)).
 
 Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
-its own control plane (configuration from the backend instead of APISIX's Admin API) is next.
+the control plane works, end to end.
 
 ```bash
+fuseone-gw --control-plane cp.example.com:9443 \
+  --control-plane-ca ca.crt --control-plane-cert edge-1.crt --control-plane-key edge-1.key \
+  --control-plane-cache /var/lib/fuseone-gw/config.json
 fuseone-gw --admin-url http://apisix:9180 --admin-key "$KEY"   # or --config snapshot.json
 fuseone-gw ... --listen-tls 0.0.0.0:9443 --tls-cert-dir /etc/fuseone/certs
 ```
 
 `--help` lists every option; each has a `FUSEONE_GW_*` environment variable.
+
+## Control plane
+
+The configuration lives in Postgres, next to the console's data. The backend's
+`control-plane` binary streams it to the data planes over gRPC
+([contract](proto/fuseone/controlplane/v1/config.proto)): no etcd, and data planes open
+no port to it and hold no database credentials.
+
+```
+console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
+                 │ write-through
+                 ▼
+             Postgres ──NOTIFY──► control-plane ══gRPC, mTLS══► fuseone-gw × N
+```
+
+- **Identity.** Each data plane has its own client certificate from the control plane's CA
+  (`control-plane dp issue --env prod --name edge-1`). The certificate's serial says
+  which environment it gets; `control-plane dp revoke` ends its stream at once.
+- **TLS.** 1.3 only, X25519MLKEM768 preferred, on both sides. fuseone-gw uses its own
+  OpenSSL here too and trusts only the control plane's CA, not the system's.
+- **Changes.** Each environment has a revision that grows with every change; a change
+  reaches the data planes in milliseconds (Postgres `NOTIFY`), with a periodic resync behind it.
+  A slow data plane gets only the latest revision.
+- **Outages.** Data planes keep serving their last revision while the control plane is
+  away, and reconnect by themselves. With `--control-plane-cache`, a data plane restarted
+  during an outage serves the cached revision (after `--control-plane-startup-timeout-secs`).
+- **Certificates.** `ssls` from the control plane are ignored for now (APISIX keeps their
+  keys encrypted); downstream certificates come from `--tls-cert-dir`.
+
+Setting it up, with the gateway-api's database:
+
+```bash
+control-plane ca init                            # pki/ca.crt, pki/ca.key (keep it offline)
+control-plane server-cert --hosts cp.example.com
+control-plane import --env prod                  # first copy of the environment from APISIX
+control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.crt
+control-plane serve                              # :9443
+```
 
 ## TLS and post-quantum cryptography
 

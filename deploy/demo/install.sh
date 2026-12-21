@@ -41,11 +41,45 @@ fi
 
 ./firewall/apply.sh
 
-docker compose up -d --remove-orphans
+# Control plane PKI. The CA key never leaves this directory (root, 0600) and
+# is mounted in no long-running container. Containers run as uid 65532.
+. ./.env
+cp_image="fuseone-gw-demo/control-plane:$TAG"
+cli() { docker run --rm --user 0 --cap-drop ALL --network none -v "$PWD/pki:/pki" "$cp_image" "$@"; }
+install -d -m 700 pki
+[ -f pki/ca.crt ] || cli ca init --dir /pki --name "FuseOne demo control plane CA"
+[ -f pki/server.crt ] || cli server-cert --dir /pki --hosts control-plane
+chown 65532 pki/server.key
+# The data plane's certificate and its configuration cache. Made before any
+# `compose up`: caddy depends on fuseone-gw, and Docker would create missing
+# bind-mount sources as root.
+install -d -m 700 dp
+install -d -m 700 -o 65532 cache
+
+# Everything but the data plane first: it needs its certificate, which needs
+# the database migrated (by the backend). (caddy still pulls fuseone-gw in;
+# it restarts until its certificate exists.)
+docker compose up -d --remove-orphans $(docker compose config --services | grep -vx fuseone-gw)
 docker compose --profile bootstrap run --rm bootstrap
+# One-shot control plane commands against the database. Not `compose run`:
+# that would take the service's fixed address, which the service holds.
+db_cli() {
+	docker run --rm --user 0 --cap-drop ALL --dns-search . --network fuseone-gw-demo_data \
+		-e DATABASE_URL="postgres://gateway:$POSTGRES_PASSWORD@postgres:5432/fuseone_gateway?sslmode=disable" \
+		-v "$PWD/pki/ca.crt:/pki/ca.crt:ro" "$@"
+}
+# The bootstrap writes the comparison rule straight to APISIX: copy the whole
+# environment into Postgres (idempotent; later console changes write through).
+db_cli "$cp_image" import --env default
+
+if [ ! -f dp/demo-gw.crt ]; then
+	db_cli -v "$PWD/pki/ca.key:/pki/ca.key:ro" -v "$PWD/dp:/dp" "$cp_image" \
+		dp issue --env default --name demo-gw --out /dp
+fi
+chown -R 65532 dp
+docker compose up -d --remove-orphans
 
 umask 077
-. ./.env
 cat >credentials.txt <<CRED
 Console    https://gateway-console.fuseone.io   (Cloudflare Access, then)
            user: admin   password: $ADMIN_PASSWORD
@@ -53,5 +87,6 @@ Portal     https://gateway-developers.fuseone.io
 APISIX     https://gateway-demo.fuseone.io
 fuseone-gw https://gateway-next.fuseone.io
 Comparison docker compose exec logsink wget -qO- 127.0.0.1:8080/summary
+Data planes docker compose exec control-plane /control-plane dp list --env default
 CRED
 echo "done: see credentials.txt"
