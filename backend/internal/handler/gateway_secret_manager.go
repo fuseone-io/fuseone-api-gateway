@@ -145,9 +145,13 @@ func validateManager(typ string, conf map[string]any) error {
 	case "aws":
 		return need(conf, "region", "access_key_id", "secret_access_key")
 	case "gcp":
+		// the service account is either carried or read by the gateway from a file
+		if _, carried := conf["auth_config"]; !carried && str(conf, "auth_file") != "" {
+			return nil
+		}
 		auth, ok := conf["auth_config"].(map[string]any)
 		if !ok {
-			return fmt.Errorf("auth_config (the service account) is required")
+			return fmt.Errorf("auth_config (the service account) or auth_file is required")
 		}
 		return need(auth, "client_email", "private_key", "project_id")
 	}
