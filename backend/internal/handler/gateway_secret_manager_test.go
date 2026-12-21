@@ -1,0 +1,176 @@
+package handler
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+
+	"github.com/fuseone/api-gateway/internal/config"
+)
+
+// fakeSecretsAdmin is the secrets resource of an APISIX Admin API.
+type fakeSecretsAdmin struct {
+	mu   sync.Mutex
+	objs map[string]map[string]any // "vault/prod" -> value
+}
+
+func (f *fakeSecretsAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/apisix/admin/secrets")
+	path = strings.TrimPrefix(path, "/")
+	switch r.Method {
+	case http.MethodGet:
+		if path == "" {
+			list := []map[string]any{}
+			for id, v := range f.objs {
+				list = append(list, map[string]any{"key": "/apisix/secrets/" + id, "value": v})
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"list": list, "total": len(list)})
+			return
+		}
+		v, ok := f.objs[path]
+		if !ok {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"message":"Key not found"}`))
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"key": "/apisix/secrets/" + path, "value": v})
+	case http.MethodPut:
+		body, _ := io.ReadAll(r.Body)
+		var v map[string]any
+		_ = json.Unmarshal(body, &v)
+		v["id"] = path
+		f.objs[path] = v
+		_ = json.NewEncoder(w).Encode(map[string]any{"key": "/apisix/secrets/" + path, "value": v})
+	case http.MethodDelete:
+		delete(f.objs, path)
+		_, _ = w.Write([]byte(`{"deleted":"1"}`))
+	}
+}
+
+func secretManagerRouter(t *testing.T) (*gin.Engine, *fakeSecretsAdmin, *fakeAuditor) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	admin := &fakeSecretsAdmin{objs: map[string]map[string]any{}}
+	srv := httptest.NewServer(admin)
+	t.Cleanup(srv.Close)
+	audit := &fakeAuditor{}
+	h := NewGatewaySecretManagerHandler(fallbackRegistry(&config.APISIXConfig{AdminURL: srv.URL}), audit)
+	r := gin.New()
+	g := r.Group("/secret-managers")
+	g.GET("", h.List)
+	g.PUT("/:type/:name", h.Save)
+	g.DELETE("/:type/:name", h.Delete)
+	return r, admin, audit
+}
+
+func TestGatewaySecretManagersAreGatewaySecrets(t *testing.T) {
+	r, admin, audit := secretManagerRouter(t)
+
+	w := call(r, "PUT", "/secret-managers/vault/prod",
+		`{"desc":"Production","config":{"uri":"https://vault.example.com","prefix":"kv/apisix","token":"hvs.secret","namespace":"team"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	stored := admin.objs["vault/prod"]
+	if stored["token"] != "hvs.secret" || stored["uri"] != "https://vault.example.com" || stored["desc"] != "Production" {
+		t.Fatalf("stored %v", stored)
+	}
+	if strings.Contains(w.Body.String(), "hvs.secret") {
+		t.Fatalf("the token went back to the browser: %s", w.Body)
+	}
+
+	// an edit without the token keeps it
+	w = call(r, "PUT", "/secret-managers/vault/prod",
+		`{"config":{"uri":"https://vault2.example.com","prefix":"kv/apisix"}}`)
+	if w.Code != http.StatusOK || admin.objs["vault/prod"]["token"] != "hvs.secret" ||
+		admin.objs["vault/prod"]["uri"] != "https://vault2.example.com" {
+		t.Fatalf("edit: %d %v", w.Code, admin.objs["vault/prod"])
+	}
+
+	w = call(r, "PUT", "/secret-managers/gcp/main",
+		`{"config":{"auth_config":{"client_email":"sa@p.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nX","project_id":"p"}}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("gcp: %d %s", w.Code, w.Body)
+	}
+	w = call(r, "PUT", "/secret-managers/aws/main",
+		`{"config":{"region":"us-east-1","access_key_id":"AKIA","secret_access_key":"$env://AWS_SECRET"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("aws: %d %s", w.Code, w.Body)
+	}
+
+	w = call(r, "GET", "/secret-managers", "")
+	body := w.Body.String()
+	if w.Code != http.StatusOK || strings.Contains(body, "hvs.secret") || strings.Contains(body, "PRIVATE KEY") {
+		t.Fatalf("list leaks a secret: %s", body)
+	}
+	var list struct {
+		Data []struct {
+			ID         string         `json:"id"`
+			Type       string         `json:"type"`
+			Name       string         `json:"name"`
+			Desc       string         `json:"desc"`
+			Config     map[string]any `json:"config"`
+			SecretsSet []string       `json:"secrets_set"`
+		} `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &list)
+	if len(list.Data) != 3 {
+		t.Fatalf("list %s", body)
+	}
+	byID := map[string]int{}
+	for i, m := range list.Data {
+		byID[m.ID] = i
+	}
+	vault := list.Data[byID["vault/prod"]]
+	if vault.Type != "vault" || vault.Name != "prod" || vault.Config["uri"] != "https://vault2.example.com" ||
+		len(vault.SecretsSet) != 1 || vault.SecretsSet[0] != "token" {
+		t.Fatalf("vault %+v", vault)
+	}
+	// a reference is not a secret: it stays visible
+	if aws := list.Data[byID["aws/main"]]; aws.Config["secret_access_key"] != "$env://AWS_SECRET" {
+		t.Fatalf("aws %+v", aws)
+	}
+	if gcp := list.Data[byID["gcp/main"]]; gcp.Config["auth_config"].(map[string]any)["client_email"] == nil {
+		t.Fatalf("gcp %+v", gcp)
+	}
+
+	if w = call(r, "DELETE", "/secret-managers/vault/prod", ""); w.Code != http.StatusOK {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	if _, ok := admin.objs["vault/prod"]; ok {
+		t.Fatal("not deleted")
+	}
+	if got := strings.Join(audit.actions, ","); got != "UPDATE,UPDATE,UPDATE,UPDATE,DELETE" {
+		t.Fatalf("audit %s", got)
+	}
+}
+
+func TestGatewaySecretManagersAreValidated(t *testing.T) {
+	r, admin, _ := secretManagerRouter(t)
+	for path, body := range map[string]string{
+		"/secret-managers/env/x":        `{"config":{}}`,
+		"/secret-managers/vault/bad id": `{"config":{"uri":"https://v","prefix":"p","token":"t"}}`,
+		"/secret-managers/vault/a":      `{"config":{"uri":"ftp://v","prefix":"p","token":"t"}}`,
+		"/secret-managers/vault/b":      `{"config":{"uri":"https://v","token":"t"}}`,
+		"/secret-managers/vault/c":      `{"config":{"uri":"https://v","prefix":"p"}}`,
+		"/secret-managers/aws/d":        `{"config":{"access_key_id":"a","secret_access_key":"s"}}`,
+		"/secret-managers/gcp/e":        `{"config":{"auth_config":{"client_email":"a"}}}`,
+		"/secret-managers/gcp/f":        `{"config":{"auth_config":"x"}}`,
+		"/secret-managers/vault/g":      `not json`,
+	} {
+		if w := call(r, "PUT", strings.ReplaceAll(path, " ", "%20"), body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s %s: %d %s", path, body, w.Code, w.Body)
+		}
+	}
+	if len(admin.objs) != 0 {
+		t.Fatalf("stored %v", admin.objs)
+	}
+}

@@ -666,14 +666,15 @@ func main() {
 			}
 		}
 
-		// Secret Managers (external: Vault, AWS, GCP)
+		// Secret managers of the gateway (Vault, AWS, GCP): the `secrets`
+		// resource that resolves $secret:// references in policies and
+		// certificates, recorded for the control plane like any other.
+		gatewaySecretManagers := handler.NewGatewaySecretManagerHandler(registry, auditLogger)
 		managers := api.Group("/secret-managers")
 		{
-			managers.GET("", middleware.RequirePermission("secrets:read"), secretHandler.ListManagers)
-			managers.GET("/:id", middleware.RequirePermission("secrets:read"), secretHandler.GetManager)
-			managers.POST("", middleware.RequirePermission("secrets:write"), secretHandler.CreateManager)
-			managers.PUT("/:id", middleware.RequirePermission("secrets:write"), secretHandler.UpdateManager)
-			managers.DELETE("/:id", middleware.RequirePermission("secrets:write"), secretHandler.DeleteManager)
+			managers.GET("", middleware.RequirePermission("secrets:read"), gatewaySecretManagers.List)
+			managers.PUT("/:type/:name", middleware.RequirePermission("secrets:write"), gatewaySecretManagers.Save)
+			managers.DELETE("/:type/:name", middleware.RequirePermission("secrets:write"), gatewaySecretManagers.Delete)
 		}
 	}
 

@@ -2,6 +2,8 @@ package middleware
 
 import (
 	"context"
+	"encoding/json"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -29,7 +31,7 @@ func (a *AuditLogger) Log(c *gin.Context, action, resourceType string, resourceI
 		Action:       action,
 		ResourceType: resourceType,
 		ResourceID:   resourceID,
-		Details:      details,
+		Details:      auditDetails(details),
 		IPAddress:    c.ClientIP(),
 		UserAgent:    c.GetHeader("User-Agent"),
 		Status:       status,
@@ -54,4 +56,18 @@ func (a *AuditLogger) LogSuccess(c *gin.Context, action, resourceType string, re
 
 func (a *AuditLogger) LogError(c *gin.Context, action, resourceType string, resourceID *string, details string, errMsg string) {
 	a.Log(c, action, resourceType, resourceID, details, "error", errMsg)
+}
+
+// auditDetails makes details valid JSON for the details column (JSONB):
+// empty becomes {}, text that is not JSON becomes a JSON string. Otherwise
+// the insert fails and, being asynchronous, the entry is lost.
+func auditDetails(details string) string {
+	if strings.TrimSpace(details) == "" {
+		return "{}"
+	}
+	if json.Valid([]byte(details)) {
+		return details
+	}
+	b, _ := json.Marshal(details)
+	return string(b)
 }

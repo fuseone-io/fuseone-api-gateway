@@ -30,7 +30,7 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { api } from "@/lib/api-client"
-import type { Secret, SecretManager } from "@/types/api"
+import type { Secret, GatewaySecretManager as SecretManager } from "@/types/api"
 
 // --- Module-level cache for secrets and managers ---
 
@@ -62,7 +62,7 @@ async function ensureSecretsLoaded() {
       : api
           .listSecretManagers()
           .then((data) => {
-            managersCache = (data || []).filter((m) => m.is_active)
+            managersCache = data || []
           })
           .catch(() => {
             managersCache = []

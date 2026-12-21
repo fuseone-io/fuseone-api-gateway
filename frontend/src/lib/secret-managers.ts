@@ -1,0 +1,112 @@
+import type { GatewaySecretManager, SaveSecretManagerRequest } from "@/types/api"
+
+export type ManagerType = "vault" | "aws" | "gcp"
+
+export interface ManagerField {
+  key: string
+  required?: boolean
+  /** A credential: write-only, kept when left empty on an edit. */
+  secret?: boolean
+  placeholder: string
+}
+
+export const MANAGER_FIELDS: Record<ManagerType, ManagerField[]> = {
+  vault: [
+    { key: "uri", required: true, placeholder: "https://vault.example.com" },
+    { key: "prefix", required: true, placeholder: "kv/apisix" },
+    { key: "token", required: true, secret: true, placeholder: "hvs.xxxxx or $env://VAULT_TOKEN" },
+    { key: "namespace", placeholder: "admin" },
+  ],
+  aws: [
+    { key: "region", required: true, placeholder: "us-east-1" },
+    { key: "access_key_id", required: true, placeholder: "AKIA... or $env://AWS_ACCESS_KEY_ID" },
+    { key: "secret_access_key", required: true, secret: true, placeholder: "or $env://AWS_SECRET_ACCESS_KEY" },
+    { key: "session_token", secret: true, placeholder: "" },
+    { key: "endpoint_url", placeholder: "https://secretsmanager.us-east-1.amazonaws.com" },
+  ],
+  gcp: [],
+}
+
+export interface ManagerForm {
+  type: ManagerType
+  name: string
+  desc: string
+  /** Vault and AWS settings, by key. */
+  fields: Record<string, string>
+  /** GCP: the service account JSON file. */
+  serviceAccount: string
+  /** Editing a stored manager: credentials left empty are kept. */
+  editing?: { secretsSet: string[]; authConfig?: Record<string, unknown> }
+}
+
+export function emptyManagerForm(): ManagerForm {
+  return { type: "vault", name: "", desc: "", fields: {}, serviceAccount: "" }
+}
+
+export function formFromManager(m: GatewaySecretManager): ManagerForm {
+  const fields: Record<string, string> = {}
+  for (const [k, v] of Object.entries(m.config)) {
+    if (typeof v === "string") fields[k] = v
+  }
+  return {
+    type: m.type,
+    name: m.name,
+    desc: m.desc ?? "",
+    fields,
+    serviceAccount: "",
+    editing: {
+      secretsSet: m.secrets_set,
+      authConfig: m.config.auth_config as Record<string, unknown> | undefined,
+    },
+  }
+}
+
+export type ManagerFormField = "name" | "serviceAccount" | string
+
+const GCP_KEYS = ["client_email", "private_key", "project_id", "token_uri"]
+
+/** The request that saves the form, or the first invalid field. */
+export function managerRequest(
+  form: ManagerForm,
+):
+  | { ok: true; type: ManagerType; name: string; body: SaveSecretManagerRequest }
+  | { ok: false; field: ManagerFormField } {
+  const name = form.name.trim()
+  if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return { ok: false, field: "name" }
+  const config: Record<string, unknown> = {}
+  if (form.type === "gcp") {
+    const text = form.serviceAccount.trim()
+    if (!text && form.editing?.authConfig) {
+      config.auth_config = form.editing.authConfig
+    } else {
+      let sa: Record<string, unknown>
+      try {
+        sa = JSON.parse(text)
+      } catch {
+        return { ok: false, field: "serviceAccount" }
+      }
+      if (!sa || typeof sa !== "object" || !["client_email", "private_key", "project_id"].every((k) => typeof sa[k] === "string" && sa[k])) {
+        return { ok: false, field: "serviceAccount" }
+      }
+      config.auth_config = Object.fromEntries(GCP_KEYS.filter((k) => typeof sa[k] === "string").map((k) => [k, sa[k]]))
+    }
+  } else {
+    for (const f of MANAGER_FIELDS[form.type]) {
+      const v = (form.fields[f.key] ?? "").trim()
+      const kept = f.secret && form.editing?.secretsSet.includes(f.key)
+      if (!v) {
+        if (f.required && !kept) return { ok: false, field: f.key }
+        continue
+      }
+      if (f.key === "uri" && !/^https?:\/\/[^/\s]+/.test(v)) return { ok: false, field: f.key }
+      config[f.key] = v
+    }
+  }
+  return { ok: true, type: form.type, name, body: { desc: form.desc.trim(), config } }
+}
+
+/** How a policy or a certificate references a secret of this manager. */
+export function referenceExample(type: ManagerType, name: string): string {
+  const what = type === "vault" ? "<path>" : "<secret-name>"
+  return `$secret://${type}/${name}/${what}/<field>`
+}

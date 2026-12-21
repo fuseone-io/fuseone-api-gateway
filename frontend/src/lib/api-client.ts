@@ -387,22 +387,21 @@ export const api = {
 
   // Secret Managers
   listSecretManagers: () =>
-    request<{ data: import("@/types/api").SecretManager[] }>("/api/secret-managers").then((r) => r.data),
+    request<{ data: import("@/types/api").GatewaySecretManager[] }>("/api/secret-managers").then(
+      (r) => r.data,
+    ),
 
-  createSecretManager: (data: { name: string; type: string; config: Record<string, unknown> }) =>
-    request<{ data: import("@/types/api").SecretManager }>("/api/secret-managers", {
-      method: "POST",
-      body: JSON.stringify(data),
-    }).then((r) => r.data),
+  saveSecretManager: (type: string, name: string, body: import("@/types/api").SaveSecretManagerRequest) =>
+    request<{ data: import("@/types/api").GatewaySecretManager }>(
+      `/api/secret-managers/${encodeURIComponent(type)}/${encodeURIComponent(name)}`,
+      { method: "PUT", body: JSON.stringify(body) },
+    ).then((r) => r.data),
 
-  updateSecretManager: (id: string, data: { name?: string; config?: Record<string, unknown>; is_active?: boolean }) =>
-    request<{ data: unknown }>(`/api/secret-managers/${id}`, {
-      method: "PUT",
-      body: JSON.stringify(data),
-    }),
-
-  deleteSecretManager: (id: string) =>
-    request<{ data: unknown }>(`/api/secret-managers/${id}`, { method: "DELETE" }),
+  deleteSecretManager: (type: string, name: string) =>
+    request<{ data: unknown }>(
+      `/api/secret-managers/${encodeURIComponent(type)}/${encodeURIComponent(name)}`,
+      { method: "DELETE" },
+    ).then(() => undefined),
 
   // Debug / Troubleshooting
   debugLogs: (params?: import("@/types/debug").DebugLogFilter) => {

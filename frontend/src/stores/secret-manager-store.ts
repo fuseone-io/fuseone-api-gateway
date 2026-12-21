@@ -1,0 +1,43 @@
+import { create } from "zustand"
+import { api } from "@/lib/api-client"
+import type { GatewaySecretManager, SaveSecretManagerRequest } from "@/types/api"
+
+interface SecretManagerState {
+  managers: GatewaySecretManager[]
+  loading: boolean
+
+  fetchManagers: () => Promise<void>
+  /** Creates or replaces `<type>/<name>`. */
+  saveManager: (type: string, name: string, body: SaveSecretManagerRequest) => Promise<GatewaySecretManager>
+  deleteManager: (type: string, name: string) => Promise<void>
+}
+
+const byId = (a: GatewaySecretManager, b: GatewaySecretManager) => a.id.localeCompare(b.id)
+
+export const useSecretManagerStore = create<SecretManagerState>((set) => ({
+  managers: [],
+  loading: false,
+
+  fetchManagers: async () => {
+    set({ loading: true })
+    try {
+      const managers = await api.listSecretManagers()
+      set({ managers: [...(managers || [])].sort(byId) })
+    } finally {
+      set({ loading: false })
+    }
+  },
+
+  saveManager: async (type, name, body) => {
+    const saved = await api.saveSecretManager(type, name, body)
+    set((s) => ({
+      managers: [...s.managers.filter((m) => m.id !== saved.id), saved].sort(byId),
+    }))
+    return saved
+  },
+
+  deleteManager: async (type, name) => {
+    await api.deleteSecretManager(type, name)
+    set((s) => ({ managers: s.managers.filter((m) => m.id !== `${type}/${name}`) }))
+  },
+}))

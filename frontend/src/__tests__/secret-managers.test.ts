@@ -1,0 +1,138 @@
+import { describe, it, expect, beforeEach, vi } from "vitest"
+import { managerRequest, referenceExample, emptyManagerForm, formFromManager } from "@/lib/secret-managers"
+import type { GatewaySecretManager } from "@/types/api"
+
+vi.mock("@/lib/api-client", () => ({
+  api: {
+    listSecretManagers: vi.fn(),
+    saveSecretManager: vi.fn(),
+    deleteSecretManager: vi.fn(),
+  },
+}))
+
+import { api } from "@/lib/api-client"
+import { useSecretManagerStore } from "@/stores/secret-manager-store"
+
+describe("managerRequest", () => {
+  it("builds a Vault manager", () => {
+    const form = {
+      ...emptyManagerForm(),
+      name: "prod",
+      desc: "Production",
+      fields: { uri: "https://vault.example.com", prefix: "kv/apisix", token: "hvs.x", namespace: "" },
+    }
+    expect(managerRequest(form)).toEqual({
+      ok: true,
+      type: "vault",
+      name: "prod",
+      body: {
+        desc: "Production",
+        config: { uri: "https://vault.example.com", prefix: "kv/apisix", token: "hvs.x" },
+      },
+    })
+  })
+
+  it("reads a GCP service account file", () => {
+    const sa = JSON.stringify({
+      type: "service_account",
+      project_id: "p",
+      client_email: "sa@p.iam.gserviceaccount.com",
+      private_key: "-----BEGIN PRIVATE KEY-----\nX",
+      token_uri: "https://oauth2.googleapis.com/token",
+    })
+    const r = managerRequest({ ...emptyManagerForm(), type: "gcp", name: "main", serviceAccount: sa })
+    expect(r).toEqual({
+      ok: true,
+      type: "gcp",
+      name: "main",
+      body: {
+        desc: "",
+        config: {
+          auth_config: {
+            project_id: "p",
+            client_email: "sa@p.iam.gserviceaccount.com",
+            private_key: "-----BEGIN PRIVATE KEY-----\nX",
+            token_uri: "https://oauth2.googleapis.com/token",
+          },
+        },
+      },
+    })
+  })
+
+  it("leaves stored credentials alone on an edit", () => {
+    const stored: GatewaySecretManager = {
+      id: "gcp/main",
+      type: "gcp",
+      name: "main",
+      config: { auth_config: { client_email: "sa@p", project_id: "p" } },
+      secrets_set: ["auth_config.private_key"],
+    }
+    const r = managerRequest(formFromManager(stored))
+    expect(r).toEqual({
+      ok: true,
+      type: "gcp",
+      name: "main",
+      body: { desc: "", config: { auth_config: { client_email: "sa@p", project_id: "p" } } },
+    })
+    const vault: GatewaySecretManager = {
+      id: "vault/prod",
+      type: "vault",
+      name: "prod",
+      config: { uri: "https://v", prefix: "kv" },
+      secrets_set: ["token"],
+    }
+    expect(managerRequest(formFromManager(vault))).toMatchObject({
+      ok: true,
+      body: { config: { uri: "https://v", prefix: "kv" } },
+    })
+  })
+
+  it("reports invalid fields", () => {
+    const bad = (patch: Partial<ReturnType<typeof emptyManagerForm>>) =>
+      managerRequest({ ...emptyManagerForm(), name: "n", ...patch })
+    expect(bad({ name: "" })).toEqual({ ok: false, field: "name" })
+    expect(bad({ name: "with space" })).toEqual({ ok: false, field: "name" })
+    expect(bad({ fields: { uri: "ftp://x", prefix: "p", token: "t" } })).toEqual({ ok: false, field: "uri" })
+    expect(bad({ fields: { uri: "https://x", prefix: "", token: "t" } })).toEqual({ ok: false, field: "prefix" })
+    expect(bad({ fields: { uri: "https://x", prefix: "p", token: "" } })).toEqual({ ok: false, field: "token" })
+    expect(bad({ type: "aws", fields: { region: "" } })).toEqual({ ok: false, field: "region" })
+    expect(bad({ type: "gcp", serviceAccount: "{" })).toEqual({ ok: false, field: "serviceAccount" })
+    expect(bad({ type: "gcp", serviceAccount: '{"project_id":"p"}' })).toEqual({
+      ok: false,
+      field: "serviceAccount",
+    })
+  })
+})
+
+describe("referenceExample", () => {
+  it("shows how plugins reference a secret", () => {
+    expect(referenceExample("vault", "prod")).toBe("$secret://vault/prod/<path>/<field>")
+    expect(referenceExample("aws", "main")).toBe("$secret://aws/main/<secret-name>/<field>")
+  })
+})
+
+describe("useSecretManagerStore", () => {
+  beforeEach(() => {
+    useSecretManagerStore.setState({ managers: [], loading: false })
+    vi.mocked(api.listSecretManagers).mockReset()
+    vi.mocked(api.saveSecretManager).mockReset()
+    vi.mocked(api.deleteSecretManager).mockReset()
+  })
+
+  it("fetches, saves and deletes managers", async () => {
+    const prod: GatewaySecretManager = { id: "vault/prod", type: "vault", name: "prod", config: {}, secrets_set: [] }
+    vi.mocked(api.listSecretManagers).mockResolvedValue([prod])
+    await useSecretManagerStore.getState().fetchManagers()
+    expect(useSecretManagerStore.getState().managers).toEqual([prod])
+
+    const main: GatewaySecretManager = { id: "aws/main", type: "aws", name: "main", config: {}, secrets_set: [] }
+    vi.mocked(api.saveSecretManager).mockResolvedValue(main)
+    await useSecretManagerStore.getState().saveManager("aws", "main", { desc: "", config: {} })
+    expect(useSecretManagerStore.getState().managers.map((m) => m.id)).toEqual(["aws/main", "vault/prod"])
+
+    vi.mocked(api.deleteSecretManager).mockResolvedValue(undefined)
+    await useSecretManagerStore.getState().deleteManager("vault", "prod")
+    expect(api.deleteSecretManager).toHaveBeenCalledWith("vault", "prod")
+    expect(useSecretManagerStore.getState().managers.map((m) => m.id)).toEqual(["aws/main"])
+  })
+})
