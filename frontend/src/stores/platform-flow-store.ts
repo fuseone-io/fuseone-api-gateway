@@ -1,5 +1,6 @@
 import { create } from "zustand"
 import { api } from "@/lib/api-client"
+import { isEnvironmentChange, latestOnly, onEnvironmentChange } from "@/lib/active-environment"
 import type { PlatformFlow } from "@/types/platform-flow"
 
 interface PlatformFlowState {
@@ -12,17 +13,23 @@ interface PlatformFlowState {
   deleteFlow: (id: string) => Promise<void>
 }
 
+const flowsRead = latestOnly()
+
 export const usePlatformFlowStore = create<PlatformFlowState>((set) => ({
   flows: [],
   loading: false,
 
   fetchFlows: async () => {
+    const current = flowsRead()
     set({ loading: true })
     try {
       const res = await api.listPlatformFlows()
-      set({ flows: res.list || [] })
+      if (current()) set({ flows: res.list || [] })
+    } catch (err) {
+      // a later read, or another environment, has the say now
+      if (current() && !isEnvironmentChange(err)) throw err
     } finally {
-      set({ loading: false })
+      if (current()) set({ loading: false })
     }
   },
 
@@ -41,3 +48,6 @@ export const usePlatformFlowStore = create<PlatformFlowState>((set) => ({
     set((s) => ({ flows: s.flows.filter((f) => f.id !== id) }))
   },
 }))
+
+// The flows belong to the environment left
+onEnvironmentChange(() => usePlatformFlowStore.setState({ flows: [], loading: false }))
