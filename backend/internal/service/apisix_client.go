@@ -46,19 +46,29 @@ func (c *APISIXClient) SetRecorder(rec ConfigRecorder, envOf func(context.Contex
 	c.envOf = envOf
 }
 
-// recordable reports the recorded kind of an Admin API resource path, if it
-// is one (not stream_routes, secrets, credentials...).
-func recordable(resource string) (string, bool) {
-	if strings.Contains(resource, "/") || !slices.Contains(repository.ConfigKinds, resource) {
-		return "", false
+// recordable reports the recorded kind and id of an Admin API resource, if
+// it is one (not stream_routes, credentials...). Secret managers live at
+// secrets/<manager>/<id>: their id is <manager>/<id>.
+func recordable(resource, id string) (string, string, bool) {
+	if manager, ok := strings.CutPrefix(resource, "secrets/"); ok {
+		if manager == "" || strings.Contains(manager, "/") {
+			return "", "", false
+		}
+		return "secrets", manager + "/" + id, true
 	}
-	return resource, true
+	if resource == "secrets" || strings.Contains(resource, "/") || !slices.Contains(repository.ConfigKinds, resource) {
+		return "", "", false
+	}
+	return resource, id, true
 }
 
 // recordPut records the resource `id` of `resource` after a successful write.
 func (c *APISIXClient) recordPut(ctx context.Context, resource, id string) {
-	kind, ok := recordable(resource)
-	if !ok || c.recorder == nil || id == "" {
+	if id == "" {
+		return
+	}
+	kind, recordedID, ok := recordable(resource, id)
+	if !ok || c.recorder == nil {
 		return
 	}
 	env, ok := c.envOf(ctx)
@@ -69,17 +79,17 @@ func (c *APISIXClient) recordPut(ctx context.Context, resource, id string) {
 	if err == nil {
 		var node APISIXSingleResponse
 		if err = json.Unmarshal(body, &node); err == nil {
-			_, err = c.recorder.Put(ctx, env, kind, id, node.Value)
+			_, err = c.recorder.Put(ctx, env, kind, recordedID, node.Value)
 		}
 	}
 	if err != nil {
 		c.logger.Error("recording gateway config failed",
-			zap.String("kind", kind), zap.String("id", id), zap.Error(err))
+			zap.String("kind", kind), zap.String("id", recordedID), zap.Error(err))
 	}
 }
 
 func (c *APISIXClient) recordDelete(ctx context.Context, resource, id string) {
-	kind, ok := recordable(resource)
+	kind, recordedID, ok := recordable(resource, id)
 	if !ok || c.recorder == nil {
 		return
 	}
@@ -87,9 +97,9 @@ func (c *APISIXClient) recordDelete(ctx context.Context, resource, id string) {
 	if !ok {
 		return
 	}
-	if _, err := c.recorder.Delete(ctx, env, kind, id); err != nil {
+	if _, err := c.recorder.Delete(ctx, env, kind, recordedID); err != nil {
 		c.logger.Error("recording gateway config deletion failed",
-			zap.String("kind", kind), zap.String("id", id), zap.Error(err))
+			zap.String("kind", kind), zap.String("id", recordedID), zap.Error(err))
 	}
 }
 

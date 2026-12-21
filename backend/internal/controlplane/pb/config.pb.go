@@ -99,7 +99,7 @@ type ConfigSnapshot struct {
 	Environment string `protobuf:"bytes,2,opt,name=environment,proto3" json:"environment,omitempty"`
 	// The whole configuration as JSON: one list per kind (routes, services,
 	// upstreams, consumers, plugin_configs, global_rules, consumer_groups,
-	// ssls, plugin_metadata), as the APISIX Admin API returns them.
+	// ssls, plugin_metadata, secrets), as the APISIX Admin API returns them.
 	Config        []byte `protobuf:"bytes,3,opt,name=config,proto3" json:"config,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

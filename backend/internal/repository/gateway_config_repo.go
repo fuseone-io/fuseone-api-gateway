@@ -15,7 +15,7 @@ import (
 // data planes, named as the APISIX Admin API names them.
 var ConfigKinds = []string{
 	"routes", "services", "upstreams", "consumers", "plugin_configs",
-	"global_rules", "consumer_groups", "ssls", "plugin_metadata",
+	"global_rules", "consumer_groups", "ssls", "plugin_metadata", "secrets",
 }
 
 // ConfigChannel is the LISTEN/NOTIFY channel announcing a changed
