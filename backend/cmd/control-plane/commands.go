@@ -1,0 +1,317 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"text/tabwriter"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/keepalive"
+
+	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/controlplane"
+	"github.com/fuseone/api-gateway/internal/controlplane/pb"
+	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/service"
+)
+
+func dbFlag(fs *flag.FlagSet) *string {
+	return fs.String("database-url", os.Getenv("DATABASE_URL"),
+		"Postgres DSN (DATABASE_URL); default: the gateway-api configuration")
+}
+
+// openDB connects to the gateway-api's database and checks it is migrated.
+func openDB(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
+	if dsn == "" {
+		cfg, err := config.Load()
+		if err != nil {
+			return nil, fmt.Errorf("loading configuration: %w", err)
+		}
+		dsn = cfg.Database.DSN()
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		return nil, err
+	}
+	var migrated bool
+	err = pool.QueryRow(ctx, `SELECT to_regclass('data_planes') IS NOT NULL
+		AND to_regclass('gateway_resources') IS NOT NULL`).Scan(&migrated)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("connecting to the database: %w", err)
+	}
+	if !migrated {
+		pool.Close()
+		return nil, errors.New("the database is not migrated: start the gateway-api once, it applies the migrations")
+	}
+	return pool, nil
+}
+
+func environment(ctx context.Context, pool *pgxpool.Pool, slug string) (*model.Environment, error) {
+	if slug == "" {
+		return nil, errors.New("--env is required")
+	}
+	env, err := repository.NewEnvironmentRepository(pool).GetBySlug(ctx, slug)
+	if err != nil {
+		return nil, err
+	}
+	if env == nil {
+		return nil, fmt.Errorf("no environment %q", slug)
+	}
+	return env, nil
+}
+
+func dpIssue(ctx context.Context, args []string, out io.Writer) error {
+	fs := flags("dp issue")
+	dir, db := dirFlag(fs), dbFlag(fs)
+	envSlug := fs.String("env", "", "the data plane's environment (slug)")
+	name := fs.String("name", "", "the data plane's name, unique among the environment's active ones")
+	outDir := fs.String("out", ".", "where to write <name>.crt, <name>.key and ca.crt")
+	validity := fs.Int("days", 365, "validity in days")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if !dataPlaneName.MatchString(*name) {
+		return errors.New("--name is required: letters, digits, '.', '_' and '-', up to 63")
+	}
+	ca, caPEM, err := loadCA(*dir)
+	if err != nil {
+		return err
+	}
+	pool, err := openDB(ctx, *db)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	env, err := environment(ctx, pool, *envSlug)
+	if err != nil {
+		return err
+	}
+	certPEM, keyPEM, serial, err := ca.IssueDataPlane(*name, env.Slug, days(*validity))
+	if err != nil {
+		return err
+	}
+	cert, err := parseCert(certPEM)
+	if err != nil {
+		return err
+	}
+	if _, err := repository.NewDataPlaneRepository(pool).Register(ctx, env.ID, *name, serial, cert.NotAfter); err != nil {
+		return fmt.Errorf("registering %s (an active data plane of that name? revoke it first): %w", *name, err)
+	}
+	if err := os.MkdirAll(*outDir, 0o700); err != nil {
+		return err
+	}
+	files := []struct {
+		name string
+		data []byte
+		mode os.FileMode
+	}{
+		{*name + ".key", keyPEM, 0o600},
+		{*name + ".crt", certPEM, 0o644},
+		{caCertFile, caPEM, 0o644},
+	}
+	for _, f := range files {
+		if err := writeFile(filepath.Join(*outDir, f.name), f.data, f.mode, false); err != nil {
+			return err
+		}
+	}
+	fmt.Fprintf(out, "data plane %s of %s: serial %s, valid until %s, files in %s\n",
+		*name, env.Slug, serial, cert.NotAfter.Format(time.DateOnly), *outDir)
+	return nil
+}
+
+func dpRevoke(ctx context.Context, args []string, out io.Writer) error {
+	fs := flags("dp revoke")
+	db := dbFlag(fs)
+	envSlug := fs.String("env", "", "the data plane's environment (slug)")
+	name := fs.String("name", "", "the data plane's name")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pool, err := openDB(ctx, *db)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	env, err := environment(ctx, pool, *envSlug)
+	if err != nil {
+		return err
+	}
+	serials, err := repository.NewDataPlaneRepository(pool).Revoke(ctx, env.ID, *name)
+	if err != nil {
+		return err
+	}
+	if len(serials) == 0 {
+		return fmt.Errorf("no active data plane %q in %s", *name, env.Slug)
+	}
+	fmt.Fprintf(out, "revoked %s of %s (serial %s)\n", *name, env.Slug, strings.Join(serials, ", "))
+	return nil
+}
+
+func dpList(ctx context.Context, args []string, out io.Writer) error {
+	fs := flags("dp list")
+	db := dbFlag(fs)
+	envSlug := fs.String("env", "", "the environment (slug)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pool, err := openDB(ctx, *db)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	env, err := environment(ctx, pool, *envSlug)
+	if err != nil {
+		return err
+	}
+	dps, err := repository.NewDataPlaneRepository(pool).List(ctx, env.ID)
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(w, "NAME\tSERIAL\tEXPIRES\tSTATUS\tLAST SEEN\tREVISION\tADDRESS\tVERSION")
+	stamp := func(t *time.Time) string {
+		if t == nil {
+			return "-"
+		}
+		return t.Format(time.DateTime)
+	}
+	for _, d := range dps {
+		state := "active"
+		if d.RevokedAt != nil {
+			state = "revoked " + stamp(d.RevokedAt)
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n", d.Name, d.CertSerial,
+			d.CertExpiresAt.Format(time.DateOnly), state, stamp(d.LastSeenAt), d.LastRevision,
+			orDash(d.LastAddr), orDash(d.Version))
+	}
+	return w.Flush()
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func importConfig(ctx context.Context, args []string, out io.Writer) error {
+	fs := flags("import")
+	db := dbFlag(fs)
+	envSlug := fs.String("env", "", "the environment (slug) whose APISIX to copy")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pool, err := openDB(ctx, *db)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	env, err := environment(ctx, pool, *envSlug)
+	if err != nil {
+		return err
+	}
+	if env.AdminURL == "" {
+		return fmt.Errorf("environment %s has no admin URL", env.Slug)
+	}
+	client := service.NewAPISIXClient(&config.APISIXConfig{AdminURL: env.AdminURL, APIKey: env.APIKey}, newLogger())
+	rev, counts, err := service.ImportGatewayConfig(ctx, client, repository.NewGatewayConfigRepository(pool), env.ID)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "%s imported, revision %d\n", env.Slug, rev)
+	for _, kind := range repository.ConfigKinds {
+		fmt.Fprintf(out, "  %-16s %d\n", kind, counts[kind])
+	}
+	return nil
+}
+
+func serve(ctx context.Context, args []string, out io.Writer) error {
+	fs := flags("serve")
+	dir, db := dirFlag(fs), dbFlag(fs)
+	listen := fs.String("listen", envOr("CONTROL_PLANE_LISTEN", ":9443"), "gRPC address (CONTROL_PLANE_LISTEN)")
+	resync := fs.Duration("resync", 5*time.Minute, "reload every watched environment this often besides notifications")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	read := func(f string) ([]byte, error) { return os.ReadFile(filepath.Join(*dir, f)) }
+	caPEM, err := read(caCertFile)
+	if err != nil {
+		return fmt.Errorf("reading the CA (run \"control-plane ca init\" first): %w", err)
+	}
+	certPEM, err := read(serverCertFile)
+	if err != nil {
+		return fmt.Errorf("reading the server certificate (run \"control-plane server-cert\" first): %w", err)
+	}
+	keyPEM, err := read(serverKeyFile)
+	if err != nil {
+		return err
+	}
+	tlsConf, err := controlplane.ServerTLS(certPEM, keyPEM, caPEM)
+	if err != nil {
+		return err
+	}
+
+	pool, err := openDB(ctx, *db)
+	if err != nil {
+		return err
+	}
+	defer pool.Close()
+	logger := newLogger()
+	defer logger.Sync() //nolint:errcheck // nothing to do about it
+
+	hub := controlplane.NewHub(repository.NewGatewayConfigRepository(pool))
+	srv := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(tlsConf)),
+		grpc.KeepaliveParams(keepalive.ServerParameters{Time: time.Minute, Timeout: 20 * time.Second}),
+		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
+	)
+	pb.RegisterConfigDiscoveryServer(srv, controlplane.NewServer(hub, repository.NewDataPlaneRepository(pool), logger))
+
+	lis, err := net.Listen("tcp", *listen)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	listening := make(chan struct{})
+	go func() {
+		defer close(listening)
+		controlplane.Listen(ctx, pool.Config().ConnString(), hub, *resync, logger, nil)
+	}()
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(lis) }()
+	logger.Info("control plane serving", zap.String("addr", lis.Addr().String()))
+	fmt.Fprintf(out, "serving on %s\n", lis.Addr())
+
+	select {
+	case <-ctx.Done():
+		srv.Stop()
+		<-served
+		<-listening
+		return nil
+	case err := <-served:
+		cancel()
+		<-listening
+		return err
+	}
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
