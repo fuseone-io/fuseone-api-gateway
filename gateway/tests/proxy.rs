@@ -1712,3 +1712,73 @@ fn opentelemetry_traces_requests_with_fuseone_timing() {
         assert!(export.contains(s), "{s} in {export}");
     }
 }
+
+/// One raw HTTP/1.1 exchange: the status line (empty if closed unanswered).
+fn raw_exchange(base: &str, request: &[u8]) -> String {
+    use std::io::{Read as _, Write as _};
+    let addr = base.trim_start_matches("http://");
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(request).unwrap();
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    while let Ok(n) = s.read(&mut buf) {
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+        if out.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[test]
+fn hardened_request_parsing() {
+    let up = start_echo_upstream();
+    let gw = start_gateway(base_config(up));
+    // transfer codings other than chunked: nginx's 501
+    let te = b"POST /get HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n";
+    assert_eq!(raw_exchange(&gw.base, te), "HTTP/1.1 501 Not Implemented");
+    // traversal is resolved before routing; above the root is a bad request
+    let up_root = b"GET /get/../.. HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert_eq!(raw_exchange(&gw.base, up_root), "HTTP/1.1 400 Bad Request");
+    let back = b"GET /x/../get HTTP/1.1\r\nHost: x\r\n\r\n";
+    assert!(raw_exchange(&gw.base, back).starts_with("HTTP/1.1 200 "));
+}
+
+#[test]
+fn slow_headers_are_cut_off() {
+    use std::io::{Read as _, Write as _};
+    let up = start_echo_upstream();
+    let gw = start_gateway_with(base_config(up), &["--client-header-timeout-secs", "1"]);
+    let mut s = TcpStream::connect(gw.base.trim_start_matches("http://")).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    s.write_all(b"GET /get HTTP/1.1\r\nHost: x\r\n").unwrap();
+    let started = Instant::now();
+    // a byte every 300ms: each read is quick, the headers never end
+    let mut closed = false;
+    for _ in 0..20 {
+        thread::sleep(Duration::from_millis(300));
+        if s.write_all(b"X").is_err() {
+            closed = true;
+            break;
+        }
+        s.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 64];
+        let r = s.read(&mut buf);
+        s.set_nonblocking(false).unwrap();
+        if matches!(r, Ok(0)) || matches!(&r, Err(e) if e.kind() != std::io::ErrorKind::WouldBlock)
+        {
+            closed = true;
+            break;
+        }
+    }
+    assert!(closed, "still open after {:?}", started.elapsed());
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
