@@ -220,6 +220,14 @@ error pages (502, 504) and run the response phases, as in APISIX.
   schemas, Redis policies of the limit plugins (all fail closed with 503).
 - Not yet: the consumer `credentials` resource (the dashboard stores credentials on the
   consumer), jwt-auth ES512, `store_in_ctx`, limit-count Redis policies.
+- Not yet, and **not** fail-closed: a plugin's `_meta.filter` is ignored, so the plugin
+  runs on every request instead of only the matching ones.
+- A client that closes its connection is logged at info (nginx: "client prematurely
+  closed connection"). nginx's `mirror`, behind APISIX's proxy-mirror, does this to
+  every mirrored request: it reads the response headers only.
+- Under load, Pingora's upstream pool logs `failed to acquire reusable stream` (error
+  level, in pingora-core) when a pooled connection is still held by its idle watcher;
+  the request opens a new connection. Harmless.
 
 ## Development
 

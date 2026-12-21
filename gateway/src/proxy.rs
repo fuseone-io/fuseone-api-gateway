@@ -657,6 +657,20 @@ impl ProxyHttp for Gateway {
         Ok(())
     }
 
+    /// A client that hung up is logged at info, as nginx logs "client
+    /// prematurely closed connection": routine, e.g. nginx's `mirror` reads
+    /// a mirrored response's headers only, then closes.
+    fn suppress_error_log(&self, session: &Session, ctx: &Ctx, e: &pingora::Error) -> bool {
+        if !client_went_away(e) {
+            return false;
+        }
+        log::info!(
+            "client closed the connection: {e}, {}",
+            self.request_summary(session, ctx)
+        );
+        true
+    }
+
     async fn fail_to_proxy(
         &self,
         session: &mut Session,
@@ -671,12 +685,10 @@ impl ProxyHttp for Gateway {
             {
                 504
             }
+            _ if client_went_away(e) => 0,
             _ => match e.esource() {
                 ErrorSource::Upstream => 502,
-                ErrorSource::Downstream => match e.etype() {
-                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
-                    _ => 400,
-                },
+                ErrorSource::Downstream => 400,
                 ErrorSource::Internal | ErrorSource::Unset => 500,
             },
         };
@@ -798,8 +810,35 @@ impl ProxyHttp for Gateway {
     }
 }
 
+/// Whether the error is the client's connection dying (it closed, or reading
+/// from or writing to it failed): nothing to answer and nothing to fix.
+fn client_went_away(e: &pingora::Error) -> bool {
+    e.esource() == &pingora::ErrorSource::Downstream
+        && matches!(
+            e.etype(),
+            ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed
+        )
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn client_went_away_is_only_a_dead_downstream() {
+        use super::client_went_away;
+        use pingora::{Error, ErrorSource, ErrorType};
+        let down = |t| Error::new(t).into_down();
+        assert!(client_went_away(&down(ErrorType::WriteError)));
+        assert!(client_went_away(&down(ErrorType::ReadError)));
+        assert!(client_went_away(&down(ErrorType::ConnectionClosed)));
+        // A malformed request is the client's fault but worth a line.
+        assert!(!client_went_away(&down(ErrorType::InvalidHTTPHeader)));
+        // The same failures upstream are the gateway's business.
+        let up = Error::new(ErrorType::ConnectionClosed).into_up();
+        assert_eq!(up.esource(), &ErrorSource::Upstream);
+        assert!(!client_went_away(&up));
+        assert!(!client_went_away(&Error::new(ErrorType::WriteError)));
+    }
     use super::without_query_args;
 
     #[test]
