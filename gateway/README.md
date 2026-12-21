@@ -61,6 +61,27 @@ control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.cr
 control-plane serve                              # :9443
 ```
 
+## Request paths
+
+As APISIX (nginx with `merge_slashes on`), routes are matched on the
+normalized path: `%XX` decoded, `.` and `..` segments resolved, repeated
+slashes merged; matching is case-sensitive (`/HEALTH` is not `/health`). The
+upstream gets the path as the client sent it, unless a dot segment was
+resolved: then it gets the resolved path. A path that cannot be normalized
+(bad `%` escape, `%00`, `..` above the root) is answered 400. So
+`/public/../admin` is routed, authorized and proxied as `/admin`, never
+through the `/public/*` route.
+
+Route URIs are exact (`/health`), prefixes (`/api/*`) or patterns:
+`*name` (or a `*` inside the URI) matches anything. With `--uri-params`
+(APISIX's router `radixtree_uri_with_parameter`), `:name` matches one segment:
+`/users/:id` matches `/users/7` but neither `/users/7/x` nor `/users/`.
+Without it, `:` is a plain character, as with APISIX's default router.
+Captures are the variables `uri_param_<name>`. Exact URIs win; then the
+longest literal start, then priority. A route per operation, with methods,
+proxies only what is mapped: anything else is a 404 that never reaches the
+upstream.
+
 ## Secrets
 
 Plugin settings and certificates can name a secret instead of holding it, as in
@@ -198,7 +219,7 @@ by all its routes, and expired windows and buckets are forgotten.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-391/391 identical (http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+459/459 identical (request paths with traversal and encoding variations, route parameters; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's

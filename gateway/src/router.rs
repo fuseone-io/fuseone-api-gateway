@@ -1,9 +1,21 @@
-//! Route matching with APISIX semantics: exact or prefix (`/foo*`) URIs,
-//! optional hosts (with `*.example.com` wildcards), optional methods and
-//! priority. Exact URIs win over prefixes, longer prefixes over shorter ones,
-//! and higher priority breaks ties.
+//! Route matching with APISIX semantics (lua-resty-radixtree): exact URIs,
+//! prefixes (`/foo*`), parameters (`/users/:id`, `/files/*path`); optional
+//! hosts (with `*.example.com` wildcards), methods and priority. Exact URIs
+//! win over the others; then the longest prefix (the URI up to its first `:`
+//! or `*`) wins, and higher priority breaks ties. A URI with parameters must
+//! match its pattern as a whole: `:name` is one segment, `*name` (or a `*`
+//! that does not end the URI) anything; the captures are `uri_param_<name>`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static URI_PARAMS: AtomicBool = AtomicBool::new(false);
+
+/// Whether `:name` segments are parameters (APISIX's router
+/// `radixtree_uri_with_parameter`); set once at startup.
+pub fn set_uri_params(on: bool) {
+    URI_PARAMS.store(on, Ordering::Relaxed);
+}
 
 /// What the router needs to know about a route.
 #[derive(Debug, Clone, Default)]
@@ -54,15 +66,94 @@ impl Entry {
     }
 }
 
+/// A URI with parameters: its pattern, and the names of its captures.
+#[derive(Debug, Clone)]
+struct Params {
+    pattern: Option<regex::Regex>,
+    names: Vec<String>,
+}
+
+impl Params {
+    /// lua-resty-radixtree's fetch_pat: segments starting with `:` or `*`
+    /// become captures; the others are kept as they are (as regex).
+    fn parse(uri: &str) -> Self {
+        let mut items: Vec<&str> = uri.split('/').collect();
+        while items.len() > 1 && items.last() == Some(&"") {
+            items.pop();
+        }
+        let mut names = Vec::new();
+        let parts: Vec<String> = items
+            .iter()
+            .map(|item| {
+                if let Some(name) = item.strip_prefix(':') {
+                    names.push(name.to_string());
+                    "([^/]+)".to_string()
+                } else if let Some(name) = item.strip_prefix('*') {
+                    names.push(if name.is_empty() { ":ext" } else { name }.to_string());
+                    // as in Lua, with its inner group (it takes a name's place)
+                    r"((.|\n)*)".to_string()
+                } else {
+                    item.to_string()
+                }
+            })
+            .collect();
+        let mut pat = parts.join("/");
+        if uri.ends_with('/') && uri.len() > 1 {
+            pat.push('/');
+        }
+        let pattern = if names.is_empty() {
+            None
+        } else {
+            match regex::Regex::new(&pat) {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    log::warn!("route uri {uri}: invalid pattern {pat}: {e}");
+                    Some(regex::Regex::new("[^\\s\\S]").expect("never matches"))
+                }
+            }
+        };
+        Params { pattern, names }
+    }
+
+    /// The captures when the pattern matches the whole path (its leftmost
+    /// match must be the path, as compare_param checks).
+    fn captures(&self, path: &str) -> Option<Vec<(String, String)>> {
+        let Some(re) = &self.pattern else {
+            return Some(Vec::new());
+        };
+        let caps = re.captures(path)?;
+        let all = caps.get(0)?;
+        if all.start() != 0 || all.end() != path.len() {
+            return None;
+        }
+        // names take the groups in order, as in Lua (a `*`'s inner group
+        // included)
+        let out = (1..)
+            .zip(&self.names)
+            .filter_map(|(group, name)| {
+                caps.get(group)
+                    .map(|m| (name.clone(), m.as_str().to_string()))
+            })
+            .collect();
+        Some(out)
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Router {
     exact: HashMap<String, Vec<Entry>>,
-    /// (prefix, entry), longest prefix first, then highest priority.
-    prefixes: Vec<(String, Entry)>,
+    /// (prefix, parameters, entry), longest prefix first, then highest
+    /// priority.
+    prefixes: Vec<(String, Params, Entry)>,
 }
 
 impl Router {
     pub fn new(routes: &[RouteSpec]) -> Self {
+        Self::with_params(routes, URI_PARAMS.load(Ordering::Relaxed))
+    }
+
+    /// `params`: whether `:name` segments are parameters.
+    pub fn with_params(routes: &[RouteSpec], params: bool) -> Self {
         let mut router = Router::default();
         for r in routes {
             let entry = Entry {
@@ -72,20 +163,36 @@ impl Router {
                 priority: r.priority,
             };
             for uri in &r.uris {
-                match uri.strip_suffix('*') {
-                    Some(prefix) => router.prefixes.push((prefix.to_string(), entry.clone())),
-                    None => router
+                if let Some(pos) = uri.find(':').filter(|_| params) {
+                    let params = Params::parse(uri);
+                    router
+                        .prefixes
+                        .push((uri[..pos].to_string(), params, entry.clone()));
+                } else if let Some(pos) = uri.find('*') {
+                    let params = if pos + 1 == uri.len() {
+                        Params {
+                            pattern: None,
+                            names: Vec::new(),
+                        }
+                    } else {
+                        Params::parse(uri)
+                    };
+                    router
+                        .prefixes
+                        .push((uri[..pos].to_string(), params, entry.clone()));
+                } else {
+                    router
                         .exact
                         .entry(uri.clone())
                         .or_default()
-                        .push(entry.clone()),
+                        .push(entry.clone());
                 }
             }
         }
         for entries in router.exact.values_mut() {
             entries.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.index.cmp(&b.index)));
         }
-        router.prefixes.sort_by(|(pa, a), (pb, b)| {
+        router.prefixes.sort_by(|(pa, _, a), (pb, _, b)| {
             pb.len()
                 .cmp(&pa.len())
                 .then(b.priority.cmp(&a.priority))
@@ -113,8 +220,19 @@ impl Router {
         }
         self.prefixes
             .iter()
-            .find(|(prefix, e)| path.starts_with(prefix.as_str()) && ok(e))
-            .map(|(_, e)| e.index)
+            .find(|(prefix, params, e)| {
+                path.starts_with(prefix.as_str()) && ok(e) && params.captures(path).is_some()
+            })
+            .map(|(_, _, e)| e.index)
+    }
+
+    /// The parameters route `index` captures from `path` (`uri_param_*`).
+    pub fn params(&self, index: usize, path: &str) -> Vec<(String, String)> {
+        self.prefixes
+            .iter()
+            .filter(|(prefix, _, e)| e.index == index && path.starts_with(prefix.as_str()))
+            .find_map(|(_, params, _)| params.captures(path))
+            .unwrap_or_default()
     }
 
     /// Returns the index of the matching route.
@@ -140,6 +258,59 @@ pub fn normalize_host(host: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colons_are_plain_without_uri_params() {
+        // APISIX's default router: `:` is a character; `*` patterns still work
+        let r = Router::with_params(
+            &[
+                spec(0, &["/users/:id"], &[], &[], 0),
+                spec(1, &["/files/*path"], &[], &[], 0),
+            ],
+            false,
+        );
+        assert_eq!(r.find("h", "/users/7", "GET"), None);
+        assert_eq!(r.find("h", "/users/:id", "GET"), Some(0));
+        assert_eq!(r.find("h", "/files/a/b", "GET"), Some(1));
+        assert_eq!(r.params(1, "/files/a/b")[0], ("path".into(), "a/b".into()));
+    }
+
+    #[test]
+    fn parameters() {
+        let r = Router::with_params(
+            &[
+                spec(0, &["/users/:id"], &[], &[], 0),
+                spec(1, &["/users/:id/orders/:order"], &[], &[], 0),
+                spec(2, &["/files/*path"], &[], &[], 0),
+                spec(3, &["/users/me"], &[], &[], 0),
+                spec(4, &["/a/*/b"], &[], &[], 0),
+                spec(5, &["/users/*"], &[], &[], 0),
+            ],
+            true,
+        );
+        assert_eq!(r.find("h", "/users/7", "GET"), Some(0));
+        assert_eq!(
+            r.params(0, "/users/7"),
+            vec![("id".to_string(), "7".to_string())]
+        );
+        // exact first; a parameter is one whole segment
+        assert_eq!(r.find("h", "/users/me", "GET"), Some(3));
+        assert_eq!(r.find("h", "/users/7/x", "GET"), Some(5));
+        assert_eq!(r.find("h", "/users/7/orders/9", "GET"), Some(1));
+        assert_eq!(
+            r.params(1, "/users/7/orders/9"),
+            vec![("id".into(), "7".into()), ("order".into(), "9".into())]
+        );
+        assert_eq!(r.find("h", "/files/a/b.txt", "GET"), Some(2));
+        assert_eq!(
+            r.params(2, "/files/a/b.txt")[0],
+            ("path".into(), "a/b.txt".into())
+        );
+        assert_eq!(r.find("h", "/a/x/y/b", "GET"), Some(4));
+        assert_eq!(r.find("h", "/a/x/y/c", "GET"), None);
+        // case-sensitive
+        assert_eq!(r.find("h", "/USERS/7", "GET"), None);
+    }
 
     fn spec(
         index: usize,

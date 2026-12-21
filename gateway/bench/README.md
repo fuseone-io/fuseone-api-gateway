@@ -31,6 +31,15 @@ docker compose up -d --build
 docker compose down -v
 ```
 
+Route parameters (`/users/:id`) need APISIX's router `radixtree_uri_with_parameter`
+and fuseone-gw's `--uri-params`; to run the conformance with both:
+
+```bash
+sed 's/^  node_listen: 9080$/&\n  router:\n    http: radixtree_uri_with_parameter/' apisix.yaml > .apisix-uri-params.yaml
+APISIX_CONFIG=./.apisix-uri-params.yaml URI_PARAMS=true docker compose up -d apisix fuseone-gw
+./conformance.py
+```
+
 ## Fair CPU layout and TLS (2026-12-20)
 
 Until this run the gateways were pinned to CPUs 0,1 and 2,3 and oha to 8-11. On this
@@ -102,7 +111,7 @@ very heavy long-lived connections can load threads unevenly, as with nginx worke
 
 Conformance: 12/12 checks identical (404, 401 missing/wrong key, 200 header/query key,
 limit-count 200/200/429, regex rewrite, POST). Since wave 1 started, `conformance.py`
-covers 391 cases (see the gateway README for the current count).
+covers 459 cases (see the gateway README for the current count).
 
 64 connections, 20s:
 

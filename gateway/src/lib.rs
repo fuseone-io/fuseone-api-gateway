@@ -17,4 +17,5 @@ pub mod proxy;
 pub mod router;
 pub mod secrets;
 pub mod tls;
+pub mod uri;
 pub mod vars;

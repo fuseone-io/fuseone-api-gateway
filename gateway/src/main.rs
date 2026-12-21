@@ -129,6 +129,12 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_SKIP_PLUGINS", value_delimiter = ',')]
     skip_plugins: Vec<String>,
 
+    /// Route URIs take parameters (`/users/:id`), as APISIX's router
+    /// `radixtree_uri_with_parameter`; otherwise `:` is a plain character,
+    /// as with APISIX's default router. `*` patterns work either way.
+    #[arg(long, env = "FUSEONE_GW_URI_PARAMS")]
+    uri_params: bool,
+
     /// Worker threads (default: number of CPUs).
     #[arg(long, env = "FUSEONE_GW_THREADS")]
     threads: Option<usize>,
@@ -183,6 +189,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    fuseone_gw::router::set_uri_params(args.uri_params);
     let store = match provider::start(
         source,
         args.tls_cert_dir.clone(),

@@ -64,12 +64,12 @@ def basic(user_pass: str) -> str:
     return "Basic " + base64.b64encode(user_pass.encode()).decode()
 
 
-def http(method, url, headers=None, body=None):
+def http(method, url, headers=None, body=None, timeout=5):
     """Gzip bodies are decoded: the compressed bytes differ between zlib builds."""
     req = urllib.request.Request(url, method=method, headers=headers or {},
                                  data=body.encode() if body else None)
     try:
-        r = OPENER.open(req, timeout=5)
+        r = OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
         r = e
     with r:
@@ -81,9 +81,11 @@ def http(method, url, headers=None, body=None):
 
 
 def admin(base, path, value):
+    # long: the first write of a consumer with secret references resolves
+    # them all, and APISIX's AWS client probes the EC2 metadata on first use
     status, _, body = http("PUT", f"{base}/apisix/admin/{path}",
                            {"X-API-KEY": ADMIN_KEY, "Content-Type": "application/json"},
-                           json.dumps(value))
+                           json.dumps(value), timeout=60)
     if status >= 300:
         sys.exit(f"admin {path}: {status} {body}")
 
@@ -160,6 +162,63 @@ def secrets_crosscheck(args):
     return results
 
 
+def normalization_routes():
+    sink = {"type": "roundrobin", "nodes": {"logsink:80": 1}}
+    return {
+        "nz-public": {"uri": "/conf/nz/public/*", "upstream": sink},
+        "nz-admin": {"uri": "/conf/nz/admin", "plugins": {"key-auth": {}}, "upstream": sink},
+        "nz-health": {"uri": "/conf/nz/health", "upstream": sink},
+        # parameters (lua-resty-radixtree), read back as $uri_param_*
+        "nz-user": {"uri": "/conf/nz/users/:id", "plugins": {"response-rewrite": {
+            "headers": {"set": {"x-rewritten": "user $uri_param_id"}}}}},
+        "nz-order": {"uri": "/conf/nz/users/:id/orders/:order", "plugins": {"response-rewrite": {
+            "headers": {"set": {"x-rewritten": "$uri_param_id/$uri_param_order"}}}}},
+        "nz-me": {"uri": "/conf/nz/users/me", "plugins": {"response-rewrite": {
+            "headers": {"set": {"x-rewritten": "me"}}}}},
+        "nz-files": {"uri": "/conf/nz/files/*path", "plugins": {"response-rewrite": {
+            "headers": {"set": {"x-rewritten": "file $uri_param_path"}}}}},
+        "nz-mid": {"uri": "/conf/nz/mid/*/end", "plugins": {"response-rewrite": {
+            "headers": {"set": {"x-rewritten": "mid"}}}}},
+    }
+
+
+def normalization_crosscheck(args):
+    """Request paths: the route each gateway picks (its status) and the path
+    the upstream gets. Traversal must not reach /admin past its key-auth."""
+    paths = [
+        "/conf/nz/public/x", "/conf/nz/public/../admin", "/conf/nz/public/%2e%2e/admin",
+        "/conf/nz/public/%2E%2E%2Fadmin", "/conf/nz/public/..%2fadmin", "/conf/nz/public/./x",
+        "/conf/nz//public/x", "/conf/nz/public/a%2Fb", "/conf/nz/%61dmin", "/conf/nz/admin/",
+        "/conf/nz/ADMIN", "/conf/nz/admin;x", "/conf/nz/health", "/conf/nz/HEALTH",
+        "/conf/nz/Health", "/conf/nz/health/", "/conf/nz/public/x/../../health",
+        "/conf/nz/public/x/../a%20b%3Fc%25d%23e%2Bf", "/conf/nz/public/x/../%C3%A9%01",
+        "/conf/nz/public/a/.?q=1", "/conf/nz/public/a/..?q=1", "/conf/nz/public/%7Euser/a+b",
+        "/conf/nz/public/a%25%32%65", "/..", "/conf/../../x", "/conf/nz/public/%zz",
+        "/conf/nz/public/%00", "/conf/nz/public/%2",
+    ]
+    results = []
+    for i, path in enumerate(paths):
+        for key in (None, "conf-ann-key"):
+            seen = []
+            for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+                marker = f"nz-{RUN}-{gw}-{i}-{bool(key)}"
+                headers = {"X-Nz": marker, **({"apikey": key} if key else {})}
+                status, _, _ = http("POST", base + path, headers, "x")
+                upstream = None
+                for _ in range(10):
+                    with open(LOG_FILE) as f:
+                        found = [json.loads(l)["path"] for l in f if marker in l]
+                    if found or status != 200:
+                        upstream = found[-1] if found else None
+                        break
+                    time.sleep(0.1)
+                seen.append((status, upstream))
+            ok = seen[0] == seen[1]
+            name = f"path {path}{' (key)' if key else ''}"
+            results.append((name, ok, "" if ok else f"\n       apisix:     {seen[0]}\n       fuseone-gw: {seen[1]}"))
+    return results
+
+
 def setup(base):
     up = {"upstream_id": "bench"}
     secret_stores(base)
@@ -206,6 +265,7 @@ def setup(base):
     routes.update(meta_filter_routes())
     routes.update(otel_routes(base))
     routes.update(secret_routes())
+    routes.update(normalization_routes())
     for rid, route in routes.items():
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
@@ -1446,6 +1506,18 @@ def cases():
     ann = lambda **c: jwt({"key": "conf-ann-jwt", **c})
     return [
         ("unknown route", "GET", "/nope", {}),
+        ("param user", "GET", "/conf/nz/users/7", {}),
+        ("param exact wins", "GET", "/conf/nz/users/me", {}),
+        ("param two", "GET", "/conf/nz/users/7/orders/9", {}),
+        ("param segment only", "GET", "/conf/nz/users/7/x", {}),
+        ("param empty", "GET", "/conf/nz/users/", {}),
+        ("param case", "GET", "/conf/nz/USERS/7", {}),
+        ("param literal colon", "GET", "/conf/nz/users/:id", {}),
+        ("param decoded", "GET", "/conf/nz/users/a%20b", {}),
+        ("param star", "GET", "/conf/nz/files/a/b.txt", {}),
+        ("param star empty", "GET", "/conf/nz/files/", {}),
+        ("param mid", "GET", "/conf/nz/mid/x/y/end", {}),
+        ("param mid miss", "GET", "/conf/nz/mid/x/y/other", {}),
         ("plain", "GET", "/bench/plain", {}),
         ("plain POST", "POST", "/bench/plain", {}),
         ("limited #1", "GET", "/conf/limited", {}),
@@ -1698,7 +1770,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

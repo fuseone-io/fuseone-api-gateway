@@ -83,7 +83,7 @@ services:
       etcd:
         condition: service_healthy
     volumes:
-      - ./apisix.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ${APISIX_CONFIG:-./apisix.yaml}:/usr/local/apisix/conf/config.yaml:ro
       - ../../custom-plugins:/opt/custom-plugins:ro
       - ./.logs:/logs
     environment: &secret-env
@@ -110,6 +110,7 @@ services:
     environment:
       <<: *secret-env
       FUSEONE_GW_ADMIN_URL: http://apisix:9180
+      FUSEONE_GW_URI_PARAMS: ${URI_PARAMS:-false}
       FUSEONE_GW_ADMIN_KEY: bench-admin-key-0123456789abcdef
       FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
       FUSEONE_GW_LISTEN_TLS: 0.0.0.0:9443

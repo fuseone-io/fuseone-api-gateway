@@ -18,6 +18,13 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
     if let Some(c) = name.strip_prefix("cookie_") {
         return cookie(req, c).map(b);
     }
+    if let Some(p) = name.strip_prefix("uri_param_") {
+        return ctx
+            .uri_params
+            .iter()
+            .find(|(k, _)| k == p)
+            .map(|(_, v)| b(v.as_str()));
+    }
     match name {
         "remote_addr" => Some(b(ctx.client_ip(req))),
         "uri" => Some(b(req.path)),
@@ -282,6 +289,17 @@ mod tests {
         assert_eq!(var("is_args", &req, &ctx).as_deref(), Some(""));
         assert_eq!(var("args", &req, &ctx), None);
         assert_eq!(var("request_uri", &req, &ctx).as_deref(), Some("/a"));
+    }
+
+    #[test]
+    fn uri_parameters() {
+        let req = Req::get("/users/7");
+        let ctx = PluginCtx {
+            uri_params: vec![("id".into(), "7".into())],
+            ..Default::default()
+        };
+        assert_eq!(var("uri_param_id", &req, &ctx).as_deref(), Some("7"));
+        assert_eq!(var("uri_param_other", &req, &ctx), None);
     }
 
     #[test]
