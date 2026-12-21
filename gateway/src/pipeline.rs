@@ -1,16 +1,18 @@
 //! Runs a request through the plugins in APISIX order:
 //!
 //! 1. global rules, rewrite phase
-//! 2. route plugins (route > plugin config > service), rewrite phase
-//! 3. once a consumer is identified: its group's and its own plugins are
+//! 2. `pre` platform flows that apply, rewrite phase
+//! 3. route plugins (route > plugin config > service), rewrite phase
+//! 4. once a consumer is identified: its group's and its own plugins are
 //!    merged over the route's, and the rewrite phase of the plugins it adds runs
-//! 4. global rules, access phase
-//! 5. merged plugins, access phase
+//! 5. `post` platform flows that apply, rewrite phase
+//! 6. global rules, `pre` flows, merged plugins, `post` flows: access phase
 //!
-//! and then, on the response, the header, body and log phases of global
-//! rules and of the request's chain.
+//! and then, on the response, the header, body and log phases of the same
+//! plugins in the same order. Platform flows are not APISIX: they are the
+//! platform's policies, which a route can neither override nor disable.
 
-use crate::engine::{Compiled, CompiledRoute};
+use crate::engine::{Compiled, CompiledFlow, CompiledRoute};
 use crate::plugins::observability::fuseone_timing;
 use crate::plugins::{
     Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo, ResponseHeader,
@@ -74,17 +76,30 @@ fn merge<'a>(route: &'a [PluginRef], consumer: &'a [PluginRef]) -> Vec<&'a Plugi
     out
 }
 
-/// The plugins of `global` then `chain` that have a response phase.
-fn responders<'a>(
-    global: &'a [PluginRef],
+/// The plugins of `chain` that have a response phase.
+fn responders<'a>(chain: impl Iterator<Item = &'a PluginRef>) -> Vec<PluginRef> {
+    chain.filter(|p| p.on_response()).cloned().collect()
+}
+
+/// The response plugins: global rules, `pre` flows, `chain`, `post` flows.
+fn respond<'a>(
+    cfg: &'a Compiled,
+    flows: &[&'a CompiledFlow],
     chain: impl Iterator<Item = &'a PluginRef>,
 ) -> Vec<PluginRef> {
-    global
-        .iter()
-        .chain(chain)
-        .filter(|p| p.on_response())
-        .cloned()
-        .collect()
+    let staged = |post: bool| {
+        flows
+            .iter()
+            .filter(move |f| f.post == post)
+            .flat_map(|f| f.plugins.iter())
+    };
+    responders(
+        cfg.global
+            .iter()
+            .chain(staged(false))
+            .chain(chain)
+            .chain(staged(true)),
+    )
 }
 
 pub async fn run(
@@ -97,18 +112,42 @@ pub async fn run(
         warn!("route {} refused: {err}", route.id);
         return Err(unavailable());
     }
+    let flows: Vec<&CompiledFlow> = cfg.flows.iter().filter(|f| f.applies(req, ctx)).collect();
+    if let Some(f) = flows.iter().find(|f| f.error.is_some()) {
+        warn!(
+            "route {} refused: platform flow {}: {}",
+            route.id,
+            f.id,
+            f.error.as_deref().unwrap_or_default()
+        );
+        return Err(unavailable());
+    }
     let consumers = &cfg.consumers;
     ctx.plugin_metadata = cfg.plugin_metadata.clone();
     ctx.route_meta = Some(route.meta.clone());
-    let timing = cfg.global.iter().chain(&route.plugins);
+    let flow_plugins = || flows.iter().flat_map(|f| f.plugins.iter());
+    let timing = cfg
+        .global
+        .iter()
+        .chain(flow_plugins())
+        .chain(&route.plugins);
     if ctx.timing.is_none() && timing.into_iter().any(|p| p.name() == fuseone_timing::NAME) {
         ctx.timing = Some(Box::default());
     }
+    let staged = |post: bool| {
+        flows
+            .iter()
+            .filter(move |f| f.post == post)
+            .flat_map(|f| f.plugins.iter())
+    };
+    let pre = || staged(false).map(|p| p.as_ref());
+    let post = || staged(true).map(|p| p.as_ref());
     let global = || cfg.global.iter().map(|p| p.as_ref());
     let own = || route.plugins.iter().map(|p| p.as_ref());
-    ctx.responders = responders(&cfg.global, route.plugins.iter());
+    ctx.responders = respond(cfg, &flows, route.plugins.iter());
 
     step(global(), Phase::Rewrite, req, ctx, consumers).await?;
+    step(pre(), Phase::Rewrite, req, ctx, consumers).await?;
     step(own(), Phase::Rewrite, req, ctx, consumers).await?;
 
     let consumer = ctx.consumer.clone();
@@ -128,14 +167,16 @@ pub async fn run(
                     !p.is_auth() && !route.plugins.iter().any(|r| r.name() == p.name())
                 });
             let merged = merge(&route.plugins, &c.plugins);
-            ctx.responders = responders(&cfg.global, merged.iter().copied());
+            ctx.responders = respond(cfg, &flows, merged.iter().copied());
             step(added, Phase::Rewrite, req, ctx, consumers).await?;
             Some(merged)
         }
         _ => None,
     };
+    step(post(), Phase::Rewrite, req, ctx, consumers).await?;
 
     step(global(), Phase::Access, req, ctx, consumers).await?;
+    step(pre(), Phase::Access, req, ctx, consumers).await?;
     match merged {
         Some(list) => {
             step(
@@ -145,10 +186,11 @@ pub async fn run(
                 ctx,
                 consumers,
             )
-            .await
+            .await?
         }
-        None => step(own(), Phase::Access, req, ctx, consumers).await,
+        None => step(own(), Phase::Access, req, ctx, consumers).await?,
     }
+    step(post(), Phase::Access, req, ctx, consumers).await
 }
 
 /// The body filters a response needs: (responder index, byte limit).
@@ -545,5 +587,164 @@ mod tests {
         wanted.run(&mut body, &mut ctx);
         // a keeps its first 4 bytes and appends its tag; b appends after
         assert_eq!(body, b"hell[a][b]");
+    }
+
+    fn flow(id: &str, stage: &str, plugins: Value) -> Value {
+        json!({"id": id, "stage": stage, "plugins": plugins})
+    }
+
+    #[test]
+    fn platform_flows_wrap_the_route_per_phase() {
+        // global, pre flows, route (+consumer), post flows; rewrite then access
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": rec("route-rewrite", 5, "rewrite"),
+                "test-recorder-b": rec("route-access", 5, "access")}}],
+            "global_rules": [{"id": "g", "plugins": {
+                "test-recorder": rec("global-access", 1, "access")}}],
+            "platform_flows": [
+                flow("post", "post", json!({
+                    "test-recorder": rec("post-rewrite", 1, "rewrite"),
+                    "test-recorder-b": rec("post-access", 1, "access")})),
+                flow("pre", "pre", json!({
+                    "test-recorder": rec("pre-rewrite", 1, "rewrite"),
+                    "test-recorder-b": rec("pre-access", 1, "access")}))
+            ]
+        });
+        let (out, ctx) = exec(snap, Req::get("/x"));
+        assert!(out.is_ok());
+        assert_eq!(
+            order(&ctx),
+            [
+                "pre-rewrite",
+                "route-rewrite",
+                "post-rewrite",
+                "global-access",
+                "pre-access",
+                "route-access",
+                "post-access"
+            ]
+        );
+    }
+
+    #[test]
+    fn platform_flows_run_by_priority_then_id() {
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x"}],
+            "platform_flows": [
+                {"id": "b", "plugins": {"test-recorder": rec("b", 1, "access")}},
+                {"id": "a", "plugins": {"test-recorder": rec("a", 1, "access")}},
+                {"id": "z", "priority": 10, "plugins": {"test-recorder": rec("z", 1, "access")}},
+                {"id": "off", "status": 0, "priority": 99,
+                 "plugins": {"test-recorder": rec("off", 1, "access")}}
+            ]
+        });
+        let (_, ctx) = exec(snap, Req::get("/x"));
+        assert_eq!(order(&ctx), ["z", "a", "b"]);
+    }
+
+    #[test]
+    fn platform_flows_apply_where_their_conditions_match() {
+        let snap = json!({
+            "routes": [{"id": "r", "uris": ["/x", "/admin/*"]}],
+            "platform_flows": [
+                {"id": "admin", "uris": ["/admin/*"],
+                 "plugins": {"test-recorder": rec("admin", 3, "access")}},
+                {"id": "posts", "methods": ["POST"],
+                 "plugins": {"test-recorder": rec("posts", 2, "access")}},
+                {"id": "flagged", "vars": [["arg_flag", "==", "1"]],
+                 "plugins": {"test-recorder": rec("flagged", 1, "access")}},
+                {"id": "other-host", "hosts": ["other.example.com"],
+                 "plugins": {"test-recorder": rec("other-host", 0, "access")}}
+            ]
+        });
+        let (_, ctx) = exec(snap.clone(), Req::get("/x"));
+        assert!(order(&ctx).is_empty());
+        let (_, ctx) = exec(snap.clone(), Req::get("/admin/users?flag=1"));
+        assert_eq!(order(&ctx), ["admin", "flagged"]);
+        let mut post = Req::get("/x");
+        post.method = "POST".into();
+        let (_, ctx) = exec(snap, post);
+        assert_eq!(order(&ctx), ["posts"]);
+    }
+
+    #[test]
+    fn a_route_cannot_override_a_platform_flow_plugin() {
+        // the flow's plugin runs as its own instance, even when the route
+        // configures (or disables) a plugin of the same name
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": {"tag": "route", "priority": 1, "phase": "access",
+                                  "_meta": {"disable": true}}}}],
+            "platform_flows": [flow("f", "pre", json!({
+                "test-recorder": rec("flow", 1, "access")}))]
+        });
+        let (_, ctx) = exec(snap, Req::get("/x"));
+        assert_eq!(order(&ctx), ["flow"]);
+    }
+
+    #[test]
+    fn a_platform_flow_rejection_stops_the_request() {
+        let mut deny = rec("deny", 1, "access");
+        deny["reject"] = json!(true);
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": rec("route", 1, "access")}}],
+            "platform_flows": [flow("f", "pre", json!({"test-recorder": deny}))]
+        });
+        let (out, ctx) = exec(snap, Req::get("/x"));
+        assert!(out.is_err());
+        assert_eq!(order(&ctx), ["deny"]);
+    }
+
+    #[test]
+    fn a_broken_platform_flow_fails_closed_where_it_applies() {
+        let snap = json!({
+            "routes": [{"id": "r", "uris": ["/x", "/y"], "plugins": {
+                "test-recorder": rec("route", 1, "access")}}],
+            "platform_flows": [{"id": "f", "uris": ["/y"],
+                                "plugins": {"no-such-plugin": {}}}]
+        });
+        let (out, ctx) = exec(snap.clone(), Req::get("/x"));
+        assert!(out.is_ok());
+        assert_eq!(order(&ctx), ["route"]);
+        let (out, _) = exec(snap, Req::get("/y"));
+        assert_eq!(out.unwrap_err().status, 503);
+    }
+
+    #[test]
+    fn response_phases_include_platform_flows_in_request_order() {
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": responder("route", 1, None)}}],
+            "global_rules": [{"id": "g", "plugins": {
+                "test-recorder": responder("global", 1, None)}}],
+            "platform_flows": [
+                flow("post", "post", json!({"test-recorder": responder("post", 1, None)})),
+                flow("pre", "pre", json!({"test-recorder": responder("pre", 1, None)}))
+            ]
+        });
+        let (_, mut ctx) = exec(snap, Req::get("/x"));
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        assert!(header_filters(&Req::get("/x").info(), &mut resp, &mut ctx).is_none());
+        assert_eq!(resp_order(&resp), ["global", "pre", "route", "post"]);
+    }
+
+    #[test]
+    fn a_platform_flow_can_authenticate_for_every_route() {
+        let snap = json!({
+            "routes": [{"id": "r", "uri": "/x", "plugins": {
+                "test-recorder": rec("route", 1, "access")}}],
+            "platform_flows": [flow("auth", "pre", json!({"key-auth": {}}))],
+            "consumers": [{"username": "ann", "plugins": {
+                "key-auth": {"key": "k"},
+                "test-recorder-b": rec("consumer", 0, "access")}}]
+        });
+        let (out, _) = exec(snap.clone(), Req::get("/x"));
+        assert_eq!(out.unwrap_err().status, 401);
+        let (out, ctx) = exec(snap, Req::get("/x").header("apikey", "k"));
+        assert!(out.is_ok());
+        assert_eq!(ctx.consumer.as_ref().unwrap().username, "ann");
+        assert_eq!(order(&ctx), ["route", "consumer"]);
     }
 }

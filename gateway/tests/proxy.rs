@@ -1782,3 +1782,44 @@ fn slow_headers_are_cut_off() {
     assert!(closed, "still open after {:?}", started.elapsed());
     assert!(started.elapsed() < Duration::from_secs(4));
 }
+
+#[test]
+fn platform_flows_apply_to_every_matching_route() {
+    let mut config = base_config(start_echo_upstream());
+    config["platform_flows"] = json!([
+        // a deny list no route can lift
+        {"id": "deny-internal", "uris": ["/secure/internal/*"],
+         "plugins": {"ip-restriction": {"blacklist": ["127.0.0.1"]}}},
+        // a header on every response
+        {"id": "stamp", "stage": "post",
+         "plugins": {"response-rewrite": {"headers": {"set": {"X-Platform": "on"}}}}},
+        // a route's same-name plugin does not replace the flow's
+        {"id": "env", "plugins": {"proxy-rewrite": {"headers": {"set": {"X-Platform-Env": "prod"}}}}}
+    ]);
+    let gw = start_gateway(config);
+    let c = client();
+
+    let resp = c.get(format!("{}/get", gw.base)).send().unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers().get("x-platform").unwrap(), "on");
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["headers"]["x-platform-env"], "prod");
+
+    let resp = c.get(format!("{}/old/users", gw.base)).send().unwrap();
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["path"], "/new/users", "the route's own proxy-rewrite");
+    assert_eq!(echo["headers"]["x-env"], "demo");
+    assert_eq!(echo["headers"]["x-platform-env"], "prod", "and the flow's");
+
+    let resp = c
+        .get(format!("{}/secure/internal/x", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+    assert_eq!(
+        c.get(format!("{}/nope", gw.base)).send().unwrap().status(),
+        404,
+        "flows run only on requests that matched a route"
+    );
+}

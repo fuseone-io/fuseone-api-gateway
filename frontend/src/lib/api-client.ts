@@ -165,6 +165,23 @@ export const api = {
       method: "DELETE",
     }),
 
+  // Platform flows (kept by the control plane, not in the gateway's admin API)
+  listPlatformFlows: () =>
+    request<{ data: import("@/types/platform-flow").PlatformFlowList }>("/api/platform-flows").then(
+      (r) => r.data,
+    ),
+
+  savePlatformFlow: (flow: import("@/types/platform-flow").PlatformFlow) =>
+    request<{ data: import("@/types/platform-flow").PlatformFlow }>(
+      `/api/platform-flows/${encodeURIComponent(flow.id)}`,
+      { method: "PUT", body: JSON.stringify(flow) },
+    ).then((r) => r.data),
+
+  deletePlatformFlow: (id: string) =>
+    request<{ data: unknown }>(`/api/platform-flows/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }).then(() => undefined),
+
   // Plugins
   listPlugins: () =>
     request<{ data: unknown }>("/api/apisix/plugins").then((r) => r.data),

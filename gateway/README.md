@@ -2,7 +2,7 @@
 
 Data plane of the FuseOne API Gateway, built on [Pingora](https://github.com/cloudflare/pingora).
 It reads APISIX-compatible configuration (routes, services, upstreams, consumers,
-consumer groups, plugin configs, global rules, plugin metadata) from the FuseOne control plane,
+consumer groups, plugin configs, global rules, plugin metadata, plus its own platform flows) from the FuseOne control plane,
 from a JSON file, or from the APISIX Admin API, so both gateways can run side by side during the migration.
 
 > [!IMPORTANT]
@@ -182,9 +182,54 @@ first whose `vars` (lua-resty-expr) and `remote_addrs` accept the request wins; 
 others fall through. A route with an invalid condition, or with `filter_func` (Lua),
 answers 503 rather than serving everyone.
 
+Platform flows (below) add two steps: `pre` flows run right after global rules, and
+`post` flows right after the route's (and consumer's) plugins, in each phase.
+
 Rate-limit state (limit-count, limit-req, limit-conn) is keyed by the plugin's owner and
 configuration: it survives unrelated configuration changes, a service's limit is shared
 by all its routes, and expired windows and buckets are forgotten.
+
+## Platform flows
+
+Policies the platform runs on every API, which an API can neither override nor turn off:
+a deny list, a security header, a platform-wide rate limit, authentication for a whole
+domain. A fuseone-gw resource, not APISIX's: global rules come close, but they cannot
+be scoped to some APIs nor run after an API's own plugins. The console edits them under **Platform Flows**; the control plane
+stores and streams them as `platform_flows`; a snapshot file can carry them too. The
+APISIX Admin API source has none.
+
+```json
+{"platform_flows": [
+  {"id": "deny-internal", "name": "Internal paths stay internal",
+   "stage": "pre", "priority": 100, "uris": ["/internal/*", "/admin/*"],
+   "plugins": {"ip-restriction": {"whitelist": ["10.0.0.0/8"]}}},
+  {"id": "hsts", "stage": "post",
+   "plugins": {"response-rewrite": {"headers": {"set": {"Strict-Transport-Security": "max-age=31536000"}}}}}
+]}
+```
+
+| Field | Meaning |
+|---|---|
+| `stage` | `pre` (default): before the route's plugins. `post`: after them. |
+| `priority` | Higher runs first within its stage; ties by `id`. |
+| `uris`, `hosts`, `methods` | As on routes (`*` suffix, `:param` with `--uri-params`); empty means any. |
+| `vars` | lua-resty-expr conditions, as on routes. |
+| `status` | `0` turns the flow off. |
+| `plugins` | Any plugin, configured as on a route (`_meta.filter` included). |
+
+- **Order**, in each phase: global rules → `pre` flows → route (merged with the
+  consumer's plugins once known) → `post` flows. The response phases (header, body, log)
+  run in the same order.
+- **Enforced.** A flow's plugins are their own instances, with their own state (a flow's
+  `limit-count` counts across every route it covers). A route that configures, or
+  disables, a plugin of the same name changes only its own copy.
+- **Only matched traffic.** Flows run on requests that matched a route; a request that
+  matches none still gets 404 and nothing else.
+- **Authentication** in a `pre` flow identifies the consumer for every route it covers;
+  the consumer's plugins then merge over the route's as usual.
+- **Fail closed.** A flow that cannot be built (unknown plugin, invalid settings,
+  condition or stage) makes every request it applies to answer 503.
+- `$secret://` and `$env://` references resolve in flows as anywhere else.
 
 ## Plugins
 

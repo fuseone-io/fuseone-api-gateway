@@ -11,6 +11,7 @@ import (
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
@@ -83,7 +84,8 @@ func main() {
 	registry := service.NewAPISIXClientRegistry(envRepo, &cfg.APISIX, logger)
 	// Every gateway resource written to APISIX is kept in Postgres too: the
 	// configuration the control plane streams to fuseone-gw data planes.
-	registry.SetRecorder(repository.NewGatewayConfigRepository(pool))
+	gatewayConfigRepo := repository.NewGatewayConfigRepository(pool)
+	registry.SetRecorder(gatewayConfigRepo)
 
 	// Initialize services (domain)
 	secretResolver := service.NewSecretResolver(secretRepo, cryptoService)
@@ -194,6 +196,22 @@ func main() {
 	// Backup & Restore
 	backupService := service.NewBackupService(settingsRepo, registry.Fallback(), cryptoService, logger)
 	backupHandler := handler.NewBackupHandler(backupService, settingsRepo, cryptoService, auditLogger, logger)
+
+	// Platform flows: fuseone-gw only, kept in the control plane's store.
+	platformFlowHandler := handler.NewPlatformFlowHandler(gatewayConfigRepo,
+		func(ctx context.Context, env uuid.UUID) (uuid.UUID, error) {
+			if env != uuid.Nil {
+				return env, nil
+			}
+			def, err := envRepo.GetDefault(ctx)
+			if err != nil {
+				return uuid.Nil, err
+			}
+			if def == nil {
+				return uuid.Nil, fmt.Errorf("no default environment")
+			}
+			return def.ID, nil
+		}, auditLogger)
 
 	// Environment handler
 	envHandler := handler.NewEnvironmentHandler(envRepo, auditLogger, logger)
@@ -363,6 +381,16 @@ func main() {
 		registerResourceRoutes(api, "apisix/plugin-metadata", pluginMetadataHandler, "plugins")
 		registerResourceRoutes(api, "apisix/stream-routes", streamRouteHandler, "stream_routes")
 		registerResourceRoutes(api, "apisix/secrets", apisixSecretHandler, "secrets")
+
+		// Platform flows run around every route, like global rules: same permissions.
+		flows := api.Group("/platform-flows")
+		{
+			flows.GET("", middleware.RequirePermission("global_rules:read"), platformFlowHandler.List)
+			flows.GET("/:id", middleware.RequirePermission("global_rules:read"), platformFlowHandler.Get)
+			flows.POST("", middleware.RequirePermission("global_rules:write"), platformFlowHandler.Create)
+			flows.PUT("/:id", middleware.RequirePermission("global_rules:write"), platformFlowHandler.Update)
+			flows.DELETE("/:id", middleware.RequirePermission("global_rules:write"), platformFlowHandler.Delete)
+		}
 
 		// Plugins
 		api.GET("/apisix/plugins", middleware.RequirePermission("plugins:read"), pluginHandler.ListPlugins)
@@ -762,4 +790,3 @@ func registerResourceRoutes(group *gin.RouterGroup, path string, h *handler.APIS
 		g.DELETE("/:id", middleware.RequirePermission(permBase+":write"), h.Delete)
 	}
 }
-

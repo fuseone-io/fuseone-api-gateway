@@ -79,6 +79,39 @@ impl CompiledRoute {
     }
 }
 
+/// A platform flow, ready to run (see [`crate::config::PlatformFlow`]).
+pub struct CompiledFlow {
+    pub id: String,
+    /// Runs after the route's plugins instead of before.
+    pub post: bool,
+    /// Hosts, URIs and methods; `None` when the flow sets none.
+    pub router: Option<Router>,
+    pub vars: Option<crate::expr::Expr>,
+    /// By descending priority.
+    pub plugins: Vec<PluginRef>,
+    /// Set when the flow cannot be built: requests it applies to answer 503.
+    pub error: Option<String>,
+}
+
+impl CompiledFlow {
+    /// Whether the flow applies to the request.
+    pub fn applies(
+        &self,
+        req: &crate::plugins::RequestInfo,
+        ctx: &crate::plugins::PluginCtx,
+    ) -> bool {
+        if let Some(r) = &self.router {
+            if r.find(req.host, req.path, req.method).is_none() {
+                return false;
+            }
+        }
+        match &self.vars {
+            Some(e) => e.eval(&|name| crate::vars::get(name, req, ctx).map(|v| v.into_owned())),
+            None => true,
+        }
+    }
+}
+
 pub struct Compiled {
     pub revision: u64,
     pub router: Router,
@@ -87,6 +120,8 @@ pub struct Compiled {
     pub global: Vec<PluginRef>,
     /// Set when a global rule cannot be built: every request answers 503.
     pub global_error: Option<String>,
+    /// Enabled platform flows, in the order they run.
+    pub flows: Vec<CompiledFlow>,
     pub consumers: Consumers,
     /// Downstream TLS certificates by SNI.
     pub tls: CertStore,
@@ -301,19 +336,22 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     warnings.extend(global_errors.iter().cloned());
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
+    let flows = compile_flows(s, &upstreams, &mut warnings);
     let consumers = compile_consumers(s, &upstreams, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
     // and, behind an auth plugin, any consumer's.
     let limit = |plugins: &[PluginRef]| plugins.iter().filter_map(|p| p.request_body_limit()).max();
-    let global_limit = limit(&global);
+    // Platform flows may apply to any route.
+    let global_limit = limit(&global).max(flows.iter().filter_map(|f| limit(&f.plugins)).max());
+    let flow_auth = flows.iter().any(|f| f.plugins.iter().any(|p| p.is_auth()));
     let consumer_limit = consumers
         .by_name
         .values()
         .filter_map(|c| limit(&c.plugins))
         .max();
     for r in &mut routes {
-        let auth = r.plugins.iter().any(|p| p.is_auth());
+        let auth = flow_auth || r.plugins.iter().any(|p| p.is_auth());
         r.body_limit = [
             limit(&r.plugins),
             global_limit,
@@ -331,6 +369,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         routes,
         global,
         global_error,
+        flows,
         consumers,
         tls,
         warnings,
@@ -345,6 +384,69 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
 
 /// Each consumer gets its group's plugins overridden by its own (auth
 /// credentials excluded), and its credentials go to the auth indexes.
+/// The enabled platform flows, by descending priority then id.
+fn compile_flows(
+    s: &Snapshot,
+    upstreams: &plugins::Upstreams,
+    warnings: &mut Vec<String>,
+) -> Vec<CompiledFlow> {
+    let mut enabled: Vec<_> = s.platform_flows.iter().filter(|f| f.enabled()).collect();
+    enabled.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+    enabled
+        .into_iter()
+        .map(|f| {
+            let mut errors = Vec::new();
+            let post = match f.stage.as_deref() {
+                None | Some("pre") => false,
+                Some("post") => true,
+                Some(other) => {
+                    errors.push(format!("unknown stage {other:?}"));
+                    false
+                }
+            };
+            let owner = |_: &str| format!("platform_flow:{}", f.id);
+            let plugins = build_chain(&f.plugins, owner, |_| false, upstreams, &mut errors);
+            let conditional = !(f.uris.is_empty() && f.hosts.is_empty() && f.methods.is_empty());
+            let router = conditional.then(|| {
+                let uris = if f.uris.is_empty() {
+                    vec!["/*".to_string()]
+                } else {
+                    f.uris.clone()
+                };
+                Router::new(&[RouteSpec {
+                    index: 0,
+                    uris,
+                    hosts: f.hosts.clone(),
+                    methods: f.methods.clone(),
+                    priority: 0,
+                }])
+            });
+            let vars = f
+                .vars
+                .as_ref()
+                .and_then(|v| match crate::expr::Expr::compile(v) {
+                    Ok(e) => Some(e),
+                    Err(e) => {
+                        errors.push(format!("vars: {e}"));
+                        None
+                    }
+                });
+            let error = (!errors.is_empty()).then(|| errors.join("; "));
+            if let Some(e) = &error {
+                warnings.push(format!("platform flow {}: {e}", f.id));
+            }
+            CompiledFlow {
+                id: f.id.clone(),
+                post,
+                router,
+                vars,
+                plugins,
+                error,
+            }
+        })
+        .collect()
+}
+
 fn compile_consumers(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
@@ -674,5 +776,41 @@ mod tests {
             Some(30),
             "a consumer's plugins may run"
         );
+    }
+
+    #[test]
+    fn platform_flows_are_compiled_in_order_and_read_bodies() {
+        let reader = |n: u64| json!({"tag": "r", "request_body": n});
+        let c = compile(
+            &snapshot(json!({
+                "routes": [{"id": "plain", "uri": "/plain", "upstream_id": "u1"}],
+                "upstreams": [{"id": "u1", "nodes": {"a:80": 1}}],
+                "consumers": [{"username": "ann", "plugins": {
+                    "key-auth": {"key": "k"}, "test-recorder": reader(30)}}],
+                "platform_flows": [
+                    {"id": "b", "plugins": {"test-recorder": reader(10)}},
+                    {"id": "a", "stage": "post", "plugins": {}},
+                    {"id": "auth", "priority": 5, "uris": ["/x/*"], "plugins": {"key-auth": {}}},
+                    {"id": "off", "status": 0, "plugins": {"nope": {}}},
+                    {"id": "bad", "priority": -1, "stage": "middle", "plugins": {}}
+                ]
+            })),
+            1,
+        );
+        let ids: Vec<_> = c.flows.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["auth", "a", "b", "bad"]);
+        assert!(c.flows[1].post && !c.flows[2].post);
+        assert!(c.flows[0].router.is_some() && c.flows[2].router.is_none());
+        assert!(c.flows[3]
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("unknown stage"));
+        assert!(c
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("platform flow bad:")));
+        // a flow may authenticate any route: consumers' plugins may run
+        assert_eq!(route(&c, "/plain").body_limit, Some(30));
     }
 }

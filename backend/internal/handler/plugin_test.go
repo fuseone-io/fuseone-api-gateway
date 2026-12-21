@@ -9,8 +9,6 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/fuseone/api-gateway/internal/config"
-	"github.com/fuseone/api-gateway/internal/service"
-	"go.uber.org/zap"
 )
 
 func setupPluginTest(adminHandler http.HandlerFunc) (*PluginHandler, *httptest.Server) {
@@ -21,8 +19,7 @@ func setupPluginTest(adminHandler http.HandlerFunc) (*PluginHandler, *httptest.S
 		APIKey:     "test-key",
 		ControlURL: "http://localhost:9090",
 	}
-	logger := zap.NewNop()
-	client := service.NewAPISIXClient(cfg, logger)
+	client := fallbackRegistry(cfg)
 
 	handler := NewPluginHandler(client, nil)
 	return handler, adminServer
@@ -98,8 +95,7 @@ func TestReloadPlugins_ConnectionRefused(t *testing.T) {
 		APIKey:     "test-key",
 		ControlURL: "http://localhost:9090",
 	}
-	logger := zap.NewNop()
-	client := service.NewAPISIXClient(cfg, logger)
+	client := fallbackRegistry(cfg)
 	handler := NewPluginHandler(client, nil)
 
 	w := httptest.NewRecorder()
