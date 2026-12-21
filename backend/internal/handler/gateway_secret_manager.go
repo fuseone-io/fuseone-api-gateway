@@ -199,7 +199,7 @@ func (h *GatewaySecretManagerHandler) List(c *gin.Context) {
 }
 
 // Save creates or replaces secrets/<type>/<name>. Credentials left out (or
-// empty) keep their stored values.
+// empty) keep their stored values; those named in "clear" are removed.
 func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	typ, name := c.Param("type"), c.Param("name")
 	id := typ + "/" + name
@@ -214,11 +214,26 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	var req struct {
 		Desc   string         `json:"desc"`
 		Config map[string]any `json:"config"`
+		// Credentials to remove, as dotted paths (session_token).
+		Clear []string `json:"clear"`
 	}
 	if err := c.ShouldBindJSON(&req); err != nil || req.Config == nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", "expected {\"config\": {...}}"))
 		return
 	}
+	cleared := map[string]bool{}
+	for _, field := range req.Clear {
+		known := false
+		for _, path := range managerSecrets[typ] {
+			known = known || strings.Join(path, ".") == field
+		}
+		if !known {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", field+" is not a credential of "+typ))
+			return
+		}
+		cleared[field] = true
+	}
+	kept := func(path []string) bool { return !cleared[strings.Join(path, ".")] }
 	client, ok := h.client(c)
 	if !ok {
 		return
@@ -233,7 +248,7 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	// keep the stored credentials the request left out
 	if missing := func() bool {
 		for _, path := range managerSecrets[typ] {
-			if _, has := lookup(conf, path); !has {
+			if _, has := lookup(conf, path); !has && kept(path) {
 				return true
 			}
 		}
@@ -246,7 +261,7 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 		}
 		if prev, found := all[id]; found {
 			for _, path := range managerSecrets[typ] {
-				if _, has := lookup(conf, path); !has {
+				if _, has := lookup(conf, path); !has && kept(path) {
 					if v, ok := lookup(prev, path); ok {
 						set(conf, path, v)
 					}

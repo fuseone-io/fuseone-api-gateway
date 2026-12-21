@@ -137,6 +137,70 @@ describe("useSecretManagerStore", () => {
   })
 })
 
+describe("editing a manager", () => {
+  it("keeps the settings the form does not show", () => {
+    const gcp: GatewaySecretManager = {
+      id: "gcp/main",
+      type: "gcp",
+      name: "main",
+      config: { auth_config: { client_email: "sa@p", project_id: "p" }, ssl_verify: false },
+      secrets_set: ["auth_config.private_key"],
+    }
+    expect(managerRequest({ ...formFromManager(gcp), desc: "Main" })).toEqual({
+      ok: true,
+      type: "gcp",
+      name: "main",
+      body: {
+        desc: "Main",
+        config: { auth_config: { client_email: "sa@p", project_id: "p" }, ssl_verify: false },
+      },
+    })
+    const vault: GatewaySecretManager = {
+      id: "vault/prod",
+      type: "vault",
+      name: "prod",
+      config: { uri: "https://v", prefix: "kv", timeout: 5, retry: { max: 2 } },
+      secrets_set: ["token"],
+    }
+    expect(managerRequest(formFromManager(vault))).toMatchObject({
+      ok: true,
+      body: { config: { uri: "https://v", prefix: "kv", timeout: 5, retry: { max: 2 } } },
+    })
+  })
+
+  it("keeps a GCP manager that reads its key from a file", () => {
+    const gcp: GatewaySecretManager = {
+      id: "gcp/file",
+      type: "gcp",
+      name: "file",
+      config: { auth_file: "/etc/gcp.json" },
+      secrets_set: [],
+    }
+    expect(managerRequest({ ...formFromManager(gcp), desc: "x" })).toMatchObject({
+      ok: true,
+      body: { desc: "x", config: { auth_file: "/etc/gcp.json" } },
+    })
+  })
+
+  it("removes an optional credential when asked", () => {
+    const aws: GatewaySecretManager = {
+      id: "aws/prod",
+      type: "aws",
+      name: "prod",
+      config: { region: "us-east-1", access_key_id: "AKIA1" },
+      secrets_set: ["secret_access_key", "session_token"],
+    }
+    const form = { ...formFromManager(aws), clear: ["session_token"] }
+    expect(managerRequest(form)).toMatchObject({
+      ok: true,
+      body: { config: { region: "us-east-1", access_key_id: "AKIA1" }, clear: ["session_token"] },
+    })
+    // nothing to clear: no "clear"
+    const r = managerRequest(formFromManager(aws))
+    expect(r.ok && "clear" in r.body).toBe(false)
+  })
+})
+
 describe("manager types", () => {
   it("offers only the types the form can edit", async () => {
     const { MANAGER_TYPE_LABELS, MANAGER_FIELDS } = await import("@/lib/secret-managers")

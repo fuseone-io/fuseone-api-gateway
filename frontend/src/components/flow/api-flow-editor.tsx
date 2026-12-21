@@ -61,9 +61,7 @@ import { PluginConfigPanel, RICH_EDITOR_PLUGINS } from "./plugin-config-panel"
 import {
   Sheet,
   SheetContent,
-  SheetHeader,
   SheetTitle,
-  SheetDescription,
 } from "@/components/ui/sheet"
 import { PolicyTemplateSelector } from "./policy-template-selector"
 import { getPluginDef } from "@/lib/constants"
@@ -2085,7 +2083,7 @@ function FlowRouteHeader({
                   </button>
                 ))}
                 <span className="text-[10px] text-muted-foreground ml-1">
-                  {contextPath ? "Relative to context path" : <>Use <code className="font-mono bg-muted px-1 rounded">/*</code> at the end for prefix matching</>}
+                  {contextPath ? "Relative to context path" : <>Use <code className="font-mono bg-muted px-1 rounded">{"/*"}</code> at the end for prefix matching</>}
                 </span>
               </div>
             )}

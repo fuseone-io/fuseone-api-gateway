@@ -30,6 +30,8 @@ export interface GatewaySecretManager {
 export interface SaveSecretManagerRequest {
   desc: string
   config: Record<string, unknown>
+  /** Credentials to remove (dotted paths), kept otherwise when left out. */
+  clear?: string[]
 }
 
 // --- JSON Schema & Contract types (Design Studio) ---

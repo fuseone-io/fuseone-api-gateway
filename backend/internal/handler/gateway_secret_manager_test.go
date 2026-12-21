@@ -174,3 +174,40 @@ func TestGatewaySecretManagersAreValidated(t *testing.T) {
 		t.Fatalf("stored %v", admin.objs)
 	}
 }
+
+// A credential left out is kept; one listed in "clear" is removed.
+func TestAnOptionalCredentialCanBeRemoved(t *testing.T) {
+	r, admin, _ := secretManagerRouter(t)
+	w := call(r, "PUT", "/secret-managers/aws/prod",
+		`{"config":{"region":"us-east-1","access_key_id":"AKIA1","secret_access_key":"s3cret","session_token":"tok"}}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	w = call(r, "PUT", "/secret-managers/aws/prod",
+		`{"config":{"region":"us-east-1","access_key_id":"AKIA1"},"clear":["session_token"]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear: %d %s", w.Code, w.Body)
+	}
+	stored := admin.objs["aws/prod"]
+	if _, has := stored["session_token"]; has {
+		t.Fatalf("session token kept: %v", stored)
+	}
+	if stored["secret_access_key"] != "s3cret" {
+		t.Fatalf("the other credential went away: %v", stored)
+	}
+	// a required credential cannot be cleared
+	w = call(r, "PUT", "/secret-managers/aws/prod",
+		`{"config":{"region":"us-east-1","access_key_id":"AKIA1"},"clear":["secret_access_key"]}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("cleared a required credential: %d %s", w.Code, w.Body)
+	}
+	if admin.objs["aws/prod"]["secret_access_key"] != "s3cret" {
+		t.Fatal("the refused edit changed the manager")
+	}
+	// only credentials can be named
+	w = call(r, "PUT", "/secret-managers/aws/prod",
+		`{"config":{"region":"us-east-1","access_key_id":"AKIA1"},"clear":["region"]}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("clear of a setting: %d", w.Code)
+	}
+}

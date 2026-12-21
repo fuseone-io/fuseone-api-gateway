@@ -30,63 +30,8 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { api } from "@/lib/api-client"
-import { onEnvironmentChange } from "@/lib/active-environment"
+import { useSecretManagerStore } from "@/stores/secret-manager-store"
 import type { Secret, GatewaySecretManager as SecretManager } from "@/types/api"
-
-// --- Module-level cache for secrets and managers ---
-
-let secretsCache: Secret[] | null = null
-let managersCache: SecretManager[] | null = null
-let secretsFetchPromise: Promise<void> | null = null
-
-async function ensureSecretsLoaded() {
-  if (secretsCache && managersCache) return
-
-  if (secretsFetchPromise) {
-    await secretsFetchPromise
-    return
-  }
-
-  secretsFetchPromise = Promise.all([
-    secretsCache
-      ? Promise.resolve()
-      : api
-          .listSecrets()
-          .then((res) => {
-            secretsCache = res.data || []
-          })
-          .catch(() => {
-            secretsCache = []
-          }),
-    managersCache
-      ? Promise.resolve()
-      : api
-          .listSecretManagers()
-          .then((data) => {
-            managersCache = data || []
-          })
-          .catch(() => {
-            managersCache = []
-          }),
-  ]).then(() => {
-    secretsFetchPromise = null
-  })
-
-  await secretsFetchPromise
-}
-
-// The managers are the environment's: read them again in another one
-onEnvironmentChange(() => {
-  secretsCache = null
-  managersCache = null
-  secretsFetchPromise = null
-})
-
-// Invalidate cache when a new secret is created
-function invalidateSecretsCache() {
-  secretsCache = null
-  secretsFetchPromise = null
-}
 
 // --- Secret Selector Props ---
 
@@ -117,24 +62,35 @@ function parseSecretRef(value: string): { source: string; name: string; path?: s
 
 export function SecretSelector({ value, onChange, readOnly, fieldLabel }: SecretSelectorProps) {
   const [open, setOpen] = useState(false)
-  const [secrets, setSecrets] = useState<Secret[]>(secretsCache || [])
-  const [managers, setManagers] = useState<SecretManager[]>(managersCache || [])
-  const [loading, setLoading] = useState(!secretsCache)
+  const [secrets, setSecrets] = useState<Secret[]>([])
+  // the environment's managers, as the Secrets page changes them
+  const managers = useSecretManagerStore((s) => s.managers)
+  const managersLoaded = useSecretManagerStore((s) => s.loaded)
+  const fetchManagers = useSecretManagerStore((s) => s.fetchManagers)
+  const [status, setStatus] = useState<"loading" | "ready" | "failed">("loading")
   const [showCreate, setShowCreate] = useState(false)
-  const [managerPath, setManagerPath] = useState("")
+  // the path typed for each manager, by id
+  const [paths, setPaths] = useState<Record<string, string>>({})
 
   const isRef = isSecretRef(value || "")
   const parsed = isRef ? parseSecretRef(value) : null
 
-  useEffect(() => {
-    if (!open) return
-    setLoading(!secretsCache)
-    ensureSecretsLoaded().then(() => {
-      setSecrets(secretsCache || [])
-      setManagers(managersCache || [])
-      setLoading(false)
-    })
-  }, [open])
+  // read when opened: a failed read is told apart from an empty list
+  const load = useCallback(async () => {
+    setStatus("loading")
+    try {
+      const [res] = await Promise.all([api.listSecrets(), managersLoaded ? null : fetchManagers()])
+      setSecrets(res.data || [])
+      setStatus("ready")
+    } catch {
+      setStatus("failed")
+    }
+  }, [managersLoaded, fetchManagers])
+
+  const handleOpenChange = (next: boolean) => {
+    setOpen(next)
+    if (next) void load()
+  }
 
   const handleSelectLocal = (secretName: string) => {
     onChange(`$secret://local/${secretName}`)
@@ -148,21 +104,16 @@ export function SecretSelector({ value, onChange, readOnly, fieldLabel }: Secret
     }
     onChange(`$secret://${manager.type}/${manager.name}/${path.trim()}`)
     setOpen(false)
-    setManagerPath("")
+    setPaths({})
   }
 
   const handleCreated = useCallback(
     (secretName: string) => {
-      invalidateSecretsCache()
-      ensureSecretsLoaded().then(() => {
-        setSecrets(secretsCache || [])
-        setManagers(managersCache || [])
-      })
       onChange(`$secret://local/${secretName}`)
       setShowCreate(false)
       setOpen(false)
     },
-    [onChange]
+    [onChange],
   )
 
   const handleClear = () => {
@@ -172,7 +123,7 @@ export function SecretSelector({ value, onChange, readOnly, fieldLabel }: Secret
 
   return (
     <>
-      <Popover open={open} onOpenChange={setOpen}>
+      <Popover open={open} onOpenChange={handleOpenChange}>
         <PopoverTrigger asChild>
           <button
             type="button"
@@ -204,7 +155,14 @@ export function SecretSelector({ value, onChange, readOnly, fieldLabel }: Secret
             </p>
           </div>
 
-          {loading ? (
+          {status === "failed" ? (
+            <div className="flex flex-col items-center gap-2 py-6">
+              <span className="text-xs text-muted-foreground">Could not load the secrets.</span>
+              <Button size="sm" variant="outline" className="h-6 text-xs" onClick={() => void load()}>
+                Retry
+              </Button>
+            </div>
+          ) : status === "loading" ? (
             <div className="flex items-center justify-center py-6 gap-2">
               <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
               <span className="text-xs text-muted-foreground">Loading...</span>
@@ -247,20 +205,20 @@ export function SecretSelector({ value, onChange, readOnly, fieldLabel }: Secret
                   <div key={manager.id} className="mb-1">
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground px-2 py-1.5 flex items-center gap-1.5">
                       <Server className="h-3 w-3" />
-                      {manager.name}
+                      <span>{manager.name}</span>
                       <span className="text-[9px] font-normal capitalize">({manager.type})</span>
                     </p>
                     <div className="px-2 pb-1">
                       <div className="flex items-center gap-1">
                         <Input
                           placeholder="secret/path/key"
-                          value={managerPath}
-                          onChange={(e) => setManagerPath(e.target.value)}
+                          value={paths[manager.id] ?? ""}
+                          onChange={(e) => setPaths({ ...paths, [manager.id]: e.target.value })}
                           className="h-6 text-[10px] font-mono flex-1"
                           onKeyDown={(e) => {
                             if (e.key === "Enter") {
                               e.preventDefault()
-                              handleSelectManager(manager, managerPath)
+                              handleSelectManager(manager, paths[manager.id] ?? "")
                             }
                           }}
                         />
@@ -268,8 +226,8 @@ export function SecretSelector({ value, onChange, readOnly, fieldLabel }: Secret
                           size="icon"
                           variant="outline"
                           className="h-6 w-6 shrink-0"
-                          onClick={() => handleSelectManager(manager, managerPath)}
-                          disabled={!managerPath.trim()}
+                          onClick={() => handleSelectManager(manager, paths[manager.id] ?? "")}
+                          disabled={!(paths[manager.id] ?? "").trim()}
                         >
                           <Check className="h-3 w-3" />
                         </Button>

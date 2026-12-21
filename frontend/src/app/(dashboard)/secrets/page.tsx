@@ -20,6 +20,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
+import { Checkbox } from "@/components/ui/checkbox"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import {
@@ -627,6 +628,7 @@ function ManagerFormDialog({
   const t = useTranslations("secrets")
   const tc = useTranslations("common")
   const saveManager = useSecretManagerStore((s) => s.saveManager)
+  const managers = useSecretManagerStore((s) => s.managers)
   const [form, setForm] = useState<ManagerForm>(() =>
     manager ? formFromManager(manager) : emptyManagerForm(),
   )
@@ -638,6 +640,11 @@ function ManagerFormDialog({
     const r = managerRequest(form)
     if (!r.ok) {
       setInvalid(r.field)
+      return
+    }
+    // adding never replaces a manager: saving is a PUT of <type>/<name>
+    if (!isEdit && managers.some((m) => m.id === `${r.type}/${r.name}`)) {
+      setInvalid("nameInUse")
       return
     }
     setSaving(true)
@@ -694,6 +701,7 @@ function ManagerFormDialog({
                 placeholder="prod"
               />
               {error("name")}
+              {invalid === "nameInUse" && <p className="text-xs text-destructive">{t("managerExists")}</p>}
             </div>
           </div>
           <p className="-mt-2 text-xs text-muted-foreground">
@@ -715,10 +723,28 @@ function ManagerFormDialog({
               <Input
                 type={field.secret ? "password" : "text"}
                 autoComplete="off"
-                value={form.fields[field.key] ?? ""}
+                disabled={form.clear.includes(field.key)}
+                value={form.clear.includes(field.key) ? "" : (form.fields[field.key] ?? "")}
                 onChange={(e) => setForm({ ...form, fields: { ...form.fields, [field.key]: e.target.value } })}
                 placeholder={kept(field.key) ? t("keptPlaceholder") : field.placeholder}
               />
+              {!field.required && field.secret && kept(field.key) && (
+                <label className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Checkbox
+                    checked={form.clear.includes(field.key)}
+                    onCheckedChange={(on) =>
+                      setForm({
+                        ...form,
+                        fields: { ...form.fields, [field.key]: "" },
+                        clear: on
+                          ? [...form.clear, field.key]
+                          : form.clear.filter((k) => k !== field.key),
+                      })
+                    }
+                  />
+                  {t("removeCredential")}
+                </label>
+              )}
               {error(field.key)}
             </div>
           ))}
