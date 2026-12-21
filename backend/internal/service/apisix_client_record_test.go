@@ -1,0 +1,199 @@
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+
+	"github.com/fuseone/api-gateway/internal/config"
+)
+
+// fakeAdmin is a minimal APISIX Admin API: PUT/POST/PATCH store, GET reads
+// back what is stored plus a field APISIX adds (to tell the read-back value
+// from the request), DELETE removes.
+type fakeAdmin struct {
+	mu   sync.Mutex
+	objs map[string]map[string]any // "routes/1" -> value
+	next int
+}
+
+func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	path := strings.TrimPrefix(r.URL.Path, "/apisix/admin/")
+	body, _ := io.ReadAll(r.Body)
+	var in map[string]any
+	_ = json.Unmarshal(body, &in)
+	if in != nil && in["fail"] == true {
+		w.WriteHeader(400)
+		_, _ = w.Write([]byte(`{"error_msg":"invalid"}`))
+		return
+	}
+	reply := func(key string, value map[string]any) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"key": "/apisix/" + key, "value": value})
+	}
+	switch r.Method {
+	case http.MethodPost:
+		f.next++
+		id := strings.Repeat("0", 19) + string(rune('0'+f.next))
+		in["id"] = id
+		f.objs[path+"/"+id] = in
+		reply(path+"/"+id, in)
+	case http.MethodPut:
+		in["id"] = path[strings.LastIndex(path, "/")+1:]
+		f.objs[path] = in
+		reply(path, in)
+	case http.MethodPatch:
+		for k, v := range in {
+			f.objs[path][k] = v
+		}
+		reply(path, f.objs[path])
+	case http.MethodGet:
+		v, ok := f.objs[path]
+		if !ok {
+			w.WriteHeader(404)
+			_, _ = w.Write([]byte(`{"message":"Key not found"}`))
+			return
+		}
+		out := map[string]any{"update_time": 1}
+		for k, val := range v {
+			out[k] = val
+		}
+		reply(path, out)
+	case http.MethodDelete:
+		delete(f.objs, path)
+		_, _ = w.Write([]byte(`{"deleted":"1"}`))
+	}
+}
+
+type recorded struct {
+	op, kind, id string
+	env          uuid.UUID
+	value        map[string]any
+}
+
+type fakeRecorder struct {
+	mu   sync.Mutex
+	got  []recorded
+	fail bool
+}
+
+func (r *fakeRecorder) Put(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fail {
+		return 0, errors.New("db down")
+	}
+	var v map[string]any
+	_ = json.Unmarshal(value, &v)
+	r.got = append(r.got, recorded{"put", kind, id, env, v})
+	return int64(len(r.got)), nil
+}
+
+func (r *fakeRecorder) Delete(_ context.Context, env uuid.UUID, kind, id string) (int64, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.got = append(r.got, recorded{"delete", kind, id, env, nil})
+	return int64(len(r.got)), nil
+}
+
+func newRecordingClient(t *testing.T) (*APISIXClient, *fakeRecorder, uuid.UUID) {
+	t.Helper()
+	srv := httptest.NewServer(&fakeAdmin{objs: map[string]map[string]any{}})
+	t.Cleanup(srv.Close)
+	c := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	rec := &fakeRecorder{}
+	env := uuid.New()
+	c.SetRecorder(rec, func(context.Context) (uuid.UUID, bool) { return env, true })
+	return c, rec, env
+}
+
+func TestWritesAreRecordedWithTheStoredValue(t *testing.T) {
+	c, rec, env := newRecordingClient(t)
+	ctx := context.Background()
+
+	if _, err := c.CreateWithID(ctx, "routes", "r1", json.RawMessage(`{"uri":"/a"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Patch(ctx, "routes", "r1", json.RawMessage(`{"desc":"x"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Create(ctx, "upstreams", json.RawMessage(`{"type":"roundrobin"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, "routes", "r1"); err != nil {
+		t.Fatal(err)
+	}
+
+	if len(rec.got) != 4 {
+		t.Fatalf("recorded %d changes: %+v", len(rec.got), rec.got)
+	}
+	put := rec.got[0]
+	if put.op != "put" || put.kind != "routes" || put.id != "r1" || put.env != env {
+		t.Fatalf("first: %+v", put)
+	}
+	// The value read back from APISIX, not the request.
+	if put.value["update_time"] == nil || put.value["uri"] != "/a" {
+		t.Fatalf("first value: %v", put.value)
+	}
+	if v := rec.got[1].value; v["uri"] != "/a" || v["desc"] != "x" {
+		t.Fatalf("patch should record the merged value: %v", v)
+	}
+	if up := rec.got[2]; up.kind != "upstreams" || up.id != "00000000000000000001" {
+		t.Fatalf("POST should record the id APISIX gave: %+v", up)
+	}
+	if del := rec.got[3]; del.op != "delete" || del.kind != "routes" || del.id != "r1" {
+		t.Fatalf("delete: %+v", del)
+	}
+}
+
+func TestOnlyGatewayKindsAreRecorded(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	ctx := context.Background()
+	for _, resource := range []string{"stream_routes", "secrets/vault", "consumers/ann/credentials"} {
+		if _, err := c.CreateWithID(ctx, resource, "x", json.RawMessage(`{}`)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(rec.got) != 0 {
+		t.Fatalf("recorded %+v", rec.got)
+	}
+}
+
+func TestFailedWritesAreNotRecorded(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	if _, err := c.CreateWithID(context.Background(), "routes", "r1", json.RawMessage(`{"fail":true}`)); err == nil {
+		t.Fatal("expected the APISIX error")
+	}
+	if len(rec.got) != 0 {
+		t.Fatalf("recorded %+v", rec.got)
+	}
+}
+
+func TestARecordingFailureDoesNotFailTheWrite(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	rec.fail = true
+	if _, err := c.CreateWithID(context.Background(), "routes", "r1", json.RawMessage(`{}`)); err != nil {
+		t.Fatalf("write failed because recording did: %v", err)
+	}
+}
+
+func TestWithoutAnEnvironmentNothingIsRecorded(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	c.SetRecorder(rec, func(context.Context) (uuid.UUID, bool) { return uuid.Nil, false })
+	if _, err := c.CreateWithID(context.Background(), "routes", "r1", json.RawMessage(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.got) != 0 {
+		t.Fatalf("recorded %+v", rec.got)
+	}
+}

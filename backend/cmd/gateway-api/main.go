@@ -81,6 +81,9 @@ func main() {
 	authService := service.NewAuthService(userRepo, &cfg.Auth)
 	cryptoService := service.NewCryptoService(cfg.Secrets.EncryptionKey)
 	registry := service.NewAPISIXClientRegistry(envRepo, &cfg.APISIX, logger)
+	// Every gateway resource written to APISIX is kept in Postgres too: the
+	// configuration the control plane streams to fuseone-gw data planes.
+	registry.SetRecorder(repository.NewGatewayConfigRepository(pool))
 
 	// Initialize services (domain)
 	secretResolver := service.NewSecretResolver(secretRepo, cryptoService)

@@ -1,0 +1,207 @@
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"slices"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ConfigKinds are the gateway resources kept in Postgres and streamed to the
+// data planes, named as the APISIX Admin API names them.
+var ConfigKinds = []string{
+	"routes", "services", "upstreams", "consumers", "plugin_configs",
+	"global_rules", "consumer_groups", "ssls", "plugin_metadata",
+}
+
+// ConfigChannel is the LISTEN/NOTIFY channel announcing a changed
+// environment (payload: its id).
+const ConfigChannel = "gateway_config"
+
+// ConfigSnapshot is an environment's whole gateway configuration at a
+// revision: a JSON object with one list per kind.
+type ConfigSnapshot struct {
+	Revision int64
+	JSON     json.RawMessage
+}
+
+// GatewayConfigRepository keeps the gateway configuration of each
+// environment, versioned by a per-environment revision.
+type GatewayConfigRepository struct {
+	pool *pgxpool.Pool
+}
+
+func NewGatewayConfigRepository(pool *pgxpool.Pool) *GatewayConfigRepository {
+	return &GatewayConfigRepository{pool: pool}
+}
+
+func checkKind(kind string) error {
+	if !slices.Contains(ConfigKinds, kind) {
+		return fmt.Errorf("unknown gateway resource kind %q", kind)
+	}
+	return nil
+}
+
+// change runs fn in a transaction holding the environment's revision row,
+// with the revision a change would get. fn reports whether it changed
+// anything: if so the revision is bumped and announced, otherwise the
+// transaction is rolled back. Returns the environment's revision.
+func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
+	fn func(tx pgx.Tx, next int64) (bool, error)) (int64, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+
+	if _, err := tx.Exec(ctx, `INSERT INTO gateway_config_revisions (environment_id)
+		VALUES ($1) ON CONFLICT DO NOTHING`, env); err != nil {
+		return 0, err
+	}
+	var current int64
+	if err := tx.QueryRow(ctx, `SELECT revision FROM gateway_config_revisions
+		WHERE environment_id = $1 FOR UPDATE`, env).Scan(&current); err != nil {
+		return 0, err
+	}
+	changed, err := fn(tx, current+1)
+	if err != nil {
+		return 0, err
+	}
+	if !changed {
+		return current, nil
+	}
+	if _, err := tx.Exec(ctx, `UPDATE gateway_config_revisions SET revision = $2, updated_at = NOW()
+		WHERE environment_id = $1`, env, current+1); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, ConfigChannel, env.String()); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return 0, err
+	}
+	return current + 1, nil
+}
+
+const upsertResource = `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+	VALUES ($1, $2, $3, $4, $5)
+	ON CONFLICT (environment_id, kind, resource_id) DO UPDATE
+	SET value = EXCLUDED.value, revision = EXCLUDED.revision, updated_at = NOW()
+	WHERE gateway_resources.value IS DISTINCT FROM EXCLUDED.value`
+
+// Put stores a resource; the revision moves only if its value changed.
+func (r *GatewayConfigRepository) Put(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
+	if err := checkKind(kind); err != nil {
+		return 0, err
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)
+		return tag.RowsAffected() > 0, err
+	})
+}
+
+// Delete removes a resource; the revision moves only if it existed.
+func (r *GatewayConfigRepository) Delete(ctx context.Context, env uuid.UUID, kind, id string) (int64, error) {
+	if err := checkKind(kind); err != nil {
+		return 0, err
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, _ int64) (bool, error) {
+		tag, err := tx.Exec(ctx, `DELETE FROM gateway_resources
+			WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, kind, id)
+		return tag.RowsAffected() > 0, err
+	})
+}
+
+// ReplaceAll makes the environment's configuration exactly `all` (kind ->
+// id -> value), in one revision; nothing moves if it already was.
+func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error) {
+	for kind := range all {
+		if err := checkKind(kind); err != nil {
+			return 0, err
+		}
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		changed := false
+		for kind, byID := range all {
+			for id, value := range byID {
+				tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)
+				if err != nil {
+					return false, err
+				}
+				changed = changed || tag.RowsAffected() > 0
+			}
+		}
+		rows, err := tx.Query(ctx, `SELECT kind, resource_id FROM gateway_resources
+			WHERE environment_id = $1`, env)
+		if err != nil {
+			return false, err
+		}
+		type key struct{ kind, id string }
+		var gone []key
+		for rows.Next() {
+			var k key
+			if err := rows.Scan(&k.kind, &k.id); err != nil {
+				rows.Close()
+				return false, err
+			}
+			if _, keep := all[k.kind][k.id]; !keep {
+				gone = append(gone, k)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return false, err
+		}
+		for _, k := range gone {
+			if _, err := tx.Exec(ctx, `DELETE FROM gateway_resources
+				WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, k.kind, k.id); err != nil {
+				return false, err
+			}
+		}
+		return changed || len(gone) > 0, nil
+	})
+}
+
+// Snapshot reads the environment's whole configuration and its revision,
+// consistently.
+func (r *GatewayConfigRepository) Snapshot(ctx context.Context, env uuid.UUID) (ConfigSnapshot, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return ConfigSnapshot{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only
+
+	var snap ConfigSnapshot
+	err = tx.QueryRow(ctx, `SELECT revision FROM gateway_config_revisions WHERE environment_id = $1`, env).
+		Scan(&snap.Revision)
+	if err != nil && err != pgx.ErrNoRows {
+		return ConfigSnapshot{}, err
+	}
+	out := make(map[string][]json.RawMessage, len(ConfigKinds))
+	for _, kind := range ConfigKinds {
+		out[kind] = []json.RawMessage{}
+	}
+	rows, err := tx.Query(ctx, `SELECT kind, value FROM gateway_resources
+		WHERE environment_id = $1 ORDER BY kind, resource_id`, env)
+	if err != nil {
+		return ConfigSnapshot{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind string
+		var value json.RawMessage
+		if err := rows.Scan(&kind, &value); err != nil {
+			return ConfigSnapshot{}, err
+		}
+		out[kind] = append(out[kind], value)
+	}
+	if err := rows.Err(); err != nil {
+		return ConfigSnapshot{}, err
+	}
+	snap.JSON, err = json.Marshal(out)
+	return snap, err
+}
