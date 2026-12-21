@@ -14,15 +14,22 @@ export interface Secret {
   updated_at: string
 }
 
-export interface SecretManager {
+/** A secret manager of the gateway (its `secrets` resource): resolves
+ * `$secret://<type>/<name>/...` references in policies and certificates.
+ * Credentials are write-only: `secrets_set` names the ones stored. */
+export interface GatewaySecretManager {
+  /** `<type>/<name>` */
   id: string
+  type: "vault" | "aws" | "gcp"
   name: string
-  type: "vault" | "aws" | "gcp" | "env"
+  desc?: string
   config: Record<string, unknown>
-  is_active: boolean
-  created_by?: string
-  created_at: string
-  updated_at: string
+  secrets_set: string[]
+}
+
+export interface SaveSecretManagerRequest {
+  desc: string
+  config: Record<string, unknown>
 }
 
 // --- JSON Schema & Contract types (Design Studio) ---

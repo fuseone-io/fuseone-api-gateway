@@ -21,7 +21,6 @@ import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import {
   Table,
@@ -66,7 +65,17 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { api } from "@/lib/api-client"
-import type { Secret, SecretManager } from "@/types/api"
+import type { Secret, GatewaySecretManager } from "@/types/api"
+import { useSecretManagerStore } from "@/stores/secret-manager-store"
+import {
+  MANAGER_FIELDS,
+  emptyManagerForm,
+  formFromManager,
+  managerRequest,
+  referenceExample,
+  type ManagerForm,
+  type ManagerType,
+} from "@/lib/secret-managers"
 
 // --- Secret Manager type labels ---
 
@@ -487,68 +496,44 @@ function SecretFormDialog({
 }
 
 // ============================================================================
-// Secret Managers Tab
+// Secret Managers Tab: the gateway's secret managers
 // ============================================================================
 
 function SecretManagersTab() {
   const t = useTranslations("secrets")
   const tc = useTranslations("common")
-  const [managers, setManagers] = useState<SecretManager[]>([])
-  const [loading, setLoading] = useState(true)
-  const [showCreate, setShowCreate] = useState(false)
-  const [deleteId, setDeleteId] = useState<string | null>(null)
-
-  const fetchManagers = () => {
-    setLoading(true)
-    api
-      .listSecretManagers()
-      .then((data) => setManagers(data || []))
-      .catch((err) => toast.error(err.message))
-      .finally(() => setLoading(false))
-  }
+  const { managers, loading, fetchManagers, deleteManager } = useSecretManagerStore()
+  // Local UI state: the open dialog and the pending removal.
+  const [editing, setEditing] = useState<GatewaySecretManager | "new" | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<GatewaySecretManager | null>(null)
 
   useEffect(() => {
-    fetchManagers()
-  }, [])
-
-  const handleToggle = async (manager: SecretManager) => {
-    try {
-      await api.updateSecretManager(manager.id, { is_active: !manager.is_active })
-      toast.success(manager.is_active ? t("managerDisabled") : t("managerEnabled"))
-      fetchManagers()
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("updateFailed"))
-    }
-  }
+    fetchManagers().catch((err) => toast.error(err.message))
+  }, [fetchManagers])
 
   const handleDelete = async () => {
-    if (!deleteId) return
+    if (!deleteTarget) return
     try {
-      await api.deleteSecretManager(deleteId)
+      await deleteManager(deleteTarget.type, deleteTarget.name)
       toast.success(t("managerRemoved"))
-      fetchManagers()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("deleteFailed"))
     } finally {
-      setDeleteId(null)
+      setDeleteTarget(null)
     }
   }
 
   return (
     <div className="space-y-4">
-      {/* Toolbar */}
-      <div className="flex items-center justify-between">
-        <p className="text-sm text-muted-foreground">
-          {t("externalManagersInfo")}
-        </p>
-        <Button onClick={() => setShowCreate(true)}>
+      <div className="flex items-center justify-between gap-4">
+        <p className="text-sm text-muted-foreground">{t("externalManagersInfo")}</p>
+        <Button onClick={() => setEditing("new")}>
           <Plus className="h-4 w-4 mr-2" />
           {t("addManager")}
         </Button>
       </div>
 
-      {/* List */}
-      {loading ? (
+      {loading && managers.length === 0 ? (
         <div className="space-y-3">
           {Array.from({ length: 3 }).map((_, i) => (
             <Skeleton key={i} className="h-20 w-full" />
@@ -557,81 +542,78 @@ function SecretManagersTab() {
       ) : managers.length === 0 ? (
         <div className="flex flex-col items-center justify-center py-16 gap-3">
           <CloudCog className="h-12 w-12 text-muted-foreground/20" />
-          <p className="text-sm text-muted-foreground">
-            {t("noManagersConfigured")}
-          </p>
+          <p className="text-sm text-muted-foreground">{t("noManagersConfigured")}</p>
         </div>
       ) : (
         <div className="space-y-3">
-          {managers.map((manager) => {
-            const typeInfo = MANAGER_TYPE_LABELS[manager.type] || {
-              label: manager.type,
-              description: "",
-            }
-            return (
-              <div
-                key={manager.id}
-                className="flex items-center gap-4 rounded-lg border p-4"
-              >
-                <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10 shrink-0">
-                  <Server className="h-5 w-5 text-primary" />
-                </div>
-                <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-2">
-                    <h4 className="text-sm font-semibold">{manager.name}</h4>
-                    <Badge variant="outline" className="text-[10px] uppercase">
-                      {typeInfo.label}
-                    </Badge>
-                  </div>
-                  <p className="text-xs text-muted-foreground mt-0.5">
-                    Reference: <code className="rounded bg-muted px-1 font-mono">$secret://{manager.type}/{manager.name}/...</code>
-                  </p>
-                </div>
-                <Switch
-                  checked={manager.is_active}
-                  onCheckedChange={() => handleToggle(manager)}
-                />
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button variant="ghost" size="icon" className="h-8 w-8">
-                      <MoreHorizontal className="h-4 w-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end">
-                    <DropdownMenuItem
-                      className="text-destructive"
-                      onClick={() => setDeleteId(manager.id)}
-                    >
-                      <Trash2 className="h-4 w-4 mr-2" />
-                      {t("remove")}
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
+          {managers.map((manager) => (
+            <div key={manager.id} className="flex items-center gap-4 rounded-lg border p-4">
+              <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-primary/10 shrink-0">
+                <Server className="h-5 w-5 text-primary" />
               </div>
-            )
-          })}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <h4 className="text-sm font-semibold">{manager.name}</h4>
+                  <Badge variant="outline" className="text-[10px] uppercase">
+                    {MANAGER_TYPE_LABELS[manager.type]?.label ?? manager.type}
+                  </Badge>
+                  {manager.desc && (
+                    <span className="truncate text-xs text-muted-foreground">{manager.desc}</span>
+                  )}
+                </div>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {t("reference")}:{" "}
+                  <code className="rounded bg-muted px-1 font-mono">
+                    {referenceExample(manager.type, manager.name)}
+                  </code>
+                </p>
+              </div>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="ghost" size="icon" className="h-8 w-8">
+                    <MoreHorizontal className="h-4 w-4" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  <DropdownMenuItem onClick={() => setEditing(manager)}>
+                    <Pencil className="h-4 w-4 mr-2" />
+                    {tc("edit")}
+                  </DropdownMenuItem>
+                  <DropdownMenuItem className="text-destructive" onClick={() => setDeleteTarget(manager)}>
+                    <Trash2 className="h-4 w-4 mr-2" />
+                    {t("remove")}
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
+          ))}
         </div>
       )}
 
-      {/* Create dialog */}
-      <ManagerFormDialog
-        open={showCreate}
-        onClose={() => setShowCreate(false)}
-        onSaved={fetchManagers}
-      />
+      <div className="rounded-lg border bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
+        {t("envInfo")}
+      </div>
 
-      {/* Delete confirmation */}
-      <AlertDialog open={!!deleteId} onOpenChange={(open) => !open && setDeleteId(null)}>
+      {editing && (
+        <ManagerFormDialog
+          key={editing === "new" ? "new" : editing.id}
+          manager={editing === "new" ? null : editing}
+          onClose={() => setEditing(null)}
+        />
+      )}
+
+      <AlertDialog open={!!deleteTarget} onOpenChange={(open) => !open && setDeleteTarget(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{t("removeManager")}</AlertDialogTitle>
-            <AlertDialogDescription>
-              {t("removeManagerConfirm")}
-            </AlertDialogDescription>
+            <AlertDialogDescription>{t("removeManagerConfirm")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{tc("cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete} className="bg-destructive text-destructive-foreground hover:bg-destructive/90">
+            <AlertDialogAction
+              onClick={handleDelete}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
               {t("remove")}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -641,75 +623,35 @@ function SecretManagersTab() {
   )
 }
 
-// --- Manager create dialog ---
-
-interface ConfigField {
-  key: string
-  label: string
-  placeholder: string
-  secret?: boolean
-  multiline?: boolean
-}
-
-const VAULT_CONFIG_FIELDS: ConfigField[] = [
-  { key: "uri", label: "Vault URI", placeholder: "https://vault.example.com" },
-  { key: "token", label: "Token", placeholder: "hvs.xxxxx", secret: true },
-  { key: "prefix", label: "Secret Path Prefix", placeholder: "kv/data/apisix" },
-]
-
-const AWS_CONFIG_FIELDS: ConfigField[] = [
-  { key: "region", label: "AWS Region", placeholder: "us-east-1" },
-  { key: "access_key_id", label: "Access Key ID", placeholder: "AKIA..." },
-  { key: "secret_access_key", label: "Secret Access Key", placeholder: "wJal...", secret: true },
-]
-
-const GCP_CONFIG_FIELDS: ConfigField[] = [
-  { key: "project_id", label: "GCP Project ID", placeholder: "my-project-123" },
-  { key: "credentials_json", label: "Service Account JSON", placeholder: '{"type":"service_account"...}', multiline: true },
-]
-
-const ENV_CONFIG_FIELDS: ConfigField[] = []
-
-const CONFIG_FIELDS: Record<string, ConfigField[]> = {
-  vault: VAULT_CONFIG_FIELDS,
-  aws: AWS_CONFIG_FIELDS,
-  gcp: GCP_CONFIG_FIELDS,
-  env: ENV_CONFIG_FIELDS,
-}
+// --- Manager create / edit dialog ---
 
 function ManagerFormDialog({
-  open,
+  manager,
   onClose,
-  onSaved,
 }: {
-  open: boolean
+  manager: GatewaySecretManager | null
   onClose: () => void
-  onSaved: () => void
 }) {
   const t = useTranslations("secrets")
   const tc = useTranslations("common")
-  const [name, setName] = useState("")
-  const [type, setType] = useState<string>("vault")
-  const [config, setConfig] = useState<Record<string, string>>({})
+  const saveManager = useSecretManagerStore((s) => s.saveManager)
+  const [form, setForm] = useState<ManagerForm>(() =>
+    manager ? formFromManager(manager) : emptyManagerForm(),
+  )
+  const [invalid, setInvalid] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
-
-  const fields = CONFIG_FIELDS[type] || []
+  const isEdit = !!manager
 
   const handleSubmit = async () => {
-    if (!name.trim()) {
-      toast.error(t("nameRequired"))
+    const r = managerRequest(form)
+    if (!r.ok) {
+      setInvalid(r.field)
       return
     }
-
     setSaving(true)
     try {
-      await api.createSecretManager({
-        name: name.trim(),
-        type,
-        config,
-      })
-      toast.success(t("managerAdded"))
-      onSaved()
+      await saveManager(r.type, r.name, r.body)
+      toast.success(t("managerSaved"))
       onClose()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("saveFailed"))
@@ -718,72 +660,89 @@ function ManagerFormDialog({
     }
   }
 
+  const error = (field: string) =>
+    invalid === field ? <p className="text-xs text-destructive">{t("invalidField")}</p> : null
+  const kept = (key: string) => form.editing?.secretsSet.includes(key)
+
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
+    <Dialog open onOpenChange={(v) => !v && onClose()}>
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
-          <DialogTitle>{t("addManager")}</DialogTitle>
-          <DialogDescription>
-            {t("addManagerDesc")}
-          </DialogDescription>
+          <DialogTitle>{isEdit ? t("editManager") : t("addManager")}</DialogTitle>
+          <DialogDescription>{t("addManagerDesc")}</DialogDescription>
         </DialogHeader>
 
         <div className="space-y-4 py-2">
-          <div className="space-y-2">
-            <Label>{tc("name")}</Label>
-            <Input
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              placeholder="production-vault"
-            />
+          <div className="grid gap-4 sm:grid-cols-2">
+            <div className="space-y-2">
+              <Label>{tc("type")}</Label>
+              <Select
+                value={form.type}
+                disabled={isEdit}
+                onValueChange={(v) => setForm({ ...form, type: v as ManagerType, fields: {} })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {Object.entries(MANAGER_TYPE_LABELS).map(([key, info]) => (
+                    <SelectItem key={key} value={key}>
+                      {info.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-2">
+              <Label>{t("managerName")}</Label>
+              <Input
+                value={form.name}
+                disabled={isEdit}
+                onChange={(e) => setForm({ ...form, name: e.target.value })}
+                placeholder="prod"
+              />
+              {error("name")}
+            </div>
           </div>
+          <p className="-mt-2 text-xs text-muted-foreground">
+            {t("reference")}:{" "}
+            <code className="font-mono">{referenceExample(form.type, form.name || "<name>")}</code>
+          </p>
 
           <div className="space-y-2">
-            <Label>{tc("type")}</Label>
-            <Select value={type} onValueChange={(v) => { setType(v); setConfig({}) }}>
-              <SelectTrigger>
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {Object.entries(MANAGER_TYPE_LABELS).map(([key, info]) => (
-                  <SelectItem key={key} value={key}>
-                    {info.label}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
-            <p className="text-xs text-muted-foreground">
-              {MANAGER_TYPE_LABELS[type]?.description}
-            </p>
+            <Label>{t("descriptionLabel")}</Label>
+            <Input value={form.desc} onChange={(e) => setForm({ ...form, desc: e.target.value })} />
           </div>
 
-          {fields.map((field) => (
+          {MANAGER_FIELDS[form.type].map((field) => (
             <div key={field.key} className="space-y-2">
-              <Label>{field.label}</Label>
-              {field.multiline ? (
-                <Textarea
-                  value={config[field.key] || ""}
-                  onChange={(e) => setConfig({ ...config, [field.key]: e.target.value })}
-                  placeholder={field.placeholder}
-                  rows={4}
-                  className="font-mono text-xs"
-                />
-              ) : (
-                <Input
-                  type={field.secret ? "password" : "text"}
-                  value={config[field.key] || ""}
-                  onChange={(e) => setConfig({ ...config, [field.key]: e.target.value })}
-                  placeholder={field.placeholder}
-                />
-              )}
+              <Label>
+                {t(`field.${field.key}`)}
+                {!field.required && <span className="text-muted-foreground"> ({t("optional")})</span>}
+              </Label>
+              <Input
+                type={field.secret ? "password" : "text"}
+                autoComplete="off"
+                value={form.fields[field.key] ?? ""}
+                onChange={(e) => setForm({ ...form, fields: { ...form.fields, [field.key]: e.target.value } })}
+                placeholder={kept(field.key) ? t("keptPlaceholder") : field.placeholder}
+              />
+              {error(field.key)}
             </div>
           ))}
 
-          {type === "env" && (
-            <div className="rounded-lg border bg-muted/30 px-4 py-3 text-sm text-muted-foreground">
-              <p>
-                {t("envInfo")}
-              </p>
+          {form.type === "gcp" && (
+            <div className="space-y-2">
+              <Label>{t("field.serviceAccount")}</Label>
+              <Textarea
+                value={form.serviceAccount}
+                onChange={(e) => setForm({ ...form, serviceAccount: e.target.value })}
+                placeholder={form.editing?.authConfig ? t("keptPlaceholder") : '{"type": "service_account", ...}'}
+                rows={5}
+                className="font-mono text-xs"
+              />
+              <p className="text-xs text-muted-foreground">{t("serviceAccountHint")}</p>
+              {error("serviceAccount")}
             </div>
           )}
         </div>
@@ -794,7 +753,7 @@ function ManagerFormDialog({
           </Button>
           <Button onClick={handleSubmit} disabled={saving}>
             {saving && <Loader2 className="h-4 w-4 mr-2 animate-spin" />}
-            {t("addManager")}
+            {tc("save")}
           </Button>
         </DialogFooter>
       </DialogContent>
