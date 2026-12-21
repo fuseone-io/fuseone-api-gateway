@@ -132,6 +132,9 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		return nil, fmt.Errorf("not found")
 	}
 
+	// One environment for the gateway and the deployment record: without
+	// one named, the default.
+	envID = s.registry.Environment(ctx, envID)
 	client, err := s.getClient(ctx, envID)
 	if err != nil {
 		return nil, fmt.Errorf("resolving APISIX client: %w", err)
@@ -405,22 +408,25 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		}
 	}
 
-	// Update definition in DB with APISIX IDs
+	// The gateway has the new configuration. Remember what it created
+	// first: should recording the deployment fail, deploying again updates
+	// the same service and routes. It is synced only once recorded.
 	updatedDef := updateDefinitionWithRouteIDs(existing.Definition, serviceID, flowMappings)
-	if err := s.repo.Update(ctx, id, existing.Name, existing.Description, updatedDef, "synced"); err != nil {
+	if err := s.repo.Update(ctx, id, existing.Name, existing.Description, updatedDef, "out_of_sync"); err != nil {
+		return nil, fmt.Errorf("updating definition after deploy: %w", err)
+	}
+	if err := s.repo.SetGatewayIDs(ctx, id, serviceID, allNewRouteIDs); err != nil {
 		return nil, fmt.Errorf("updating definition after deploy: %w", err)
 	}
 
-	// Mark as deployed
-	if err := s.repo.SetDeployed(ctx, id, serviceID, allNewRouteIDs); err != nil {
-		return nil, fmt.Errorf("setting deployed status: %w", err)
+	if s.deployRepo != nil && envID != uuid.Nil {
+		if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
+			return nil, fmt.Errorf("recording deployment: %w", err)
+		}
 	}
 
-	// Record deployment in api_deployments table
-	if s.deployRepo != nil {
-		if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
-			s.logger.Warn("failed to record deployment", zap.Error(err))
-		}
+	if err := s.repo.SetDeployed(ctx, id, serviceID, allNewRouteIDs); err != nil {
+		return nil, fmt.Errorf("setting deployed status: %w", err)
 	}
 
 	// Auto-transition lifecycle: draft -> active on deploy
