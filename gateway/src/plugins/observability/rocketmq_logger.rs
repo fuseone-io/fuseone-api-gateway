@@ -57,7 +57,8 @@ fn decode_frame(frame: &[u8]) -> Result<(Value, Vec<u8>), String> {
     let raw = frame.get(4..4 + len).ok_or("short header")?;
     let body = frame[4 + len..].to_vec();
     if frame[0] == 0 {
-        let header = serde_json::from_slice(raw).map_err(|e| format!("bad response header: {e}"))?;
+        let header =
+            serde_json::from_slice(raw).map_err(|e| format!("bad response header: {e}"))?;
         return Ok((header, body));
     }
     // ROCKETMQ: code(2) language(1) version(2) opaque(4) flag(4) remark(4+n) ext(4+n)
@@ -66,7 +67,10 @@ fn decode_frame(frame: &[u8]) -> Result<(Value, Vec<u8>), String> {
             .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
             .ok_or_else(|| "short header".to_string())
     };
-    let code = raw.get(0..2).map(|b| i16::from_be_bytes([b[0], b[1]])).ok_or("short header")?;
+    let code = raw
+        .get(0..2)
+        .map(|b| i16::from_be_bytes([b[0], b[1]]))
+        .ok_or("short header")?;
     let opaque = int(5)?;
     let flag = int(9)?;
     let remark_len = int(13)? as usize;
@@ -76,11 +80,19 @@ fn decode_frame(frame: &[u8]) -> Result<(Value, Vec<u8>), String> {
     let end = at + ext_len;
     let mut ext = Map::new();
     while at < end {
-        let kl = raw.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]])).ok_or("short header")? as usize;
+        let kl = raw
+            .get(at..at + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]))
+            .ok_or("short header")? as usize;
         let k = raw.get(at + 2..at + 2 + kl).ok_or("short header")?;
         let vl = int(at + 2 + kl)? as usize;
-        let v = raw.get(at + 6 + kl..at + 6 + kl + vl).ok_or("short header")?;
-        ext.insert(String::from_utf8_lossy(k).into(), String::from_utf8_lossy(v).into());
+        let v = raw
+            .get(at + 6 + kl..at + 6 + kl + vl)
+            .ok_or("short header")?;
+        ext.insert(
+            String::from_utf8_lossy(k).into(),
+            String::from_utf8_lossy(v).into(),
+        );
         at += 6 + kl + vl;
     }
     Ok((
@@ -147,7 +159,10 @@ struct Queue {
 /// lua-resty-rocketmq's topicRouteData2TopicPublishInfo: the write queues
 /// of brokers with a master, brokers by descending name.
 fn write_queues(route: &Value) -> Vec<Queue> {
-    let mut qds: Vec<&Value> = route["queueDatas"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let mut qds: Vec<&Value> = route["queueDatas"]
+        .as_array()
+        .map(|a| a.iter().collect())
+        .unwrap_or_default();
     qds.sort_by(|a, b| b["brokerName"].as_str().cmp(&a["brokerName"].as_str()));
     let mut out = Vec::new();
     for qd in qds {
@@ -175,13 +190,19 @@ fn write_queues(route: &Value) -> Vec<Queue> {
 
 /// Message properties: name \x01 value \x02, one after the other.
 fn properties(props: &[(&str, &str)]) -> String {
-    props.iter().map(|(k, v)| format!("{k}\u{1}{v}\u{2}")).collect()
+    props
+        .iter()
+        .map(|(k, v)| format!("{k}\u{1}{v}\u{2}"))
+        .collect()
 }
 
 /// The ACL signature of a request: HMAC-SHA1 over the header fields' values
 /// in key order (Signature aside), then the body, in base64.
 fn signature(secret: &str, ext: &Map<String, Value>, body: &[u8]) -> String {
-    let mut keys: Vec<&String> = ext.keys().filter(|k| *k != "Signature" && *k != "_UNIQUE_KEY_QUERY").collect();
+    let mut keys: Vec<&String> = ext
+        .keys()
+        .filter(|k| *k != "Signature" && *k != "_UNIQUE_KEY_QUERY")
+        .collect();
     keys.sort();
     let mut data = Vec::new();
     for k in keys {
@@ -261,7 +282,13 @@ impl RocketSink {
     }
 
     /// One request and its response (the frame answering our opaque).
-    async fn request(&self, addr: &str, code: i64, mut ext: Map<String, Value>, body: &[u8]) -> Result<(Value, Vec<u8>), String> {
+    async fn request(
+        &self,
+        addr: &str,
+        code: i64,
+        mut ext: Map<String, Value>,
+        body: &[u8],
+    ) -> Result<(Value, Vec<u8>), String> {
         if let Some((ak, sk)) = &self.acl {
             ext.insert("AccessKey".into(), Value::from(ak.as_str()));
             let sig = signature(sk, &ext, body);
@@ -271,7 +298,9 @@ impl RocketSink {
         let header = json!({"code": code, "language": "OTHER", "flag": 0, "opaque": opaque,
             "serializeTypeCurrentRPC": "JSON", "version": 373, "extFields": ext, "remark": ""});
         let mut s = self.connect(addr).await?;
-        s.write_all(&encode_frame(&header, body)).await.map_err(|e| e.to_string())?;
+        s.write_all(&encode_frame(&header, body))
+            .await
+            .map_err(|e| e.to_string())?;
         loop {
             let len = s.read_u32().await.map_err(|e| e.to_string())? as usize;
             if len > 64 << 20 {
@@ -297,7 +326,9 @@ impl RocketSink {
         let i = self.next_nameserver.fetch_add(1, Ordering::Relaxed) % self.nameservers.len();
         let mut ext = Map::new();
         ext.insert("topic".into(), Value::from(self.topic.as_str()));
-        let (h, body) = self.request(&self.nameservers[i], GET_ROUTEINFO_BY_TOPIC, ext, b"").await?;
+        let (h, body) = self
+            .request(&self.nameservers[i], GET_ROUTEINFO_BY_TOPIC, ext, b"")
+            .await?;
         if h["code"].as_i64() != Some(SUCCESS) {
             return Err(format!(
                 "getTopicRouteInfoFromNameserver return {}, {}",
@@ -305,8 +336,9 @@ impl RocketSink {
                 h["remark"].as_str().unwrap_or_default()
             ));
         }
-        let data: Value = serde_json::from_str(&quote_integer_keys(&String::from_utf8_lossy(&body)))
-            .map_err(|e| format!("bad route: {e}"))?;
+        let data: Value =
+            serde_json::from_str(&quote_integer_keys(&String::from_utf8_lossy(&body)))
+                .map_err(|e| format!("bad route: {e}"))?;
         let queues = write_queues(&data);
         if queues.is_empty() {
             return Err("writable queue num is zero".into());
@@ -352,7 +384,9 @@ impl RocketSink {
         ] {
             ext.insert(k.into(), Value::from(v));
         }
-        let (h, _) = self.request(&q.addr, SEND_MESSAGE_V2, ext, message.as_bytes()).await?;
+        let (h, _) = self
+            .request(&q.addr, SEND_MESSAGE_V2, ext, message.as_bytes())
+            .await?;
         if h["code"].as_i64() != Some(SUCCESS) {
             // the route may be stale
             *self.route.lock().await = None;
@@ -405,7 +439,10 @@ impl RocketmqLogger {
         let secret_key = text("secret_key")?.unwrap_or_default();
         let timeout = match conf.get("timeout") {
             None | Some(Value::Null) => 3,
-            Some(v) => v.as_i64().filter(|n| *n >= 1).ok_or_else(|| bad("timeout must be at least 1"))?,
+            Some(v) => v
+                .as_i64()
+                .filter(|n| *n >= 1)
+                .ok_or_else(|| bad("timeout must be at least 1"))?,
         };
         let tls = match conf.get("use_tls") {
             None | Some(Value::Null) => false,
@@ -455,7 +492,10 @@ mod tests {
         let len = u32::from_be_bytes(frame[..4].try_into().unwrap()) as usize;
         assert_eq!(len, frame.len() - 4);
         let (h, b) = decode_frame(&frame[4..]).unwrap();
-        assert_eq!((h["code"].as_i64(), h["opaque"].as_i64(), &b[..]), (Some(105), Some(7), &b"body"[..]));
+        assert_eq!(
+            (h["code"].as_i64(), h["opaque"].as_i64(), &b[..]),
+            (Some(105), Some(7), &b"body"[..])
+        );
     }
 
     #[test]
@@ -475,7 +515,10 @@ mod tests {
         frame.extend_from_slice(&(raw.len() as u32).to_be_bytes()[1..]);
         frame.extend_from_slice(&raw);
         let (h, _) = decode_frame(&frame).unwrap();
-        assert_eq!(h, json!({"code": 0, "opaque": 9, "flag": 1, "remark": "ok", "extFields": {"id": "3"}}));
+        assert_eq!(
+            h,
+            json!({"code": 0, "opaque": 9, "flag": 1, "remark": "ok", "extFields": {"id": "3"}})
+        );
     }
 
     #[test]
@@ -485,8 +528,18 @@ mod tests {
         let route: Value = serde_json::from_str(&quote_integer_keys(body)).unwrap();
         assert_eq!(route["remark"], r#"a {1:"x"}"#);
         let q = write_queues(&route);
-        let ids: Vec<_> = q.iter().map(|q| (q.broker.as_str(), q.addr.as_str(), q.id)).collect();
-        assert_eq!(ids, [("z", "b-z:10911", 0), ("a", "b-a:10911", 0), ("a", "b-a:10911", 1)]);
+        let ids: Vec<_> = q
+            .iter()
+            .map(|q| (q.broker.as_str(), q.addr.as_str(), q.id))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("z", "b-z:10911", 0),
+                ("a", "b-a:10911", 0),
+                ("a", "b-a:10911", 1)
+            ]
+        );
     }
 
     #[test]
@@ -495,7 +548,10 @@ mod tests {
         ext.insert("topic".into(), json!("t"));
         ext.insert("AccessKey".into(), json!("ak"));
         // python3 -c 'import hmac,hashlib,base64;print(base64.b64encode(hmac.new(b"sk",b"aktbody",hashlib.sha1).digest()).decode())'
-        assert_eq!(signature("sk", &ext, b"body"), "jsBg6qBWPsQB8Z/o/+d0i9nZ9Oo=");
+        assert_eq!(
+            signature("sk", &ext, b"body"),
+            "jsBg6qBWPsQB8Z/o/+d0i9nZ9Oo="
+        );
     }
 
     #[test]
@@ -503,12 +559,18 @@ mod tests {
         let (a, b) = (uniq_id(), uniq_id());
         assert_eq!(a.len(), 32);
         assert_ne!(a, b);
-        assert_eq!(properties(&[("KEYS", "k"), ("WAIT", "true")]), "KEYS\u{1}k\u{2}WAIT\u{1}true\u{2}");
+        assert_eq!(
+            properties(&[("KEYS", "k"), ("WAIT", "true")]),
+            "KEYS\u{1}k\u{2}WAIT\u{1}true\u{2}"
+        );
     }
 
     /// A nameserver and a broker in one: answers routes and sends, and
     /// reports what it was sent.
-    async fn fake_rocketmq() -> (String, tokio::sync::mpsc::UnboundedReceiver<(Value, Vec<u8>)>) {
+    async fn fake_rocketmq() -> (
+        String,
+        tokio::sync::mpsc::UnboundedReceiver<(Value, Vec<u8>)>,
+    ) {
         let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap().to_string();
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -522,13 +584,26 @@ mod tests {
                 let (h, body) = decode_frame(&frame).unwrap();
                 let opaque = h["opaque"].clone();
                 let reply = if h["code"] == GET_ROUTEINFO_BY_TOPIC {
-                    let route = format!(r#"{{"brokerDatas":[{{"brokerAddrs":{{0:"{me}"}},"brokerName":"b"}}],"queueDatas":[{{"brokerName":"b","perm":6,"writeQueueNums":2}}]}}"#);
-                    encode_frame(&json!({"code": 0, "flag": 1, "opaque": opaque}), route.as_bytes())
+                    let route = format!(
+                        r#"{{"brokerDatas":[{{"brokerAddrs":{{0:"{me}"}},"brokerName":"b"}}],"queueDatas":[{{"brokerName":"b","perm":6,"writeQueueNums":2}}]}}"#
+                    );
+                    encode_frame(
+                        &json!({"code": 0, "flag": 1, "opaque": opaque}),
+                        route.as_bytes(),
+                    )
                 } else {
-                    encode_frame(&json!({"code": 0, "flag": 1, "opaque": opaque, "extFields": {"queueId": "0"}}), b"")
+                    encode_frame(
+                        &json!({"code": 0, "flag": 1, "opaque": opaque, "extFields": {"queueId": "0"}}),
+                        b"",
+                    )
                 };
                 // an unrelated request first: it must be skipped
-                s.write_all(&encode_frame(&json!({"code": 34, "flag": 0, "opaque": 0}), b"")).await.unwrap();
+                s.write_all(&encode_frame(
+                    &json!({"code": 34, "flag": 0, "opaque": 0}),
+                    b"",
+                ))
+                .await
+                .unwrap();
                 s.write_all(&reply).await.unwrap();
                 tx.send((h, body)).unwrap();
             }
@@ -553,7 +628,9 @@ mod tests {
             next_queue: AtomicUsize::new(0),
         };
         sink.send(&[json!({"a": 1})], 1).await.unwrap();
-        sink.send(&[json!({"b": 2}), json!({"c": 3})], 5).await.unwrap();
+        sink.send(&[json!({"b": 2}), json!({"c": 3})], 5)
+            .await
+            .unwrap();
         let (route, _) = seen.recv().await.unwrap();
         assert_eq!(route["code"], GET_ROUTEINFO_BY_TOPIC);
         assert_eq!(route["extFields"]["topic"], "logs");
@@ -561,10 +638,25 @@ mod tests {
         assert_eq!(first["code"], SEND_MESSAGE_V2);
         assert_eq!(body, br#"{"a":1}"#);
         let ext = first["extFields"].as_object().unwrap();
-        assert_eq!((ext["a"].as_str(), ext["b"].as_str(), ext["e"].as_str(), ext["n"].as_str()),
-                   (Some("apisixLogProducer"), Some("logs"), Some("0"), Some("b")));
+        assert_eq!(
+            (
+                ext["a"].as_str(),
+                ext["b"].as_str(),
+                ext["e"].as_str(),
+                ext["n"].as_str()
+            ),
+            (
+                Some("apisixLogProducer"),
+                Some("logs"),
+                Some("0"),
+                Some("b")
+            )
+        );
         let props = ext["i"].as_str().unwrap();
-        assert!(props.contains("KEYS\u{1}k1\u{2}") && props.contains("TAGS\u{1}t1\u{2}"), "{props}");
+        assert!(
+            props.contains("KEYS\u{1}k1\u{2}") && props.contains("TAGS\u{1}t1\u{2}"),
+            "{props}"
+        );
         let mut unsigned = ext.clone();
         let sig = unsigned.remove("Signature").unwrap();
         assert_eq!(sig, signature("sk", &unsigned, &body));
@@ -575,9 +667,12 @@ mod tests {
 
     #[test]
     fn configuration() {
-        assert!(RocketmqLogger::from_conf(&json!({"nameserver_list": ["n:9876"], "topic": "t",
+        assert!(
+            RocketmqLogger::from_conf(&json!({"nameserver_list": ["n:9876"], "topic": "t",
             "key": "k", "tag": "g", "use_tls": true, "access_key": "a", "secret_key": "s",
-            "meta_format": "origin"})).is_ok());
+            "meta_format": "origin"}))
+            .is_ok()
+        );
         for bad in [
             json!({"topic": "t"}),
             json!({"nameserver_list": [], "topic": "t"}),
