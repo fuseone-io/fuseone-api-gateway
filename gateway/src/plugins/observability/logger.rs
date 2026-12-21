@@ -326,6 +326,34 @@ impl Logger {
         log
     }
 
+    /// The request as it came, for kafka-logger's `meta_format: origin`
+    /// (log-util's get_req_original): the request line, the request headers
+    /// (as the plugins left them) and, with include_req_body, the body.
+    pub fn original(&self, req: &RequestInfo, ctx: &PluginCtx) -> String {
+        let default = Served::default();
+        let served = ctx.served.as_deref().unwrap_or(&default);
+        let headers = if ctx.served.is_some() {
+            &served.request_headers
+        } else {
+            req.headers
+        };
+        let mut out = format!("{}\r\n", served.request_line);
+        for (k, v) in headers {
+            out.push_str(&format!(
+                "{}: {}\r\n",
+                k.as_str(),
+                String::from_utf8_lossy(v.as_bytes())
+            ));
+        }
+        out.push_str("\r\n");
+        if self.include_req_body {
+            if let Some(Value::String(body)) = self.request_body(ctx, self.max_req_body_bytes) {
+                out.push_str(&body);
+            }
+        }
+        out
+    }
+
     /// The entry for a served request, None when `match` leaves it out.
     pub fn entry(&self, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         if !self.matches.is_empty()

@@ -196,6 +196,10 @@ def wave1_routes():
 
 
 RUN = str(int(time.time()))
+# kafka-logger: a topic per run, so earlier runs' messages stay out
+KAFKA_TOPIC = f"bench-logs-{RUN}"
+KAFKA = ["docker", "exec", "fogw-bench-kafka-1"]
+ROCKETMQ = ["docker", "exec", "fogw-bench-rocketmq-broker-1", "sh", "mqadmin"]
 
 
 def block3_routes():
@@ -308,6 +312,30 @@ def block4_routes():
             "endpoint_addr": "http://logsink/ch", "user": "u", "password": "p",
             "database": "d", "logtable": "t", "batch_max_size": 1,
             "log_format": {"probe": "$http_x_probe", "u": "$uri"}}}},
+        "w3-log-sw": {"uri": "/conf/w3/log-sw", "plugins": {"proxy-rewrite": {"uri": "/conf/w3/rewritten"},
+            "skywalking-logger": {"endpoint_addr": "http://logsink:80/ignored", "batch_max_size": 1,
+                                  "service_name": "bench", "service_instance_name": "edge"}}},
+        "w3-log-sls": {"uri": "/conf/w3/log-sls", "plugins": {"sls-logger": {
+            "host": "logsink", "port": 5141, "project": "proj", "logstore": "store",
+            "access_key_id": "id", "access_key_secret": "secret", "ssl_verify": False,
+            "batch_max_size": 1, "include_req_body": True}}},
+        "w3-log-kafka": {"uri": "/conf/w3/log-kafka", "plugins": {"kafka-logger": {
+            "brokers": [{"host": "kafka", "port": 9092}], "kafka_topic": KAFKA_TOPIC,
+            "key": "user-1", "batch_max_size": 1, "include_req_body": True}}},
+        "w3-log-kafka-origin": {"uri": "/conf/w3/log-kafka-origin", "plugins": {"kafka-logger": {
+            "broker_list": {"kafka": 9092}, "kafka_topic": KAFKA_TOPIC, "key": "origin",
+            "meta_format": "origin", "include_req_body": True, "batch_max_size": 1}}},
+        "w3-log-kafka-sasl": {"uri": "/conf/w3/log-kafka-sasl", "plugins": {"kafka-logger": {
+            "brokers": [{"host": "kafka", "port": 9094,
+                         "sasl_config": {"mechanism": "PLAIN", "user": "bench", "password": "bench-secret"}}],
+            "kafka_topic": KAFKA_TOPIC, "key": "sasl", "batch_max_size": 1,
+            "log_format": {"probe": "$http_x_probe", "u": "$uri", "st": "$status"}}}},
+        "w3-log-rocketmq": {"uri": "/conf/w3/log-rocketmq", "plugins": {"rocketmq-logger": {
+            "nameserver_list": ["rocketmq-namesrv:9876"], "topic": KAFKA_TOPIC, "key": "user-1",
+            "tag": "bench", "batch_max_size": 1, "include_req_body": True}}},
+        "w3-log-rocketmq-origin": {"uri": "/conf/w3/log-rocketmq-origin", "plugins": {"rocketmq-logger": {
+            "nameserver_list": ["rocketmq-namesrv:9876"], "topic": KAFKA_TOPIC, "key": "origin",
+            "meta_format": "origin", "include_req_body": True, "batch_max_size": 1}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -989,6 +1017,24 @@ def log_entries(offset, path):
                 for action, doc in zip(lines[::2], lines[1::2]):
                     out[doc.get("probe")] = ({**doc, "_action": action}, headers)
                 continue
+            if rec["path"] == "sls":
+                # sls-logger: RFC 5424 with the credentials as structured data;
+                # the time and the process id differ by nature
+                m = re.match(r"<(\d+)>1 (\S+) (\S+) (\S+) (\d+) - (\[logservice[^\]]*\]) (.*)$", body)
+                if not m:
+                    out[body] = ({"unparsed": body}, headers)
+                    continue
+                entry = json.loads(m.group(7))
+                syslog = {"pri": m.group(1), "host": m.group(3), "app": m.group(4), "sd": m.group(6),
+                          "time": bool(re.match(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$", m.group(2)))}
+                out[entry["request"]["headers"].get("x-probe")] = ({**entry, "_syslog": syslog}, headers)
+                continue
+            if rec["path"] == "/v3/logs":
+                # skywalking-logger: each entry carries the log as a JSON string
+                for sw in json.loads(body):
+                    entry = json.loads(sw.pop("body")["json"]["json"])
+                    out[entry["request"]["headers"].get("x-probe")] = ({**entry, "_sw": sw}, headers)
+                continue
             if body.startswith("INSERT INTO "):
                 statement, body = body.split(" FORMAT JSONEachRow ", 1)
                 headers = {**headers, "statement": statement}
@@ -1048,6 +1094,10 @@ def log_crosscheck(args):
         ("file", "GET", "/conf/b4/log-file", {}, None),
         ("elasticsearch", "GET", "/conf/b4/log-es", {}, None),
         ("clickhouse", "GET", "/conf/b4/log-ch", {}, None),
+        ("skywalking", "GET", "/conf/w3/log-sw?k=v",
+         {"sw8": "1-YWJj-c2VnMQ==-3-c3Zj-aW5z-L3A=-MTI3LjAuMC4xOjgw"}, None),
+        ("sls", "POST", "/conf/w3/log-sls?a=1", {"Host": "api.bench.test"}, "payload"),
+        ("skywalking no trace", "GET", "/conf/w3/log-sw", {"sw8": "1-YW+j-c2Vn-x-a-b-c-d"}, None),
     ]
     file_log = os.path.join(os.path.dirname(LOG_FILE), "file.log")
     # both gateways (different users) append to it
@@ -1084,6 +1134,116 @@ def log_crosscheck(args):
             ("accept",) if "accept" in ha else ())]
         ok = fa == fg and all(sent)
         results.append((name, ok, "" if ok else f"\n       apisix:     {fa} {ha}\n       fuseone-gw: {fg} {hg}"))
+    return results
+
+
+def kafka_messages(topic, want):
+    """Messages of `topic` as (partition, key, value), read with the
+    broker's console consumer. Values may span lines (meta_format origin):
+    a record starts with its partition."""
+    out = subprocess.run(KAFKA + ["/opt/kafka/bin/kafka-console-consumer.sh", "--bootstrap-server",
+                                  "localhost:9092", "--topic", topic, "--from-beginning",
+                                  "--max-messages", str(want), "--timeout-ms", "15000",
+                                  "--property", "print.partition=true", "--property", "print.key=true",
+                                  "--property", "key.separator=\x1f"],
+                         capture_output=True, text=True).stdout
+    records = []
+    for line in out.split("\n"):
+        m = re.match(r"Partition:(\d+)\x1f(.*?)\x1f(.*)$", line)
+        if m:
+            records.append([int(m.group(1)), m.group(2), m.group(3)])
+        elif records:
+            records[-1][2] += "\n" + line
+    return [tuple(r) for r in records]
+
+
+def origin_request(text):
+    """meta_format origin: request line, headers (any order), body."""
+    head, _, body = text.replace("\r\n", "\n").partition("\n\n")
+    line, *headers = head.split("\n")
+    fields = dict(h.split(": ", 1) for h in headers if ": " in h)
+    probe = fields.get("x-probe")
+    fields = {k: v for k, v in fields.items() if k not in OWN_HEADERS and k != "x-probe"}
+    return probe, {"line": line, "headers": fields, "body": body.rstrip("\n")}
+
+
+def kafka_crosscheck(args):
+    """kafka-logger: the messages each gateway writes, their keys and
+    partitions (CRC32 of the key, as lua-resty-kafka)."""
+    subprocess.run(KAFKA + ["/opt/kafka/bin/kafka-topics.sh", "--bootstrap-server", "localhost:9092",
+                            "--create", "--if-not-exists", "--topic", KAFKA_TOPIC, "--partitions", "3"],
+                   capture_output=True, check=True)
+    requests = [
+        ("kafka", "POST", "/conf/w3/log-kafka?a=1", {"Content-Type": "text/plain"}, "hello"),
+        ("kafka origin", "POST", "/conf/w3/log-kafka-origin?b=2", {"X-Extra": "1"}, "raw body"),
+        ("kafka sasl", "GET", "/conf/w3/log-kafka-sasl", {}, None),
+    ]
+    for name, method, path, headers, body in requests:
+        for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+            http(method, base + path, {**headers, "X-Probe": f"{gw} {name}"}, body)
+    seen = {}
+    for partition, key, value in kafka_messages(KAFKA_TOPIC, 2 * len(requests)):
+        if key == "origin":
+            probe, entry = origin_request(value)
+        else:
+            entry = json.loads(value)
+            probe = entry.pop("probe", None) or entry["request"]["headers"].pop("x-probe", None)
+        seen[probe] = (partition, key, normalize_log(entry))
+    results = []
+    for name, *_ in requests:
+        a, g = seen.get(f"apisix {name}"), seen.get(f"gw {name}")
+        ok = a is not None and a == g
+        results.append((f"log {name}", ok, "" if ok else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
+def rocketmq_messages(topic, want):
+    """Messages of `topic` as (queue, keys, tags, body), read with mqadmin
+    printMsg (one MSGID line per message, its body after BODY: and up to
+    the next MSGID, origin bodies spanning lines)."""
+    records = []
+    for _ in range(30):
+        out = subprocess.run(ROCKETMQ + ["printMsg", "-n", "rocketmq-namesrv:9876", "-t", topic,
+                                         "-c", "UTF-8", "-d", "true"],
+                             capture_output=True, text=True).stdout
+        records = []
+        for line in out.split("\n"):
+            m = re.match(r"MSGID: \S+ MessageExt \[.*?queueId=(\d+),.*?properties=\{(.*?)\}, body=.*?BODY: (.*)$", line)
+            if m:
+                props = dict(p.split("=", 1) for p in m.group(2).split(", ") if "=" in p)
+                records.append([int(m.group(1)), props.get("KEYS"), props.get("TAGS"), m.group(3)])
+            elif records and not line.startswith(("minOffset", "-----")):
+                records[-1][3] += "\n" + line
+        if len(records) >= want:
+            break
+        time.sleep(0.5)
+    return [tuple(r) for r in records]
+
+
+def rocketmq_crosscheck(args):
+    """rocketmq-logger: the messages each gateway sends, their keys and tags."""
+    subprocess.run(ROCKETMQ + ["updateTopic", "-n", "rocketmq-namesrv:9876", "-c", "DefaultCluster",
+                               "-t", KAFKA_TOPIC, "-w", "4", "-r", "4"], capture_output=True, check=True)
+    requests = [
+        ("rocketmq", "POST", "/conf/w3/log-rocketmq?a=1", {"Content-Type": "text/plain"}, "hello"),
+        ("rocketmq origin", "POST", "/conf/w3/log-rocketmq-origin?b=2", {"X-Extra": "1"}, "raw body"),
+    ]
+    for name, method, path, headers, body in requests:
+        for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+            http(method, base + path, {**headers, "X-Probe": f"{gw} {name}"}, body)
+    seen = {}
+    for queue, keys, tags, value in rocketmq_messages(KAFKA_TOPIC, 2 * len(requests)):
+        if keys == "origin":
+            probe, entry = origin_request(value)
+        else:
+            entry = json.loads(value)
+            probe = entry["request"]["headers"].pop("x-probe", None)
+        seen[probe] = (queue, keys, tags, normalize_log(entry))
+    results = []
+    for name, *_ in requests:
+        a, g = seen.get(f"apisix {name}"), seen.get(f"gw {name}")
+        ok = a is not None and a == g
+        results.append((f"log {name}", ok, "" if ok else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
     return results
 
 
@@ -1464,7 +1624,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    intro = kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")
