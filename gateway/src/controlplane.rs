@@ -187,21 +187,24 @@ impl Follower {
         // The control plane opens the certificate keys the console recorded
         // (sealed in Postgres). A certificate without a PEM key (none was
         // recorded, or the control plane could not open it) cannot be served.
-        let before = snapshot.ssls.len();
+        // PEM, or a secret reference resolved later (as the resolver reads it)
+        let usable = |k: &String| {
+            let k = k.trim_start();
+            k.starts_with("-----BEGIN") || crate::secrets::is_ref(k)
+        };
+        let mut skipped = Vec::new();
         snapshot.ssls.retain(|s| {
-            // PEM, or a secret reference resolved later
-            let pem = |k: &String| {
-                let k = k.trim_start();
-                k.starts_with("-----BEGIN")
-                    || k.starts_with("$secret://")
-                    || k.starts_with("$env://")
-            };
-            s.key.as_ref().is_some_and(pem) || (!s.keys.is_empty() && s.keys.iter().all(pem))
+            let ok = s.key.as_ref().is_some_and(usable)
+                || (!s.keys.is_empty() && s.keys.iter().all(usable));
+            if !ok {
+                skipped.push(s.id.clone());
+            }
+            ok
         });
-        let skipped = before - snapshot.ssls.len();
-        if skipped > 0 && self.received.is_none() {
+        if !skipped.is_empty() {
             warn!(
-                "skipping {skipped} certificates of the control plane without a usable key (is GATEWAY_CONFIG_KEY set on the backend and the control plane?)"
+                "revision {revision}: skipping certificates of the control plane without a usable key: {} (is GATEWAY_CONFIG_KEY set on the backend and the control plane?)",
+                skipped.join(", ")
             );
         }
         if !from_cache {
@@ -955,7 +958,9 @@ mod tests {
     fn serves_certificates_with_readable_keys_only() {
         let (cert, key) = crate::tls::testcert::self_signed(&["good.example.com"]);
         let (ref_cert, ref_key) = crate::tls::testcert::self_signed(&["ref.example.com"]);
+        let (upper_cert, upper_key) = crate::tls::testcert::self_signed(&["upper.example.com"]);
         std::env::set_var("FOGW_TEST_CP_TLS_KEY", ref_key);
+        std::env::set_var("FOGW_TEST_CP_TLS_KEY_UPPER", upper_key);
         let pki = Pki::new(None);
         let mut snap = routes(7, &["a"]);
         let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
@@ -966,7 +971,9 @@ mod tests {
             // no key at all
             {"id": "keyless", "cert": cert, "snis": ["nokey.example.com"]},
             // a secret reference, resolved after
-            {"id": "ref", "cert": ref_cert, "key": "$env://FOGW_TEST_CP_TLS_KEY", "snis": ["ref.example.com"]}
+            {"id": "ref", "cert": ref_cert, "key": "$env://FOGW_TEST_CP_TLS_KEY", "snis": ["ref.example.com"]},
+            // the prefix in any case, as the resolver reads it
+            {"id": "upper", "cert": upper_cert, "key": "$ENV://FOGW_TEST_CP_TLS_KEY_UPPER", "snis": ["upper.example.com"]}
         ]);
         snap.config = serde_json::to_vec(&config).unwrap();
         let _cp = Server::start(&pki, Some(snap));
@@ -978,6 +985,7 @@ mod tests {
             cfg.tls.lookup("ref.example.com").is_some(),
             "resolved later"
         );
+        assert!(cfg.tls.lookup("upper.example.com").is_some(), "$ENV://");
         assert!(cfg.tls.lookup("enc.example.com").is_none());
         assert!(cfg.tls.lookup("nokey.example.com").is_none());
         assert_eq!(served(&store), ["a"]);

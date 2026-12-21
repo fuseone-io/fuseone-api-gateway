@@ -40,13 +40,22 @@ func TestSSLKeysAreSealedAndOpened(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(stored), "K1") || strings.Contains(string(stored), "K2") {
-		t.Fatalf("keys stored in clear: %s", stored)
-	}
+	// each key is sealed: the field holds a sealed value, never the key
+	// (looking for "K1" in the whole text would also find it, now and then,
+	// in the random base64 of a sealed value)
 	var v map[string]any
-	_ = json.Unmarshal(stored, &v)
-	if v["id"] != "1" || !strings.HasPrefix(v["key"].(string), Prefix) || len(v["keys"].([]any)) != 1 {
+	if err := json.Unmarshal(stored, &v); err != nil {
+		t.Fatal(err)
+	}
+	keys, _ := v["keys"].([]any)
+	if v["id"] != "1" || len(keys) != 1 {
 		t.Fatalf("stored %v", v)
+	}
+	for _, sealed := range []any{v["key"], keys[0]} {
+		text, _ := sealed.(string)
+		if !strings.HasPrefix(text, Prefix) || text == Prefix+"K1" || text == Prefix+"K2" {
+			t.Fatalf("a key is not sealed: %q", sealed)
+		}
 	}
 
 	// a write that does not send the key keeps the recorded one
