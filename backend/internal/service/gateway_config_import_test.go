@@ -13,8 +13,14 @@ import (
 )
 
 type fakeReplacer struct {
-	env uuid.UUID
-	all map[string]map[string]json.RawMessage
+	env  uuid.UUID
+	all  map[string]map[string]json.RawMessage
+	have map[string]json.RawMessage // "kind/id" -> recorded value
+}
+
+func (f *fakeReplacer) Get(_ context.Context, _ uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
+	v, ok := f.have[kind+"/"+id]
+	return v, ok, nil
 }
 
 func (f *fakeReplacer) ReplaceAll(_ context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error) {
@@ -62,5 +68,32 @@ func TestImportCopiesEveryGatewayResourceOfAnEnvironment(t *testing.T) {
 	// Every kind is present, empty or not: absent ones are emptied.
 	if m, ok := store.all["upstreams"]; !ok || len(m) != 0 {
 		t.Fatalf("upstreams: %v", m)
+	}
+}
+
+func TestImportKeepsTheRecordedCertificateKeys(t *testing.T) {
+	admin := &fakeAdmin{objs: map[string]map[string]any{
+		"ssls/s1": {"id": "s1", "cert": "CERT", "key": "PRIVATE", "snis": []any{"a"}},
+		"ssls/s2": {"id": "s2", "cert": "NEW", "key": "PRIVATE2"},
+	}}
+	srv := httptest.NewServer(admin)
+	defer srv.Close()
+	c := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	store := &fakeReplacer{have: map[string]json.RawMessage{
+		"ssls/s1": json.RawMessage(`{"id":"s1","cert":"CERT","key":"$sealed:v1:AAA"}`),
+		// another certificate since: its old key must not be kept
+		"ssls/s2": json.RawMessage(`{"id":"s2","cert":"OLD","key":"$sealed:v1:BBB"}`),
+	}}
+	if _, _, err := ImportGatewayConfig(context.Background(), c, store, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	var s1, s2 map[string]any
+	_ = json.Unmarshal(store.all["ssls"]["s1"], &s1)
+	_ = json.Unmarshal(store.all["ssls"]["s2"], &s2)
+	if s1["key"] != "$sealed:v1:AAA" || s1["snis"] == nil {
+		t.Fatalf("s1 %v", s1)
+	}
+	if _, has := s2["key"]; has {
+		t.Fatalf("s2 kept a key for another certificate: %v", s2)
 	}
 }

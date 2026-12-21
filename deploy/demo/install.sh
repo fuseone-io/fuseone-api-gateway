@@ -28,6 +28,8 @@ ENV
 elif [ -n "$tag" ]; then
 	sed -i "s/^TAG=.*/TAG=$tag/" .env
 fi
+# added after the first installs: certificate keys sealed for the control plane
+grep -q '^GATEWAY_CONFIG_KEY=' .env || echo "GATEWAY_CONFIG_KEY=$(secret 32)" >>.env
 chmod 600 .env
 
 # The Cloudflare Origin CA certificate (*.fuseone.io) the other demos use.

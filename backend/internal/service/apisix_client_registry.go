@@ -10,6 +10,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 // APISIXClientRegistry manages APISIX clients for multiple environments.
@@ -21,6 +22,7 @@ type APISIXClientRegistry struct {
 	fallback *APISIXClient
 	logger   *zap.Logger
 	recorder ConfigRecorder
+	sealer   *sealing.Sealer
 }
 
 // SetRecorder makes the clients record the gateway resources they write (see
@@ -38,6 +40,16 @@ func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
 		}
 		return env.ID, true
 	})
+}
+
+// SetSealer makes the clients record certificate keys, sealed (see
+// APISIXClient.SetSealer).
+func (r *APISIXClientRegistry) SetSealer(s *sealing.Sealer) {
+	r.mu.Lock()
+	r.sealer = s
+	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.mu.Unlock()
+	r.fallback.SetSealer(s)
 }
 
 // NewAPISIXClientRegistry creates a registry with a fallback client from config.yaml.
@@ -91,6 +103,7 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 		id := envID
 		client.SetRecorder(r.recorder, func(context.Context) (uuid.UUID, bool) { return id, true })
 	}
+	client.SetSealer(r.sealer)
 	r.clients[envID] = client
 	r.mu.Unlock()
 

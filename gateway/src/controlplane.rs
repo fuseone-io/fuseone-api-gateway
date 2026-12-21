@@ -184,17 +184,25 @@ impl Follower {
         let text =
             std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
         let mut snapshot = Snapshot::from_json(text)?;
-        if !snapshot.ssls.is_empty() {
-            // The control plane forwards ssls as APISIX keeps them, keys
-            // encrypted with APISIX's keyring. Certificates come from
-            // --tls-cert-dir until keys are delivered in the clear.
-            if self.received.is_none() {
-                warn!(
-                    "ignoring {} certificates of the control plane: their keys are encrypted; use --tls-cert-dir",
-                    snapshot.ssls.len()
-                );
-            }
-            snapshot.ssls.clear();
+        // The control plane opens the certificate keys the console recorded
+        // (sealed in Postgres). A certificate without a PEM key (none was
+        // recorded, or the control plane could not open it) cannot be served.
+        let before = snapshot.ssls.len();
+        snapshot.ssls.retain(|s| {
+            // PEM, or a secret reference resolved later
+            let pem = |k: &String| {
+                let k = k.trim_start();
+                k.starts_with("-----BEGIN")
+                    || k.starts_with("$secret://")
+                    || k.starts_with("$env://")
+            };
+            s.key.as_ref().is_some_and(pem) || (!s.keys.is_empty() && s.keys.iter().all(pem))
+        });
+        let skipped = before - snapshot.ssls.len();
+        if skipped > 0 && self.received.is_none() {
+            warn!(
+                "skipping {skipped} certificates of the control plane without a usable key (is GATEWAY_CONFIG_KEY set on the backend and the control plane?)"
+            );
         }
         if !from_cache {
             if let Some(path) = &self.cache {
@@ -262,9 +270,19 @@ async fn write_cache(
     };
     let body = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
-    tokio::fs::write(&tmp, body)
+    // It holds certificate keys: readable by this user only.
+    let _ = tokio::fs::remove_file(&tmp).await;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
         .await
         .map_err(|e| e.to_string())?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, &body)
+        .await
+        .map_err(|e| e.to_string())?;
+    file.sync_all().await.map_err(|e| e.to_string())?;
     tokio::fs::rename(&tmp, path)
         .await
         .map_err(|e| e.to_string())
@@ -467,6 +485,26 @@ pub(crate) fn start(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn the_cache_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fogw-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        write_cache(&path, 3, "default", r#"{"ssls":[]}"#)
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // and it is rewritten so on the next snapshot
+        write_cache(&path, 4, "default", "{}").await.unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
     use super::pb::config_discovery_server::{ConfigDiscovery, ConfigDiscoveryServer};
     use super::pb::{ConfigSnapshot, WatchRequest};
     use super::*;
@@ -914,21 +952,34 @@ mod tests {
     }
 
     #[test]
-    fn ignores_certificates_whose_keys_it_cannot_read() {
-        // The APISIX Admin API hands out ssls with encrypted keys.
+    fn serves_certificates_with_readable_keys_only() {
+        let (cert, key) = crate::tls::testcert::self_signed(&["good.example.com"]);
+        let (ref_cert, ref_key) = crate::tls::testcert::self_signed(&["ref.example.com"]);
+        std::env::set_var("FOGW_TEST_CP_TLS_KEY", ref_key);
         let pki = Pki::new(None);
         let mut snap = routes(7, &["a"]);
         let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
-        config["ssls"] = serde_json::json!([{"id": "1", "cert": "-----BEGIN CERTIFICATE-----",
-            "key": "c2VjcmV0", "snis": ["example.com"]}]);
+        config["ssls"] = serde_json::json!([
+            {"id": "good", "cert": cert, "key": key, "snis": ["good.example.com"]},
+            // APISIX-encrypted, or still sealed: not a PEM key
+            {"id": "encrypted", "cert": cert, "key": "c2VjcmV0", "snis": ["enc.example.com"]},
+            // no key at all
+            {"id": "keyless", "cert": cert, "snis": ["nokey.example.com"]},
+            // a secret reference, resolved after
+            {"id": "ref", "cert": ref_cert, "key": "$env://FOGW_TEST_CP_TLS_KEY", "snis": ["ref.example.com"]}
+        ]);
         snap.config = serde_json::to_vec(&config).unwrap();
         let _cp = Server::start(&pki, Some(snap));
         let store = start_dp(pki.data_plane(&_cp.addr, Duration::from_secs(10))).unwrap();
+        let cfg = store.load();
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        assert!(cfg.tls.lookup("good.example.com").is_some());
         assert!(
-            store.load().warnings.is_empty(),
-            "{:?}",
-            store.load().warnings
+            cfg.tls.lookup("ref.example.com").is_some(),
+            "resolved later"
         );
+        assert!(cfg.tls.lookup("enc.example.com").is_none());
+        assert!(cfg.tls.lookup("nokey.example.com").is_none());
         assert_eq!(served(&store), ["a"]);
     }
 

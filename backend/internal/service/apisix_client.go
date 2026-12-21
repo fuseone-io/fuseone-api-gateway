@@ -16,6 +16,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 type APISIXClient struct {
@@ -27,6 +28,7 @@ type APISIXClient struct {
 
 	recorder ConfigRecorder
 	envOf    func(context.Context) (uuid.UUID, bool)
+	sealer   *sealing.Sealer
 }
 
 // ConfigRecorder keeps a copy of the gateway configuration (Postgres, read by
@@ -34,7 +36,13 @@ type APISIXClient struct {
 type ConfigRecorder interface {
 	Put(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error)
 	Delete(ctx context.Context, env uuid.UUID, kind, id string) (int64, error)
+	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
 }
+
+// SetSealer makes certificates recorded with their private keys, sealed:
+// APISIX never returns them, so they are taken from the request. Without a
+// sealer certificates are recorded without keys (data planes skip them).
+func (c *APISIXClient) SetSealer(s *sealing.Sealer) { c.sealer = s }
 
 // SetRecorder makes every successful write of a gateway resource also
 // recorded, under the environment envOf gives (none: not recorded). The
@@ -62,8 +70,9 @@ func recordable(resource, id string) (string, string, bool) {
 	return resource, id, true
 }
 
-// recordPut records the resource `id` of `resource` after a successful write.
-func (c *APISIXClient) recordPut(ctx context.Context, resource, id string) {
+// recordPut records the resource `id` of `resource` after a successful write
+// of `sent`.
+func (c *APISIXClient) recordPut(ctx context.Context, resource, id string, sent json.RawMessage) {
 	if id == "" {
 		return
 	}
@@ -79,7 +88,17 @@ func (c *APISIXClient) recordPut(ctx context.Context, resource, id string) {
 	if err == nil {
 		var node APISIXSingleResponse
 		if err = json.Unmarshal(body, &node); err == nil {
-			_, err = c.recorder.Put(ctx, env, kind, recordedID, node.Value)
+			value := node.Value
+			if kind == "ssls" && c.sealer != nil {
+				var previous json.RawMessage
+				previous, _, err = c.recorder.Get(ctx, env, kind, recordedID)
+				if err == nil {
+					value, err = c.sealer.SealSSLKeys(value, sent, previous)
+				}
+			}
+			if err == nil {
+				_, err = c.recorder.Put(ctx, env, kind, recordedID, value)
+			}
 		}
 	}
 	if err != nil {
@@ -237,7 +256,7 @@ func (c *APISIXClient) Create(ctx context.Context, resource string, data json.Ra
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, idFromKey(body))
+		c.recordPut(ctx, resource, idFromKey(body), data)
 	}
 	return body, err
 }
@@ -250,7 +269,7 @@ func (c *APISIXClient) CreateWithID(ctx context.Context, resource, id string, da
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, id)
+		c.recordPut(ctx, resource, id, data)
 	}
 	return body, err
 }
@@ -263,7 +282,7 @@ func (c *APISIXClient) Update(ctx context.Context, resource, id string, data jso
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, id)
+		c.recordPut(ctx, resource, id, data)
 	}
 	return body, err
 }
@@ -276,7 +295,7 @@ func (c *APISIXClient) Patch(ctx context.Context, resource, id string, data json
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, id)
+		c.recordPut(ctx, resource, id, data)
 	}
 	return body, err
 }
