@@ -30,7 +30,7 @@ import {
 } from "@/components/ui/dialog"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { api } from "@/lib/api-client"
-import { onEnvironmentChange } from "@/lib/active-environment"
+import { latestOnly, onEnvironmentChange } from "@/lib/active-environment"
 import type { Secret, GatewaySecretManager as SecretManager } from "@/types/api"
 
 // --- Module-level cache for secrets and managers ---
@@ -38,6 +38,8 @@ import type { Secret, GatewaySecretManager as SecretManager } from "@/types/api"
 let secretsCache: Secret[] | null = null
 let managersCache: SecretManager[] | null = null
 let secretsFetchPromise: Promise<void> | null = null
+
+const cacheFill = latestOnly()
 
 async function ensureSecretsLoaded() {
   if (secretsCache && managersCache) return
@@ -47,29 +49,32 @@ async function ensureSecretsLoaded() {
     return
   }
 
+  // a fill started in the environment left must not fill this one's cache
+  const current = cacheFill()
+
   secretsFetchPromise = Promise.all([
     secretsCache
       ? Promise.resolve()
       : api
           .listSecrets()
           .then((res) => {
-            secretsCache = res.data || []
+            if (current()) secretsCache = res.data || []
           })
           .catch(() => {
-            secretsCache = []
+            if (current()) secretsCache = []
           }),
     managersCache
       ? Promise.resolve()
       : api
           .listSecretManagers()
           .then((data) => {
-            managersCache = data || []
+            if (current()) managersCache = data || []
           })
           .catch(() => {
-            managersCache = []
+            if (current()) managersCache = []
           }),
   ]).then(() => {
-    secretsFetchPromise = null
+    if (current()) secretsFetchPromise = null
   })
 
   await secretsFetchPromise

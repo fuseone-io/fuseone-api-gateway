@@ -1,6 +1,6 @@
 import { create } from "zustand"
 import { api } from "@/lib/api-client"
-import { onEnvironmentChange } from "@/lib/active-environment"
+import { isEnvironmentChange, latestOnly, onEnvironmentChange } from "@/lib/active-environment"
 import type { DataPlane } from "@/types/data-plane"
 
 interface DataPlaneState {
@@ -13,18 +13,23 @@ interface DataPlaneState {
   revoke: (name: string) => Promise<void>
 }
 
+const dataPlanesRead = latestOnly()
+
 export const useDataPlaneStore = create<DataPlaneState>((set, get) => ({
   dataPlanes: [],
   revision: 0,
   loading: false,
 
   fetchDataPlanes: async () => {
+    const current = dataPlanesRead()
     set({ loading: true })
     try {
       const res = await api.listDataPlanes()
-      set({ dataPlanes: res.data_planes || [], revision: res.revision })
+      if (current()) set({ dataPlanes: res.data_planes || [], revision: res.revision })
+    } catch (err) {
+      if (current() && !isEnvironmentChange(err)) throw err
     } finally {
-      set({ loading: false })
+      if (current()) set({ loading: false })
     }
   },
 

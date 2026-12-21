@@ -1,4 +1,13 @@
-import { activeEnvironmentId } from "@/lib/active-environment"
+import { toast } from "sonner"
+import {
+  activeEnvironmentId,
+  environmentGeneration,
+  environmentSignal,
+  EnvironmentChangedError,
+} from "@/lib/active-environment"
+import { quietEnvironmentChanges } from "@/lib/environment-toasts"
+
+quietEnvironmentChanges(toast)
 
 const BASE_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080"
 
@@ -38,13 +47,22 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   }
 
   const envId = activeEnvironmentId()
+  const generation = environmentGeneration()
+  const switched = environmentSignal()
   if (envId) {
     ;(headers as Record<string, string>)["X-Environment-ID"] = envId
   }
 
+  // A read is abandoned at a switch. A write is left to finish, since the
+  // server may already have applied it, but its answer is not used either.
+  const method = (options.method ?? "GET").toUpperCase()
+  const signals = [options.signal, method === "GET" ? switched : undefined].filter(
+    (s): s is AbortSignal => !!s,
+  )
   const res = await fetch(`${BASE_URL}${path}`, {
     ...options,
     headers,
+    ...(signals.length ? { signal: signals.length === 1 ? signals[0] : AbortSignal.any(signals) } : {}),
   })
 
   if (res.status === 401) {
@@ -55,12 +73,14 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     throw new Error("Unauthorized")
   }
 
+  if (environmentGeneration() !== generation) throw new EnvironmentChangedError()
+
   const data = await res.json()
 
-  if (activeEnvironmentId() !== envId) {
+  if (environmentGeneration() !== generation) {
     // The tab switched environment while this was in flight: the answer
     // belongs to the one left, and must not fill (or fail) the new one.
-    return new Promise<T>(() => {})
+    throw new EnvironmentChangedError()
   }
 
   if (!res.ok) {
