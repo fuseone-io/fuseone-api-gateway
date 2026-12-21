@@ -203,3 +203,59 @@ func TestAReconnectingSubscriberKeepsGettingUpdates(t *testing.T) {
 		old = fresh
 	}
 }
+
+// pausedSource answers its first read with revision 1 only after the test
+// changed the revision to 2 and notified the hub: the notification arrives
+// while the first subscriber of the environment is still reading.
+type pausedSource struct {
+	fakeSource
+	once    sync.Once
+	reading chan struct{}
+	resume  chan struct{}
+}
+
+func (p *pausedSource) Snapshot(ctx context.Context, env uuid.UUID) (repository.ConfigSnapshot, error) {
+	first := false
+	p.once.Do(func() { first = true })
+	if !first {
+		return p.fakeSource.Snapshot(ctx, env)
+	}
+	snap, err := p.fakeSource.Snapshot(ctx, env)
+	close(p.reading)
+	<-p.resume
+	return snap, err
+}
+
+func TestAChangeDuringTheFirstSubscriptionIsNotMissed(t *testing.T) {
+	env := uuid.New()
+	src := &pausedSource{fakeSource: fakeSource{revs: map[uuid.UUID]int64{env: 1}},
+		reading: make(chan struct{}), resume: make(chan struct{})}
+	hub := NewHub(src)
+	ctx := context.Background()
+
+	type subscribed struct {
+		sub  *Sub
+		snap repository.ConfigSnapshot
+	}
+	done := make(chan subscribed)
+	go func() {
+		sub, snap, err := hub.Subscribe(ctx, env, "dp-1")
+		if err != nil {
+			t.Error(err)
+		}
+		done <- subscribed{sub, snap}
+	}()
+	<-src.reading
+	src.set(env, 2)
+	if err := hub.Changed(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	close(src.resume)
+	got := <-done
+	if got.snap.Revision == 2 {
+		return // it read the change itself
+	}
+	if snap := next(t, got.sub); snap.Revision != 2 {
+		t.Fatalf("revision %d, want 2", snap.Revision)
+	}
+}

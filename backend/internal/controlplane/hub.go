@@ -82,14 +82,21 @@ func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub
 		return nil, repository.ConfigSnapshot{}, err
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	st, ok := h.envs[env]
 	if !ok {
 		st = &envState{snap: snap, subs: map[*Sub]struct{}{}}
 		h.envs[env] = st
 	}
 	st.subs[sub] = struct{}{}
-	return sub, st.snap, nil
+	snap = st.snap
+	h.mu.Unlock()
+	if !ok {
+		// A change notified while the snapshot was read found the
+		// environment unwatched and was dropped: read it once more, so the
+		// subscriber does not wait for the next reconciliation.
+		_ = h.Changed(ctx, env)
+	}
+	return sub, snap, nil
 }
 
 // Unsubscribe removes a subscription; an environment without subscribers is
