@@ -93,6 +93,8 @@ fn without_query_args(uri: &str, drop: &[String]) -> String {
 pub struct Gateway {
     pub store: Store,
     pub dns: Arc<DnsCache>,
+    /// Idle seconds of a kept-alive client connection.
+    pub keepalive_secs: u64,
 }
 
 pub struct Ctx {
@@ -382,6 +384,18 @@ impl ProxyHttp for Gateway {
     }
 
     async fn request_filter(&self, session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+        // Pingora keeps idle HTTP/1.1 connections open for good; nginx 60s
+        if session.get_keepalive().is_some() {
+            session.set_keepalive(Some(self.keepalive_secs));
+        }
+        // Transfer codings other than chunked are not implemented (nginx's
+        // 501), so a body is never read two ways
+        let te = session.req_header().headers.get("transfer-encoding");
+        if te.is_some_and(|v| !v.as_bytes().trim_ascii().eq_ignore_ascii_case(b"chunked")) {
+            session.set_keepalive(None);
+            send_reply(session, Reply::status_page(501), ctx).await?;
+            return Ok(true);
+        }
         let req = session.req_header();
         let host_header = req
             .headers

@@ -21,6 +21,7 @@ import {
   HeartPulse,
   FileJson,
   ScrollText,
+  TriangleAlert,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -70,6 +71,7 @@ import type { PluginPhase } from "@/lib/constants"
 import type { ApiDefinition, ApiFlow, PolicyInstance, FlowContract } from "@/types/api"
 import { ContractPanel } from "./contract-panel"
 import { hasContract, countContractResponses } from "@/lib/contract-utils"
+import { routeExposureWarnings } from "@/lib/route-exposure"
 
 interface ApiFlowEditorProps {
   api: ApiDefinition
@@ -1919,6 +1921,13 @@ function FlowRouteHeader({
 }) {
   const [optionsOpen, setOptionsOpen] = useState(false)
 
+  // the published path, as the backend builds it: context path + flow path
+  const flowUri = flow.entrypoint.uri === "/" ? "" : flow.entrypoint.uri
+  const exposure = routeExposureWarnings({
+    uri: `${contextPath ?? ""}${flowUri}` || "/",
+    methods: flow.entrypoint.methods,
+  })
+
   const toggleMethod = (m: string) => {
     const methods = flow.entrypoint.methods.includes(m)
       ? flow.entrypoint.methods.filter((x) => x !== m)
@@ -2126,6 +2135,17 @@ function FlowRouteHeader({
               Nenhum selecionado = aceita todos os metodos
             </p>
           </div>
+
+          {exposure.length > 0 && (
+            <div className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-2">
+              {exposure.map((w) => (
+                <p key={w.kind} className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-400">
+                  <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-px" />
+                  {w.message}
+                </p>
+              ))}
+            </div>
+          )}
 
           {/* GraphQL Matching */}
           <div className="space-y-1.5">

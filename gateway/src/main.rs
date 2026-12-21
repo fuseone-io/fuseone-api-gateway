@@ -1,12 +1,15 @@
 use clap::Parser;
 use fuseone_gw::controlplane::ControlPlane;
+use fuseone_gw::deadline::WithHeaderDeadline;
 use fuseone_gw::dns::DnsCache;
 use fuseone_gw::provider::{self, Source};
 use fuseone_gw::proxy::Gateway;
 use fuseone_gw::tls::{normalize_sni, CertResolver};
+use pingora::apps::HttpServerOptions;
 use pingora::listeners::tls::TlsSettings;
 use pingora::server::configuration::ServerConf;
 use pingora::server::Server;
+use pingora::services::listening::Service;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -105,6 +108,26 @@ struct Args {
     /// How often to check the configuration source for changes.
     #[arg(long, env = "FUSEONE_GW_RELOAD_INTERVAL_MS", default_value_t = 1000)]
     reload_interval_ms: u64,
+
+    /// Seconds a client has to send a request's headers, from the
+    /// connection or from the request's first byte (nginx's
+    /// `client_header_timeout`).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_CLIENT_HEADER_TIMEOUT_SECS",
+        default_value_t = 60
+    )]
+    client_header_timeout_secs: u64,
+
+    /// Seconds an idle kept-alive client connection stays open (nginx's
+    /// `keepalive_timeout`; HTTP/2 connections too).
+    #[arg(long, env = "FUSEONE_GW_KEEPALIVE_TIMEOUT_SECS", default_value_t = 60)]
+    keepalive_timeout_secs: u64,
+
+    /// Requests a client connection serves before it is closed (nginx's
+    /// `keepalive_requests`).
+    #[arg(long, env = "FUSEONE_GW_KEEPALIVE_REQUESTS", default_value_t = 1000)]
+    keepalive_requests: u32,
 
     /// How long resolved upstream names are cached, in seconds.
     #[arg(long, env = "FUSEONE_GW_DNS_TTL_SECS", default_value_t = 10)]
@@ -225,11 +248,23 @@ fn main() {
     let mut server = Server::new_with_opt_and_conf(None, conf);
     server.bootstrap();
 
-    let mut proxy = pingora::proxy::http_proxy_service(
+    let mut app = pingora::proxy::http_proxy(
         &server.configuration,
         Gateway {
             store: store.clone(),
             dns: Arc::new(DnsCache::new(Duration::from_secs(args.dns_ttl_secs))),
+            keepalive_secs: args.keepalive_timeout_secs,
+        },
+    );
+    let mut options = HttpServerOptions::default();
+    options.keepalive_request_limit = Some(args.keepalive_requests);
+    options.h2_idle_timeout = Some(Duration::from_secs(args.keepalive_timeout_secs));
+    app.server_options = Some(options);
+    let mut proxy = Service::new(
+        "fuseone-gw".to_string(),
+        WithHeaderDeadline {
+            app: Arc::new(app),
+            timeout: Duration::from_secs(args.client_header_timeout_secs),
         },
     );
     proxy.add_tcp(&args.listen);

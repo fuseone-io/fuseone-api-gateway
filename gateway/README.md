@@ -82,6 +82,26 @@ longest literal start, then priority. A route per operation, with methods,
 proxies only what is mapped: anything else is a 404 that never reaches the
 upstream.
 
+## Client connections
+
+Limits as nginx's defaults in APISIX, checked against it in `bench/` (raw
+requests and slow clients):
+
+| Limit | Default | Flag |
+|---|---|---|
+| Request headers sent within | 60s, from the connection or the request's first byte (`client_header_timeout`; a byte now and then does not keep a connection) | `--client-header-timeout-secs` |
+| Idle kept-alive connection | 60s, HTTP/2 included (`keepalive_timeout`) | `--keepalive-timeout-secs` |
+| Requests per connection | 1000 (`keepalive_requests`) | `--keepalive-requests` |
+| Request line, a header line, all headers | 8 KiB / 8 KiB / 32 KiB: 414 or 400 | |
+
+A `Transfer-Encoding` other than `chunked` is answered 501 and the connection
+closed, so no body is read two ways. With both `Transfer-Encoding` and
+`Content-Length`, the body is read as chunked, `Content-Length` dropped and
+the connection closed (RFC 9112); nginx answers 400. Requests nginx accepts
+and fuseone-gw refuses (400): header names with characters outside the
+token set (nginx drops those headers), the absolute form
+(`GET http://host/path`), HTTP/0.9.
+
 ## Secrets
 
 Plugin settings and certificates can name a secret instead of holding it, as in
