@@ -58,6 +58,16 @@ func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(path, f.objs[path])
 	case http.MethodGet:
+		if !strings.Contains(path, "/") { // a list
+			var list []map[string]any
+			for key, v := range f.objs {
+				if strings.HasPrefix(key, path+"/") {
+					list = append(list, map[string]any{"key": "/apisix/" + key, "value": v})
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"list": list, "total": len(list)})
+			return
+		}
 		v, ok := f.objs[path]
 		if !ok {
 			w.WriteHeader(404)

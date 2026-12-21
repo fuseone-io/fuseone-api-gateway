@@ -3,66 +3,20 @@ package repository
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"math/rand/v2"
-	"net/url"
-	"os"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/database"
+	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
-// testPool gives a fresh, migrated database on the server of
-// TEST_DATABASE_URL, dropped when the test ends. Without the variable the
-// test is skipped.
-func testPool(t *testing.T) (*pgxpool.Pool, string) {
-	t.Helper()
-	base := os.Getenv("TEST_DATABASE_URL")
-	if base == "" {
-		t.Skip("TEST_DATABASE_URL not set")
-	}
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, base)
-	if err != nil {
-		t.Fatalf("connecting to %s: %v", base, err)
-	}
-	name := fmt.Sprintf("gwtest_%d", rand.Int64())
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Fatalf("creating database: %v", err)
-	}
-	u, _ := url.Parse(base)
-	u.Path = "/" + name
-	dsn := u.String()
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		pool.Close()
-		_, _ = admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
-		_ = admin.Close(ctx)
-	})
-	if err := database.RunMigrations(ctx, pool, zap.NewNop()); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
-	return pool, dsn
-}
+func testPool(t *testing.T) (*pgxpool.Pool, string) { return testdb.Pool(t) }
 
 func newEnv(t *testing.T, pool *pgxpool.Pool, slug string) uuid.UUID {
-	t.Helper()
-	var id uuid.UUID
-	err := pool.QueryRow(context.Background(),
-		`INSERT INTO environments (name, slug, admin_url) VALUES ($1, $1, '') RETURNING id`, slug).Scan(&id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return id
+	return testdb.Env(t, pool, slug)
 }
 
 func raw(s string) json.RawMessage { return json.RawMessage(s) }

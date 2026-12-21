@@ -1,0 +1,229 @@
+package controlplane
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/status"
+
+	"github.com/fuseone/api-gateway/internal/controlplane/pb"
+	"github.com/fuseone/api-gateway/internal/controlplane/pki"
+	"github.com/fuseone/api-gateway/internal/repository"
+)
+
+// fakeDataPlanes knows data planes by serial and records contacts.
+type fakeDataPlanes struct {
+	mu   sync.Mutex
+	dps  map[string]*repository.DataPlane
+	seen []int64
+}
+
+func (f *fakeDataPlanes) BySerial(_ context.Context, serial string) (*repository.DataPlane, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.dps[serial], nil
+}
+
+func (f *fakeDataPlanes) Seen(_ context.Context, _ uuid.UUID, rev int64, _, _, _ string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.seen = append(f.seen, rev)
+	return nil
+}
+
+type env struct {
+	ca     *pki.CA
+	addr   string
+	hub    *Hub
+	src    *fakeSource
+	dps    *fakeDataPlanes
+	envID  uuid.UUID
+	caPool *x509.CertPool
+}
+
+func start(t *testing.T) *env {
+	t.Helper()
+	ca, err := pki.NewCA("test CA", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := ca.IssueServer([]string{"127.0.0.1"}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _, _ := ca.PEM()
+	tlsConf, err := ServerTLS(certPEM, keyPEM, caPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := &fakeSource{revs: map[uuid.UUID]int64{}}
+	e := &env{ca: ca, src: src, hub: NewHub(src), envID: uuid.New(),
+		dps: &fakeDataPlanes{dps: map[string]*repository.DataPlane{}}, caPool: x509.NewCertPool()}
+	e.caPool.AddCert(ca.Cert)
+	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConf)))
+	pb.RegisterConfigDiscoveryServer(srv, NewServer(e.hub, e.dps, zap.NewNop()))
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.addr = lis.Addr().String()
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+	return e
+}
+
+// dataPlane issues a certificate, registers it unless `unknown`, and returns
+// a client using it.
+func (e *env) dataPlane(t *testing.T, name string, register bool) (pb.ConfigDiscoveryClient, string) {
+	t.Helper()
+	certPEM, keyPEM, serial, err := e.ca.IssueDataPlane(name, "production", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if register {
+		e.dps.mu.Lock()
+		e.dps.dps[serial] = &repository.DataPlane{ID: uuid.New(), EnvironmentID: e.envID,
+			EnvironmentSlug: "production", Name: name, CertSerial: serial}
+		e.dps.mu.Unlock()
+	}
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return e.client(t, &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: e.caPool,
+		ServerName: "127.0.0.1"}), serial
+}
+
+func (e *env) client(t *testing.T, conf *tls.Config) pb.ConfigDiscoveryClient {
+	t.Helper()
+	conn, err := grpc.NewClient(e.addr, grpc.WithTransportCredentials(credentials.NewTLS(conf)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	return pb.NewConfigDiscoveryClient(conn)
+}
+
+func watch(t *testing.T, c pb.ConfigDiscoveryClient) pb.ConfigDiscovery_WatchClient {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	t.Cleanup(cancel)
+	stream, err := c.Watch(ctx, &pb.WatchRequest{Version: "test", Hostname: "h"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return stream
+}
+
+// firstErr opens a stream and returns the error of opening it or of its
+// first message: a refused handshake can surface at either.
+func firstErr(c pb.ConfigDiscoveryClient) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	stream, err := c.Watch(ctx, &pb.WatchRequest{})
+	if err != nil {
+		return err
+	}
+	_, err = stream.Recv()
+	return err
+}
+
+func TestADataPlaneGetsItsEnvironmentThenEachNewRevision(t *testing.T) {
+	e := start(t)
+	e.src.set(e.envID, 4)
+	c, _ := e.dataPlane(t, "edge-1", true)
+	stream := watch(t, c)
+
+	first, err := stream.Recv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Revision != 4 || first.Environment != "production" || string(first.Config) != `{"rev":4}` {
+		t.Fatalf("first: %v", first)
+	}
+	e.src.set(e.envID, 5)
+	_ = e.hub.Changed(context.Background(), e.envID)
+	second, err := stream.Recv()
+	if err != nil || second.Revision != 5 {
+		t.Fatalf("second: %v %v", second, err)
+	}
+	e.dps.mu.Lock()
+	defer e.dps.mu.Unlock()
+	if len(e.dps.seen) < 2 || e.dps.seen[len(e.dps.seen)-1] != 5 {
+		t.Fatalf("contacts recorded: %v", e.dps.seen)
+	}
+}
+
+func TestUnknownAndRevokedDataPlanesAreRefused(t *testing.T) {
+	e := start(t)
+	unknown, _ := e.dataPlane(t, "stranger", false)
+	if err := firstErr(unknown); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unknown certificate: %v", err)
+	}
+
+	revoked, serial := e.dataPlane(t, "old", true)
+	now := time.Now()
+	e.dps.mu.Lock()
+	e.dps.dps[serial].RevokedAt = &now
+	e.dps.mu.Unlock()
+	if err := firstErr(revoked); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("revoked certificate: %v", err)
+	}
+}
+
+func TestRevokingEndsAnOpenStream(t *testing.T) {
+	e := start(t)
+	c, serial := e.dataPlane(t, "edge-1", true)
+	stream := watch(t, c)
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	e.hub.Kick([]string{serial})
+	if _, err := stream.Recv(); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("after revocation: %v", err)
+	}
+}
+
+func TestOnlyCertificatesOfTheControlPlaneCAGetIn(t *testing.T) {
+	e := start(t)
+	// No client certificate.
+	noCert := e.client(t, &tls.Config{RootCAs: e.caPool, ServerName: "127.0.0.1"})
+	if err := firstErr(noCert); err == nil {
+		t.Fatal("accepted without a client certificate")
+	}
+	// A certificate from another CA.
+	other, _ := pki.NewCA("other", time.Hour)
+	certPEM, keyPEM, _, _ := other.IssueDataPlane("edge-1", "production", time.Hour)
+	pair, _ := tls.X509KeyPair(certPEM, keyPEM)
+	foreign := e.client(t, &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: e.caPool,
+		ServerName: "127.0.0.1"})
+	if err := firstErr(foreign); err == nil {
+		t.Fatal("accepted a certificate from another CA")
+	}
+}
+
+func TestServerTLSIsTLS13PreferringHybridPostQuantum(t *testing.T) {
+	ca, _ := pki.NewCA("t", time.Hour)
+	certPEM, keyPEM, _ := ca.IssueServer([]string{"x"}, time.Hour)
+	caPEM, _, _ := ca.PEM()
+	conf, err := ServerTLS(certPEM, keyPEM, caPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conf.MinVersion != tls.VersionTLS13 || conf.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("min version %x, client auth %v", conf.MinVersion, conf.ClientAuth)
+	}
+	if len(conf.CurvePreferences) == 0 || conf.CurvePreferences[0] != tls.X25519MLKEM768 {
+		t.Fatalf("curves %v: X25519MLKEM768 must come first", conf.CurvePreferences)
+	}
+}
