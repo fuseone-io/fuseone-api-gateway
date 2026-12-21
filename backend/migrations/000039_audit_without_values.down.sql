@@ -1,0 +1,1 @@
+-- The values removed by the up migration cannot be restored.

@@ -3,8 +3,10 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"regexp"
 	"slices"
@@ -15,6 +17,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
 )
 
 // platformFlowKind is the gateway resource kind of platform flows.
@@ -25,6 +28,8 @@ type FlowStore interface {
 	List(ctx context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error)
 	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
 	Put(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error)
+	// Insert stores a new resource, repository.ErrExists if the id is in use.
+	Insert(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error)
 	Delete(ctx context.Context, env uuid.UUID, kind, id string) (int64, error)
 }
 
@@ -48,6 +53,9 @@ type PlatformFlowHandler struct {
 func NewPlatformFlowHandler(store FlowStore, envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *PlatformFlowHandler {
 	return &PlatformFlowHandler{store: store, envOf: envOf, audit: audit}
 }
+
+// maxExactInt is the largest integer a JSON number keeps exactly (2^53 - 1).
+const maxExactInt = 1<<53 - 1
 
 var flowID = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
@@ -88,6 +96,15 @@ func validateFlow(id string, body []byte) (json.RawMessage, error) {
 	if err := strs("methods", func(s string) bool { return slices.Contains(flowMethods, s) }); err != nil {
 		return nil, err
 	}
+	// fuseone-gw reads the snapshot as a whole: a flow it cannot parse would
+	// stop every later configuration (gateway/tests/contract).
+	for _, field := range []string{"name", "desc"} {
+		if v, ok := flow[field]; ok && v != nil {
+			if _, isStr := v.(string); !isStr {
+				return nil, fmt.Errorf("%s must be text", field)
+			}
+		}
+	}
 	if v, ok := flow["stage"]; ok && v != "pre" && v != "post" {
 		return nil, fmt.Errorf(`stage must be "pre" or "post"`)
 	}
@@ -96,7 +113,7 @@ func validateFlow(id string, body []byte) (json.RawMessage, error) {
 	}
 	if v, ok := flow["priority"]; ok {
 		n, isNum := v.(float64)
-		if !isNum || n != float64(int64(n)) {
+		if !isNum || n != math.Trunc(n) || math.Abs(n) > maxExactInt {
 			return nil, fmt.Errorf("priority must be an integer")
 		}
 	}
@@ -155,6 +172,10 @@ func (h *PlatformFlowHandler) Get(c *gin.Context) {
 }
 
 func (h *PlatformFlowHandler) save(c *gin.Context, id, action string, status int) {
+	write := h.store.Put
+	if action == "CREATE" {
+		write = h.store.Insert
+	}
 	env, ok := h.env(c)
 	if !ok {
 		return
@@ -169,12 +190,15 @@ func (h *PlatformFlowHandler) save(c *gin.Context, id, action string, status int
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", err.Error()))
 		return
 	}
-	if _, err := h.store.Put(c.Request.Context(), env, platformFlowKind, id, flow); err != nil {
-		h.audit.LogError(c, action, platformFlowKind, &id, string(flow), err.Error())
+	if _, err := write(c.Request.Context(), env, platformFlowKind, id, flow); errors.Is(err, repository.ErrExists) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", "a platform flow with this id exists"))
+		return
+	} else if err != nil {
+		h.audit.LogError(c, action, platformFlowKind, &id, auditSummary(flow), auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
 	}
-	h.audit.LogSuccess(c, action, platformFlowKind, &id, string(flow))
+	h.audit.LogSuccess(c, action, platformFlowKind, &id, auditSummary(flow))
 	c.JSON(status, model.NewDataResponse(flow))
 }
 
@@ -209,7 +233,7 @@ func (h *PlatformFlowHandler) Delete(c *gin.Context) {
 	}
 	id := c.Param("id")
 	if _, err := h.store.Delete(c.Request.Context(), env, platformFlowKind, id); err != nil {
-		h.audit.LogError(c, "DELETE", platformFlowKind, &id, "", err.Error())
+		h.audit.LogError(c, "DELETE", platformFlowKind, &id, "", auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
 	}

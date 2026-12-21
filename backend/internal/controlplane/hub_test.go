@@ -156,3 +156,106 @@ func TestRefreshAllCatchesUpMissedChanges(t *testing.T) {
 		t.Fatalf("got %d", got.Revision)
 	}
 }
+
+// A data plane reconnecting: its new stream subscribes while the old one,
+// the environment's last, goes away. The new one must stay registered and
+// get the next revision.
+func TestAReconnectingSubscriberKeepsGettingUpdates(t *testing.T) {
+	src := &fakeSource{revs: map[uuid.UUID]int64{}}
+	hub := NewHub(src)
+	ctx := context.Background()
+	env := uuid.New()
+	src.set(env, 1)
+
+	old, _, err := hub.Subscribe(ctx, env, "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 5000; i++ {
+		var fresh *Sub
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); hub.Unsubscribe(old) }()
+		go func() {
+			defer wg.Done()
+			s, _, err := hub.Subscribe(ctx, env, "s")
+			if err != nil {
+				t.Error(err)
+			}
+			fresh = s
+		}()
+		wg.Wait()
+		hub.mu.Lock()
+		registered := false
+		if st, ok := hub.envs[env]; ok {
+			_, registered = st.subs[fresh]
+		}
+		hub.mu.Unlock()
+		if !registered {
+			src.set(env, int64(i+2))
+			hub.RefreshAll(ctx)
+			select {
+			case <-fresh.Updates():
+			case <-time.After(100 * time.Millisecond):
+				t.Fatalf("after %d reconnections the new subscriber gets no updates", i+1)
+			}
+		}
+		old = fresh
+	}
+}
+
+// pausedSource answers its first read with revision 1 only after the test
+// changed the revision to 2 and notified the hub: the notification arrives
+// while the first subscriber of the environment is still reading.
+type pausedSource struct {
+	fakeSource
+	once    sync.Once
+	reading chan struct{}
+	resume  chan struct{}
+}
+
+func (p *pausedSource) Snapshot(ctx context.Context, env uuid.UUID) (repository.ConfigSnapshot, error) {
+	first := false
+	p.once.Do(func() { first = true })
+	if !first {
+		return p.fakeSource.Snapshot(ctx, env)
+	}
+	snap, err := p.fakeSource.Snapshot(ctx, env)
+	close(p.reading)
+	<-p.resume
+	return snap, err
+}
+
+func TestAChangeDuringTheFirstSubscriptionIsNotMissed(t *testing.T) {
+	env := uuid.New()
+	src := &pausedSource{fakeSource: fakeSource{revs: map[uuid.UUID]int64{env: 1}},
+		reading: make(chan struct{}), resume: make(chan struct{})}
+	hub := NewHub(src)
+	ctx := context.Background()
+
+	type subscribed struct {
+		sub  *Sub
+		snap repository.ConfigSnapshot
+	}
+	done := make(chan subscribed)
+	go func() {
+		sub, snap, err := hub.Subscribe(ctx, env, "dp-1")
+		if err != nil {
+			t.Error(err)
+		}
+		done <- subscribed{sub, snap}
+	}()
+	<-src.reading
+	src.set(env, 2)
+	if err := hub.Changed(ctx, env); err != nil {
+		t.Fatal(err)
+	}
+	close(src.resume)
+	got := <-done
+	if got.snap.Revision == 2 {
+		return // it read the change itself
+	}
+	if snap := next(t, got.sub); snap.Revision != 2 {
+		t.Fatalf("revision %d, want 2", snap.Revision)
+	}
+}

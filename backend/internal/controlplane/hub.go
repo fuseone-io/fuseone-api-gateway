@@ -62,27 +62,41 @@ func NewHub(src Snapshots) *Hub {
 // Subscribe registers a data plane (by certificate serial) on env and
 // returns the environment's current snapshot.
 func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub, repository.ConfigSnapshot, error) {
-	h.mu.Lock()
-	st, ok := h.envs[env]
-	h.mu.Unlock()
-	if !ok {
-		snap, err := h.src.Snapshot(ctx, env)
-		if err != nil {
-			return nil, repository.ConfigSnapshot{}, err
-		}
-		h.mu.Lock()
-		if st, ok = h.envs[env]; !ok {
-			st = &envState{snap: snap, subs: map[*Sub]struct{}{}}
-			h.envs[env] = st
-		}
-		h.mu.Unlock()
-	}
 	sub := &Sub{env: env, serial: serial,
 		updates: make(chan repository.ConfigSnapshot, 1), kicked: make(chan struct{})}
+	// The lookup and the registration happen under one lock: otherwise the
+	// environment's last subscriber could leave in between, taking the
+	// environment out of the hub, and this one would never hear of a change.
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	if st, ok := h.envs[env]; ok {
+		st.subs[sub] = struct{}{}
+		snap := st.snap
+		h.mu.Unlock()
+		return sub, snap, nil
+	}
+	h.mu.Unlock()
+
+	// A new environment: its snapshot is read without the lock.
+	snap, err := h.src.Snapshot(ctx, env)
+	if err != nil {
+		return nil, repository.ConfigSnapshot{}, err
+	}
+	h.mu.Lock()
+	st, ok := h.envs[env]
+	if !ok {
+		st = &envState{snap: snap, subs: map[*Sub]struct{}{}}
+		h.envs[env] = st
+	}
 	st.subs[sub] = struct{}{}
-	return sub, st.snap, nil
+	snap = st.snap
+	h.mu.Unlock()
+	if !ok {
+		// A change notified while the snapshot was read found the
+		// environment unwatched and was dropped: read it once more, so the
+		// subscriber does not wait for the next reconciliation.
+		_ = h.Changed(ctx, env)
+	}
+	return sub, snap, nil
 }
 
 // Unsubscribe removes a subscription; an environment without subscribers is

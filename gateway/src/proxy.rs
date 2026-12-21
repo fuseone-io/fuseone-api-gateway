@@ -448,7 +448,17 @@ impl ProxyHttp for Gateway {
         ctx.plugin.uri_params = found.params;
         ctx.plugin.route_uri = Some(found.uri);
         let route = &cfg.routes[index];
-        if let Some(limit) = route.body_limit {
+        // The platform flows of this request, chosen once: they decide, with
+        // the route, whether the body is read, then run.
+        let flows = cfg.flows_for(
+            &RequestInfo {
+                route_id: &route.id,
+                service_id: route.service_id.as_deref(),
+                ..routing
+            },
+            &ctx.plugin,
+        );
+        if let Some(limit) = cfg.body_limit(route, &flows) {
             ctx.plugin.request_body = Some(read_body(session, limit).await?);
         }
         let req = session.req_header();
@@ -464,7 +474,7 @@ impl ProxyHttp for Gateway {
             route_id: &route.id,
             service_id: route.service_id.as_deref(),
         };
-        let outcome = pipeline::run(&cfg, route, &info, &mut ctx.plugin).await;
+        let outcome = pipeline::run(&cfg, route, &flows, &info, &mut ctx.plugin).await;
         if let Some(ip) = &ctx.plugin.client_ip {
             ctx.client_ip = ip.clone();
         }

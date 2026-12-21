@@ -12,6 +12,7 @@ import { AppSidebar } from "@/components/app-sidebar"
 import { ThemeToggle } from "@/components/theme-toggle"
 import { BreadcrumbNav } from "@/components/breadcrumb-nav"
 import { EnvironmentSwitcher } from "@/components/environment-switcher"
+import { EnvironmentScope } from "@/components/environment-scope"
 import { api } from "@/lib/api-client"
 import { useUIStore } from "@/stores/ui-store"
 import { AIChatButton } from "@/components/ai-assistant/AIChatButton"
@@ -64,7 +65,7 @@ export default function DashboardLayout({
           <ThemeToggle />
         </header>
         <main className="flex-1 overflow-auto p-8">
-          {children}
+          <EnvironmentScope>{children}</EnvironmentScope>
         </main>
       </SidebarInset>
       <AIChatButton />

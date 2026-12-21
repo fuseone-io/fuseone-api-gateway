@@ -11,6 +11,7 @@ vi.mock("@/lib/api-client", () => ({
   api: {
     listPlatformFlows: vi.fn(),
     savePlatformFlow: vi.fn(),
+    createPlatformFlow: vi.fn(),
     deletePlatformFlow: vi.fn(),
   },
 }))
@@ -104,6 +105,7 @@ describe("usePlatformFlowStore", () => {
     usePlatformFlowStore.setState({ flows: [], loading: false })
     vi.mocked(api.listPlatformFlows).mockReset()
     vi.mocked(api.savePlatformFlow).mockReset()
+    vi.mocked(api.createPlatformFlow).mockReset()
     vi.mocked(api.deletePlatformFlow).mockReset()
   })
 
@@ -123,6 +125,13 @@ describe("usePlatformFlowStore", () => {
       { id: "a", name: "A", plugins: {} },
       { id: "b", plugins: {} },
     ])
+
+    // a new flow is created, never written over one with its id
+    vi.mocked(api.createPlatformFlow).mockResolvedValue({ id: "c", plugins: {} })
+    await usePlatformFlowStore.getState().createFlow({ id: "c", plugins: {} })
+    expect(api.createPlatformFlow).toHaveBeenCalledWith({ id: "c", plugins: {} })
+    expect(usePlatformFlowStore.getState().flows.map((f) => f.id)).toEqual(["a", "b", "c"])
+    usePlatformFlowStore.setState((s) => ({ flows: s.flows.filter((f) => f.id !== "c") }))
 
     vi.mocked(api.deletePlatformFlow).mockResolvedValue(undefined)
     await usePlatformFlowStore.getState().deleteFlow("a")

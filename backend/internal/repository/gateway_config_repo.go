@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -108,6 +109,26 @@ func (r *GatewayConfigRepository) Put(ctx context.Context, env uuid.UUID, kind, 
 	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)
 		return tag.RowsAffected() > 0, err
+	})
+}
+
+// ErrExists: Insert found a resource with that id.
+var ErrExists = errors.New("a resource with this id exists")
+
+// Insert stores a new resource; ErrExists if the id is in use, and the
+// revision does not move.
+func (r *GatewayConfigRepository) Insert(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
+	if err := checkKind(kind); err != nil {
+		return 0, err
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		tag, err := tx.Exec(ctx, `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+			VALUES ($1, $2, $3, $4, $5) ON CONFLICT (environment_id, kind, resource_id) DO NOTHING`,
+			env, kind, id, value, next)
+		if err == nil && tag.RowsAffected() == 0 {
+			err = ErrExists
+		}
+		return err == nil, err
 	})
 }
 
