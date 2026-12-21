@@ -760,6 +760,7 @@ mod tests {
                 name: Some("orders".into()),
                 service_name: None,
                 uris: vec!["/o/*".into()],
+                ..Default::default()
             })),
             route_uri: Some("/o/*".into()),
             ..PluginCtx::default()

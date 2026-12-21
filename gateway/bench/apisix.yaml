@@ -58,6 +58,9 @@ plugins:
   - client-control
   - hmac-auth
   - forward-auth
+  - opa
+  - ldap-auth
+  - authz-keycloak
   - openid-connect
   - graphql-allowlist
   - graphql-depth-limit

@@ -13,7 +13,7 @@ pub mod transform;
 
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
-pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, openid_connect};
+pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, opa, openid_connect};
 pub use security::{
     consumer_restriction, cors, csrf, request_validation, restrictions, threat_protection,
 };
@@ -96,6 +96,8 @@ pub struct Consumer {
     /// Set when those plugins cannot be built: requests by this consumer
     /// answer 503 rather than run without them.
     pub error: Option<String>,
+    /// The consumer as written (opa's `with_consumer`).
+    pub raw: Option<Arc<Value>>,
 }
 
 impl Consumer {
@@ -106,6 +108,7 @@ impl Consumer {
             custom_id: None,
             plugins: Vec::new(),
             error: None,
+            raw: None,
         }
     }
 }
@@ -206,6 +209,10 @@ pub struct PluginCtx {
     pub plugin_metadata: Arc<HashMap<String, Value>>,
     /// The matched route's labels (set by the pipeline).
     pub route_meta: Option<Arc<crate::engine::RouteMeta>>,
+    /// The listening address the request came in on (nginx's `server_addr`
+    /// and `server_port`), and the client's port (`remote_port`).
+    pub server_addr: Option<std::net::SocketAddr>,
+    pub remote_port: Option<u16>,
     /// Phase and plugin times, when fuseone-timing runs for the request.
     pub timing: Option<Box<observability::fuseone_timing::Timing>>,
     /// The request's span, once opentelemetry started it.
@@ -613,6 +620,7 @@ pub fn build(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
+        "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
         "openid-connect" => Ok(Some(Box::new(openid_connect::OpenidConnect::from_conf(
             conf,
         )?))),

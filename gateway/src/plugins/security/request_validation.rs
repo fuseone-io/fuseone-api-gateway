@@ -101,7 +101,7 @@ pub(crate) fn decode_form(body: &[u8]) -> Value {
 
 /// Request headers as `ngx.req.get_headers()`: lowercase names, repeated
 /// headers as arrays.
-fn headers(req: &RequestInfo) -> Value {
+pub(crate) fn headers(req: &RequestInfo) -> Value {
     let mut map = Map::new();
     for name in req.headers.keys() {
         let values: Vec<Value> = req

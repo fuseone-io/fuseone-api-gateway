@@ -68,6 +68,13 @@ services:
       VAULT_DEV_ROOT_TOKEN_ID: bench-root
     cap_add: [IPC_LOCK]
 
+  # opa plugin: a real Open Policy Agent with the policies in opa/
+  opa:
+    image: openpolicyagent/opa:1.10.1
+    command: ["run", "--server", "--disable-telemetry", "--addr=0.0.0.0:8181", "/policies"]
+    volumes:
+      - ./opa:/policies:ro
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]

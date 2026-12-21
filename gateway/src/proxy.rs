@@ -253,6 +253,44 @@ fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
     h
 }
 
+/// X-Forwarded-Proto, -Host and -Port, as APISIX 3.21 sets them before any
+/// plugin runs when no peer is trusted (its nginx.conf): the scheme, the Host
+/// header as sent (with its port), and the Host header's port or else the
+/// listener's. What the client sent under those names is replaced.
+fn set_forwarded_headers(
+    req: &mut RequestHeader,
+    https: bool,
+    server: Option<std::net::SocketAddr>,
+) -> Result<()> {
+    let host = req
+        .headers
+        .get("host")
+        .and_then(|h| h.to_str().ok())
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .or_else(|| req.uri.host().map(str::to_string))
+        .unwrap_or_default();
+    let port = host
+        .rsplit_once(':')
+        .map(|(_, p)| p)
+        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .map(str::to_string)
+        .or_else(|| server.map(|a| a.port().to_string()));
+    req.insert_header("x-forwarded-proto", if https { "https" } else { "http" })?;
+    if host.is_empty() {
+        req.remove_header("x-forwarded-host");
+    } else {
+        req.insert_header("x-forwarded-host", host)?;
+    }
+    match port {
+        Some(p) => req.insert_header("x-forwarded-port", p)?,
+        None => {
+            req.remove_header("x-forwarded-port");
+        }
+    }
+    Ok(())
+}
+
 /// What the loggers know of a served request.
 fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
     let req = session.req_header();
@@ -409,9 +447,15 @@ impl ProxyHttp for Gateway {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
+        ctx.plugin.server_addr = session.server_addr().and_then(|a| a.as_inet()).copied();
+        ctx.plugin.remote_port = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.port());
         ctx.https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         let host = normalize_host(host_header);
         ctx.norm_host = host.to_string();
+        set_forwarded_headers(session.req_header_mut(), ctx.https, ctx.plugin.server_addr)?;
         let req = session.req_header();
         let Some(normalized) = crate::uri::normalize(req.uri.path()) else {
             send_reply(session, Reply::status_page(400), ctx).await?;

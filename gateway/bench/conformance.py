@@ -262,6 +262,7 @@ def setup(base):
     routes.update(block3_routes())
     routes.update(block3b_routes())
     routes.update(block4_routes())
+    routes.update(opa_routes(base))
     routes.update(block5_routes())
     routes.update(graphql_routes())
     routes.update(threat_routes())
@@ -411,6 +412,32 @@ def block3b_routes():
         "b3-hmac": {"uri": "/conf/b3/hmac", "plugins": {"hmac-auth": {}}},
         "b3-hmac-body": {"uri": "/conf/b3/hmac-body", "plugins": {"hmac-auth": {
             "validate_request_body": True, "signed_headers": ["date", "digest"]}}},
+    }
+
+
+def opa_routes(base):
+    """opa against a real OPA server (opa/bench.rego). The upstream answers
+    X-User-ID under /conf/b4/."""
+    admin(base, "services/conf-opa-svc", {"name": "opasvc", "desc": "for opa",
+                                          "upstream_id": "bench"})
+    opa = lambda policy, **extra: {"host": "http://opa:8181", "policy": policy, **extra}
+    return {
+        "b4-opa": {"uri": "/conf/b4/opa", "plugins": {"opa": opa(
+            "bench/decide", send_headers_upstream=["X-User-ID", "X-Missing"])}},
+        "b4-opa-echo": {"uri": "/conf/b4/opa-echo", "name": "opa echo", "plugins": {
+            "opa": opa("bench/echo")}},
+        "b4-opa-echo-all": {"uri": "/conf/b4/opa-echo-all", "service_id": "conf-opa-svc",
+                            "labels": {"team": "a"}, "plugins": {
+            "key-auth": {}, "opa": opa("bench/echo", with_route=True, with_service=True,
+                                       with_consumer=True)}},
+        "b4-opa-echo-anon": {"uri": "/conf/b4/opa-echo-anon", "plugins": {
+            "opa": opa("bench/echo", with_route=True, with_service=True, with_consumer=True)}},
+        "b4-opa-undefined": {"uri": "/conf/b4/opa-undefined", "plugins": {
+            "opa": opa("bench/nothing/here")}},
+        "b4-opa-noallow": {"uri": "/conf/b4/opa-noallow", "plugins": {
+            "opa": opa("bench/noallow")}},
+        "b4-opa-down": {"uri": "/conf/b4/opa-down", "plugins": {"opa": {
+            "host": "http://127.0.0.1:1", "policy": "bench/decide", "timeout": 500}}},
     }
 
 
@@ -1059,6 +1086,20 @@ LOG_FORMAT = {**{v: "$" + v for v in LOG_VARS + LOG_TYPED}, "lit": "x", "num": 5
 def block4_cases():
     good = {"Authorization": "Bearer good"}
     return [
+        ("opa allowed", "GET", "/conf/b4/opa", {"x-opa": "allow", "X-User-ID": "spoof"}),
+        ("opa allowed, header removed", "GET", "/conf/b4/opa", {"x-opa": "bare", "X-User-ID": "spoof",
+                                                                "X-Missing": "spoof"}),
+        ("opa 401 with headers", "GET", "/conf/b4/opa", {"x-opa": "401"}),
+        ("opa object reason", "GET", "/conf/b4/opa", {"x-opa": "object"}),
+        ("opa default deny", "GET", "/conf/b4/opa", {}),
+        ("opa input", "POST", "/conf/b4/opa-echo?a=1&b&c=x&c=y&d=&e=%41+b",
+         {"X-Multi": "1", "Accept": "application/json", "Content-Type": "text/plain"}, "body"),
+        ("opa input route service consumer", "GET", "/conf/b4/opa-echo-all?x=1",
+         {"apikey": "conf-ann-key"}),
+        ("opa input no consumer", "GET", "/conf/b4/opa-echo-anon", {}),
+        ("opa undefined policy", "GET", "/conf/b4/opa-undefined", {}),
+        ("opa result without allow", "GET", "/conf/b4/opa-noallow", {}),
+        ("opa server down", "GET", "/conf/b4/opa-down", {}),
         ("forward-auth allowed", "GET", "/conf/b4/fa", good),
         ("forward-auth spoofed header", "GET", "/conf/b4/fa", {**good, "X-User-ID": "admin"}),
         ("forward-auth denied", "GET", "/conf/b4/fa?a=1&b", {"Authorization": "Bearer bad"}),
