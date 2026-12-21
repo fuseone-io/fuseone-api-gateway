@@ -163,3 +163,41 @@ func TestAuditErrorKeepsOnlyWhatHappened(t *testing.T) {
 		}
 	}
 }
+
+func TestSecretManagerAuditUsesGatewayStatus(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error_msg":"fixture-validation-message"}`))
+	}))
+	t.Cleanup(admin.Close)
+	audit := &fakeAuditor{}
+	h := NewGatewaySecretManagerHandler(fallbackRegistry(&config.APISIXConfig{AdminURL: admin.URL}), audit)
+	r := gin.New()
+	r.PUT("/secret-managers/:type/:name", h.Save)
+	r.DELETE("/secret-managers/:type/:name", h.Delete)
+
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		body := ""
+		if method == http.MethodPut {
+			body = `{"config":{"uri":"https://vault.example.com","prefix":"kv","token":"$env://FIXTURE"}}`
+		}
+		w := call(r, method, "/secret-managers/vault/example", body)
+		if w.Code != http.StatusBadGateway || (method == http.MethodPut && !strings.Contains(w.Body.String(), "fixture-validation-message")) {
+			t.Fatalf("%s should return the gateway error to the caller, got HTTP %d", method, w.Code)
+		}
+	}
+	if len(audit.details) != 2 {
+		t.Fatalf("got %d audit events, want 2", len(audit.details))
+	}
+	for i, entry := range audit.details {
+		safe := strings.HasSuffix(entry, "gateway refused the request (HTTP 400)")
+		if audit.actions[i] == "DELETE!" {
+			// Delete can return a generic error without a gateway status.
+			safe = safe || strings.HasSuffix(entry, "request failed")
+		}
+		if strings.Contains(entry, "fixture-validation-message") || !safe {
+			t.Errorf("unexpected audit error summary for %s", audit.actions[i])
+		}
+	}
+}

@@ -25,6 +25,7 @@ func TestOldAuditEntriesLoseTheirValues(t *testing.T) {
 	insert("ssls", `{"cert":"C","key":"SECRET-key","snis":["a.example.com"]}`)
 	insert("consumers", `{"username":"alice","plugins":{"key-auth":{"key":"SECRET-apikey"}}}`)
 	insert("secrets", `"SECRET-not-an-object"`)
+	insert("secret_manager", `{"name":"example","type":"vault"}`)
 	insert("platform_flows", `{"id":"f","plugins":{"limit-count":{"redis_password":"SECRET-redis"}}}`)
 	insert("user", `{"note":"kept"}`)
 
@@ -59,6 +60,13 @@ func TestOldAuditEntriesLoseTheirValues(t *testing.T) {
 	}
 	if got["secrets"] != `{"fields": [], "redacted": true}redacted` {
 		t.Errorf("secrets: %s", got["secrets"])
+	}
+	var message string
+	if err := pool.QueryRow(ctx, `SELECT error_message FROM audit_logs WHERE resource_type = 'secret_manager'`).Scan(&message); err != nil {
+		t.Fatal(err)
+	}
+	if message != "redacted" {
+		t.Error("expected the legacy secret manager error message to be redacted")
 	}
 	var user string
 	if err := pool.QueryRow(ctx, `SELECT details::text || error_message FROM audit_logs WHERE resource_type = 'user'`).Scan(&user); err != nil {

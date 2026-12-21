@@ -19,5 +19,5 @@ SET error_message = 'redacted'
 WHERE resource_type IN (
     'routes', 'services', 'upstreams', 'consumers', 'consumer_groups', 'ssls',
     'global_rules', 'plugin_configs', 'plugin_metadata', 'stream_routes',
-    'secrets', 'platform_flows')
+    'secrets', 'secret_manager', 'platform_flows')
   AND error_message IS NOT NULL AND error_message <> '';
