@@ -29,6 +29,7 @@ func TestImportCopiesEveryGatewayResourceOfAnEnvironment(t *testing.T) {
 		"consumers/ann":               {"username": "ann"},
 		"plugin_metadata/http-logger": {"id": "http-logger", "log_format": map[string]any{}},
 		"stream_routes/9":             {"id": "9"},
+		"secrets/vault/1":             {"id": "vault/1", "uri": "http://vault:8200"},
 	}}
 	srv := httptest.NewServer(admin)
 	defer srv.Close()
@@ -51,6 +52,9 @@ func TestImportCopiesEveryGatewayResourceOfAnEnvironment(t *testing.T) {
 	}
 	if _, ok := store.all["plugin_metadata"]["http-logger"]; !ok {
 		t.Fatalf("plugin metadata: %v", store.all["plugin_metadata"])
+	}
+	if _, ok := store.all["secrets"]["vault/1"]; !ok {
+		t.Fatalf("secret managers keyed by manager and id: %v", store.all["secrets"])
 	}
 	if _, ok := store.all["stream_routes"]; ok {
 		t.Fatal("stream_routes is not a gateway kind")

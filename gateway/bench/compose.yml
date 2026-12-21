@@ -59,6 +59,15 @@ services:
     environment:
       JAVA_OPT_EXT: -Xms256m -Xmx256m -Xmn128m
 
+  # secret references: Vault (dev server, KV v1 mounted at kv/ by
+  # conformance.py); AWS's and GCP's stand-ins are in logsink.
+  vault:
+    image: hashicorp/vault:1.20
+    command: ["server", "-dev", "-dev-listen-address=0.0.0.0:8200"]
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: bench-root
+    cap_add: [IPC_LOCK]
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]
@@ -77,6 +86,9 @@ services:
       - ./apisix.yaml:/usr/local/apisix/conf/config.yaml:ro
       - ../../custom-plugins:/opt/custom-plugins:ro
       - ./.logs:/logs
+    environment: &secret-env
+      BENCH_VAULT_TOKEN: bench-root
+      BENCH_SECRET_ENV: '{"token":"env-key-1"}'
     ports:
       - "19080:9080"
       - "19180:9180"
@@ -96,6 +108,7 @@ services:
       - ./certs:/certs:ro
       - ./.logs:/logs
     environment:
+      <<: *secret-env
       FUSEONE_GW_ADMIN_URL: http://apisix:9180
       FUSEONE_GW_ADMIN_KEY: bench-admin-key-0123456789abcdef
       FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091

@@ -30,7 +30,11 @@ func ImportGatewayConfig(ctx context.Context, client *APISIXClient, store Config
 		}
 		byID := make(map[string]json.RawMessage, len(list.List))
 		for _, node := range list.List {
-			id := node.Key[strings.LastIndex(node.Key, "/")+1:]
+			// the key after /apisix/<kind>/: secret managers' ids hold a slash
+			id := strings.TrimPrefix(node.Key, "/apisix/"+kind+"/")
+			if id == node.Key {
+				id = node.Key[strings.LastIndex(node.Key, "/")+1:]
+			}
 			if id == "" {
 				continue
 			}

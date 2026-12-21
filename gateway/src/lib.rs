@@ -15,5 +15,6 @@ pub mod plugins;
 pub mod provider;
 pub mod proxy;
 pub mod router;
+pub mod secrets;
 pub mod tls;
 pub mod vars;

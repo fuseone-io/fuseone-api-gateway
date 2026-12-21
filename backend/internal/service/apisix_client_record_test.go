@@ -169,13 +169,35 @@ func TestWritesAreRecordedWithTheStoredValue(t *testing.T) {
 func TestOnlyGatewayKindsAreRecorded(t *testing.T) {
 	c, rec, _ := newRecordingClient(t)
 	ctx := context.Background()
-	for _, resource := range []string{"stream_routes", "secrets/vault", "consumers/ann/credentials"} {
+	for _, resource := range []string{"stream_routes", "secrets", "secrets/vault/x", "consumers/ann/credentials"} {
 		if _, err := c.CreateWithID(ctx, resource, "x", json.RawMessage(`{}`)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if len(rec.got) != 0 {
 		t.Fatalf("recorded %+v", rec.got)
+	}
+}
+
+// Secret managers live at secrets/<manager>/<id>: recorded as the kind
+// secrets with the id <manager>/<id>, as the data planes look them up.
+func TestSecretManagersAreRecordedByManagerAndID(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	ctx := context.Background()
+	if _, err := c.CreateWithID(ctx, "secrets/vault", "1", json.RawMessage(`{"uri":"http://vault:8200"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Delete(ctx, "secrets/vault", "1"); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.got) != 2 {
+		t.Fatalf("recorded %+v", rec.got)
+	}
+	if put := rec.got[0]; put.op != "put" || put.kind != "secrets" || put.id != "vault/1" || put.value["uri"] != "http://vault:8200" {
+		t.Fatalf("put: %+v", put)
+	}
+	if del := rec.got[1]; del.op != "delete" || del.kind != "secrets" || del.id != "vault/1" {
+		t.Fatalf("delete: %+v", del)
 	}
 }
 
