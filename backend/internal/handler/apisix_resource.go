@@ -15,11 +15,11 @@ import (
 // APISIXResourceHandler provides generic CRUD for any APISIX resource type
 type APISIXResourceHandler struct {
 	registry     *service.APISIXClientRegistry
-	audit        *middleware.AuditLogger
+	audit        Auditor
 	resourceName string // e.g., "routes", "services", "upstreams"
 }
 
-func NewAPISIXResourceHandler(registry *service.APISIXClientRegistry, audit *middleware.AuditLogger, resourceName string) *APISIXResourceHandler {
+func NewAPISIXResourceHandler(registry *service.APISIXClientRegistry, audit Auditor, resourceName string) *APISIXResourceHandler {
 	return &APISIXResourceHandler{
 		registry:     registry,
 		audit:        audit,
@@ -76,12 +76,12 @@ func (h *APISIXResourceHandler) Create(c *gin.Context) {
 
 	result, err := client.Create(c.Request.Context(), h.resourceName, body)
 	if err != nil {
-		h.audit.LogError(c, "CREATE", h.resourceName, nil, string(body), err.Error())
+		h.audit.LogError(c, "CREATE", h.resourceName, nil, auditSummary(body), err.Error())
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}
 
-	h.audit.LogSuccess(c, "CREATE", h.resourceName, nil, string(body))
+	h.audit.LogSuccess(c, "CREATE", h.resourceName, nil, auditSummary(body))
 	c.JSON(http.StatusCreated, model.NewDataResponse(json.RawMessage(result)))
 }
 
@@ -101,12 +101,12 @@ func (h *APISIXResourceHandler) Update(c *gin.Context) {
 
 	result, err := client.Update(c.Request.Context(), h.resourceName, id, body)
 	if err != nil {
-		h.audit.LogError(c, "UPDATE", h.resourceName, &id, string(body), err.Error())
+		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), err.Error())
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}
 
-	h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, string(body))
+	h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, auditSummary(body))
 	c.JSON(http.StatusOK, model.NewDataResponse(json.RawMessage(result)))
 }
 
@@ -126,12 +126,12 @@ func (h *APISIXResourceHandler) Patch(c *gin.Context) {
 
 	result, err := client.Patch(c.Request.Context(), h.resourceName, id, body)
 	if err != nil {
-		h.audit.LogError(c, "UPDATE", h.resourceName, &id, string(body), err.Error())
+		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), err.Error())
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}
 
-	h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, string(body))
+	h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, auditSummary(body))
 	c.JSON(http.StatusOK, model.NewDataResponse(json.RawMessage(result)))
 }
 
