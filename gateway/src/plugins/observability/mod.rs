@@ -7,6 +7,7 @@ pub mod elasticsearch_logger;
 pub mod file_logger;
 pub mod fuseone_timing;
 pub mod http_logger;
+pub mod kafka_logger;
 pub mod logger;
 pub mod opentelemetry;
 pub mod otlp;
@@ -31,6 +32,9 @@ pub struct BatchedLogger {
     priority: i32,
     logger: logger::Logger,
     batcher: batch::Batcher,
+    /// Log the request as it came instead of the entry (kafka-logger's
+    /// `meta_format: origin`).
+    original: bool,
     envelope: Option<Envelope>,
 }
 
@@ -67,6 +71,11 @@ impl Plugin for BatchedLogger {
         None
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
+        if self.original {
+            self.batcher
+                .push(Value::from(self.logger.original(req, ctx)));
+            return;
+        }
         if let Some(entry) = self.logger.entry(req, ctx) {
             let entry = match &self.envelope {
                 Some(wrap) => wrap(entry, req, ctx),

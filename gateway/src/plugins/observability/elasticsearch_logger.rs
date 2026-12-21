@@ -238,6 +238,7 @@ impl ElasticsearchLogger {
                 Arc::new(sink),
                 &BACKLOG,
             ),
+            original: false,
             envelope: Some(Box::new(
                 move |doc, req, ctx| json!({"index": index_name(&index, req, ctx), "doc": doc}),
             )),

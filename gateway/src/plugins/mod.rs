@@ -631,6 +631,9 @@ pub fn build(
         "http-logger" => Ok(Some(Box::new(
             observability::http_logger::HttpLogger::from_conf(conf)?,
         ))),
+        "kafka-logger" => Ok(Some(Box::new(
+            observability::kafka_logger::KafkaLogger::from_conf(conf)?,
+        ))),
         "sls-logger" => Ok(Some(Box::new(
             observability::sls_logger::SlsLogger::from_conf(conf)?,
         ))),

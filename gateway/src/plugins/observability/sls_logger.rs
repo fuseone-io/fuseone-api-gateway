@@ -163,6 +163,7 @@ impl SlsLogger {
                 })),
                 &BACKLOG,
             ),
+            original: false,
             envelope: Some(envelope),
         })
     }

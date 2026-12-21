@@ -157,6 +157,7 @@ by all its routes, and expired windows and buckets are forgotten.
 | elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
 | clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP, credentials in `X-ClickHouse-*` headers, several endpoints |
 | skywalking-logger | ✅ | SkyWalking OAP `/v3/logs`: the log as a JSON string, service and instance names (`$hostname`), the URI as endpoint, trace context from `sw8` |
+| kafka-logger | ✅ | brokers or broker_list, key and lua-resty-kafka's partitioner (CRC32 of the key, else in turn), SASL PLAIN and SCRAM-SHA-256/512, TLS (`tls.verify`), `meta_format` default or origin; Kafka 3 and 4 |
 | sls-logger | ✅ | Alibaba Cloud Log Service: RFC 5424 over TLS (`ssl_verify`), project, logstore and access key as structured data |
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
@@ -226,6 +227,10 @@ error pages (502, 504) and run the response phases, as in APISIX.
   that match no route are not logged (APISIX runs global rules on them).
   skywalking-logger uses TLS for an `https` endpoint_addr and the scheme's default
   port when it has none (APISIX speaks plain HTTP and fails without a port).
+  kafka-logger uses the current Produce API (APISIX's lua-resty-kafka speaks v0-v2,
+  which Kafka 4 removed), so `api_version` and the `producer_*` settings are accepted
+  and unused; writes wait for all in-sync replicas whatever `required_acks` says; the
+  topic must exist. Its TLS is rustls with classical key exchange (no X25519MLKEM768).
   sls-logger opens one connection per batch (APISIX keeps it alive); its APP-NAME
   stays `apisix`, so existing queries keep matching.
 - gzip: `buffers` is checked but unused (the encoder grows as needed). Compressed

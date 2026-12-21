@@ -178,6 +178,7 @@ impl SkywalkingLogger {
                 }),
                 &BACKLOG,
             ),
+            original: false,
             envelope: Some(envelope(
                 c.service_name.unwrap_or_else(|| "APISIX".into()),
                 instance,
