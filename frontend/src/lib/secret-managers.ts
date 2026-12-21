@@ -2,6 +2,17 @@ import type { GatewaySecretManager, SaveSecretManagerRequest } from "@/types/api
 
 export type ManagerType = "vault" | "aws" | "gcp"
 
+/** The managers the gateway resolves `$secret://` references with. */
+export const MANAGER_TYPE_LABELS: Record<ManagerType, { label: string; description: string }> = {
+  vault: { label: "HashiCorp Vault", description: "Store secrets in HashiCorp Vault" },
+  aws: { label: "AWS Secrets Manager", description: "Store secrets in AWS Secrets Manager" },
+  gcp: { label: "GCP Secret Manager", description: "Store secrets in Google Cloud Secret Manager" },
+}
+
+export function isManagerType(type: string): type is ManagerType {
+  return Object.hasOwn(MANAGER_TYPE_LABELS, type)
+}
+
 export interface ManagerField {
   key: string
   required?: boolean

@@ -1823,3 +1823,37 @@ fn platform_flows_apply_to_every_matching_route() {
         "flows run only on requests that matched a route"
     );
 }
+
+#[test]
+fn a_flow_reads_bodies_only_where_it_applies() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({
+        "routes": [
+            {"id": "gql", "uri": "/graphql", "upstream": up},
+            {"id": "upload", "uri": "/upload", "upstream": up}
+        ],
+        "platform_flows": [
+            {"id": "gql-depth", "uris": ["/graphql"],
+             "plugins": {"graphql-depth-limit": {"max_depth": 2}}}
+        ]
+    }));
+    let c = client();
+    // larger than what a body-reading plugin can buffer and replay
+    let upload = "x".repeat(70_000);
+    let r = c
+        .post(format!("{}/upload", gw.base))
+        .body(upload.clone())
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200, "the flow does not cover /upload");
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["body"].as_str().map(str::len), Some(upload.len()));
+
+    let r = c
+        .post(format!("{}/graphql", gw.base))
+        .header("content-type", "application/json")
+        .body(json!({"query": "{ a { b { c } } }"}).to_string())
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 400, "where it applies, the flow reads the body");
+}

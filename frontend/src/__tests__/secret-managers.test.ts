@@ -136,3 +136,10 @@ describe("useSecretManagerStore", () => {
     expect(useSecretManagerStore.getState().managers.map((m) => m.id)).toEqual(["aws/main"])
   })
 })
+
+describe("manager types", () => {
+  it("offers only the types the form can edit", async () => {
+    const { MANAGER_TYPE_LABELS, MANAGER_FIELDS } = await import("@/lib/secret-managers")
+    expect(Object.keys(MANAGER_TYPE_LABELS).sort()).toEqual(Object.keys(MANAGER_FIELDS).sort())
+  })
+})
