@@ -114,7 +114,7 @@ export default function DataPlanesPage() {
             <TableRow className="bg-muted/50 hover:bg-muted/50">
               <TableHead>{t("name")}</TableHead>
               <TableHead>{t("status")}</TableHead>
-              <TableHead>{t("revision")}</TableHead>
+              <TableHead title={t("revisionHint")}>{t("revision")}</TableHead>
               <TableHead>{t("lastSeen")}</TableHead>
               <TableHead>{t("version")}</TableHead>
               <TableHead>{t("certificate")}</TableHead>

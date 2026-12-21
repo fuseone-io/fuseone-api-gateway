@@ -73,7 +73,11 @@ docker compose exec logsink wget -qO- 127.0.0.1:8080/summary
 docker compose exec logsink wget -qO- 127.0.0.1:8080/mismatches
 ```
 
-`agree`/`disagree` count requests both gateways answered, by status code.
+`agree`/`disagree` count requests both gateways answered, compared by status
+code and the route that served them (`compared`); `paired_share` is the share
+of logged requests that were paired. The URI sent upstream, route parameters
+and bodies are not compared here: the conformance suite in `gateway/bench`
+checks them case by case.
 `apisix_only` is a request the mirror did not deliver (or fuseone-gw did not
 log) within 120 s; `fuseone_gw_only` includes traffic sent straight to
 `gateway-next`. Every disagreement is also appended to `mismatches.jsonl` in

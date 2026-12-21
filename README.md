@@ -74,19 +74,18 @@ What works today:
 
 - APISIX-compatible routing (on the normalized path, as APISIX), upstreams, services, consumers, consumer groups, plugin configs, global rules and plugin metadata.
 - The APISIX plugins FuseOne uses (authentication including OpenID Connect bearer tokens, rate limiting, transformations, security, all its loggers) and all FuseOne plugins: the GraphQL guards, `threat-protection`, `data-masking`, `http-callout`, `api-composition`, `opentelemetry` and `fuseone-timing`.
-- **Its own control plane**: the configuration lives in PostgreSQL and the backend's `control-plane` streams it to the data planes over gRPC with mTLS, no etcd. APISIX can still be the source while both run side by side.
+- **Its own control plane**: the configuration lives in PostgreSQL and the backend's `control-plane` streams it to the data planes over gRPC with mTLS, no etcd. APISIX can still be the source while both run side by side. The console lists the data planes of each environment and can revoke them.
 - **Platform flows**: policies the platform runs before or after every API's own, which APIs cannot override.
-- Secret references (`$env://`, `$secret://` with Vault, AWS Secrets Manager and GCP Secret Manager).
+- Secret references (`$env://`, `$secret://` with Vault, AWS Secrets Manager and GCP Secret Manager), the managers set up in the console.
 - TLS with SNI certificates and post-quantum key exchange (X25519MLKEM768); client connection limits (header timeout, keep-alive limits).
 - Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 459 out of 459 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
 
 What is missing:
 
 - Stream proxy (TCP/UDP) and the AI gateway plugins.
-- Console pages for data planes and secret managers.
 - Production hardening of the operations side, and a published image or Helm chart.
 
-To try it, start the platform with the `fuseone-gw` profile: it serves the same routes as APISIX on port **9081**.
+To compare it with APISIX, start the platform with the `fuseone-gw` profile: it reads the routes from APISIX's Admin API and serves them on port **9081**. Platform flows and the certificates recorded by the console come only from the control plane: [`gateway/README.md`](gateway/README.md) shows how to run fuseone-gw from it (`--control-plane`), as the demo in [`deploy/demo`](deploy/demo) does.
 
 ```bash
 docker compose --profile fuseone-gw up -d

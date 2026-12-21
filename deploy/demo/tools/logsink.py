@@ -26,6 +26,7 @@ MISMATCH_FILE_MAX = 20 << 20
 
 lock = threading.Lock()
 pending = {}  # request id -> (received_at, side, entry)
+COMPARED = ("status", "route_id")
 counts = {"paired": 0, "agree": 0, "disagree": 0, "apisix_only": 0, "fuseone_gw_only": 0, "no_request_id": 0}
 # Unpaired requests by status: APISIX mirrors only what it proxies, so a
 # request it rejects itself (403 threat-protection, 429 rate limit...) never
@@ -64,7 +65,9 @@ def record(side, entry):
         counts["paired"] += 1
         a, b = (entry, other[2]) if side == "apisix" else (other[2], entry)
         sa, sb = brief(a), brief(b)
-        if sa["status"] == sb["status"]:
+        # what a pair compares: the status and the route that served it (not
+        # the URI sent upstream nor the bodies: see gateway/bench)
+        if all(sa[k] == sb[k] for k in COMPARED):
             counts["agree"] += 1
             return
         counts["disagree"] += 1
@@ -128,7 +131,10 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             if self.path.startswith("/mismatches"):
                 return self._json(200, list(recent_mismatches)[-50:])
-            summary = dict(counts, unpaired_by_status=unpaired_status, pending=len(pending),
+            seen = counts["paired"] + counts["apisix_only"] + counts["fuseone_gw_only"] + counts["no_request_id"]
+            summary = dict(counts, compared=list(COMPARED),
+                           paired_share=round(counts["paired"] / seen, 4) if seen else None,
+                           unpaired_by_status=unpaired_status, pending=len(pending),
                            uptime_s=int(time.time() - started))
             for side, values in latency.items():
                 v = list(values)
