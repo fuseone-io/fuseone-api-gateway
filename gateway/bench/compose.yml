@@ -44,6 +44,21 @@ services:
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_HEAP_OPTS: -Xmx384m -Xms384m
 
+  # rocketmq-logger's nameserver and broker (remoting protocol, as APISIX's
+  # lua-resty-rocketmq). ACL off; the broker announces itself by name.
+  rocketmq-namesrv:
+    image: apache/rocketmq:5.3.1
+    command: ["sh", "mqnamesrv"]
+    environment:
+      JAVA_OPT_EXT: -Xms128m -Xmx128m -Xmn64m
+
+  rocketmq-broker:
+    image: apache/rocketmq:5.3.1
+    depends_on: [rocketmq-namesrv]
+    command: ["sh", "-c", "printf 'brokerIP1=rocketmq-broker\\nautoCreateTopicEnable=false\\n' > /tmp/broker.conf && exec sh mqbroker -n rocketmq-namesrv:9876 -c /tmp/broker.conf"]
+    environment:
+      JAVA_OPT_EXT: -Xms256m -Xmx256m -Xmn128m
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]

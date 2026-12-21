@@ -199,6 +199,7 @@ RUN = str(int(time.time()))
 # kafka-logger: a topic per run, so earlier runs' messages stay out
 KAFKA_TOPIC = f"bench-logs-{RUN}"
 KAFKA = ["docker", "exec", "fogw-bench-kafka-1"]
+ROCKETMQ = ["docker", "exec", "fogw-bench-rocketmq-broker-1", "sh", "mqadmin"]
 
 
 def block3_routes():
@@ -329,6 +330,12 @@ def block4_routes():
                          "sasl_config": {"mechanism": "PLAIN", "user": "bench", "password": "bench-secret"}}],
             "kafka_topic": KAFKA_TOPIC, "key": "sasl", "batch_max_size": 1,
             "log_format": {"probe": "$http_x_probe", "u": "$uri", "st": "$status"}}}},
+        "w3-log-rocketmq": {"uri": "/conf/w3/log-rocketmq", "plugins": {"rocketmq-logger": {
+            "nameserver_list": ["rocketmq-namesrv:9876"], "topic": KAFKA_TOPIC, "key": "user-1",
+            "tag": "bench", "batch_max_size": 1, "include_req_body": True}}},
+        "w3-log-rocketmq-origin": {"uri": "/conf/w3/log-rocketmq-origin", "plugins": {"rocketmq-logger": {
+            "nameserver_list": ["rocketmq-namesrv:9876"], "topic": KAFKA_TOPIC, "key": "origin",
+            "meta_format": "origin", "include_req_body": True, "batch_max_size": 1}}},
         "b4-mirror": {"uri": "/conf/b4/mirror", "plugins": {"proxy-mirror": {
             "host": "http://upstream", "path": "/conf/b4/sink", "sample_ratio": 1}}},
         "b4-mirror-prefix": {"uri": "/conf/b4/mirror-prefix", "plugins": {"proxy-mirror": {
@@ -1190,6 +1197,56 @@ def kafka_crosscheck(args):
     return results
 
 
+def rocketmq_messages(topic, want):
+    """Messages of `topic` as (queue, keys, tags, body), read with mqadmin
+    printMsg (one MSGID line per message, its body after BODY: and up to
+    the next MSGID, origin bodies spanning lines)."""
+    records = []
+    for _ in range(30):
+        out = subprocess.run(ROCKETMQ + ["printMsg", "-n", "rocketmq-namesrv:9876", "-t", topic,
+                                         "-c", "UTF-8", "-d", "true"],
+                             capture_output=True, text=True).stdout
+        records = []
+        for line in out.split("\n"):
+            m = re.match(r"MSGID: \S+ MessageExt \[.*?queueId=(\d+),.*?properties=\{(.*?)\}, body=.*?BODY: (.*)$", line)
+            if m:
+                props = dict(p.split("=", 1) for p in m.group(2).split(", ") if "=" in p)
+                records.append([int(m.group(1)), props.get("KEYS"), props.get("TAGS"), m.group(3)])
+            elif records and not line.startswith(("minOffset", "-----")):
+                records[-1][3] += "\n" + line
+        if len(records) >= want:
+            break
+        time.sleep(0.5)
+    return [tuple(r) for r in records]
+
+
+def rocketmq_crosscheck(args):
+    """rocketmq-logger: the messages each gateway sends, their keys and tags."""
+    subprocess.run(ROCKETMQ + ["updateTopic", "-n", "rocketmq-namesrv:9876", "-c", "DefaultCluster",
+                               "-t", KAFKA_TOPIC, "-w", "4", "-r", "4"], capture_output=True, check=True)
+    requests = [
+        ("rocketmq", "POST", "/conf/w3/log-rocketmq?a=1", {"Content-Type": "text/plain"}, "hello"),
+        ("rocketmq origin", "POST", "/conf/w3/log-rocketmq-origin?b=2", {"X-Extra": "1"}, "raw body"),
+    ]
+    for name, method, path, headers, body in requests:
+        for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+            http(method, base + path, {**headers, "X-Probe": f"{gw} {name}"}, body)
+    seen = {}
+    for queue, keys, tags, value in rocketmq_messages(KAFKA_TOPIC, 2 * len(requests)):
+        if keys == "origin":
+            probe, entry = origin_request(value)
+        else:
+            entry = json.loads(value)
+            probe = entry["request"]["headers"].pop("x-probe", None)
+        seen[probe] = (queue, keys, tags, normalize_log(entry))
+    results = []
+    for name, *_ in requests:
+        a, g = seen.get(f"apisix {name}"), seen.get(f"gw {name}")
+        ok = a is not None and a == g
+        results.append((f"log {name}", ok, "" if ok else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
 def introspection_crosscheck(args):
     """The requests the provider's introspection endpoint gets from each
     gateway: credentials, content type, add-on headers and form."""
@@ -1567,7 +1624,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = kafka_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    intro = kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

@@ -38,7 +38,7 @@ fn partition(key: Option<&str>, counter: u64, partitions: usize) -> usize {
 
 /// The message of a batch: the entry alone (a string as is) when batches
 /// hold one, else a JSON array.
-fn message(entries: &[Value], batch_max_size: usize) -> String {
+pub(super) fn message(entries: &[Value], batch_max_size: usize) -> String {
     if batch_max_size == 1 {
         return match entries.first() {
             Some(Value::String(s)) => s.clone(),

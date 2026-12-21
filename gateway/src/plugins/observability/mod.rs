@@ -8,6 +8,7 @@ pub mod file_logger;
 pub mod fuseone_timing;
 pub mod http_logger;
 pub mod kafka_logger;
+pub mod rocketmq_logger;
 pub mod logger;
 pub mod opentelemetry;
 pub mod otlp;
