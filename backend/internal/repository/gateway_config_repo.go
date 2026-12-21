@@ -250,3 +250,14 @@ func (r *GatewayConfigRepository) Get(ctx context.Context, env uuid.UUID, kind, 
 	}
 	return value, err == nil, err
 }
+
+// Revision is the environment's configuration revision (0 before any change).
+func (r *GatewayConfigRepository) Revision(ctx context.Context, env uuid.UUID) (int64, error) {
+	var rev int64
+	err := r.pool.QueryRow(ctx, `SELECT revision FROM gateway_config_revisions
+		WHERE environment_id = $1`, env).Scan(&rev)
+	if err == pgx.ErrNoRows {
+		return 0, nil
+	}
+	return rev, err
+}

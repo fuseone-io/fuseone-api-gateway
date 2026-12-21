@@ -39,7 +39,10 @@ console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
 
 - **Identity.** Each data plane has its own client certificate from the control plane's CA
   (`control-plane dp issue --env prod --name edge-1`). The certificate's serial says
-  which environment it gets; `control-plane dp revoke` ends its stream at once.
+  which environment it gets; `control-plane dp revoke` ends its stream at once. The
+  console's **Data Planes** page lists them (connected or not, revision, version,
+  certificate expiry) and revokes them; issuing stays on the CLI, since it needs the CA
+  key. A live stream is recorded every minute, so "connected" is at most a few minutes old.
 - **TLS.** 1.3 only, X25519MLKEM768 preferred, on both sides. fuseone-gw uses its own
   OpenSSL here too and trusts only the control plane's CA, not the system's.
 - **Changes.** Each environment has a revision that grows with every change; a change

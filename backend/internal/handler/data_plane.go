@@ -1,0 +1,93 @@
+package handler
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+
+	"github.com/fuseone/api-gateway/internal/middleware"
+	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
+)
+
+// DataPlaneStore is the data plane registry (DataPlaneRepository).
+type DataPlaneStore interface {
+	List(ctx context.Context, env uuid.UUID) ([]repository.DataPlane, error)
+	Revoke(ctx context.Context, env uuid.UUID, name string) ([]string, error)
+}
+
+// Revisions reads an environment's configuration revision.
+type Revisions interface {
+	Revision(ctx context.Context, env uuid.UUID) (int64, error)
+}
+
+// DataPlaneHandler shows the fuseone-gw data planes of an environment and
+// revokes them. Issuing one needs the control plane's CA key, which stays
+// offline: that is `control-plane dp issue`, never the console.
+type DataPlaneHandler struct {
+	store     DataPlaneStore
+	revisions Revisions
+	envOf     func(context.Context, uuid.UUID) (uuid.UUID, error)
+	audit     Auditor
+}
+
+func NewDataPlaneHandler(store DataPlaneStore, revisions Revisions,
+	envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *DataPlaneHandler {
+	return &DataPlaneHandler{store: store, revisions: revisions, envOf: envOf, audit: audit}
+}
+
+func (h *DataPlaneHandler) env(c *gin.Context) (uuid.UUID, bool) {
+	env, err := h.envOf(c.Request.Context(), middleware.GetEnvironmentID(c))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
+		return uuid.Nil, false
+	}
+	return env, true
+}
+
+// List answers the environment's revision and its data planes.
+func (h *DataPlaneHandler) List(c *gin.Context) {
+	env, ok := h.env(c)
+	if !ok {
+		return
+	}
+	dps, err := h.store.List(c.Request.Context(), env)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
+		return
+	}
+	rev, err := h.revisions.Revision(c.Request.Context(), env)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
+		return
+	}
+	if dps == nil {
+		dps = []repository.DataPlane{}
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{"revision": rev, "data_planes": dps}))
+}
+
+// Revoke revokes data plane :name: its stream ends at once and its
+// certificate is refused from then on.
+func (h *DataPlaneHandler) Revoke(c *gin.Context) {
+	env, ok := h.env(c)
+	if !ok {
+		return
+	}
+	name := c.Param("name")
+	serials, err := h.store.Revoke(c.Request.Context(), env, name)
+	if err != nil {
+		h.audit.LogError(c, "REVOKE", "data_plane", &name, "", err.Error())
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
+		return
+	}
+	if len(serials) == 0 {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "no active data plane named "+name))
+		return
+	}
+	h.audit.LogSuccess(c, "REVOKE", "data_plane", &name, fmt.Sprintf(`{"serials":%q}`, serials))
+	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{"revoked": name, "serials": serials}))
+}

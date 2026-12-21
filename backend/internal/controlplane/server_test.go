@@ -51,7 +51,11 @@ type env struct {
 	caPool *x509.CertPool
 }
 
-func start(t *testing.T) *env {
+func start(t *testing.T) *env { return startWith(t, 0) }
+
+// startWith starts a server that records a live stream's contact every
+// `heartbeat` (0: the default).
+func startWith(t *testing.T, heartbeat time.Duration) *env {
 	t.Helper()
 	ca, err := pki.NewCA("test CA", time.Hour)
 	if err != nil {
@@ -71,7 +75,11 @@ func start(t *testing.T) *env {
 		dps: &fakeDataPlanes{dps: map[string]*repository.DataPlane{}}, caPool: x509.NewCertPool()}
 	e.caPool.AddCert(ca.Cert)
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConf)))
-	pb.RegisterConfigDiscoveryServer(srv, NewServer(e.hub, e.dps, zap.NewNop()))
+	server := NewServer(e.hub, e.dps, zap.NewNop())
+	if heartbeat > 0 {
+		server.Heartbeat = heartbeat
+	}
+	pb.RegisterConfigDiscoveryServer(srv, server)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -225,5 +233,35 @@ func TestServerTLSIsTLS13PreferringHybridPostQuantum(t *testing.T) {
 	}
 	if len(conf.CurvePreferences) == 0 || conf.CurvePreferences[0] != tls.X25519MLKEM768 {
 		t.Fatalf("curves %v: X25519MLKEM768 must come first", conf.CurvePreferences)
+	}
+}
+
+func TestALiveStreamIsRecordedAsSeen(t *testing.T) {
+	e := startWith(t, 20*time.Millisecond)
+	e.src.set(e.envID, 7)
+	c, _ := e.dataPlane(t, "edge-1", true)
+	stream := watch(t, c)
+	if _, err := stream.Recv(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		e.dps.mu.Lock()
+		n := len(e.dps.seen)
+		e.dps.mu.Unlock()
+		if n >= 4 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("contacts while idle: %d", n)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	e.dps.mu.Lock()
+	defer e.dps.mu.Unlock()
+	for _, rev := range e.dps.seen {
+		if rev != 7 {
+			t.Fatalf("seen %v", e.dps.seen)
+		}
 	}
 }

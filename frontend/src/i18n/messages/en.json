@@ -95,6 +95,7 @@
     "observability": "Observability",
     "testing": "Testing",
     "monitoring": "Monitoring",
+    "dataPlanes": "Data Planes",
     "reports": "Reports",
     "administration": "Administration",
     "auditLog": "Audit Log",
@@ -114,6 +115,7 @@
     "streamRoutes": "Stream Proxy",
     "secrets": "Secrets",
     "monitoring": "Monitoring",
+    "dataPlanes": "Data Planes",
     "audit": "Audit Log",
     "settings": "Settings",
     "users": "Users",
@@ -2619,6 +2621,35 @@
       "hosts": "Invalid host.",
       "vars": "A JSON list of expressions.",
       "plugins": "A JSON object."
+    }
+  },
+  "dataPlanes": {
+    "title": "Data Planes",
+    "description": "The API Gateway nodes that serve traffic and follow this environment's configuration",
+    "refresh": "Refresh",
+    "currentRevision": "Current configuration revision",
+    "issueHint": "A data plane gets its certificate from the control plane, whose CA key stays offline. Issue one on the control plane host:",
+    "name": "Name",
+    "status": "Status",
+    "revision": "Revision",
+    "lastSeen": "Last seen",
+    "version": "Version",
+    "certificate": "Certificate",
+    "empty": "No data planes yet",
+    "never": "never",
+    "behind": "{n} behind",
+    "expires": "expires {when}",
+    "revoke": "Revoke",
+    "revokeTitle": "Revoke {name}?",
+    "revokeConfirm": "Its connection ends at once and its certificate is refused from then on. It keeps serving the last configuration it received until restarted; a new certificate must be issued to bring it back.",
+    "revoked": "{name} revoked",
+    "revokeFailed": "Revoke failed",
+    "state": {
+      "online": "Connected",
+      "offline": "Disconnected",
+      "never": "Never connected",
+      "revoked": "Revoked",
+      "expired": "Certificate expired"
     }
   }
 }

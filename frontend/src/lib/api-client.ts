@@ -165,6 +165,15 @@ export const api = {
       method: "DELETE",
     }),
 
+  // fuseone-gw data planes (issued with the control plane CLI)
+  listDataPlanes: () =>
+    request<{ data: import("@/types/data-plane").DataPlaneList }>("/api/data-planes").then((r) => r.data),
+
+  revokeDataPlane: (name: string) =>
+    request<{ data: unknown }>(`/api/data-planes/${encodeURIComponent(name)}/revoke`, {
+      method: "POST",
+    }).then(() => undefined),
+
   // Platform flows (kept by the control plane, not in the gateway's admin API)
   listPlatformFlows: () =>
     request<{ data: import("@/types/platform-flow").PlatformFlowList }>("/api/platform-flows").then(
