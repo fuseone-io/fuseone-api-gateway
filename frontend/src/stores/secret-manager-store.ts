@@ -1,6 +1,6 @@
 import { create } from "zustand"
 import { api } from "@/lib/api-client"
-import { onEnvironmentChange } from "@/lib/active-environment"
+import { isEnvironmentChange, latestOnly, onEnvironmentChange } from "@/lib/active-environment"
 import type { GatewaySecretManager, SaveSecretManagerRequest } from "@/types/api"
 
 interface SecretManagerState {
@@ -17,18 +17,23 @@ interface SecretManagerState {
 
 const byId = (a: GatewaySecretManager, b: GatewaySecretManager) => a.id.localeCompare(b.id)
 
+const managersRead = latestOnly()
+
 export const useSecretManagerStore = create<SecretManagerState>((set) => ({
   managers: [],
   loading: false,
   loaded: false,
 
   fetchManagers: async () => {
+    const current = managersRead()
     set({ loading: true })
     try {
       const managers = await api.listSecretManagers()
-      set({ managers: [...(managers || [])].sort(byId), loaded: true })
+      if (current()) set({ managers: [...(managers || [])].sort(byId), loaded: true })
+    } catch (err) {
+      if (current() && !isEnvironmentChange(err)) throw err
     } finally {
-      set({ loading: false })
+      if (current()) set({ loading: false })
     }
   },
 
