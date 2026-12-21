@@ -2,3 +2,4 @@
 certs/
 generated/
 credentials.txt
+__pycache__/
