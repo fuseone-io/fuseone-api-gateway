@@ -13,6 +13,13 @@ apisix:
       - 9105
       - 9106
       - 9107
+      - addr: 9108
+        tls: true
+      - addr: 9109
+        tls_passthrough: true
+      - addr: 9110
+        tls: true
+        tls_passthrough: true
   # FuseOne's own plugins (../../custom-plugins), as in the dashboard's compose
   extra_lua_path: "/opt/custom-plugins/?.lua;/opt/bench-stubs/?.lua"
   enable_admin: true

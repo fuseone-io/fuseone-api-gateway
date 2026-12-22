@@ -15,6 +15,17 @@
 //! copies bytes both ways until either side closes or nothing moves for the
 //! idle timeout. A connection no route takes, or that a plugin refuses, is
 //! closed.
+//!
+//! TLS, by port, as APISIX's `stream_proxy` listeners: on
+//! `--stream-tls-ports` the gateway terminates TLS with the certificate of
+//! the server name asked for, and routes by that name (`sni`, `snis`); on
+//! `--stream-passthrough-ports` it reads the server name from the
+//! ClientHello and passes the encrypted bytes on; on a port in both, a route
+//! with `tls_passthrough` gets the encrypted bytes and the others the
+//! decrypted ones. Routes with a server name are tried first: exact names,
+//! then `*.` wildcards, longest first; then the routes without one.
+
+mod hello;
 
 use crate::config::{Service, Snapshot, StreamRoute as RouteConf};
 use crate::dns::DnsCache;
@@ -25,6 +36,7 @@ use crate::metrics::metrics;
 use crate::plugins::{self, Outcome, PluginCtx, PluginRef, RequestInfo};
 use crate::provider::Store;
 use log::{debug, error, info, warn};
+use openssl::ssl::SslAcceptor;
 use serde_json::{Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
@@ -100,18 +112,57 @@ impl std::fmt::Display for Ports {
     }
 }
 
-static ALLOWED: OnceLock<Ports> = OnceLock::new();
-
-/// Sets the ports stream routes may open; compiled configurations warn of
-/// routes outside them. Call once, at startup.
-pub fn set_ports(ports: Ports) {
-    let _ = ALLOWED.set(ports);
+/// The stream ports and what the gateway does with TLS on them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Modes {
+    /// Ports stream routes may open (`--stream-ports`).
+    pub ports: Ports,
+    /// Ports that terminate TLS (`--stream-tls-ports`).
+    pub tls: Ports,
+    /// Ports that route TLS by the ClientHello's server name without
+    /// terminating it (`--stream-passthrough-ports`).
+    pub passthrough: Ports,
 }
 
-/// The ports stream routes may open (see [`set_ports`]).
+/// What a stream port does with TLS.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Mode {
+    Plain,
+    Tls,
+    Passthrough,
+    /// Terminated or passed through, as the route says.
+    Mixed,
+}
+
+impl Modes {
+    pub fn mode(&self, port: u16) -> Mode {
+        match (self.tls.contains(port), self.passthrough.contains(port)) {
+            (false, false) => Mode::Plain,
+            (true, false) => Mode::Tls,
+            (false, true) => Mode::Passthrough,
+            (true, true) => Mode::Mixed,
+        }
+    }
+}
+
+static MODES: OnceLock<Modes> = OnceLock::new();
+
+/// Sets the stream ports and their TLS modes; compiled configurations warn
+/// of routes that cannot match on them. Call once, at startup.
+pub fn set_modes(modes: Modes) {
+    let _ = MODES.set(modes);
+}
+
+fn modes() -> &'static Modes {
+    static NONE: OnceLock<Modes> = OnceLock::new();
+    MODES
+        .get()
+        .unwrap_or_else(|| NONE.get_or_init(Modes::default))
+}
+
+/// The ports stream routes may open (see [`set_modes`]).
 pub fn allowed() -> &'static Ports {
-    static NONE: Ports = Ports(Vec::new());
-    ALLOWED.get().unwrap_or(&NONE)
+    &modes().ports
 }
 
 // ---- compiled routes --------------------------------------------------------
@@ -122,6 +173,11 @@ pub struct Route {
     pub server_port: Option<u16>,
     server_addr: Option<IpMatcher>,
     remote_addr: Option<IpMatcher>,
+    /// The server names it takes (lowercase); empty: any connection.
+    pub snis: Vec<String>,
+    /// On a port that both terminates and passes TLS through, the
+    /// connection's bytes go on still encrypted.
+    pub passthrough: bool,
     /// By descending priority.
     pub plugins: Vec<PluginRef>,
     pub balancer: Option<Arc<Balancer>>,
@@ -148,12 +204,59 @@ impl Route {
 #[derive(Default)]
 pub struct Routes {
     pub routes: Vec<Route>,
+    /// Routes by exact server name, in configuration order.
+    exact: HashMap<String, Vec<usize>>,
+    /// Routes by wildcard (`*.example.com` kept as `.example.com`, `*` as
+    /// ``), the longest first.
+    wildcard: Vec<(String, Vec<usize>)>,
+    /// Routes without a server name.
+    other: Vec<usize>,
 }
 
 impl Routes {
-    /// The route that takes a connection arriving on `local` from `peer`.
-    pub fn find(&self, local: SocketAddr, peer: SocketAddr) -> Option<&Route> {
-        self.routes.iter().find(|r| r.takes(local, peer))
+    fn new(routes: Vec<Route>) -> Self {
+        let mut exact: HashMap<String, Vec<usize>> = HashMap::new();
+        let mut wildcard: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut other = Vec::new();
+        for (i, r) in routes.iter().enumerate() {
+            if r.snis.is_empty() {
+                other.push(i);
+            }
+            for sni in &r.snis {
+                match sni.strip_prefix('*') {
+                    Some(suffix) => match wildcard.iter_mut().find(|(s, _)| s == suffix) {
+                        Some((_, v)) => v.push(i),
+                        None => wildcard.push((suffix.to_string(), vec![i])),
+                    },
+                    None => exact.entry(sni.clone()).or_default().push(i),
+                }
+            }
+        }
+        wildcard.sort_by_key(|(s, _)| std::cmp::Reverse(s.len()));
+        Routes {
+            routes,
+            exact,
+            wildcard,
+            other,
+        }
+    }
+
+    /// The route that takes a connection arriving on `local` from `peer`,
+    /// asking for server name `sni` (TLS).
+    pub fn find(&self, local: SocketAddr, peer: SocketAddr, sni: Option<&str>) -> Option<&Route> {
+        let named = sni.into_iter().flat_map(|sni| {
+            let wild = self
+                .wildcard
+                .iter()
+                .filter(move |(suffix, _)| sni.ends_with(suffix.as_str()))
+                .map(|(_, v)| v);
+            self.exact.get(sni).into_iter().chain(wild)
+        });
+        named
+            .chain(std::iter::once(&self.other))
+            .flatten()
+            .map(|&i| &self.routes[i])
+            .find(|r| r.takes(local, peer))
     }
 
     /// The ports routes name.
@@ -169,40 +272,46 @@ fn matcher(what: &str, addr: &Option<String>, errors: &mut Vec<String>) -> Optio
         .ok()
 }
 
-/// Compiles the stream routes of `s`. `ports` are the ports the gateway may
-/// open (see [`set_ports`]); routes naming another port are kept, and warned
-/// of: only a `--stream-listen` listener on that port takes them.
+/// Compiles the stream routes of `s` for the ports set with [`set_modes`];
+/// routes that cannot match on them are kept, and warned of: a
+/// `--stream-listen` listener may still take them.
 pub fn compile(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
     services: &HashMap<&str, &Service>,
     warnings: &mut Vec<String>,
 ) -> Routes {
-    compile_with(s, upstreams, services, allowed(), warnings)
+    compile_with(s, upstreams, services, modes(), warnings)
 }
 
 pub fn compile_with(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
     services: &HashMap<&str, &Service>,
-    ports: &Ports,
+    modes: &Modes,
     warnings: &mut Vec<String>,
 ) -> Routes {
     let mut routes = Vec::new();
     for r in &s.stream_routes {
-        if r.sni.is_some() || !r.snis.is_empty() || r.tls_passthrough == Some(true) {
-            // These take TLS connections by server name only; without
-            // them a plain connection never matched in APISIX either.
-            warnings.push(format!(
-                "stream route {}: TLS routes (sni, tls_passthrough) are not supported yet",
-                r.id
-            ));
-            continue;
-        }
+        let named = r.sni.is_some() || !r.snis.is_empty();
         if let Some(p) = r.server_port {
-            if !ports.contains(p) {
+            let mode = modes.mode(p);
+            if !modes.ports.contains(p) {
                 warnings.push(format!(
                     "stream route {}: server_port {p} is not in --stream-ports",
+                    r.id
+                ));
+            } else if named && mode == Mode::Plain {
+                warnings.push(format!(
+                    "stream route {}: sni matches TLS connections only, and port {p} is \
+                     not in --stream-tls-ports or --stream-passthrough-ports",
+                    r.id
+                ));
+            }
+            if r.tls_passthrough == Some(true) && mode == Mode::Tls {
+                warnings.push(format!(
+                    "stream route {}: tls_passthrough needs port {p} in \
+                     --stream-passthrough-ports too; its connections are terminated",
                     r.id
                 ));
             }
@@ -214,7 +323,7 @@ pub fn compile_with(
             warnings.push(format!("stream route {}: {e}", r.id));
         }
     }
-    Routes { routes }
+    Routes::new(routes)
 }
 
 fn compile_route(
@@ -303,6 +412,13 @@ fn compile_route(
         server_port: r.server_port,
         server_addr,
         remote_addr,
+        snis: r
+            .sni
+            .iter()
+            .chain(&r.snis)
+            .map(|s| crate::tls::normalize_sni(s))
+            .collect(),
+        passthrough: r.tls_passthrough == Some(true),
         plugins,
         balancer,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
@@ -322,6 +438,56 @@ pub struct Listeners {
     pub ports: Ports,
     /// `--stream-listen` listeners, bound at startup.
     pub fixed: std::sync::Mutex<Vec<std::net::TcpListener>>,
+    /// Terminates TLS on `--stream-tls-ports` (see [`acceptor`]).
+    pub acceptor: Option<Arc<SslAcceptor>>,
+    /// The server name of TLS connections that ask for none, for their
+    /// certificate and their route (APISIX's `fallback_sni`).
+    pub fallback_sni: Option<String>,
+}
+
+/// The TLS server of the stream ports: the certificate is chosen by the
+/// server name asked for, from the configuration being served (`fallback`
+/// for clients that ask for none), as on the HTTPS listener.
+pub fn acceptor(
+    store: Store,
+    groups: &str,
+    fallback: Option<String>,
+) -> Result<SslAcceptor, String> {
+    use crate::tls::normalize_sni;
+    use openssl::ssl::{NameType, SniError, SslMethod};
+    use pingora::tls::ext::{ssl_add_chain_cert, ssl_use_certificate, ssl_use_private_key};
+    let mut b =
+        SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(|e| e.to_string())?;
+    b.set_groups_list(groups).map_err(|e| e.to_string())?;
+    b.set_servername_callback(move |ssl, _| {
+        let sni = ssl
+            .servername(NameType::HOST_NAME)
+            .map(normalize_sni)
+            .or_else(|| fallback.clone());
+        let miss = |reason: &str| {
+            metrics().tls_sni_misses.with_label_values(&[reason]).inc();
+            Err(SniError::ALERT_FATAL)
+        };
+        let Some(sni) = sni else {
+            return miss("no_sni");
+        };
+        let cfg = store.load();
+        let Some(cert) = cfg.tls.lookup(&sni) else {
+            return miss("unknown_sni");
+        };
+        ssl_use_certificate(ssl, &cert.chain[0])
+            .and_then(|_| ssl_use_private_key(ssl, &cert.key))
+            .and_then(|_| {
+                cert.chain[1..]
+                    .iter()
+                    .try_for_each(|c| ssl_add_chain_cert(ssl, c))
+            })
+            .map_err(|e| {
+                error!("stream: TLS certificate for {sni}: {e}");
+                SniError::ALERT_FATAL
+            })
+    });
+    Ok(b.build())
 }
 
 /// The ports to listen on for `routes`: those they name within `allowed`,
@@ -340,6 +506,8 @@ impl pingora::services::background::BackgroundService for Listeners {
         let shared = Arc::new(Shared {
             store: self.store.clone(),
             dns: self.dns.clone(),
+            acceptor: self.acceptor.clone(),
+            fallback_sni: self.fallback_sni.clone(),
         });
         let fixed: Vec<std::net::TcpListener> =
             std::mem::take(&mut *self.fixed.lock().unwrap_or_else(|p| p.into_inner()));
@@ -426,6 +594,8 @@ impl pingora::services::background::BackgroundService for Listeners {
 struct Shared {
     store: Store,
     dns: Arc<DnsCache>,
+    acceptor: Option<Arc<SslAcceptor>>,
+    fallback_sni: Option<String>,
 }
 
 async fn accept(listener: TcpListener, shared: Arc<Shared>) {
@@ -464,15 +634,26 @@ fn count(route: &str, result: &str) {
 }
 
 async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &Shared) {
+    let Some((client, sni, raw)) = open(client, local, peer, shared).await else {
+        count("", "tls_error");
+        return;
+    };
+    let sni = match modes().mode(local.port()) {
+        Mode::Plain => sni,
+        _ => sni.or_else(|| shared.fallback_sni.clone()),
+    };
     // Only what the connection needs outlives this: a long connection must
     // not keep the whole configuration revision it started with.
-    let Some((route_id, balancer, ctx)) = admit(&shared.store.load_full(), local, peer) else {
+    let Some((route_id, balancer, ctx)) =
+        admit(&shared.store.load_full(), local, peer, sni.as_deref())
+    else {
         return;
     };
     if !ctx.delay.is_zero() {
         tokio::time::sleep(ctx.delay).await;
     }
-    let Some(upstream) = connect(&balancer, &shared.dns).await else {
+    // Encrypted bytes go on as they are.
+    let Some(upstream) = connect(&balancer, &shared.dns, !raw).await else {
         warn!("stream route {route_id}: no upstream node reachable");
         count(&route_id, "upstream_error");
         return;
@@ -489,6 +670,93 @@ async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &
     drop(ctx);
 }
 
+/// nginx's `preread_timeout`: time to send the ClientHello.
+const PREREAD_TIMEOUT: Duration = Duration::from_secs(30);
+/// nginx's `ssl_handshake_timeout`.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The connection as the route will see it, by the port's TLS mode: the
+/// stream (decrypted when the gateway terminates TLS), the server name
+/// asked for, and whether the bytes are still encrypted. `None` when TLS
+/// failed.
+async fn open(
+    mut client: TcpStream,
+    local: SocketAddr,
+    peer: SocketAddr,
+    shared: &Shared,
+) -> Option<(Box<dyn Io>, Option<String>, bool)> {
+    let mode = modes().mode(local.port());
+    if mode == Mode::Plain {
+        return Some((Box::new(client), None, false));
+    }
+    if mode == Mode::Tls {
+        let s = terminate(client, shared).await?;
+        let sni = servername(&s);
+        return Some((Box::new(s), sni, false));
+    }
+    let read = tokio::time::timeout(PREREAD_TIMEOUT, hello::read(&mut client)).await;
+    let (bytes, hello) = match read {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            debug!("stream: reading the ClientHello of {peer}: {e}");
+            return None;
+        }
+        Err(_) => {
+            debug!("stream: no ClientHello from {peer} in time");
+            return None;
+        }
+    };
+    let sni = match hello {
+        hello::Hello::Tls(sni) => sni.map(|s| crate::tls::normalize_sni(&s)),
+        _ => None,
+    };
+    let client = hello::Rewind::new(bytes, client);
+    let pass = mode == Mode::Passthrough || {
+        let cfg = shared.store.load();
+        let name = sni.as_deref().or(shared.fallback_sni.as_deref());
+        cfg.stream
+            .find(local, peer, name)
+            .is_some_and(|r| r.passthrough)
+    };
+    if pass {
+        return Some((Box::new(client), sni, true));
+    }
+    let s = terminate(client, shared).await?;
+    let sni = servername(&s);
+    Some((Box::new(s), sni, false))
+}
+
+/// The TLS handshake with the client.
+async fn terminate<S: AsyncRead + AsyncWrite + Unpin>(
+    s: S,
+    shared: &Shared,
+) -> Option<tokio_openssl::SslStream<S>> {
+    let acceptor = shared.acceptor.as_ref()?;
+    let ssl = openssl::ssl::Ssl::new(acceptor.context()).ok()?;
+    let mut s = tokio_openssl::SslStream::new(ssl, s).ok()?;
+    match tokio::time::timeout(HANDSHAKE_TIMEOUT, Pin::new(&mut s).accept()).await {
+        Ok(Ok(())) => {
+            let group = crate::tls::negotiated_group(s.ssl()).unwrap_or_default();
+            metrics()
+                .tls_handshakes
+                .with_label_values(&[s.ssl().version_str(), &group])
+                .inc();
+            Some(s)
+        }
+        Ok(Err(e)) => {
+            debug!("stream: TLS handshake: {e}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+fn servername<S>(s: &tokio_openssl::SslStream<S>) -> Option<String> {
+    s.ssl()
+        .servername(openssl::ssl::NameType::HOST_NAME)
+        .map(crate::tls::normalize_sni)
+}
+
 /// Finds the connection's route and runs its plugins: the route's id and
 /// upstream, and the plugins' context (delay, held counts); `None` when
 /// the connection is to be closed.
@@ -496,8 +764,9 @@ fn admit(
     cfg: &crate::engine::Compiled,
     local: SocketAddr,
     peer: SocketAddr,
+    sni: Option<&str>,
 ) -> Option<(String, Arc<Balancer>, PluginCtx)> {
-    let Some(route) = cfg.stream.find(local, peer) else {
+    let Some(route) = cfg.stream.find(local, peer, sni) else {
         debug!("stream: no route for {peer} on {local}");
         count("", "no_route");
         return None;
@@ -548,7 +817,9 @@ fn admit(
 }
 
 /// Connects to a node of the upstream, trying others when that fails.
-async fn connect(b: &Balancer, dns: &DnsCache) -> Option<Box<dyn Io>> {
+/// `tls`: whether the upstream's `tls` scheme applies (not to bytes passed
+/// through still encrypted).
+async fn connect(b: &Balancer, dns: &DnsCache, tls: bool) -> Option<Box<dyn Io>> {
     let started = Instant::now();
     let mut tried = Vec::new();
     while let Some(node) = b.pick(&tried) {
@@ -558,7 +829,7 @@ async fn connect(b: &Balancer, dns: &DnsCache) -> Option<Box<dyn Io>> {
             let addr = dns.resolve(&node.host, node.port).await?;
             let tcp = TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
-            if !b.tls {
+            if !(b.tls && tls) {
                 return Ok(Box::new(tcp) as Box<dyn Io>);
             }
             let sni = match &b.pass_host {
@@ -602,7 +873,7 @@ async fn connect(b: &Balancer, dns: &DnsCache) -> Option<Box<dyn Io>> {
 
 /// Copies both ways until both sides are done; `false` when the
 /// connection was closed for being idle.
-async fn relay(client: TcpStream, upstream: Box<dyn Io>, idle: Duration) -> bool {
+async fn relay(client: Box<dyn Io>, upstream: Box<dyn Io>, idle: Duration) -> bool {
     let start = Instant::now();
     let last = Arc::new(AtomicU64::new(0));
     let mut client = Tracked {
@@ -692,6 +963,14 @@ mod tests {
     use serde_json::json;
 
     fn routes(v: Value, ports: &str) -> (Routes, Vec<String>) {
+        let modes = Modes {
+            ports: Ports::parse(ports).unwrap(),
+            ..Default::default()
+        };
+        routes_with(v, &modes)
+    }
+
+    fn routes_with(v: Value, modes: &Modes) -> (Routes, Vec<String>) {
         let s = Snapshot::from_json(&v.to_string()).unwrap();
         let upstreams: plugins::Upstreams = s
             .upstreams
@@ -700,13 +979,7 @@ mod tests {
             .collect();
         let services = s.services.iter().map(|x| (x.id.as_str(), x)).collect();
         let mut warnings = Vec::new();
-        let r = compile_with(
-            &s,
-            &upstreams,
-            &services,
-            &Ports::parse(ports).unwrap(),
-            &mut warnings,
-        );
+        let r = compile_with(&s, &upstreams, &services, modes, &mut warnings);
         (r, warnings)
     }
 
@@ -740,7 +1013,8 @@ mod tests {
             "9100-9199",
         );
         assert!(warnings.is_empty(), "{warnings:?}");
-        let find = |local: &str, peer: &str| r.find(addr(local), addr(peer)).map(|r| r.id.as_str());
+        let find =
+            |local: &str, peer: &str| r.find(addr(local), addr(peer), None).map(|r| r.id.as_str());
         assert_eq!(find("192.168.1.1:9100", "10.1.1.1:5000"), Some("office"));
         assert_eq!(find("192.168.1.1:9100", "172.16.0.1:5000"), Some("lan"));
         assert_eq!(find("192.168.1.2:9100", "172.16.0.1:5000"), Some("any9100"));
@@ -802,7 +1076,7 @@ mod tests {
         assert_eq!(warnings.len(), 6);
         // the route stays: its port's connections do not fall to another route
         assert_eq!(
-            r.find(addr("127.0.0.1:9100"), addr("127.0.0.1:1"))
+            r.find(addr("127.0.0.1:9100"), addr("127.0.0.1:1"), None)
                 .unwrap()
                 .id,
             "redis"
@@ -810,19 +1084,31 @@ mod tests {
     }
 
     #[test]
-    fn tls_routes_wait_and_foreign_ports_are_warned_of() {
+    fn routes_that_cannot_match_on_their_port_are_warned_of() {
         let up = json!({"nodes": {"127.0.0.1:1": 1}});
-        let (r, warnings) = routes(
+        let modes = Modes {
+            ports: Ports::parse("9100-9199").unwrap(),
+            tls: Ports::parse("9110-9119").unwrap(),
+            passthrough: Ports::parse("9120-9129").unwrap(),
+        };
+        let (r, warnings) = routes_with(
             json!({"stream_routes": [
-                {"id": "sni", "server_port": 9100, "sni": "db.example", "upstream": up},
-                {"id": "far", "server_port": 5432, "upstream": up}
+                {"id": "plain-sni", "server_port": 9100, "sni": "db.example", "upstream": up},
+                {"id": "far", "server_port": 5432, "upstream": up},
+                {"id": "tls-sni", "server_port": 9110, "sni": "db.example", "upstream": up},
+                {"id": "pass-sni", "server_port": 9120, "sni": "db.example", "upstream": up},
+                {"id": "tls-pass", "server_port": 9110, "tls_passthrough": true, "upstream": up}
             ]}),
-            "9100-9199",
+            &modes,
         );
-        assert_eq!(r.routes.len(), 1, "sni routes are left out");
-        assert_eq!(warnings.len(), 2);
-        assert!(warnings[0].contains("TLS routes"));
+        assert_eq!(r.routes.len(), 5, "kept: a fixed listener may take them");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(warnings[0].contains("plain-sni: sni matches TLS connections only"));
         assert!(warnings[1].contains("server_port 5432 is not in --stream-ports"));
+        assert!(warnings[2].contains("tls-pass: tls_passthrough needs port 9110"));
+        assert_eq!(modes.mode(9100), Mode::Plain);
+        assert_eq!(modes.mode(9110), Mode::Tls);
+        assert_eq!(modes.mode(9120), Mode::Passthrough);
         // a port outside the allowed ones is not opened, nor one a fixed
         // listener has
         let (r, _) = routes(
@@ -840,13 +1126,51 @@ mod tests {
         );
     }
 
+    #[test]
+    fn server_names_choose_routes_before_addresses() {
+        let up = json!({"nodes": {"127.0.0.1:1": 1}});
+        let (r, warnings) = routes(
+            json!({"stream_routes": [
+                {"id": "plain", "server_port": 9100, "upstream": up},
+                {"id": "wild", "server_port": 9100, "sni": "*.example.com", "upstream": up},
+                {"id": "deep-wild", "server_port": 9100, "snis": ["*.db.example.com"], "upstream": up},
+                {"id": "office", "server_port": 9100, "sni": "db.example.com",
+                 "remote_addr": "10.0.0.0/8", "upstream": up},
+                {"id": "exact", "server_port": 9100, "snis": ["DB.example.com", "other.test"],
+                 "tls_passthrough": true, "upstream": up},
+                {"id": "any", "server_port": 9100, "sni": "*", "upstream": up}
+            ]}),
+            "9100-9199",
+        );
+        assert_eq!(warnings.len(), 5, "sni on a plain port: {warnings:?}");
+        let find = |sni: Option<&str>, peer: &str| {
+            r.find(addr("127.0.0.1:9100"), addr(peer), sni)
+                .map(|r| r.id.as_str())
+        };
+        // exact names first, in configuration order, by address
+        assert_eq!(find(Some("db.example.com"), "10.1.1.1:1"), Some("office"));
+        assert_eq!(find(Some("db.example.com"), "192.168.0.1:1"), Some("exact"));
+        assert_eq!(find(Some("other.test"), "192.168.0.1:1"), Some("exact"));
+        assert!(r.routes[4].passthrough);
+        // then wildcards, the longest first: '*.x' takes any depth, as
+        // APISIX's stream router (unlike certificates)
+        assert_eq!(
+            find(Some("a.db.example.com"), "1.1.1.1:1"),
+            Some("deep-wild")
+        );
+        assert_eq!(find(Some("a.b.example.com"), "1.1.1.1:1"), Some("wild"));
+        assert_eq!(find(Some("example.org"), "1.1.1.1:1"), Some("any"));
+        // no server name: the routes without one
+        assert_eq!(find(None, "1.1.1.1:1"), Some("plain"));
+    }
+
     #[tokio::test]
     async fn relay_closes_idle_connections() {
         let (client, mut far_client) = pair().await;
         let (upstream, _far_upstream) = pair().await;
         let started = Instant::now();
         let relayed = tokio::spawn(relay(
-            client,
+            Box::new(client),
             Box::new(upstream),
             Duration::from_millis(200),
         ));

@@ -3179,6 +3179,15 @@ def stream_setup(base):
         "st-service": {"server_port": 9106, "service_id": "st-svc"},
         # nobody connects from there: no route takes the port's connections
         "st-remote": {"server_port": 9107, "remote_addr": "203.0.113.7", "upstream": echo},
+        # TLS: terminated on 9108 (bench.test's certificate), passed through
+        # to grpcbin's TLS port on 9109, both on 9110 as the route says
+        "st-tls-sni": {"server_port": 9108, "sni": "bench.test", "upstream": echo},
+        "st-tls-other": {"server_port": 9108, "upstream": up(("tcpecho", 9001))},
+        "st-pass": {"server_port": 9109, "sni": "pass.test", "upstream": up(("grpc", 9001))},
+        "st-pass-other": {"server_port": 9109, "upstream": echo},
+        "st-mixed-pass": {"server_port": 9110, "snis": ["pass.test"], "tls_passthrough": True,
+                          "upstream": up(("grpc", 9001))},
+        "st-mixed-term": {"server_port": 9110, "sni": "*.test", "upstream": up(("tcpecho", 9001))},
     }.items():
         admin(base, f"stream_routes/{rid}", route)
 
@@ -3230,6 +3239,23 @@ def stream_case(port, name):
         first.close()
         time.sleep(0.3)
         return out + [call("3")]
+    if name.startswith("tls "):
+        # "tls <sni> [line]": the certificate got, and the echo of the line
+        import hashlib as h, socket, ssl
+        _, sni, *line = name.split(" ")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        try:
+            raw = socket.create_connection(("127.0.0.1", port), timeout=3)
+            s = ctx.wrap_socket(raw, server_hostname=None if sni == "-" else sni)
+        except (OSError, ssl.SSLError) as e:
+            return f"handshake failed {type(e).__name__}"
+        out = [h.sha256(s.getpeercert(binary_form=True)).hexdigest()[:12]]
+        if line:
+            s.sendall(line[0].encode() + b"\n")
+            out.append(s.makefile("rb").readline().decode().rstrip("\n"))
+        s.close()
+        return out
     if name == "retry":
         return [call(str(i)) for i in range(4)]
     if name == "keepalive":
@@ -3250,6 +3276,15 @@ STREAM_CASES = [
     ("retry past a dead node", 5, "retry"),
     ("service upstream and plugins", 6, "svc"),
     ("no route for the client", 7, "nobody"),
+    ("tls terminated by sni", 8, "tls bench.test hi"),
+    ("tls unknown sni", 8, "tls nobody.test hi"),
+    ("tls without sni", 8, "tls - hi"),
+    ("tls port, plain client", 8, "plain"),
+    ("tls passthrough", 9, "tls pass.test"),
+    ("passthrough port, plain client", 9, "plain"),
+    ("mixed port, passthrough route", 10, "tls pass.test"),
+    ("mixed port, terminating route", 10, "tls bench.test hi"),
+    ("mixed port, no route", 10, "tls zzz.example hi"),
 ]
 
 

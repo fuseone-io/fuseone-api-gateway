@@ -190,7 +190,7 @@ services:
     ports:
       - "19080:9080"
       - "19180:9180"
-      - "19100-19107:9100-9107"
+      - "19100-19110:9100-9110"
 
   fuseone-gw:
     build:
@@ -220,8 +220,10 @@ services:
       FUSEONE_GW_THREADS: ${GW_THREADS:-2}
       FUSEONE_GW_WORK_STEALING: ${GW_WORK_STEALING:-false}
       FUSEONE_GW_STREAM_PORTS: 9100-9119
+      FUSEONE_GW_STREAM_TLS_PORTS: 9108,9110
+      FUSEONE_GW_STREAM_PASSTHROUGH_PORTS: 9109,9110
       RUST_LOG: warn
     ports:
       - "29080:9080"
       - "29091:9091"
-      - "29100-29107:9100-9107"
+      - "29100-29110:9100-9110"
