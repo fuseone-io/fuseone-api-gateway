@@ -254,3 +254,13 @@ describe("AI gateway forms", () => {
     expect(template).toContain("templates")
   })
 })
+
+describe("grpc-web form", () => {
+  it("covers the request size limit and the CORS headers", () => {
+    const fields = PLUGIN_FORM_REGISTRY["grpc-web"].groups.flatMap((g) => g.fields)
+    const size = fields.find((f) => f.key === "max_req_body_size")
+    expect(size?.type).toBe("integer")
+    expect(size?.defaultValue).toBe(67108864)
+    expect(fields.find((f) => f.key === "cors_allow_headers")?.defaultValue).toBe("content-type,x-grpc-web,x-user-agent")
+  })
+})

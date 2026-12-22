@@ -299,6 +299,7 @@ def setup(base):
     routes.update(grpc_routes())
     transcode_protos(base)
     routes.update(transcode_routes())
+    routes.update(grpc_web_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -3000,6 +3001,101 @@ def grpc_answers(host):
     return answers
 
 
+def grpc_web_routes():
+    """grpc-web over grpcbin: the route's wildcard is the gRPC path."""
+    up = {"scheme": "grpc", "type": "roundrobin", "nodes": {"grpc:9000": 1}}
+    def r(name, uri=None, upstream=up, **plugins):
+        return {f"g6w-{name}": {"uri": uri or f"/conf/g6w/{name}/*", "upstream": upstream,
+                                "plugins": {"grpc-web": {}, **plugins}}}
+    routes = {}
+    for route in [
+        r("bin"),
+        r("exact", uri="/conf/g6w/exact"),
+        r("small", **{"grpc-web": {"max_req_body_size": 10, "cors_allow_headers": "a,b"}}),
+        r("cors", cors={"allow_origins": "https://app.example", "allow_headers": "x-a"}),
+        r("auth", **{"key-auth": {}}),
+        r("down", upstream={"scheme": "grpc", "type": "roundrobin", "nodes": {"127.0.0.1:9": 1}}),
+    ]:
+        routes.update(route)
+    return routes
+
+
+def grpc_web_frame(message):
+    return b"\0" + len(message).to_bytes(4, "big") + message
+
+
+GRPC_WEB_HELLO = grpc_web_frame(b"\x0a\x02oi")
+GRPC_WEB_CASES = [
+    # name, method, path, headers, body
+    ("hello", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("hello +proto", "POST", "/conf/g6w/bin/hello.HelloService/SayHello?a=1", {"Content-Type": "application/grpc-web+proto"}, GRPC_WEB_HELLO),
+    ("hello text", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(GRPC_WEB_HELLO)),
+    ("hello text+proto", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text+proto"}, base64.b64encode(GRPC_WEB_HELLO)),
+    ("text unpadded", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(grpc_web_frame(b"\x0a\x01o")).rstrip(b"=")),
+    ("text invalid", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, b"%%%%"),
+    ("stream", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/DummyServerStream", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"\x0a\x01x")),
+    ("stream text", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/DummyServerStream", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(grpc_web_frame(b"\x0a\x01x"))),
+    ("error status", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/SpecificError", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"\x08\x03\x12\x03bad")),
+    ("error text", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/SpecificError", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(grpc_web_frame(b"\x08\x05"))),
+    ("unknown method", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/Nope", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("empty message", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/Empty", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"")),
+    ("no wildcard", "POST", "/conf/g6w/exact", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("preflight", "OPTIONS", "/conf/g6w/bin/hello.HelloService/SayHello", {"Origin": "https://x.example", "Access-Control-Request-Method": "POST"}, None),
+    ("preflight custom", "OPTIONS", "/conf/g6w/small/hello.HelloService/SayHello", {}, None),
+    ("get", "GET", "/conf/g6w/bin/hello.HelloService/SayHello", {}, None),
+    ("grpc content type", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc"}, GRPC_WEB_HELLO),
+    ("charset", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web; charset=utf-8"}, GRPC_WEB_HELLO),
+    ("no content type", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {}, GRPC_WEB_HELLO),
+    ("empty body", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, b""),
+    ("too large", "POST", "/conf/g6w/small/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO + b"\0\0"),
+    ("fits", "POST", "/conf/g6w/small/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"\x0a\x01o")),
+    ("cors origin", "POST", "/conf/g6w/cors/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web", "Origin": "https://app.example"}, GRPC_WEB_HELLO),
+    ("cors other origin", "POST", "/conf/g6w/cors/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web", "Origin": "https://evil.example"}, GRPC_WEB_HELLO),
+    ("cors preflight", "OPTIONS", "/conf/g6w/cors/hello.HelloService/SayHello", {"Origin": "https://app.example", "Access-Control-Request-Method": "POST"}, None),
+    ("auth refused", "POST", "/conf/g6w/auth/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("upstream down", "POST", "/conf/g6w/down/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(GRPC_WEB_HELLO)),
+]
+GRPC_WEB_HEADERS = ("content-type", "access-control-allow-origin", "access-control-allow-methods",
+                    "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
+                    "grpc-status", "grpc-message")
+
+
+def grpc_web_text_decoded(body):
+    """gRPC-Web text: base64 pieces, each padded on its own (APISIX encodes
+    each chunk nginx hands it, which differ from the gateway's)."""
+    out = b""
+    for piece in re.findall(rb"[A-Za-z0-9+/]*=*", body):
+        if piece:
+            out += base64.b64decode(piece + b"=" * (-len(piece) % 4))
+    return out
+
+
+def grpc_web_answer(base, method, path, headers, body):
+    req = urllib.request.Request(base + path, method=method, headers=headers, data=body)
+    try:
+        r = OPENER.open(req, timeout=10)
+    except urllib.error.HTTPError as e:
+        r = e
+    with r:
+        got = {k.lower(): v for k, v in r.headers.items()}
+        data = r.read()
+    status = r.status if hasattr(r, "status") else r.code
+    if got.get("content-type", "").startswith("application/grpc-web-text") and status == 200 or "down" in path:
+        data = grpc_web_text_decoded(data)
+    text = SIGNATURE.sub("<hr>SIGNATURE</body>", data.decode("latin-1"))
+    return status, {h: got.get(h) for h in GRPC_WEB_HEADERS}, text
+
+
+def grpc_web_crosscheck(args):
+    """grpc-web through both gateways: unary calls and server streams, binary
+    and text, statuses in trailers and in headers, CORS, refusals."""
+    results = []
+    for name, method, path, headers, body in GRPC_WEB_CASES:
+        a, g = (grpc_web_answer(base, method, path, headers, body) for base in (args.apisix, args.gw))
+        results.append((f"grpc-web {name}", a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
 def grpc_crosscheck(args):
     """gRPC through both gateways with grpcurl: reflection, every streaming
     kind, statuses, metadata, plugins, grpcs upstreams, the TLS listener;
@@ -3210,7 +3306,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

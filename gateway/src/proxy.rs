@@ -420,6 +420,9 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             body.truncate(filters.limit());
             filters.run(&mut body, &mut ctx.plugin);
         }
+        if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+            body = web.whole(&body);
+        }
         note_response_encoding(&mut ctx.plugin, &h);
         capture_response_body(&mut ctx.plugin, &body);
         if let Some(level) = ctx.plugin.gzip {
@@ -487,6 +490,9 @@ async fn send_streamed(
         }
         whole.truncate(filters.limit());
         filters.run(&mut whole, &mut ctx.plugin);
+        if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+            whole = web.whole(&whole);
+        }
         capture_response_body(&mut ctx.plugin, &whole);
         h.remove_header("transfer-encoding");
         h.insert_header("content-length", whole.len().to_string())?;
@@ -509,6 +515,10 @@ async fn send_streamed(
         match part {
             Ok(b) if b.is_empty() => {}
             Ok(b) => {
+                let b = match ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+                    Some(web) => Bytes::from(web.chunk(&b)),
+                    None => b,
+                };
                 capture_response_body(&mut ctx.plugin, &b);
                 session.write_response_body(Some(b), false).await?;
             }
@@ -517,6 +527,15 @@ async fn send_streamed(
                 warn!("response body: {e}");
                 break;
             }
+        }
+    }
+    if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+        let tail = web.finish();
+        if !tail.is_empty() {
+            capture_response_body(&mut ctx.plugin, &tail);
+            session
+                .write_response_body(Some(tail.into()), false)
+                .await?;
         }
     }
     session.write_response_body(None, true).await?;
@@ -1059,6 +1078,10 @@ impl ProxyHttp for Gateway {
             resp.remove_header("content-length");
             resp.insert_header("transfer-encoding", "chunked")?;
             ctx.body = Some((filters, Vec::new()));
+        } else if ctx.plugin.grpc_web.as_deref().is_some_and(|w| w.active()) {
+            // gRPC-Web adds the trailer frame: the length is not the upstream's
+            resp.remove_header("content-length");
+            resp.insert_header("transfer-encoding", "chunked")?;
         }
         note_response_encoding(&mut ctx.plugin, resp);
         if let Some(level) = ctx.plugin.gzip {
@@ -1094,6 +1117,14 @@ impl ProxyHttp for Gateway {
                 *body = Some(Bytes::from(buf));
             }
         }
+        if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+            // gRPC-Web: messages in the client's encoding, then the trailers
+            let mut out = body.take().map(|c| web.chunk(&c)).unwrap_or_default();
+            if end_of_stream {
+                out.extend_from_slice(&web.finish());
+            }
+            *body = (!out.is_empty()).then(|| Bytes::from(out));
+        }
         if let Some(chunk) = body.as_ref() {
             capture_response_body(&mut ctx.plugin, chunk);
         }
@@ -1117,15 +1148,23 @@ impl ProxyHttp for Gateway {
     }
 
     /// An answer with trailers (gRPC) ends with them rather than with a last
-    /// body chunk: a body held for the plugins' filters, or being
-    /// compressed, is finished here and sent in their place.
+    /// body chunk: a body held for the plugins' filters, being compressed,
+    /// or translated to gRPC-Web, is finished here and sent in their place.
     async fn response_trailer_filter(
         &self,
         session: &mut Session,
-        _trailers: &mut http::HeaderMap,
+        trailers: &mut http::HeaderMap,
         ctx: &mut Ctx,
     ) -> Result<Option<Bytes>> {
-        let pending = ctx.body.is_some() || ctx.gzip.is_some();
+        let web = match ctx.plugin.grpc_web.as_deref_mut().filter(|w| w.active()) {
+            Some(w) => {
+                // gRPC-Web carries the trailers in the body
+                w.trailers(trailers);
+                true
+            }
+            None => false,
+        };
+        let pending = web || ctx.body.is_some() || ctx.gzip.is_some();
         let mut body = None;
         self.response_body_filter(session, &mut body, true, ctx)?;
         Ok(pending.then(|| body.unwrap_or_default()))

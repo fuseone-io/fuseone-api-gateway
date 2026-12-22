@@ -74,6 +74,9 @@ impl Entry {
 struct Params {
     pattern: Option<regex::Regex>,
     names: Vec<String>,
+    /// A URI ending in a `/*` segment, with no other capture: the path past
+    /// this many bytes is its `:ext` (what the pattern would capture).
+    rest: Option<usize>,
 }
 
 impl Params {
@@ -115,14 +118,21 @@ impl Params {
                 }
             }
         };
-        Params { pattern, names }
+        Params {
+            pattern,
+            names,
+            rest: None,
+        }
     }
 
     /// The captures when the pattern matches the whole path (its leftmost
     /// match must be the path, as compare_param checks).
     fn captures(&self, path: &str) -> Option<Vec<(String, String)>> {
         let Some(re) = &self.pattern else {
-            return Some(Vec::new());
+            return Some(match self.rest {
+                Some(at) => vec![(":ext".to_string(), path[at..].to_string())],
+                None => Vec::new(),
+            });
         };
         let caps = re.captures(path)?;
         let all = caps.get(0)?;
@@ -189,9 +199,12 @@ impl Router {
                         .push((uri[..pos].to_string(), params, entry.clone()));
                 } else if let Some(pos) = uri.find('*') {
                     let params = if pos + 1 == uri.len() {
+                        // a `*` segment captures `:ext` (grpc-web reads
+                        // it); `/files*` captures nothing
                         Params {
                             pattern: None,
                             names: Vec::new(),
+                            rest: uri[..pos].ends_with('/').then_some(pos),
                         }
                     } else {
                         Params::parse(uri)
@@ -314,6 +327,27 @@ mod tests {
         );
         let m = r.match_where("h", "/files/a", "GET", |_| true).unwrap();
         assert_eq!((m.index, &*m.uri), (1, "/files/*"));
+    }
+
+    #[test]
+    fn a_trailing_star_segment_is_ext() {
+        // lua-resty-radixtree's fetch_pat names a bare `*` segment `:ext`
+        let r = Router::with_params(
+            &[
+                spec(0, &["/web/*"], &[], &[], 0),
+                spec(1, &["/files*"], &[], &[], 0),
+            ],
+            false,
+        );
+        assert_eq!(
+            params(&r, "/web/pkg.Svc/Method"),
+            vec![(":ext".to_string(), "pkg.Svc/Method".to_string())]
+        );
+        assert_eq!(
+            params(&r, "/web/"),
+            vec![(":ext".to_string(), String::new())]
+        );
+        assert_eq!(params(&r, "/files/a"), vec![]);
     }
 
     #[test]

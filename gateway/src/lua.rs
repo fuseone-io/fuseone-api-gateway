@@ -248,3 +248,32 @@ mod tests {
         assert!(cjson_decode(deep(1001).as_bytes()).is_none());
     }
 }
+
+/// `ngx.decode_base64`: the standard alphabet, padding optional, trailing
+/// bits ignored (nginx's decoder does not check them).
+pub fn decode_base64(s: &str) -> Option<Vec<u8>> {
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine;
+    const NGX: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    NGX.decode(s).ok()
+}
+
+#[cfg(test)]
+mod base64_tests {
+    #[test]
+    fn decode_base64_is_ngx_decode_base64() {
+        use super::decode_base64 as d;
+        assert_eq!(d("YWI="), Some(b"ab".to_vec()));
+        assert_eq!(d("YWI"), Some(b"ab".to_vec()));
+        assert_eq!(d("YWJ="), Some(b"ab".to_vec()));
+        assert_eq!(d(""), Some(Vec::new()));
+        assert_eq!(d("YW I="), None);
+        assert_eq!(d("YWI=YWI="), None);
+        assert_eq!(d("Y"), None);
+    }
+}

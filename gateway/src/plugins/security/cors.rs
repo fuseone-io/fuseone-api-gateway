@@ -183,6 +183,7 @@ impl Plugin for Cors {
                 .push(("Vary".into(), "Origin".into()));
         }
         if let Some(allow) = allowed(&self.origins, origin) {
+            ctx.cors_allow_origins = true;
             let mut set = |k: &str, v: String| ctx.response_headers.push((k.to_string(), v));
             set("Access-Control-Allow-Origin", allow);
             set("Access-Control-Allow-Methods", self.methods.clone());
