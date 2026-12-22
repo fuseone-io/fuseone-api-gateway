@@ -192,6 +192,22 @@ describe("AI gateway forms", () => {
     expect(text).not.toMatch(/apisix/i)
   })
 
+  it("ai-cache keeps answers in Redis, exact and by meaning", () => {
+    expect(field("ai-cache", "redis_host")?.required).toBe(true)
+    expect(field("ai-cache", "redis_password")?.type).toBe("password")
+    expect(keys("ai-cache")).toEqual(expect.arrayContaining([
+      "exact.ttl", "max_cache_body_size", "cache_headers", "cache_key.share_across_routes", "cache_key.include_consumer",
+    ]))
+    const semantic = PLUGIN_FORM_REGISTRY["ai-cache"].groups.find((g) => g.title.includes("Semantic"))
+    expect(semantic?.fields.map((f) => f.key)).toEqual(expect.arrayContaining([
+      "semantic.similarity_threshold", "semantic.embedding.openai.model", "semantic.embedding.openai.api_key",
+    ]))
+    expect(field("ai-cache", "semantic.embedding.openai.api_key")?.type).toBe("password")
+    const text = PLUGIN_FORM_REGISTRY["ai-cache"].groups.map((g) => g.description ?? "").join(" ")
+    expect(text).toContain("layers")
+    expect(text).not.toMatch(/apisix/i)
+  })
+
   it("prompt guard, decorator and template have forms", () => {
     expect(field("ai-prompt-guard", "fail_mode")?.options?.map((o) => o.value)).toEqual(["skip", "warn", "error"])
     expect(PLUGIN_FORM_REGISTRY["ai-prompt-decorator"]).toBeDefined()

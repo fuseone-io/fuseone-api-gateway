@@ -755,6 +755,8 @@ pub fn build(
             conf,
         )?))),
         "ai-lakera-guard" => Ok(Some(Box::new(ai::lakera::LakeraGuard::from_conf(conf)?))),
+        "ai-rag" => Ok(Some(Box::new(ai::rag::AiRag::from_conf(conf)?))),
+        "ai-cache" => Ok(Some(Box::new(ai::cache::AiCache::from_conf(conf)?))),
         "ai-aws-content-moderation" => Ok(Some(Box::new(
             ai::moderation::AwsModeration::from_conf(conf)?,
         ))),

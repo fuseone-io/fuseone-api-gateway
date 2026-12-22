@@ -10,7 +10,7 @@ import argparse, base64, gzip, hashlib, hmac, json, os, re, subprocess, sys, tem
 
 ADMIN_KEY = "bench-admin-key-0123456789abcdef"
 COMPARED_HEADERS = [
-    "x-ai-semantic-scores", "x-ai-semantic-picked-instance", "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining",
+    "x-ai-semantic-scores", "x-ai-semantic-picked-instance", "x-ai-cache-status", "x-ai-cache-similarity", "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining",
     "x-1-ratelimit-limit", "x-1-ratelimit-remaining", "x-burst-ratelimit-limit",
     "x-burst-ratelimit-remaining", "content-type", "location",
     "vary", "access-control-allow-origin", "access-control-allow-methods",
@@ -229,6 +229,9 @@ def normalization_crosscheck(args):
 
 def setup(base):
     up = {"upstream_id": "bench"}
+    # ai-cache starts empty (its vector indexes go too)
+    subprocess.run(["docker", "exec", "fogw-bench-redis-search-1", "redis-cli", "FLUSHALL"],
+                   check=True, capture_output=True)
     secret_stores(base)
     admin(base, "consumer_groups/conf-trial", {"plugins": {"limit-count": {
         "count": 1, "time_window": 60, "rejected_code": 429, "key": "consumer_name",
@@ -287,6 +290,7 @@ def setup(base):
     routes.update(block9_routes())
     routes.update(block9b_routes())
     routes.update(block9c_routes())
+    routes.update(block9d_routes())
     routes.update(health_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
@@ -1959,7 +1963,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases()
 
 
 
@@ -2529,6 +2533,75 @@ JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")
 SUPPORTED = re.compile(r"\(supported: ([^)]*)\)")
 
 
+def block9d_routes():
+    """ai-cache (exact and semantic, against Redis 8's vector search) and
+    ai-rag (fakellm's Azure OpenAI and Azure AI Search stand-ins). Each
+    gateway keys its cache by X-Bench-Gw, so neither hits the other's."""
+    ai = lambda **plugins: {"no_upstream": True, "plugins": {"ai-proxy": ai_proxy(), **plugins}}
+    redis = {"redis_host": "redis-search", "cache_key": {"include_vars": ["http_x_bench_gw"]}}
+    cache = lambda **kw: {"ai-cache": {**redis, **kw}}
+    semantic = {"layers": ["exact", "semantic"], "semantic": {
+        "similarity_threshold": 0.9,
+        "embedding": {"openai": {"endpoint": LLM + "/v1/embeddings", "model": "bag", "api_key": "emb"}},
+        "vector_search": {"redis": {"index": "bench"}}}}
+    rag = lambda index="kb": {"ai-rag": {
+        "embeddings_provider": {"azure_openai": {
+            "endpoint": LLM + "/openai/deployments/e/embeddings?api-version=1", "api_key": "ek"}},
+        "vector_search_provider": {"azure_ai_search": {
+            "endpoint": LLM + f"/indexes/{index}/docs/search?api-version=1", "api_key": "sk"}}}}
+    return {
+        "b9d-cache": {"uri": "/conf/b9d/cache", **ai(**cache())},
+        "b9d-cache-quiet": {"uri": "/conf/b9d/cache-quiet", **ai(**cache(cache_headers=False))},
+        "b9d-cache-bypass": {"uri": "/conf/b9d/cache-bypass", **ai(**cache(
+            bypass_on=[{"header": "x-no-cache", "equals": "1"}]))},
+        "b9d-cache-small": {"uri": "/conf/b9d/cache-small", **ai(**cache(max_cache_body_size=10))},
+        "b9d-cache-down": {"uri": "/conf/b9d/cache-down", **ai(**cache(redis_host="127.0.0.1", redis_port=1))},
+        "b9d-cache-semantic": {"uri": "/conf/b9d/cache-semantic", **ai(**cache(**semantic))},
+        "b9d-rag": {"uri": "/conf/b9d/rag", **ai(**rag())},
+        "b9d-rag-missing": {"uri": "/conf/b9d/rag-missing", **ai(**rag("missing"))},
+    }
+
+
+def block9d_cases():
+    h = {"Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer client"}
+    chat = lambda text="hello world", **kw: json.dumps(
+        {"model": kw.pop("model", "m"), "messages": [{"role": "user", "content": text}], **kw})
+    say = lambda text, **kw: chat("hi", model="say:" + text, **kw)
+    rag = lambda **kw: json.dumps({"model": "echo", "messages": [{"role": "user", "content": "which plan?"}],
+                                   "ai_rag": {"embeddings": {"input": "which plan?"},
+                                              "vector_search": {"fields": "contentVector"}}, **kw})
+    return [
+        ("ai cache miss", "POST", "/conf/b9d/cache", h, chat("what is a cache")),
+        ("ai cache hit", "POST", "/conf/b9d/cache", h, chat("what is a cache")),
+        ("ai cache other prompt", "POST", "/conf/b9d/cache", h, chat("what is a queue")),
+        ("ai cache other model", "POST", "/conf/b9d/cache", h, chat("what is a cache", temperature=0.5)),
+        ("ai cache stream miss", "POST", "/conf/b9d/cache", h, say("cached words", stream=True)),
+        ("ai cache stream hit", "POST", "/conf/b9d/cache", h, say("cached words", stream=True)),
+        ("ai cache bypass", "POST", "/conf/b9d/cache-bypass", {**h, "X-No-Cache": "1"}, chat("bypass me")),
+        ("ai cache bypass, stored", "POST", "/conf/b9d/cache-bypass", h, chat("bypass me")),
+        ("ai cache bypass, hit", "POST", "/conf/b9d/cache-bypass", h, chat("bypass me")),
+        ("ai cache quiet miss", "POST", "/conf/b9d/cache-quiet", h, chat("no headers")),
+        ("ai cache quiet hit", "POST", "/conf/b9d/cache-quiet", h, chat("no headers")),
+        ("ai cache too large", "POST", "/conf/b9d/cache-small", h, chat("too large")),
+        ("ai cache too large again", "POST", "/conf/b9d/cache-small", h, chat("too large")),
+        ("ai cache redis down", "POST", "/conf/b9d/cache-down", h, chat("redis down")),
+        ("ai cache failed answer", "POST", "/conf/b9d/cache", h, chat("x", model="fail-500")),
+        ("ai cache failed answer again", "POST", "/conf/b9d/cache", h, chat("x", model="fail-500")),
+        ("ai cache semantic miss", "POST", "/conf/b9d/cache-semantic", h, chat("fix my code please")),
+        ("ai cache semantic hit", "POST", "/conf/b9d/cache-semantic", h, chat("please fix my code")),
+        ("ai cache semantic exact hit", "POST", "/conf/b9d/cache-semantic", h, chat("please fix my code")),
+        ("ai cache semantic far", "POST", "/conf/b9d/cache-semantic", h, chat("write a poem")),
+        ("ai cache semantic context", "POST", "/conf/b9d/cache-semantic", h, json.dumps({"model": "m",
+            "messages": [{"role": "system", "content": "answer in French"},
+                         {"role": "user", "content": "fix my code please"}]})),
+        ("ai rag", "POST", "/conf/b9d/rag", h, rag()),
+        ("ai rag without ai_rag", "POST", "/conf/b9d/rag", h, chat()),
+        ("ai rag bad ai_rag", "POST", "/conf/b9d/rag", h, json.dumps({"messages": [],
+            "ai_rag": {"embeddings": {"input": "x"}, "vector_search": {}}})),
+        ("ai rag search fails", "POST", "/conf/b9d/rag-missing", h, rag()),
+    ]
+
+
 def ai_normalized(resp):
     """JSON (and each SSE data line) with sorted keys: APISIX's cjson writes
     keys in hash order. cjson's parse errors are worded its own way."""
@@ -2643,8 +2716,14 @@ def main():
     failures = 0
     for name, method, path, headers, *body in cases():
         body = body[0] if body else None
-        a = http(method, args.apisix + path, headers, body)
-        g = http(method, args.gw + path, headers, body)
+        if path.startswith("/conf/b9d/"):
+            # each gateway its own cache keys; time for the last write
+            time.sleep(0.3)
+            a = http(method, args.apisix + path, {**headers, "X-Bench-Gw": "apisix"}, body)
+            g = http(method, args.gw + path, {**headers, "X-Bench-Gw": "gw"}, body)
+        else:
+            a = http(method, args.apisix + path, headers, body)
+            g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
         full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/b7/", "/conf/b8/",
                                 "/conf/w2/"))
@@ -2654,7 +2733,7 @@ def main():
             a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b9c/"):
             a, g = guard_normalized(a), guard_normalized(g)
-        if path.startswith(("/conf/b9/", "/conf/b9c/")):
+        if path.startswith(("/conf/b9/", "/conf/b9c/", "/conf/b9d/")):
             full = True
             a, g = ai_normalized(a), ai_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:

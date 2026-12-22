@@ -208,6 +208,20 @@ class Llm(http.server.BaseHTTPRequestHandler):
             return self.predict(req, path, echo)
         if path.endswith("/chat/completions"):
             return self.openai_chat(req, model, echo)
+        if path.endswith("/docs/search"):
+            # Azure AI Search: the vector and fields it got, as documents
+            if self.headers.get("api-key") != "sk" or "/indexes/kb/" not in path:
+                return self.send(404, "index not found")
+            q = (req.get("vectorQueries") or [{}])[0]
+            return self.send(200, json.dumps({"value": [
+                {"@search.score": 0.9, "content": "Plan B covers dental.",
+                 "query": {"kind": q.get("kind"), "vector": q.get("vector"), "fields": q.get("fields")}}]},
+                sort_keys=True))
+        if path.endswith("/embeddings") and "/openai/deployments/" in path:
+            # Azure OpenAI embeddings (ai-rag): keyed by api-key
+            if self.headers.get("api-key") != "ek":
+                return self.send(401, json.dumps({"error": "bad key"}))
+            return self.send(200, json.dumps({"data": [{"embedding": [0.5, 0.25], "index": 0}]}))
         if path.endswith("/embeddings") and model == "bag":
             # the semantic balancer's embeddings: how often each topic word
             # appears, so similarity follows the words

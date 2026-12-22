@@ -95,6 +95,8 @@ plugins:
   - ai-lakera-guard
   - ai-aws-content-moderation
   - ai-aliyun-content-moderation
+  - ai-cache
+  - ai-rag
 plugin_attr:
   prometheus:
     export_addr:

@@ -137,6 +137,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "ai-prompt-guard", label: "Prompt Guard", description: "Filter prompts with allow/deny regex patterns", category: "ai", phase: "request", icon: "ShieldAlert" },
   { name: "ai-request-rewrite", label: "AI Request Rewrite", description: "Transform requests using LLM-powered prompts", category: "ai", phase: "request", icon: "Sparkles" },
   { name: "ai-rate-limiting", label: "AI Rate Limit", description: "Token-based rate limiting for LLM requests", category: "ai", phase: "request", icon: "Gauge" },
+  { name: "ai-cache", label: "AI Cache", description: "Answer repeated and similar prompts from Redis, without calling the model", category: "ai", phase: "request", icon: "Database" },
   { name: "ai-rag", label: "AI RAG", description: "Retrieval-Augmented Generation with vector search", category: "ai", phase: "request", icon: "BookOpen" },
   { name: "ai-aws-content-moderation", label: "Content Moderation", description: "Moderate prompts and answers via AWS Comprehend", category: "ai", phase: "request", icon: "Eye" },
   { name: "ai-aliyun-content-moderation", label: "Aliyun Moderation", description: "Moderate prompts and answers via Aliyun text moderation", category: "ai", phase: "request", icon: "Eye" },
