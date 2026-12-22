@@ -928,40 +928,111 @@ const AUTHZ_KEYCLOAK: PluginFormDef = {
   groups: [
     {
       title: "Keycloak Server",
+      description: "Set the token endpoint or a discovery URL (uma2-configuration also gives the resource registration endpoint).",
       fields: [
-        { key: "token_endpoint", label: "Token Endpoint", type: "string", required: true, placeholder: "https://keycloak.example.com/realms/master/protocol/openid-connect/token", description: "Keycloak token endpoint URL" },
         { key: "discovery", label: "Discovery URL", type: "string", placeholder: "https://keycloak.example.com/realms/master/.well-known/uma2-configuration" },
+        { key: "token_endpoint", label: "Token Endpoint", type: "string", placeholder: "https://keycloak.example.com/realms/master/protocol/openid-connect/token", description: "Used instead of the discovered one" },
         { key: "client_id", label: "Client ID", type: "string", required: true },
-        { key: "client_secret", label: "Client Secret", type: "password" },
-        { key: "grant_type", label: "Grant Type", type: "enum", defaultValue: "urn:ietf:params:oauth:grant-type:uma-ticket", options: [
-          { value: "urn:ietf:params:oauth:grant-type:uma-ticket", label: "UMA Ticket" },
-          { value: "client_credentials", label: "Client Credentials" },
-        ]},
+        { key: "client_secret", label: "Client Secret", type: "password", description: "Needed for lazy load paths and the password grant" },
       ],
     },
     {
       title: "Policy & Permissions",
       collapsible: true,
-      defaultOpen: false,
+      defaultOpen: true,
       fields: [
         { key: "policy_enforcement_mode", label: "Enforcement Mode", type: "enum", defaultValue: "ENFORCING", options: [
           { value: "ENFORCING", label: "Enforcing" },
           { value: "PERMISSIVE", label: "Permissive" },
         ]},
-        { key: "permissions", label: "Permissions", type: "string-array", placeholder: "resource#scope", description: "Required permissions (resource#scope format)" },
-        { key: "lazy_load_paths", label: "Lazy Load Paths", type: "boolean", defaultValue: false },
-        { key: "http_method_as_scope", label: "HTTP Method as Scope", type: "boolean", defaultValue: false, description: "Use HTTP method (GET, POST...) as resource scope" },
+        { key: "permissions", label: "Permissions", type: "string-array", placeholder: "resource#scope1,scope2", description: "Every permission must be granted with all its scopes" },
+        { key: "lazy_load_paths", label: "Lazy Load Paths", type: "boolean", defaultValue: false, description: "Ask Keycloak for the resources matching the request path instead of fixed permissions" },
+        { key: "resource_registration_endpoint", label: "Resource Registration Endpoint", type: "string", visibleWhen: { field: "lazy_load_paths", value: true } },
+        { key: "http_method_as_scope", label: "HTTP Method as Scope", type: "boolean", defaultValue: false, description: "Add the request method (GET, POST...) to each permission's scopes" },
+        { key: "access_denied_redirect_uri", label: "Access Denied Redirect", type: "string", placeholder: "https://example.com/denied", description: "Answer 307 to this URI instead of 403" },
       ],
     },
     {
-      title: "Options",
+      title: "Password Grant",
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 3000, suffix: "ms" },
+        { key: "password_grant_token_generation_incoming_uri", label: "Token URI", type: "string", placeholder: "/api/token", description: "A form POST here (username, password) is answered with a token from Keycloak" },
+        { key: "max_req_body_size", label: "Max Body Size", type: "integer", defaultValue: 67108864, min: 1, suffix: "bytes" },
+      ],
+    },
+    {
+      title: "Connection",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 3000, min: 1000, suffix: "ms" },
         { key: "ssl_verify", label: "Verify SSL", type: "boolean", defaultValue: true },
+        { key: "cache_ttl_seconds", label: "Cache TTL", type: "integer", defaultValue: 86400, min: 1, suffix: "s" },
         { key: "keepalive", label: "Keepalive", type: "boolean", defaultValue: true },
-        { key: "password_grant_token_generation_incoming_uri", label: "Token URI", type: "string", placeholder: "/api/token", description: "URI to trigger password grant token generation" },
+        { key: "keepalive_timeout", label: "Keepalive Timeout", type: "integer", defaultValue: 60000, min: 1000, suffix: "ms" },
+        { key: "keepalive_pool", label: "Pool Size", type: "integer", defaultValue: 5, min: 1 },
+      ],
+    },
+  ],
+}
+
+const OIDC_JWT: PluginFormDef = {
+  pluginName: "oidc-jwt",
+  groups: [
+    {
+      title: "Identity Provider",
+      fields: [
+        { key: "provider", label: "Provider", type: "enum", defaultValue: "generic", description: "Where the client, roles and scopes are read from", options: [
+          { value: "keycloak", label: "Keycloak" },
+          { value: "okta", label: "Okta" },
+          { value: "auth0", label: "Auth0" },
+          { value: "entra", label: "Microsoft Entra ID" },
+          { value: "generic", label: "Generic OIDC" },
+        ]},
+        { key: "issuer", label: "Issuer", type: "string", placeholder: "https://keycloak.example.com/realms/acme", description: "Tokens must name it in iss; its discovery document gives the keys. Entra: https://login.microsoftonline.com/{tenantid}/v2.0 accepts any tenant" },
+        { key: "audience", label: "Audience", type: "string-array", placeholder: "api://orders", description: "Tokens must name one of these in aud" },
+        { key: "allowed_tenants", label: "Allowed Tenants", type: "string-array", placeholder: "tenant id", visibleWhen: { field: "provider", value: "entra" } },
+      ],
+    },
+    {
+      title: "Authorization",
+      collapsible: true,
+      defaultOpen: true,
+      fields: [
+        { key: "required_roles", label: "Required Roles", type: "string-array", description: "Keycloak realm roles, Okta groups, Auth0 permissions, Entra app roles" },
+        { key: "required_scopes", label: "Required Scopes", type: "string-array" },
+        { key: "consumer_required", label: "Require an Application", type: "boolean", defaultValue: true, description: "The token's client must be an application with an OIDC JWT credential" },
+        { key: "anonymous_consumer", label: "Anonymous Application", type: "string", description: "Used when the token is missing or refused" },
+        { key: "propagate_auth_header", label: "Send Token Upstream", type: "boolean", defaultValue: true },
+      ],
+    },
+    {
+      title: "Claims",
+      collapsible: true,
+      defaultOpen: false,
+      description: "Claims sent upstream as headers: claims_to_headers in the JSON editor, e.g. {\"X-User-ID\": \"sub\"}. Keycloak client roles: required_client_roles.",
+      fields: [
+        { key: "client_id_claim", label: "Client Claim", type: "string-array", placeholder: "azp", description: "Overrides the provider's (Keycloak azp/aud/client_id, Okta cid, Auth0 azp, Entra azp/appid)" },
+        { key: "roles_claim", label: "Roles Claim", type: "string-array", placeholder: "realm_access.roles" },
+        { key: "scopes_claim", label: "Scopes Claim", type: "string", placeholder: "scope" },
+        { key: "token_types", label: "Token Types (typ)", type: "string-array", placeholder: "Bearer", description: "Keycloak: Bearer, so ID and refresh tokens are refused" },
+      ],
+    },
+    {
+      title: "Keys & Connection",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "discovery", label: "Discovery URL", type: "string", description: "Instead of the issuer's" },
+        { key: "jwks_uri", label: "JWKS URI", type: "string" },
+        { key: "public_key", label: "Public Key (PEM)", type: "text" },
+        { key: "algorithms", label: "Algorithms", type: "string-array", placeholder: "RS256" },
+        { key: "clock_skew", label: "Clock Skew", type: "integer", defaultValue: 0, min: 0, suffix: "s" },
+        { key: "jwks_cache_ttl", label: "Keys Cache TTL", type: "integer", defaultValue: 300, min: 1, suffix: "s" },
+        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 3000, min: 1, max: 60000, suffix: "ms" },
+        { key: "ssl_verify", label: "Verify SSL", type: "boolean", defaultValue: true },
+        { key: "realm", label: "Realm", type: "string", defaultValue: "oidc", description: "Realm for WWW-Authenticate header" },
       ],
     },
   ],
@@ -1228,6 +1299,7 @@ const LDAP_AUTH: PluginFormDef = {
         { key: "use_tls", label: "Use TLS", type: "boolean", defaultValue: false },
         { key: "tls_verify", label: "Verify TLS", type: "boolean", defaultValue: false, description: "Verify server certificate when TLS is enabled" },
         { key: "realm", label: "Realm", type: "string", defaultValue: "ldap", description: "Realm for WWW-Authenticate header" },
+        { key: "hide_credentials", label: "Hide Credentials", type: "boolean", defaultValue: false, description: "Remove the Authorization header (the directory password) before proxying" },
       ],
     },
   ],
@@ -1302,6 +1374,7 @@ const OPA: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
+        { key: "send_headers_upstream", label: "Headers Upstream", type: "string-array", placeholder: "X-User-ID", description: "Headers of the policy's result sent upstream when allowed" },
         { key: "with_route", label: "Send Route Info", type: "boolean", defaultValue: false, description: "Include route data in OPA request" },
         { key: "with_service", label: "Send Service Info", type: "boolean", defaultValue: false, description: "Include service data in OPA request" },
         { key: "with_consumer", label: "Send Consumer Info", type: "boolean", defaultValue: false, description: "Include consumer data (may expose credentials)" },
@@ -2131,6 +2204,7 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "authz-casdoor": AUTHZ_CASDOOR,
   "cas-auth": CAS_AUTH,
   "opa": OPA,
+  "oidc-jwt": OIDC_JWT,
   // Security
   "ip-restriction": IP_RESTRICTION,
   "uri-blocker": URI_BLOCKER,
@@ -2201,4 +2275,33 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "http-callout": HTTP_CALLOUT,
   "data-masking": DATA_MASKING,
   "threat-protection": THREAT_PROTECTION,
+}
+
+// --- Application (consumer) credentials ---
+
+/** Credential forms of auth plugins whose consumer side differs from the route's. */
+const CREDENTIAL_FORMS: Record<string, PluginFormDef> = {
+  "oidc-jwt": {
+    pluginName: "oidc-jwt",
+    groups: [{
+      title: "Client",
+      fields: [
+        { key: "client_id", label: "Client ID", type: "string", required: true, placeholder: "orders-app", description: "The client the provider issues the tokens to (azp, cid or appid)" },
+      ],
+    }],
+  },
+  "ldap-auth": {
+    pluginName: "ldap-auth",
+    groups: [{
+      title: "Directory User",
+      fields: [
+        { key: "user_dn", label: "User DN", type: "string", required: true, placeholder: "cn=ann,ou=users,dc=example,dc=org", description: "The DN the user binds as: uid attribute, username, base DN" },
+      ],
+    }],
+  },
+}
+
+/** The form of an application's credential for an auth plugin. */
+export function credentialForm(plugin: string): PluginFormDef | undefined {
+  return CREDENTIAL_FORMS[plugin] ?? PLUGIN_FORM_REGISTRY[plugin]
 }

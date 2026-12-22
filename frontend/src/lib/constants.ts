@@ -24,6 +24,8 @@ export interface PluginDefinition {
   category: PluginCategory
   phase: PluginPhase
   icon: string // lucide icon name
+  /** Runs on the FuseOne Gateway only, not on APISIX environments */
+  gatewayOnly?: boolean
 }
 
 export type PluginCategory =
@@ -60,6 +62,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "authz-casdoor", label: "Casdoor SSO", description: "Single sign-on via Casdoor identity platform", category: "authentication", phase: "request", icon: "LogIn" },
   { name: "cas-auth", label: "CAS Auth", description: "Central Authentication Service (CAS) SSO", category: "authentication", phase: "request", icon: "KeyRound" },
   { name: "opa", label: "OPA", description: "Policy authorization via Open Policy Agent", category: "authentication", phase: "request", icon: "Scale" },
+  { name: "oidc-jwt", label: "OIDC JWT", description: "Access tokens of Keycloak, Okta, Auth0 or Entra ID as application credentials", category: "authentication", phase: "request", icon: "ShieldCheck", gatewayOnly: true },
 
   // Security (request phase)
   { name: "ip-restriction", label: "IP Restriction", description: "Allow or deny access by IP address", category: "security", phase: "request", icon: "Shield" },
@@ -152,12 +155,12 @@ export const PLUGINS: PluginDefinition[] = [
  */
 export const GLOBAL_POLICY_EXCLUDED_PLUGINS = [
   "key-auth", "basic-auth", "jwt-auth", "hmac-auth", "openid-connect", "forward-auth",
-  "authz-keycloak", "wolf-rbac", "ldap-auth", "authz-casbin", "authz-casdoor", "cas-auth", "opa",
+  "authz-keycloak", "wolf-rbac", "ldap-auth", "authz-casbin", "authz-casdoor", "cas-auth", "opa", "oidc-jwt",
   "proxy-rewrite", "grpc-transcode", "redirect", "traffic-split", "consumer-restriction",
 ] as const
 
 /** Auth plugins used for consumer/application credential configuration */
-export const AUTH_PLUGINS = ["key-auth", "basic-auth", "jwt-auth", "hmac-auth"] as const
+export const AUTH_PLUGINS = ["key-auth", "basic-auth", "jwt-auth", "hmac-auth", "ldap-auth", "oidc-jwt"] as const
 
 export function getPluginsByPhase(phase: PluginPhase): PluginDefinition[] {
   return PLUGINS.filter((p) => p.phase === phase)

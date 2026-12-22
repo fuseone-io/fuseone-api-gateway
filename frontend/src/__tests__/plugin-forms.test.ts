@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { PLUGIN_FORM_REGISTRY, type PluginFieldDef } from "@/lib/plugin-forms"
+import { PLUGIN_FORM_REGISTRY, credentialForm, type PluginFieldDef } from "@/lib/plugin-forms"
 
 function fieldsOf(plugin: string): PluginFieldDef[] {
   const def = PLUGIN_FORM_REGISTRY[plugin]
@@ -32,5 +32,40 @@ describe("plugin forms — API Gateway 3.21 schemas", () => {
   it("wolf-rbac route form only configures header_prefix", () => {
     const keys = fieldsOf("wolf-rbac").map((f) => f.key)
     expect(keys).toEqual(["header_prefix"])
+  })
+})
+
+describe("external auth forms", () => {
+  it("authz-keycloak takes a token endpoint or a discovery URL, only the UMA grant", () => {
+    expect(field("authz-keycloak", "token_endpoint")?.required).toBeFalsy()
+    expect(field("authz-keycloak", "grant_type")).toBeUndefined()
+    for (const key of ["access_denied_redirect_uri", "password_grant_token_generation_incoming_uri", "timeout", "ssl_verify"]) {
+      expect(field("authz-keycloak", key), key).toBeDefined()
+    }
+    for (const group of PLUGIN_FORM_REGISTRY["authz-keycloak"].groups) {
+      expect(group.fields.length, group.title).toBeGreaterThan(0)
+    }
+  })
+
+  it("ldap-auth can hide credentials and opa can send headers upstream", () => {
+    expect(field("ldap-auth", "hide_credentials")?.type).toBe("boolean")
+    expect(field("opa", "send_headers_upstream")?.type).toBe("string-array")
+  })
+
+  it("oidc-jwt offers the providers and their checks", () => {
+    const provider = field("oidc-jwt", "provider")
+    expect(provider?.options?.map((o) => o.value)).toEqual(["keycloak", "okta", "auth0", "entra", "generic"])
+    for (const key of ["issuer", "audience", "required_roles", "required_scopes", "client_id_claim", "allowed_tenants", "propagate_auth_header"]) {
+      expect(field("oidc-jwt", key), key).toBeDefined()
+    }
+    expect(field("oidc-jwt", "allowed_tenants")?.visibleWhen).toEqual({ field: "provider", value: "entra" })
+  })
+})
+
+describe("application credentials", () => {
+  it("oidc-jwt and ldap-auth credentials name the client and the DN", () => {
+    expect(credentialForm("oidc-jwt")?.groups.flatMap((g) => g.fields).map((f) => f.key)).toEqual(["client_id"])
+    expect(credentialForm("ldap-auth")?.groups.flatMap((g) => g.fields).map((f) => f.key)).toEqual(["user_dn"])
+    expect(credentialForm("basic-auth")).toBe(PLUGIN_FORM_REGISTRY["basic-auth"])
   })
 })

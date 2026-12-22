@@ -18,6 +18,8 @@ export interface EnrichedPlugin {
   category: PluginCategory | null
   phase: PluginPhase | null
   icon: string | null
+  /** Runs on the FuseOne Gateway only */
+  gatewayOnly?: boolean
 }
 
 // --- Extra descriptions for plugins beyond the managed ones ---
@@ -112,6 +114,7 @@ export function enrichPlugin(name: string): EnrichedPlugin {
       category: def.category,
       phase: def.phase,
       icon: def.icon,
+      gatewayOnly: def.gatewayOnly,
     }
   }
 

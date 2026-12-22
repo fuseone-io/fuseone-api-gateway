@@ -148,3 +148,17 @@ describe("AUTH_PLUGINS", () => {
     }
   })
 })
+
+describe("gateway-only plugins", () => {
+  it("oidc-jwt is an authentication plugin of the FuseOne Gateway only", () => {
+    const def = getPluginDef("oidc-jwt")
+    expect(def?.category).toBe("authentication")
+    expect(def?.gatewayOnly).toBe(true)
+    expect(getPluginDef("key-auth")?.gatewayOnly).toBeFalsy()
+  })
+
+  it("applications can use oidc-jwt and ldap-auth credentials", () => {
+    expect(AUTH_PLUGINS).toContain("oidc-jwt")
+    expect(AUTH_PLUGINS).toContain("ldap-auth")
+  })
+})

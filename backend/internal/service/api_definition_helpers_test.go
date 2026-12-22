@@ -411,3 +411,27 @@ func TestSanitizeConsumerUsername(t *testing.T) {
 		})
 	}
 }
+
+func TestConsumerCredentialsOfDirectoryAndOIDCAuth(t *testing.T) {
+	cases := []struct {
+		plugin, credential string
+		kept               string
+	}{
+		{"ldap-auth", "user_dn", "base_dn"},
+		{"oidc-jwt", "client_id", "issuer"},
+	}
+	for _, c := range cases {
+		config := map[string]interface{}{c.credential: "x", c.kept: "y"}
+		route := stripConsumerCredentials(c.plugin, config)
+		if _, exists := route[c.credential]; exists {
+			t.Errorf("%s: expected %q to be stripped from the route", c.plugin, c.credential)
+		}
+		if route[c.kept] != "y" {
+			t.Errorf("%s: expected %q to remain on the route", c.plugin, c.kept)
+		}
+		creds := extractConsumerCredentials(c.plugin, config)
+		if len(creds) != 1 || creds[c.credential] != "x" {
+			t.Errorf("%s: credentials = %v", c.plugin, creds)
+		}
+	}
+}
