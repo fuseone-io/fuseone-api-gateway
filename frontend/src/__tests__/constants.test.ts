@@ -162,3 +162,10 @@ describe("gateway-only plugins", () => {
     expect(AUTH_PLUGINS).toContain("ldap-auth")
   })
 })
+
+describe("cache plugins", () => {
+  it("lists graphql-proxy-cache with the GraphQL plugins and public-api", () => {
+    expect(getPluginDef("graphql-proxy-cache")?.category).toBe("graphql")
+    expect(getPluginDef("public-api")).toBeDefined()
+  })
+})

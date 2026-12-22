@@ -269,7 +269,7 @@ fn disk_variant_key(base: &str, sig: &str) -> String {
     format!("{base}\0vary\0{sig}")
 }
 
-fn purge_all_variants(m: &memory::Store, base: &str) {
+pub(super) fn purge_all_variants(m: &memory::Store, base: &str) {
     if let Some(i) = m.get_stale(&index_key(base)) {
         if let Item::Index(i) = &*i {
             for sig in &i.variants {
@@ -546,7 +546,47 @@ impl ProxyCache {
             .push((STATUS_HEADER.into(), status.into()));
     }
 
-    fn access_memory(&self, m: &memory::Store, req: &RequestInfo, ctx: &mut PluginCtx) -> Outcome {
+    /// The access phase with the cache key already computed (graphql-proxy-cache
+    /// computes its own).
+    pub(super) async fn access_keyed(
+        &self,
+        key: String,
+        req: &RequestInfo<'_>,
+        ctx: &mut PluginCtx,
+    ) -> Outcome {
+        match &self.zone {
+            Zone::Memory(m) => self.access_memory(m, key, req, ctx),
+            Zone::Disk(d) => self.access_disk(d, key, req, ctx).await,
+        }
+    }
+
+    /// The handler configuration graphql-proxy-cache hands APISIX's memory
+    /// and disk handlers: GET and POST, status 200, no body limit.
+    pub(super) fn for_graphql(zone: Zone, cache_ttl: i64, cache_set_cookie: bool) -> Self {
+        let disk = matches!(zone, Zone::Disk(_));
+        ProxyCache {
+            conf: Conf {
+                max_resp_body_size: u64::MAX,
+                cache_strategy: if disk { "disk" } else { "memory" }.into(),
+                cache_method: vec!["GET".into(), "POST".into()],
+                cache_http_status: vec![200],
+                cache_ttl,
+                cache_set_cookie,
+                ..Conf::default()
+            },
+            zone,
+            default_ttl: zones().default_ttl,
+            key_has_identity: true,
+        }
+    }
+
+    fn access_memory(
+        &self,
+        m: &memory::Store,
+        key: String,
+        req: &RequestInfo,
+        ctx: &mut PluginCtx,
+    ) -> Outcome {
         let cc = directives(vars::get("http_cache_control", req, ctx).as_deref());
         let purge = req.method == "PURGE";
         if !purge {
@@ -569,7 +609,6 @@ impl ProxyCache {
                 return Outcome::Continue;
             }
         }
-        let key = self.key(req, ctx);
         if purge {
             let known =
                 m.get_stale(&entry_key(&key)).is_some() || m.get_stale(&index_key(&key)).is_some();
@@ -653,10 +692,10 @@ impl ProxyCache {
     async fn access_disk(
         &self,
         d: &disk::Store,
+        key: String,
         req: &RequestInfo<'_>,
         ctx: &mut PluginCtx,
     ) -> Outcome {
-        let key = self.key(req, ctx);
         if req.method == "PURGE" {
             return if d.remove(&key).await {
                 Outcome::Reply(empty(200))
@@ -931,7 +970,7 @@ impl ProxyCache {
 
 /// An answer with a status and nothing else (`ngx.exit(status)`), typed
 /// as nginx's `default_type`.
-fn empty(status: u16) -> Reply {
+pub(super) fn empty(status: u16) -> Reply {
     Reply {
         status,
         headers: vec![("content-type".into(), "text/plain".into())],
@@ -948,7 +987,7 @@ impl Plugin for ProxyCache {
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _: &Consumers) -> Outcome {
         match &self.zone {
-            Zone::Memory(m) => self.access_memory(m, req, ctx),
+            Zone::Memory(m) => self.access_memory(m, self.key(req, ctx), req, ctx),
             Zone::Disk(_) => Outcome::Continue,
         }
     }
@@ -961,12 +1000,7 @@ impl Plugin for ProxyCache {
         ctx: &'a mut PluginCtx,
         _: &'a Consumers,
     ) -> IoFuture<'a> {
-        Box::pin(async move {
-            match &self.zone {
-                Zone::Memory(m) => self.access_memory(m, req, ctx),
-                Zone::Disk(d) => self.access_disk(d, req, ctx).await,
-            }
-        })
+        Box::pin(async move { self.access_keyed(self.key(req, ctx), req, ctx).await })
     }
     fn on_response(&self) -> bool {
         true

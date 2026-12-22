@@ -159,6 +159,9 @@ pub struct PluginCtx {
     /// The response did not reach the client whole (the proxy failed or the
     /// client left); set before the log phase.
     pub response_failed: bool,
+    /// The configuration the request is served with (public-api's purge
+    /// looks routes up in it). Set by the proxy.
+    pub config: Option<Arc<crate::engine::Compiled>>,
     /// The parameters the route's URI captured (`uri_param_<name>`).
     pub uri_params: Vec<(String, String)>,
     /// The route URI that matched (`/users/:id`), for traces.
@@ -769,6 +772,12 @@ pub fn build(
         "proxy-cache" => Ok(Some(Box::new(cache::proxy_cache::ProxyCache::from_conf(
             conf,
         )?))),
+        "graphql-proxy-cache" => Ok(Some(Box::new(
+            cache::graphql_proxy_cache::GraphqlProxyCache::from_conf(conf, &key)?,
+        ))),
+        "public-api" => Ok(Some(Box::new(
+            integration::public_api::PublicApi::from_conf(conf)?,
+        ))),
         "ai-aws-content-moderation" => Ok(Some(Box::new(
             ai::moderation::AwsModeration::from_conf(conf)?,
         ))),

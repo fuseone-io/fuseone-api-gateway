@@ -3,6 +3,7 @@
 
 pub mod api_composition;
 pub mod http_callout;
+pub mod public_api;
 
 use crate::plugins::{PluginCtx, RequestInfo};
 use regex::Regex;

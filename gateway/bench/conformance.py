@@ -23,7 +23,7 @@ COMPARED_HEADERS = [
     "apisix-cache-status", "cache-control", "expires",
 ]
 # Random values: only their presence is compared.
-PRESENT_HEADERS = ["x-request-id", "age"]
+PRESENT_HEADERS = ["x-request-id", "age", "apisix-cache-key"]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -2535,6 +2535,7 @@ def guard_normalized(resp):
 
 JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")
 SUPPORTED = re.compile(r"\(supported: ([^)]*)\)")
+GQL_JSON = re.compile(r"(?<=invalid graphql request, )[^\"]*")
 
 
 def block9d_routes():
@@ -2628,6 +2629,9 @@ def cache_routes():
         "c5-disk-bypass": route("disk-bypass", disk(cache_bypass=["$arg_nocache"], no_cache=["$arg_nostore"])),
         "c5-disk-post": route("disk-post", disk(cache_method=["GET", "POST"])),
         "c5-disk-auth": route("disk-auth", {"key-auth": {}, **disk()}),
+        "c5-gql-mem": route("gql-mem", {"graphql-proxy-cache": {"cache_strategy": "memory", "cache_zone": "memory_cache"}}),
+        "c5-gql-disk": route("gql-disk", {"graphql-proxy-cache": {}}),
+        "c5-gql-purge": {"uri": "/apisix/plugin/graphql-proxy-cache/*", "plugins": {"public-api": {}}},
     }
 
 
@@ -2747,7 +2751,105 @@ def cache_cases():
         ("pc disk consumer ann hit", "GET", f"/conf/c5/disk-auth/a{q}", ann(2)),
         ("pc disk consumer other", "GET", f"/conf/c5/disk-auth/a{q}", cache(3)),
     ]
+    return out + graphql_cache_cases()
+
+
+def graphql_cache_cases():
+    """graphql-proxy-cache on both strategies. The key covers the body, so
+    each query names a field after the run to start uncached."""
+    field = f"r{RUN}"
+    js = lambda n, **h: {"X-V": str(n), "Content-Type": "application/json", **h}
+    gq = lambda n, **h: {"X-V": str(n), "Content-Type": "application/graphql", **h}
+    v = lambda n, **h: {"X-V": str(n), **h}
+    body = lambda query, **kw: json.dumps({"query": query, **kw})
+    deep = lambda n: "{a" * n + "}" * n
+    out = []
+    for name, base in [("mem", "/conf/c5/gql-mem/q"), ("disk", "/conf/c5/gql-disk/q")]:
+        g = f"gql {name}"
+        get = f"{base}?query=%7B%20{field}%20%7D"
+        out += [
+            (f"{g} get miss", "GET", get, v(1)),
+            (f"{g} get hit", "GET", get, v(2)),
+            (f"{g} get head", "HEAD", get, v(3)),
+            (f"{g} get other args", "GET", get + "&x=1", v(4)),
+            (f"{g} json miss", "POST", base, js(1), body(f"{{ {field} }}")),
+            (f"{g} json hit", "POST", base, js(2), body(f"{{ {field} }}")),
+            (f"{g} json other variables", "POST", base, js(3), body(f"{{ {field} }}", variables={"a": 1})),
+            (f"{g} json spacing", "POST", base, js(4), body(f"{{{field}}}")),
+            (f"{g} graphql miss", "POST", base, gq(1), f"query Q {{ {field} b }}"),
+            (f"{g} graphql hit", "POST", base, gq(2), f"query Q {{ {field} b }}"),
+            (f"{g} fragment", "POST", base, gq(1), f"{{ ...F }} fragment F on T {{ {field} }}"),
+            (f"{g} mutation", "POST", base, gq(1), f"mutation {{ {field} }}"),
+            (f"{g} mutation again", "POST", base, gq(2), f"mutation {{ {field} }}"),
+            (f"{g} mutation after query", "POST", base, gq(3), f"{{ {field} }} mutation {{ {field} }}"),
+            (f"{g} 500", "POST", base.replace("/q", "/x/boom"), gq(1), f"{{ {field} }}"),
+            (f"{g} 500 again", "POST", base.replace("/q", "/x/boom"), gq(2), f"{{ {field} }}"),
+            (f"{g} cookie", "POST", base, gq(1, **{"X-Cookie": "a=1"}), f"{{ {field} c }}"),
+            (f"{g} cookie again", "POST", base, gq(2, **{"X-Cookie": "a=1"}), f"{{ {field} c }}"),
+            (f"{g} private", "POST", base, gq(1, **{"X-CC": "private"}), f"{{ {field} p }}"),
+            (f"{g} private again", "POST", base, gq(2, **{"X-CC": "private"}), f"{{ {field} p }}"),
+            (f"{g} deepest", "POST", base, gq(1), deep(65)),
+            (f"{g} too deep", "POST", base, gq(1), deep(66)),
+        ]
+    b = "/conf/c5/gql-mem/q"
+    out += [
+        ("gql put", "PUT", b, gq(1), "{ a }"),
+        ("gql get without query", "GET", b, v(1)),
+        ("gql get empty query", "GET", b + "?query=", v(1)),
+        ("gql get two queries", "GET", b + "?query=%7Ba%7D&query=%7Bb%7D", v(1)),
+        ("gql get plus", "GET", b + f"?query=%7B+{field}+%7D", v(1)),
+        ("gql post empty", "POST", b, gq(1), ""),
+        ("gql post text", "POST", b, v(1, **{"Content-Type": "text/plain"}), "{ a }"),
+        ("gql post no type", "POST", b, v(1), "{ a }"),
+        ("gql json charset", "POST", b, js(1, **{"Content-Type": "application/json; charset=utf-8"}), body("{ a }")),
+        ("gql json invalid", "POST", b, js(1), "{"),
+        ("gql json no query", "POST", b, js(1), "{}"),
+        ("gql json null query", "POST", b, js(1), '{"query": null}'),
+        ("gql json number query", "POST", b, js(1), '{"query": 5}'),
+        ("gql json array", "POST", b, js(1), "[]"),
+        ("gql invalid", "POST", b, gq(1), "{ a"),
+        ("gql blank", "POST", b, gq(1), "   "),
+        ("gql comment only", "POST", b, gq(1), "# nothing"),
+        ("gql subscription", "POST", b, gq(1), "subscription { a }"),
+        ("gql null value", "POST", b, gq(1), "{ a(x: null) }"),
+        ("gql deep objects", "POST", b, gq(1), "{ a(x: " + "{b: " * 65 + "1" + "}" * 65 + ") }"),
+        ("gql deep lists", "POST", b, gq(1), "{ a(x: " + "[" * 96 + "]" * 96 + ") }"),
+        ("gql deeper lists", "POST", b, gq(1), "{ a(x: " + "[" * 97 + "]" * 97 + ") }"),
+        ("gql list types", "POST", b, gq(1), "query Q($v: " + "[" * 12 + "Int!" + "]!" * 12 + ") { a }"),
+        ("gql purge api unknown", "GET", "/apisix/plugin/graphql-proxy-cache/memory/x/y", {}),
+    ]
     return out
+
+
+def graphql_cache_crosscheck(args):
+    """The purge API, with each gateway's own key (it covers the
+    configuration's version, so differs between them)."""
+    field = f"p{RUN}"
+    results = []
+    for strategy, route in [("memory", "c5-gql-mem"), ("disk", "c5-gql-disk")]:
+        path = "/conf/c5/" + ("gql-mem" if strategy == "memory" else "gql-disk") + "/q"
+        seen = []
+        for base in (args.apisix, args.gw):
+            hdr = {"Content-Type": "application/graphql"}
+            query = f"{{ {field} }}"
+            _, headers, _ = http("POST", base + path, hdr, query)
+            key = headers.get("apisix-cache-key", "")
+            api = f"{base}/apisix/plugin/graphql-proxy-cache"
+            trail = [headers.get("apisix-cache-status")]
+            # APISIX's open_file_cache keeps serving a purged file to a
+            # worker that served it before: on disk, purge one never served
+            if strategy == "memory":
+                trail.append(http("POST", base + path, hdr, query)[1].get("apisix-cache-status"))
+            for url in [f"{api}/{strategy}/{route}/{key}", f"{api}/{strategy}/{route}/{key}",
+                        f"{api}/other/{route}/{key}", f"{api}/{strategy}/nope/{key}",
+                        f"{api}/{strategy}/{route}", f"{api}/{'disk' if strategy == 'memory' else 'memory'}/{route}/{key}"]:
+                status, _, text = http("PURGE", url)
+                trail.append((status, SIGNATURE.sub("<hr>SIGNATURE</body>", text)))
+            trail.append(http("POST", base + path, hdr, query)[1].get("apisix-cache-status"))
+            seen.append(trail)
+        a, g = seen
+        results.append((f"graphql purge {strategy}", a == g, "" if a == g else f"\n       apisix {a}\n       fuseone-gw {g}"))
+    return results
 
 
 def ai_normalized(resp):
@@ -2888,6 +2990,9 @@ def main():
             a, g = ai_normalized(a), ai_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
+        if name.startswith("gql json invalid"):
+            # cjson's parse errors are worded its own way
+            a, g = ((r[0], r[1], GQL_JSON.sub("<error>", r[2])) for r in (a, g))
         fields_a, fields_g = comparable(a, full), comparable(g, full)
         if fields_a == fields_g:
             print(f"  ok   {name:<28} {a[0]}")
@@ -2902,7 +3007,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

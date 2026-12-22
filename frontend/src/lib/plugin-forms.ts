@@ -564,6 +564,44 @@ const PROXY_CACHE: PluginFormDef = {
   ],
 }
 
+const GRAPHQL_PROXY_CACHE: PluginFormDef = {
+  pluginName: "graphql-proxy-cache",
+  groups: [
+    {
+      title: "Where Answers Are Kept",
+      description: "Answers to GraphQL queries are kept by the route, the consumer (or client address) and the whole request body, so the same query with other variables is another entry. A mutation is never cached: it always reaches the upstream. Remove an entry through the purge route of Public API.",
+      fields: [
+        { key: "cache_strategy", label: "Cache Strategy", type: "enum", defaultValue: "disk", options: [
+          { value: "disk", label: "Disk" },
+          { value: "memory", label: "Memory" },
+        ]},
+        { key: "cache_zone", label: "Cache Zone", type: "string", defaultValue: "disk_cache_one", description: "A zone of the gateway's cache configuration, of the chosen kind (memory_cache for memory)" },
+        { key: "cache_ttl", label: "Cache TTL", type: "integer", defaultValue: 300, min: 1, suffix: "s", description: "How long an answer is kept (on disk the upstream's Cache-Control or Expires decides first)" },
+      ],
+    },
+    {
+      title: "Who Shares Entries",
+      fields: [
+        { key: "consumer_isolation", label: "Per-Consumer Entries", type: "boolean", defaultValue: true, description: "Each consumer, or each client address without one, gets its own entries; off, everyone shares them" },
+        { key: "cache_set_cookie", label: "Keep Answers That Set Cookies", type: "boolean", defaultValue: false, description: "Off: answers with Set-Cookie are never kept" },
+      ],
+    },
+  ],
+}
+
+const PUBLIC_API: PluginFormDef = {
+  pluginName: "public-api",
+  groups: [
+    {
+      title: "Plugin API",
+      description: "Serves a plugin's own API on this route. The gateway exposes the GraphQL cache purge: PURGE /apisix/plugin/graphql-proxy-cache/{strategy}/{route_id}/{key}. Protect the route with an authentication plugin.",
+      fields: [
+        { key: "uri", label: "API Path", type: "string", description: "Usually empty: the API is served at the request's path, so give the route the path /apisix/plugin/graphql-proxy-cache/*. A fixed path here serves that one path whatever the request's" },
+      ],
+    },
+  ],
+}
+
 // Transformation
 
 const PROXY_REWRITE: PluginFormDef = {
@@ -2507,6 +2545,8 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "traffic-split": TRAFFIC_SPLIT,
   "request-id": REQUEST_ID,
   "proxy-cache": PROXY_CACHE,
+  "graphql-proxy-cache": GRAPHQL_PROXY_CACHE,
+  "public-api": PUBLIC_API,
   "api-breaker": API_BREAKER,
   "proxy-mirror": PROXY_MIRROR,
   "client-control": CLIENT_CONTROL,

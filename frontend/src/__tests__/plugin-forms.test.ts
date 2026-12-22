@@ -223,6 +223,21 @@ describe("AI gateway forms", () => {
     expect(text).not.toMatch(/apisix|nginx variable/i)
   })
 
+  it("graphql-proxy-cache caches queries in a zone of its strategy", () => {
+    expect(field("graphql-proxy-cache", "cache_strategy")?.options?.map((o) => o.value)).toEqual(["disk", "memory"])
+    expect(field("graphql-proxy-cache", "cache_zone")?.defaultValue).toBe("disk_cache_one")
+    expect(field("graphql-proxy-cache", "cache_ttl")?.defaultValue).toBe(300)
+    expect(keys("graphql-proxy-cache")).toEqual(expect.arrayContaining(["consumer_isolation", "cache_set_cookie"]))
+    const text = PLUGIN_FORM_REGISTRY["graphql-proxy-cache"].groups.flatMap((g) =>
+      [g.description ?? "", ...g.fields.map((f) => f.description ?? "")]).join(" ")
+    expect(text).toContain("mutation")
+    expect(text).not.toMatch(/apisix/i)
+  })
+
+  it("public-api has a form", () => {
+    expect(field("public-api", "uri")?.type).toBe("string")
+  })
+
   it("integer lists keep numbers and refuse the rest", () => {
     expect(addArrayItem([200], "404", true)).toEqual([200, 404])
     expect(addArrayItem([200], "200", true)).toEqual([200])
