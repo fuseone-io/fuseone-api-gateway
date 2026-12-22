@@ -12,7 +12,9 @@
 //! Not supported yet: `checks` (active health checks), the `semantic`
 //! balancer and the `logging` summaries for the loggers.
 
-use super::provider::{self, Instance, InstanceConf, Outgoing};
+use super::convert::{self, AnthropicStream, Parsed};
+use super::eventstream;
+use super::provider::{self, Converter, Instance, InstanceConf, Outgoing};
 use super::sse::{self, Splitter, StreamState};
 use super::{read_request, text_reply, AiCtx, Protocol, Request, Usage, DEFAULT_MAX_BODY};
 use crate::lua::cjson_decode;
@@ -228,6 +230,13 @@ fn note_answer(ctx: &mut PluginCtx, protocol: Protocol, body: &[u8]) {
             .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|b| b.get("text")?.as_str())
             .collect(),
+        Protocol::BedrockConverse => v
+            .pointer("/output/message/content")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|b| b.get("text")?.as_str())
+            .collect(),
         _ => Vec::new(),
     };
     a.response_text = texts.join(" ");
@@ -287,7 +296,17 @@ async fn attempt(
             a.model = model;
         }
     }
-    let out: Outgoing = provider::build(inst, request, req, ctx).map_err(Failure::from_reply)?;
+    let token = match &inst.gcp {
+        Some(g) => Some(g.token().await.map_err(|e| {
+            Failure::from_reply(Reply::error(
+                500,
+                &format!("failed to get gcp access token: {e}"),
+            ))
+        })?),
+        None => None,
+    };
+    let out: Outgoing =
+        provider::build(inst, request, req, ctx, token.as_deref()).map_err(Failure::from_reply)?;
     let started = Instant::now();
     let method =
         reqwest::Method::from_bytes(out.method.as_bytes()).unwrap_or(reqwest::Method::POST);
@@ -322,9 +341,9 @@ async fn attempt(
         .iter()
         .map(|ct| ("content-type".to_string(), ct.clone()))
         .collect();
-    let streaming = content_type
-        .as_deref()
-        .is_some_and(|ct| ct.contains("text/event-stream"));
+    let streaming = content_type.as_deref().is_some_and(|ct| {
+        ct.contains("text/event-stream") || ct.contains("application/vnd.amazon.eventstream")
+    });
     let protocol = request.protocol;
     if !streaming {
         let mut body = Vec::new();
@@ -361,6 +380,37 @@ async fn attempt(
             a.ttft_ms = ms(started);
             a.upstream_ms = a.ttft_ms;
         }
+        if let Some(c) = out.converter {
+            // a body that is not JSON is relayed as it is
+            if let Some(v) = cjson_decode(&body) {
+                let v = strip_nulls(v);
+                let converted = match c {
+                    Converter::AnthropicToOpenai => {
+                        let model = ai(ctx).model.clone();
+                        convert::anthropic_response(&v, &model, &out.renamed)
+                    }
+                    Converter::EmbeddingsToVertex => {
+                        let model = request
+                            .body
+                            .get("model")
+                            .filter(|m| !matches!(m, Value::Null | Value::Bool(false)));
+                        let model = model.map(|m| match m {
+                            Value::String(s) => s.clone(),
+                            other => crate::lua::cjson_encode(other),
+                        });
+                        convert::vertex_response(&v, model.as_deref())
+                    }
+                };
+                body = match converted {
+                    Ok(v) => crate::lua::cjson_encode(&v).into_bytes(),
+                    Err(convert::Error::Msg(m)) => {
+                        log::error!("ai-proxy: failed to convert response: {m}");
+                        return Err(Failure::text(500, &m, content_type));
+                    }
+                    Err(convert::Error::Crash) => return Err(Failure::page(500)),
+                };
+            }
+        }
         note_answer(ctx, protocol, &body);
         return Ok(Streamed {
             status,
@@ -368,11 +418,21 @@ async fn attempt(
             body: Box::new(Whole(Some(body.into()))),
         });
     }
+    if out.target == Protocol::VertexPredict {
+        log::error!("ai-proxy: no protocol module for streaming target: vertex-predict");
+        return Err(Failure::page(500));
+    }
+    let converting = out.converter.is_some();
     let mut stream = SseStream {
         resp,
-        splitter: Splitter::default(),
+        framing: if inst.provider.aws {
+            Framing::Events(eventstream::Splitter::default())
+        } else {
+            Framing::Sse(Splitter::default())
+        },
         state: StreamState::default(),
-        protocol,
+        target: out.target,
+        conv: converting.then(|| AnthropicStream::new(out.renamed.clone())),
         started,
         deadline: call.max_stream.map(|d| started + d),
         max_bytes: call.max_response_bytes,
@@ -390,11 +450,13 @@ async fn attempt(
             Read::More => {}
             Read::Over(f) => return Err(f),
             Read::End => {
-                return Err(Failure::text(
-                    502,
-                    "upstream returned an empty stream",
-                    content_type,
-                ))
+                let message = if converting {
+                    "streaming response completed without producing any output; the upstream likely returned a different stream format than the converter expects"
+                } else {
+                    "upstream returned an empty stream"
+                };
+                log::error!("ai-proxy: {message}");
+                return Err(Failure::text(502, message, content_type));
             }
             Read::Broken(e) => return Err(transport_failure(&e)),
         }
@@ -417,12 +479,51 @@ enum Read {
     Broken(reqwest::Error),
 }
 
-/// A provider's SSE stream, forwarded event by event.
+/// How a stream is cut into events.
+enum Framing {
+    /// Server-sent events, forwarded event by event.
+    Sse(Splitter),
+    /// AWS event stream frames (Bedrock), forwarded as they arrive.
+    Events(eventstream::Splitter),
+}
+
+/// What a converter makes of an OpenAI chat stream event (`null` fields
+/// read as absent, as cjson's `null_as_nil`).
+fn openai_event(e: &sse::Event) -> Option<Option<Value>> {
+    if e.kind != "message" || e.data.trim().is_empty() {
+        return None;
+    }
+    if e.data == "[DONE]" {
+        return Some(None);
+    }
+    serde_json::from_str::<Value>(&e.data)
+        .ok()
+        .map(|v| Some(strip_nulls(v)))
+}
+
+/// `null` object fields removed, as cjson decodes with `null_as_nil`.
+fn strip_nulls(v: Value) -> Value {
+    match v {
+        Value::Object(o) => Value::Object(
+            o.into_iter()
+                .filter(|(_, v)| !v.is_null())
+                .map(|(k, v)| (k, strip_nulls(v)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.into_iter().map(strip_nulls).collect()),
+        other => other,
+    }
+}
+
+/// A provider's stream, forwarded as it comes.
 struct SseStream {
     resp: reqwest::Response,
-    splitter: Splitter,
+    framing: Framing,
     state: StreamState,
-    protocol: Protocol,
+    /// The protocol the provider streams in.
+    target: Protocol,
+    /// Converts an OpenAI chat stream for an Anthropic client.
+    conv: Option<AnthropicStream>,
     started: Instant,
     deadline: Option<Instant>,
     max_bytes: Option<u64>,
@@ -453,20 +554,49 @@ impl SseStream {
                     ai(ctx).ttft_ms = ms(self.started);
                 }
                 self.read += c.len() as u64;
-                let complete = self.splitter.push(&c);
-                if complete.is_empty() {
+                let out: Bytes = match &mut self.framing {
+                    Framing::Events(frames) => {
+                        for f in frames.push(&c) {
+                            self.state.read_frame(&f);
+                        }
+                        c
+                    }
+                    Framing::Sse(splitter) => {
+                        let complete = splitter.push(&c);
+                        if complete.is_empty() {
+                            return Read::More;
+                        }
+                        let mut converted = String::new();
+                        for e in sse::parse(&complete) {
+                            self.state.read(self.target, &e);
+                            if let (Some(conv), Some(parsed)) = (&mut self.conv, openai_event(&e)) {
+                                converted.push_str(&conv.convert(match &parsed {
+                                    Some(v) => Parsed::Data(v),
+                                    None => Parsed::Done,
+                                }));
+                            }
+                        }
+                        if self.conv.is_some() {
+                            Bytes::from(converted)
+                        } else {
+                            complete.into()
+                        }
+                    }
+                };
+                note_stream(ctx, &self.state);
+                if out.is_empty() {
                     return Read::More;
                 }
-                for e in sse::parse(&complete) {
-                    self.state.read(self.protocol, &e);
-                }
-                note_stream(ctx, &self.state);
-                Read::Complete(complete.into())
+                Read::Complete(out)
             }
             Ok(None) => {
-                if !self.splitter.leftover().is_empty() {
+                let leftover = match &self.framing {
+                    Framing::Sse(s) => s.leftover().len(),
+                    Framing::Events(s) => s.leftover().len(),
+                };
+                if leftover > 0 {
                     log::warn!(
-                        "ai-proxy: dropping an unterminated SSE event at the end of the stream"
+                        "ai-proxy: dropping an incomplete stream frame at the end, size: {leftover}"
                     );
                 }
                 ai(ctx).upstream_ms = ms(self.started);

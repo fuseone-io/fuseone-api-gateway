@@ -150,7 +150,7 @@ fn messages(protocol: Protocol, body: &Value) -> Vec<Message> {
                 push(&mut out, role(&m), blocks(m.get("content")));
             }
         }
-        Protocol::Passthrough => {}
+        Protocol::Passthrough | Protocol::VertexPredict | Protocol::AnthropicCountTokens => {}
     }
     out
 }

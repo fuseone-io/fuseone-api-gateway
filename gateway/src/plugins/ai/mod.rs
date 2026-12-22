@@ -9,7 +9,9 @@
 //! picked, token usage) is kept in [`AiCtx`] for ai-rate-limiting, the
 //! `llm_*` variables and the metrics.
 
+pub mod convert;
 pub mod cost_expr;
+pub mod eventstream;
 pub mod prompt;
 pub mod provider;
 pub mod proxy;
@@ -32,6 +34,11 @@ pub enum Protocol {
     AnthropicMessages,
     BedrockConverse,
     Passthrough,
+    /// Vertex AI's predict API: only a converter's target, never a client's.
+    VertexPredict,
+    /// Anthropic's `/v1/messages/count_tokens` (fuseone-gw only: APISIX
+    /// reads it as OpenAI chat).
+    AnthropicCountTokens,
 }
 
 impl Protocol {
@@ -43,6 +50,8 @@ impl Protocol {
             Protocol::AnthropicMessages => "anthropic-messages",
             Protocol::BedrockConverse => "bedrock-converse",
             Protocol::Passthrough => "passthrough",
+            Protocol::VertexPredict => "vertex-predict",
+            Protocol::AnthropicCountTokens => "anthropic-count-tokens",
         }
     }
 
@@ -62,7 +71,10 @@ impl Protocol {
     /// Whether a request of this protocol asks for a stream (`stream:
     /// true`, the boolean only). Embeddings never stream.
     pub fn streams(self, body: &Value) -> bool {
-        self != Protocol::OpenaiEmbeddings && body.get("stream") == Some(&Value::Bool(true))
+        !matches!(
+            self,
+            Protocol::OpenaiEmbeddings | Protocol::AnthropicCountTokens
+        ) && body.get("stream") == Some(&Value::Bool(true))
     }
 }
 
@@ -76,6 +88,9 @@ pub fn detect(uri: &str, body: &Value) -> Option<Protocol> {
     let field = |k: &str| body.as_object().and_then(|o| o.get(k));
     if uri.ends_with("/converse") && is_table(body) && field("messages").is_some_and(is_table) {
         return Some(Protocol::BedrockConverse);
+    }
+    if uri.ends_with("/v1/messages/count_tokens") && is_table(body) {
+        return Some(Protocol::AnthropicCountTokens);
     }
     if uri.ends_with("/v1/messages") && is_table(body) {
         return Some(Protocol::AnthropicMessages);
@@ -267,6 +282,29 @@ impl Usage {
         }
     }
 
+    /// Bedrock's Converse `usage`: the prompt counts the cached tokens.
+    pub fn bedrock(u: &Value) -> Usage {
+        let cached = |a: &str, b: &str| {
+            u.get(a)
+                .filter(|v| v.is_number())
+                .or_else(|| u.get(b))
+                .and_then(|v| num(Some(v)))
+                .unwrap_or(0)
+        };
+        let cache_read = cached("cacheReadInputTokens", "cacheReadInputTokenCount");
+        let cache_creation = cached("cacheWriteInputTokens", "cacheWriteInputTokenCount");
+        let prompt = num(u.get("inputTokens")).unwrap_or(0) + cache_read + cache_creation;
+        let completion = num(u.get("outputTokens")).unwrap_or(0);
+        Usage {
+            prompt,
+            completion,
+            total: num(u.get("totalTokens")).unwrap_or(prompt + completion),
+            cache_read,
+            cache_creation,
+            reasoning: 0,
+        }
+    }
+
     pub fn embeddings(u: &Value) -> Usage {
         Usage {
             prompt: num(u.get("prompt_tokens")).unwrap_or(0),
@@ -284,6 +322,7 @@ impl Usage {
             Protocol::OpenaiChat => Some(Usage::openai(u, true)),
             Protocol::AnthropicMessages => Some(Usage::anthropic(u)),
             Protocol::OpenaiEmbeddings => Some(Usage::embeddings(u)),
+            Protocol::BedrockConverse => Some(Usage::bedrock(u)),
             _ => None,
         }
     }
@@ -458,6 +497,12 @@ mod tests {
             Some(Protocol::OpenaiChat)
         );
         assert_eq!(detect("/e", &json!([1])), Some(Protocol::Passthrough));
+        // Anthropic's token counting (APISIX reads it as OpenAI chat)
+        assert_eq!(
+            detect("/x/v1/messages/count_tokens", &chat),
+            Some(Protocol::AnthropicCountTokens)
+        );
+        assert!(!Protocol::AnthropicCountTokens.streams(&json!({"stream": true})));
         assert_eq!(detect("/e", &json!({})), None);
         assert_eq!(detect("/e", &json!([])), None);
         assert_eq!(detect("/e", &json!("text")), None);
@@ -519,6 +564,27 @@ mod tests {
         );
         assert_eq!(Usage::of(Protocol::Passthrough, &openai), None);
         assert_eq!(Usage::of(Protocol::OpenaiChat, &json!(3)), None);
+        // Bedrock: the prompt counts the cached tokens; either cache name
+        assert_eq!(
+            Usage::of(
+                Protocol::BedrockConverse,
+                &json!({"inputTokens": 10, "outputTokens": 4, "cacheReadInputTokenCount": 3,
+                        "cacheWriteInputTokens": 2})
+            ),
+            Some(Usage {
+                prompt: 15,
+                completion: 4,
+                total: 19,
+                cache_read: 3,
+                cache_creation: 2,
+                reasoning: 0
+            })
+        );
+        assert_eq!(
+            Usage::bedrock(&json!({"inputTokens": 1, "outputTokens": 1, "totalTokens": 5})).total,
+            5
+        );
+        assert_eq!(Protocol::from_name("vertex-predict"), None);
     }
 
     #[test]

@@ -214,6 +214,46 @@ impl StreamState {
             _ => {}
         }
     }
+
+    /// Reads one frame of a Bedrock ConverseStream (AWS event stream).
+    pub fn read_frame(&mut self, frame: &super::eventstream::Frame) {
+        if matches!(frame.header(":message-type"), Some("exception" | "error")) {
+            log::warn!(
+                "ai-proxy: Bedrock streaming exception: type={}",
+                frame
+                    .header(":exception-type")
+                    .or(frame.header(":error-code"))
+                    .unwrap_or("unknown")
+            );
+            self.done = true;
+            return;
+        }
+        let data = || serde_json::from_slice::<Value>(&frame.payload).ok();
+        match frame.header(":event-type") {
+            Some("contentBlockDelta") => {
+                if let Some(t) = data()
+                    .as_ref()
+                    .and_then(|d| d.get("delta"))
+                    .and_then(|d| d.get("text"))
+                    .and_then(Value::as_str)
+                {
+                    self.texts.push(t.to_string());
+                }
+            }
+            Some("messageStop") => self.done = true,
+            Some("metadata") => {
+                if let Some(u) = data()
+                    .and_then(|d| d.get("usage").cloned())
+                    .filter(Value::is_object)
+                {
+                    self.merge_raw(&u);
+                    self.add_usage(Usage::bedrock(&u));
+                    self.done = true;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -286,6 +326,51 @@ mod tests {
             (6, 5, 11, 2)
         );
         assert_eq!(st.texts, ["hi"]);
+        assert!(st.done);
+    }
+
+    #[test]
+    fn reads_bedrock_frames() {
+        use super::super::eventstream::{encode, Splitter as Frames};
+        let ev = |kind: &str, payload: &str| {
+            encode(
+                &[(":event-type", kind), (":message-type", "event")],
+                payload.as_bytes(),
+            )
+        };
+        let mut bytes = ev("messageStart", r#"{"role":"assistant"}"#);
+        bytes.extend(ev(
+            "contentBlockDelta",
+            r#"{"delta":{"text":"Ol"},"contentBlockIndex":0}"#,
+        ));
+        bytes.extend(ev(
+            "contentBlockDelta",
+            r#"{"delta":{"text":"á"},"contentBlockIndex":0}"#,
+        ));
+        bytes.extend(ev("messageStop", r#"{"stopReason":"end_turn"}"#));
+        bytes.extend(ev(
+            "metadata",
+            r#"{"usage":{"inputTokens":5,"outputTokens":2,"totalTokens":7}}"#,
+        ));
+        let mut st = StreamState::default();
+        for f in Frames::default().push(&bytes) {
+            st.read_frame(&f);
+        }
+        assert_eq!(st.texts.concat(), "Olá");
+        let u = st.usage.unwrap();
+        assert_eq!((u.prompt, u.completion, u.total), (5, 2, 7));
+        assert!(st.done && !st.failed);
+        let mut st = StreamState::default();
+        let exc = encode(
+            &[
+                (":message-type", "exception"),
+                (":exception-type", "throttlingException"),
+            ],
+            b"{}",
+        );
+        for f in Frames::default().push(&exc) {
+            st.read_frame(&f);
+        }
         assert!(st.done);
     }
 }
