@@ -2033,7 +2033,10 @@ fn start_fake_llm() -> u16 {
                             json!({"choices": [{"delta": {"content": w}}]})
                         ));
                     }
-                    events.push_str(&format!("data: {}\n\n", json!({"choices": [], "usage": usage})));
+                    events.push_str(&format!(
+                        "data: {}\n\n",
+                        json!({"choices": [], "usage": usage})
+                    ));
                     events.push_str("data: [DONE]\n\n");
                     let _ = write!(
                         out,
@@ -2074,30 +2077,48 @@ fn ai_routes_call_the_provider_and_count_tokens() {
     let chat = |content: &str, stream: bool| {
         c.post(&url)
             .header("content-type", "application/json")
-            .body(json!({"model": "m", "stream": stream,
-                         "messages": [{"role": "user", "content": content}]}).to_string())
+            .body(
+                json!({"model": "m", "stream": stream,
+                         "messages": [{"role": "user", "content": content}]})
+                .to_string(),
+            )
             .send()
             .unwrap()
     };
     // plain: the decorated body reached the provider; 2 + 2 + 5 tokens
     let r = chat("hello there", false);
     assert_eq!(r.status(), 200);
-    assert_eq!(r.headers()["x-ai-ratelimit-remaining-ai-proxy-openai-compatible"], "10");
+    assert_eq!(
+        r.headers()["x-ai-ratelimit-remaining-ai-proxy-openai-compatible"],
+        "10"
+    );
     let v: Value = r.json().unwrap();
-    assert_eq!(v["echo"]["messages"][0], json!({"role": "system", "content": "be brief"}));
+    assert_eq!(
+        v["echo"]["messages"][0],
+        json!({"role": "system", "content": "be brief"})
+    );
     // streamed: complete events as they come, chunked
     let r = chat("hi", true);
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["content-type"], "text/event-stream");
     assert!(r.headers().get("content-length").is_none());
-    assert_eq!(r.headers()["x-ai-ratelimit-remaining-ai-proxy-openai-compatible"], "1");
+    assert_eq!(
+        r.headers()["x-ai-ratelimit-remaining-ai-proxy-openai-compatible"],
+        "1"
+    );
     let text = r.text().unwrap();
-    assert!(text.starts_with("data: {\"choices\":[{\"delta\":{\"content\":\"one \"}}]}\n\n"), "{text}");
+    assert!(
+        text.starts_with("data: {\"choices\":[{\"delta\":{\"content\":\"one \"}}]}\n\n"),
+        "{text}"
+    );
     assert!(text.ends_with("data: [DONE]\n\n"));
     // the budget is spent: refused before calling the provider
     let r = chat("hi", false);
     assert_eq!(r.status(), 503);
-    assert_eq!(r.text().unwrap(), "{\"error_msg\":\"token budget spent\"}\n");
+    assert_eq!(
+        r.text().unwrap(),
+        "{\"error_msg\":\"token budget spent\"}\n"
+    );
     // the guard runs before the proxy
     assert_eq!(chat("my password", false).status(), 400);
     // tokens in the metrics

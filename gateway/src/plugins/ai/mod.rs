@@ -111,7 +111,12 @@ pub fn text_reply(status: u16, text: &str) -> Reply {
 /// reads it, with APISIX's answers when it cannot.
 pub fn json_body(ctx: &PluginCtx, max: usize, too_large: u16) -> Result<(Value, Vec<u8>), Reply> {
     let body = match ctx.body(max) {
-        Err(e) => return Err(Reply::message(too_large, &format!("could not get body: {e}"))),
+        Err(e) => {
+            return Err(Reply::message(
+                too_large,
+                &format!("could not get body: {e}"),
+            ))
+        }
         Ok(None) => {
             return Err(Reply::message(
                 400,
@@ -219,23 +224,29 @@ impl Usage {
         let cache_creation = positive(u.get("cache_creation_input_tokens"))
             .or_else(|| {
                 details.and_then(|d| {
-                    ["cache_creation_tokens", "cache_write_tokens", "cache_creation_input_tokens"]
-                        .iter()
-                        .find_map(|k| positive(d.get(*k)))
+                    [
+                        "cache_creation_tokens",
+                        "cache_write_tokens",
+                        "cache_creation_input_tokens",
+                    ]
+                    .iter()
+                    .find_map(|k| positive(d.get(*k)))
                 })
             })
             .unwrap_or(0);
         Usage {
             prompt,
             completion,
-            total: num(u.get("total_tokens"))
-                .unwrap_or(if sum_total { prompt + completion } else { 0 }),
+            total: num(u.get("total_tokens")).unwrap_or(if sum_total {
+                prompt + completion
+            } else {
+                0
+            }),
             cache_read,
             cache_creation,
-            reasoning: num(
-                u.get("completion_tokens_details")
-                    .and_then(|d| d.get("reasoning_tokens")),
-            )
+            reasoning: num(u
+                .get("completion_tokens_details")
+                .and_then(|d| d.get("reasoning_tokens")))
             .unwrap_or(0),
         }
     }
@@ -361,11 +372,7 @@ pub fn var(name: &str, ctx: &PluginCtx) -> Option<String> {
 
 /// Reads and detects an AI request as APISIX's `detect_request_type` does
 /// (ai-proxy and ai-proxy-multi's access phase).
-pub fn read_request(
-    req: &RequestInfo,
-    ctx: &mut PluginCtx,
-    max: usize,
-) -> Result<Request, Reply> {
+pub fn read_request(req: &RequestInfo, ctx: &mut PluginCtx, max: usize) -> Result<Request, Reply> {
     let ct = req.header("content-type").unwrap_or("application/json");
     if !ct.starts_with("application/json") {
         return Err(text_reply(
@@ -381,7 +388,10 @@ pub fn read_request(
     let protocol = detect(req.path, &body)
         .ok_or_else(|| text_reply(400, "no matching AI protocol for the request"))?;
     let ai = ctx.ai.get_or_insert_with(Default::default);
-    if let Some(model) = body.get("model").filter(|m| !matches!(m, Value::Null | Value::Bool(false))) {
+    if let Some(model) = body
+        .get("model")
+        .filter(|m| !matches!(m, Value::Null | Value::Bool(false)))
+    {
         ai.request_model = match model {
             Value::String(s) => s.clone(),
             Value::Number(n) => lua_number(n.as_f64().unwrap_or_default()),
@@ -415,17 +425,38 @@ mod tests {
     fn detects_protocols_in_apisix_order() {
         let chat = json!({"messages": [{"role": "user", "content": "hi"}]});
         assert_eq!(detect("/chat", &chat), Some(Protocol::OpenaiChat));
-        assert_eq!(detect("/x/v1/messages", &chat), Some(Protocol::AnthropicMessages));
-        assert_eq!(detect("/v1/messages", &json!({})), Some(Protocol::AnthropicMessages));
-        assert_eq!(detect("/a/converse", &chat), Some(Protocol::BedrockConverse));
-        assert_eq!(detect("/a/converse", &json!({"x": 1})), Some(Protocol::Passthrough));
+        assert_eq!(
+            detect("/x/v1/messages", &chat),
+            Some(Protocol::AnthropicMessages)
+        );
+        assert_eq!(
+            detect("/v1/messages", &json!({})),
+            Some(Protocol::AnthropicMessages)
+        );
+        assert_eq!(
+            detect("/a/converse", &chat),
+            Some(Protocol::BedrockConverse)
+        );
+        assert_eq!(
+            detect("/a/converse", &json!({"x": 1})),
+            Some(Protocol::Passthrough)
+        );
         assert_eq!(
             detect("/v1/responses", &json!({"input": "hi"})),
             Some(Protocol::OpenaiResponses)
         );
-        assert_eq!(detect("/e", &json!({"input": null})), Some(Protocol::OpenaiEmbeddings));
-        assert_eq!(detect("/e", &json!({"messages": "no"})), Some(Protocol::Passthrough));
-        assert_eq!(detect("/e", &json!({"messages": {}})), Some(Protocol::OpenaiChat));
+        assert_eq!(
+            detect("/e", &json!({"input": null})),
+            Some(Protocol::OpenaiEmbeddings)
+        );
+        assert_eq!(
+            detect("/e", &json!({"messages": "no"})),
+            Some(Protocol::Passthrough)
+        );
+        assert_eq!(
+            detect("/e", &json!({"messages": {}})),
+            Some(Protocol::OpenaiChat)
+        );
         assert_eq!(detect("/e", &json!([1])), Some(Protocol::Passthrough));
         assert_eq!(detect("/e", &json!({})), None);
         assert_eq!(detect("/e", &json!([])), None);
@@ -460,7 +491,14 @@ mod tests {
             "completion_tokens_details": {"reasoning_tokens": 1}});
         assert_eq!(
             Usage::of(Protocol::OpenaiChat, &openai),
-            Some(Usage { prompt: 7, completion: 5, total: 12, cache_read: 2, cache_creation: 0, reasoning: 1 })
+            Some(Usage {
+                prompt: 7,
+                completion: 5,
+                total: 12,
+                cache_read: 2,
+                cache_creation: 0,
+                reasoning: 1
+            })
         );
         let deepseek = json!({"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 9,
             "prompt_cache_hit_tokens": 3});
@@ -470,7 +508,14 @@ mod tests {
             "cache_read_input_tokens": 2, "cache_creation_input_tokens": 1});
         assert_eq!(
             Usage::of(Protocol::AnthropicMessages, &anthropic),
-            Some(Usage { prompt: 13, completion: 4, total: 17, cache_read: 2, cache_creation: 1, reasoning: 0 })
+            Some(Usage {
+                prompt: 13,
+                completion: 4,
+                total: 17,
+                cache_read: 2,
+                cache_creation: 1,
+                reasoning: 0
+            })
         );
         assert_eq!(Usage::of(Protocol::Passthrough, &openai), None);
         assert_eq!(Usage::of(Protocol::OpenaiChat, &json!(3)), None);

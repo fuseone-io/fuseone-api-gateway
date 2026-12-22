@@ -147,14 +147,23 @@ impl StreamState {
             log::warn!("ai-proxy: SSE data is not JSON");
             return;
         };
-        for choice in data.get("choices").and_then(Value::as_array).into_iter().flatten() {
+        for choice in data
+            .get("choices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
             let delta = choice.get("delta");
             if let Some(text) = delta.and_then(|d| d.get("content")).and_then(Value::as_str) {
                 self.texts.push(text.to_string());
             }
             let tools = delta.and_then(|d| d.get("tool_calls"));
-            if tools.and_then(Value::as_array).is_some_and(|t| !t.is_empty())
-                || tools.and_then(Value::as_object).is_some_and(|t| !t.is_empty())
+            if tools
+                .and_then(Value::as_array)
+                .is_some_and(|t| !t.is_empty())
+                || tools
+                    .and_then(Value::as_object)
+                    .is_some_and(|t| !t.is_empty())
             {
                 self.has_tool_calls = true;
             }
@@ -173,8 +182,7 @@ impl StreamState {
         match event.kind.as_str() {
             "content_block_delta" => {
                 let delta = data.get("delta");
-                if delta.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta")
-                {
+                if delta.and_then(|d| d.get("type")).and_then(Value::as_str) == Some("text_delta") {
                     if let Some(t) = delta.and_then(|d| d.get("text")).and_then(Value::as_str) {
                         self.texts.push(t.to_string());
                     }
@@ -224,12 +232,20 @@ mod tests {
 
     #[test]
     fn parses_fields_like_the_sse_spec() {
-        let events = parse(b": comment\nevent: ping\ndata: a\ndata:b\nid: 1\n\ndata: [DONE]\r\n\r\nnocolon\n\n");
+        let events = parse(
+            b": comment\nevent: ping\ndata: a\ndata:b\nid: 1\n\ndata: [DONE]\r\n\r\nnocolon\n\n",
+        );
         assert_eq!(
             events,
             vec![
-                Event { kind: "ping".into(), data: "a\nb".into() },
-                Event { kind: "message".into(), data: "[DONE]".into() },
+                Event {
+                    kind: "ping".into(),
+                    data: "a\nb".into()
+                },
+                Event {
+                    kind: "message".into(),
+                    data: "[DONE]".into()
+                },
             ]
         );
     }
@@ -265,7 +281,10 @@ mod tests {
             st.read(Protocol::AnthropicMessages, &e);
         }
         let u = st.usage.unwrap();
-        assert_eq!((u.prompt, u.completion, u.total, u.cache_read), (6, 5, 11, 2));
+        assert_eq!(
+            (u.prompt, u.completion, u.total, u.cache_read),
+            (6, 5, 11, 2)
+        );
         assert_eq!(st.texts, ["hi"]);
         assert!(st.done);
     }

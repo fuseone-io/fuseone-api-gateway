@@ -70,7 +70,15 @@ fn header_names(instance: Option<&str>) -> [String; 3] {
 /// fields as they are, with the counter's own fields.
 fn counter(conf: &Value, own: Value, state_key: &str) -> Result<LimitCount, BuildError> {
     let mut c: Map<String, Value> = conf.as_object().cloned().unwrap_or_default();
-    for k in ["limit", "time_window", "instances", "rules", "limit_strategy", "cost_expr", "_meta"] {
+    for k in [
+        "limit",
+        "time_window",
+        "instances",
+        "rules",
+        "limit_strategy",
+        "cost_expr",
+        "_meta",
+    ] {
         c.remove(k);
     }
     if let Value::Object(own) = own {
@@ -92,27 +100,51 @@ impl Limits {
         let simple = c.limit.is_some() || c.instances.is_some();
         match (&c.rules, simple) {
             (Some(_), true) => {
-                return Err(invalid(NAME, "rules cannot be combined with limit or instances"))
+                return Err(invalid(
+                    NAME,
+                    "rules cannot be combined with limit or instances",
+                ))
             }
             (None, false) => {
-                return Err(invalid(NAME, "set limit and time_window, instances, or rules"))
+                return Err(invalid(
+                    NAME,
+                    "set limit and time_window, instances, or rules",
+                ))
             }
             _ => {}
         }
-        if c.instances.as_ref().is_some_and(Vec::is_empty) || c.rules.as_ref().is_some_and(Vec::is_empty) {
+        if c.instances.as_ref().is_some_and(Vec::is_empty)
+            || c.rules.as_ref().is_some_and(Vec::is_empty)
+        {
             return Err(invalid(NAME, "instances and rules need at least 1 item"));
         }
-        let strategies = ["total_tokens", "prompt_tokens", "completion_tokens", "expression"];
+        let strategies = [
+            "total_tokens",
+            "prompt_tokens",
+            "completion_tokens",
+            "expression",
+        ];
         if !strategies.contains(&c.limit_strategy.as_str()) {
-            return Err(invalid(NAME, format!("unknown limit_strategy {}", c.limit_strategy)));
+            return Err(invalid(
+                NAME,
+                format!("unknown limit_strategy {}", c.limit_strategy),
+            ));
         }
         let cost = if c.limit_strategy == "expression" {
             let expr = c
                 .cost_expr
                 .as_deref()
                 .filter(|e| !e.is_empty())
-                .ok_or_else(|| invalid(NAME, "cost_expr is required when limit_strategy is 'expression'"))?;
-            Some(CostExpr::parse(expr).map_err(|e| invalid(NAME, format!("invalid cost_expr: {e}")))?)
+                .ok_or_else(|| {
+                    invalid(
+                        NAME,
+                        "cost_expr is required when limit_strategy is 'expression'",
+                    )
+                })?;
+            Some(
+                CostExpr::parse(expr)
+                    .map_err(|e| invalid(NAME, format!("invalid cost_expr: {e}")))?,
+            )
         } else {
             None
         };
@@ -148,7 +180,11 @@ impl Limits {
 
     /// The counter for an instance (rules count for every instance), and
     /// the header names when they are the instance's.
-    fn counter(&self, instance: &str, with_rules: bool) -> Option<(&LimitCount, Option<[String; 3]>)> {
+    fn counter(
+        &self,
+        instance: &str,
+        with_rules: bool,
+    ) -> Option<(&LimitCount, Option<[String; 3]>)> {
         if with_rules {
             if let Some(r) = &self.rules {
                 return Some((r, None));
@@ -180,7 +216,11 @@ impl Limits {
 /// Whether ai-rate-limiting on the request's route leaves budget for
 /// `instance` (ai-proxy-multi's `check_instance_status`). Sets the
 /// instance's quota headers.
-pub async fn instance_available(req: &RequestInfo<'_>, ctx: &mut PluginCtx, instance: &str) -> bool {
+pub async fn instance_available(
+    req: &RequestInfo<'_>,
+    ctx: &mut PluginCtx,
+    instance: &str,
+) -> bool {
     let limits = ctx
         .responders
         .iter()
@@ -335,21 +375,35 @@ mod tests {
         let p = plugin(json!({"limit": 6, "time_window": 60, "rejected_msg": "too many"}));
         let (s, ctx) = request(&p, "ai-proxy-openai", 5);
         assert_eq!(s, 200);
-        assert_eq!(header(&ctx, "X-AI-RateLimit-Limit-ai-proxy-openai"), Some("6"));
-        assert_eq!(header(&ctx, "X-AI-RateLimit-Remaining-ai-proxy-openai"), Some("6"));
+        assert_eq!(
+            header(&ctx, "X-AI-RateLimit-Limit-ai-proxy-openai"),
+            Some("6")
+        );
+        assert_eq!(
+            header(&ctx, "X-AI-RateLimit-Remaining-ai-proxy-openai"),
+            Some("6")
+        );
         let (s, ctx) = request(&p, "ai-proxy-openai", 5);
         assert_eq!(s, 200);
-        assert_eq!(header(&ctx, "X-AI-RateLimit-Remaining-ai-proxy-openai"), Some("1"));
+        assert_eq!(
+            header(&ctx, "X-AI-RateLimit-Remaining-ai-proxy-openai"),
+            Some("1")
+        );
         let (s, ctx) = request(&p, "ai-proxy-openai", 5);
         assert_eq!(s, 503);
-        assert_eq!(header(&ctx, "X-AI-RateLimit-Remaining-ai-proxy-openai"), Some("0"));
+        assert_eq!(
+            header(&ctx, "X-AI-RateLimit-Remaining-ai-proxy-openai"),
+            Some("0")
+        );
         assert!(ctx.ai.unwrap().rate_limited);
     }
 
     #[test]
     fn instances_have_their_own_budgets() {
-        let p = plugin(json!({"instances": [{"name": "a", "limit": 3, "time_window": 60}],
-                              "limit_strategy": "prompt_tokens"}));
+        let p = plugin(
+            json!({"instances": [{"name": "a", "limit": 3, "time_window": 60}],
+                              "limit_strategy": "prompt_tokens"}),
+        );
         assert_eq!(request(&p, "a", 4).0, 200);
         assert_eq!(request(&p, "a", 4).0, 503);
         // no limit for other instances
@@ -360,8 +414,10 @@ mod tests {
 
     #[test]
     fn rules_key_by_variables_with_prefixed_headers() {
-        let p = plugin(json!({"rules": [{"count": 10, "time_window": 60, "key": "$remote_addr"},
-                                         {"count": 10, "time_window": 60, "key": "$http_x_team", "header_prefix": "team"}]}));
+        let p = plugin(
+            json!({"rules": [{"count": 10, "time_window": 60, "key": "$remote_addr"},
+                                         {"count": 10, "time_window": 60, "key": "$http_x_team", "header_prefix": "team"}]}),
+        );
         let (s, ctx) = request(&p, "a", 4);
         assert_eq!(s, 200);
         assert_eq!(header(&ctx, "X-AI-1-RateLimit-Limit"), Some("10"));
@@ -370,12 +426,15 @@ mod tests {
 
     #[test]
     fn expression_costs_use_the_raw_usage() {
-        let p = plugin(json!({"limit": 100, "time_window": 60, "limit_strategy": "expression",
-                              "cost_expr": "input_tokens + output_tokens * 10"}));
+        let p = plugin(
+            json!({"limit": 100, "time_window": 60, "limit_strategy": "expression",
+                              "cost_expr": "input_tokens + output_tokens * 10"}),
+        );
         let req = Req::get("/chat");
         let mut ctx = ctx_for("x");
         block_on(p.access_io(&req.info(), &mut ctx, &Consumers::default()));
-        ctx.ai.as_deref_mut().unwrap().raw_usage = Some(json!({"input_tokens": 5, "output_tokens": 5}));
+        ctx.ai.as_deref_mut().unwrap().raw_usage =
+            Some(json!({"input_tokens": 5, "output_tokens": 5}));
         p.log(&req.info(), &mut ctx);
         let (_, ctx) = request(&p, "x", 1);
         assert_eq!(header(&ctx, "X-AI-RateLimit-Remaining-x"), Some("45"));
@@ -394,10 +453,18 @@ mod tests {
         let bad = |c: Value| AiRateLimiting::from_conf(&c, "k").is_err();
         assert!(bad(json!({"limit": 1})));
         assert!(bad(json!({})));
-        assert!(bad(json!({"limit": 1, "time_window": 1, "rules": [{"count": 1, "time_window": 1, "key": "$remote_addr"}]})));
-        assert!(bad(json!({"limit": 1, "time_window": 1, "limit_strategy": "expression"})));
-        assert!(bad(json!({"limit": 1, "time_window": 1, "limit_strategy": "expression", "cost_expr": "1 +"})));
+        assert!(bad(
+            json!({"limit": 1, "time_window": 1, "rules": [{"count": 1, "time_window": 1, "key": "$remote_addr"}]})
+        ));
+        assert!(bad(
+            json!({"limit": 1, "time_window": 1, "limit_strategy": "expression"})
+        ));
+        assert!(bad(
+            json!({"limit": 1, "time_window": 1, "limit_strategy": "expression", "cost_expr": "1 +"})
+        ));
         assert!(bad(json!({"limit": 0, "time_window": 1})));
-        assert!(bad(json!({"limit": 1, "time_window": 1, "policy": "redis"})));
+        assert!(bad(
+            json!({"limit": 1, "time_window": 1, "policy": "redis"})
+        ));
     }
 }

@@ -703,13 +703,9 @@ impl LimitCount {
         let commit = if dry_run { 0 } else { cost };
         for a in &applied {
             let taken = match &self.store {
-                Store::Local(local) => Ok(local.take_fixed(
-                    &a.key,
-                    a.limit,
-                    a.window,
-                    commit,
-                    Instant::now(),
-                )),
+                Store::Local(local) => {
+                    Ok(local.take_fixed(&a.key, a.limit, a.window, commit, Instant::now()))
+                }
                 Store::Redis(client) => self.take_redis_cost(client, a, commit).await,
             };
             let taken = taken.map(|mut t| {
@@ -957,9 +953,7 @@ impl LimitCount {
             .await
             .map_err(|e| e.to_string())?;
         let r = match &v {
-            redis::Value::Array(r) if r.len() == 3 => {
-                [r[0].as_i64(), r[1].as_i64(), r[2].as_i64()]
-            }
+            redis::Value::Array(r) if r.len() == 3 => [r[0].as_i64(), r[1].as_i64(), r[2].as_i64()],
             _ => [None; 3],
         };
         let [Some(accepted), Some(count), Some(last)] = r else {

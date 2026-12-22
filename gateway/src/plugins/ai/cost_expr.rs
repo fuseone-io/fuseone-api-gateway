@@ -60,7 +60,8 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
-        } else if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)) {
+        } else if c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit))
+        {
             let start = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
                 if (b[i] == b'e' || b[i] == b'E') && matches!(b.get(i + 1), Some(b'+' | b'-')) {
@@ -74,7 +75,9 @@ fn lex(src: &str) -> Result<Vec<Tok>, String> {
             } else {
                 text.parse::<f64>().ok()
             };
-            toks.push(Tok::Num(n.ok_or_else(|| format!("malformed number near '{text}'"))?));
+            toks.push(Tok::Num(
+                n.ok_or_else(|| format!("malformed number near '{text}'"))?,
+            ));
         } else if c.is_ascii_alphabetic() || c == b'_' {
             let start = i;
             while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
@@ -97,8 +100,8 @@ struct Parser {
 }
 
 const KEYWORDS: &[&str] = &[
-    "and", "or", "not", "nil", "true", "false", "function", "end", "if", "then", "else",
-    "local", "return", "while", "do", "for", "in", "repeat", "until", "break", "elseif", "goto",
+    "and", "or", "not", "nil", "true", "false", "function", "end", "if", "then", "else", "local",
+    "return", "while", "do", "for", "in", "repeat", "until", "break", "elseif", "goto",
 ];
 
 impl Parser {
@@ -144,7 +147,9 @@ impl Parser {
         }
         let mut left = self.binary(level + 1)?;
         loop {
-            let op = LEVELS[level].iter().find(|(s, _)| self.is_sym(s) || self.is_word(s));
+            let op = LEVELS[level]
+                .iter()
+                .find(|(s, _)| self.is_sym(s) || self.is_word(s));
             let Some((_, op)) = op else {
                 return Ok(left);
             };
@@ -196,7 +201,9 @@ impl Parser {
                     "nil" => Expr::Nil,
                     "true" => Expr::Bool(true),
                     "false" => Expr::Bool(false),
-                    k if KEYWORDS.contains(&k) => return Err(format!("unexpected symbol near '{k}'")),
+                    k if KEYWORDS.contains(&k) => {
+                        return Err(format!("unexpected symbol near '{k}'"))
+                    }
                     _ => Expr::Name(n),
                 }
             }
@@ -253,9 +260,12 @@ impl Val {
 
 fn math(name: &str, args: &[f64]) -> Result<f64, String> {
     let a = |i: usize| {
-        args.get(i)
-            .copied()
-            .ok_or_else(|| format!("bad argument #{} to '{name}' (number expected, got no value)", i + 1))
+        args.get(i).copied().ok_or_else(|| {
+            format!(
+                "bad argument #{} to '{name}' (number expected, got no value)",
+                i + 1
+            )
+        })
     };
     Ok(match name {
         "abs" => a(0)?.abs(),
@@ -297,9 +307,14 @@ impl CostExpr {
     /// The tokens charged for a provider's raw usage object, or why none.
     pub fn eval(&self, raw: &Value) -> Result<u64, String> {
         let env = flatten(raw);
-        let result = eval(&self.0, &env).map_err(|e| format!("failed to evaluate cost_expr: {e}"))?;
+        let result =
+            eval(&self.0, &env).map_err(|e| format!("failed to evaluate cost_expr: {e}"))?;
         let Val::Num(n) = result else {
-            let t = if matches!(result, Val::Bool(_)) { "boolean" } else { "nil" };
+            let t = if matches!(result, Val::Bool(_)) {
+                "boolean"
+            } else {
+                "nil"
+            };
             return Err(format!("cost_expr must return a number, got: {t}"));
         };
         if !n.is_finite() {
@@ -325,7 +340,8 @@ fn flatten(raw: &Value) -> HashMap<String, f64> {
                 };
                 match v {
                     Value::Number(n) => {
-                        let safe = ["math", "abs", "ceil", "floor", "max", "min"].contains(&path.as_str());
+                        let safe =
+                            ["math", "abs", "ceil", "floor", "max", "min"].contains(&path.as_str());
                         if !safe {
                             env.entry(path).or_insert(n.as_f64().unwrap_or_default());
                         }
@@ -343,8 +359,12 @@ fn flatten(raw: &Value) -> HashMap<String, f64> {
 fn num(v: Val, what: &str) -> Result<f64, String> {
     match v {
         Val::Num(n) => Ok(n),
-        Val::Bool(_) => Err(format!("attempt to perform arithmetic on a boolean value{what}")),
-        Val::Nil => Err(format!("attempt to perform arithmetic on a nil value{what}")),
+        Val::Bool(_) => Err(format!(
+            "attempt to perform arithmetic on a boolean value{what}"
+        )),
+        Val::Nil => Err(format!(
+            "attempt to perform arithmetic on a nil value{what}"
+        )),
     }
 }
 
@@ -429,12 +449,33 @@ mod tests {
     fn weighs_usage_fields() {
         let raw = json!({"input_tokens": 10, "output_tokens": 4, "cache_read_input_tokens": 6,
             "prompt_tokens_details": {"cached_tokens": 3}});
-        assert_eq!(cost("input_tokens + output_tokens * 3", raw.clone()), Ok(22));
-        assert_eq!(cost("input_tokens - cache_read_input_tokens * 0.9", raw.clone()), Ok(5));
-        assert_eq!(cost("prompt_tokens_details__cached_tokens + missing", raw.clone()), Ok(3));
-        assert_eq!(cost("max(input_tokens, 50) + math.floor(1.7) + ceil(0.2)", raw.clone()), Ok(52));
+        assert_eq!(
+            cost("input_tokens + output_tokens * 3", raw.clone()),
+            Ok(22)
+        );
+        assert_eq!(
+            cost("input_tokens - cache_read_input_tokens * 0.9", raw.clone()),
+            Ok(5)
+        );
+        assert_eq!(
+            cost(
+                "prompt_tokens_details__cached_tokens + missing",
+                raw.clone()
+            ),
+            Ok(3)
+        );
+        assert_eq!(
+            cost(
+                "max(input_tokens, 50) + math.floor(1.7) + ceil(0.2)",
+                raw.clone()
+            ),
+            Ok(52)
+        );
         assert_eq!(cost("-2^2 + 10 % 3", raw.clone()), Ok(0));
-        assert_eq!(cost("(input_tokens > 5 and 100 or 1)", raw.clone()), Ok(100));
+        assert_eq!(
+            cost("(input_tokens > 5 and 100 or 1)", raw.clone()),
+            Ok(100)
+        );
         assert_eq!(cost("input_tokens / 4", raw), Ok(3));
     }
 

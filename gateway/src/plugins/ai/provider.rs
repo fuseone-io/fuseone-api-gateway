@@ -81,7 +81,10 @@ impl Provider {
     }
 
     fn path(&self, protocol: Protocol) -> Option<&'static str> {
-        self.caps.iter().find(|(p, _)| *p == protocol).map(|(_, path)| *path)
+        self.caps
+            .iter()
+            .find(|(p, _)| *p == protocol)
+            .map(|(_, path)| *path)
     }
 
     /// The field `override.llm_options.max_tokens` sets, and whether it
@@ -206,17 +209,29 @@ impl Instance {
         if LATER.contains(&c.provider.as_str()) {
             return Err(invalid(
                 plugin,
-                format!("provider {} is not supported by this gateway yet", c.provider),
+                format!(
+                    "provider {} is not supported by this gateway yet",
+                    c.provider
+                ),
             ));
         }
         let provider = Provider::find(&c.provider).ok_or_else(|| {
-            invalid(plugin, format!("ai provider: {} is not supported.", c.provider))
+            invalid(
+                plugin,
+                format!("ai provider: {} is not supported.", c.provider),
+            )
         })?;
         let mut auth_header = Vec::new();
         let mut auth_query = Vec::new();
         for (k, v) in c.auth.iter().flatten() {
-            if !["header", "query", "gcp", "aws"].iter().any(|p| k.contains(p)) {
-                return Err(invalid(plugin, format!("auth: additional property {k} is not allowed")));
+            if !["header", "query", "gcp", "aws"]
+                .iter()
+                .any(|p| k.contains(p))
+            {
+                return Err(invalid(
+                    plugin,
+                    format!("auth: additional property {k} is not allowed"),
+                ));
             }
             match k.as_str() {
                 "header" => auth_header = string_map(plugin, "header", v)?,
@@ -238,7 +253,10 @@ impl Instance {
                     ));
                 }
                 if !v.is_object() {
-                    return Err(invalid(plugin, format!("override.request_body.{k} must be an object")));
+                    return Err(invalid(
+                        plugin,
+                        format!("override.request_body.{k} must be an object"),
+                    ));
                 }
             }
         }
@@ -248,7 +266,10 @@ impl Instance {
             .and_then(|l| l.max_tokens)
             == Some(0)
         {
-            return Err(invalid(plugin, "override.llm_options.max_tokens must be >= 1"));
+            return Err(invalid(
+                plugin,
+                "override.llm_options.max_tokens must be >= 1",
+            ));
         }
         let weight = c.weight.unwrap_or(0);
         if weight < 0 {
@@ -261,8 +282,14 @@ impl Instance {
             auth_query,
             options: c.options.unwrap_or_default(),
             endpoint,
-            max_tokens: over.as_ref().and_then(|o| o.llm_options.as_ref()).and_then(|l| l.max_tokens),
-            request_body: over.as_ref().and_then(|o| o.request_body.clone()).unwrap_or_default(),
+            max_tokens: over
+                .as_ref()
+                .and_then(|o| o.llm_options.as_ref())
+                .and_then(|l| l.max_tokens),
+            request_body: over
+                .as_ref()
+                .and_then(|o| o.request_body.clone())
+                .unwrap_or_default(),
             force: over.as_ref().is_some_and(|o| o.request_body_force_override),
             weight: weight as u64,
             priority: c.priority,
@@ -408,7 +435,10 @@ pub fn shape_body(inst: &Instance, target: Protocol, request: &Request) -> bytes
     let mut changed = false;
     if let Value::Object(b) = &mut body {
         if target == Protocol::OpenaiChat && truthy(b.get("stream")) {
-            b.insert("stream_options".into(), serde_json::json!({"include_usage": true}));
+            b.insert(
+                "stream_options".into(),
+                serde_json::json!({"include_usage": true}),
+            );
             changed = true;
         }
         for (k, v) in &inst.options {
@@ -452,7 +482,11 @@ pub fn build(
     let scheme = ep.map_or("https", |e| e.scheme.as_str());
     let Some(host) = ep.map(|e| e.host.as_str()).or(inst.provider.host) else {
         // APISIX fails to connect: "connect: host is required"
-        log::error!("{}: no endpoint host for provider {}", inst.name, inst.provider.name);
+        log::error!(
+            "{}: no endpoint host for provider {}",
+            inst.name,
+            inst.provider.name
+        );
         return Err(Reply::status_page(500));
     };
     let port = ep.map_or(443, |e| e.port);
@@ -482,7 +516,11 @@ pub fn build(
             if inst.auth_query.iter().any(|(a, _)| a == k) {
                 continue;
             }
-            let values = client.iter().filter(|(c, _)| c == k).map(|(_, v)| v.clone()).collect();
+            let values = client
+                .iter()
+                .filter(|(c, _)| c == k)
+                .map(|(_, v)| v.clone())
+                .collect();
             upsert(&mut args, k, values);
         }
     }
@@ -492,7 +530,11 @@ pub fn build(
         url.push_str(&encode_args(&args));
     }
     Ok(Outgoing {
-        method: if passthrough { req.method.to_string() } else { "POST".into() },
+        method: if passthrough {
+            req.method.to_string()
+        } else {
+            "POST".into()
+        },
         url,
         host: host.to_string(),
         headers: headers(inst, req, ctx),
@@ -514,7 +556,10 @@ const HOP_BY_HOP: &[&str] = &[
 /// The client's headers, with APISIX's `X-Forwarded-*`, the instance's
 /// auth headers over them and `Content-Type: application/json`.
 fn headers(inst: &Instance, req: &RequestInfo, ctx: &PluginCtx) -> Vec<(String, String)> {
-    let host_header = req.header("host").filter(|h| !h.is_empty()).unwrap_or(req.host);
+    let host_header = req
+        .header("host")
+        .filter(|h| !h.is_empty())
+        .unwrap_or(req.host);
     let port = host_header
         .rsplit_once(':')
         .and_then(|(_, p)| p.parse::<u16>().ok())
@@ -522,7 +567,10 @@ fn headers(inst: &Instance, req: &RequestInfo, ctx: &PluginCtx) -> Vec<(String, 
         .map(|p| p.to_string())
         .unwrap_or_default();
     let forwarded = [
-        ("x-forwarded-proto", if req.https { "https" } else { "http" }.to_string()),
+        (
+            "x-forwarded-proto",
+            if req.https { "https" } else { "http" }.to_string(),
+        ),
         ("x-forwarded-host", host_header.to_string()),
         ("x-forwarded-port", port),
     ];
@@ -532,8 +580,10 @@ fn headers(inst: &Instance, req: &RequestInfo, ctx: &PluginCtx) -> Vec<(String, 
         .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
         .collect();
     let dropped = |name: &str| {
-        matches!(name, "host" | "content-length" | "accept-encoding" | "content-type" | "forwarded")
-            || HOP_BY_HOP.contains(&name)
+        matches!(
+            name,
+            "host" | "content-length" | "accept-encoding" | "content-type" | "forwarded"
+        ) || HOP_BY_HOP.contains(&name)
             || forwarded.iter().any(|(f, _)| *f == name)
             || config.iter().any(|(c, _)| c == name)
     };
@@ -551,8 +601,10 @@ fn headers(inst: &Instance, req: &RequestInfo, ctx: &PluginCtx) -> Vec<(String, 
 
 /// What the instance's auth headers cannot set either.
 fn dropped_after_config(name: &str) -> bool {
-    matches!(name, "host" | "content-length" | "accept-encoding" | "content-type")
-        || HOP_BY_HOP.contains(&name)
+    matches!(
+        name,
+        "host" | "content-length" | "accept-encoding" | "content-type"
+    ) || HOP_BY_HOP.contains(&name)
 }
 
 #[cfg(test)]
@@ -582,7 +634,8 @@ mod tests {
 
     #[test]
     fn unchanged_bodies_go_out_as_sent() {
-        let i = inst(json!({"provider": "openai", "auth": {"header": {"Authorization": "Bearer k"}}}));
+        let i =
+            inst(json!({"provider": "openai", "auth": {"header": {"Authorization": "Bearer k"}}}));
         let body = r#"{"model": "gpt", "messages": [{"role":"user","content":"hi"}]}"#;
         let o = out(&i, &request("/chat", body), &Req::get("/chat?x=1"));
         assert_eq!(o.body, body.as_bytes());
@@ -629,35 +682,59 @@ mod tests {
 
     #[test]
     fn azure_drops_the_model() {
-        let i = inst(json!({"provider": "azure-openai", "auth": {"header": {"api-key": "k"}},
-            "override": {"endpoint": "https://r.openai.azure.com/openai/deployments/d/chat/completions?api-version=2024"}}));
-        let o = out(&i, &request("/c", r#"{"model":"m","messages":[]}"#), &Req::get("/c"));
+        let i = inst(
+            json!({"provider": "azure-openai", "auth": {"header": {"api-key": "k"}},
+            "override": {"endpoint": "https://r.openai.azure.com/openai/deployments/d/chat/completions?api-version=2024"}}),
+        );
+        let o = out(
+            &i,
+            &request("/c", r#"{"model":"m","messages":[]}"#),
+            &Req::get("/c"),
+        );
         assert_eq!(std::str::from_utf8(&o.body).unwrap(), r#"{"messages":[]}"#);
         assert!(o.headers.contains(&("api-key".into(), "k".into())));
         let no_host = inst(json!({"provider": "azure-openai"}));
-        let err = build(&no_host, &request("/c", r#"{"messages":[]}"#), &Req::get("/c").info(), &PluginCtx::default());
+        let err = build(
+            &no_host,
+            &request("/c", r#"{"messages":[]}"#),
+            &Req::get("/c").info(),
+            &PluginCtx::default(),
+        );
         assert_eq!(err.unwrap_err().status, 500);
     }
 
     #[test]
     fn query_from_auth_endpoint_and_passthrough_client() {
-        let i = inst(json!({"provider": "openai-compatible", "auth": {"query": {"key": "q"}},
-            "override": {"endpoint": "http://llm/?ep=1"}}));
-        let chat = out(&i, &request("/c", r#"{"messages":[]}"#), &Req::get("/c?foo=bar"));
+        let i = inst(
+            json!({"provider": "openai-compatible", "auth": {"query": {"key": "q"}},
+            "override": {"endpoint": "http://llm/?ep=1"}}),
+        );
+        let chat = out(
+            &i,
+            &request("/c", r#"{"messages":[]}"#),
+            &Req::get("/c?foo=bar"),
+        );
         assert_eq!(chat.url, "http://llm:80/?key=q&ep=1");
         let mut put = Req::get("/pt/x?foo=bar&key=evil&flag");
         put.method = "PUT".into();
         let pt = out(&i, &request("/pt/x", r#"{"a":1}"#), &put);
         assert_eq!(pt.url, "http://llm:80/?key=q&ep=1&foo=bar&flag");
         assert_eq!(pt.method, "PUT");
-        let bare = inst(json!({"provider": "openai-compatible", "override": {"endpoint": "http://llm"}}));
-        let pt = out(&bare, &request("/pt/x", r#"{"a":1}"#), &Req::get("/pt/x?a=%2F+b"));
+        let bare =
+            inst(json!({"provider": "openai-compatible", "override": {"endpoint": "http://llm"}}));
+        let pt = out(
+            &bare,
+            &request("/pt/x", r#"{"a":1}"#),
+            &Req::get("/pt/x?a=%2F+b"),
+        );
         assert_eq!(pt.url, "http://llm:80/pt/x?a=%2F%20b");
     }
 
     #[test]
     fn headers_forward_the_client_under_the_config() {
-        let i = inst(json!({"provider": "openai", "auth": {"header": {"Authorization": "Bearer cfg"}}}));
+        let i = inst(
+            json!({"provider": "openai", "auth": {"header": {"Authorization": "Bearer cfg"}}}),
+        );
         let req = Req::get("/c")
             .header("authorization", "Bearer client")
             .header("cookie", "a=b")
@@ -666,7 +743,13 @@ mod tests {
             .header("content-type", "application/json; charset=utf-8")
             .header("host", "gw.test:9080");
         let o = out(&i, &request("/c", r#"{"messages":[]}"#), &req);
-        let h = |n: &str| o.headers.iter().filter(|(k, _)| k == n).map(|(_, v)| v.as_str()).collect::<Vec<_>>();
+        let h = |n: &str| {
+            o.headers
+                .iter()
+                .filter(|(k, _)| k == n)
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(h("authorization"), ["Bearer cfg"]);
         assert_eq!(h("cookie"), ["a=b"]);
         assert_eq!(h("x-custom"), ["1"]);
@@ -680,16 +763,25 @@ mod tests {
     #[test]
     fn unsupported_protocols_and_providers() {
         let i = inst(json!({"provider": "deepseek"}));
-        let err = build(&i, &request("/v1/messages", r#"{"messages":[]}"#), &Req::get("/v1/messages").info(), &PluginCtx::default())
-            .unwrap_err();
+        let err = build(
+            &i,
+            &request("/v1/messages", r#"{"messages":[]}"#),
+            &Req::get("/v1/messages").info(),
+            &PluginCtx::default(),
+        )
+        .unwrap_err();
         assert_eq!(err.status, 400);
         assert_eq!(err.body, "provider deepseek does not support anthropic-messages protocol (supported: openai-chat)");
         let c: InstanceConf = serde_json::from_value(json!({"provider": "bedrock"})).unwrap();
         assert!(Instance::from_conf("ai-proxy", c, "x".into()).is_err());
-        let c: InstanceConf = serde_json::from_value(json!({"provider": "openai", "auth": {"token": {}}})).unwrap();
+        let c: InstanceConf =
+            serde_json::from_value(json!({"provider": "openai", "auth": {"token": {}}})).unwrap();
         assert!(Instance::from_conf("ai-proxy", c, "x".into()).is_err());
         assert_eq!(Endpoint::parse("ftp://x"), None);
         assert_eq!(Endpoint::parse("https://h").unwrap().path, None);
-        assert_eq!(Endpoint::parse("https://h/").unwrap().path.as_deref(), Some("/"));
+        assert_eq!(
+            Endpoint::parse("https://h/").unwrap().path.as_deref(),
+            Some("/")
+        );
     }
 }

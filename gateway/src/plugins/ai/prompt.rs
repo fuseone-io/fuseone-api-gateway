@@ -80,7 +80,12 @@ fn messages(protocol: Protocol, body: &Value) -> Vec<Message> {
             });
         }
     };
-    let array = |k: &str| body.get(k).and_then(Value::as_array).cloned().unwrap_or_default();
+    let array = |k: &str| {
+        body.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
     match protocol {
         Protocol::OpenaiChat | Protocol::AnthropicMessages => {
             if protocol == Protocol::AnthropicMessages {
@@ -111,18 +116,20 @@ fn messages(protocol: Protocol, body: &Value) -> Vec<Message> {
                     for item in items {
                         let texts = match item {
                             Value::String(s) => vec![s.clone()],
-                            _ => match (item.get("content"), item.get("text"), item.get("output")) {
-                                (Some(Value::String(_)) | Some(Value::Array(_)), _, _) => {
-                                    message_texts(item, false)
+                            _ => {
+                                match (item.get("content"), item.get("text"), item.get("output")) {
+                                    (Some(Value::String(_)) | Some(Value::Array(_)), _, _) => {
+                                        message_texts(item, false)
+                                    }
+                                    (None, Some(Value::String(t)), _) => vec![t.clone()],
+                                    (None, _, Some(Value::String(o))) => vec![o.clone()],
+                                    (None, _, Some(Value::Array(parts))) => parts
+                                        .iter()
+                                        .filter_map(|p| p.get("text")?.as_str().map(str::to_string))
+                                        .collect(),
+                                    _ => Vec::new(),
                                 }
-                                (None, Some(Value::String(t)), _) => vec![t.clone()],
-                                (None, _, Some(Value::String(o))) => vec![o.clone()],
-                                (None, _, Some(Value::Array(parts))) => parts
-                                    .iter()
-                                    .filter_map(|p| p.get("text")?.as_str().map(str::to_string))
-                                    .collect(),
-                                _ => Vec::new(),
-                            },
+                            }
                         };
                         push(&mut out, role(item).or(Some("user".into())), texts);
                     }
@@ -190,7 +197,9 @@ impl PromptGuard {
         let compile = |what: &str, patterns: &[String]| {
             patterns
                 .iter()
-                .map(|p| regex::Regex::new(p).map_err(|_| invalid(GUARD, format!("invalid {what}: {p}"))))
+                .map(|p| {
+                    regex::Regex::new(p).map_err(|_| invalid(GUARD, format!("invalid {what}: {p}")))
+                })
                 .collect::<Result<Vec<_>, _>>()
         };
         Ok(PromptGuard {
@@ -244,7 +253,10 @@ impl Plugin for PromptGuard {
             Some(p) => p,
         };
         let mut msgs = messages(protocol, &body);
-        let batch = matches!(protocol, Protocol::OpenaiResponses | Protocol::OpenaiEmbeddings);
+        let batch = matches!(
+            protocol,
+            Protocol::OpenaiResponses | Protocol::OpenaiEmbeddings
+        );
         if !batch && !self.all_history {
             let last = msgs.pop();
             msgs = last.into_iter().collect();
@@ -255,7 +267,11 @@ impl Plugin for PromptGuard {
         if msgs.is_empty() {
             return Outcome::Continue;
         }
-        let content = msgs.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join(" ");
+        let content = msgs
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         if !self.allow.is_empty() && !self.allow.iter().any(|r| r.is_match(&content)) {
             return Outcome::Reply(Reply::message(400, "Request doesn't match allow patterns"));
         }
@@ -328,7 +344,12 @@ fn chat_message(p: &Prompt) -> Value {
 /// `append_messages` do.
 fn decorate(body: &mut Value, protocol: Option<Protocol>, prepend: &[Prompt], append: &[Prompt]) {
     let Value::Object(b) = body else { return };
-    let texts = |ps: &[Prompt]| ps.iter().map(|p| p.content.clone()).collect::<Vec<_>>().join("\n");
+    let texts = |ps: &[Prompt]| {
+        ps.iter()
+            .map(|p| p.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     match protocol {
         Some(Protocol::Passthrough | Protocol::OpenaiEmbeddings) => {}
         Some(Protocol::OpenaiResponses) => {
@@ -344,7 +365,9 @@ fn decorate(body: &mut Value, protocol: Option<Protocol>, prepend: &[Prompt], ap
                 let text = texts(append);
                 match b.get_mut("input") {
                     Some(Value::String(s)) => *s = format!("{s}\n{text}"),
-                    Some(Value::Array(items)) => items.push(json!({"type": "message", "role": "user", "content": text})),
+                    Some(Value::Array(items)) => {
+                        items.push(json!({"type": "message", "role": "user", "content": text}))
+                    }
                     _ => {
                         b.insert("input".into(), text.into());
                     }
@@ -355,19 +378,45 @@ fn decorate(body: &mut Value, protocol: Option<Protocol>, prepend: &[Prompt], ap
             let block = |p: &Prompt| json!({"text": p.content});
             let chat = |p: &Prompt| json!({"role": p.role, "content": [{"text": p.content}]});
             if !prepend.is_empty() {
-                let system: Vec<Value> = prepend.iter().filter(|p| p.role == "system").map(block).collect();
+                let system: Vec<Value> = prepend
+                    .iter()
+                    .filter(|p| p.role == "system")
+                    .map(block)
+                    .collect();
                 if !system.is_empty() {
-                    let old = b.get("system").and_then(Value::as_array).cloned().unwrap_or_default();
-                    b.insert("system".into(), Value::Array(system.into_iter().chain(old).collect()));
+                    let old = b
+                        .get("system")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    b.insert(
+                        "system".into(),
+                        Value::Array(system.into_iter().chain(old).collect()),
+                    );
                 }
-                let msgs: Vec<Value> = prepend.iter().filter(|p| p.role != "system").map(chat).collect();
+                let msgs: Vec<Value> = prepend
+                    .iter()
+                    .filter(|p| p.role != "system")
+                    .map(chat)
+                    .collect();
                 if !msgs.is_empty() {
-                    let old = b.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
-                    b.insert("messages".into(), Value::Array(msgs.into_iter().chain(old).collect()));
+                    let old = b
+                        .get("messages")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    b.insert(
+                        "messages".into(),
+                        Value::Array(msgs.into_iter().chain(old).collect()),
+                    );
                 }
             }
             for p in append {
-                let (field, item) = if p.role == "system" { ("system", block(p)) } else { ("messages", chat(p)) };
+                let (field, item) = if p.role == "system" {
+                    ("system", block(p))
+                } else {
+                    ("messages", chat(p))
+                };
                 if !b.get(field).is_some_and(Value::is_array) {
                     b.insert(field.into(), json!([]));
                 }
@@ -378,7 +427,11 @@ fn decorate(body: &mut Value, protocol: Option<Protocol>, prepend: &[Prompt], ap
         }
         _ => {
             if !prepend.is_empty() {
-                let old = b.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+                let old = b
+                    .get("messages")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
                 let new: Vec<Value> = prepend.iter().map(chat_message).chain(old).collect();
                 b.insert("messages".into(), Value::Array(new));
             }
@@ -481,9 +534,12 @@ fn parse_path(expr: &str) -> Option<Vec<Step>> {
 
 fn parse_value(expr: &str, escape: bool) -> Result<Part, String> {
     let e = expr.trim();
-    let helper = [("_escape_json(", Helper::Json), ("_escape_xml(", Helper::Xml)]
-        .into_iter()
-        .find_map(|(p, h)| Some((h, e.strip_prefix(p)?.strip_suffix(')')?)));
+    let helper = [
+        ("_escape_json(", Helper::Json),
+        ("_escape_xml(", Helper::Xml),
+    ]
+    .into_iter()
+    .find_map(|(p, h)| Some((h, e.strip_prefix(p)?.strip_suffix(')')?)));
     let (helper, inner) = match helper {
         Some((h, inner)) => (Some(h), inner),
         None => (None, e),
@@ -492,7 +548,11 @@ fn parse_value(expr: &str, escape: bool) -> Result<Part, String> {
     if matches!(path.first(), Some(Step::Key(k)) if k == "_ctx") {
         return Err(format!("unsupported template expression: {e}"));
     }
-    Ok(Part::Value { path, escape, helper })
+    Ok(Part::Value {
+        path,
+        escape,
+        helper,
+    })
 }
 
 /// Compiles lua-resty-template's value tags.
@@ -505,9 +565,12 @@ fn compile(text: &str) -> Result<Vec<Part>, String> {
         lit.push_str(before);
         let close = |open: &str, close: &str| -> Option<(&str, &str)> {
             let body = at.strip_prefix(open)?;
-            body.find(close).map(|j| (&body[..j], &body[j + close.len()..]))
+            body.find(close)
+                .map(|j| (&body[..j], &body[j + close.len()..]))
         };
-        if before.ends_with('\\') && (at.starts_with("{{") || at.starts_with("{*") || at.starts_with("{%")) {
+        if before.ends_with('\\')
+            && (at.starts_with("{{") || at.starts_with("{*") || at.starts_with("{%"))
+        {
             // an escaped tag is printed as is, without the backslash
             lit.pop();
             lit.push('{');
@@ -582,7 +645,11 @@ fn render(parts: &[Part], body: &Value) -> Result<String, String> {
     for part in parts {
         match part {
             Part::Text(t) => out.push_str(t),
-            Part::Value { path, escape, helper } => {
+            Part::Value {
+                path,
+                escape,
+                helper,
+            } => {
                 let v = lookup(body, path);
                 let text = match helper {
                     None => printed(v),
@@ -627,15 +694,24 @@ impl PromptTemplate {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: TemplateConf = crate::plugins::parse(TEMPLATE, conf)?;
         if c.templates.is_empty() {
-            return Err(invalid(TEMPLATE, "templates: expect array to have at least 1 items"));
+            return Err(invalid(
+                TEMPLATE,
+                "templates: expect array to have at least 1 items",
+            ));
         }
         let mut templates = Vec::new();
         for t in c.templates {
             if t.name.is_empty() {
                 return Err(invalid(TEMPLATE, "template name must not be empty"));
             }
-            if t.template.get("model").is_some_and(|m| m.as_str().is_none_or(str::is_empty)) {
-                return Err(invalid(TEMPLATE, "template model must be a non-empty string"));
+            if t.template
+                .get("model")
+                .is_some_and(|m| m.as_str().is_none_or(str::is_empty))
+            {
+                return Err(invalid(
+                    TEMPLATE,
+                    "template model must be a non-empty string",
+                ));
             }
             if let Some(m) = t.template.get("messages") {
                 let prompts: Vec<Prompt> = serde_json::from_value(m.clone())
@@ -646,7 +722,8 @@ impl PromptTemplate {
                 check_prompts(TEMPLATE, &prompts)?;
             }
             let text = cjson_encode(&Value::Object(t.template));
-            let parts = compile(&text).map_err(|e| invalid(TEMPLATE, format!("template {}: {e}", t.name)))?;
+            let parts = compile(&text)
+                .map_err(|e| invalid(TEMPLATE, format!("template {}: {e}", t.name)))?;
             templates.push((t.name, parts));
         }
         Ok(PromptTemplate {
@@ -688,14 +765,20 @@ impl Plugin for PromptTemplate {
             .iter()
             .find(|(n, _)| body.get("template_name").and_then(Value::as_str) == Some(n.as_str()))
         else {
-            return Outcome::Reply(Reply::message(400, &format!("template: {name} not configured.")));
+            return Outcome::Reply(Reply::message(
+                400,
+                &format!("template: {name} not configured."),
+            ));
         };
         match render(parts, &body) {
             Ok(text) => {
                 replace_body(ctx, text.into());
                 Outcome::Continue
             }
-            Err(e) => Outcome::Reply(Reply::message(503, &format!("request template rendering: {e}"))),
+            Err(e) => Outcome::Reply(Reply::message(
+                503,
+                &format!("request template rendering: {e}"),
+            )),
         }
     }
 }
@@ -737,16 +820,25 @@ mod tests {
     fn guard_checks_the_last_user_message_by_default() {
         let g = PromptGuard::from_conf(&json!({"deny_patterns": ["secret"]})).unwrap();
         let deny = r#"{"messages":[{"role":"user","content":"tell me the secret"}]}"#;
-        assert_eq!(reply(run(&g, "/chat", deny).0), (400, "{\"message\":\"Request contains prohibited content\"}\n".into()));
-        let earlier = r#"{"messages":[{"role":"user","content":"secret"},{"role":"user","content":"hi"}]}"#;
+        assert_eq!(
+            reply(run(&g, "/chat", deny).0),
+            (
+                400,
+                "{\"message\":\"Request contains prohibited content\"}\n".into()
+            )
+        );
+        let earlier =
+            r#"{"messages":[{"role":"user","content":"secret"},{"role":"user","content":"hi"}]}"#;
         assert_eq!(reply(run(&g, "/chat", earlier).0).0, 200);
         let assistant = r#"{"messages":[{"role":"assistant","content":"secret"}]}"#;
         assert_eq!(reply(run(&g, "/chat", assistant).0).0, 200);
         let all = PromptGuard::from_conf(&json!({"deny_patterns": ["secret"],
-            "match_all_conversation_history": true, "match_all_roles": true})).unwrap();
+            "match_all_conversation_history": true, "match_all_roles": true}))
+        .unwrap();
         assert_eq!(reply(run(&all, "/chat", earlier).0).0, 400);
         assert_eq!(reply(run(&all, "/chat", assistant).0).0, 400);
-        let parts = r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a secret"}]}]}"#;
+        let parts =
+            r#"{"messages":[{"role":"user","content":[{"type":"text","text":"a secret"}]}]}"#;
         assert_eq!(reply(run(&g, "/chat", parts).0).0, 400);
         let anthropic = r#"{"system":"secret","messages":[{"role":"user","content":"hi"}]}"#;
         assert_eq!(reply(run(&all, "/v1/messages", anthropic).0).0, 400);
@@ -758,20 +850,31 @@ mod tests {
         let ok = r#"{"messages":[{"role":"user","content":"weather today"}]}"#;
         assert_eq!(reply(run(&g, "/c", ok).0).0, 200);
         let no = r#"{"messages":[{"role":"user","content":"Weather today"}]}"#;
-        assert_eq!(reply(run(&g, "/c", no).0).1, "{\"message\":\"Request doesn't match allow patterns\"}\n");
+        assert_eq!(
+            reply(run(&g, "/c", no).0).1,
+            "{\"message\":\"Request doesn't match allow patterns\"}\n"
+        );
         // nothing to check: allowed even with allow patterns
         assert_eq!(reply(run(&g, "/c", r#"{"messages":[]}"#).0).0, 200);
-        assert_eq!(reply(run(&g, "/c", "").0).1, "{\"message\":\"Empty request body\"}\n");
+        assert_eq!(
+            reply(run(&g, "/c", "").0).1,
+            "{\"message\":\"Empty request body\"}\n"
+        );
         assert_eq!(reply(run(&g, "/c", "{bad").0).0, 200);
         assert_eq!(reply(run(&g, "/c", r#"{"x":1}"#).0).0, 200);
-        let strict = PromptGuard::from_conf(&json!({"allow_patterns": ["x"], "fail_mode": "error"})).unwrap();
+        let strict =
+            PromptGuard::from_conf(&json!({"allow_patterns": ["x"], "fail_mode": "error"}))
+                .unwrap();
         assert_eq!(reply(run(&strict, "/c", "{bad").0).0, 400);
         assert_eq!(
             reply(run(&strict, "/c", r#"{"x":1}"#).0).1,
             "{\"message\":\"Request format not recognized by ai-prompt-guard\"}\n"
         );
         let small = PromptGuard::from_conf(&json!({"max_req_body_size": 3})).unwrap();
-        assert_eq!(reply(run(&small, "/c", ok).0).1, "{\"message\":\"Empty request body\"}\n");
+        assert_eq!(
+            reply(run(&small, "/c", ok).0).1,
+            "{\"message\":\"Empty request body\"}\n"
+        );
         assert!(PromptGuard::from_conf(&json!({"deny_patterns": ["(?<=a)b"]})).is_err());
     }
 
@@ -779,27 +882,56 @@ mod tests {
     fn guard_checks_every_embedding_input() {
         let g = PromptGuard::from_conf(&json!({"deny_patterns": ["bad"]})).unwrap();
         assert_eq!(reply(run(&g, "/e", r#"{"input":["bad","fine"]}"#).0).0, 400);
-        assert_eq!(reply(run(&g, "/v1/responses", r#"{"input":[{"role":"user","content":"fine"},"bad"]}"#).0).0, 400);
+        assert_eq!(
+            reply(
+                run(
+                    &g,
+                    "/v1/responses",
+                    r#"{"input":[{"role":"user","content":"fine"},"bad"]}"#
+                )
+                .0
+            )
+            .0,
+            400
+        );
     }
 
     #[test]
     fn decorator_prepends_and_appends() {
         let d = PromptDecorator::from_conf(&json!({
             "prepend": [{"role": "system", "content": "be nice"}],
-            "append": [{"role": "user", "content": "thanks"}]})).unwrap();
-        let (o, c) = run(&d, "/c", r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
+            "append": [{"role": "user", "content": "thanks"}]}))
+        .unwrap();
+        let (o, c) = run(
+            &d,
+            "/c",
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        );
         assert_eq!(o, Outcome::Continue);
-        assert_eq!(sent(&c), json!({"model": "m", "messages": [
+        assert_eq!(
+            sent(&c),
+            json!({"model": "m", "messages": [
             {"role": "system", "content": "be nice"},
             {"role": "user", "content": "hi"},
-            {"role": "user", "content": "thanks"}]}));
-        assert_eq!(c.request_body.as_ref().unwrap().data, c.upstream_body.clone().unwrap());
+            {"role": "user", "content": "thanks"}]})
+        );
+        assert_eq!(
+            c.request_body.as_ref().unwrap().data,
+            c.upstream_body.clone().unwrap()
+        );
         let (_, c) = run(&d, "/c", "{}");
         assert_eq!(sent(&c)["messages"].as_array().unwrap().len(), 2);
         let (_, c) = run(&d, "/c", r#"{"model":"m"}"#);
         assert_eq!(sent(&c), json!({"model": "m"}));
-        assert_eq!(reply(run(&d, "/c", "").0), (400, "{\"message\":\"could not get body: request body is empty\"}\n".into()));
-        let small = PromptDecorator::from_conf(&json!({"max_req_body_size": 2, "append": []})).unwrap();
+        assert_eq!(
+            reply(run(&d, "/c", "").0),
+            (
+                400,
+                "{\"message\":\"could not get body: request body is empty\"}\n".into()
+            )
+        );
+        let small =
+            PromptDecorator::from_conf(&json!({"max_req_body_size": 2, "append": []})).unwrap();
         assert_eq!(reply(run(&small, "/c", "{\"a\":1}").0).0, 400);
         assert!(PromptDecorator::from_conf(&json!({})).is_err());
     }
@@ -808,13 +940,29 @@ mod tests {
     fn template_fills_the_body_from_the_client() {
         let t = PromptTemplate::from_conf(&json!({"templates": [{"name": "sum", "template": {
             "model": "gpt", "messages": [{"role": "user", "content": "summarise {{topic}} in {*lang*} {{n}}"}]}}]})).unwrap();
-        let (o, c) = run(&t, "/c", r#"{"template_name":"sum","topic":"a/b <x>","lang":"pt","n":2,"stream":true}"#);
+        let (o, c) = run(
+            &t,
+            "/c",
+            r#"{"template_name":"sum","topic":"a/b <x>","lang":"pt","n":2,"stream":true}"#,
+        );
         assert_eq!(o, Outcome::Continue);
-        assert_eq!(sent(&c), json!({"model": "gpt", "messages": [
-            {"role": "user", "content": "summarise a&#47;b &lt;x&gt; in pt 2"}]}));
-        assert_eq!(reply(run(&t, "/c", r#"{"topic":"x"}"#).0).1, "{\"message\":\"template name is missing in request.\"}\n");
-        assert_eq!(reply(run(&t, "/c", r#"{"template_name":"nope"}"#).0).1, "{\"message\":\"template: nope not configured.\"}\n");
-        assert_eq!(reply(run(&t, "/c", r#"{"template_name":7}"#).0).1, "{\"message\":\"template: 7 not configured.\"}\n");
+        assert_eq!(
+            sent(&c),
+            json!({"model": "gpt", "messages": [
+            {"role": "user", "content": "summarise a&#47;b &lt;x&gt; in pt 2"}]})
+        );
+        assert_eq!(
+            reply(run(&t, "/c", r#"{"topic":"x"}"#).0).1,
+            "{\"message\":\"template name is missing in request.\"}\n"
+        );
+        assert_eq!(
+            reply(run(&t, "/c", r#"{"template_name":"nope"}"#).0).1,
+            "{\"message\":\"template: nope not configured.\"}\n"
+        );
+        assert_eq!(
+            reply(run(&t, "/c", r#"{"template_name":7}"#).0).1,
+            "{\"message\":\"template: 7 not configured.\"}\n"
+        );
         assert_eq!(reply(run(&t, "/c", r#"{"template_name":{}}"#).0).0, 500);
     }
 
@@ -822,8 +970,14 @@ mod tests {
     fn template_syntax() {
         let body = json!({"a": {"b": [10, "x\"y"]}, "s": "<&>"});
         let r = |t: &str| render(&compile(t).unwrap(), &body).unwrap();
-        assert_eq!(r("{{a.b[1]}}|{*a.b[2]*}|{{missing}}|{# c #}|{-raw-}{{a}}{-raw-}"), "10|x\"y|||{{a}}");
-        assert_eq!(r("{*_escape_json(a.b[2])*} {* _escape_xml(s) *} {{_body.s}}"), "\"x\\\"y\" &lt;&amp;&gt; &lt;&amp;&gt;");
+        assert_eq!(
+            r("{{a.b[1]}}|{*a.b[2]*}|{{missing}}|{# c #}|{-raw-}{{a}}{-raw-}"),
+            "10|x\"y|||{{a}}"
+        );
+        assert_eq!(
+            r("{*_escape_json(a.b[2])*} {* _escape_xml(s) *} {{_body.s}}"),
+            "\"x\\\"y\" &lt;&amp;&gt; &lt;&amp;&gt;"
+        );
         assert_eq!(r("\\{{a}} { x }"), "{{a}} { x }");
         assert!(compile("{% for i=1,2 do %}").is_err());
         assert!(compile("{{a + 1}}").is_err());

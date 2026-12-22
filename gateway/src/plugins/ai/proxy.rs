@@ -17,8 +17,8 @@ use super::sse::{self, Splitter, StreamState};
 use super::{read_request, text_reply, AiCtx, Protocol, Request, Usage, DEFAULT_MAX_BODY};
 use crate::lua::cjson_decode;
 use crate::plugins::{
-    invalid, BodySource, BuildError, PartFuture, Consumers, IoFuture, Origin, Outcome, Plugin, PluginCtx,
-    Reply, RequestInfo, Streamed,
+    invalid, BodySource, BuildError, Consumers, IoFuture, Origin, Outcome, PartFuture, Plugin,
+    PluginCtx, Reply, RequestInfo, Streamed,
 };
 use bytes::Bytes;
 use serde::Deserialize;
@@ -88,7 +88,10 @@ impl Call {
             return Err(invalid(plugin, "limits must be >= 1"));
         }
         if c.keepalive_timeout < 1000 || c.keepalive_pool == 0 {
-            return Err(invalid(plugin, "keepalive_timeout must be >= 1000 and keepalive_pool >= 1"));
+            return Err(invalid(
+                plugin,
+                "keepalive_timeout must be >= 1000 and keepalive_pool >= 1",
+            ));
         }
         if c.streaming_flush_interval_ms.is_some_and(|f| f < 0) {
             return Err(invalid(plugin, "streaming_flush_interval_ms must be >= 0"));
@@ -170,10 +173,7 @@ impl Failure {
 struct Whole(Option<Bytes>);
 
 impl BodySource for Whole {
-    fn next<'a>(
-        &'a mut self,
-        _: &'a mut PluginCtx,
-    ) -> PartFuture<'a> {
+    fn next<'a>(&'a mut self, _: &'a mut PluginCtx) -> PartFuture<'a> {
         let part = self.0.take().map(Ok);
         Box::pin(async move { part })
     }
@@ -191,7 +191,10 @@ fn ai(ctx: &mut PluginCtx) -> &mut AiCtx {
 /// `llm_end_user_id`).
 fn note_request(ctx: &mut PluginCtx, protocol: Protocol, body: &Value) {
     let a = ai(ctx);
-    a.tool_count = body.get("tools").and_then(Value::as_array).map_or(0, Vec::len);
+    a.tool_count = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
     let s = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
     a.end_user_id = match protocol {
         Protocol::AnthropicMessages => s(body.get("metadata").and_then(|m| m.get("user_id"))),
@@ -286,7 +289,8 @@ async fn attempt(
     }
     let out: Outgoing = provider::build(inst, request, req, ctx).map_err(Failure::from_reply)?;
     let started = Instant::now();
-    let method = reqwest::Method::from_bytes(out.method.as_bytes()).unwrap_or(reqwest::Method::POST);
+    let method =
+        reqwest::Method::from_bytes(out.method.as_bytes()).unwrap_or(reqwest::Method::POST);
     let mut rb = call.client.request(method, &out.url).body(out.body.clone());
     for (k, v) in &out.headers {
         rb = rb.header(k.as_str(), v.as_str());
@@ -326,15 +330,26 @@ async fn attempt(
         let mut body = Vec::new();
         if let (Some(max), Some(len)) = (call.max_response_bytes, resp.content_length()) {
             if len > max {
-                return Err(Failure::text(502, "max_response_bytes exceeded", content_type));
+                return Err(Failure::text(
+                    502,
+                    "max_response_bytes exceeded",
+                    content_type,
+                ));
             }
         }
         loop {
             match resp.chunk().await {
                 Ok(Some(c)) => {
                     body.extend_from_slice(&c);
-                    if call.max_response_bytes.is_some_and(|m| body.len() as u64 > m) {
-                        return Err(Failure::text(502, "max_response_bytes exceeded", content_type));
+                    if call
+                        .max_response_bytes
+                        .is_some_and(|m| body.len() as u64 > m)
+                    {
+                        return Err(Failure::text(
+                            502,
+                            "max_response_bytes exceeded",
+                            content_type,
+                        ));
                     }
                 }
                 Ok(None) => break,
@@ -375,7 +390,11 @@ async fn attempt(
             Read::More => {}
             Read::Over(f) => return Err(f),
             Read::End => {
-                return Err(Failure::text(502, "upstream returned an empty stream", content_type))
+                return Err(Failure::text(
+                    502,
+                    "upstream returned an empty stream",
+                    content_type,
+                ))
             }
             Read::Broken(e) => return Err(transport_failure(&e)),
         }
@@ -446,7 +465,9 @@ impl SseStream {
             }
             Ok(None) => {
                 if !self.splitter.leftover().is_empty() {
-                    log::warn!("ai-proxy: dropping an unterminated SSE event at the end of the stream");
+                    log::warn!(
+                        "ai-proxy: dropping an unterminated SSE event at the end of the stream"
+                    );
                 }
                 ai(ctx).upstream_ms = ms(self.started);
                 Read::End
@@ -457,20 +478,25 @@ impl SseStream {
 
     fn over_limits(&self, content_type: Option<String>) -> Option<Failure> {
         if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            return Some(Failure::text(504, "max_stream_duration_ms exceeded", content_type));
+            return Some(Failure::text(
+                504,
+                "max_stream_duration_ms exceeded",
+                content_type,
+            ));
         }
         if self.max_bytes.is_some_and(|m| self.read > m) {
-            return Some(Failure::text(502, "max_response_bytes exceeded", content_type));
+            return Some(Failure::text(
+                502,
+                "max_response_bytes exceeded",
+                content_type,
+            ));
         }
         None
     }
 }
 
 impl BodySource for SseStream {
-    fn next<'a>(
-        &'a mut self,
-        ctx: &'a mut PluginCtx,
-    ) -> PartFuture<'a> {
+    fn next<'a>(&'a mut self, ctx: &'a mut PluginCtx) -> PartFuture<'a> {
         Box::pin(async move {
             if let Some(first) = self.first.take() {
                 return Some(Ok(first));
@@ -539,10 +565,12 @@ impl Origin for Flight {
             loop {
                 let started = Instant::now();
                 let inst = &multi.instances[picked];
-                let failure = match attempt(&self.call, inst, &self.request, &multi.statuses, req, ctx).await {
-                    Ok(s) => return Ok(s),
-                    Err(f) => f,
-                };
+                let failure =
+                    match attempt(&self.call, inst, &self.request, &multi.statuses, req, ctx).await
+                    {
+                        Ok(s) => return Ok(s),
+                        Err(f) => f,
+                    };
                 if multi.instances.len() == 1 {
                     return failure.into_answer();
                 }
@@ -645,8 +673,12 @@ fn record_metrics(req: &RequestInfo, ctx: &PluginCtx) {
     let model: String = a.model.chars().take(128).collect();
     let labels = [req.route_id, a.instance.as_str(), model.as_str()];
     let usage = a.usage.unwrap_or_default();
-    m.llm_prompt_tokens.with_label_values(&labels).inc_by(usage.prompt);
-    m.llm_completion_tokens.with_label_values(&labels).inc_by(usage.completion);
+    m.llm_prompt_tokens
+        .with_label_values(&labels)
+        .inc_by(usage.prompt);
+    m.llm_completion_tokens
+        .with_label_values(&labels)
+        .inc_by(usage.completion);
     if a.ttft_ms > 0 && ctx.upstream_status.is_some_and(|s| s < 400) {
         m.llm_latency
             .with_label_values(&[req.route_id, a.instance.as_str(), "total"])
@@ -668,7 +700,10 @@ struct Fallback {
 
 enum Balancer {
     RoundRobin,
-    Chash { hash_on: String, key: Option<String> },
+    Chash {
+        hash_on: String,
+        key: Option<String>,
+    },
 }
 
 /// ai-proxy-multi's instances and how it picks them.
@@ -706,7 +741,10 @@ fn cycle(instances: &[Arc<Instance>], members: &[usize]) -> Vec<usize> {
     if g == 0 {
         return Vec::new();
     }
-    let weights: Vec<i64> = members.iter().map(|&i| (instances[i].weight / g) as i64).collect();
+    let weights: Vec<i64> = members
+        .iter()
+        .map(|&i| (instances[i].weight / g) as i64)
+        .collect();
     let total: i64 = weights.iter().sum();
     let mut current = vec![0i64; members.len()];
     let mut out = Vec::with_capacity(total as usize);
@@ -714,7 +752,9 @@ fn cycle(instances: &[Arc<Instance>], members: &[usize]) -> Vec<usize> {
         for (c, w) in current.iter_mut().zip(&weights) {
             *c += w;
         }
-        let best = (0..members.len()).max_by_key(|&j| (current[j], -(j as i64))).unwrap_or(0);
+        let best = (0..members.len())
+            .max_by_key(|&j| (current[j], -(j as i64)))
+            .unwrap_or(0);
         current[best] -= total;
         out.push(members[best]);
     }
@@ -724,7 +764,12 @@ fn cycle(instances: &[Arc<Instance>], members: &[usize]) -> Vec<usize> {
 impl Multi {
     /// The next instance to try: the highest priority group with an
     /// instance not tried yet and not exhausted by ai-rate-limiting.
-    async fn pick(&self, tried: &[usize], req: &RequestInfo<'_>, ctx: &mut PluginCtx) -> Result<usize, String> {
+    async fn pick(
+        &self,
+        tried: &[usize],
+        req: &RequestInfo<'_>,
+        ctx: &mut PluginCtx,
+    ) -> Result<usize, String> {
         if self.instances.len() == 1 {
             return Ok(0);
         }
@@ -733,7 +778,10 @@ impl Multi {
             let Some(i) = self.next(&skipped, req, ctx) else {
                 return Err("all upstream servers tried".into());
             };
-            if self.fallback.rate_limiting && !super::rate_limiting::instance_available(req, ctx, &self.instances[i].name).await {
+            if self.fallback.rate_limiting
+                && !super::rate_limiting::instance_available(req, ctx, &self.instances[i].name)
+                    .await
+            {
                 skipped.push(i);
                 continue;
             }
@@ -773,7 +821,13 @@ impl Multi {
         }
     }
 
-    fn hash_key(&self, hash_on: &str, key: Option<&str>, req: &RequestInfo, ctx: &PluginCtx) -> String {
+    fn hash_key(
+        &self,
+        hash_on: &str,
+        key: Option<&str>,
+        req: &RequestInfo,
+        ctx: &PluginCtx,
+    ) -> String {
         let key = key.unwrap_or("");
         let v = match hash_on {
             "header" => req.header(key).map(str::to_string),
@@ -823,7 +877,10 @@ impl AiProxyMulti {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: MultiConf = crate::plugins::parse(MULTI, conf)?;
         if c.instances.is_empty() {
-            return Err(invalid(MULTI, "instances: expect array to have at least 1 items"));
+            return Err(invalid(
+                MULTI,
+                "instances: expect array to have at least 1 items",
+            ));
         }
         let mut instances: Vec<Arc<Instance>> = Vec::new();
         for (i, raw) in c.instances.iter().enumerate() {
@@ -833,9 +890,20 @@ impl AiProxyMulti {
                 .name
                 .clone()
                 .filter(|n| (1..=100).contains(&n.len()))
-                .ok_or_else(|| invalid(MULTI, format!("instances[{}]: name is required (1 to 100 characters)", i + 1)))?;
+                .ok_or_else(|| {
+                    invalid(
+                        MULTI,
+                        format!(
+                            "instances[{}]: name is required (1 to 100 characters)",
+                            i + 1
+                        ),
+                    )
+                })?;
             if ic.auth.is_none() || ic.weight.is_none() {
-                return Err(invalid(MULTI, format!("instances[{}]: auth and weight are required", i + 1)));
+                return Err(invalid(
+                    MULTI,
+                    format!("instances[{}]: auth and weight are required", i + 1),
+                ));
             }
             if ic.checks.is_some() {
                 return Err(invalid(
@@ -846,14 +914,17 @@ impl AiProxyMulti {
             if let Some(j) = instances.iter().position(|x| x.name == name) {
                 return Err(invalid(
                     MULTI,
-                    format!("duplicate instance name '{name}' at instances[{}] and instances[{}]", j + 1, i + 1),
+                    format!(
+                        "duplicate instance name '{name}' at instances[{}] and instances[{}]",
+                        j + 1,
+                        i + 1
+                    ),
                 ));
             }
-            let inst = Instance::from_conf(MULTI, ic, name.clone())
-                .map_err(|e| match e {
-                    BuildError::Invalid(m) => BuildError::Invalid(format!("{m} (instance '{name}')")),
-                    other => other,
-                })?;
+            let inst = Instance::from_conf(MULTI, ic, name.clone()).map_err(|e| match e {
+                BuildError::Invalid(m) => BuildError::Invalid(format!("{m} (instance '{name}')")),
+                other => other,
+            })?;
             instances.push(Arc::new(inst));
         }
         let balancer = match &c.balancer {
@@ -877,9 +948,17 @@ impl AiProxyMulti {
                     }
                 }
                 Some("semantic") => {
-                    return Err(invalid(MULTI, "the semantic balancer is not supported by this gateway yet"))
+                    return Err(invalid(
+                        MULTI,
+                        "the semantic balancer is not supported by this gateway yet",
+                    ))
                 }
-                Some(other) => return Err(invalid(MULTI, format!("unknown balancer algorithm {other}"))),
+                Some(other) => {
+                    return Err(invalid(
+                        MULTI,
+                        format!("unknown balancer algorithm {other}"),
+                    ))
+                }
                 None => return Err(invalid(MULTI, "balancer.algorithm is required")),
             },
         };
@@ -907,12 +986,19 @@ impl AiProxyMulti {
                         Some("rate_limiting") => f.rate_limiting = true,
                         Some("http_429") => f.http_429 = true,
                         Some("http_5xx") => f.http_5xx = true,
-                        _ => return Err(invalid(MULTI, format!("unknown fallback_strategy {item}"))),
+                        _ => {
+                            return Err(invalid(MULTI, format!("unknown fallback_strategy {item}")))
+                        }
                     }
                 }
                 f
             }
-            Some(_) => return Err(invalid(MULTI, "fallback_strategy must be a string or an array")),
+            Some(_) => {
+                return Err(invalid(
+                    MULTI,
+                    "fallback_strategy must be a string or an array",
+                ))
+            }
         };
         let statuses = c.fallback_http_statuses.unwrap_or_default();
         if statuses.iter().any(|s| !(400..=599).contains(s)) {
@@ -935,7 +1021,13 @@ impl AiProxyMulti {
             .collect();
         let cursors = groups
             .iter()
-            .map(|g| AtomicUsize::new(if g.is_empty() { 0 } else { rand::random::<usize>() % g.len() }))
+            .map(|g| {
+                AtomicUsize::new(if g.is_empty() {
+                    0
+                } else {
+                    rand::random::<usize>() % g.len()
+                })
+            })
             .collect();
         let mut ring = Vec::new();
         for (i, inst) in instances.iter().enumerate() {
@@ -1021,7 +1113,9 @@ mod tests {
     use serde_json::json;
 
     fn post(path: &str, body: &str) -> (Req, PluginCtx) {
-        let req = Req::get(path).method("POST").header("content-type", "application/json");
+        let req = Req::get(path)
+            .method("POST")
+            .header("content-type", "application/json");
         let ctx = PluginCtx {
             request_body: Some(crate::plugins::RequestBody {
                 data: Bytes::copy_from_slice(body.as_bytes()),
@@ -1038,19 +1132,31 @@ mod tests {
         block_on(async {
             let info = req.info();
             if let Outcome::Reply(r) = p.access_io(&info, ctx, &Consumers::default()).await {
-                let ct = r.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone());
+                let ct = r
+                    .headers
+                    .iter()
+                    .find(|(k, _)| k == "content-type")
+                    .map(|(_, v)| v.clone());
                 return (r.status, ct.unwrap_or_default(), r.body);
             }
             let origin = ctx.origin.take().expect("an origin");
             match origin.respond(&info, ctx).await {
                 Err(r) => (r.status, String::new(), r.body),
                 Ok(mut s) => {
-                    let ct = s.headers.iter().find(|(k, _)| k == "content-type").map(|(_, v)| v.clone());
+                    let ct = s
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k == "content-type")
+                        .map(|(_, v)| v.clone());
                     let mut body = Vec::new();
                     while let Some(part) = s.body.next(ctx).await {
                         body.extend_from_slice(&part.unwrap());
                     }
-                    (s.status, ct.unwrap_or_default(), String::from_utf8(body).unwrap())
+                    (
+                        s.status,
+                        ct.unwrap_or_default(),
+                        String::from_utf8(body).unwrap(),
+                    )
                 }
             }
         })
@@ -1071,7 +1177,10 @@ mod tests {
             "auth": {"header": {"Authorization": "Bearer k"}},
             "override": {"endpoint": format!("http://{addr}/v1/chat/completions")}}))
         .unwrap();
-        let (req, mut ctx) = post("/chat", r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#);
+        let (req, mut ctx) = post(
+            "/chat",
+            r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#,
+        );
         let (status, ct, body) = serve(&p, &req, &mut ctx);
         assert_eq!((status, ct.as_str()), (200, "application/json"));
         assert!(body.contains("hello there"));
@@ -1082,7 +1191,9 @@ mod tests {
         assert_eq!(a.model, "m");
         let sent = &seen.lock().unwrap()[0];
         assert!(sent.starts_with("POST /v1/chat/completions HTTP/1.1"));
-        assert!(sent.to_ascii_lowercase().contains("authorization: bearer k"));
+        assert!(sent
+            .to_ascii_lowercase()
+            .contains("authorization: bearer k"));
         assert!(sent.ends_with(r#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#));
     }
 
@@ -1090,19 +1201,29 @@ mod tests {
     fn rejects_what_is_not_an_ai_request() {
         let p = AiProxy::from_conf(&json!({"provider": "openai", "auth": {}})).unwrap();
         let (req, mut ctx) = post("/chat", "{}");
-        assert_eq!(serve(&p, &req, &mut ctx).2, "no matching AI protocol for the request");
+        assert_eq!(
+            serve(&p, &req, &mut ctx).2,
+            "no matching AI protocol for the request"
+        );
         let (req, mut ctx) = post("/chat", "{nope");
         assert_eq!(serve(&p, &req, &mut ctx).0, 400);
         let (_, mut ctx) = post("/chat", r#"{"messages":[]}"#);
-        let req = Req::get("/chat").method("POST").header("content-type", "text/plain");
+        let req = Req::get("/chat")
+            .method("POST")
+            .header("content-type", "text/plain");
         let (status, _, body) = serve(&p, &req, &mut ctx);
         assert_eq!(status, 400);
-        assert_eq!(body, "unsupported content-type: text/plain, only application/json is supported");
+        assert_eq!(
+            body,
+            "unsupported content-type: text/plain, only application/json is supported"
+        );
         let (req, mut ctx) = post("/chat", "");
         let (status, _, body) = serve(&p, &req, &mut ctx);
         assert_eq!(status, 400);
         assert!(body.contains("request body is empty"));
-        let small = AiProxy::from_conf(&json!({"provider": "openai", "auth": {}, "max_req_body_size": 5})).unwrap();
+        let small =
+            AiProxy::from_conf(&json!({"provider": "openai", "auth": {}, "max_req_body_size": 5}))
+                .unwrap();
         let (req, mut ctx) = post("/chat", r#"{"messages":[]}"#);
         assert_eq!(serve(&small, &req, &mut ctx).0, 413);
     }
@@ -1110,13 +1231,24 @@ mod tests {
     #[test]
     fn relays_provider_errors_and_transport_failures() {
         let (addr, _) = http_server(|_| {
-            http_response(429, &[("content-type", "application/json"), ("retry-after", "1")], r#"{"error":"slow down"}"#)
+            http_response(
+                429,
+                &[("content-type", "application/json"), ("retry-after", "1")],
+                r#"{"error":"slow down"}"#,
+            )
         });
         let p = AiProxy::from_conf(&json!({"provider": "openai-compatible", "auth": {},
             "override": {"endpoint": format!("http://{addr}/v1/chat/completions")}}))
         .unwrap();
         let (req, mut ctx) = post("/chat", r#"{"messages":[]}"#);
-        assert_eq!(serve(&p, &req, &mut ctx), (429, "application/json".into(), r#"{"error":"slow down"}"#.into()));
+        assert_eq!(
+            serve(&p, &req, &mut ctx),
+            (
+                429,
+                "application/json".into(),
+                r#"{"error":"slow down"}"#.into()
+            )
+        );
         let down = AiProxy::from_conf(&json!({"provider": "openai-compatible", "auth": {},
             "override": {"endpoint": "http://127.0.0.1:1/v1"}}))
         .unwrap();
@@ -1154,7 +1286,8 @@ mod tests {
         assert_eq!(a.usage.unwrap().total, 5);
         assert_eq!(a.response_text, "a");
         let sent = &seen.lock().unwrap()[0];
-        assert!(sent.ends_with(r#"{"messages":[],"stream":true,"stream_options":{"include_usage":true}}"#));
+        assert!(sent
+            .ends_with(r#"{"messages":[],"stream":true,"stream_options":{"include_usage":true}}"#));
     }
 
     #[test]
@@ -1166,7 +1299,11 @@ mod tests {
         let (req, mut ctx) = post("/chat", r#"{"stream":true,"messages":[]}"#);
         assert_eq!(
             serve(&p, &req, &mut ctx),
-            (502, "text/event-stream".into(), "upstream returned an empty stream".into())
+            (
+                502,
+                "text/event-stream".into(),
+                "upstream returned an empty stream".into()
+            )
         );
     }
 
@@ -1182,7 +1319,9 @@ mod tests {
 
     #[test]
     fn multi_falls_back_on_429_by_priority() {
-        let (busy, _) = http_server(|_| http_response(429, &[("content-type", "application/json")], r#"{"e":1}"#));
+        let (busy, _) = http_server(|_| {
+            http_response(429, &[("content-type", "application/json")], r#"{"e":1}"#)
+        });
         let (ok, _) = http_server(|_| chat_answer());
         let p = multi(json!({"fallback_strategy": ["http_429"],
             "instances": [instance("a", &busy, 10), instance("b", &ok, 0)]}));
@@ -1192,8 +1331,12 @@ mod tests {
         let only_busy = multi(json!({"fallback_strategy": "http_429",
             "instances": [instance("a", &busy, 0), instance("b", &busy, 0)]}));
         let (req, mut ctx) = post("/chat", r#"{"messages":[]}"#);
-        assert_eq!(serve(&only_busy, &req, &mut ctx), (502, "application/json".into(), r#"{"e":1}"#.into()));
-        let no_fallback = multi(json!({"instances": [instance("a", &busy, 10), instance("b", &ok, 0)]}));
+        assert_eq!(
+            serve(&only_busy, &req, &mut ctx),
+            (502, "application/json".into(), r#"{"e":1}"#.into())
+        );
+        let no_fallback =
+            multi(json!({"instances": [instance("a", &busy, 10), instance("b", &ok, 0)]}));
         let (req, mut ctx) = post("/chat", r#"{"messages":[]}"#);
         assert_eq!(serve(&no_fallback, &req, &mut ctx).0, 429);
     }
@@ -1203,7 +1346,9 @@ mod tests {
         let (addr, _) = http_server(|_| chat_answer());
         let mut a = instance("a", &addr, 0);
         a["weight"] = json!(2);
-        let p = multi(json!({"instances": [a, instance("b", &addr, 0), {"name": "c", "provider": "openai", "weight": 0, "auth": {}}]}));
+        let p = multi(
+            json!({"instances": [a, instance("b", &addr, 0), {"name": "c", "provider": "openai", "weight": 0, "auth": {}}]}),
+        );
         let mut picks = Vec::new();
         for _ in 0..30 {
             let (req, mut ctx) = post("/chat", r#"{"messages":[]}"#);
@@ -1219,9 +1364,13 @@ mod tests {
         let dup = AiProxyMulti::from_conf(&json!({"instances": [
             {"name": "a", "provider": "openai", "weight": 1, "auth": {}},
             {"name": "a", "provider": "openai", "weight": 1, "auth": {}}]}));
-        assert!(matches!(dup, Err(BuildError::Invalid(m)) if m.contains("duplicate instance name 'a' at instances[1] and instances[2]")));
-        let chash = AiProxyMulti::from_conf(&json!({"balancer": {"algorithm": "chash", "hash_on": "header"},
-            "instances": [{"name": "a", "provider": "openai", "weight": 1, "auth": {}}]}));
+        assert!(
+            matches!(dup, Err(BuildError::Invalid(m)) if m.contains("duplicate instance name 'a' at instances[1] and instances[2]"))
+        );
+        let chash = AiProxyMulti::from_conf(
+            &json!({"balancer": {"algorithm": "chash", "hash_on": "header"},
+            "instances": [{"name": "a", "provider": "openai", "weight": 1, "auth": {}}]}),
+        );
         assert!(chash.is_err());
         let bad_endpoint = AiProxyMulti::from_conf(&json!({"instances": [
             {"name": "a", "provider": "openai", "weight": 1, "auth": {}, "override": {"endpoint": "llm:80"}}]}));

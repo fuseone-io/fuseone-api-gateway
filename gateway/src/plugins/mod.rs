@@ -402,9 +402,7 @@ pub trait Origin: Send + Sync {
         &'a self,
         req: &'a RequestInfo<'a>,
         ctx: &'a mut PluginCtx,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Streamed, Reply>> + Send + 'a>,
-    >;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Streamed, Reply>> + Send + 'a>>;
 }
 
 /// The future of [`BodySource::next`].
@@ -754,9 +752,7 @@ pub fn build(
         "ai-prompt-decorator" => Ok(Some(Box::new(ai::prompt::PromptDecorator::from_conf(
             conf,
         )?))),
-        "ai-prompt-template" => Ok(Some(Box::new(ai::prompt::PromptTemplate::from_conf(
-            conf,
-        )?))),
+        "ai-prompt-template" => Ok(Some(Box::new(ai::prompt::PromptTemplate::from_conf(conf)?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]
         "test-recorder" => Ok(Some(Box::new(testutil::Recorder::from_conf(
