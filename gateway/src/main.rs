@@ -158,6 +158,14 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_URI_PARAMS")]
     uri_params: bool,
 
+    /// The response cache zones, as JSON: APISIX's `apisix.proxy_cache` block,
+    /// e.g. `{"cache_ttl":"10s","zones":[{"name":"memory_cache",
+    /// "memory_size":"50m"}]}`. A zone with `disk_path`, `cache_levels` and
+    /// `disk_size` is on disk. Default: APISIX's zones `disk_cache_one`
+    /// (on disk, /tmp/disk_cache_one) and `memory_cache`.
+    #[arg(long, env = "FUSEONE_GW_PROXY_CACHE")]
+    proxy_cache: Option<String>,
+
     /// Worker threads (default: number of CPUs).
     #[arg(long, env = "FUSEONE_GW_THREADS")]
     threads: Option<usize>,
@@ -213,6 +221,11 @@ fn main() {
         }
     };
     fuseone_gw::router::set_uri_params(args.uri_params);
+    if let Some(conf) = &args.proxy_cache {
+        if let Err(e) = fuseone_gw::plugins::cache::configure(conf) {
+            fail(&format!("--proxy-cache: {e}"));
+        }
+    }
     let store = match provider::start(
         source,
         args.tls_cert_dir.clone(),

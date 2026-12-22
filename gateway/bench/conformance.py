@@ -20,9 +20,10 @@ COMPARED_HEADERS = [
     "x-ai-ratelimit-limit-ai-proxy-openai-compatible", "x-ai-ratelimit-remaining-ai-proxy-openai-compatible",
     "x-ai-ratelimit-limit-a", "x-ai-ratelimit-remaining-a", "x-ai-ratelimit-limit-b",
     "x-ai-ratelimit-remaining-b", "x-ai-1-ratelimit-limit", "x-ai-1-ratelimit-remaining",
+    "apisix-cache-status", "cache-control", "expires",
 ]
 # Random values: only their presence is compared.
-PRESENT_HEADERS = ["x-request-id"]
+PRESENT_HEADERS = ["x-request-id", "age"]
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -243,6 +244,8 @@ def setup(base):
         "hmac-auth": {"key_id": "conf-ann-hmac", "secret_key": "hmac-secret"}}})
     admin(base, "consumers", {"username": "confbob", "group_id": "conf-trial", "plugins": {
         "key-auth": {"key": "conf-bob-key"}}})
+    admin(base, "consumers", {"username": "confcache", "plugins": {
+        "key-auth": {"key": "conf-cache-key"}}})
     admin(base, "plugin_configs/conf-pc", {"plugins": {"key-auth": {}}})
     routes = {
         "conf-limited": {"uri": "/conf/limited", "plugins": {"limit-count": {
@@ -291,6 +294,7 @@ def setup(base):
     routes.update(block9b_routes())
     routes.update(block9c_routes())
     routes.update(block9d_routes())
+    routes.update(cache_routes())
     routes.update(health_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
@@ -1963,7 +1967,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases() + cache_cases()
 
 
 
@@ -2602,6 +2606,150 @@ def block9d_cases():
     ]
 
 
+def cache_routes():
+    """proxy-cache, both strategies: the upstream answers which request made
+    it (X-V) with the caching headers the request asks for (X-CC, X-Expires,
+    X-Vary, X-Cookie, X-Accel). The paths carry the run, so every run starts
+    with empty caches."""
+    mem = lambda **kw: {"proxy-cache": {"cache_strategy": "memory", "cache_zone": "memory_cache", **kw}}
+    disk = lambda **kw: {"proxy-cache": kw}
+    route = lambda path, plugins: {"uri": f"/conf/c5/{path}/*", "plugins": plugins}
+    return {
+        "c5-mem": route("mem", mem()),
+        "c5-mem-cc": route("mem-cc", mem(cache_control=True)),
+        "c5-mem-hide": route("mem-hide", mem(hide_cache_headers=True)),
+        "c5-mem-bypass": route("mem-bypass", mem(cache_bypass=["$arg_nocache"], no_cache=["$arg_nostore"])),
+        "c5-mem-small": route("mem-small", mem(max_resp_body_size=10)),
+        "c5-mem-post": route("mem-post", mem(cache_method=["POST"], cache_http_status=[200, 500])),
+        "c5-mem-auth": route("mem-auth", {"key-auth": {}, **mem()}),
+        "c5-mem-key": route("mem-key", mem(cache_key=["$uri", "::", "$arg_page"])),
+        "c5-disk": route("disk", disk()),
+        "c5-disk-hide": route("disk-hide", disk(hide_cache_headers=True)),
+        "c5-disk-bypass": route("disk-bypass", disk(cache_bypass=["$arg_nocache"], no_cache=["$arg_nostore"])),
+        "c5-disk-post": route("disk-post", disk(cache_method=["GET", "POST"])),
+        "c5-disk-auth": route("disk-auth", {"key-auth": {}, **disk()}),
+    }
+
+
+def cache_cases():
+    q = f"?run={RUN}"
+    m, d = "/conf/c5/mem", "/conf/c5/disk"
+    v = lambda n, **h: {"X-V": str(n), **h}
+    fr = lambda n, **h: v(n, **{"Accept-Language": "fr", "X-Vary": "Accept-Language", **h})
+    en = lambda n, **h: v(n, **{"Accept-Language": "en", "X-Vary": "Accept-Language", **h})
+    cc = lambda n, value, **h: v(n, **{"X-CC": value, **h})
+    ann = lambda n: v(n, apikey="conf-ann-key")
+    cache = lambda n: v(n, apikey="conf-cache-key")
+    out = [
+        ("pc mem miss", "GET", f"{m}/a{q}", v(1)),
+        ("pc mem hit", "GET", f"{m}/a{q}", v(2)),
+        ("pc mem head hit", "HEAD", f"{m}/a{q}", v(3)),
+        ("pc mem other uri", "GET", f"{m}/b{q}", v(4)),
+        ("pc mem 404 miss", "GET", f"{m}/x/missing{q}", v(1)),
+        ("pc mem 404 hit", "GET", f"{m}/x/missing{q}", v(2)),
+        ("pc mem 500 miss", "GET", f"{m}/x/boom{q}", v(1)),
+        ("pc mem 500 again", "GET", f"{m}/x/boom{q}", v(2)),
+        ("pc mem post", "POST", f"{m}/a{q}", v(5), "x"),
+        ("pc mem private", "GET", f"{m}/p{q}", cc(1, "private")),
+        ("pc mem private again", "GET", f"{m}/p{q}", cc(2, "private")),
+        ("pc mem no-store", "GET", f"{m}/ns{q}", cc(1, "no-store")),
+        ("pc mem no-store again", "GET", f"{m}/ns{q}", cc(2, "no-store")),
+        ("pc mem cookie", "GET", f"{m}/c{q}", v(1, **{"X-Cookie": "a=1"})),
+        ("pc mem cookie again", "GET", f"{m}/c{q}", v(2, **{"X-Cookie": "a=1"})),
+        ("pc mem vary star", "GET", f"{m}/vs{q}", v(1, **{"X-Vary": "*"})),
+        ("pc mem vary star again", "GET", f"{m}/vs{q}", v(2, **{"X-Vary": "*"})),
+        ("pc mem vary fr", "GET", f"{m}/v{q}", fr(1)),
+        ("pc mem vary en", "GET", f"{m}/v{q}", en(2)),
+        ("pc mem vary fr hit", "GET", f"{m}/v{q}", fr(3)),
+        ("pc mem vary en hit", "GET", f"{m}/v{q}", en(4)),
+        ("pc mem purge", "PURGE", f"{m}/v{q}", {}),
+        ("pc mem purged", "GET", f"{m}/v{q}", fr(5)),
+        ("pc mem purge unknown", "PURGE", f"{m}/none{q}", {}),
+        ("pc mem cache-control miss", "GET", f"/conf/c5/mem-cc/a{q}", cc(1, "max-age=60")),
+        ("pc mem cache-control hit", "GET", f"/conf/c5/mem-cc/a{q}", cc(2, "max-age=60")),
+        ("pc mem client no-cache", "GET", f"/conf/c5/mem-cc/a{q}", cc(3, "max-age=60", **{"Cache-Control": "no-cache"})),
+        ("pc mem client min-fresh", "GET", f"/conf/c5/mem-cc/a{q}", cc(4, "max-age=60", **{"Cache-Control": "min-fresh=120"})),
+        ("pc mem client max-stale", "GET", f"/conf/c5/mem-cc/a{q}", cc(5, "max-age=60", **{"Cache-Control": "max-stale=0"})),
+        ("pc mem only-if-cached", "GET", f"/conf/c5/mem-cc/none{q}", v(1, **{"Cache-Control": "only-if-cached"})),
+        ("pc mem no max-age", "GET", f"/conf/c5/mem-cc/bare{q}", v(1)),
+        ("pc mem no max-age again", "GET", f"/conf/c5/mem-cc/bare{q}", v(2)),
+        ("pc mem s-maxage", "GET", f"/conf/c5/mem-cc/s{q}", cc(1, "s-maxage=30")),
+        ("pc mem s-maxage hit", "GET", f"/conf/c5/mem-cc/s{q}", cc(2, "s-maxage=30")),
+        ("pc mem expire miss", "GET", f"/conf/c5/mem-cc/expire{q}", cc(1, "max-age=1")),
+        ("pc mem expired", "GET", f"/conf/c5/mem-cc/expire{q}", cc(2, "max-age=1")),
+        ("pc mem hide miss", "GET", f"/conf/c5/mem-hide/a{q}", cc(1, "max-age=60", **{"X-Expires": "Thu, 01 Jan 2099 00:00:00 GMT"})),
+        ("pc mem hide hit", "GET", f"/conf/c5/mem-hide/a{q}", cc(2, "max-age=60")),
+        ("pc mem bypass", "GET", f"/conf/c5/mem-bypass/a{q}&nocache=1", v(1)),
+        ("pc mem after bypass", "GET", f"/conf/c5/mem-bypass/a{q}", v(2)),
+        ("pc mem after bypass hit", "GET", f"/conf/c5/mem-bypass/a{q}", v(3)),
+        ("pc mem no store", "GET", f"/conf/c5/mem-bypass/b{q}&nostore=1", v(1)),
+        ("pc mem no store again", "GET", f"/conf/c5/mem-bypass/b{q}&nostore=1", v(2)),
+        ("pc mem too large", "GET", f"/conf/c5/mem-small/a{q}", v(1)),
+        ("pc mem too large again", "GET", f"/conf/c5/mem-small/a{q}", v(2)),
+        ("pc mem post miss", "POST", f"/conf/c5/mem-post/x/boom{q}", v(1), "x"),
+        ("pc mem post hit", "POST", f"/conf/c5/mem-post/x/boom{q}", v(2), "y"),
+        ("pc mem get not cached", "GET", f"/conf/c5/mem-post/a{q}", v(1)),
+        ("pc mem consumer ann", "GET", f"/conf/c5/mem-auth/a{q}", ann(1)),
+        ("pc mem consumer ann hit", "GET", f"/conf/c5/mem-auth/a{q}", ann(2)),
+        ("pc mem consumer other", "GET", f"/conf/c5/mem-auth/a{q}", cache(3)),
+        ("pc mem consumer other hit", "GET", f"/conf/c5/mem-auth/a{q}", cache(4)),
+        ("pc mem own key", "GET", f"/conf/c5/mem-key/{RUN}?page=1&x=1", v(1)),
+        ("pc mem own key hit", "GET", f"/conf/c5/mem-key/{RUN}?x=2&page=1", v(2)),
+        ("pc mem own key other", "GET", f"/conf/c5/mem-key/{RUN}?page=2", v(3)),
+        ("pc disk miss", "GET", f"{d}/a{q}", cc(1, "max-age=60")),
+        ("pc disk hit", "GET", f"{d}/a{q}", v(2)),
+        ("pc disk head hit", "HEAD", f"{d}/a{q}", v(3)),
+        ("pc disk head miss", "HEAD", f"{d}/h{q}", v(1)),
+        ("pc disk get after head", "GET", f"{d}/h{q}", v(2)),
+        ("pc disk post", "POST", f"{d}/a{q}", v(4), "x"),
+        ("pc disk put", "PUT", f"{d}/a{q}", v(5), "x"),
+        ("pc disk 404 miss", "GET", f"{d}/x/missing{q}", v(1)),
+        ("pc disk 404 hit", "GET", f"{d}/x/missing{q}", v(2)),
+        ("pc disk 500 miss", "GET", f"{d}/x/boom{q}", v(1)),
+        ("pc disk 500 again", "GET", f"{d}/x/boom{q}", v(2)),
+        ("pc disk private", "GET", f"{d}/p{q}", cc(1, "private, max-age=60")),
+        ("pc disk private again", "GET", f"{d}/p{q}", cc(2, "private, max-age=60")),
+        ("pc disk max-age 0", "GET", f"{d}/z{q}", cc(1, "max-age=0")),
+        ("pc disk max-age 0 again", "GET", f"{d}/z{q}", cc(2, "max-age=0")),
+        ("pc disk past expires", "GET", f"{d}/e{q}", v(1, **{"X-Expires": "Thu, 01 Jan 1970 00:00:00 GMT"})),
+        ("pc disk past expires again", "GET", f"{d}/e{q}", v(2, **{"X-Expires": "Thu, 01 Jan 1970 00:00:00 GMT"})),
+        ("pc disk future expires", "GET", f"{d}/f{q}", v(1, **{"X-Expires": "Thu, 01 Jan 2099 00:00:00 GMT"})),
+        ("pc disk future expires hit", "GET", f"{d}/f{q}", v(2)),
+        ("pc disk cookie", "GET", f"{d}/c{q}", v(1, **{"X-Cookie": "a=1"})),
+        ("pc disk cookie again", "GET", f"{d}/c{q}", v(2, **{"X-Cookie": "a=1"})),
+        ("pc disk vary star", "GET", f"{d}/vs{q}", v(1, **{"X-Vary": "*"})),
+        ("pc disk vary star again", "GET", f"{d}/vs{q}", v(2, **{"X-Vary": "*"})),
+        ("pc disk accel 0", "GET", f"{d}/x0{q}", v(1, **{"X-Accel": "0"})),
+        ("pc disk accel 0 again", "GET", f"{d}/x0{q}", v(2, **{"X-Accel": "0"})),
+        ("pc disk accel over no-cache", "GET", f"{d}/x9{q}", cc(1, "no-cache", **{"X-Accel": "60"})),
+        ("pc disk accel over no-cache hit", "GET", f"{d}/x9{q}", v(2)),
+        ("pc disk vary fr", "GET", f"{d}/v{q}", fr(1)),
+        ("pc disk vary en", "GET", f"{d}/v{q}", en(2)),
+        ("pc disk vary fr hit", "GET", f"{d}/v{q}", fr(3)),
+        ("pc disk vary en hit", "GET", f"{d}/v{q}", en(4)),
+        # APISIX's open_file_cache keeps serving a purged file to a worker
+        # that served it before (up to 60 s): purge one never served
+        ("pc disk purge stored", "GET", f"{d}/pg{q}", cc(1, "max-age=60")),
+        ("pc disk purge", "PURGE", f"{d}/pg{q}", {}),
+        ("pc disk purged", "GET", f"{d}/pg{q}", v(5)),
+        ("pc disk purge unknown", "PURGE", f"{d}/none{q}", {}),
+        ("pc disk expire miss", "GET", f"{d}/expire{q}", cc(1, "max-age=1")),
+        ("pc disk expired", "GET", f"{d}/expire{q}", cc(2, "max-age=1")),
+        ("pc disk hide miss", "GET", f"/conf/c5/disk-hide/a{q}", cc(1, "max-age=60", **{"X-Expires": "Thu, 01 Jan 2099 00:00:00 GMT"})),
+        ("pc disk hide hit", "GET", f"/conf/c5/disk-hide/a{q}", v(2)),
+        ("pc disk bypass", "GET", f"/conf/c5/disk-bypass/a{q}&nocache=1", v(1)),
+        ("pc disk after bypass", "GET", f"/conf/c5/disk-bypass/a{q}", v(2)),
+        ("pc disk no store", "GET", f"/conf/c5/disk-bypass/b{q}&nostore=1", v(1)),
+        ("pc disk no store again", "GET", f"/conf/c5/disk-bypass/b{q}&nostore=1", v(2)),
+        ("pc disk post miss", "POST", f"/conf/c5/disk-post/a{q}", v(1), "x"),
+        ("pc disk post hit", "POST", f"/conf/c5/disk-post/a{q}", v(2), "y"),
+        ("pc disk consumer ann", "GET", f"/conf/c5/disk-auth/a{q}", ann(1)),
+        ("pc disk consumer ann hit", "GET", f"/conf/c5/disk-auth/a{q}", ann(2)),
+        ("pc disk consumer other", "GET", f"/conf/c5/disk-auth/a{q}", cache(3)),
+    ]
+    return out
+
+
 def ai_normalized(resp):
     """JSON (and each SSE data line) with sorted keys: APISIX's cjson writes
     keys in hash order. cjson's parse errors are worded its own way."""
@@ -2716,6 +2864,8 @@ def main():
     failures = 0
     for name, method, path, headers, *body in cases():
         body = body[0] if body else None
+        if path.startswith("/conf/c5/") and "/expire" in path and " expired" in name:
+            time.sleep(2.1)  # past max-age=1 (nginx counts whole seconds)
         if path.startswith("/conf/b9d/"):
             # each gateway its own cache keys; time for the last write
             time.sleep(0.3)
@@ -2726,7 +2876,7 @@ def main():
             g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
         full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/b7/", "/conf/b8/",
-                                "/conf/w2/"))
+                                "/conf/w2/", "/conf/c5/"))
         if path.startswith("/conf/b6/kc-login"):
             a, g = tokens_masked(a), tokens_masked(g)
         if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):

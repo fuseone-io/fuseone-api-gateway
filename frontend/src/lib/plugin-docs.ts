@@ -1160,40 +1160,56 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "proxy-cache": {
     overview:
-      "Proxy Cache stores upstream responses and serves them directly from the gateway for subsequent identical requests. This dramatically reduces upstream load and response latency for cacheable content. The cache supports TTL-based expiration and respects standard HTTP caching headers.",
+      "Proxy Cache keeps upstream answers and serves them again from the gateway, so repeated requests skip the upstream. Two strategies: disk keeps answers in files that survive restarts, for as long as the upstream's Cache-Control (s-maxage, max-age), Expires or X-Accel-Expires says (or the zone's default TTL), and never keeps answers that set cookies or say private, no-cache or no-store; memory keeps them in the gateway's memory for Cache TTL, varies them by the upstream's Vary headers and, with Follow Client Cache-Control, honors the client's no-cache, max-age, max-stale, min-fresh and only-if-cached. Every answer carries a cache status header (MISS, HIT, EXPIRED, STALE or BYPASS); memory hits also carry Age. A PURGE request to the same URL removes the entry.",
     useCases: [
-      "Cache frequently accessed, rarely changing API responses (e.g., product catalogs, configurations)",
-      "Reduce upstream load for read-heavy APIs",
-      "Improve response times for geographically distributed users",
-      "Cache expensive query results to reduce database load",
+      "Cache catalogs, configurations and other read-mostly answers",
+      "Absorb read traffic peaks without scaling the upstream",
+      "Keep serving the last good answer of a slow upstream for a few seconds (short TTL)",
+      "Cache the answers of expensive GET endpoints per consumer",
     ],
     bestPractices: [
-      "Only cache GET requests and responses that are safe to serve stale",
-      "Set appropriate TTL values based on how frequently the data changes",
-      "Include relevant query parameters in cache keys to avoid serving wrong responses",
-      "Configure cache_bypass and no_cache conditions for authenticated or personalized content",
+      "Keep the default key ($host and $request_uri) unless the answer depends on something else, then add it ($http_accept_language, $arg_page)",
+      "Leave Per-Consumer Entries on for authenticated routes: each consumer then has its own entries",
+      "Prefer disk when the upstream sends Cache-Control: it then decides how long each answer stays fresh",
+      "Use Bypass When ($arg_nocache, $http_x_refresh) to let clients force a fresh answer, and PURGE to remove one",
     ],
     cautions: [
-      "Caching authenticated or personalized responses can leak data between users — always exclude auth-dependent responses",
-      "Stale cache can serve outdated data — implement cache invalidation strategies",
-      "Memory-based caching does not persist across gateway restarts",
-      "Cache key design is critical — too broad and you get stale data, too narrow and cache hit rate drops",
+      "Answers that depend on who asks must vary by a header (Vary) or by the key: otherwise one user's answer can reach another",
+      "The memory strategy does not survive a restart, and each gateway instance has its own cache",
+      "$request_method cannot be part of the key; POST is cached only when listed in Cache Methods, and its body is not part of the key",
+      "Disk freshness counts whole seconds, as nginx does: max-age=1 can stay fresh almost two seconds",
     ],
     examples: [
       {
-        title: "Cache GET Responses",
-        description: "Cache successful GET responses for 5 minutes",
+        title: "Cache in Memory for a Minute",
+        description: "Successful GET answers kept 60 seconds in the memory zone",
         config: {
           cache_strategy: "memory",
+          cache_zone: "memory_cache",
+          cache_ttl: 60,
+          cache_http_status: [200],
+        },
+      },
+      {
+        title: "Let the Upstream Decide, on Disk",
+        description: "The upstream's Cache-Control sets how long; ?nocache=1 forces a fresh answer",
+        config: {
+          cache_strategy: "disk",
           cache_zone: "disk_cache_one",
-          cache_key: ["$uri", "$request_method"],
-          cache_http_status: [200, 301],
-          cache_ttl: 300,
-          hide_cache_headers: false,
+          cache_bypass: ["$arg_nocache"],
+        },
+      },
+      {
+        title: "Follow the Client's Cache-Control",
+        description: "Memory cache that honors no-cache and max-age from clients and the upstream's max-age",
+        config: {
+          cache_strategy: "memory",
+          cache_zone: "memory_cache",
+          cache_control: true,
         },
       },
     ],
-    relatedPlugins: ["proxy-rewrite", "response-rewrite"],
+    relatedPlugins: ["proxy-rewrite", "response-rewrite", "ai-cache"],
   },
 
   "api-breaker": {

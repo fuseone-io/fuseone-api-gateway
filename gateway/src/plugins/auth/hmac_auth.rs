@@ -130,7 +130,7 @@ fn hmac(algorithm: &str, key: &str, message: &str) -> Option<Vec<u8>> {
 }
 
 /// `ngx.parse_http_time`: RFC 1123, RFC 850 and asctime dates.
-fn parse_http_time(s: &str) -> Option<u64> {
+pub(crate) fn parse_http_time(s: &str) -> Option<u64> {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];

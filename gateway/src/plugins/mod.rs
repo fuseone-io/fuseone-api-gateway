@@ -4,6 +4,7 @@
 
 pub mod ai;
 pub mod auth;
+pub mod cache;
 pub mod graphql;
 pub mod integration;
 pub mod meta_filter;
@@ -150,6 +151,14 @@ pub struct PluginCtx {
     pub origin: Option<Arc<dyn Origin>>,
     /// What the AI plugins learned of the request (instance, tokens).
     pub ai: Option<Box<ai::AiCtx>>,
+    /// What proxy-cache learned of the request, for its response phases.
+    pub proxy_cache: Option<Box<cache::proxy_cache::State>>,
+    /// Body of a plugin's reply when it is not text (a cached answer):
+    /// sent in place of [`Reply::body`].
+    pub reply_body: Option<bytes::Bytes>,
+    /// The response did not reach the client whole (the proxy failed or the
+    /// client left); set before the log phase.
+    pub response_failed: bool,
     /// The parameters the route's URI captured (`uri_param_<name>`).
     pub uri_params: Vec<(String, String)>,
     /// The route URI that matched (`/users/:id`), for traces.
@@ -757,6 +766,9 @@ pub fn build(
         "ai-lakera-guard" => Ok(Some(Box::new(ai::lakera::LakeraGuard::from_conf(conf)?))),
         "ai-rag" => Ok(Some(Box::new(ai::rag::AiRag::from_conf(conf)?))),
         "ai-cache" => Ok(Some(Box::new(ai::cache::AiCache::from_conf(conf)?))),
+        "proxy-cache" => Ok(Some(Box::new(cache::proxy_cache::ProxyCache::from_conf(
+            conf,
+        )?))),
         "ai-aws-content-moderation" => Ok(Some(Box::new(
             ai::moderation::AwsModeration::from_conf(conf)?,
         ))),

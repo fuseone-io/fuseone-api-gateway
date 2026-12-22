@@ -247,6 +247,7 @@ fn note_response_encoding(p: &mut PluginCtx, resp: &ResponseHeader) {
 /// asked for.
 fn capture_response_body(p: &mut PluginCtx, chunk: &[u8]) {
     crate::plugins::ai::cache::capture(p, chunk);
+    crate::plugins::cache::proxy_cache::capture(p, chunk);
     if p.capture_response_body == 0 {
         return;
     }
@@ -397,7 +398,10 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
     }
     apply_response_headers(&mut h, &ctx.plugin)?;
     h.insert_header("server", SERVER)?;
-    let mut body = reply.body.into_bytes();
+    let mut body = match ctx.plugin.reply_body.take() {
+        Some(b) => b.to_vec(),
+        None => reply.body.into_bytes(),
+    };
     {
         let info = request_info(
             session.req_header(),
@@ -1018,6 +1022,7 @@ impl ProxyHttp for Gateway {
     ) -> Result<()> {
         ctx.plugin.upstream_status = Some(resp.status.as_u16());
         ctx.upstream_header = ctx.upstream_started.map(|t| t.elapsed());
+        crate::plugins::cache::proxy_cache::upstream_response(&mut ctx.plugin, resp);
         resp.insert_header("server", SERVER)?;
         apply_response_headers(resp, &ctx.plugin)?;
         let info = request_info(
@@ -1055,6 +1060,9 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<Option<Duration>> {
+        if let Some(chunk) = body.as_ref() {
+            crate::plugins::cache::proxy_cache::capture_upstream(&mut ctx.plugin, chunk);
+        }
         if let Some((filters, buf)) = ctx.body.as_mut() {
             if let Some(chunk) = body.take() {
                 let room = filters.limit().saturating_sub(buf.len());
@@ -1101,6 +1109,7 @@ impl ProxyHttp for Gateway {
             }
         }
         if !ctx.plugin.responders.is_empty() {
+            ctx.plugin.response_failed = e.is_some();
             let mut served = served(session, ctx);
             served.status = status;
             ctx.plugin.served = Some(Box::new(served));

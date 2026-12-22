@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest"
-import { PLUGIN_FORM_REGISTRY, credentialForm, type PluginFieldDef } from "@/lib/plugin-forms"
+import { PLUGIN_FORM_REGISTRY, credentialForm, addArrayItem, type PluginFieldDef } from "@/lib/plugin-forms"
 
 function fieldsOf(plugin: string): PluginFieldDef[] {
   const def = PLUGIN_FORM_REGISTRY[plugin]
@@ -206,6 +206,29 @@ describe("AI gateway forms", () => {
     const text = PLUGIN_FORM_REGISTRY["ai-cache"].groups.map((g) => g.description ?? "").join(" ")
     expect(text).toContain("layers")
     expect(text).not.toMatch(/apisix/i)
+  })
+
+  it("proxy-cache sends lists and numbers the gateway accepts", () => {
+    expect(field("proxy-cache", "cache_key")?.type).toBe("string-array")
+    expect(field("proxy-cache", "cache_key")?.defaultValue).toEqual(["$host", "$request_uri"])
+    expect(field("proxy-cache", "cache_bypass")?.type).toBe("string-array")
+    expect(field("proxy-cache", "no_cache")?.type).toBe("string-array")
+    expect(field("proxy-cache", "cache_http_status")?.type).toBe("integer-array")
+    expect(field("proxy-cache", "cache_method")?.defaultValue).toEqual(["GET", "HEAD"])
+    expect(keys("proxy-cache")).toEqual(expect.arrayContaining([
+      "cache_control", "consumer_isolation", "cache_set_cookie", "max_resp_body_size", "cache_ttl",
+    ]))
+    const text = PLUGIN_FORM_REGISTRY["proxy-cache"].groups.flatMap((g) =>
+      [g.description ?? "", ...g.fields.map((f) => f.description ?? "")]).join(" ")
+    expect(text).not.toMatch(/apisix|nginx variable/i)
+  })
+
+  it("integer lists keep numbers and refuse the rest", () => {
+    expect(addArrayItem([200], "404", true)).toEqual([200, 404])
+    expect(addArrayItem([200], "200", true)).toEqual([200])
+    expect(addArrayItem([200], "abc", true)).toEqual([200])
+    expect(addArrayItem(["a"], " b ", false)).toEqual(["a", "b"])
+    expect(addArrayItem(["a"], "", false)).toEqual(["a"])
   })
 
   it("prompt guard, decorator and template have forms", () => {

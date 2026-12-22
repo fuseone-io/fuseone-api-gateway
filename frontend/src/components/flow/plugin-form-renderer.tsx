@@ -31,6 +31,7 @@ import type {
   PluginFieldDef,
   PluginFieldGroup,
 } from "@/lib/plugin-forms"
+import { addArrayItem } from "@/lib/plugin-forms"
 import { SecretSelector } from "./secret-selector"
 
 // --- Helpers for nested paths (e.g., "abort.http_status") ---
@@ -243,6 +244,7 @@ function FieldRenderer({
     case "password":
       return <PasswordField field={field} value={value} onChange={onChange} readOnly={readOnly} />
     case "string-array":
+    case "integer-array":
       return <StringArrayField field={field} value={value} onChange={onChange} readOnly={readOnly} />
     case "text":
       return <TextareaField field={field} value={value} onChange={onChange} readOnly={readOnly} />
@@ -513,13 +515,13 @@ function StringArrayField({
   onChange: (value: unknown) => void
   readOnly: boolean
 }) {
-  const items = Array.isArray(value) ? (value as string[]) : []
+  const items = Array.isArray(value) ? (value as unknown[]) : []
   const [inputValue, setInputValue] = useState("")
 
   const addItem = () => {
-    const trimmed = inputValue.trim()
-    if (!trimmed || items.includes(trimmed)) return
-    onChange([...items, trimmed])
+    const updated = addArrayItem(items, inputValue, field.type === "integer-array")
+    if (updated === items) return
+    onChange(updated)
     setInputValue("")
   }
 
@@ -535,7 +537,7 @@ function StringArrayField({
         <div className="flex flex-wrap gap-1 mb-1.5">
           {items.map((item, i) => (
             <Badge key={i} variant="secondary" className="text-[10px] px-1.5 py-0 gap-1 font-mono">
-              {item}
+              {String(item)}
               {!readOnly && (
                 <button
                   type="button"
