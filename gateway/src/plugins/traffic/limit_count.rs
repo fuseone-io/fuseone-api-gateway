@@ -443,6 +443,17 @@ pub struct LimitCount {
     store: Store,
     /// Prepended to every key: the group, or who configured the plugin.
     prefix: String,
+    /// The plugin counting (APISIX names the Redis keys `plugin-<name>`).
+    redis_prefix: &'static str,
+    /// Limit, remaining and reset header names, when not the metadata's.
+    header_base: Option<[String; 3]>,
+}
+
+/// One counter of a request, owned, for counting after the response.
+struct Owned {
+    key: String,
+    limit: u64,
+    window: u64,
 }
 
 fn timeout(ms: Option<u64>, default: u64) -> Duration {
@@ -655,7 +666,99 @@ impl LimitCount {
             allow_degradation: c.allow_degradation,
             show_headers: c.show_limit_quota_header,
             store,
+            redis_prefix: REDIS_PREFIX,
+            header_base: None,
         })
+    }
+
+    /// Counts in Redis under `plugin-<name>` instead of limit-count's keys.
+    pub(crate) fn with_redis_prefix(mut self, prefix: &'static str) -> Self {
+        self.redis_prefix = prefix;
+        self
+    }
+
+    /// Names the limit, remaining and reset headers (instead of the plugin
+    /// metadata's).
+    pub(crate) fn with_headers(mut self, names: [String; 3]) -> Self {
+        self.header_base = Some(names);
+        self
+    }
+
+    /// APISIX's `limit_count.rate_limit(conf, ctx, name, cost, dry_run)`
+    /// as other plugins call it before the request: a dry run counts
+    /// nothing and refuses when less than `cost` is left. `headers` names
+    /// the headers for this call.
+    pub(crate) async fn check(
+        &self,
+        req: &RequestInfo<'_>,
+        ctx: &mut PluginCtx,
+        cost: u64,
+        dry_run: bool,
+        headers: Option<&[String; 3]>,
+    ) -> Outcome {
+        let applied = match self.applied(req, ctx) {
+            Ok(a) => a,
+            Err(o) => return o,
+        };
+        let commit = if dry_run { 0 } else { cost };
+        for a in &applied {
+            let taken = match &self.store {
+                Store::Local(local) => Ok(local.take_fixed(
+                    &a.key,
+                    a.limit,
+                    a.window,
+                    commit,
+                    Instant::now(),
+                )),
+                Store::Redis(client) => self.take_redis_cost(client, a, commit).await,
+            };
+            let taken = taken.map(|mut t| {
+                if dry_run && t.allowed && t.remaining < cost as f64 {
+                    t.allowed = false;
+                }
+                t
+            });
+            if let Some(o) = self.answer_with(a, taken, ctx, headers) {
+                return o;
+            }
+        }
+        Outcome::Continue
+    }
+
+    /// Counts `cost` after the response (APISIX's log phase): no headers,
+    /// no answer; Redis is written in the background.
+    pub(crate) fn commit(&self, req: &RequestInfo, ctx: &PluginCtx, cost: u64) {
+        let Ok(applied) = self.applied(req, ctx) else {
+            return;
+        };
+        let owned: Vec<Owned> = applied
+            .iter()
+            .map(|a| Owned {
+                key: a.key.clone(),
+                limit: a.limit,
+                window: a.window,
+            })
+            .collect();
+        match &self.store {
+            Store::Local(local) => {
+                for o in &owned {
+                    local.take_fixed(&o.key, o.limit, o.window, cost, Instant::now());
+                }
+            }
+            Store::Redis(client) => {
+                let client = client.clone();
+                let prefix = self.redis_prefix;
+                tokio::spawn(async move {
+                    for o in owned {
+                        let key = format!("{prefix}:{KEY_VERSION}:{}", o.key);
+                        let args = [o.limit.to_string(), o.window.to_string(), cost.to_string()];
+                        if let Err(e) = client.eval(commit_script(), &key, &args).await {
+                            log::error!("{prefix}: failed to commit {cost}: {e}");
+                        }
+                    }
+                });
+            }
+        }
     }
 
     /// Shares the counters of `key` (see [`crate::plugins::state`]): who
@@ -739,6 +842,16 @@ impl LimitCount {
         taken: Result<Taken, String>,
         ctx: &mut PluginCtx,
     ) -> Option<Outcome> {
+        self.answer_with(a, taken, ctx, None)
+    }
+
+    fn answer_with(
+        &self,
+        a: &Applied,
+        taken: Result<Taken, String>,
+        ctx: &mut PluginCtx,
+        headers: Option<&[String; 3]>,
+    ) -> Option<Outcome> {
         let taken = match taken {
             Ok(t) => t,
             Err(e) => {
@@ -750,7 +863,10 @@ impl LimitCount {
             }
         };
         if self.show_headers {
-            let [limit, remaining, reset] = header_names(ctx, a.rule.header_prefix.as_deref());
+            let [limit, remaining, reset] = match headers.or(self.header_base.as_ref()) {
+                Some(base) => with_prefix(base, a.rule.header_prefix.as_deref()),
+                None => header_names(ctx, a.rule.header_prefix.as_deref()),
+            };
             let reset_value = lua_number((taken.reset * 100.0).floor() / 100.0);
             let remaining_value = if taken.allowed {
                 lua_number(taken.remaining)
@@ -788,65 +904,75 @@ impl LimitCount {
 
     async fn take_redis(&self, client: &Client, a: &Applied<'_>) -> Result<Taken, String> {
         match self.window_type {
-            WindowType::Fixed => {
-                let key = format!("{REDIS_PREFIX}:{KEY_VERSION}:{}", a.key);
-                let args = [a.limit.to_string(), a.window.to_string(), "1".to_string()];
-                let v = client
-                    .eval(commit_script(), &key, &args)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let (count, ttl) = match &v {
-                    redis::Value::Array(r) if r.len() == 2 => (r[0].as_i64(), r[1].as_i64()),
-                    _ => (None, None),
-                };
-                let (Some(count), Some(ttl)) = (count, ttl) else {
-                    return Err(format!("unexpected reply {v:?}"));
-                };
-                let remaining = a.limit as i64 - count;
-                Ok(Taken {
-                    allowed: remaining >= 0,
-                    remaining: remaining.max(0) as f64,
-                    reset: ttl as f64 / 1000.0,
-                })
-            }
-            WindowType::Sliding => {
-                let base = format!("{REDIS_PREFIX}:{}", a.key);
-                let (current, last, remaining_time) = sliding_keys(&base, a.window, wall_clock());
-                let last_count = match client.get(&last).await.map_err(|e| e.to_string())? {
-                    redis::Value::Nil => 0,
-                    v => v.as_i64().unwrap_or(0).max(0) as u64,
-                };
-                let args = [
-                    "1".to_string(),
-                    a.limit.to_string(),
-                    a.window.to_string(),
-                    lua_number(remaining_time),
-                    (a.window * 2).to_string(),
-                    last_count.to_string(),
-                ];
-                let v = client
-                    .eval(check_incr_script(), &current, &args)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let r = match &v {
-                    redis::Value::Array(r) if r.len() == 3 => {
-                        [r[0].as_i64(), r[1].as_i64(), r[2].as_i64()]
-                    }
-                    _ => [None; 3],
-                };
-                let [Some(accepted), Some(count), Some(last)] = r else {
-                    return Err(format!("unexpected reply {v:?}"));
-                };
-                Ok(sliding_taken(
-                    accepted == 1,
-                    count.max(0) as u64,
-                    last.max(0) as u64,
-                    a.limit,
-                    a.window,
-                    remaining_time,
-                ))
-            }
+            WindowType::Fixed => self.take_redis_cost(client, a, 1).await,
+            WindowType::Sliding => self.take_redis_sliding(client, a).await,
         }
+    }
+
+    /// The fixed window in Redis, counting `cost`.
+    async fn take_redis_cost(
+        &self,
+        client: &Client,
+        a: &Applied<'_>,
+        cost: u64,
+    ) -> Result<Taken, String> {
+        let key = format!("{}:{KEY_VERSION}:{}", self.redis_prefix, a.key);
+        let args = [a.limit.to_string(), a.window.to_string(), cost.to_string()];
+        let v = client
+            .eval(commit_script(), &key, &args)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (count, ttl) = match &v {
+            redis::Value::Array(r) if r.len() == 2 => (r[0].as_i64(), r[1].as_i64()),
+            _ => (None, None),
+        };
+        let (Some(count), Some(ttl)) = (count, ttl) else {
+            return Err(format!("unexpected reply {v:?}"));
+        };
+        let remaining = a.limit as i64 - count;
+        Ok(Taken {
+            allowed: remaining >= 0,
+            remaining: remaining.max(0) as f64,
+            reset: ttl as f64 / 1000.0,
+        })
+    }
+
+    async fn take_redis_sliding(&self, client: &Client, a: &Applied<'_>) -> Result<Taken, String> {
+        let base = format!("{}:{}", self.redis_prefix, a.key);
+        let (current, last, remaining_time) = sliding_keys(&base, a.window, wall_clock());
+        let last_count = match client.get(&last).await.map_err(|e| e.to_string())? {
+            redis::Value::Nil => 0,
+            v => v.as_i64().unwrap_or(0).max(0) as u64,
+        };
+        let args = [
+            "1".to_string(),
+            a.limit.to_string(),
+            a.window.to_string(),
+            lua_number(remaining_time),
+            (a.window * 2).to_string(),
+            last_count.to_string(),
+        ];
+        let v = client
+            .eval(check_incr_script(), &current, &args)
+            .await
+            .map_err(|e| e.to_string())?;
+        let r = match &v {
+            redis::Value::Array(r) if r.len() == 3 => {
+                [r[0].as_i64(), r[1].as_i64(), r[2].as_i64()]
+            }
+            _ => [None; 3],
+        };
+        let [Some(accepted), Some(count), Some(last)] = r else {
+            return Err(format!("unexpected reply {v:?}"));
+        };
+        Ok(sliding_taken(
+            accepted == 1,
+            count.max(0) as u64,
+            last.max(0) as u64,
+            a.limit,
+            a.window,
+            remaining_time,
+        ))
     }
 
     async fn check_redis(
@@ -873,6 +999,14 @@ fn wall_clock() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Header names with a rule's prefix before `RateLimit-`.
+fn with_prefix(base: &[String; 3], prefix: Option<&str>) -> [String; 3] {
+    base.clone().map(|b| match prefix {
+        Some(p) => b.replacen("RateLimit-", &format!("{p}-RateLimit-"), 1),
+        None => b,
+    })
 }
 
 /// The names of the limit, remaining and reset headers: the plugin

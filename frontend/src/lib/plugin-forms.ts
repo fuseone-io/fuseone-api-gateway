@@ -1844,15 +1844,18 @@ const AI_PROXY: PluginFormDef = {
       title: "LLM Provider",
       fields: [
         { key: "provider", label: "Provider", type: "enum", required: true, options: AI_PROVIDER_OPTIONS, description: "LLM service provider" },
-        { key: "options.model", label: "Model", type: "string", placeholder: "gpt-4o, deepseek-chat, claude-sonnet-4-20250514...", description: "Model name to use" },
-        { key: "override.endpoint", label: "Custom Endpoint", type: "string", placeholder: "https://my-llm.example.com/v1", description: "Custom endpoint URL (required for openai-compatible)", visibleWhen: { field: "provider", value: "openai-compatible" } },
+        { key: "options.model", label: "Model", type: "string", placeholder: "gpt-4o, deepseek-chat, claude-sonnet-4-20250514...", description: "Overrides the model the client asks for" },
+        { key: "override.endpoint", label: "Endpoint", type: "string", placeholder: "https://my-resource.openai.azure.com/openai/deployments/my-model/chat/completions?api-version=2024-02-01", description: "Required for Azure OpenAI and OpenAI-compatible servers (vLLM, Ollama...). A path here replaces the provider's." },
+        { key: "override.llm_options.max_tokens", label: "Max Tokens", type: "integer", min: 1, description: "Caps the tokens of every answer (max_completion_tokens for OpenAI)" },
       ],
     },
     {
       title: "Authentication",
+      description: "Sent to the provider on every request, over the client's own headers.",
       fields: [
-        { key: "auth.header.Authorization", label: "Authorization Header", type: "password", description: "e.g. Bearer sk-xxx" },
-        { key: "auth.header.api-key", label: "API Key Header", type: "password", description: "For Azure OpenAI or other providers that use api-key header" },
+        { key: "auth.header.Authorization", label: "Authorization Header", type: "password", description: "e.g. Bearer sk-xxx (OpenAI, DeepSeek, OpenRouter...)" },
+        { key: "auth.header.api-key", label: "api-key Header", type: "password", description: "Azure OpenAI" },
+        { key: "auth.header.x-api-key", label: "x-api-key Header", type: "password", description: "Anthropic (clients send anthropic-version themselves)" },
       ],
     },
     {
@@ -1867,12 +1870,13 @@ const AI_PROXY: PluginFormDef = {
       ],
     },
     {
-      title: "Logging",
+      title: "Limits",
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "logging.summaries", label: "Log Summaries", type: "boolean", defaultValue: false, description: "Log model, duration, request/response token counts" },
-        { key: "logging.payloads", label: "Log Payloads", type: "boolean", defaultValue: false, description: "Log request and response payloads" },
+        { key: "max_req_body_size", label: "Max Request Body", type: "integer", defaultValue: 67108864, suffix: "bytes", min: 1, description: "Larger requests are refused with 413" },
+        { key: "max_stream_duration_ms", label: "Max Stream Duration", type: "integer", suffix: "ms", min: 1, description: "Ends a streamed answer that runs longer" },
+        { key: "max_response_bytes", label: "Max Response Size", type: "integer", suffix: "bytes", min: 1, description: "Ends an answer that grows larger" },
       ],
     },
     {
@@ -1880,7 +1884,7 @@ const AI_PROXY: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 30000, suffix: "ms", min: 1, description: "Request timeout for LLM service" },
+        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 30000, suffix: "ms", min: 1, max: 600000, description: "To connect, send and read, each" },
         { key: "keepalive", label: "Keepalive", type: "boolean", defaultValue: true },
         { key: "keepalive_timeout", label: "Keepalive Timeout", type: "integer", defaultValue: 60000, suffix: "ms", min: 1000 },
         { key: "keepalive_pool", label: "Pool Size", type: "integer", defaultValue: 30, min: 1 },
@@ -1894,48 +1898,48 @@ const AI_PROXY_MULTI: PluginFormDef = {
   pluginName: "ai-proxy-multi",
   groups: [
     {
+      title: "LLM Instances",
+      description: "Set the instances in the JSON tab: instances, a list of {name, provider, weight, priority, auth, options, override}. Higher priorities are tried first; weights share the traffic within a priority.",
+      fields: [],
+    },
+    {
       title: "Load Balancing",
       fields: [
         { key: "balancer.algorithm", label: "Algorithm", type: "enum", defaultValue: "roundrobin", options: [
           { value: "roundrobin", label: "Round Robin" },
           { value: "chash", label: "Consistent Hashing" },
         ]},
+        { key: "balancer.hash_on", label: "Hash On", type: "enum", defaultValue: "vars", visibleWhen: { field: "balancer.algorithm", value: "chash" }, options: [
+          { value: "vars", label: "Variable" },
+          { value: "header", label: "Header" },
+          { value: "cookie", label: "Cookie" },
+          { value: "consumer", label: "Consumer" },
+          { value: "vars_combinations", label: "Variable combination" },
+        ]},
+        { key: "balancer.key", label: "Hash Key", type: "string", placeholder: "remote_addr", visibleWhen: { field: "balancer.algorithm", value: "chash" } },
+      ],
+    },
+    {
+      title: "Fallback",
+      description: "Statuses that move to the next instance (fallback_http_statuses, a list of codes) go in the JSON tab.",
+      fields: [
         { key: "fallback_strategy", label: "Fallback Strategy", type: "enum", options: [
-          { value: "instance_health_and_rate_limiting", label: "Health + Rate Limiting" },
+          { value: "instance_health_and_rate_limiting", label: "Skip instances out of token budget" },
           { value: "http_429", label: "HTTP 429 (Too Many Requests)" },
           { value: "http_5xx", label: "HTTP 5xx (Server Error)" },
-        ], description: "When to fallback to the next LLM instance" },
+        ], description: "When to move to the next LLM instance" },
+        { key: "max_retries", label: "Max Retries", type: "integer", min: 0, description: "Unset: every instance may be tried" },
+        { key: "retry_on_failure_within_ms", label: "Retry Only Within", type: "integer", suffix: "ms", min: 1, description: "No retry after an attempt that failed slower than this" },
       ],
     },
     {
-      title: "LLM Instances",
-      description: "Configure multiple LLM instances as JSON array. Each instance needs: name, provider, weight, auth.",
-      fields: [
-        { key: "instances", label: "Instances", type: "text", required: true, placeholder: `[
-  {
-    "name": "openai-primary",
-    "provider": "openai",
-    "weight": 3,
-    "auth": { "header": { "Authorization": "Bearer sk-xxx" } },
-    "options": { "model": "gpt-4o" }
-  },
-  {
-    "name": "deepseek-fallback",
-    "provider": "deepseek",
-    "weight": 1,
-    "auth": { "header": { "Authorization": "Bearer sk-yyy" } },
-    "options": { "model": "deepseek-chat" }
-  }
-]` },
-      ],
-    },
-    {
-      title: "Logging",
+      title: "Limits",
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "logging.summaries", label: "Log Summaries", type: "boolean", defaultValue: false, description: "Log model, duration, token counts" },
-        { key: "logging.payloads", label: "Log Payloads", type: "boolean", defaultValue: false, description: "Log request and response payloads" },
+        { key: "max_req_body_size", label: "Max Request Body", type: "integer", defaultValue: 67108864, suffix: "bytes", min: 1, description: "Larger requests are refused with 413" },
+        { key: "max_stream_duration_ms", label: "Max Stream Duration", type: "integer", suffix: "ms", min: 1, description: "Ends a streamed answer that runs longer" },
+        { key: "max_response_bytes", label: "Max Response Size", type: "integer", suffix: "bytes", min: 1, description: "Ends an answer that grows larger" },
       ],
     },
     {
@@ -1943,7 +1947,7 @@ const AI_PROXY_MULTI: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 30000, suffix: "ms", min: 1 },
+        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 30000, suffix: "ms", min: 1, max: 600000, description: "To connect, send and read, each" },
         { key: "keepalive", label: "Keepalive", type: "boolean", defaultValue: true },
         { key: "keepalive_timeout", label: "Keepalive Timeout", type: "integer", defaultValue: 60000, suffix: "ms", min: 1000 },
         { key: "keepalive_pool", label: "Pool Size", type: "integer", defaultValue: 30, min: 1 },
@@ -1960,21 +1964,53 @@ const AI_PROMPT_GUARD: PluginFormDef = {
       title: "Matching Behavior",
       fields: [
         { key: "match_all_roles", label: "Match All Roles", type: "boolean", defaultValue: false, description: "Check prompts from all roles, not just 'user'" },
-        { key: "match_all_conversation_history", label: "Match Full History", type: "boolean", defaultValue: false, description: "Concatenate all messages for checking, not just the last" },
+        { key: "match_all_conversation_history", label: "Match Full History", type: "boolean", defaultValue: false, description: "Check every message, not just the last" },
+        { key: "fail_mode", label: "Unreadable Requests", type: "enum", defaultValue: "skip", options: [
+          { value: "skip", label: "Let through" },
+          { value: "warn", label: "Let through and log" },
+          { value: "error", label: "Refuse (400)" },
+        ], description: "Requests that are not JSON or not an AI protocol" },
+        { key: "max_req_body_size", label: "Max Request Body", type: "integer", defaultValue: 67108864, suffix: "bytes", min: 1 },
       ],
     },
     {
       title: "Allow Patterns",
-      description: "Regex patterns the prompt must match (at least one). Leave empty to allow all.",
+      description: "Regex patterns the prompt must match (at least one). Case-sensitive. Leave empty to allow all.",
       fields: [
         { key: "allow_patterns", label: "Allow Patterns", type: "string-array", description: "Prompt must match at least one pattern to proceed" },
       ],
     },
     {
       title: "Deny Patterns",
-      description: "Regex patterns that cause the request to be rejected.",
+      description: "Regex patterns that cause the request to be rejected. Case-sensitive: use (?i) to ignore case.",
       fields: [
         { key: "deny_patterns", label: "Deny Patterns", type: "string-array", description: "If any pattern matches, the request is rejected" },
+      ],
+    },
+  ],
+}
+
+const AI_PROMPT_DECORATOR: PluginFormDef = {
+  pluginName: "ai-prompt-decorator",
+  groups: [
+    {
+      title: "Prompts",
+      description: "Set the messages in the JSON tab: prepend and append, lists of {role: system | user | assistant, content}. They are added before and after the client's messages.",
+      fields: [
+        { key: "max_req_body_size", label: "Max Request Body", type: "integer", defaultValue: 67108864, suffix: "bytes", min: 1 },
+      ],
+    },
+  ],
+}
+
+const AI_PROMPT_TEMPLATE: PluginFormDef = {
+  pluginName: "ai-prompt-template",
+  groups: [
+    {
+      title: "Templates",
+      description: "Set the templates in the JSON tab: templates, a list of {name, template: {model, messages}}. Clients send template_name and the fields the template uses: {{field}} is escaped, {*field*} is raw. The rendered template replaces the request body.",
+      fields: [
+        { key: "max_req_body_size", label: "Max Request Body", type: "integer", defaultValue: 67108864, suffix: "bytes", min: 1 },
       ],
     },
   ],
@@ -2021,15 +2057,18 @@ const AI_RATE_LIMITING: PluginFormDef = {
   pluginName: "ai-rate-limiting",
   groups: [
     {
-      title: "Token Rate Limiting",
+      title: "Token Budget",
+      description: "One budget shared by the route's instances. Budgets per instance (instances: a list of {name, limit, time_window}) or per key (rules: a list of {count, time_window, key}) go in the JSON tab.",
       fields: [
-        { key: "limit", label: "Token Limit", type: "integer", required: true, min: 1, description: "Maximum tokens allowed per time window" },
-        { key: "time_window", label: "Time Window", type: "integer", required: true, min: 1, suffix: "seconds", description: "Time interval for the token limit" },
+        { key: "limit", label: "Token Limit", type: "integer", min: 1, description: "Tokens allowed per time window" },
+        { key: "time_window", label: "Time Window", type: "integer", min: 1, suffix: "seconds", description: "Time interval for the token limit" },
         { key: "limit_strategy", label: "Limit Strategy", type: "enum", defaultValue: "total_tokens", options: [
           { value: "total_tokens", label: "Total Tokens" },
           { value: "prompt_tokens", label: "Prompt Tokens Only" },
           { value: "completion_tokens", label: "Completion Tokens Only" },
-        ], description: "Which token type to count against the limit" },
+          { value: "expression", label: "Expression" },
+        ], description: "Which tokens count against the limit" },
+        { key: "cost_expr", label: "Cost Expression", type: "string", placeholder: "input_tokens + output_tokens * 4", visibleWhen: { field: "limit_strategy", value: "expression" }, description: "Over the provider's usage fields (nested ones as parent__child); abs, ceil, floor, max and min are available" },
       ],
     },
     {
@@ -2037,11 +2076,26 @@ const AI_RATE_LIMITING: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "rejected_code", label: "Rejected Status Code", type: "integer", defaultValue: 503, description: "HTTP status code when limit is exceeded" },
+        { key: "rejected_code", label: "Rejected Status Code", type: "integer", defaultValue: 503, min: 200, max: 599, description: "HTTP status code when the budget is spent" },
         { key: "rejected_msg", label: "Rejected Message", type: "string", placeholder: "Token quota exceeded", description: "Response body when rejected" },
         { key: "show_limit_quota_header", label: "Show Rate Limit Headers", type: "boolean", defaultValue: true, description: "Include X-AI-RateLimit-* headers in response" },
+        { key: "allow_degradation", label: "Allow on Failure", type: "boolean", defaultValue: false, description: "Let requests through when the counter store cannot be reached" },
       ],
     },
+    {
+      title: "Storage Policy",
+      fields: [
+        { key: "policy", label: "Policy", type: "enum", defaultValue: "local", options: [
+          { value: "local", label: "Local (in-memory)" },
+          { value: "redis", label: "Redis" },
+          { value: "redis-cluster", label: "Redis Cluster" },
+          { value: "redis-sentinel", label: "Redis Sentinel" },
+        ]},
+      ],
+    },
+    REDIS_FIELDS,
+    REDIS_CLUSTER_FIELDS,
+    REDIS_SENTINEL_FIELDS,
   ],
 }
 
@@ -2297,6 +2351,8 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "ai-proxy": AI_PROXY,
   "ai-proxy-multi": AI_PROXY_MULTI,
   "ai-prompt-guard": AI_PROMPT_GUARD,
+  "ai-prompt-decorator": AI_PROMPT_DECORATOR,
+  "ai-prompt-template": AI_PROMPT_TEMPLATE,
   "ai-request-rewrite": AI_REQUEST_REWRITE,
   "ai-rate-limiting": AI_RATE_LIMITING,
   "ai-rag": AI_RAG,

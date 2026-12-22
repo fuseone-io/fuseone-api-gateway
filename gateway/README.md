@@ -296,13 +296,16 @@ APISIX Admin API source has none.
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
 | opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
 | fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
+| ai-proxy, ai-proxy-multi | ✅ | OpenAI, OpenAI-compatible (vLLM, Ollama...), DeepSeek, OpenRouter, AI/ML API, Azure OpenAI and Anthropic, for OpenAI chat, embeddings, Anthropic messages and passthrough clients; options, `override` (endpoint, `llm_options.max_tokens`, `request_body`), auth headers and query; plain answers relayed whole, SSE streams event by event; 429/5xx relayed; token usage, `llm_*` variables and token metrics; multi: priorities, weighted round robin or consistent hashing, fallback on 429, 5xx, listed statuses or spent token budgets, max_retries, retry_on_failure_within_ms. Routes with them need no upstream. Gemini, Vertex AI, Bedrock, health `checks`, the semantic balancer and Anthropic-to-OpenAI conversion come next (refused for now) |
+| ai-rate-limiting | ✅ | token budgets checked before the call and charged after it: route-wide `limit`, per `instances` or per `rules` keys; total, prompt or completion tokens or a `cost_expr` over the provider's usage; local, redis, redis-cluster and redis-sentinel counters (limit-count's) |
+| ai-prompt-guard, ai-prompt-decorator, ai-prompt-template | ✅ | allow and deny patterns on the last user message or the whole history (fail_mode for other requests); messages added before and after; templates with lua-resty-template's value tags (`{{ }}` escaped, `{* *}` raw, `_escape_json`, `_escape_xml`) |
 | prometheus, zipkin | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-605/605 identical (request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+664/664 identical (request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; the AI plugins against a stand-in provider (`bench/fakellm.py`: OpenAI, Azure and Anthropic APIs, plain and streamed, with an echo of the request each gateway sent), fallbacks, token budgets and prompt plugins included; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs,
@@ -425,6 +428,17 @@ error pages (502, 504) and run the response phases, as in APISIX.
   redirect `http_to_https` loops.
 - Not supported: route `filter_func`, cors `allow_origins_by_metadata`, mocking XML
   schemas, Redis policies of limit-req and limit-conn (all fail closed with 503).
+- AI plugins: the request to the provider carries `Host` without the default port
+  (APISIX: `api.openai.com:443`), no hop-by-hop headers (`Connection`, `TE`,
+  `Upgrade`...), and `Accept: */*` when the client sent no `Accept`. Bodies that are
+  not JSON are refused with the same status, in other words than cjson's.
+  `override.endpoint` is checked when configured (APISIX: when ai-proxy-multi is).
+  `logging` is accepted but its summaries do not reach the loggers yet. Token metrics are
+  the gateway's own (`fuseone_gw_llm_prompt_tokens_total`,
+  `fuseone_gw_llm_completion_tokens_total`, `fuseone_gw_llm_latency_seconds`).
+- ai-prompt-template renders values only: Lua blocks (`{% %}`) and includes are refused
+  when configured, and tables print as JSON (APISIX: `table: 0x...`). ai-prompt-guard
+  patterns are Rust regexes (no look-around).
 - limit-count accepts `sync_interval` but counts every request in Redis at once
   (stricter than APISIX's delayed sync).
 - Not yet: the consumer `credentials` resource (the dashboard stores credentials on the

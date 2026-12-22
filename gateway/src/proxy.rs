@@ -427,6 +427,88 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
     Ok(())
 }
 
+/// Sends an [`Origin`]'s response as it comes. The response phases run on
+/// it; plugins that filter the body get it whole, so it is then buffered.
+///
+/// [`Origin`]: crate::plugins::Origin
+async fn send_streamed(
+    session: &mut Session,
+    streamed: crate::plugins::Streamed,
+    ctx: &mut Ctx,
+) -> Result<()> {
+    let crate::plugins::Streamed {
+        status,
+        headers,
+        mut body,
+    } = streamed;
+    let mut h = ResponseHeader::build(status, Some(headers.len() + 4))?;
+    for (k, v) in &headers {
+        h.append_header(k.clone(), v.as_str())?;
+    }
+    apply_response_headers(&mut h, &ctx.plugin)?;
+    h.insert_header("server", SERVER)?;
+    let filters = {
+        let info = request_info(
+            session.req_header(),
+            &ctx.cfg,
+            ctx.route,
+            &ctx.path,
+            &ctx.norm_host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        pipeline::header_filters(&info, &mut h, &mut ctx.plugin)
+    };
+    note_response_encoding(&mut ctx.plugin, &h);
+    if let Some(filters) = filters {
+        let mut whole = Vec::new();
+        while let Some(part) = body.next(&mut ctx.plugin).await {
+            match part {
+                Ok(b) => whole.extend_from_slice(&b),
+                Err(e) => {
+                    warn!("response body: {e}");
+                    break;
+                }
+            }
+        }
+        whole.truncate(filters.limit());
+        filters.run(&mut whole, &mut ctx.plugin);
+        capture_response_body(&mut ctx.plugin, &whole);
+        h.remove_header("transfer-encoding");
+        h.insert_header("content-length", whole.len().to_string())?;
+        let empty = whole.is_empty();
+        session.write_response_header(Box::new(h), empty).await?;
+        if !empty {
+            session
+                .write_response_body(Some(Bytes::from(whole)), true)
+                .await?;
+        }
+        return Ok(());
+    }
+    h.remove_header("content-length");
+    if session.req_header().version == http::Version::HTTP_11 {
+        // without it Pingora ends the body by closing a kept-alive connection
+        h.insert_header("transfer-encoding", "chunked")?;
+    }
+    session.write_response_header(Box::new(h), false).await?;
+    while let Some(part) = body.next(&mut ctx.plugin).await {
+        match part {
+            Ok(b) if b.is_empty() => {}
+            Ok(b) => {
+                capture_response_body(&mut ctx.plugin, &b);
+                session.write_response_body(Some(b), false).await?;
+            }
+            Err(e) => {
+                // the status is sent: the client sees the body end early
+                warn!("response body: {e}");
+                break;
+            }
+        }
+    }
+    session.write_response_body(None, true).await?;
+    Ok(())
+}
+
 #[async_trait]
 impl ProxyHttp for Gateway {
     type CTX = Ctx;
@@ -574,6 +656,30 @@ impl ProxyHttp for Gateway {
         }
         if let Err(reply) = outcome {
             send_reply(session, reply, ctx).await?;
+            return Ok(true);
+        }
+        if let Some(origin) = ctx.plugin.origin.take() {
+            // a plugin answers in place of the upstream
+            let info = request_info(
+                session.req_header(),
+                &ctx.cfg,
+                ctx.route,
+                &ctx.path,
+                &ctx.norm_host,
+                &ctx.client_ip,
+                ctx.https,
+            );
+            let answer = origin.respond(&info, &mut ctx.plugin).await;
+            match answer {
+                Ok(streamed) => send_streamed(session, streamed, ctx).await?,
+                Err(reply) => send_reply(session, reply, ctx).await?,
+            }
+            return Ok(true);
+        }
+        if ctx.plugin.upstream.is_none() && route.balancer.is_none() {
+            // an ai-proxy route whose plugin did not run (`_meta.filter`)
+            warn!("route {}: no upstream and no plugin answered", route.id);
+            send_reply(session, Reply::status_page(503), ctx).await?;
             return Ok(true);
         }
         if ctx.body_replay == Replay::Lost {

@@ -2,6 +2,7 @@
 //! its APISIX-compatible JSON configuration, so the request path does no
 //! parsing. Plugins run in descending priority, as in APISIX.
 
+pub mod ai;
 pub mod auth;
 pub mod graphql;
 pub mod integration;
@@ -145,6 +146,10 @@ pub struct RequestBody {
 /// State that plugins hand to later phases of the same request.
 #[derive(Default)]
 pub struct PluginCtx {
+    /// Answers in place of the upstream, when a plugin takes the request over.
+    pub origin: Option<Arc<dyn Origin>>,
+    /// What the AI plugins learned of the request (instance, tokens).
+    pub ai: Option<Box<ai::AiCtx>>,
     /// The parameters the route's URI captured (`uri_param_<name>`).
     pub uri_params: Vec<(String, String)>,
     /// The route URI that matched (`/users/:id`), for traces.
@@ -389,6 +394,38 @@ pub type PluginRef = Arc<dyn Plugin>;
 /// The future of [`Plugin::access_io`].
 pub type IoFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>>;
 
+/// Answers in place of the upstream once every plugin's access phase has run
+/// (APISIX's `before_proxy`, which ai-proxy uses to call the model itself).
+/// A plugin sets it in [`PluginCtx::origin`] during its access phase.
+pub trait Origin: Send + Sync {
+    fn respond<'a>(
+        &'a self,
+        req: &'a RequestInfo<'a>,
+        ctx: &'a mut PluginCtx,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Streamed, Reply>> + Send + 'a>,
+    >;
+}
+
+/// The future of [`BodySource::next`].
+pub type PartFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Option<Result<bytes::Bytes, String>>> + Send + 'a>,
+>;
+
+/// A response sent as it is produced (an [`Origin`]'s).
+pub struct Streamed {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Box<dyn BodySource>,
+}
+
+/// The parts of a [`Streamed`] body, in order.
+pub trait BodySource: Send {
+    /// The next part; `None` at the end. `ctx` is there for what the source
+    /// learns while it reads (token counts, for instance).
+    fn next<'a>(&'a mut self, ctx: &'a mut PluginCtx) -> PartFuture<'a>;
+}
+
 pub trait Plugin: Send + Sync {
     fn name(&self) -> &'static str;
     fn priority(&self) -> i32;
@@ -450,6 +487,12 @@ pub trait Plugin: Send + Sync {
     fn body_filter(&self, _body: &mut Vec<u8>, _ctx: &mut PluginCtx) {}
     /// APISIX's log phase: after the response is sent.
     fn log(&self, _req: &RequestInfo, _ctx: &mut PluginCtx) {}
+
+    /// State other plugins of the route read (ai-proxy-multi reads
+    /// ai-rate-limiting's budgets).
+    fn state(&self) -> Option<Arc<dyn Any + Send + Sync>> {
+        None
+    }
 }
 
 /// Auth plugins whose consumer configuration holds credentials rather than
@@ -702,6 +745,18 @@ pub fn build(
             graphql::introspection_guard::IntrospectionGuard::from_conf(conf)?,
         ))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
+        "ai-proxy" => Ok(Some(Box::new(ai::proxy::AiProxy::from_conf(conf)?))),
+        "ai-proxy-multi" => Ok(Some(Box::new(ai::proxy::AiProxyMulti::from_conf(conf)?))),
+        "ai-rate-limiting" => Ok(Some(Box::new(
+            ai::rate_limiting::AiRateLimiting::from_conf(conf, &key)?,
+        ))),
+        "ai-prompt-guard" => Ok(Some(Box::new(ai::prompt::PromptGuard::from_conf(conf)?))),
+        "ai-prompt-decorator" => Ok(Some(Box::new(ai::prompt::PromptDecorator::from_conf(
+            conf,
+        )?))),
+        "ai-prompt-template" => Ok(Some(Box::new(ai::prompt::PromptTemplate::from_conf(
+            conf,
+        )?))),
         n if OBSERVABILITY_ONLY.contains(&n) => Ok(None),
         #[cfg(test)]
         "test-recorder" => Ok(Some(Box::new(testutil::Recorder::from_conf(

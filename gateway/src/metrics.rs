@@ -14,6 +14,9 @@ pub struct Metrics {
     pub config_reloads: IntCounterVec,
     pub tls_handshakes: IntCounterVec,
     pub tls_sni_misses: IntCounterVec,
+    pub llm_prompt_tokens: IntCounterVec,
+    pub llm_completion_tokens: IntCounterVec,
+    pub llm_latency: HistogramVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -54,6 +57,25 @@ pub fn metrics() -> &'static Metrics {
             "fuseone_gw_tls_sni_misses_total",
             "TLS handshakes refused because no certificate matches the SNI",
             &["reason"]
+        )
+        .unwrap(),
+        llm_prompt_tokens: register_int_counter_vec!(
+            "fuseone_gw_llm_prompt_tokens_total",
+            "Prompt tokens used through the AI plugins, by route, instance and model",
+            &["route", "node", "model"]
+        )
+        .unwrap(),
+        llm_completion_tokens: register_int_counter_vec!(
+            "fuseone_gw_llm_completion_tokens_total",
+            "Completion tokens used through the AI plugins, by route, instance and model",
+            &["route", "node", "model"]
+        )
+        .unwrap(),
+        llm_latency: register_histogram_vec!(
+            "fuseone_gw_llm_latency_seconds",
+            "LLM answer time: to its end (total) and, for streams, to its first byte (ttft)",
+            &["route", "node", "type"],
+            vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
         )
         .unwrap(),
     })

@@ -1989,3 +1989,168 @@ fn keepalive_requests_is_the_number_of_requests_a_connection_serves() {
         );
     }
 }
+
+/// A stand-in LLM: OpenAI chat completions, plain or streamed (SSE), with
+/// 5 completion tokens and a prompt token per word. Each answer echoes the
+/// body it received under `echo`.
+fn start_fake_llm() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let mut len = 0;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        if k.eq_ignore_ascii_case("content-length") {
+                            len = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let words: usize = req["messages"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["content"].as_str())
+                    .map(|c| c.split_whitespace().count())
+                    .sum();
+                let usage = json!({"prompt_tokens": words, "completion_tokens": 5});
+                if req["stream"] == json!(true) {
+                    let mut events = String::new();
+                    for w in ["one ", "two"] {
+                        events.push_str(&format!(
+                            "data: {}\n\n",
+                            json!({"choices": [{"delta": {"content": w}}]})
+                        ));
+                    }
+                    events.push_str(&format!("data: {}\n\n", json!({"choices": [], "usage": usage})));
+                    events.push_str("data: [DONE]\n\n");
+                    let _ = write!(
+                        out,
+                        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{events}"
+                    );
+                } else {
+                    let answer = json!({"choices": [{"message": {"content": "one two"}}],
+                                        "usage": usage, "echo": req});
+                    let _ = write!(
+                        out,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                        answer.to_string().len()
+                    );
+                }
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn ai_routes_call_the_provider_and_count_tokens() {
+    let llm = start_fake_llm();
+    let endpoint = format!("http://127.0.0.1:{llm}/v1/chat/completions");
+    let gw = start_gateway(json!({
+        "routes": [
+            {"id": "chat", "uri": "/ai/chat",
+             "plugins": {
+                "ai-proxy": {"provider": "openai-compatible", "auth": {"header": {"Authorization": "Bearer k"}},
+                             "override": {"endpoint": endpoint}},
+                "ai-rate-limiting": {"limit": 10, "time_window": 60, "rejected_msg": "token budget spent"},
+                "ai-prompt-decorator": {"prepend": [{"role": "system", "content": "be brief"}]},
+                "ai-prompt-guard": {"deny_patterns": ["password"]}}}
+        ]
+    }));
+    let c = client();
+    let url = format!("{}/ai/chat", gw.base);
+    let chat = |content: &str, stream: bool| {
+        c.post(&url)
+            .header("content-type", "application/json")
+            .body(json!({"model": "m", "stream": stream,
+                         "messages": [{"role": "user", "content": content}]}).to_string())
+            .send()
+            .unwrap()
+    };
+    // plain: the decorated body reached the provider; 2 + 2 + 5 tokens
+    let r = chat("hello there", false);
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-ai-ratelimit-remaining-ai-proxy-openai-compatible"], "10");
+    let v: Value = r.json().unwrap();
+    assert_eq!(v["echo"]["messages"][0], json!({"role": "system", "content": "be brief"}));
+    // streamed: complete events as they come, chunked
+    let r = chat("hi", true);
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "text/event-stream");
+    assert!(r.headers().get("content-length").is_none());
+    assert_eq!(r.headers()["x-ai-ratelimit-remaining-ai-proxy-openai-compatible"], "1");
+    let text = r.text().unwrap();
+    assert!(text.starts_with("data: {\"choices\":[{\"delta\":{\"content\":\"one \"}}]}\n\n"), "{text}");
+    assert!(text.ends_with("data: [DONE]\n\n"));
+    // the budget is spent: refused before calling the provider
+    let r = chat("hi", false);
+    assert_eq!(r.status(), 503);
+    assert_eq!(r.text().unwrap(), "{\"error_msg\":\"token budget spent\"}\n");
+    // the guard runs before the proxy
+    assert_eq!(chat("my password", false).status(), 400);
+    // tokens in the metrics
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    assert!(
+        metrics.contains("fuseone_gw_llm_completion_tokens_total{model=\"m\",node=\"ai-proxy-openai-compatible\",route=\"chat\"} 10"),
+        "{metrics}"
+    );
+}
+
+#[test]
+fn ai_streams_are_chunked_on_kept_alive_connections() {
+    let llm = start_fake_llm();
+    let gw = start_gateway(json!({
+        "routes": [{"id": "chat", "uri": "/ai/chat",
+                    "plugins": {"ai-proxy": {"provider": "openai-compatible", "auth": {},
+                        "override": {"endpoint": format!("http://127.0.0.1:{llm}/v1/chat/completions")}}}}]
+    }));
+    let addr = gw.base.trim_start_matches("http://");
+    let mut conn = TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let body = r#"{"stream":true,"messages":[{"role":"user","content":"hi"}]}"#;
+    let request = format!(
+        "POST /ai/chat HTTP/1.1\r\nHost: gw\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let mut reader = BufReader::new(conn.try_clone().unwrap());
+    // twice on the same connection: each answer must end on its own
+    for _ in 0..2 {
+        conn.write_all(request.as_bytes()).unwrap();
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" {
+                break;
+            }
+            head.push_str(&line.to_ascii_lowercase());
+        }
+        assert!(head.starts_with("http/1.1 200"), "{head}");
+        assert!(head.contains("transfer-encoding: chunked"), "{head}");
+        let mut text = String::new();
+        loop {
+            let mut size = String::new();
+            reader.read_line(&mut size).unwrap();
+            let n = usize::from_str_radix(size.trim(), 16).unwrap();
+            let mut chunk = vec![0; n + 2];
+            reader.read_exact(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            text.push_str(std::str::from_utf8(&chunk[..n]).unwrap());
+        }
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+    }
+}

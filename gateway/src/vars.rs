@@ -52,7 +52,7 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
                 _ => s.traceparent(),
             })))
         }
-        _ => None,
+        _ => crate::plugins::ai::var(name, ctx).map(Cow::Owned),
     }
 }
 
