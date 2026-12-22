@@ -251,7 +251,7 @@ mod tests {
             Outcome::Reply(r) => Err(r.status),
             Outcome::Continue => Ok(ctx
                 .upstream
-                .map_or("route".into(), |b| b.pick().host.clone())),
+                .map_or("route".into(), |b| b.pick(&[]).unwrap().host)),
         }
     }
 

@@ -10,7 +10,7 @@ import argparse, base64, gzip, hashlib, hmac, json, os, re, subprocess, sys, tem
 
 ADMIN_KEY = "bench-admin-key-0123456789abcdef"
 COMPARED_HEADERS = [
-    "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining",
+    "x-ai-semantic-scores", "x-ai-semantic-picked-instance", "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining",
     "x-1-ratelimit-limit", "x-1-ratelimit-remaining", "x-burst-ratelimit-limit",
     "x-burst-ratelimit-remaining", "content-type", "location",
     "vary", "access-control-allow-origin", "access-control-allow-methods",
@@ -286,6 +286,7 @@ def setup(base):
     routes.update(normalization_routes())
     routes.update(block9_routes())
     routes.update(block9b_routes())
+    routes.update(health_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -2073,6 +2074,81 @@ def llm_instance(name, priority=0, model=None, weight=1):
     return inst
 
 
+def health_routes():
+    """Health checks and retries of upstream nodes (bench/upstream-nginx.conf:
+    a and c answer /hc with 200, b and d with 500; c answers requests with 500),
+    and of ai-proxy-multi instances."""
+    node = lambda *ports, **extra: {"upstream": {"type": "roundrobin", "nodes": {
+        (p if ":" in str(p) else f"upstream:{p}"): 1 for p in ports}, **extra}}
+    probe = {"http_path": "/hc", "healthy": {"interval": 1, "successes": 1},
+             "unhealthy": {"interval": 1, "http_failures": 1, "tcp_failures": 1}}
+    instance = lambda name, endpoint, auth, path: {
+        "name": name, "provider": "openai-compatible", "weight": 1,
+        "auth": auth, "override": {"endpoint": endpoint},
+        "checks": {"active": {**probe, "http_path": path}}}
+    return {
+        "hc-retry": {"uri": "/conf/hc/retry", **node(8081, "127.0.0.1:1")},
+        "hc-active": {"uri": "/conf/hc/active", **node(8081, 8082, checks={"active": probe})},
+        "hc-tcp": {"uri": "/conf/hc/tcp", **node(8081, "127.0.0.1:2", retries=0, checks={
+            "active": {**probe, "type": "tcp"}})},
+        "hc-passive": {"uri": "/conf/hc/passive", **node(8081, 8083, retries=0, checks={
+            "active": {"http_path": "/hc", "healthy": {"interval": 300},
+                       "unhealthy": {"interval": 300}},
+            "passive": {"unhealthy": {"http_statuses": [500], "http_failures": 1}}})},
+        "hc-alldown": {"uri": "/conf/hc/alldown", **node(8082, 8084, checks={"active": probe})},
+        "hc-nointerval": {"uri": "/conf/hc/nointerval", **node(8081, 8082, checks={
+            "active": {"http_path": "/hc"}})},
+        "hc-ai": {"uri": "/conf/hc/ai", "no_upstream": True, "plugins": {"ai-proxy-multi": {
+            "instances": [
+                instance("llm", LLM + "/v1/chat/completions",
+                         {"header": {"Authorization": "Bearer hc"}, "query": {"key": "k 1"}}, "/health"),
+                instance("nginx", "http://upstream:8082/v1/chat/completions",
+                         {"header": {"Authorization": "Bearer x"}}, "/hc")]}}},
+    }
+
+
+def health_run(base):
+    """What one gateway does on the health routes: the nodes that answer
+    after the checks had time to run."""
+    def who(path, n=6, body=None):
+        out = []
+        for _ in range(n):
+            status, _, raw = http("POST" if body else "GET", base + path,
+                                  {"Content-Type": "application/json"} if body else None, body)
+            try:
+                doc = json.loads(raw)
+            except ValueError:
+                doc = {}
+            out.append(doc.get("node") or ("llm" if "choices" in doc else str(status)))
+        return out
+    chat = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+    # APISIX starts a checker in each worker on its first request there:
+    # several requests each, then time to probe
+    for _ in range(6):
+        for path in ("/conf/hc/active", "/conf/hc/tcp", "/conf/hc/passive", "/conf/hc/alldown",
+                     "/conf/hc/nointerval"):
+            http("GET", base + path)
+        http("POST", base + "/conf/hc/ai", {"Content-Type": "application/json"}, chat)
+    time.sleep(5)
+    passive = who("/conf/hc/passive", 8)
+    return {
+        "retry on a dead node": who("/conf/hc/retry"),
+        "active http": who("/conf/hc/active"),
+        "active tcp": who("/conf/hc/tcp"),
+        # at most one request meets c's 500, then c is left out
+        "passive": (passive.count("c") <= 1, passive[2:]),
+        "all unhealthy": sorted(set(who("/conf/hc/alldown"))),
+        "no interval, no probes": sorted(set(who("/conf/hc/nointerval"))),
+        "ai instance": who("/conf/hc/ai", 4, chat),
+    }
+
+
+def health_crosscheck(args):
+    a, g = health_run(args.apisix), health_run(args.gw)
+    return [(f"health {k}", a[k] == g[k], "" if a[k] == g[k] else f"\n       apisix: {a[k]}\n       fuseone-gw: {g[k]}")
+            for k in a]
+
+
 def block9_routes():
     """The AI gateway against fakellm.py: requests built, answers relayed
     (plain and streamed), fallbacks, token budgets and prompt plugins."""
@@ -2248,7 +2324,25 @@ def block9b_routes():
         "b9-conv-openai": {"uri": "/conf/b9/conv-openai/*", **ai(**{"ai-proxy": ai_proxy(
             provider="openai", options={"model": "echo"},
             override={"endpoint": LLM + "/v1/chat/completions", "llm_options": {"max_tokens": 7}})})},
+        "b9-semantic": {"uri": "/conf/b9/semantic/*", **ai(**{"ai-proxy-multi": semantic()})},
+        "b9-semantic-down": {"uri": "/conf/b9/semantic-down/*", **ai(**{"ai-proxy-multi": semantic(
+            key="wrong", debugging=False, fallback=None)})},
+        "b9-semantic-err": {"uri": "/conf/b9/semantic-err/*", **ai(**{"ai-proxy-multi": semantic(
+            coder_model="fail-500", fallback_strategy=["http_5xx"])})},
     }
+
+
+def semantic(key="emb", debugging=True, fallback="poet", coder_model="coder", **extra):
+    """ai-proxy-multi with the semantic balancer over fakellm's toy embeddings."""
+    coder = {**llm_instance("coder", model=coder_model), "examples": ["write code", "fix my code"]}
+    poet = {**llm_instance("poet", model="poet"), "examples": ["a poem please"], "threshold": 0.9}
+    opts = {"embeddings": {"provider": "openai", "model": "bag", "endpoint": LLM + "/v1/embeddings",
+                           "auth": {"header": {"Authorization": f"Bearer {key}"}}},
+            "threshold": 0.5, "debugging": debugging}
+    if fallback:
+        opts["fallback"] = fallback
+    return {"balancer": {"algorithm": "semantic"}, "semantic_opts": opts,
+            "instances": [coder, poet], **extra}
 
 
 def block9b_cases():
@@ -2314,6 +2408,18 @@ def block9b_cases():
         ("ai convert bad message", "POST", "/conf/b9/conv/v1/messages", ant,
          json.dumps({"model": "m", "messages": [{"content": "x"}]})),
         ("ai convert openai", "POST", "/conf/b9/conv-openai/v1/messages", ant, messages("m")),
+        ("ai semantic code", "POST", "/conf/b9/semantic/chat", h, chat("my code is broken")),
+        ("ai semantic poem", "POST", "/conf/b9/semantic/chat", h, chat("poem, poem")),
+        ("ai semantic below threshold", "POST", "/conf/b9/semantic/chat", h, chat("the weather")),
+        ("ai semantic no user message", "POST", "/conf/b9/semantic/chat", h,
+         json.dumps({"model": "m", "messages": [{"role": "system", "content": "code"}]})),
+        ("ai semantic anthropic client", "POST", "/conf/b9/semantic/v1/messages", ant,
+         json.dumps({"model": "m", "max_tokens": 9, "messages": [{"role": "user", "content": [
+             {"type": "text", "text": "write"}, {"type": "text", "text": "a poem"}]}]})),
+        ("ai semantic converse", "POST", "/conf/b9/semantic/converse", h,
+         json.dumps({"messages": [{"role": "user", "content": [{"text": "code code"}]}]})),
+        ("ai semantic embeddings refused", "POST", "/conf/b9/semantic-down/chat", h, chat("a poem")),
+        ("ai semantic no fallback", "POST", "/conf/b9/semantic-err/chat", h, chat("fix the code")),
     ]
 
 
@@ -2460,7 +2566,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

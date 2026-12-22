@@ -249,6 +249,28 @@ APISIX Admin API source has none.
   condition or stage) makes every request it applies to answer 503.
 - `$secret://` and `$env://` references resolve in flows as anywhere else.
 
+## Upstreams
+
+Upstreams balance by weighted round robin (other `type`s are refused), with APISIX's
+health checks and retries:
+
+- `checks.active` probes every node over http, https or tcp (`http_path`, `host`, `port`,
+  `req_headers`, `https_verify_certificate`, `timeout`, `concurrency`) at the
+  `healthy.interval` and `unhealthy.interval`, with APISIX's statuses and counters
+  (`successes`, `http_failures`, `tcp_failures`, `timeouts`). An interval left out is
+  never probed, as in APISIX.
+- `checks.passive` (it needs `active`) counts the statuses the clients got.
+- A node marked unhealthy gets no traffic while another one is healthy; when all are
+  unhealthy, all are used (fail open, as in APISIX).
+- `retries` (default: one fewer than the nodes) and `retry_timeout`: a request whose
+  connection fails (refused, timed out, TLS) goes to a node not tried yet, and the failure
+  counts against the node in the checker.
+- ai-proxy-multi instances take the same `checks`, probed at the provider with the
+  instance's auth headers and query.
+
+One checker runs per upstream (by id, or per route or service for inline upstreams), and
+keeps its counts while the configuration changes elsewhere.
+
 ## Plugins
 
 | Plugin | Status | Notes |
@@ -300,7 +322,7 @@ APISIX Admin API source has none.
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
 | opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
 | fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
-| ai-proxy, ai-proxy-multi | ✅ | OpenAI, OpenAI-compatible (vLLM, Ollama...), DeepSeek, OpenRouter, AI/ML API, Azure OpenAI, Anthropic, Gemini, Vertex AI (`provider_conf`, service-account tokens from `auth.gcp` or `GCP_SERVICE_ACCOUNT`, cached) and Bedrock (Converse and ConverseStream, SigV4 from `auth.aws`, AWS event streams relayed as they come), for OpenAI chat, embeddings, Anthropic messages and passthrough clients; Anthropic clients on OpenAI-chat providers and OpenAI embeddings on Vertex AI converted both ways, streams included; options, `override` (endpoint, `llm_options.max_tokens`, `request_body`), auth headers and query; plain answers relayed whole, SSE streams event by event; 429/5xx relayed; token usage, `llm_*` variables and token metrics; multi: priorities, weighted round robin or consistent hashing, fallback on 429, 5xx, listed statuses or spent token budgets, max_retries, retry_on_failure_within_ms. Routes with them need no upstream. Health `checks` and the semantic balancer come next (refused for now) |
+| ai-proxy, ai-proxy-multi | ✅ | OpenAI, OpenAI-compatible (vLLM, Ollama...), DeepSeek, OpenRouter, AI/ML API, Azure OpenAI, Anthropic, Gemini, Vertex AI (`provider_conf`, service-account tokens from `auth.gcp` or `GCP_SERVICE_ACCOUNT`, cached) and Bedrock (Converse and ConverseStream, SigV4 from `auth.aws`, AWS event streams relayed as they come), for OpenAI chat, embeddings, Anthropic messages and passthrough clients; Anthropic clients on OpenAI-chat providers and OpenAI embeddings on Vertex AI converted both ways, streams included; options, `override` (endpoint, `llm_options.max_tokens`, `request_body`), auth headers and query; plain answers relayed whole, SSE streams event by event; 429/5xx relayed; token usage, `llm_*` variables and token metrics; multi: priorities, weighted round robin or consistent hashing, fallback on 429, 5xx, listed statuses or spent token budgets, max_retries, retry_on_failure_within_ms, instance health `checks` (unhealthy instances skipped), and the semantic balancer (each prompt to the instance whose `examples` it resembles most, by OpenAI or Azure OpenAI embeddings: thresholds, fallback, debugging headers). Routes with them need no upstream |
 | ai-rate-limiting | ✅ | token budgets checked before the call and charged after it: route-wide `limit`, per `instances` or per `rules` keys; total, prompt or completion tokens or a `cost_expr` over the provider's usage; local, redis, redis-cluster and redis-sentinel counters (limit-count's) |
 | ai-prompt-guard, ai-prompt-decorator, ai-prompt-template | ✅ | allow and deny patterns on the last user message or the whole history (fail_mode for other requests); messages added before and after; templates with lua-resty-template's value tags (`{{ }}` escaped, `{* *}` raw, `_escape_json`, `_escape_xml`) |
 | prometheus, zipkin | ⏭️ | ignored: the gateway has its own metrics |
@@ -309,7 +331,7 @@ APISIX Admin API source has none.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-690/690 identical (request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; the AI plugins against a stand-in provider (`bench/fakellm.py`: OpenAI, Azure, Anthropic, Gemini, Vertex AI (token endpoint and `:predict`) and Bedrock (checking the SigV4 signatures, plain and event-stream answers) APIs, plain and streamed, with an echo of the request each gateway sent; the Anthropic and Vertex converters both ways), fallbacks, token budgets and prompt plugins included; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+705/705 identical (health checks and retries against nginx nodes that pass or fail their probe and their traffic, active, tcp, passive, all down and an unprobed interval, ai-proxy-multi instance checks with auth on the probe, and the semantic balancer against stand-in embeddings; request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; the AI plugins against a stand-in provider (`bench/fakellm.py`: OpenAI, Azure, Anthropic, Gemini, Vertex AI (token endpoint and `:predict`) and Bedrock (checking the SigV4 signatures, plain and event-stream answers) APIs, plain and streamed, with an echo of the request each gateway sent; the Anthropic and Vertex converters both ways), fallbacks, token budgets and prompt plugins included; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs,
@@ -442,6 +464,14 @@ error pages (502, 504) and run the response phases, as in APISIX.
   endpoint (400 on providers without one); APISIX takes it for a messages request. Token metrics are
   the gateway's own (`fuseone_gw_llm_prompt_tokens_total`,
   `fuseone_gw_llm_completion_tokens_total`, `fuseone_gw_llm_latency_seconds`).
+- Health checks: checkers start with the configuration (APISIX: at the first request,
+  one per nginx worker); one checker per upstream instead of one per worker. A node named
+  by a domain is resolved at each probe (APISIX expands it into one node per address).
+  Changing `checks` starts from fresh counts. Retries follow connection failures only
+  (refused, timed out, TLS); nginx also retries read errors and timeouts on idempotent
+  requests. No control API (`/v1/healthcheck`): each change of health is logged as a warning.
+- The semantic balancer cuts a prompt longer than 16 KiB at a character boundary
+  (APISIX: at the byte).
 - Secret references are also resolved after literal text, to the end of the value
   (`"Bearer $secret://vault/1/openai/key"`). APISIX resolves whole values only.
 - ai-prompt-template renders values only: Lua blocks (`{% %}`) and includes are refused

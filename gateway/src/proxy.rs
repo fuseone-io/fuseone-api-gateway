@@ -5,6 +5,7 @@ use crate::config::Node;
 use crate::dns::DnsCache;
 use crate::engine::Compiled;
 use crate::gzip::{self, Gzip};
+use crate::health;
 use crate::lb::{Balancer, PassHost};
 use crate::metrics::metrics;
 use crate::mirror;
@@ -138,6 +139,10 @@ pub struct Ctx {
     route: Option<usize>,
     plugin: PluginCtx,
     node: Option<Node>,
+    /// Nodes tried for this request, the current one last.
+    tried: Vec<Node>,
+    /// No further node is tried after this (the upstream's retry_timeout).
+    retry_deadline: Option<Instant>,
     /// The upstream proxied to: the route's, or one chosen by a plugin.
     balancer: Option<Arc<Balancer>>,
     /// The request path normalized (nginx's `$uri`), and what to send
@@ -519,6 +524,8 @@ impl ProxyHttp for Gateway {
             route: None,
             plugin: PluginCtx::default(),
             node: None,
+            tried: Vec::new(),
+            retry_deadline: None,
             balancer: None,
             path: String::new(),
             forward_path: None,
@@ -712,7 +719,33 @@ impl ProxyHttp for Gateway {
             Some(b) => b.clone(),
             None => route.balancer.clone().expect("checked in request_filter"),
         };
-        let node = balancer.pick().clone();
+        if !ctx.tried.is_empty() && ctx.retry_deadline.is_some_and(|d| Instant::now() > d) {
+            warn!(
+                "route {}: proxy retry timeout after {} tries",
+                route.id,
+                ctx.tried.len()
+            );
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(502),
+                "proxy retry timeout",
+            ));
+        }
+        // a single node is retried as is; others are not tried twice
+        let exclude: &[Node] = if balancer.node_count() > 1 {
+            &ctx.tried
+        } else {
+            &[]
+        };
+        let Some(node) = balancer.pick(exclude) else {
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(502),
+                "all upstream servers tried",
+            ));
+        };
+        if ctx.tried.is_empty() && balancer.retries > 0 {
+            ctx.retry_deadline = balancer.retry_timeout.map(|t| Instant::now() + t);
+        }
+        ctx.tried.push(node.clone());
         // Resolve here, never inside HttpPeer::new: that would block the thread.
         let addr = match self.dns.resolve(&node.host, node.port).await {
             Ok(addr) => addr,
@@ -735,6 +768,30 @@ impl ProxyHttp for Gateway {
         ctx.upstream_addr = Some(addr.to_string());
         ctx.upstream_started = Some(Instant::now());
         Ok(Box::new(peer))
+    }
+
+    fn fail_to_connect(
+        &self,
+        _session: &mut Session,
+        _peer: &HttpPeer,
+        ctx: &mut Ctx,
+        mut e: Box<Error>,
+    ) -> Box<Error> {
+        let (Some(balancer), Some(node)) = (&ctx.balancer, &ctx.node) else {
+            return e;
+        };
+        let within = ctx.retry_deadline.is_none_or(|d| Instant::now() <= d);
+        if ctx.tried.len() <= balancer.retries && within {
+            // as APISIX, the failure is counted when the next node is picked
+            let outcome = if matches!(e.etype(), ErrorType::ConnectTimedout) {
+                health::Outcome::Timeout
+            } else {
+                health::Outcome::TcpFailure
+            };
+            balancer.report(node, outcome);
+            e.set_retry(true);
+        }
+        e
     }
 
     async fn connected_to_upstream(
@@ -1037,6 +1094,11 @@ impl ProxyHttp for Gateway {
             ctx.plugin.upstream_status = Some(written.unwrap_or(0));
         }
         let status = logged_status(written, e);
+        if let (Some(b), Some(node)) = (&ctx.balancer, &ctx.node) {
+            if b.passive() && status > 0 {
+                b.report(node, health::Outcome::Status(Some(status)));
+            }
+        }
         if !ctx.plugin.responders.is_empty() {
             let mut served = served(session, ctx);
             served.status = status;

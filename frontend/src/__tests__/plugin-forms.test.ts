@@ -154,6 +154,14 @@ describe("AI gateway forms", () => {
     expect(field("ai-proxy-multi", "balancer.key")?.visibleWhen).toEqual({ field: "balancer.algorithm", value: "chash" })
   })
 
+  it("ai-proxy-multi offers the semantic balancer and instance health checks", () => {
+    expect(field("ai-proxy-multi", "balancer.algorithm")?.options?.map((o) => o.value)).toContain("semantic")
+    const text = PLUGIN_FORM_REGISTRY["ai-proxy-multi"].groups.map((g) => g.description ?? "").join(" ")
+    expect(text).toContain("semantic_opts")
+    expect(text).toContain("checks")
+    expect(text).not.toMatch(/apisix/i)
+  })
+
   it("ai-rate-limiting charges by expression and counts in Redis", () => {
     expect(field("ai-rate-limiting", "limit_strategy")?.options?.map((o) => o.value)).toContain("expression")
     expect(field("ai-rate-limiting", "cost_expr")?.visibleWhen).toEqual({ field: "limit_strategy", value: "expression" })

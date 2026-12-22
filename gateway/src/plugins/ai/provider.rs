@@ -8,7 +8,7 @@ use crate::plugins::{invalid, BuildError, PluginCtx, Reply, RequestInfo};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// A provider: where it listens and the protocols it speaks natively.
@@ -25,10 +25,11 @@ pub struct Provider {
     pub aws: bool,
 }
 
+/// In the order APISIX lists them when refusing a protocol.
 const OPENAI_CAPS: &[(Protocol, &str)] = &[
     (Protocol::OpenaiChat, "/v1/chat/completions"),
-    (Protocol::OpenaiResponses, "/v1/responses"),
     (Protocol::OpenaiEmbeddings, "/v1/embeddings"),
+    (Protocol::OpenaiResponses, "/v1/responses"),
 ];
 
 pub const PROVIDERS: &[Provider] = &[
@@ -132,7 +133,7 @@ impl Provider {
     }
 
     /// The host for `conf`, for providers whose host depends on it.
-    fn target_host(&self, conf: &ProviderConf) -> Option<String> {
+    pub fn target_host(&self, conf: &ProviderConf) -> Option<String> {
         let region = conf.region.as_deref()?;
         match self.name {
             "vertex-ai" => Some(format!("{region}-aiplatform.googleapis.com")),
@@ -370,6 +371,16 @@ pub struct Instance {
     pub provider_conf: ProviderConf,
     pub aws: Option<AwsAuth>,
     pub gcp: Option<GcpAuth>,
+    /// Health checks of ai-proxy-multi instances.
+    pub health: Option<InstanceHealth>,
+}
+
+/// An instance's checker and the target it probes.
+#[derive(Debug, Clone)]
+pub struct InstanceHealth {
+    pub checker: Arc<crate::health::Checker>,
+    pub host: String,
+    pub port: u16,
 }
 
 fn string_map(plugin: &str, what: &str, v: &Value) -> Result<Vec<(String, String)>, BuildError> {
@@ -385,6 +396,85 @@ fn string_map(plugin: &str, what: &str, v: &Value) -> Result<Vec<(String, String
 }
 
 impl Instance {
+    /// Where the instance's requests go: the endpoint, else the provider's
+    /// host on 443 (APISIX's `resolve_endpoint`).
+    pub fn node(&self) -> (String, u16) {
+        if let Some(e) = &self.endpoint {
+            return (e.host.clone(), e.port);
+        }
+        let host = self
+            .provider
+            .target_host(&self.provider_conf)
+            .or_else(|| self.provider.host.map(str::to_string))
+            .unwrap_or_else(|| match self.provider.name {
+                "vertex-ai" => "aiplatform.googleapis.com".into(),
+                _ => String::new(),
+            });
+        (host, 443)
+    }
+
+    /// A checker for `checks`, its probes carrying the instance's `auth`
+    /// headers and query, as APISIX's `construct_upstream` does.
+    pub fn checker(&self, owner: &str, checks: &Value) -> Result<InstanceHealth, String> {
+        let mut checks = checks.clone();
+        if let Some(active) = checks.get_mut("active").and_then(Value::as_object_mut) {
+            if !self.auth_header.is_empty() {
+                let list = active
+                    .entry("req_headers")
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(list) = list.as_array_mut() {
+                    for (k, v) in &self.auth_header {
+                        let line = format!("{k}: {v}");
+                        if !list.iter().any(|x| x.as_str() == Some(&line)) {
+                            list.push(Value::String(line));
+                        }
+                    }
+                }
+            }
+            if !self.auth_query.is_empty() {
+                let path = active
+                    .get("http_path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("/")
+                    .to_string();
+                let sep = if path.contains('?') { '&' } else { '?' };
+                let args: Vec<String> = self
+                    .auth_query
+                    .iter()
+                    .map(|(k, v)| format!("{}={}", escape(k), escape(v)))
+                    .collect();
+                active.insert(
+                    "http_path".into(),
+                    Value::String(format!("{path}{sep}{}", args.join("&"))),
+                );
+            }
+        }
+        let parsed = crate::health::Checks::parse(&checks)?;
+        let (host, node_port) = self.node();
+        let port = parsed.active.port.unwrap_or(node_port);
+        let spec = crate::health::TargetSpec {
+            host: host.clone(),
+            port,
+            host_header: host
+                .parse::<std::net::IpAddr>()
+                .is_err()
+                .then(|| host.clone()),
+        };
+        let checker = crate::health::checker(owner, &checks, vec![spec])?;
+        Ok(InstanceHealth {
+            checker,
+            host,
+            port,
+        })
+    }
+
+    /// Whether the instance takes traffic by its health checks.
+    pub fn healthy(&self) -> bool {
+        self.health
+            .as_ref()
+            .is_none_or(|h| h.checker.healthy(&h.host, h.port))
+    }
+
     pub fn from_conf(plugin: &str, c: InstanceConf, name: String) -> Result<Instance, BuildError> {
         let provider = Provider::find(&c.provider).ok_or_else(|| {
             invalid(
@@ -510,6 +600,7 @@ impl Instance {
             provider_conf,
             aws,
             gcp,
+            health: None,
         })
     }
 

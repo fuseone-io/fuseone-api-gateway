@@ -1914,15 +1914,17 @@ const AI_PROXY_MULTI: PluginFormDef = {
   groups: [
     {
       title: "LLM Instances",
-      description: "Set the instances in the JSON tab: instances, a list of {name, provider, weight, priority, auth, options, override}. Higher priorities are tried first; weights share the traffic within a priority.",
+      description: "Set the instances in the JSON tab: instances, a list of {name, provider, weight, priority, auth, options, override}. Higher priorities are tried first; weights share the traffic within a priority. An instance may carry checks (an active health check, like an upstream's): unhealthy instances are skipped while another one is healthy.",
       fields: [],
     },
     {
       title: "Load Balancing",
+      description: "The semantic algorithm sends each prompt to the instance whose examples it resembles most. Set semantic_opts (embeddings, threshold, fallback) and each instance's examples in the JSON tab.",
       fields: [
         { key: "balancer.algorithm", label: "Algorithm", type: "enum", defaultValue: "roundrobin", options: [
           { value: "roundrobin", label: "Round Robin" },
           { value: "chash", label: "Consistent Hashing" },
+          { value: "semantic", label: "Semantic (by prompt meaning)" },
         ]},
         { key: "balancer.hash_on", label: "Hash On", type: "enum", defaultValue: "vars", visibleWhen: { field: "balancer.algorithm", value: "chash" }, options: [
           { value: "vars", label: "Variable" },

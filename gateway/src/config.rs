@@ -206,6 +206,13 @@ pub struct Upstream {
     pub upstream_host: Option<String>,
     pub timeout: Option<Timeout>,
     pub tls: Option<UpstreamTls>,
+    /// Health checks (see [`crate::health`]).
+    pub checks: Option<serde_json::Value>,
+    /// Further nodes tried when connecting fails; negative or absent: one
+    /// less than the nodes.
+    pub retries: Option<i64>,
+    /// Seconds after which no further node is tried; 0 or absent: no limit.
+    pub retry_timeout: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
