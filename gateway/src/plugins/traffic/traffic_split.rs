@@ -97,7 +97,11 @@ fn ring(weights: &[u32]) -> Vec<usize> {
         .collect()
 }
 
-fn target(w: WeightedConf, upstreams: &Upstreams) -> Result<Target, BuildError> {
+fn target(w: WeightedConf, upstreams: &Upstreams, stream: bool) -> Result<Target, BuildError> {
+    let balancer = |up: &crate::config::Upstream| match stream {
+        true => Balancer::new_stream(up),
+        false => Balancer::new(up),
+    };
     if let Some(id) = w.upstream_id {
         let id = match id {
             Value::String(s) => s,
@@ -106,7 +110,7 @@ fn target(w: WeightedConf, upstreams: &Upstreams) -> Result<Target, BuildError> 
         };
         return Ok(match upstreams.get(id.as_str()) {
             Some(up) => Target::Upstream(Arc::new(
-                Balancer::new(up).map_err(|e| invalid(NAME, format!("upstream {id}: {e}")))?,
+                balancer(up).map_err(|e| invalid(NAME, format!("upstream {id}: {e}")))?,
             )),
             None => Target::Missing(id),
         });
@@ -121,8 +125,7 @@ fn target(w: WeightedConf, upstreams: &Upstreams) -> Result<Target, BuildError> 
             }
             let up = serde_json::from_value(up)
                 .map_err(|e| invalid(NAME, format!("invalid upstream: {e}")))?;
-            let b =
-                Balancer::new(&up).map_err(|e| invalid(NAME, format!("invalid upstream: {e}")))?;
+            let b = balancer(&up).map_err(|e| invalid(NAME, format!("invalid upstream: {e}")))?;
             Ok(Target::Upstream(Arc::new(b)))
         }
         None => Ok(Target::Route),
@@ -131,6 +134,16 @@ fn target(w: WeightedConf, upstreams: &Upstreams) -> Result<Target, BuildError> 
 
 impl TrafficSplit {
     pub fn from_conf(conf: &Value, upstreams: &Upstreams) -> Result<Self, BuildError> {
+        Self::build(conf, upstreams, false)
+    }
+
+    /// The stream plugin: its upstreams are stream upstreams (TCP or UDP,
+    /// `tls` for TLS), as the route's.
+    pub fn for_stream(conf: &Value, upstreams: &Upstreams) -> Result<Self, BuildError> {
+        Self::build(conf, upstreams, true)
+    }
+
+    fn build(conf: &Value, upstreams: &Upstreams, stream: bool) -> Result<Self, BuildError> {
         let c: Conf = parse(NAME, conf)?;
         let mut rules = Vec::new();
         for r in c.rules {
@@ -164,7 +177,7 @@ impl TrafficSplit {
             let weights: Vec<u32> = weighted.iter().map(|w| w.weight).collect();
             let targets = weighted
                 .into_iter()
-                .map(|w| target(w, upstreams))
+                .map(|w| target(w, upstreams, stream))
                 .collect::<Result<Vec<_>, _>>()?;
             rules.push(Rule {
                 matches,
@@ -313,6 +326,20 @@ mod tests {
             "canary"
         );
         assert_eq!(pick(&p, &Req::get("/")), Err(500));
+    }
+
+    #[test]
+    fn stream_upstreams_speak_tls_by_their_scheme() {
+        let conf = json!({"rules": [{"weighted_upstreams": [
+            {"upstream": {"scheme": "tls", "nodes": {"db:5432": 1}}}
+        ]}]});
+        let ups = Upstreams::new();
+        let p = TrafficSplit::for_stream(&conf, &ups).unwrap();
+        let mut ctx = PluginCtx::default();
+        p.access(&Req::get("/").info(), &mut ctx, &Consumers::default());
+        assert!(ctx.upstream.unwrap().tls);
+        // on HTTP routes, tls is not a scheme
+        assert!(TrafficSplit::from_conf(&conf, &ups).is_err());
     }
 
     #[test]

@@ -28,29 +28,8 @@ import {
 import { PageHeader } from "@/components/page-header"
 import { StreamPortWarning } from "@/components/stream-port-warning"
 import { api } from "@/lib/api-client"
+import { STREAM_PLUGINS, defaultStreamPluginConfig } from "@/lib/stream-plugins"
 
-const STREAM_PLUGINS = [
-  {
-    name: "ip-restriction",
-    label: "IP Restriction",
-    description: "Whitelist or blacklist client IPs",
-  },
-  {
-    name: "limit-conn",
-    label: "Connection Limit",
-    description: "Limit concurrent connections",
-  },
-  {
-    name: "mqtt-proxy",
-    label: "MQTT Proxy",
-    description: "Dynamic routing based on MQTT client_id",
-  },
-  {
-    name: "syslog",
-    label: "Syslog",
-    description: "Forward stream access logs to syslog",
-  },
-] as const
 
 interface UpstreamNode {
   host: string
@@ -118,7 +97,7 @@ export default function NewStreamRoutePage() {
   const handleAddPlugin = (pluginName: string) => {
     if (plugins[pluginName]) return
     setEditingPlugin(pluginName)
-    setPluginJson(JSON.stringify(getDefaultPluginConfig(pluginName), null, 2))
+    setPluginJson(JSON.stringify(defaultStreamPluginConfig(pluginName), null, 2))
   }
 
   const handleSavePlugin = () => {
@@ -624,29 +603,4 @@ export default function NewStreamRoutePage() {
       </div>
     </div>
   )
-}
-
-function getDefaultPluginConfig(pluginName: string): Record<string, unknown> {
-  switch (pluginName) {
-    case "ip-restriction":
-      return { whitelist: ["127.0.0.1", "10.0.0.0/8"] }
-    case "limit-conn":
-      return {
-        conn: 100,
-        burst: 50,
-        default_conn_delay: 0.1,
-        key_type: "var",
-        key: "remote_addr",
-      }
-    case "mqtt-proxy":
-      return { protocol_name: "MQTT", protocol_level: 4 }
-    case "syslog":
-      return {
-        host: "127.0.0.1",
-        port: 514,
-        flush_limit: 4096,
-      }
-    default:
-      return {}
-  }
 }

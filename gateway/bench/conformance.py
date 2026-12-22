@@ -3160,8 +3160,25 @@ def container_ip(service):
          f"fogw-bench-{service}-1"], check=True, capture_output=True, text=True).stdout.strip()
 
 
+STREAM_SYSLOG_FORMAT = {
+    "status": "$status", "bytes_sent": "$bytes_sent", "bytes_received": "$bytes_received",
+    "protocol": "$protocol", "upstream_addr": "$upstream_addr",
+    "upstream_bytes_sent": "$upstream_bytes_sent",
+    "upstream_bytes_received": "$upstream_bytes_received",
+    "upstream_connect_time": "$upstream_connect_time", "session_time": "$session_time",
+    "remote_addr": "$remote_addr", "remote_port": "$remote_port", "server_port": "$server_port",
+    "host": "$host", "uri": "$uri", "msec": "$msec", "rid": "$route_id", "lit": "x",
+    "nested": {"s": "$status"}}
+
+
+def stream_syslog(fmt=STREAM_SYSLOG_FORMAT):
+    """The syslog plugin of the stream routes: a datagram per connection."""
+    return {"host": container_ip("logsink"), "port": 5514, "sock_type": "udp",
+            "flush_limit": 1, "batch_max_size": 1, "log_format": fmt}
+
+
 def stream_setup(base):
-    """Stream routes on 9100-9115 (published as 191xx by APISIX, 291xx by
+    """Stream routes on 9100-9117 (published as 191xx by APISIX, 291xx by
     fuseone-gw) over tcpecho; 9111-9113 are UDP."""
     def up(*nodes):
         return {"type": "roundrobin", "nodes": [
@@ -3179,7 +3196,8 @@ def stream_setup(base):
         "st-basic": {"server_port": 9100, "upstream": echo},
         "st-banner": {"server_port": 9101, "upstream": up(("tcpecho", 9002))},
         "st-deny": {"server_port": 9102, "upstream": echo,
-                    "plugins": {"ip-restriction": {"blacklist": ["0.0.0.0/0"]}}},
+                    "plugins": {"ip-restriction": {"blacklist": ["0.0.0.0/0"]},
+                                "syslog": stream_syslog()}},
         "st-allow": {"server_port": 9103, "upstream": echo,
                      "plugins": {"ip-restriction": {"whitelist": ["0.0.0.0/0"]}}},
         "st-limit": {"server_port": 9104, "upstream": echo,
@@ -3210,6 +3228,18 @@ def stream_setup(base):
                     "plugins": {"mqtt-proxy": {"protocol_level": 4}}},
         "st-mqtt5": {"server_port": 9115, "upstream": brokers,
                      "plugins": {"mqtt-proxy": {"protocol_level": 5}}},
+        # traffic-split: a rule nobody matches, then half the connections
+        # to st-up; each connection logged to syslog
+        "st-split": {"server_port": 9116, "upstream": echo, "plugins": {
+            "traffic-split": {"rules": [
+                {"match": [{"vars": [["remote_addr", "==", "203.0.113.1"]]}],
+                 "weighted_upstreams": [{"upstream": {"nodes": {f"{ip}:9002": 1}}}]},
+                {"weighted_upstreams": [{"upstream_id": "st-up", "weight": 1}, {"weight": 1}]}]},
+            "syslog": stream_syslog()}},
+        "st-split-match": {"server_port": 9117, "upstream": echo, "plugins": {
+            "traffic-split": {"rules": [
+                {"match": [{"vars": [["server_port", "==", "9117"]]}],
+                 "weighted_upstreams": [{"upstream": {"nodes": {f"{ip}:9001": 1}}}]}]}}},
     }.items():
         admin(base, f"stream_routes/{rid}", route)
 
@@ -3284,6 +3314,9 @@ def stream_case(port, name):
         return mqtt_case(port, name)
     if name == "retry":
         return [call(str(i)) for i in range(4)]
+    if name == "split":
+        # the upstreams reached (APISIX's workers each keep their turn)
+        return sorted({call("s").split(":")[0] for _ in range(12)})
     if name == "keepalive":
         c = StreamConn(port)
         out = [c.call(str(i)) for i in range(3)]
@@ -3404,6 +3437,8 @@ STREAM_CASES = [
     ("mqtt other protocol name", 14, "mqtt name"),
     ("mqtt not mqtt", 14, "mqtt http"),
     ("mqtt 5 clients by id", 15, "mqtt spread 5"),
+    ("traffic-split by weight", 16, "split"),
+    ("traffic-split rule by vars", 17, "matched"),
 ]
 
 
@@ -3414,6 +3449,139 @@ def stream_crosscheck(args):
     for name, n, case in STREAM_CASES:
         a, g = stream_case(19100 + n, case), stream_case(29100 + n, case)
         results.append((f"stream {name}", a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
+def syslog_records(offset, path):
+    """(sender address, connection, text) of the syslog records past
+    `offset`."""
+    out = []
+    with open(LOG_FILE) as f:
+        f.seek(offset)
+        for raw in f:
+            rec = json.loads(raw)
+            if rec["path"] == path:
+                out.append((rec["headers"]["from"], rec["headers"].get("conn"), rec["body"]))
+    return out
+
+
+SYSLOG_LINE = re.compile(r"<(\d+)>1 (\S+) (\S+) (\S+) (\d+) (\S+) (\S+) (.*)$", re.S)
+SYSLOG_TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
+
+
+def syslog_line(text):
+    """An RFC 5424 line: its header (time checked, pid dropped) and entry."""
+    m = SYSLOG_LINE.match(text.rstrip("\n"))
+    if not m:
+        return {"unparsed": text}, None
+    pri, ts, host, app, _pid, msgid, sd, msg = m.groups()
+    return ({"pri": pri, "time": bool(SYSLOG_TIME.fullmatch(ts)), "host": host, "app": app,
+             "msgid": msgid, "sd": sd}, json.loads(msg))
+
+
+def syslog_crosscheck(args):
+    """syslog on HTTP routes (UDP and TCP, a custom format and the full
+    entry, the buffer that waits for flush_limit) and on stream routes."""
+    import os
+    admin_url = getattr(args, "admin", "http://127.0.0.1:19180")
+    up = {"nodes": {f"{container_ip('upstream')}:8081": 1}}
+    sink = container_ip("logsink")
+    senders = {container_ip("apisix"): "apisix", container_ip("fuseone-gw"): "gw"}
+    conf = {"host": sink, "port": 5514, "flush_limit": 1, "batch_max_size": 1}
+    for rid, plugin in {
+        "sy-udp": {**conf, "sock_type": "udp", "log_format": {
+            "probe": "$http_x_probe", "status": "$status", "uri": "$uri", "host": "$host",
+            "rid": "$route_id", "missing": "$http_x_none", "lit": 1, "nested": {"m": "$request_method"}}},
+        "sy-tcp": {**conf, "sock_type": "tcp"},
+        # a new configuration each run: a new buffer (APISIX keeps one per
+        # worker and configuration version)
+        "sy-buf": {**conf, "flush_limit": 300, "log_format": {"p": "$http_x_probe", "run": RUN}},
+    }.items():
+        admin(admin_url, f"routes/{rid}", {"uri": f"/conf/sy/{rid}", "upstream": up,
+                                           "plugins": {"syslog": plugin}})
+    time.sleep(1.5)
+    results = []
+
+    def compare(name, a, g):
+        results.append((name, a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+
+    def by_sender(records):
+        out = {"apisix": [], "gw": []}
+        for sender, conn, text in records:
+            if sender in senders:
+                out[senders[sender]].append((conn, text))
+        return out
+
+    def probe_free(entry, gw):
+        if isinstance(entry, dict):
+            entry = {k: v for k, v in entry.items() if k not in ("probe", "p")}
+            if isinstance(entry.get("request"), dict):
+                entry["request"]["headers"].pop("x-probe", None)
+        return entry
+
+    # UDP, a custom format: a datagram per request
+    offset = os.path.getsize(LOG_FILE)
+    for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+        for i in range(2):
+            http("GET", base + "/conf/sy/sy-udp?a=1", {"Host": "Sy.Bench.Test:8080", "X-Probe": f"{gw} {i}"})
+    time.sleep(2)
+    got = by_sender(syslog_records(offset, "syslog-udp"))
+    seen = {gw: [syslog_line(t) for _, t in lines] for gw, lines in got.items()}
+    compare("syslog udp custom format", [(h, probe_free(e, "apisix")) for h, e in seen["apisix"]],
+            [(h, probe_free(e, "gw")) for h, e in seen["gw"]])
+
+    # TCP, the full entry, one connection kept for all
+    offset = os.path.getsize(LOG_FILE)
+    for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+        for i in range(3):
+            http("POST", base + f"/conf/sy/sy-tcp?n={i}", {"X-Probe": f"{gw} {i}"}, "body")
+    time.sleep(2)
+    got = by_sender(syslog_records(offset, "syslog-tcp"))
+    summary = {}
+    for gw, lines in got.items():
+        parsed = [syslog_line(t) for _, t in lines]
+        # APISIX's workers each keep a connection, and their lines interleave
+        entries = [normalize_log(probe_free(e, gw)) for _, e in parsed]
+        summary[gw] = {"lines": len(lines), "connections": min(len({c for c, _ in lines}), 1),
+                       "headers": [h for h, _ in parsed],
+                       "entries": sorted(entries, key=lambda e: json.dumps(e, sort_keys=True))}
+    compare("syslog tcp full entries", summary["apisix"], summary["gw"])
+
+    # the socket logger's buffer: two short lines wait (APISIX keeps a
+    # buffer per worker, so when the third flushes is its worker's call)
+    offset = os.path.getsize(LOG_FILE)
+    counts = {"apisix": [], "gw": []}
+    for step in range(2):
+        for gw, base in (("apisix", args.apisix), ("gw", args.gw)):
+            http("GET", base + "/conf/sy/sy-buf", {"X-Probe": f"{gw} {step}"})
+        time.sleep(1.5)
+        got = by_sender(syslog_records(offset, "syslog-tcp"))
+        for gw in counts:
+            counts[gw].append(len(got[gw]))
+    compare("syslog buffered until flush_limit", counts["apisix"], counts["gw"])
+
+    # stream routes: a connection proxied, one refused
+    dynamic = {"session_time", "msec", "remote_port", "upstream_connect_time"}
+    echo_ip = container_ip("tcpecho")
+
+    def stream_entries(records):
+        out = []
+        for _, text in records:
+            header, entry = syslog_line(text)
+            if isinstance(entry, dict):
+                entry = {k: ("dynamic" if k in dynamic else v) for k, v in entry.items()}
+                if entry.get("upstream_addr") in (f"{echo_ip}:9000", f"{echo_ip}:9001"):
+                    entry["upstream_addr"] = "echo"
+            out.append((header, entry))
+        return out
+
+    for name, port in (("proxied", 16), ("refused", 2)):
+        offset = os.path.getsize(LOG_FILE)
+        for base in (19100, 29100):
+            stream_case(base + port, "hello")
+        time.sleep(1.5)
+        got = by_sender(syslog_records(offset, "syslog-udp"))
+        compare(f"syslog stream {name}", stream_entries(got["apisix"]), stream_entries(got["gw"]))
     return results
 
 
@@ -3662,7 +3830,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + stream_crosscheck(args) + chash_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + stream_crosscheck(args) + syslog_crosscheck(args) + chash_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

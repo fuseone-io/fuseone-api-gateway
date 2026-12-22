@@ -188,12 +188,29 @@ pub(crate) fn build_chain(
     upstreams: &plugins::Upstreams,
     errors: &mut Vec<String>,
 ) -> Vec<PluginRef> {
+    build_chain_with(
+        set,
+        owner,
+        skip,
+        |name, conf, owner| plugins::build(name, conf, owner, upstreams),
+        errors,
+    )
+}
+
+/// [`build_chain`] with another plugin builder (the stream routes').
+pub(crate) fn build_chain_with(
+    set: &Map<String, Value>,
+    owner: impl Fn(&str) -> String,
+    skip: impl Fn(&str) -> bool,
+    build: impl Fn(&str, &Value, &str) -> Result<Option<Box<dyn plugins::Plugin>>, BuildError>,
+    errors: &mut Vec<String>,
+) -> Vec<PluginRef> {
     let mut chain: Vec<PluginRef> = Vec::new();
     for (name, conf) in set {
         if skip(name) || disabled(conf) {
             continue;
         }
-        match plugins::build(name, conf, &owner(name), upstreams) {
+        match build(name, conf, &owner(name)) {
             Ok(Some(p)) => match plugins::meta_filter::wrap(p.into(), conf) {
                 Ok(p) => chain.push(p),
                 Err(why) => errors.push(format!("plugin {name}: {why}")),

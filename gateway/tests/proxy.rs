@@ -3260,3 +3260,119 @@ fn mqtt_proxy_sends_each_client_to_its_broker() {
                 .contains(r#"fuseone_gw_stream_connections_total{result="refused",route="deny"} 1"#)
     });
 }
+
+/// A syslog server on UDP: the datagrams it got.
+fn start_syslog_udp() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let kept = seen.clone();
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok(n) = sock.recv(&mut buf) {
+            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+            kept.lock().unwrap().push(text);
+        }
+    });
+    (port, seen)
+}
+
+/// The JSON of a syslog line, checking its RFC 5424 header (`host`).
+fn syslog_entry(line: &str, host: &str) -> Value {
+    let rest = line.strip_prefix("<46>1 ").expect(line);
+    let mut parts = rest.splitn(7, ' ');
+    let time = parts.next().unwrap();
+    assert!(time.len() == 24 && time.ends_with('Z'), "{line}");
+    assert_eq!(parts.next(), Some(host), "{line}");
+    assert_eq!(parts.next(), Some("apisix"), "{line}");
+    assert!(parts.next().unwrap().parse::<u32>().is_ok(), "{line}");
+    assert_eq!(
+        (parts.next(), parts.next()),
+        (Some("-"), Some("-")),
+        "{line}"
+    );
+    let json = parts.next().unwrap();
+    assert!(json.ends_with('\n'), "{line}");
+    serde_json::from_str(json.trim_end()).unwrap()
+}
+
+#[test]
+fn stream_traffic_split_and_syslog() {
+    let (a, b) = (start_tcp_echo("a"), start_tcp_echo("b"));
+    let (sys, lines) = start_syslog_udp();
+    let (p1, p2, p3) = (free_port(), free_port(), free_port());
+    let up = |p: u16| json!({"nodes": {format!("127.0.0.1:{p}"): 1}});
+    let syslog = json!({"host": "127.0.0.1", "port": sys, "sock_type": "udp",
+        "flush_limit": 1, "batch_max_size": 1,
+        "log_format": {"status": "$status", "up": "$upstream_addr", "in": "$bytes_received",
+                       "out": "$bytes_sent", "proto": "$protocol", "host": "$host"}});
+    let _gw = start_gateway_with(
+        json!({"stream_routes": [
+            {"id": "split", "server_port": p1, "upstream": up(a),
+             "plugins": {"traffic-split": {"rules": [{"weighted_upstreams": [
+                    {"upstream": up(b), "weight": 1}, {"weight": 1}]}]},
+                 "syslog": syslog}},
+            {"id": "deny", "server_port": p2, "upstream": up(a),
+             "plugins": {"ip-restriction": {"blacklist": ["127.0.0.0/8"]}, "syslog": syslog}},
+            {"id": "match", "server_port": p3, "upstream": up(a),
+             "plugins": {"traffic-split": {"rules": [
+                {"match": [{"vars": [["remote_addr", "==", "10.9.9.9"]]}],
+                 "weighted_upstreams": [{"upstream": up(b)}]}]}}}
+        ]}),
+        &["--stream-ports", &format!("{p1},{p2},{p3}")],
+    );
+    eventually("port of split opens", || {
+        TcpStream::connect(("127.0.0.1", p1)).is_ok()
+    });
+    // the weights alternate the upstreams by connection
+    let tags: Vec<String> = (0..6).map(|_| stream_call(p1, "hi").unwrap()).collect();
+    assert!(tags.contains(&"a:hi".to_string()), "{tags:?}");
+    assert!(tags.contains(&"b:hi".to_string()), "{tags:?}");
+    // a rule that does not match keeps the route's upstream
+    eventually("port of match opens", || {
+        stream_call(p3, "x").as_deref() == Ok("a:x")
+    });
+    assert_eq!(stream_call(p2, "x"), Err("closed".into()));
+
+    // each connection is logged when it ends
+    eventually("connections logged", || {
+        let lines = lines.lock().unwrap();
+        let entries: Vec<Value> = lines.iter().map(|l| syslog_entry(l, "-")).collect();
+        let served = entries.iter().any(|e| {
+            e["route_id"] == "split"
+                && e["status"] == "200"
+                && e["in"] == "3"
+                && e["out"] == "5"
+                && e["proto"] == "TCP"
+                && [a, b].iter().any(|p| e["up"] == format!("127.0.0.1:{p}"))
+                && e.get("host").is_none()
+        });
+        let refused = entries
+            .iter()
+            .any(|e| e["route_id"] == "deny" && e["status"] == "001" && e.get("up").is_none());
+        served && refused
+    });
+}
+
+#[test]
+fn syslog_sends_http_entries() {
+    let upstream = start_echo_upstream();
+    let (sys, lines) = start_syslog_udp();
+    let gw = start_gateway(json!({"routes": [{
+        "id": "r1", "uri": "/get",
+        "upstream": {"nodes": {format!("127.0.0.1:{upstream}"): 1}},
+        "plugins": {"syslog": {"host": "127.0.0.1", "port": sys, "sock_type": "udp",
+                               "flush_limit": 1, "batch_max_size": 1}}
+    }]}));
+    let r = client()
+        .get(format!("{}/get?x=1", gw.base))
+        .header("host", "api.test")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    eventually("the request logged", || !lines.lock().unwrap().is_empty());
+    let e = syslog_entry(&lines.lock().unwrap()[0], "api.test");
+    assert_eq!(e["route_id"], "r1");
+    assert_eq!(e["request"]["uri"], "/get?x=1");
+    assert_eq!(e["response"]["status"], 200);
+}

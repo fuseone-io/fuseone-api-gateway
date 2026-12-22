@@ -135,8 +135,10 @@ Para TLS passthrough, o gateway pode rotear baseado no SNI sem decriptar o tráf
 | **mqtt-proxy** | Roteamento inteligente de tráfego MQTT por client_id |
 | **ip-restriction** | Bloqueio/permissão por IP de origem |
 | **limit-conn** | Limite de conexões simultâneas |
-| **syslog** | Envio de logs para servidor syslog |
-| **prometheus** | Coleta de métricas L4 |
+| **traffic-split** | Parte das conexões (por peso ou por regra \`vars\`) para outros upstreams |
+| **syslog** | Uma linha de log por conexão para um servidor syslog (exige \`log_format\`) |
+
+As métricas das conexões (\`fuseone_gw_stream_connections_total\`) são do próprio gateway: não há plugin \`prometheus\` em stream routes.
 
 **Exemplo com limit-conn:**
 

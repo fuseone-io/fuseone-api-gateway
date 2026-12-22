@@ -724,6 +724,9 @@ pub fn build(
         "udp-logger" => Ok(Some(Box::new(
             observability::udp_logger::UdpLogger::from_conf(conf)?,
         ))),
+        "syslog" => Ok(Some(Box::new(observability::syslog::Syslog::from_conf(
+            conf, &key,
+        )?))),
         "file-logger" => Ok(Some(Box::new(
             observability::file_logger::FileLogger::from_conf(conf)?,
         ))),
