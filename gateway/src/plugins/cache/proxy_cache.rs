@@ -952,6 +952,8 @@ impl ProxyCache {
             log::warn!("proxy-cache: no runtime to write {}", c.key);
             return;
         };
+        let key = c.key.clone();
+        d.begin_write(&key);
         rt.spawn(async move {
             if !c.vary.is_empty() {
                 // the key's file holds one variant, the others their own
@@ -961,7 +963,7 @@ impl ProxyCache {
                     }
                 }
             }
-            if let Err(e) = d.write(&c).await {
+            if let Err(e) = d.write_pending(&key, &c).await {
                 log::error!("proxy-cache: failed to write {}: {e}", c.key);
             }
         });

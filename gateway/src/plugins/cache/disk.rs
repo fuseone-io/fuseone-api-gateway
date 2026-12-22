@@ -125,6 +125,9 @@ pub struct Store {
     max_keys: usize,
     index: Arc<Mutex<Index>>,
     manager: OnceLock<()>,
+    /// Keys whose answer is being written: writers, and whether a purge
+    /// came meanwhile.
+    pending: Mutex<std::collections::HashMap<String, (usize, bool)>>,
 }
 
 impl Store {
@@ -136,6 +139,7 @@ impl Store {
             max_keys: (memory / KEY_BYTES).max(1) as usize,
             index: Arc::default(),
             manager: OnceLock::new(),
+            pending: Mutex::default(),
         }
     }
 
@@ -235,8 +239,52 @@ impl Store {
         Ok(())
     }
 
-    /// Deletes the file of `key`; false when there was none.
+    /// Marks `key` as being written, before the request ends: a purge
+    /// from then on reaches the answer (nginx has the file in place by
+    /// then; here it is written after).
+    pub fn begin_write(&self, key: &str) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.entry(key.to_string()).or_insert((0, false)).0 += 1;
+    }
+
+    /// Writes an answer announced by `begin_write(key)` (stored under
+    /// `c.key`, a variant's key maybe), and drops it if purged meanwhile.
+    pub async fn write_pending(&self, key: &str, c: &Cached) -> std::io::Result<()> {
+        let written = self.write(c).await;
+        let purged = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match pending.get_mut(key) {
+                Some((writers, purged)) => {
+                    *writers -= 1;
+                    let was = *purged;
+                    if *writers == 0 {
+                        pending.remove(key);
+                    }
+                    was
+                }
+                None => false,
+            }
+        };
+        if purged {
+            self.remove_file(&c.key).await;
+        }
+        written
+    }
+
+    /// Deletes the file of `key`, or the answer being written to it; false
+    /// when there was neither.
     pub async fn remove(&self, key: &str) -> bool {
+        let pending = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending
+                .get_mut(key)
+                .map(|(_, purged)| *purged = true)
+                .is_some()
+        };
+        self.remove_file(key).await || pending
+    }
+
+    async fn remove_file(&self, key: &str) -> bool {
         let path = self.path(key);
         self.lock().drop_file(&path);
         tokio::fs::remove_file(&path).await.is_ok()
@@ -368,6 +416,29 @@ mod tests {
             assert!(again.remove("host/a").await);
             assert!(!again.remove("host/a").await);
             assert!(again.read("host/a").await.is_none());
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// nginx has the file in place before the request ends; here it is
+    /// written afterwards, so a PURGE can come first: it finds the write
+    /// pending, and the file is dropped once written.
+    #[test]
+    fn a_purge_before_the_write_lands_removes_it() {
+        let root = dir("pending");
+        let c = cached("host/p", "soon");
+        block_on(async {
+            let s = Store::new(root.clone(), vec![1, 2], 1 << 20, 1 << 20);
+            s.begin_write("host/p");
+            assert!(s.remove("host/p").await, "a pending write counts as stored");
+            s.write_pending("host/p", &c).await.unwrap();
+            assert!(s.read("host/p").await.is_none());
+            assert!(!s.remove("host/p").await);
+            // not purged: kept
+            s.begin_write("host/p");
+            s.write_pending("host/p", &c).await.unwrap();
+            assert_eq!(s.read("host/p").await, Some(c.clone()));
+            assert!(!s.remove("host/q").await);
         });
         let _ = std::fs::remove_dir_all(root);
     }
