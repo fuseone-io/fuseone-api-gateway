@@ -1601,7 +1601,8 @@ const GRPC_WEB: PluginFormDef = {
     {
       title: "gRPC-Web",
       fields: [
-        { key: "cors_allow_headers", label: "CORS Allow Headers", type: "string", defaultValue: "content-type,x-grpc-web,x-user-agent", description: "Comma-separated headers allowed for CORS" },
+        { key: "cors_allow_headers", label: "CORS Allow Headers", type: "string", defaultValue: "content-type,x-grpc-web,x-user-agent", description: "Headers a browser may send, answered to preflight requests (comma-separated)" },
+        { key: "max_req_body_size", label: "Max Request Size", type: "integer", defaultValue: 67108864, min: 1, suffix: "bytes", description: "Larger requests are refused with 400" },
       ],
     },
   ],

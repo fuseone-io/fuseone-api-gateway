@@ -1709,9 +1709,10 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
       "Enable progressive migration from REST to gRPC without breaking browser-based clients",
     ],
     bestPractices: [
-      "Ensure your upstream gRPC service is accessible via HTTP/2 from the gateway",
-      "Use the gRPC-Web text format (application/grpc-web-text) for better compatibility with browser debugging tools",
-      "Combine with CORS plugin to allow cross-origin gRPC-Web requests from browser applications",
+      "End the route's URI with a /* segment (e.g. /grpc/*): what it matches becomes the gRPC path, so /grpc/helloworld.Greeter/SayHello calls helloworld.Greeter/SayHello",
+      "Use an upstream with the grpc or grpcs scheme",
+      "Without the CORS policy any origin is allowed; add the CORS policy to restrict origins",
+      "Add the headers your client sends (e.g. authorization) to CORS Allow Headers",
     ],
     cautions: [
       "Server-side streaming works, but bidirectional streaming is not supported by the gRPC-Web protocol",
@@ -1721,11 +1722,16 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
     examples: [
       {
         title: "Enable gRPC-Web Support",
-        description: "Enable gRPC-Web protocol translation with default settings",
+        description: "On a route with URI /grpc/* and a grpc upstream: browsers call /grpc/<package.Service>/<Method>",
         config: {},
       },
+      {
+        title: "Clients that send a token",
+        description: "Lets browsers send an Authorization header, for an auth policy on the same route",
+        config: { cors_allow_headers: "content-type,x-grpc-web,x-user-agent,authorization" },
+      },
     ],
-    relatedPlugins: ["grpc-transcode", "cors", "proxy-rewrite"],
+    relatedPlugins: ["grpc-transcode", "cors", "key-auth"],
   },
 
   gzip: {
