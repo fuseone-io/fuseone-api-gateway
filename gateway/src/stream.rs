@@ -24,8 +24,13 @@
 //! with `tls_passthrough` gets the encrypted bytes and the others the
 //! decrypted ones. Routes with a server name are tried first: exact names,
 //! then `*.` wildcards, longest first; then the routes without one.
+//!
+//! UDP (see [`udp`]): ports of `--stream-udp-ports` are opened for UDP as
+//! the TCP ones, and `--stream-udp-listen` are always open; a client's
+//! datagrams make a session with a node of the route's upstream.
 
 mod hello;
+mod udp;
 
 use crate::config::{Service, Snapshot, StreamRoute as RouteConf};
 use crate::dns::DnsCache;
@@ -47,7 +52,7 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// The plugins a stream route may use.
 pub const PLUGINS: &[&str] = &["ip-restriction", "limit-conn"];
@@ -122,6 +127,8 @@ pub struct Modes {
     /// Ports that route TLS by the ClientHello's server name without
     /// terminating it (`--stream-passthrough-ports`).
     pub passthrough: Ports,
+    /// Ports stream routes may open for UDP (`--stream-udp-ports`).
+    pub udp: Ports,
 }
 
 /// What a stream port does with TLS.
@@ -160,9 +167,16 @@ fn modes() -> &'static Modes {
         .unwrap_or_else(|| NONE.get_or_init(Modes::default))
 }
 
-/// The ports stream routes may open (see [`set_modes`]).
-pub fn allowed() -> &'static Ports {
-    &modes().ports
+/// The ports stream routes may open, TCP or UDP (see [`set_modes`]).
+pub fn allowed() -> Ports {
+    let m = modes();
+    let mut all = m.ports.0.clone();
+    for r in &m.udp.0 {
+        if !all.contains(r) {
+            all.push(r.clone());
+        }
+    }
+    Ports(all)
 }
 
 // ---- compiled routes --------------------------------------------------------
@@ -296,9 +310,10 @@ pub fn compile_with(
         let named = r.sni.is_some() || !r.snis.is_empty();
         if let Some(p) = r.server_port {
             let mode = modes.mode(p);
-            if !modes.ports.contains(p) {
+            if !modes.ports.contains(p) && !modes.udp.contains(p) {
                 warnings.push(format!(
-                    "stream route {}: server_port {p} is not in --stream-ports",
+                    "stream route {}: server_port {p} is not in --stream-ports or \
+                     --stream-udp-ports",
                     r.id
                 ));
             } else if named && mode == Mode::Plain {
@@ -316,7 +331,17 @@ pub fn compile_with(
                 ));
             }
         }
-        routes.push(compile_route(r, upstreams, services));
+        let route = compile_route(r, upstreams, services);
+        if let (Some(p), Some(b)) = (r.server_port, &route.balancer) {
+            if b.tls && modes.udp.contains(p) {
+                warnings.push(format!(
+                    "stream route {}: its upstream speaks TLS, which UDP port {p} cannot \
+                     carry; its datagrams are dropped",
+                    r.id
+                ));
+            }
+        }
+        routes.push(route);
     }
     for r in &routes {
         if let Some(e) = &r.error {
@@ -436,8 +461,12 @@ pub struct Listeners {
     /// Address the route ports are opened on (`--stream-bind`).
     pub bind: IpAddr,
     pub ports: Ports,
+    /// Ports opened for UDP (`--stream-udp-ports`).
+    pub udp_ports: Ports,
     /// `--stream-listen` listeners, bound at startup.
     pub fixed: std::sync::Mutex<Vec<std::net::TcpListener>>,
+    /// `--stream-udp-listen` sockets, bound at startup.
+    pub fixed_udp: std::sync::Mutex<Vec<std::net::UdpSocket>>,
     /// Terminates TLS on `--stream-tls-ports` (see [`acceptor`]).
     pub acceptor: Option<Arc<SslAcceptor>>,
     /// The server name of TLS connections that ask for none, for their
@@ -511,7 +540,10 @@ impl pingora::services::background::BackgroundService for Listeners {
         });
         let fixed: Vec<std::net::TcpListener> =
             std::mem::take(&mut *self.fixed.lock().unwrap_or_else(|p| p.into_inner()));
+        let fixed_udp: Vec<std::net::UdpSocket> =
+            std::mem::take(&mut *self.fixed_udp.lock().unwrap_or_else(|p| p.into_inner()));
         let mut fixed_ports = BTreeSet::new();
+        let mut fixed_udp_ports = BTreeSet::new();
         let mut tasks = Vec::new();
         for l in fixed {
             let addr = l.local_addr().ok();
@@ -529,10 +561,27 @@ impl pingora::services::background::BackgroundService for Listeners {
                 Err(e) => error!("stream: listener {addr:?}: {e}"),
             }
         }
+        for s in fixed_udp {
+            let addr = s.local_addr().ok();
+            let opened = s
+                .set_nonblocking(true)
+                .and_then(|_| UdpSocket::from_std(s))
+                .and_then(|s| udp::want_destination(&s).map(|_| s));
+            match opened {
+                Ok(s) => {
+                    if let Some(a) = addr {
+                        fixed_udp_ports.insert(a.port());
+                        info!("stream: listening on {a} (udp)");
+                    }
+                    tasks.push(tokio::spawn(udp::serve(s, shared.clone())));
+                }
+                Err(e) => error!("stream: udp listener {addr:?}: {e}"),
+            }
+        }
 
-        let mut open: HashMap<u16, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut open: HashMap<(Proto, u16), tokio::task::JoinHandle<()>> = HashMap::new();
         // Ports that could not be opened, and when that was last tried.
-        let mut failed: HashMap<u16, Instant> = HashMap::new();
+        let mut failed: HashMap<(Proto, u16), Instant> = HashMap::new();
         let mut revision = None;
         loop {
             let cfg = self.store.load();
@@ -541,40 +590,58 @@ impl pingora::services::background::BackgroundService for Listeners {
                 .any(|at| at.elapsed() >= Duration::from_secs(5));
             if revision != Some(cfg.revision) || retry {
                 revision = Some(cfg.revision);
-                let want = wanted(&cfg.stream, &self.ports, &fixed_ports);
-                open.retain(|port, task| {
-                    let keep = want.contains(port);
+                let want: BTreeSet<(Proto, u16)> = wanted(&cfg.stream, &self.ports, &fixed_ports)
+                    .into_iter()
+                    .map(|p| (Proto::Tcp, p))
+                    .chain(
+                        wanted(&cfg.stream, &self.udp_ports, &fixed_udp_ports)
+                            .into_iter()
+                            .map(|p| (Proto::Udp, p)),
+                    )
+                    .collect();
+                open.retain(|key, task| {
+                    let keep = want.contains(key);
                     if !keep {
                         task.abort();
-                        info!("stream: closed port {port}, no route uses it");
+                        info!("stream: closed port {}{}, no route uses it", key.1, key.0);
                     }
                     keep
                 });
-                failed.retain(|p, _| want.contains(p));
-                let closed: Vec<u16> = want
+                failed.retain(|k, _| want.contains(k));
+                let closed: Vec<(Proto, u16)> = want
                     .iter()
                     .copied()
-                    .filter(|p| !open.contains_key(p))
+                    .filter(|k| !open.contains_key(k))
                     .collect();
-                for port in closed {
+                for key in closed {
                     if failed
-                        .get(&port)
+                        .get(&key)
                         .is_some_and(|at| at.elapsed() < Duration::from_secs(5))
                     {
                         continue;
                     }
-                    let addr = SocketAddr::new(self.bind, port);
-                    match TcpListener::bind(addr).await {
-                        Ok(l) => {
-                            info!("stream: listening on {addr}");
-                            failed.remove(&port);
-                            open.insert(port, tokio::spawn(accept(l, shared.clone())));
+                    let addr = SocketAddr::new(self.bind, key.1);
+                    let task = match key.0 {
+                        Proto::Tcp => TcpListener::bind(addr)
+                            .await
+                            .map(|l| tokio::spawn(accept(l, shared.clone()))),
+                        Proto::Udp => match UdpSocket::bind(addr).await {
+                            Ok(s) => udp::want_destination(&s)
+                                .map(|_| tokio::spawn(udp::serve(s, shared.clone()))),
+                            Err(e) => Err(e),
+                        },
+                    };
+                    match task {
+                        Ok(task) => {
+                            info!("stream: listening on {addr}{}", key.0);
+                            failed.remove(&key);
+                            open.insert(key, task);
                         }
                         Err(e) => {
-                            if !failed.contains_key(&port) {
-                                error!("stream: cannot listen on {addr}: {e}");
+                            if !failed.contains_key(&key) {
+                                error!("stream: cannot listen on {addr}{}: {e}", key.0);
                             }
-                            failed.insert(port, Instant::now());
+                            failed.insert(key, Instant::now());
                         }
                     }
                 }
@@ -588,6 +655,23 @@ impl pingora::services::background::BackgroundService for Listeners {
         for t in open.into_values().chain(tasks) {
             t.abort();
         }
+    }
+}
+
+/// The transport of a stream port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Proto {
+    Tcp,
+    Udp,
+}
+
+/// Shown after a port in logs: nothing for TCP, " (udp)".
+impl std::fmt::Display for Proto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Proto::Tcp => "",
+            Proto::Udp => " (udp)",
+        })
     }
 }
 
@@ -658,16 +742,23 @@ async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &
         count(&route_id, "upstream_error");
         return;
     };
-    let idle = match (balancer.timeouts.send, balancer.timeouts.read) {
-        (None, None) => IDLE_TIMEOUT,
-        (a, b) => a.max(b).unwrap_or(IDLE_TIMEOUT),
-    };
+    let idle = idle(&balancer);
     metrics().stream_active.inc();
     let result = relay(client, upstream, idle).await;
     metrics().stream_active.dec();
     count(&route_id, if result { "proxied" } else { "idle_timeout" });
     // limit-conn's counts are released here, with ctx.
     drop(ctx);
+}
+
+/// How long a connection or a UDP session may go without a byte moving:
+/// the longer of the upstream's `send` and `read` timeouts, else nginx's
+/// `proxy_timeout`.
+fn idle(b: &Balancer) -> Duration {
+    match (b.timeouts.send, b.timeouts.read) {
+        (None, None) => IDLE_TIMEOUT,
+        (x, y) => x.max(y).unwrap_or(IDLE_TIMEOUT),
+    }
 }
 
 /// nginx's `preread_timeout`: time to send the ClientHello.
@@ -1056,8 +1147,6 @@ mod tests {
                 {"id": "plugin", "server_port": 9101, "plugins": {"key-auth": {}}, "upstream": up},
                 {"id": "none", "server_port": 9102},
                 {"id": "missing", "server_port": 9103, "upstream_id": "nope"},
-                {"id": "udp", "server_port": 9104,
-                 "upstream": {"scheme": "udp", "nodes": {"127.0.0.1:1": 1}}},
                 {"id": "bad", "server_port": 9105, "remote_addr": "not-an-ip", "upstream": up}
             ]}),
             "9100-9199",
@@ -1071,9 +1160,8 @@ mod tests {
             "{}",
             errors[3]
         );
-        assert!(errors[4].contains("udp"), "{}", errors[4]);
-        assert!(errors[5].contains("remote_addr"), "{}", errors[5]);
-        assert_eq!(warnings.len(), 6);
+        assert!(errors[4].contains("remote_addr"), "{}", errors[4]);
+        assert_eq!(warnings.len(), 5);
         // the route stays: its port's connections do not fall to another route
         assert_eq!(
             r.find(addr("127.0.0.1:9100"), addr("127.0.0.1:1"), None)
@@ -1090,6 +1178,7 @@ mod tests {
             ports: Ports::parse("9100-9199").unwrap(),
             tls: Ports::parse("9110-9119").unwrap(),
             passthrough: Ports::parse("9120-9129").unwrap(),
+            udp: Ports::parse("9130-9139").unwrap(),
         };
         let (r, warnings) = routes_with(
             json!({"stream_routes": [
@@ -1097,14 +1186,22 @@ mod tests {
                 {"id": "far", "server_port": 5432, "upstream": up},
                 {"id": "tls-sni", "server_port": 9110, "sni": "db.example", "upstream": up},
                 {"id": "pass-sni", "server_port": 9120, "sni": "db.example", "upstream": up},
-                {"id": "tls-pass", "server_port": 9110, "tls_passthrough": true, "upstream": up}
+                {"id": "tls-pass", "server_port": 9110, "tls_passthrough": true, "upstream": up},
+                {"id": "udp", "server_port": 9130,
+                 "upstream": {"scheme": "udp", "nodes": {"127.0.0.1:1": 1}}},
+                {"id": "udp-tls", "server_port": 9131,
+                 "upstream": {"scheme": "tls", "nodes": {"127.0.0.1:1": 1}}}
             ]}),
             &modes,
         );
-        assert_eq!(r.routes.len(), 5, "kept: a fixed listener may take them");
-        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert_eq!(r.routes.len(), 7, "kept: a fixed listener may take them");
+        assert!(r.routes.iter().all(|r| r.error.is_none()));
+        assert_eq!(warnings.len(), 4, "{warnings:?}");
+        assert!(warnings[3].contains("udp-tls: its upstream speaks TLS"));
         assert!(warnings[0].contains("plain-sni: sni matches TLS connections only"));
-        assert!(warnings[1].contains("server_port 5432 is not in --stream-ports"));
+        assert!(
+            warnings[1].contains("server_port 5432 is not in --stream-ports or --stream-udp-ports")
+        );
         assert!(warnings[2].contains("tls-pass: tls_passthrough needs port 9110"));
         assert_eq!(modes.mode(9100), Mode::Plain);
         assert_eq!(modes.mode(9110), Mode::Tls);

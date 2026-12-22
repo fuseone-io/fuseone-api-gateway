@@ -3153,8 +3153,8 @@ def grpc_web_crosscheck(args):
 
 
 def stream_setup(base):
-    """Stream routes on 9100-9107 (published as 191xx by APISIX, 291xx by
-    fuseone-gw) over tcpecho."""
+    """Stream routes on 9100-9113 (published as 191xx by APISIX, 291xx by
+    fuseone-gw) over tcpecho; 9111-9113 are UDP."""
     def up(*nodes):
         return {"type": "roundrobin", "nodes": [
             {"host": h, "port": p, "weight": 1} for h, p in nodes]}
@@ -3188,6 +3188,12 @@ def stream_setup(base):
         "st-mixed-pass": {"server_port": 9110, "snis": ["pass.test"], "tls_passthrough": True,
                           "upstream": up(("grpc", 9001))},
         "st-mixed-term": {"server_port": 9110, "sni": "*.test", "upstream": up(("tcpecho", 9001))},
+        # UDP: datagrams to tcpecho's 9000/udp
+        "st-udp": {"server_port": 9111, "upstream": {**echo, "scheme": "udp"}},
+        "st-udp-deny": {"server_port": 9112, "upstream": {**echo, "scheme": "udp"},
+                        "plugins": {"ip-restriction": {"blacklist": ["0.0.0.0/0"]}}},
+        # no scheme: the listener's protocol
+        "st-udp-plain": {"server_port": 9113, "upstream": echo},
     }.items():
         admin(base, f"stream_routes/{rid}", route)
 
@@ -3256,6 +3262,8 @@ def stream_case(port, name):
             out.append(s.makefile("rb").readline().decode().rstrip("\n"))
         s.close()
         return out
+    if name.startswith("udp"):
+        return udp_case(port, name)
     if name == "retry":
         return [call(str(i)) for i in range(4)]
     if name == "keepalive":
@@ -3264,6 +3272,49 @@ def stream_case(port, name):
         c.close()
         return out
     return call(name)
+
+
+def udp_case(port, name):
+    """What a client sees of UDP case `name`: the answers, the ports the
+    upstream saw reduced to whether they are the same."""
+    import socket
+
+    def client():
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("127.0.0.1", port))
+        s.settimeout(1)
+        return s
+
+    def recv(s):
+        try:
+            return s.recv(65536).decode()
+        except TimeoutError:
+            return "silent"
+        except ConnectionRefusedError:
+            return "refused"
+
+    def call(s, msg):
+        s.send(msg.encode())
+        return recv(s)
+
+    def body(a):
+        tag, _, rest = a.partition(":")
+        return f"{tag}:{rest.partition(':')[2]}" if rest else a
+
+    def source(a):
+        return a.split(":")[1] if a.count(":") >= 2 else None
+
+    _, *msg = name.split(" ", 1)
+    msg = msg[0] if msg else ""
+    if msg == "session":
+        a, b = client(), client()
+        one, two, other = call(a, "1"), call(a, "2"), call(b, "3")
+        return [body(one), body(two), body(other),
+                source(one) == source(two), source(one) != source(other)]
+    if msg == "twice":
+        s = client()
+        return [body(call(s, "2x")), body(recv(s))]
+    return body(call(client(), msg))
 
 
 STREAM_CASES = [
@@ -3285,11 +3336,17 @@ STREAM_CASES = [
     ("mixed port, passthrough route", 10, "tls pass.test"),
     ("mixed port, terminating route", 10, "tls bench.test hi"),
     ("mixed port, no route", 10, "tls zzz.example hi"),
+    ("udp datagram", 11, "udp hello"),
+    ("udp session per client", 11, "udp session"),
+    ("udp many answers", 11, "udp twice"),
+    ("udp ip-restriction", 12, "udp denied"),
+    ("udp upstream without scheme", 13, "udp plain"),
 ]
 
 
 def stream_crosscheck(args):
-    """TCP connections through both gateways' stream proxies."""
+    """TCP connections and UDP datagrams through both gateways' stream
+    proxies."""
     results = []
     for name, n, case in STREAM_CASES:
         a, g = stream_case(19100 + n, case), stream_case(29100 + n, case)

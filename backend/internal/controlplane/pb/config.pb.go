@@ -36,9 +36,9 @@ type WatchRequest struct {
 	// fuseone-gw version and host, shown in the console.
 	Version  string `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
 	Hostname string `protobuf:"bytes,3,opt,name=hostname,proto3" json:"hostname,omitempty"`
-	// The ports the data plane may open for stream routes (its
-	// --stream-ports, e.g. "9100-9199,5432"; empty: none). The console warns
-	// of stream routes on other ports.
+	// The ports the data plane may open for stream routes, TCP or UDP (its
+	// --stream-ports and --stream-udp-ports together, e.g. "9100-9199,5432";
+	// empty: none). The console warns of stream routes on other ports.
 	StreamPorts   string `protobuf:"bytes,4,opt,name=stream_ports,json=streamPorts,proto3" json:"stream_ports,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache

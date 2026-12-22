@@ -70,8 +70,9 @@ impl Balancer {
         Self::build(up, owner, false)
     }
 
-    /// A balancer for a stream route: `tls` connects with TLS, `udp` is not
-    /// supported yet, any other scheme is plain TCP.
+    /// A balancer for a stream route: `tls` connects with TLS, any other
+    /// scheme plainly, over the protocol of the listener (TCP or UDP), as
+    /// nginx's `proxy_pass` in a stream server.
     pub fn stream(up: &Upstream, owner: &str) -> Result<Self, String> {
         Self::build(up, owner, true)
     }
@@ -98,7 +99,6 @@ impl Balancer {
             }
         }
         let (tls, grpc) = match up.scheme.as_deref().unwrap_or("http") {
-            "udp" if stream => return Err("udp upstreams are not supported yet".into()),
             "tls" if stream => (true, false),
             _ if stream => (false, false),
             s @ ("tcp" | "tls" | "udp") => {
@@ -399,9 +399,8 @@ mod tests {
         // no scheme: plain TCP
         let plain = upstream(json!({"nodes": {"a:1": 1}}));
         assert!(!Balancer::stream(&plain, "test/stream-plain").unwrap().tls);
-        assert!(Balancer::stream(&up("udp"), "test/stream-udp")
-            .unwrap_err()
-            .contains("udp"));
+        // the listener's protocol is the upstream's: udp is plain, as tcp
+        assert!(!Balancer::stream(&up("udp"), "test/stream-udp").unwrap().tls);
     }
 
     #[test]

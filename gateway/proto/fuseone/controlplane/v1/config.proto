@@ -24,9 +24,9 @@ message WatchRequest {
   // fuseone-gw version and host, shown in the console.
   string version = 2;
   string hostname = 3;
-  // The ports the data plane may open for stream routes (its
-  // --stream-ports, e.g. "9100-9199,5432"; empty: none). The console warns
-  // of stream routes on other ports.
+  // The ports the data plane may open for stream routes, TCP or UDP (its
+  // --stream-ports and --stream-udp-ports together, e.g. "9100-9199,5432";
+  // empty: none). The console warns of stream routes on other ports.
   string stream_ports = 4;
 }
 

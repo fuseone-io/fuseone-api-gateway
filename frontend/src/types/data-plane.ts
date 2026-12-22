@@ -13,8 +13,9 @@ export interface DataPlane {
   last_addr: string
   version: string
   hostname: string
-  /** The ports it may open for stream routes (its --stream-ports, e.g.
-   * "9100-9199,5432"); empty when it opens none. */
+  /** The ports it may open for stream routes, TCP or UDP (its
+   * --stream-ports and --stream-udp-ports, e.g. "9100-9199,5432"); empty
+   * when it opens none. */
   stream_ports: string
 }
 
