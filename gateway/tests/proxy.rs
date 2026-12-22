@@ -2650,3 +2650,61 @@ fn grpc_web_calls_reach_grpc_services_and_stream_back() {
         "grpc-message,grpc-status"
     );
 }
+
+#[test]
+fn grpc_routes_are_mirrored_over_http2() {
+    use base64::Engine;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (up, _) = start_grpc_echo_upstream(&rt);
+    let (shadow, copies) = start_grpc_echo_upstream(&rt);
+    let upstream = json!({"scheme": "grpc", "nodes": {format!("127.0.0.1:{up}"): 1}});
+    let mirror = json!({"host": format!("grpc://127.0.0.1:{shadow}")});
+    let http = start_echo_upstream();
+    let gw = start_gateway(json!({"routes": [
+        {"id": "web", "uri": "/web/*", "upstream": upstream,
+         "plugins": {"grpc-web": {}, "proxy-mirror": mirror}},
+        {"id": "http-to-grpc", "uri": "/plain", "plugins": {"proxy-mirror": mirror},
+         "upstream": {"nodes": {format!("127.0.0.1:{http}"): 1}}},
+        {"id": "grpc-to-http", "uri": "/http-mirror/*", "upstream": upstream,
+         "plugins": {"grpc-web": {}, "proxy-mirror": {"host": format!("http://127.0.0.1:{http}")}}}
+    ]}));
+    let c = client();
+    let frame = [&[0u8, 0, 0, 0, 3][..], b"\x0a\x01x"].concat();
+    let text = base64::engine::general_purpose::STANDARD.encode(&frame);
+    let r = c
+        .post(format!("{}/web/t.Echo/Say?q=1", gw.base))
+        .header("content-type", "application/grpc-web-text")
+        .body(text.clone())
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    // the copy is the gRPC call: its path and its decoded body
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while copies.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(
+        copies.lock().unwrap().clone(),
+        vec![("/t.Echo/Say".to_string(), frame.clone())]
+    );
+
+    // a gRPC host cannot mirror an HTTP route (nor an HTTP host a gRPC
+    // route, as nginx's proxy_pass and grpc_pass): the request is served,
+    // no copy is sent
+    assert_eq!(
+        c.get(format!("{}/plain", gw.base)).send().unwrap().status(),
+        200
+    );
+    let r = c
+        .post(format!("{}/http-mirror/t.Echo/Say", gw.base))
+        .header("content-type", "application/grpc-web-text")
+        .body(text)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(copies.lock().unwrap().len(), 1);
+}

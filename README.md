@@ -79,7 +79,7 @@ What works today:
 - Secret references (`$env://`, `$secret://` with Vault, AWS Secrets Manager and GCP Secret Manager), the managers set up in the console.
 - gRPC: proxying over HTTP/2 with or without TLS, gRPC-Web for browsers (server streams included), and JSON transcoding with protos managed in the console.
 - TLS with SNI certificates and post-quantum key exchange (X25519MLKEM768); client connection limits (header timeout, keep-alive limits).
-- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 1356 out of 1356 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
+- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 1361 out of 1361 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
 
 What is missing:
 

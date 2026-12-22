@@ -158,6 +158,14 @@ services:
   grpc:
     image: moul/grpcbin
 
+  # proxy-mirror's gRPC copies: records them (h2c 9500), lists them (9501)
+  grpcsink:
+    image: python:3.13-alpine
+    command: ["sh", "-c", "pip install -q h2==4.3.0 && exec python3 -u /grpcsink.py"]
+    ports: ["127.0.0.1:19501:9501"]
+    volumes:
+      - ./grpcsink.py:/grpcsink.py:ro
+
   apisix:
     image: apache/apisix:3.21.0-debian
     cpuset: "${APISIX_CPUS:-0,6}"

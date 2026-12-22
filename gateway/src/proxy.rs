@@ -847,7 +847,7 @@ impl ProxyHttp for Gateway {
 
     async fn upstream_request_filter(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         up: &mut RequestHeader,
         ctx: &mut Ctx,
     ) -> Result<()> {
@@ -947,9 +947,45 @@ impl ProxyHttp for Gateway {
         if !ctx.plugin.responders.is_empty() {
             ctx.upstream_headers = Some(up.headers.clone());
         }
+        let grpc_copy = ctx.mirror.is_some() && ctx.balancer.as_ref().is_some_and(|b| b.grpc);
+        // a gRPC call is copied to the same path and query (APISIX's
+        // $upstream_mirror_grpc_path, with nginx's rewrite keeping the
+        // arguments), with the request's headers: not the content-type and
+        // TE the gateway sets for the gRPC upstream, unless the request
+        // (as the plugins left it) had them
+        let (grpc, copy_headers) = if grpc_copy {
+            let mut h = up.headers.clone();
+            let client = &session.req_header().headers;
+            let p = &ctx.plugin;
+            let set = |name: &str| {
+                p.set_headers
+                    .iter()
+                    .chain(&p.add_headers)
+                    .any(|(k, _)| k.eq_ignore_ascii_case(name))
+            };
+            let removed = |name: &str| {
+                p.remove_headers
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(name))
+            };
+            if !set("content-type")
+                && (removed("content-type") || !client.contains_key("content-type"))
+            {
+                h.remove("content-type");
+            }
+            if client.get("te").and_then(|v| v.to_str().ok()) != Some("trailers") {
+                h.remove("te");
+            }
+            let path = up.uri.path_and_query().map_or("/", |pq| pq.as_str());
+            (Some(path.to_string()), Some(h))
+        } else {
+            (None, None)
+        };
         if let Some(m) = ctx.mirror.as_mut() {
-            m.set_request(&up.method, &up.headers);
-            if m.ready() {
+            let headers = copy_headers.as_ref().unwrap_or(&up.headers);
+            if !m.set_request(&up.method, headers, grpc.as_deref()) {
+                ctx.mirror = None;
+            } else if m.ready() {
                 ctx.mirror.take().expect("checked").send();
             }
         }
