@@ -246,6 +246,7 @@ fn note_response_encoding(p: &mut PluginCtx, resp: &ResponseHeader) {
 /// Keeps a copy of response body bytes for the loggers, up to what they
 /// asked for.
 fn capture_response_body(p: &mut PluginCtx, chunk: &[u8]) {
+    crate::plugins::ai::cache::capture(p, chunk);
     if p.capture_response_body == 0 {
         return;
     }

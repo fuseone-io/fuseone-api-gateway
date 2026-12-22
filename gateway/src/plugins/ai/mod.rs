@@ -9,6 +9,7 @@
 //! picked, token usage) is kept in [`AiCtx`] for ai-rate-limiting, the
 //! `llm_*` variables and the metrics.
 
+pub mod cache;
 pub mod convert;
 pub mod cost_expr;
 pub mod eventstream;
@@ -18,6 +19,7 @@ pub mod moderation;
 pub mod prompt;
 pub mod provider;
 pub mod proxy;
+pub mod rag;
 pub mod rate_limiting;
 pub mod rewrite;
 pub mod semantic;
@@ -401,6 +403,11 @@ pub struct AiCtx {
     pub aborted: bool,
     /// `llm_content_risk_level`, set by the moderation plugins.
     pub risk_level: Option<String>,
+    /// The instance picked, and switched to on a fallback
+    /// (`picked_ai_instance`).
+    pub picked: Option<std::sync::Arc<provider::Instance>>,
+    /// What ai-cache did with the request.
+    pub cache: Option<Box<cache::State>>,
 }
 
 /// The `llm_*` (and `request_type`, `request_llm_model`) variables.

@@ -267,7 +267,7 @@ fn transport_failure(e: &reqwest::Error) -> Failure {
 /// One call to one instance.
 async fn attempt(
     call: &Call,
-    inst: &Instance,
+    inst: &Arc<Instance>,
     request: &Request,
     fallback_statuses: &[u16],
     req: &RequestInfo<'_>,
@@ -276,6 +276,7 @@ async fn attempt(
     {
         let a = ai(ctx);
         a.instance = inst.name.clone();
+        a.picked = Some(inst.clone());
         if let Some(model) = inst.model(&request.body) {
             a.model = model;
         }
@@ -815,6 +816,7 @@ impl Plugin for AiProxy {
             Err(reply) => return Outcome::Reply(reply),
         };
         ai(ctx).instance = self.inst.name.clone();
+        ai(ctx).picked = Some(self.inst.clone());
         ctx.origin = Some(Arc::new(Flight {
             call: self.call.clone(),
             request,
@@ -1271,6 +1273,7 @@ impl Plugin for AiProxyMulti {
                 },
             };
             ai(ctx).instance = self.multi.instances[picked].name.clone();
+            ai(ctx).picked = Some(self.multi.instances[picked].clone());
             ctx.origin = Some(Arc::new(Flight {
                 call: self.call.clone(),
                 request,

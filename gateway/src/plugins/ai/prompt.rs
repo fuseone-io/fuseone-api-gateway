@@ -283,9 +283,9 @@ impl Plugin for PromptGuard {
 }
 
 #[derive(Deserialize, Clone)]
-struct Prompt {
-    role: String,
-    content: String,
+pub(crate) struct Prompt {
+    pub role: String,
+    pub content: String,
 }
 
 #[derive(Deserialize)]
@@ -342,7 +342,12 @@ fn chat_message(p: &Prompt) -> Value {
 
 /// Adds the prompts to a body, as each protocol's `prepend_messages` and
 /// `append_messages` do.
-fn decorate(body: &mut Value, protocol: Option<Protocol>, prepend: &[Prompt], append: &[Prompt]) {
+pub(crate) fn decorate(
+    body: &mut Value,
+    protocol: Option<Protocol>,
+    prepend: &[Prompt],
+    append: &[Prompt],
+) {
     let Value::Object(b) = body else { return };
     let texts = |ps: &[Prompt]| {
         ps.iter()

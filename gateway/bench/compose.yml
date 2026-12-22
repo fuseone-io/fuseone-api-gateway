@@ -133,6 +133,10 @@ services:
         printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel monitor mymaster redis 6379 1\nsentinel auth-pass mymaster redis-pw\n'
         > /tmp/sentinel.conf && exec redis-server /tmp/sentinel.conf --sentinel
 
+  # ai-cache: Redis 8 has the vector search (FT.CREATE, FT.SEARCH) built in
+  redis-search:
+    image: redis:8-alpine
+
   # the AI gateway's provider: OpenAI, Azure OpenAI and Anthropic APIs,
   # answering with an echo of what each gateway sent (see fakellm.py)
   llm:

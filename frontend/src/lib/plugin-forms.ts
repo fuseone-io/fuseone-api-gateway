@@ -2116,6 +2116,56 @@ const AI_RATE_LIMITING: PluginFormDef = {
   ],
 }
 
+const AI_CACHE: PluginFormDef = {
+  pluginName: "ai-cache",
+  groups: [
+    {
+      title: "Redis",
+      description: "Answers are kept in Redis. The semantic layer needs Redis 8 or Redis Stack (vector search).",
+      fields: [
+        { key: "redis_host", label: "Host", type: "string", required: true, placeholder: "redis" },
+        { key: "redis_port", label: "Port", type: "integer", defaultValue: 6379, min: 1, max: 65535 },
+        { key: "redis_username", label: "Username", type: "string" },
+        { key: "redis_password", label: "Password", type: "password" },
+        { key: "redis_database", label: "Database", type: "integer", defaultValue: 0, min: 0 },
+        { key: "redis_timeout", label: "Timeout", type: "integer", defaultValue: 1000, min: 1, suffix: "ms" },
+        { key: "redis_ssl", label: "TLS", type: "boolean", defaultValue: false },
+      ],
+    },
+    {
+      title: "Exact Cache",
+      description: "The same request (prompt, parameters and model) gets the stored answer. Turn on the semantic layer by setting layers to [\"exact\", \"semantic\"] in the JSON tab.",
+      fields: [
+        { key: "exact.ttl", label: "Keep For", type: "integer", defaultValue: 3600, min: 1, suffix: "s" },
+        { key: "max_cache_body_size", label: "Largest Answer Kept", type: "integer", defaultValue: 1048576, min: 0, suffix: "bytes" },
+        { key: "cache_headers", label: "Cache Headers", type: "boolean", defaultValue: true, description: "X-AI-Cache-Status, X-AI-Cache-Age and X-AI-Cache-Similarity on answers" },
+        { key: "cache_key.share_across_routes", label: "Share Across Routes", type: "boolean", defaultValue: false },
+        { key: "cache_key.include_consumer", label: "Per Consumer", type: "boolean", defaultValue: false, description: "Each consumer gets only answers to its own requests" },
+        { key: "fail_mode", label: "Without an AI Proxy", type: "enum", defaultValue: "skip", options: [
+          { value: "skip", label: "Let it through" },
+          { value: "warn", label: "Let it through and log" },
+          { value: "error", label: "Refuse it" },
+        ]},
+      ],
+    },
+    {
+      title: "Semantic Cache",
+      description: "Answers a prompt with the answer to a similar one, by OpenAI embeddings. Active only when layers includes \"semantic\".",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "semantic.similarity_threshold", label: "Similarity Threshold", type: "number", defaultValue: 0.95, min: 0, max: 1, step: 0.01 },
+        { key: "semantic.ttl", label: "Keep For", type: "integer", defaultValue: 86400, min: 1, suffix: "s" },
+        { key: "semantic.match.message_countback", label: "Messages Compared", type: "integer", defaultValue: 1, min: 1, description: "The last user messages whose meaning is compared" },
+        { key: "semantic.embedding.openai.model", label: "Embeddings Model", type: "string", placeholder: "text-embedding-3-small" },
+        { key: "semantic.embedding.openai.api_key", label: "OpenAI API Key", type: "password" },
+        { key: "semantic.embedding.openai.endpoint", label: "Embeddings Endpoint", type: "string", placeholder: "https://api.openai.com/v1/embeddings" },
+        { key: "semantic.vector_search.redis.index", label: "Index Name", type: "string", defaultValue: "ai-cache" },
+      ],
+    },
+  ],
+}
+
 const AI_RAG: PluginFormDef = {
   pluginName: "ai-rag",
   groups: [
@@ -2487,6 +2537,7 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "ai-request-rewrite": AI_REQUEST_REWRITE,
   "ai-rate-limiting": AI_RATE_LIMITING,
   "ai-rag": AI_RAG,
+  "ai-cache": AI_CACHE,
   "ai-aws-content-moderation": AI_AWS_CONTENT_MODERATION,
   "ai-aliyun-content-moderation": AI_ALIYUN_CONTENT_MODERATION,
   "ai-lakera-guard": AI_LAKERA_GUARD,

@@ -3130,48 +3130,90 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "ai-rag": {
     overview:
-      "AI RAG (Retrieval-Augmented Generation) enriches LLM prompts with relevant context from a vector database before sending them to the model. It generates embeddings from the user's query, searches a vector index for similar documents, and injects the retrieved context into the system prompt. This dramatically improves LLM response accuracy for domain-specific questions.",
+      "AI RAG (Retrieval-Augmented Generation) adds relevant documents to a prompt before the model sees it. The client sends an ai_rag object with its request: the gateway turns ai_rag.embeddings.input into a vector with Azure OpenAI, searches Azure AI Search with that vector over the ai_rag.vector_search.fields field, and adds what the search returns to the conversation as a user message. The ai_rag object is removed before the request reaches the model.",
     useCases: [
       "Build a knowledge base chatbot that answers questions from your documentation",
       "Enhance customer support AI with product-specific information from your database",
       "Create an internal assistant that can reference company policies and procedures",
-      "Improve code generation by providing relevant code examples from your codebase",
     ],
     bestPractices: [
-      "Use a dedicated embeddings model (e.g., text-embedding-3-small) — it's cheaper and faster than using a chat model for embeddings",
+      "Configure the index's own result size and fields in Azure AI Search: the gateway adds its whole answer to the prompt",
       "Index your documents in chunks of 512-1024 tokens for optimal retrieval granularity",
-      "Set a reasonable top_k (3-5 results) to provide enough context without overwhelming the model's context window",
       "Test retrieval quality separately from generation quality to identify which component needs improvement",
     ],
     cautions: [
-      "Currently supports Azure OpenAI for embeddings and Azure AI Search for vector search — other providers planned",
+      "Supports Azure OpenAI for embeddings and Azure AI Search for vector search",
+      "Clients must send the ai_rag object; requests without it are refused with 400",
       "RAG adds latency for embedding generation and vector search (typically 200-500ms)",
-      "Retrieved context consumes tokens from the model's context window — very long documents may hit limits",
-      "Embedding quality depends on the model used — ensure your embedding model matches your use case language",
+      "The search answer is added as JSON text and consumes tokens from the model's context window",
     ],
     examples: [
       {
         title: "Azure RAG Pipeline",
-        description: "Connect to Azure OpenAI embeddings and Azure AI Search",
+        description: "Azure OpenAI embeddings and Azure AI Search",
         config: {
-          embeddings: {
-            source: "azure_openai",
+          embeddings_provider: {
             azure_openai: {
-              endpoint: "https://my-oai.openai.azure.com",
+              endpoint: "https://my-oai.openai.azure.com/openai/deployments/text-embedding-3-small/embeddings?api-version=2024-02-01",
               api_key: "...",
             },
           },
-          vector_search: {
-            source: "azure_ai_search",
+          vector_search_provider: {
             azure_ai_search: {
-              endpoint: "https://my-search.search.windows.net",
+              endpoint: "https://my-search.search.windows.net/indexes/docs/docs/search?api-version=2024-07-01",
               api_key: "...",
             },
           },
         },
       },
     ],
-    relatedPlugins: ["ai-proxy", "ai-prompt-guard"],
+    relatedPlugins: ["ai-proxy", "ai-cache", "ai-prompt-guard"],
+  },
+
+  "ai-cache": {
+    overview:
+      "AI Cache answers repeated prompts from Redis without calling the model. The exact layer matches requests with the same prompt, parameters and model. The semantic layer (optional) matches prompts with the same meaning, by comparing OpenAI embeddings in Redis's vector search, and answers them with the stored answer when the similarity is above the threshold. Plain and streamed answers are both stored; X-AI-Cache-Status tells HIT, MISS or BYPASS.",
+    useCases: [
+      "Cut cost and latency for FAQ-style assistants where many users ask the same questions",
+      "Serve repeated agent or batch prompts without paying for them again",
+      "Answer reworded questions from cache with the semantic layer",
+    ],
+    bestPractices: [
+      "Start with the exact layer; add the semantic layer once you have seen hit rates",
+      "Keep the similarity threshold high (0.95) for factual answers; a wrong hit returns another question's answer",
+      "Turn on Per Consumer when answers depend on who asks",
+      "Let clients skip the cache with bypass_on (for example a no-cache header)",
+    ],
+    cautions: [
+      "The semantic layer needs Redis 8 or Redis Stack (vector search)",
+      "Only OpenAI chat requests are matched by meaning; other protocols use the exact layer",
+      "Answers with personal data are shared with everyone in the cache scope",
+      "Bedrock streams are never stored",
+    ],
+    examples: [
+      {
+        title: "Exact Cache",
+        description: "Keep answers for an hour",
+        config: {
+          redis_host: "redis",
+          exact: { ttl: 3600 },
+        },
+      },
+      {
+        title: "Exact and Semantic",
+        description: "Also answer similar prompts",
+        config: {
+          redis_host: "redis",
+          layers: ["exact", "semantic"],
+          semantic: {
+            similarity_threshold: 0.95,
+            embedding: { openai: { model: "text-embedding-3-small", api_key: "sk-..." } },
+            vector_search: { redis: { index: "ai-cache" } },
+          },
+        },
+      },
+    ],
+    relatedPlugins: ["ai-proxy", "ai-rate-limiting", "ai-rag"],
   },
 
   "ai-aws-content-moderation": {
