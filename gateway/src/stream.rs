@@ -1146,6 +1146,33 @@ impl Admitted {
         status: u16,
         t: Totals,
     ) {
+        if crate::logstore::enabled() {
+            let headers = http::HeaderMap::new();
+            let ip = peer.ip().to_canonical().to_string();
+            let req = request(&self.route_id, self.service_id.as_deref(), &headers, &ip);
+            let sni = crate::vars::get("ssl_server_name", &req, &self.ctx).map(|v| v.into_owned());
+            let time_ns = crate::logstore::Record::nanos(start.wall);
+            crate::logstore::record(crate::logstore::Record {
+                time_ns,
+                id: crate::logstore::Record::new_id(time_ns),
+                kind: "stream".into(),
+                route_id: Some(self.route_id.clone()),
+                service_id: self.service_id.clone(),
+                host: sni,
+                status,
+                client_ip: ip,
+                protocol: match proto {
+                    Proto::Tcp => "TCP",
+                    Proto::Udp => "UDP",
+                }
+                .into(),
+                upstream_addr: t.upstream_addr.clone(),
+                latency_ms: start.at.elapsed().as_secs_f64() * 1000.0,
+                request_bytes: t.bytes_received,
+                response_bytes: t.bytes_sent,
+                ..Default::default()
+            });
+        }
         if self.loggers.is_empty() {
             return;
         }

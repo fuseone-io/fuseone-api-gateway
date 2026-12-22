@@ -2,8 +2,8 @@
 //! metrics listener.
 
 use prometheus::{
-    register_histogram_vec, register_int_counter_vec, register_int_gauge, HistogramVec,
-    IntCounterVec, IntGauge,
+    register_histogram_vec, register_int_counter, register_int_counter_vec, register_int_gauge,
+    HistogramVec, IntCounter, IntCounterVec, IntGauge,
 };
 use std::sync::OnceLock;
 
@@ -20,6 +20,10 @@ pub struct Metrics {
     pub stream_connections: IntCounterVec,
     pub stream_active: IntGauge,
     pub stream_ports: IntGauge,
+    pub logstore_records: IntCounterVec,
+    pub logstore_uploads: IntCounterVec,
+    pub logstore_upload_bytes: IntCounter,
+    pub logstore_pending: IntGauge,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -96,6 +100,30 @@ pub fn metrics() -> &'static Metrics {
         stream_ports: register_int_gauge!(
             "fuseone_gw_stream_route_ports",
             "Ports opened for stream routes (not counting --stream-listen)"
+        )
+        .unwrap(),
+        logstore_records: register_int_counter_vec!(
+            "fuseone_gw_logstore_records_total",
+            "Access log records given to the log store, by result (accepted, \
+             dropped: the queue or the pending cap was full, error: the write-ahead \
+             log failed)",
+            &["result"]
+        )
+        .unwrap(),
+        logstore_uploads: register_int_counter_vec!(
+            "fuseone_gw_logstore_uploads_total",
+            "Flushes of the log store to its bucket, by result (ok, error)",
+            &["result"]
+        )
+        .unwrap(),
+        logstore_upload_bytes: register_int_counter!(
+            "fuseone_gw_logstore_upload_bytes_total",
+            "Bytes of Parquet uploaded by the log store"
+        )
+        .unwrap(),
+        logstore_pending: register_int_gauge!(
+            "fuseone_gw_logstore_pending_records",
+            "Access log records in the write-ahead log, waiting for upload"
         )
         .unwrap(),
     })

@@ -53,6 +53,17 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # grpc-transcode: .proto files compiled at run time, messages by reflection.
 protox = "0.10"
 prost-reflect = "0.16"
+# Log store: Parquet files in a bucket (S3 and compatibles, GCS, Azure, a
+# directory), a local write-ahead log adapted from fusescope-engine's fs-wal.
+arrow-array = "60"
+arrow-schema = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
+object_store = { version = "0.13", default-features = false, features = ["fs", "aws", "gcp", "azure", "tls-webpki-roots"] }
+crc32c = "0.6"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+url = "2"
+futures = "0.3"
 
 [features]
 # mimalloc measured fastest in bench/ (see bench/README.md). Build with

@@ -3382,3 +3382,237 @@ fn syslog_sends_http_entries() {
     assert_eq!(e["request"]["uri"], "/get?x=1");
     assert_eq!(e["response"]["status"], 200);
 }
+
+/// The records in the Parquet files under `dir`, oldest first.
+fn log_store_records(dir: &Path) -> Vec<fuseone_gw::logstore::Record> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if p.extension().is_some_and(|x| x == "parquet") {
+                out.push(p);
+            }
+        }
+    }
+    let mut files = vec![];
+    walk(dir, &mut files);
+    let mut all: Vec<_> = files
+        .iter()
+        .flat_map(|f| {
+            fuseone_gw::logstore::parquet::decode(std::fs::read(f).unwrap().into()).unwrap()
+        })
+        .collect();
+    all.sort_by_key(|r| (r.time_ns, r.id));
+    // Leave out start_gateway's probes.
+    all.retain(|r| r.route_id.is_some() || r.status != 404);
+    all
+}
+
+#[test]
+fn the_log_store_keeps_requests_in_parquet_files() {
+    let upstream = start_echo_upstream();
+    let store = tempfile::tempdir().unwrap();
+    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
+    let gw = start_gateway_with(
+        base_config(upstream),
+        &[
+            "--log-store",
+            bucket.to_str().unwrap(),
+            "--log-store-wal-dir",
+            wal.to_str().unwrap(),
+            "--log-store-environment",
+            "prod",
+            "--log-store-flush-secs",
+            "1",
+        ],
+    );
+    let c = client();
+    let r = c
+        .get(format!("{}/get?x=1", gw.base))
+        .header("host", "api.test")
+        .header("user-agent", "probe/1")
+        .header(
+            "traceparent",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+        )
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = c
+        .get(format!("{}/secure/x", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        c.get(format!("{}/secure/x", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    eventually("the requests uploaded", || {
+        log_store_records(&bucket).len() == 3
+    });
+    let recs = log_store_records(&bucket);
+    let get = &recs[0];
+    assert_eq!(get.kind, "http");
+    assert_eq!(get.route_id.as_deref(), Some("open"));
+    assert_eq!(get.method.as_deref(), Some("GET"));
+    assert_eq!(get.host.as_deref(), Some("api.test"));
+    assert_eq!(get.uri.as_deref(), Some("/get?x=1"));
+    assert_eq!(get.status, 200);
+    assert_eq!(get.upstream_status, Some(200));
+    assert_eq!(get.upstream_addr, Some(format!("127.0.0.1:{upstream}")));
+    assert_eq!(get.client_ip, "127.0.0.1");
+    assert_eq!(get.user_agent.as_deref(), Some("probe/1"));
+    assert_eq!(
+        get.trace_id.as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert!(get.response_bytes > 0 && get.request_bytes > 0);
+    assert_eq!(recs[1].consumer.as_deref(), Some("alice"));
+    assert_eq!(recs[2].status, 401);
+    assert_eq!(recs[2].consumer, None);
+    // Filed by environment and hour.
+    let path = walkdir_first(&bucket);
+    assert!(path.starts_with(bucket.join("logs/prod")), "{path:?}");
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    assert!(
+        metrics.contains("fuseone_gw_logstore_records_total{result=\"accepted\"}"),
+        "{metrics}"
+    );
+}
+
+fn walkdir_first(dir: &Path) -> PathBuf {
+    let mut p = dir.to_path_buf();
+    while p.is_dir() {
+        p = std::fs::read_dir(&p)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+    }
+    p
+}
+
+#[test]
+fn the_log_store_uploads_what_is_pending_on_shutdown() {
+    let upstream = start_echo_upstream();
+    let store = tempfile::tempdir().unwrap();
+    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
+    let gw = start_gateway_with(
+        base_config(upstream),
+        &[
+            "--log-store",
+            &format!("file://{}", bucket.display()),
+            "--log-store-wal-dir",
+            wal.to_str().unwrap(),
+            "--log-store-flush-secs",
+            "3600",
+        ],
+    );
+    let c = client();
+    assert_eq!(
+        c.get(format!("{}/get", gw.base)).send().unwrap().status(),
+        200
+    );
+    thread::sleep(Duration::from_millis(500));
+    assert!(log_store_records(&bucket).is_empty());
+    // Pingora's graceful shutdown waits out its grace period before the
+    // process exits; the upload happens when it starts.
+    unsafe { libc::kill(gw.child.id() as i32, libc::SIGTERM) };
+    eventually("the pending record uploaded", || {
+        log_store_records(&bucket).len() == 1
+    });
+    drop(gw);
+}
+
+#[test]
+fn the_log_store_uploads_after_a_crash_what_its_log_kept() {
+    let upstream = start_echo_upstream();
+    let store = tempfile::tempdir().unwrap();
+    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
+    let args = [
+        "--log-store".to_string(),
+        bucket.to_str().unwrap().to_string(),
+        "--log-store-wal-dir".to_string(),
+        wal.to_str().unwrap().to_string(),
+        "--log-store-flush-secs".to_string(),
+        "1".to_string(),
+    ];
+    let slow: Vec<&str> = args[..5]
+        .iter()
+        .map(String::as_str)
+        .chain(["3600"])
+        .collect();
+    let mut gw = start_gateway_with(base_config(upstream), &slow);
+    let c = client();
+    for _ in 0..2 {
+        assert_eq!(
+            c.get(format!("{}/get", gw.base)).send().unwrap().status(),
+            200
+        );
+    }
+    thread::sleep(Duration::from_millis(500));
+    gw.child.kill().unwrap(); // SIGKILL: no shutdown flush
+    gw.child.wait().unwrap();
+    assert!(log_store_records(&bucket).is_empty());
+
+    let fast: Vec<&str> = args.iter().map(String::as_str).collect();
+    let _gw = start_gateway_with(base_config(upstream), &fast);
+    eventually("the kept records uploaded", || {
+        log_store_records(&bucket).len() == 2
+    });
+}
+
+#[test]
+fn the_log_store_keeps_stream_connections() {
+    let a = start_tcp_echo("a");
+    let (p1, p2) = (free_port(), free_port());
+    let store = tempfile::tempdir().unwrap();
+    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
+    let up = json!({"nodes": {format!("127.0.0.1:{a}"): 1}});
+    let _gw = start_gateway_with(
+        json!({"stream_routes": [
+            {"id": "s1", "server_port": p1, "upstream": up},
+            {"id": "deny", "server_port": p2, "upstream": up,
+             "plugins": {"ip-restriction": {"blacklist": ["127.0.0.0/8"]}}}
+        ]}),
+        &[
+            "--stream-ports",
+            &format!("{p1},{p2}"),
+            "--stream-bind",
+            "127.0.0.1",
+            "--log-store",
+            bucket.to_str().unwrap(),
+            "--log-store-wal-dir",
+            wal.to_str().unwrap(),
+            "--log-store-flush-secs",
+            "1",
+        ],
+    );
+    eventually("port of s1 opens", || {
+        stream_call(p1, "hi").as_deref() == Ok("a:hi")
+    });
+    assert_eq!(stream_call(p2, "x"), Err("closed".into()));
+    eventually("the connections uploaded", || {
+        log_store_records(&bucket).len() == 2
+    });
+    let recs = log_store_records(&bucket);
+    let ok = recs
+        .iter()
+        .find(|r| r.route_id.as_deref() == Some("s1"))
+        .unwrap();
+    assert_eq!((ok.kind.as_str(), ok.status), ("stream", 200));
+    assert_eq!(ok.protocol, "TCP");
+    assert_eq!(ok.upstream_addr, Some(format!("127.0.0.1:{a}")));
+    assert_eq!((ok.request_bytes, ok.response_bytes), (3, 5));
+    let refused = recs
+        .iter()
+        .find(|r| r.route_id.as_deref() == Some("deny"))
+        .unwrap();
+    assert_eq!(refused.status, 1);
+}
