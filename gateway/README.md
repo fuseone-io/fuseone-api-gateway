@@ -197,7 +197,11 @@ Platform flows (below) add two steps: `pre` flows run right after global rules, 
 
 Rate-limit state (limit-count, limit-req, limit-conn) is keyed by the plugin's owner and
 configuration: it survives unrelated configuration changes, a service's limit is shared
-by all its routes, and expired windows and buckets are forgotten.
+by all its routes, and expired windows and buckets are forgotten. limit-count's Redis
+counters are named by the owner and a hash of the configuration (or by the group), the
+same on every gateway that serves it; they go through FuseOne's own Redis client
+(`src/redis.rs`: RESP2 with pooled connections, TLS, cluster slot routing with MOVED/ASK,
+and Sentinel discovery).
 
 ## Platform flows
 
@@ -249,7 +253,7 @@ APISIX Admin API source has none.
 | basic-auth | ✅ | hide_credentials, realm, anonymous_consumer |
 | jwt-auth | ✅ | header/query/cookie; HS*, RS*, PS*, ES256/384, EdDSA; claims_to_verify, grace period |
 | consumer-restriction | ✅ | consumer_name, consumer_group_id, route_id, service_id; allowed_by_methods |
-| limit-count | ✅ | local policy; keys remote_addr and consumer_name |
+| limit-count | ✅ | local, redis, redis-cluster and redis-sentinel policies; fixed and sliding windows; `var`, `var_combination` and `constant` keys, rules, counts from the request, groups; `sync_interval` accepted but every request is counted in Redis at once |
 | limit-req | ✅ | local policy; leaky bucket, delay or reject, `var` and `var_combination` keys |
 | limit-conn | ✅ | local policy; single form and rules, delay or reject, allow_degradation |
 | proxy-rewrite | ✅ | uri, regex_uri, host, method, headers |
@@ -298,7 +302,7 @@ APISIX Admin API source has none.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-546/546 identical (request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+590/590 identical (request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
@@ -416,9 +420,11 @@ error pages (502, 504) and run the response phases, as in APISIX.
   `apisix.trusted_addresses`). Behind a TLS-terminating load balancer, list it there or
   redirect `http_to_https` loops.
 - Not supported: route `filter_func`, cors `allow_origins_by_metadata`, mocking XML
-  schemas, Redis policies of the limit plugins (all fail closed with 503).
+  schemas, Redis policies of limit-req and limit-conn (all fail closed with 503).
+- limit-count accepts `sync_interval` but counts every request in Redis at once
+  (stricter than APISIX's delayed sync).
 - Not yet: the consumer `credentials` resource (the dashboard stores credentials on the
-  consumer), jwt-auth ES512, `store_in_ctx`, limit-count Redis policies.
+  consumer), jwt-auth ES512, `store_in_ctx`.
 - A client that closes its connection is logged at info (nginx: "client prematurely
   closed connection"). nginx's `mirror`, behind APISIX's proxy-mirror, does this to
   every mirrored request: it reads the response headers only.

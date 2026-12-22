@@ -10,7 +10,9 @@ import argparse, base64, gzip, hashlib, hmac, json, os, re, subprocess, sys, tem
 
 ADMIN_KEY = "bench-admin-key-0123456789abcdef"
 COMPARED_HEADERS = [
-    "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining", "content-type", "location",
+    "www-authenticate", "x-ratelimit-limit", "x-ratelimit-remaining",
+    "x-1-ratelimit-limit", "x-1-ratelimit-remaining", "x-burst-ratelimit-limit",
+    "x-burst-ratelimit-remaining", "content-type", "location",
     "vary", "access-control-allow-origin", "access-control-allow-methods",
     "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
     "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
@@ -265,6 +267,7 @@ def setup(base):
     routes.update(opa_routes(base))
     routes.update(block5_routes())
     routes.update(block6_routes(base))
+    routes.update(block7_routes())
     routes.update(graphql_routes())
     routes.update(threat_routes())
     routes.update(masking_routes())
@@ -1168,6 +1171,94 @@ def keycloak_cases():
     ]
 
 
+# limit-count counters outlive a run (fuseone-gw keeps them across
+# configuration changes, Redis for the window): keys and groups carry the run
+RUN = str(int(time.time()))
+
+
+def block7_routes():
+    """limit-count: keys by any variable, templates and constants, rules,
+    counts from the request, groups, sliding windows and the Redis policies
+    (redis, redis-cluster, redis-sentinel)."""
+    redis = {"policy": "redis", "redis_host": "redis", "redis_password": "redis-pw",
+             "redis_database": 1}
+    cluster = {"policy": "redis-cluster", "redis_cluster_nodes": ["redis-cluster:7000"],
+               "redis_cluster_name": "bench"}
+    sentinel = {"policy": "redis-sentinel", "redis_sentinels": [{"host": "redis-sentinel", "port": 26379}],
+                "redis_master_name": "mymaster", "redis_password": "redis-pw"}
+    user = {"count": 2, "time_window": 60, "rejected_code": 429, "key": "http_x_user"}
+    group = lambda name, extra: {"count": 1, "time_window": 60, "group": f"{name}-{RUN}",
+                                 "key_type": "var_combination", "key": "$http_host", **extra}
+    route = lambda path, conf: {"uri": f"/conf/b7/{path}", "plugins": {"limit-count": conf}}
+    return {
+        "b7-var": route("var", user),
+        "b7-comb": route("comb", {"count": 1, "time_window": 60, "key_type": "var_combination",
+                                  "key": "$http_x_user:$arg_plan"}),
+        "b7-const": route("const", {"count": 1, "time_window": 60, "key_type": "constant",
+                                    "key": f"all-{RUN}-$http_host", "rejected_msg": "too many"}),
+        "b7-rules": route("rules", {"rules": [
+            {"count": 3, "time_window": 60, "key": "$http_x_user"},
+            {"count": 1, "time_window": 60, "key": "$http_x_user:$http_x_burst",
+             "header_prefix": "burst"}]}),
+        "b7-dyn": route("dyn", {"count": "$http_x_quota", "time_window": 60, "key": "http_x_user"}),
+        "b7-dyn-degrade": route("dyn-degrade", {"count": "$http_x_quota", "time_window": 60,
+                                                "key": "http_x_user", "allow_degradation": True}),
+        "b7-group-a": route("group-a", group("b7g", {})),
+        "b7-group-b": route("group-b", group("b7g", {})),
+        "b7-sliding": route("sliding", {**user, "window_type": "sliding", "time_window": 3600}),
+        "b7-redis": route("redis", {**user, **redis}),
+        "b7-redis-sliding": route("redis-sliding", {**user, **redis, "window_type": "sliding",
+                                                    "time_window": 3600}),
+        "b7-redis-group-a": route("redis-group-a", group("b7rg", redis)),
+        "b7-redis-group-b": route("redis-group-b", group("b7rg", redis)),
+        "b7-redis-down": route("redis-down", {**user, **redis, "redis_host": "127.0.0.1",
+                                              "redis_port": 1}),
+        "b7-redis-down-degrade": route("redis-down-degrade", {**user, **redis, "redis_host": "127.0.0.1",
+                                                              "redis_port": 1, "allow_degradation": True}),
+        "b7-redis-wrong-password": route("redis-wrong-password", {**user, **redis,
+                                                                  "redis_password": "nope"}),
+        "b7-cluster": route("cluster", {**user, **cluster}),
+        "b7-sentinel": route("sentinel", {**user, **sentinel}),
+    }
+
+
+def block7_cases():
+    u = lambda name, **h: {"X-User": f"{name}-{RUN}", **h}
+    three = lambda label, path, h: [(f"{label} #{i}", "GET", path, h) for i in (1, 2, 3)]
+    return [
+        *three("lc var", "/conf/b7/var", u("ann")),
+        ("lc var other key", "GET", "/conf/b7/var", u("bob")),
+        ("lc comb gold", "GET", "/conf/b7/comb?plan=gold", u("ann")),
+        ("lc comb free", "GET", "/conf/b7/comb?plan=free", u("ann")),
+        ("lc comb gold again", "GET", "/conf/b7/comb?plan=gold", u("ann")),
+        ("lc const #1", "GET", "/conf/b7/const", {}),
+        ("lc const #2, rejected_msg", "GET", "/conf/b7/const", {}),
+        *three("lc rules", "/conf/b7/rules", u("ann", **{"X-Burst": "b"})),
+        ("lc rules one applies", "GET", "/conf/b7/rules", u("cid")),
+        ("lc rules none applies", "GET", "/conf/b7/rules", {}),
+        ("lc dyn #1", "GET", "/conf/b7/dyn", u("ann", **{"X-Quota": "1"})),
+        ("lc dyn #2", "GET", "/conf/b7/dyn", u("ann", **{"X-Quota": "1"})),
+        ("lc dyn raised", "GET", "/conf/b7/dyn", u("ann", **{"X-Quota": "5"})),
+        ("lc dyn not a number", "GET", "/conf/b7/dyn", u("bob", **{"X-Quota": "lots"})),
+        ("lc dyn fraction", "GET", "/conf/b7/dyn", u("bob", **{"X-Quota": "1.5"})),
+        ("lc dyn zero", "GET", "/conf/b7/dyn", u("bob", **{"X-Quota": "0"})),
+        ("lc dyn degraded", "GET", "/conf/b7/dyn-degrade", u("bob")),
+        ("lc group a", "GET", "/conf/b7/group-a", {}),
+        ("lc group b shares", "GET", "/conf/b7/group-b", {}),
+        *three("lc sliding", "/conf/b7/sliding", u("ann")),
+        *three("lc redis", "/conf/b7/redis", u("ann")),
+        ("lc redis other key", "GET", "/conf/b7/redis", u("bob")),
+        *three("lc redis sliding", "/conf/b7/redis-sliding", u("ann")),
+        ("lc redis group a", "GET", "/conf/b7/redis-group-a", {}),
+        ("lc redis group b shares", "GET", "/conf/b7/redis-group-b", {}),
+        ("lc redis down", "GET", "/conf/b7/redis-down", u("ann")),
+        ("lc redis down, degraded", "GET", "/conf/b7/redis-down-degrade", u("ann")),
+        ("lc redis wrong password", "GET", "/conf/b7/redis-wrong-password", u("ann")),
+        *three("lc redis-cluster", "/conf/b7/cluster", u("ann")),
+        *three("lc redis-sentinel", "/conf/b7/sentinel", u("ann")),
+    ]
+
+
 def block6_cases():
     basic = lambda s: {"Authorization": "Basic " + base64.b64encode(s.encode()).decode(),
                        "X-Consumer-Username": "spoof", "X-Credential-Identifier": "spoof"}
@@ -1818,7 +1909,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
 
 
 
@@ -2016,7 +2107,8 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/w2/"))
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/b7/",
+                                "/conf/w2/"))
         if path.startswith("/conf/b6/kc-login"):
             a, g = tokens_masked(a), tokens_masked(g)
         if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
