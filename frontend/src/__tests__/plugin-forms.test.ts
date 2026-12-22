@@ -111,3 +111,50 @@ describe("limit-count form", () => {
     expect(keys()).toEqual(expect.arrayContaining(["redis_username", "redis_ssl", "redis_ssl_verify"]))
   })
 })
+
+describe("AI gateway forms", () => {
+  const keys = (plugin: string) => fieldsOf(plugin).map((f) => f.key)
+
+  it("ai-proxy reaches any endpoint and caps what it reads and streams", () => {
+    expect(field("ai-proxy", "provider")?.options?.map((o) => o.value)).toEqual(expect.arrayContaining([
+      "openai", "openai-compatible", "deepseek", "openrouter", "aimlapi", "azure-openai", "anthropic",
+    ]))
+    // Azure and self-hosted models need it: shown for every provider
+    expect(field("ai-proxy", "override.endpoint")?.visibleWhen).toBeUndefined()
+    expect(keys("ai-proxy")).toEqual(expect.arrayContaining([
+      "auth.header.x-api-key", "override.llm_options.max_tokens", "max_req_body_size",
+      "max_stream_duration_ms", "max_response_bytes",
+    ]))
+  })
+
+  // a text field would save the instances as a string
+  it("ai-proxy-multi sets its instances in the JSON tab and tunes fallback", () => {
+    expect(keys("ai-proxy-multi")).not.toContain("instances")
+    const described = PLUGIN_FORM_REGISTRY["ai-proxy-multi"].groups.some((g) =>
+      g.description?.includes("instances"))
+    expect(described).toBe(true)
+    expect(keys("ai-proxy-multi")).toEqual(expect.arrayContaining([
+      "max_retries", "retry_on_failure_within_ms", "balancer.hash_on", "balancer.key",
+    ]))
+    expect(field("ai-proxy-multi", "balancer.key")?.visibleWhen).toEqual({ field: "balancer.algorithm", value: "chash" })
+  })
+
+  it("ai-rate-limiting charges by expression and counts in Redis", () => {
+    expect(field("ai-rate-limiting", "limit_strategy")?.options?.map((o) => o.value)).toContain("expression")
+    expect(field("ai-rate-limiting", "cost_expr")?.visibleWhen).toEqual({ field: "limit_strategy", value: "expression" })
+    // instances or rules (JSON tab) replace the route-wide limit
+    expect(field("ai-rate-limiting", "limit")?.required).toBeFalsy()
+    expect(field("ai-rate-limiting", "policy")?.options?.map((o) => o.value)).toEqual([
+      "local", "redis", "redis-cluster", "redis-sentinel",
+    ])
+    expect(keys("ai-rate-limiting")).toEqual(expect.arrayContaining(["redis_host", "allow_degradation"]))
+  })
+
+  it("prompt guard, decorator and template have forms", () => {
+    expect(field("ai-prompt-guard", "fail_mode")?.options?.map((o) => o.value)).toEqual(["skip", "warn", "error"])
+    expect(PLUGIN_FORM_REGISTRY["ai-prompt-decorator"]).toBeDefined()
+    expect(PLUGIN_FORM_REGISTRY["ai-prompt-template"]).toBeDefined()
+    const template = PLUGIN_FORM_REGISTRY["ai-prompt-template"].groups.map((g) => g.description ?? "").join(" ")
+    expect(template).toContain("templates")
+  })
+})

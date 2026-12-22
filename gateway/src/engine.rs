@@ -10,6 +10,10 @@ use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+/// Plugins that answer in place of an upstream: routes with one of them
+/// need none.
+const AI_ORIGINS: &[&str] = &["ai-proxy", "ai-proxy-multi"];
+
 /// Conditions on the request beyond host, URI and method.
 #[derive(Debug, Default)]
 pub struct RouteMatch {
@@ -290,6 +294,8 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                     None
                 }
             },
+            // ai-proxy calls the provider itself: no upstream needed
+            None if AI_ORIGINS.iter().any(|p| merged.contains_key(*p)) => None,
             None => {
                 errors.push("no upstream".into());
                 None

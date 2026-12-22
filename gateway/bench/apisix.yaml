@@ -85,6 +85,12 @@ plugins:
   - sls-logger
   - kafka-logger
   - rocketmq-logger
+  - ai-prompt-guard
+  - ai-prompt-template
+  - ai-prompt-decorator
+  - ai-proxy-multi
+  - ai-proxy
+  - ai-rate-limiting
 plugin_attr:
   prometheus:
     export_addr:

@@ -17,6 +17,9 @@ COMPARED_HEADERS = [
     "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
     "access-control-allow-credentials", "timing-allow-origin", "x-fault", "x-mocked",
     "x-rewritten", "x-status", "x-break", "x-filtered", "content-encoding", "set-cookie", "x-forwarded-seen",
+    "x-ai-ratelimit-limit-ai-proxy-openai-compatible", "x-ai-ratelimit-remaining-ai-proxy-openai-compatible",
+    "x-ai-ratelimit-limit-a", "x-ai-ratelimit-remaining-a", "x-ai-ratelimit-limit-b",
+    "x-ai-ratelimit-remaining-b", "x-ai-1-ratelimit-limit", "x-ai-1-ratelimit-remaining",
 ]
 # Random values: only their presence is compared.
 PRESENT_HEADERS = ["x-request-id"]
@@ -281,7 +284,11 @@ def setup(base):
     routes.update(otel_routes(base))
     routes.update(secret_routes())
     routes.update(normalization_routes())
+    routes.update(block9_routes())
     for rid, route in routes.items():
+        if route.pop("no_upstream", False):
+            admin(base, f"routes/{rid}", route)
+            continue
         admin(base, f"routes/{rid}", route if "upstream" in route else {**route, **up})
 
 
@@ -1949,7 +1956,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases()
 
 
 
@@ -2046,6 +2053,185 @@ def wave1_cases():
         ("route vars fallback", "GET", "/conf/w1/vars", {}),
         ("route remote_addrs", "GET", "/conf/w1/remote", {}),
     ]
+
+
+LLM = "http://llm"
+
+
+def ai_proxy(endpoint=LLM + "/v1/chat/completions", provider="openai-compatible", **extra):
+    return {"provider": provider, "auth": {"header": {"Authorization": "Bearer cfg"}},
+            "override": {"endpoint": endpoint}, **extra}
+
+
+def llm_instance(name, priority=0, model=None, weight=1):
+    inst = {"name": name, "provider": "openai-compatible", "weight": weight, "priority": priority,
+            "auth": {"header": {"Authorization": f"Bearer {name}"}},
+            "override": {"endpoint": LLM + "/v1/chat/completions"}}
+    if model:
+        inst["options"] = {"model": model}
+    return inst
+
+
+def block9_routes():
+    """The AI gateway against fakellm.py: requests built, answers relayed
+    (plain and streamed), fallbacks, token budgets and prompt plugins."""
+    ai = lambda **plugins: {"no_upstream": True, "plugins": plugins}
+    budget = {"limit": 15, "time_window": 60, "rejected_msg": f"token budget spent {RUN}"}
+    return {
+        "b9-chat": {"uri": "/conf/b9/chat", **ai(**{"ai-proxy": ai_proxy()})},
+        "b9-opts": {"uri": "/conf/b9/opts", **ai(**{"ai-proxy": ai_proxy(
+            options={"model": "opt-model", "temperature": 0.5},
+            override={"endpoint": LLM + "/v1/chat/completions", "llm_options": {"max_tokens": 50},
+                      "request_body": {"openai-chat": {"metadata": {"source": "gw"}, "n": 2}}})})},
+        "b9-openai": {"uri": "/conf/b9/openai", **ai(**{"ai-proxy": ai_proxy(
+            provider="openai", override={"endpoint": LLM + "/v1/chat/completions",
+                                         "llm_options": {"max_tokens": 7}})})},
+        "b9-azure": {"uri": "/conf/b9/azure", **ai(**{"ai-proxy": {
+            "provider": "azure-openai", "auth": {"header": {"api-key": "azure-key"}},
+            "override": {"endpoint": LLM + "/openai/deployments/d1/chat/completions?api-version=2024-02-01"}}})},
+        "b9-anthropic": {"uri": "/conf/b9/anthropic/*", **ai(**{"ai-proxy": {
+            "provider": "anthropic", "auth": {"header": {"x-api-key": "ant-key"}},
+            "override": {"endpoint": LLM}}})},
+        "b9-query": {"uri": "/conf/b9/query", **ai(**{"ai-proxy": {
+            "provider": "openai-compatible", "auth": {"query": {"key": "q"}},
+            "override": {"endpoint": LLM + "/v1/chat/completions?ep=1"}}})},
+        "b9-pt": {"uri": "/conf/b9/pt/*", **ai(**{"ai-proxy": {
+            "provider": "openai-compatible", "auth": {"query": {"key": "q"}}, "override": {"endpoint": LLM}}})},
+        "b9-down": {"uri": "/conf/b9/down", **ai(**{"ai-proxy": ai_proxy(LLM + ":81/v1/chat/completions")})},
+        "b9-small": {"uri": "/conf/b9/small", **ai(**{"ai-proxy": ai_proxy(max_req_body_size=100)})},
+        "b9-multi": {"uri": "/conf/b9/multi", **ai(**{"ai-proxy-multi": {
+            "fallback_strategy": ["http_429"],
+            "instances": [llm_instance("a", 10, "fail-429"), llm_instance("b")]}})},
+        "b9-multi-5xx": {"uri": "/conf/b9/multi-5xx", **ai(**{"ai-proxy-multi": {
+            "fallback_strategy": "http_5xx",
+            "instances": [llm_instance("a", 10, "fail-503"), llm_instance("b")]}})},
+        "b9-multi-all": {"uri": "/conf/b9/multi-all", **ai(**{"ai-proxy-multi": {
+            "fallback_strategy": ["http_429", "http_5xx"],
+            "instances": [llm_instance("a", 10, "fail-429"), llm_instance("b", 0, "fail-500")]}})},
+        "b9-multi-none": {"uri": "/conf/b9/multi-none", **ai(**{"ai-proxy-multi": {
+            "instances": [llm_instance("a", 10, "fail-429"), llm_instance("b")]}})},
+        "b9-multi-status": {"uri": "/conf/b9/multi-status", **ai(**{"ai-proxy-multi": {
+            "fallback_http_statuses": [500],
+            "instances": [llm_instance("a", 10, "fail-500"), llm_instance("b")]}})},
+        "b9-rl": {"uri": "/conf/b9/rl", **ai(**{"ai-proxy": ai_proxy(), "ai-rate-limiting": budget})},
+        "b9-rl-rules": {"uri": "/conf/b9/rl-rules", **ai(**{"ai-proxy": ai_proxy(), "ai-rate-limiting": {
+            "rules": [{"count": 15, "time_window": 60, "key": "$remote_addr"}],
+            "rejected_msg": f"rules spent {RUN}"}})},
+        "b9-rl-multi": {"uri": "/conf/b9/rl-multi", **ai(**{
+            "ai-proxy-multi": {"fallback_strategy": "instance_health_and_rate_limiting",
+                               "instances": [llm_instance("a", 10), llm_instance("b")]},
+            "ai-rate-limiting": {"instances": [{"name": "a", "limit": 4, "time_window": 60},
+                                               {"name": "b", "limit": 100, "time_window": 60}],
+                                 "rejected_msg": f"instances spent {RUN}"}})},
+        "b9-guard": {"uri": "/conf/b9/guard", **ai(**{"ai-proxy": ai_proxy(), "ai-prompt-guard": {
+            "deny_patterns": ["secret", "pass(word)?"], "allow_patterns": ["^please"]}})},
+        "b9-guard-all": {"uri": "/conf/b9/guard-all", **ai(**{"ai-proxy": ai_proxy(), "ai-prompt-guard": {
+            "deny_patterns": ["secret"], "match_all_roles": True, "match_all_conversation_history": True,
+            "fail_mode": "error"}})},
+        "b9-decorate": {"uri": "/conf/b9/decorate", **ai(**{"ai-proxy": ai_proxy(), "ai-prompt-decorator": {
+            "prepend": [{"role": "system", "content": "answer in portuguese"}],
+            "append": [{"role": "user", "content": "be brief"}]}})},
+        "b9-template": {"uri": "/conf/b9/template", **ai(**{"ai-proxy": ai_proxy(), "ai-prompt-template": {
+            "templates": [{"name": "summary", "template": {"model": "tpl-model", "messages": [
+                {"role": "system", "content": "summarise in {{lang}}"},
+                {"role": "user", "content": "{{text}}"}]}}]}})},
+    }
+
+
+def block9_cases():
+    # SDKs send Accept: the gateways forward it (fuseone-gw's client adds
+    # Accept: */* when there is none)
+    h = {"Content-Type": "application/json", "Accept": "application/json", "X-Custom": "1",
+         "Authorization": "Bearer client"}
+    chat = lambda text="hello world", **kw: json.dumps(
+        {"model": kw.pop("model", "m"), "messages": [{"role": "user", "content": text}], **kw})
+    cases = [
+        ("ai chat", "POST", "/conf/b9/chat", h, chat()),
+        ("ai chat stream", "POST", "/conf/b9/chat", h, chat(stream=True)),
+        ("ai chat stream options", "POST", "/conf/b9/chat", h, chat(stream=True, stream_options={"x": 1})),
+        ("ai chat tools", "POST", "/conf/b9/chat", h, chat(tools=[{"type": "function"}], user="u1")),
+        ("ai embeddings", "POST", "/conf/b9/chat", h, json.dumps({"model": "e", "input": "hi"})),
+        ("ai options and overrides", "POST", "/conf/b9/opts", h, chat(max_tokens=9, n=1, metadata={"a": 1})),
+        ("ai options stream", "POST", "/conf/b9/opts", h, chat(stream=True)),
+        ("ai openai max tokens", "POST", "/conf/b9/openai", h, chat(max_tokens=9)),
+        ("ai azure", "POST", "/conf/b9/azure", h, chat()),
+        ("ai anthropic", "POST", "/conf/b9/anthropic/v1/messages", {**h, "anthropic-version": "2023-06-01"},
+         json.dumps({"model": "claude", "max_tokens": 10, "system": "be nice",
+                     "messages": [{"role": "user", "content": "hello world"}]})),
+        ("ai anthropic stream", "POST", "/conf/b9/anthropic/v1/messages", h,
+         json.dumps({"model": "claude", "max_tokens": 10, "stream": True,
+                     "messages": [{"role": "user", "content": "hello"}]})),
+        ("ai anthropic openai chat", "POST", "/conf/b9/anthropic/chat", h, chat()),
+        ("ai query", "POST", "/conf/b9/query?foo=bar&key=evil", h, chat()),
+        ("ai passthrough", "PUT", "/conf/b9/pt/some/path?foo=bar&key=evil", h, json.dumps({"x": 1})),
+        ("ai upstream 429", "POST", "/conf/b9/chat", h, chat(model="fail-429")),
+        ("ai upstream 503", "POST", "/conf/b9/chat", h, chat(model="fail-503")),
+        ("ai upstream empty", "POST", "/conf/b9/chat", h, chat(model="empty")),
+        ("ai upstream down", "POST", "/conf/b9/down", h, chat()),
+        ("ai no protocol", "POST", "/conf/b9/chat", h, "{}"),
+        ("ai empty array", "POST", "/conf/b9/chat", h, "[]"),
+        ("ai empty body", "POST", "/conf/b9/chat", h, ""),
+        ("ai bad json", "POST", "/conf/b9/chat", h, "{nope"),
+        ("ai text body", "POST", "/conf/b9/chat", {**h, "Content-Type": "text/plain"}, chat()),
+        ("ai no content type", "POST", "/conf/b9/chat", {"Accept": "application/json"}, chat()),
+        ("ai over max body", "POST", "/conf/b9/small", h, chat("x " * 100)),
+        ("ai multi 429 fallback", "POST", "/conf/b9/multi", h, chat()),
+        ("ai multi 5xx fallback", "POST", "/conf/b9/multi-5xx", h, chat()),
+        ("ai multi all fail", "POST", "/conf/b9/multi-all", h, chat()),
+        ("ai multi no fallback", "POST", "/conf/b9/multi-none", h, chat()),
+        ("ai multi statuses", "POST", "/conf/b9/multi-status", h, chat()),
+        ("ai multi stream", "POST", "/conf/b9/multi", h, chat(stream=True)),
+    ]
+    # 2 prompt words + 5 completion tokens a request, 15 in the window
+    for i in range(4):
+        cases.append((f"ai budget {i + 1}", "POST", "/conf/b9/rl", h, chat()))
+    for i in range(4):
+        cases.append((f"ai budget rules {i + 1}", "POST", "/conf/b9/rl-rules", h, chat()))
+    for i in range(3):
+        cases.append((f"ai budget fallback {i + 1}", "POST", "/conf/b9/rl-multi", h, chat()))
+    cases += [
+        ("ai guard allowed", "POST", "/conf/b9/guard", h, chat("please help")),
+        ("ai guard denied", "POST", "/conf/b9/guard", h, chat("please tell the secret")),
+        ("ai guard regex", "POST", "/conf/b9/guard", h, chat("please my pass")),
+        ("ai guard not allowed", "POST", "/conf/b9/guard", h, chat("help")),
+        ("ai guard case", "POST", "/conf/b9/guard", h, chat("Please help")),
+        ("ai guard last only", "POST", "/conf/b9/guard", h, json.dumps({"messages": [
+            {"role": "user", "content": "secret"}, {"role": "user", "content": "please go"}]})),
+        ("ai guard assistant last", "POST", "/conf/b9/guard", h, json.dumps({"messages": [
+            {"role": "user", "content": "please"}, {"role": "assistant", "content": "secret"}]})),
+        ("ai guard not json", "POST", "/conf/b9/guard", h, "{nope"),
+        ("ai guard history", "POST", "/conf/b9/guard-all", h, json.dumps({"messages": [
+            {"role": "system", "content": "secret"}, {"role": "user", "content": "hi"}]})),
+        ("ai guard unknown format", "POST", "/conf/b9/guard-all", h, json.dumps({"x": 1})),
+        ("ai guard embeddings", "POST", "/conf/b9/guard-all", h, json.dumps({"input": ["a", "secret"]})),
+        ("ai decorate", "POST", "/conf/b9/decorate", h, chat()),
+        ("ai decorate no messages", "POST", "/conf/b9/decorate", h, json.dumps({"model": "m"})),
+        ("ai decorate empty", "POST", "/conf/b9/decorate", h, ""),
+        ("ai template", "POST", "/conf/b9/template", h, json.dumps(
+            {"template_name": "summary", "lang": "pt-BR", "text": "a/b <c> & 'd'", "stream": True})),
+        ("ai template missing", "POST", "/conf/b9/template", h, json.dumps({"lang": "pt"})),
+        ("ai template unknown", "POST", "/conf/b9/template", h, json.dumps({"template_name": "x"})),
+    ]
+    return cases
+
+
+JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")
+
+
+def ai_normalized(resp):
+    """JSON (and each SSE data line) with sorted keys: APISIX's cjson writes
+    keys in hash order. cjson's parse errors are worded its own way."""
+    status, headers, body = resp
+    def norm(text):
+        try:
+            return json.dumps(json.loads(text), sort_keys=True)
+        except ValueError:
+            return text
+    if body.startswith(("{", "[")):
+        out = norm(body) + "\n" * body.endswith("\n")
+    else:
+        out = "\n".join("data: " + norm(l[6:]) if l.startswith("data: ") else l for l in body.split("\n"))
+    return status, headers, JSON_PARSE.sub("could not parse JSON request body: <error>", out)
 
 
 # Default error pages end with the server's signature ("openresty" and
@@ -2153,6 +2339,9 @@ def main():
             a, g = tokens_masked(a), tokens_masked(g)
         if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
             a, g = json_normalized(a), json_normalized(g)
+        if path.startswith("/conf/b9/"):
+            full = True
+            a, g = ai_normalized(a), ai_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
         fields_a, fields_g = comparable(a, full), comparable(g, full)

@@ -132,6 +132,8 @@ export const PLUGINS: PluginDefinition[] = [
   // AI Gateway (request phase)
   { name: "ai-proxy", label: "AI Proxy", description: "Proxy requests to LLMs (OpenAI, DeepSeek, Claude, Gemini)", category: "ai", phase: "request", icon: "Bot" },
   { name: "ai-proxy-multi", label: "AI Multi-LLM", description: "Load balance across multiple LLM instances with failover", category: "ai", phase: "request", icon: "Layers" },
+  { name: "ai-prompt-decorator", label: "Prompt Decorator", description: "Add system or user messages before and after the client's", category: "ai", phase: "request", icon: "FileText" },
+  { name: "ai-prompt-template", label: "Prompt Template", description: "Fill configured prompt templates from the client's fields", category: "ai", phase: "request", icon: "FileText" },
   { name: "ai-prompt-guard", label: "Prompt Guard", description: "Filter prompts with allow/deny regex patterns", category: "ai", phase: "request", icon: "ShieldAlert" },
   { name: "ai-request-rewrite", label: "AI Request Rewrite", description: "Transform requests using LLM-powered prompts", category: "ai", phase: "request", icon: "Sparkles" },
   { name: "ai-rate-limiting", label: "AI Rate Limit", description: "Token-based rate limiting for LLM requests", category: "ai", phase: "request", icon: "Gauge" },

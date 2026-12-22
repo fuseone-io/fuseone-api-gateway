@@ -133,6 +133,14 @@ services:
         printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel monitor mymaster redis 6379 1\nsentinel auth-pass mymaster redis-pw\n'
         > /tmp/sentinel.conf && exec redis-server /tmp/sentinel.conf --sentinel
 
+  # the AI gateway's provider: OpenAI, Azure OpenAI and Anthropic APIs,
+  # answering with an echo of what each gateway sent (see fakellm.py)
+  llm:
+    image: python:3.13-alpine
+    command: ["python3", "-u", "/fakellm.py", "80"]
+    volumes:
+      - ./fakellm.py:/fakellm.py:ro
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]
