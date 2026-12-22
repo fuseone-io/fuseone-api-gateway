@@ -91,6 +91,10 @@ plugins:
   - ai-proxy-multi
   - ai-proxy
   - ai-rate-limiting
+  - ai-request-rewrite
+  - ai-lakera-guard
+  - ai-aws-content-moderation
+  - ai-aliyun-content-moderation
 plugin_attr:
   prometheus:
     export_addr:

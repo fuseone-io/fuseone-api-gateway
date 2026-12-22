@@ -751,6 +751,16 @@ pub fn build(
             ai::rate_limiting::AiRateLimiting::from_conf(conf, &key)?,
         ))),
         "ai-prompt-guard" => Ok(Some(Box::new(ai::prompt::PromptGuard::from_conf(conf)?))),
+        "ai-request-rewrite" => Ok(Some(Box::new(ai::rewrite::RequestRewrite::from_conf(
+            conf,
+        )?))),
+        "ai-lakera-guard" => Ok(Some(Box::new(ai::lakera::LakeraGuard::from_conf(conf)?))),
+        "ai-aws-content-moderation" => Ok(Some(Box::new(
+            ai::moderation::AwsModeration::from_conf(conf)?,
+        ))),
+        "ai-aliyun-content-moderation" => Ok(Some(Box::new(
+            ai::moderation::AliyunModeration::from_conf(conf)?,
+        ))),
         "ai-prompt-decorator" => Ok(Some(Box::new(ai::prompt::PromptDecorator::from_conf(
             conf,
         )?))),

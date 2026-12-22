@@ -669,7 +669,7 @@ fn unescape(s: &str) -> String {
 }
 
 /// `ngx.escape_uri` for a query component.
-fn escape(s: &str) -> String {
+pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
@@ -814,6 +814,87 @@ pub fn shape_body(
         Some(raw) if !changed => raw.clone(),
         _ => canonical(&body).into(),
     }
+}
+
+/// The request a plugin makes to `inst` on its own (ai-request-rewrite's):
+/// `body` in `target`, with the instance's auth and options, and none of
+/// the client's headers or query.
+pub fn sidecar(inst: &Instance, target: Protocol, body: Value) -> Result<Outgoing, Reply> {
+    let body = shape_body(inst, target, body, None);
+    let ep = inst.endpoint.as_ref();
+    let scheme = ep.map_or("https", |e| e.scheme.as_str());
+    let Some(host) = ep
+        .map(|e| e.host.clone())
+        .or(inst.provider.host.map(str::to_string))
+    else {
+        log::error!(
+            "{}: no endpoint host for provider {}",
+            inst.name,
+            inst.provider.name
+        );
+        return Err(Reply::status_page(500));
+    };
+    let port = ep.map_or(if scheme == "https" { 443 } else { 80 }, |e| e.port);
+    let model = inst
+        .options
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let path = match ep.and_then(|e| e.path.as_deref()) {
+        Some(p) => p.to_string(),
+        None => inst
+            .provider
+            .target_path(target, &inst.provider_conf, model, false)
+            .ok_or_else(|| Reply::error(400, NO_PATH))?,
+    };
+    let mut args: Vec<(String, Option<String>)> = inst
+        .auth_query
+        .iter()
+        .map(|(k, v)| (k.clone(), Some(v.clone())))
+        .collect();
+    for (k, v) in ep.map(|e| e.query.clone()).unwrap_or_default() {
+        upsert(&mut args, &k, vec![v]);
+    }
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for (k, v) in &inst.auth_header {
+        let k = k.to_ascii_lowercase();
+        if !matches!(
+            k.as_str(),
+            "host" | "content-length" | "accept-encoding" | "content-type"
+        ) {
+            headers.retain(|(h, _)| *h != k);
+            headers.push((k, v.clone()));
+        }
+    }
+    headers.push(("content-type".into(), "application/json".into()));
+    let mut url = format!("{scheme}://{host}:{port}{path}");
+    if !args.is_empty() {
+        url.push(if path.contains('?') { '&' } else { '?' });
+        url.push_str(&encode_args(&args));
+    }
+    Ok(Outgoing {
+        method: "POST".into(),
+        url,
+        host,
+        headers,
+        body,
+        target,
+        converter: None,
+        renamed: HashMap::new(),
+    })
+}
+
+/// The protocol a plugin speaks to a provider on its own: OpenAI chat when
+/// the provider has it, else its first native one.
+pub fn sidecar_protocol(provider: &Provider) -> Option<Protocol> {
+    if provider.path(Protocol::OpenaiChat).is_some() {
+        return Some(Protocol::OpenaiChat);
+    }
+    provider
+        .caps
+        .iter()
+        .map(|(p, _)| *p)
+        .find(|p| *p != Protocol::AnthropicCountTokens)
 }
 
 const NO_PATH: &str = "could not resolve upstream path: ensure the route or request body specifies a model, or that override.endpoint includes a path";
