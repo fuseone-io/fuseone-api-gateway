@@ -18,6 +18,7 @@ use bytes::Bytes;
 use log::warn;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
+use pingora::protocols::ALPN;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -764,6 +765,10 @@ impl ProxyHttp for Gateway {
             }
         };
         let mut peer = HttpPeer::new(addr, balancer.tls, node.host.clone());
+        if balancer.grpc {
+            // h2c without TLS (no ALPN to ask), h2 by ALPN with it
+            peer.options.alpn = ALPN::H2;
+        }
         peer.options.verify_cert = balancer.verify;
         peer.options.verify_hostname = balancer.verify;
         peer.options.connection_timeout = balancer.timeouts.connect;
@@ -864,22 +869,29 @@ impl ProxyHttp for Gateway {
             up.insert_header("host", h)?;
         }
 
-        let xff = match up
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
-            _ => ctx.client_ip.clone(),
-        };
-        up.insert_header("x-forwarded-for", xff)?;
-        up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
-        up.insert_header(
-            "x-forwarded-proto",
-            if ctx.https { "https" } else { "http" },
-        )?;
-        if !ctx.host.is_empty() {
-            up.insert_header("x-forwarded-host", ctx.host.as_str())?;
+        if balancer.grpc {
+            // APISIX's @grpc_pass sets these three and none of proxy_pass's
+            // forwarding headers
+            up.insert_header("content-type", "application/grpc")?;
+            up.insert_header("te", "trailers")?;
+        } else {
+            let xff = match up
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+            {
+                Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
+                _ => ctx.client_ip.clone(),
+            };
+            up.insert_header("x-forwarded-for", xff)?;
+            up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
+            up.insert_header(
+                "x-forwarded-proto",
+                if ctx.https { "https" } else { "http" },
+            )?;
+            if !ctx.host.is_empty() {
+                up.insert_header("x-forwarded-host", ctx.host.as_str())?;
+            }
         }
 
         // Never trust a consumer identity sent by the client. (APISIX only

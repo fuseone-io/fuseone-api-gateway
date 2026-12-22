@@ -153,6 +153,11 @@ services:
       - ./.logs:/logs
       - ./certs:/certs:ro
 
+  # gRPC test server: unary, streams both ways, errors, metadata echo and
+  # reflection, on h2c (9000) and TLS with a self-signed certificate (9001)
+  grpc:
+    image: moul/grpcbin
+
   apisix:
     image: apache/apisix:3.21.0-debian
     cpuset: "${APISIX_CPUS:-0,6}"
