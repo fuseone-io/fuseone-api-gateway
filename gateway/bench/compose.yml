@@ -106,6 +106,33 @@ services:
     volumes:
       - ./certs:/certs:ro
 
+  # limit-count's policies redis (password, database 1), redis-cluster (one
+  # node holding every slot, announcing its address: APISIX's client does not
+  # take an empty one as the node asked) and redis-sentinel (watching redis)
+  redis:
+    image: redis:7.4-alpine
+    command: ["redis-server", "--requirepass", "redis-pw"]
+
+  redis-cluster:
+    image: redis:7.4-alpine
+    command:
+      - sh
+      - -c
+      - >-
+        redis-server --port 7000 --cluster-enabled yes --cluster-config-file /tmp/nodes.conf
+        --cluster-announce-ip "$$(hostname -i)" --daemonize yes && sleep 1 && redis-cli -p 7000 cluster addslotsrange 0 16383
+        && exec tail -f /dev/null
+
+  redis-sentinel:
+    image: redis:7.4-alpine
+    depends_on: [redis]
+    command:
+      - sh
+      - -c
+      - >-
+        printf 'port 26379\nsentinel resolve-hostnames yes\nsentinel monitor mymaster redis 6379 1\nsentinel auth-pass mymaster redis-pw\n'
+        > /tmp/sentinel.conf && exec redis-server /tmp/sentinel.conf --sentinel
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]

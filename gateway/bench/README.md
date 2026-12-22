@@ -25,7 +25,8 @@ docker compose up -d --build
 ./conformance.py    # same request -> same status, body and relevant headers on both;
                     # log entries are compared through the logsink service (.logs/)
                     # external auth runs against real servers: opa, ldap (OpenLDAP)
-                    # and keycloak (realm in keycloak/; tokens asked on host port 18180)
+                    # and keycloak (realm in keycloak/; tokens asked on host port 18180);
+                    # limit-count against redis, redis-cluster and redis-sentinel
 ./propagation.sh    # Admin API write -> route served
 ./run.sh 20s 64     # load: plain, key-auth, key-auth + limit-count + proxy-rewrite
 ./matrix.sh 2 20s 64  # allocator x work-stealing (needs .bin/fuseone-gw-{glibc,jemalloc,mimalloc})

@@ -47,9 +47,12 @@ const REDIS_FIELDS: PluginFieldGroup = {
   fields: [
     { key: "redis_host", label: "Host", type: "string", defaultValue: "127.0.0.1", placeholder: "127.0.0.1" },
     { key: "redis_port", label: "Port", type: "integer", defaultValue: 6379, min: 1, max: 65535 },
+    { key: "redis_username", label: "Username", type: "string", description: "Redis 6 ACL user; leave empty for the default user" },
     { key: "redis_password", label: "Password", type: "password" },
     { key: "redis_database", label: "Database", type: "integer", defaultValue: 0, min: 0 },
     { key: "redis_timeout", label: "Timeout", type: "integer", defaultValue: 1000, suffix: "ms", min: 1 },
+    { key: "redis_ssl", label: "TLS", type: "boolean", defaultValue: false },
+    { key: "redis_ssl_verify", label: "Verify Certificate", type: "boolean", defaultValue: false, visibleWhen: { field: "redis_ssl", value: true } },
   ],
 }
 
@@ -61,7 +64,26 @@ const REDIS_CLUSTER_FIELDS: PluginFieldGroup = {
   fields: [
     { key: "redis_cluster_nodes", label: "Cluster Nodes", type: "string-array", placeholder: "host:port" },
     { key: "redis_cluster_name", label: "Cluster Name", type: "string" },
-    { key: "redis_cluster_password", label: "Cluster Password", type: "password" },
+    { key: "redis_password", label: "Cluster Password", type: "password" },
+  ],
+}
+
+const REDIS_SENTINEL_FIELDS: PluginFieldGroup = {
+  title: "Redis Sentinel Configuration",
+  description: "Set the sentinels in the JSON tab: redis_sentinels, a list of {\"host\", \"port\"}.",
+  collapsible: true,
+  defaultOpen: false,
+  visibleWhen: { field: "policy", value: "redis-sentinel" },
+  fields: [
+    { key: "redis_master_name", label: "Master Name", type: "string", placeholder: "mymaster" },
+    { key: "redis_role", label: "Role", type: "enum", defaultValue: "master", options: [
+      { value: "master", label: "Master" },
+      { value: "slave", label: "Replica" },
+    ]},
+    { key: "redis_password", label: "Redis Password", type: "password" },
+    { key: "redis_database", label: "Database", type: "integer", defaultValue: 0, min: 0 },
+    { key: "sentinel_username", label: "Sentinel Username", type: "string" },
+    { key: "sentinel_password", label: "Sentinel Password", type: "password" },
   ],
 }
 
@@ -420,16 +442,22 @@ const LIMIT_COUNT: PluginFormDef = {
     {
       title: "Request Quota",
       fields: [
-        { key: "count", label: "Request Count", type: "integer", required: true, min: 1, description: "Max number of requests in the time window" },
+        { key: "count", label: "Request Count", type: "integer", required: true, min: 1, description: "Max number of requests in the time window. A variable such as $http_x_quota works in the JSON tab." },
         { key: "time_window", label: "Time Window", type: "integer", required: true, min: 1, suffix: "s", description: "Duration of the counting window" },
+        { key: "window_type", label: "Window", type: "enum", defaultValue: "fixed", options: [
+          { value: "fixed", label: "Fixed" },
+          { value: "sliding", label: "Sliding" },
+        ], description: "A sliding window also weighs the previous window, smoothing bursts at the boundary" },
         { key: "key_type", label: "Key Type", type: "enum", defaultValue: "var", options: [
           { value: "var", label: "Single Variable" },
           { value: "var_combination", label: "Variable Combination" },
+          { value: "constant", label: "Constant" },
         ]},
-        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr" },
+        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr", description: "A variable (remote_addr, consumer_name, http_x_api_key...), a combination ($consumer_name $http_x_tenant) or a constant. Without a value, the client address is used. Several limits per request: rules, in the JSON tab." },
         { key: "group", label: "Group", type: "string", placeholder: "shared-group", description: "Share counter across routes with the same group" },
         ...REJECTED_FIELDS,
         { key: "show_limit_quota_header", label: "Show Limit Headers", type: "boolean", defaultValue: true, description: "Include X-RateLimit-* headers in response" },
+        { key: "allow_degradation", label: "Allow on Failure", type: "boolean", defaultValue: false, description: "Let requests through when the counter store cannot be reached" },
       ],
     },
     {
@@ -439,11 +467,13 @@ const LIMIT_COUNT: PluginFormDef = {
           { value: "local", label: "Local (in-memory)" },
           { value: "redis", label: "Redis" },
           { value: "redis-cluster", label: "Redis Cluster" },
+          { value: "redis-sentinel", label: "Redis Sentinel" },
         ]},
       ],
     },
     REDIS_FIELDS,
     REDIS_CLUSTER_FIELDS,
+    REDIS_SENTINEL_FIELDS,
   ],
 }
 

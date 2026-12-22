@@ -69,3 +69,45 @@ describe("application credentials", () => {
     expect(credentialForm("basic-auth")).toBe(PLUGIN_FORM_REGISTRY["basic-auth"])
   })
 })
+
+describe("limit-count form", () => {
+  const keys = () => fieldsOf("limit-count").map((f) => f.key)
+
+  it("offers every key type, window type and policy", () => {
+    expect(field("limit-count", "key_type")?.options?.map((o) => o.value)).toEqual([
+      "var", "var_combination", "constant",
+    ])
+    expect(field("limit-count", "window_type")?.options?.map((o) => o.value)).toEqual([
+      "fixed", "sliding",
+    ])
+    expect(field("limit-count", "policy")?.options?.map((o) => o.value)).toEqual([
+      "local", "redis", "redis-cluster", "redis-sentinel",
+    ])
+    expect(field("limit-count", "allow_degradation")?.type).toBe("boolean")
+  })
+
+  // redis_sentinels is a list of {host, port}: set in the JSON tab
+  it("configures Redis Sentinel", () => {
+    expect(keys()).toEqual(expect.arrayContaining([
+      "redis_master_name", "redis_role", "sentinel_password",
+    ]))
+    const group = PLUGIN_FORM_REGISTRY["limit-count"].groups.find((g) =>
+      g.fields.some((f) => f.key === "redis_master_name"))
+    expect(group?.visibleWhen).toEqual({ field: "policy", value: "redis-sentinel" })
+    expect(group?.description).toContain("redis_sentinels")
+  })
+
+  // the schema has no redis_cluster_password: the cluster's is redis_password
+  it("redis-cluster forms send the password the schema knows", () => {
+    for (const plugin of ["limit-count", "limit-req", "limit-conn"]) {
+      expect(fieldsOf(plugin).map((f) => f.key)).not.toContain("redis_cluster_password")
+    }
+    const cluster = PLUGIN_FORM_REGISTRY["limit-count"].groups.find((g) =>
+      g.visibleWhen?.value === "redis-cluster")
+    expect(cluster?.fields.map((f) => f.key)).toContain("redis_password")
+  })
+
+  it("Redis takes a username and TLS", () => {
+    expect(keys()).toEqual(expect.arrayContaining(["redis_username", "redis_ssl", "redis_ssl_verify"]))
+  })
+})
