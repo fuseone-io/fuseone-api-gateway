@@ -153,6 +153,8 @@ pub struct PluginCtx {
     pub ai: Option<Box<ai::AiCtx>>,
     /// What proxy-cache learned of the request, for its response phases.
     pub proxy_cache: Option<Box<cache::proxy_cache::State>>,
+    /// What grpc-transcode learned of the request, for its response phases.
+    pub grpc_transcode: Option<Box<transform::grpc_transcode::State>>,
     /// Body of a plugin's reply when it is not text (a cached answer):
     /// sent in place of [`Reply::body`].
     pub reply_body: Option<bytes::Bytes>,
@@ -679,6 +681,9 @@ pub fn build(
             request_validation::RequestValidation::from_conf(conf)?,
         ))),
         "hmac-auth" => Ok(Some(Box::new(hmac_auth::HmacAuth::from_conf(conf)?))),
+        "grpc-transcode" => Ok(Some(Box::new(
+            transform::grpc_transcode::GrpcTranscode::from_conf(conf)?,
+        ))),
         "response-rewrite" => Ok(Some(Box::new(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),

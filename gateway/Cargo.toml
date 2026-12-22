@@ -49,6 +49,9 @@ rskafka = { version = "0.6", default-features = false, features = ["transport-tl
 crc32fast = "1"
 webpki-roots = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# grpc-transcode: .proto files compiled at run time, messages by reflection.
+protox = "0.10"
+prost-reflect = "0.16"
 
 [features]
 # mimalloc measured fastest in bench/ (see bench/README.md). Build with

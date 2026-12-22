@@ -26,6 +26,19 @@ pub struct Snapshot {
     pub secrets: Vec<SecretManager>,
     /// Policies run around every matching route (see [`PlatformFlow`]).
     pub platform_flows: Vec<PlatformFlow>,
+    /// Protocol buffer definitions (the APISIX `protos` resource), for
+    /// grpc-transcode.
+    pub protos: Vec<ProtoDef>,
+}
+
+/// A `.proto` file's text, or a base64 `FileDescriptorSet` (`protoc
+/// --include_imports --descriptor_set_out`), keyed by id.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ProtoDef {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub content: String,
 }
 
 /// A platform flow: plugins the platform runs on every request that matched

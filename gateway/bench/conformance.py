@@ -297,6 +297,8 @@ def setup(base):
     routes.update(cache_routes())
     routes.update(health_routes())
     routes.update(grpc_routes())
+    transcode_protos(base)
+    routes.update(transcode_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -1968,7 +1970,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases() + cache_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases() + cache_cases() + transcode_cases()
 
 
 
@@ -2823,6 +2825,111 @@ def graphql_cache_cases():
     return out
 
 
+GRPC_DIR = __import__("os").path.join(__import__("os").path.dirname(__file__), "grpc")
+
+
+def transcode_protos(base):
+    """grpcbin's proto as source, hello's as a compiled descriptor set, and
+    one with maps over field numbers grpcbin echoes. (The Admin API refuses
+    a proto that does not compile.)"""
+    read = lambda name: open(__import__("os").path.join(GRPC_DIR, name)).read()
+    admin(base, "protos/gt-bin", {"content": read("grpcbin.proto")})
+    admin(base, "protos/gt-hello", {"content": read("hello.protoset.b64").strip()})
+    admin(base, "protos/gt-map", {"content": """syntax = "proto3"; package grpcbin;
+message Sub { string f_string = 1; }
+message M { map<string, string> m = 2; Sub s = 7; map<string, Sub> ms = 14; }
+service GRPCBin { rpc DummyUnary(M) returns (M); }"""})
+
+
+def transcode_routes():
+    """grpc-transcode over grpcbin: JSON, forms and queries become calls."""
+    up = {"scheme": "grpc", "type": "roundrobin", "nodes": {"grpc:9000": 1}}
+    def r(name, method, proto="gt-bin", service="grpcbin.GRPCBin", **conf):
+        return {f"g6t-{name}": {"uri": f"/conf/g6t/{name}", "upstream": up, "plugins": {"grpc-transcode": {
+            "proto_id": proto, "service": service, "method": method, **conf}}}}
+    routes = {}
+    for route in [
+        r("dummy", "DummyUnary"),
+        r("opts", "DummyUnary", pb_option=["enum_as_value", "int64_as_string", "no_default_values"]),
+        r("hex", "DummyUnary", pb_option=["int64_as_hexstring", "use_default_metatable"]),
+        r("use", "DummyUnary", pb_option=["use_default_values", "enum_as_value"]),
+        r("index", "Index"),
+        r("headers", "HeadersUnary", deadline=1500),
+        r("err", "SpecificError"),
+        r("err-body", "SpecificError", show_status_in_body=True),
+        r("err-detail", "SpecificError", show_status_in_body=True, status_detail_type="grpcbin.EmptyMessage"),
+        r("nomethod", "Nope"),
+        r("hello", "SayHello", proto="gt-hello", service="hello.HelloService"),
+        r("map", "DummyUnary", proto="gt-map"),
+        r("noproto", "DummyUnary", proto="gt-none"),
+    ]:
+        routes.update(route)
+    return routes
+
+
+def transcode_cases():
+    j = {"Content-Type": "application/json"}
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    d = "/conf/g6t/dummy"
+    out = [
+        ("g6t query", "GET", d + "?f_string=a&f_int32=5&f_bool=true&f_float=1.5&f_enum=ENUM_1&f_strings=x&f_strings=y", {}),
+        ("g6t query bare key", "GET", d + "?f_bool", {}),
+        ("g6t query bad", "GET", d + "?f_string", {}),
+        ("g6t query int32 text", "GET", d + "?f_int32=abc&f_int64=0x10", {}),
+        ("g6t empty", "GET", d, {}),
+        ("g6t json", "POST", d, j, '{"f_string":"a","f_int64":"9007199254740993","f_sub":{"f_string":"s"},"f_subs":[{"f_string":"t"},{}]}'),
+        ("g6t json put", "PUT", d, j, '{"f_string":"put"}'),
+        ("g6t json delete", "DELETE", d + "?f_string=q", j, '{"f_string":"del"}'),
+        ("g6t json invalid", "PATCH", d + "?f_string=q", j, "not json"),
+        ("g6t json false", "POST", d, j, "false"),
+        ("g6t json string", "POST", d, j, '"str"'),
+        ("g6t json array", "POST", d, j, "[1]"),
+        ("g6t form", "POST", d, form, "f_string=a&f_int32=7&f_strings=x&f_strings=y"),
+        ("g6t post any body", "POST", d + "?f_string=q", {"Content-Type": "text/plain"}, "f_string=a"),
+        ("g6t escapes", "POST", d, j, '{"f_string":"a\\u0001b\\"/\\u007f\\n"}'),
+        ("g6t grpc-web", "POST", d, {**j, "X-Grpc-Web": "1"}, '{"f_string":"w"}'),
+        ("g6t opts", "GET", "/conf/g6t/opts?f_int64=4294967296&f_enum=ENUM_2&f_string=s", {}),
+        ("g6t opts small", "GET", "/conf/g6t/opts?f_int64=-2147483648&f_int32=0", {}),
+        ("g6t hex", "GET", "/conf/g6t/hex?f_int64=-9007199254740993", {}),
+        ("g6t use defaults", "GET", "/conf/g6t/use?f_string=a&f_enum=ENUM_1", {}),
+        ("g6t index", "GET", "/conf/g6t/index", {}),
+        ("g6t headers", "GET", "/conf/g6t/headers", {"User-Agent": "bench"}),
+        ("g6t status", "POST", "/conf/g6t/err", j, '{"code":5,"reason":"nope"}'),
+        ("g6t status unauth", "GET", "/conf/g6t/err?code=16", {}),
+        ("g6t status unknown code", "GET", "/conf/g6t/err?code=42", {}),
+        ("g6t status ok", "GET", "/conf/g6t/err?code=0", {}),
+        ("g6t status in body", "GET", "/conf/g6t/err-body?code=3&reason=bad", {}),
+        ("g6t status detail type", "GET", "/conf/g6t/err-detail?code=3", {}),
+        ("g6t no method", "GET", "/conf/g6t/nomethod", {}),
+        ("g6t proto2 descriptor set", "POST", "/conf/g6t/hello", j, '{"greeting":"oi"}'),
+        ("g6t proto2 required missing", "GET", "/conf/g6t/hello", {}),
+        ("g6t no proto", "GET", "/conf/g6t/noproto?f_string=a", {}),
+        # (both maps at once: APISIX adds one's entries to the other's, an
+        # order-dependent leak fuseone-gw does not reproduce)
+        ("g6t map", "POST", "/conf/g6t/map", j, '{"m":{"a":"x","b":"y"},"s":{"f_string":"z"}}'),
+        ("g6t map of messages", "POST", "/conf/g6t/map", j, '{"ms":{"k":{"f_string":"v"}},"s":{"f_string":"z"}}'),
+        ("g6t map empty", "POST", "/conf/g6t/map", j, '{"m":[],"ms":{}}'),
+        ("g6t map bad value", "POST", "/conf/g6t/map", j, '{"m":{"a":5}}'),
+        ("g6t map message raw", "POST", "/conf/g6t/map", j, '{"ms":{"a":{"f_string":5}}}'),
+    ]
+    # the coercions APISIX's Lua makes, field by field
+    values = ['5', '5.5', '2147483648', '9007199254740993', '1e20', '"5"', '"0x10"', '" 7"', '"abc"', '""',
+              '"ENUM_1"', 'true', 'false', 'null', '[]', '{}', '[1]', '["a"]', '"inf"', '"nan"', '"#5"', '"+-5"',
+              '[false]', '[null]']
+    fields = ["f_string", "f_int32", "f_int64", "f_bool", "f_float", "f_enum", "f_bytes", "f_strings",
+              "f_int32s", "f_int64s", "f_bools", "f_floats", "f_enums", "f_subs", "f_sub"]
+    for f in fields:
+        for v in values:
+            if f in ("f_sub", "f_subs") and not v.startswith(("[", "{")):
+                continue
+            out.append((f"g6t {f} {v}", "POST", d, j, f'{{"{f}": {v}}}'))
+    # Left out: requests APISIX answers 500 (a message field given a number,
+    # a string or null; a body of a number or null). Its Lua error leaves the
+    # worker on the proto's protobuf state, and opentelemetry's exporter
+    # then fails on that worker until APISIX restarts. Unit tests cover them.
+    return out
+
+
 def grpc_routes():
     """gRPC upstreams (bench `grpc`: grpcbin), told apart by authority."""
     up = lambda scheme="grpc", node="grpc:9000", **kw: {"scheme": scheme, "type": "roundrobin", "nodes": {node: 1}, **kw}
@@ -3078,6 +3185,12 @@ def main():
         if path.startswith(("/conf/b9/", "/conf/b9c/", "/conf/b9d/")):
             full = True
             a, g = ai_normalized(a), ai_normalized(g)
+        if path.startswith("/conf/g6t/"):
+            # the transcoded answer is cjson's: keys in random order; grpcbin
+            # echoes the listener's port
+            full = True
+            a, g = ((r[0], r[1], r[2].replace(port, "PORT")) for r, port in ((a, "19080"), (g, "29080")))
+            a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
         if name.startswith("gql json invalid"):
