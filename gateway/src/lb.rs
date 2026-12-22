@@ -1,7 +1,10 @@
-//! Upstream selection: weighted round robin over the upstream nodes.
+//! Upstream selection: weighted round robin over the upstream nodes that
+//! are healthy (all of them when none is), retries on other nodes.
 
 use crate::config::{Node, Upstream};
+use crate::health::{Checker, TargetSpec};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -31,10 +34,37 @@ pub struct Balancer {
     pub verify: bool,
     pub pass_host: PassHost,
     pub timeouts: Timeouts,
+    /// Further nodes tried when connecting fails.
+    pub retries: usize,
+    pub retry_timeout: Option<Duration>,
+    pub checker: Option<Arc<Checker>>,
+    /// What the checker probes, node by node.
+    pub targets: Vec<TargetSpec>,
+    /// Nodes in the ring.
+    distinct: usize,
 }
 
 impl Balancer {
+    /// A balancer whose health state is kept under the upstream's id, or
+    /// under its settings when it has none.
     pub fn new(up: &Upstream) -> Result<Self, String> {
+        let owner = match &up.id {
+            Some(id) => format!("upstreams/{id}"),
+            None => format!(
+                "upstream:{}|{}",
+                serde_json::to_string(&up.checks).unwrap_or_default(),
+                up.nodes
+                    .iter()
+                    .map(|n| format!("{}:{}", n.host, n.port))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        };
+        Self::owned(up, &owner)
+    }
+
+    /// A balancer whose health state is kept under `owner` (`routes/1`...).
+    pub fn owned(up: &Upstream, owner: &str) -> Result<Self, String> {
         let nodes: Vec<&Node> = up.nodes.iter().filter(|n| n.weight > 0).collect();
         if nodes.is_empty() {
             return Err("upstream has no nodes with weight > 0".into());
@@ -79,19 +109,101 @@ impl Balancer {
                 read: secs(t.read),
             })
             .unwrap_or_default();
+        let retries = match up.retries {
+            Some(n) if n >= 0 => n as usize,
+            _ => up.nodes.len().saturating_sub(1),
+        };
+        let retry_timeout = up
+            .retry_timeout
+            .filter(|t| *t > 0.0)
+            .map(Duration::from_secs_f64);
+        let (checker, targets) = match &up.checks {
+            None => (None, Vec::new()),
+            Some(conf) => {
+                let checks = crate::health::Checks::parse(conf)?;
+                let rewrite = match &pass_host {
+                    PassHost::Rewrite(h) => Some(h.clone()),
+                    _ => None,
+                };
+                let targets: Vec<TargetSpec> = up
+                    .nodes
+                    .iter()
+                    .map(|n| TargetSpec {
+                        host: n.host.clone(),
+                        port: checks.active.port.unwrap_or(n.port),
+                        // a name node is probed by its name, an address by
+                        // active.host or itself
+                        host_header: rewrite.clone().or_else(|| {
+                            n.host
+                                .parse::<std::net::IpAddr>()
+                                .is_err()
+                                .then(|| n.host.clone())
+                        }),
+                    })
+                    .collect();
+                let checker = crate::health::checker(owner, conf, targets.clone())?;
+                (Some(checker), targets)
+            }
+        };
         Ok(Balancer {
+            distinct: nodes.len(),
             ring,
             next: AtomicUsize::new(0),
             tls,
             verify: up.tls.as_ref().and_then(|t| t.verify).unwrap_or(true),
             pass_host,
             timeouts,
+            retries,
+            retry_timeout,
+            checker,
+            targets,
         })
     }
 
-    pub fn pick(&self) -> &Node {
-        let i = self.next.fetch_add(1, Ordering::Relaxed);
-        &self.ring[i % self.ring.len()]
+    /// Nodes that can be picked.
+    pub fn node_count(&self) -> usize {
+        self.distinct
+    }
+
+    /// The port the checks probe for `node`.
+    fn checked_port(&self, node: &Node) -> u16 {
+        self.checker
+            .as_ref()
+            .and_then(|c| c.checks().active.port)
+            .unwrap_or(node.port)
+    }
+
+    /// Whether `node` takes traffic by the health checks.
+    pub fn healthy(&self, node: &Node) -> bool {
+        self.checker
+            .as_ref()
+            .is_none_or(|c| c.healthy(&node.host, self.checked_port(node)))
+    }
+
+    /// The next node not in `tried`: a healthy one when there is any.
+    /// `None` when every node was tried.
+    pub fn pick(&self, tried: &[Node]) -> Option<Node> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed);
+        let len = self.ring.len();
+        let any_healthy = self.checker.is_none() || self.ring.iter().any(|n| self.healthy(n));
+        (0..len)
+            .map(|k| &self.ring[(start + k) % len])
+            .find(|n| !tried.contains(n) && (!any_healthy || self.healthy(n)))
+            .cloned()
+    }
+
+    /// Counts what happened to a request on `node` (passive checks).
+    pub fn report(&self, node: &Node, outcome: crate::health::Outcome) {
+        if let Some(c) = &self.checker {
+            c.report(&node.host, self.checked_port(node), outcome, false);
+        }
+    }
+
+    /// Whether final statuses are reported (`checks.passive` configured).
+    pub fn passive(&self) -> bool {
+        self.checker
+            .as_ref()
+            .is_some_and(|c| c.checks().passive_configured)
     }
 }
 
@@ -106,6 +218,7 @@ fn gcd(a: u32, b: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::health::Outcome;
 
     #[test]
     fn upstream_tls_verification_is_on_unless_disabled() {
@@ -135,7 +248,7 @@ mod tests {
         let b = Balancer::new(&upstream(json!({"nodes": {"a:1": 20, "b:1": 10}}))).unwrap();
         let mut a = 0;
         for _ in 0..300 {
-            if b.pick().host == "a" {
+            if b.pick(&[]).unwrap().host == "a" {
                 a += 1;
             }
         }
@@ -145,7 +258,7 @@ mod tests {
     #[test]
     fn interleaves_nodes() {
         let b = Balancer::new(&upstream(json!({"nodes": {"a:1": 2, "b:1": 2}}))).unwrap();
-        let picks: Vec<String> = (0..4).map(|_| b.pick().host.clone()).collect();
+        let picks: Vec<String> = (0..4).map(|_| b.pick(&[]).unwrap().host).collect();
         assert_eq!(picks, vec!["a", "b", "a", "b"]);
     }
 
@@ -159,6 +272,90 @@ mod tests {
         assert!(b.tls);
         assert_eq!(b.pass_host, PassHost::Rewrite("internal".into()));
         assert_eq!(b.timeouts.connect, Some(Duration::from_millis(500)));
+    }
+
+    fn checked(v: serde_json::Value, owner: &str) -> Balancer {
+        Balancer::owned(&upstream(v), owner).unwrap()
+    }
+
+    #[test]
+    fn unhealthy_nodes_are_skipped_until_all_are() {
+        let b = checked(
+            json!({"nodes": {"a:1": 1, "b:1": 1},
+                "checks": {"active": {"unhealthy": {"http_failures": 1}}}}),
+            "test/lb-skip",
+        );
+        let c = b.checker.clone().unwrap();
+        c.report("b", 1, Outcome::Status(Some(500)), true);
+        let picks: Vec<String> = (0..4).map(|_| b.pick(&[]).unwrap().host).collect();
+        assert_eq!(picks, vec!["a", "a", "a", "a"]);
+        // every node unhealthy: all of them again (APISIX's fail-open)
+        c.report("a", 1, Outcome::Status(Some(500)), true);
+        let mut picks: Vec<String> = (0..4).map(|_| b.pick(&[]).unwrap().host).collect();
+        picks.sort();
+        assert_eq!(picks, vec!["a", "a", "b", "b"]);
+    }
+
+    #[test]
+    fn retries_skip_tried_nodes() {
+        let b = Balancer::new(&upstream(json!({"nodes": {"a:1": 1, "b:1": 1, "c:1": 1}}))).unwrap();
+        assert_eq!(b.retries, 2, "one less than the nodes by default");
+        let first = b.pick(&[]).unwrap();
+        let second = b.pick(std::slice::from_ref(&first)).unwrap();
+        assert_ne!(first, second);
+        let third = b.pick(&[first.clone(), second.clone()]).unwrap();
+        assert!(third != first && third != second);
+        assert!(b.pick(&[first, second, third]).is_none(), "all tried");
+        let b = Balancer::new(&upstream(
+            json!({"nodes": {"a:1": 1, "b:1": 1}, "retries": 0,
+            "retry_timeout": 1.5}),
+        ))
+        .unwrap();
+        assert_eq!(b.retries, 0);
+        assert_eq!(b.retry_timeout, Some(Duration::from_millis(1500)));
+        let b = Balancer::new(&upstream(
+            json!({"nodes": {"a:1": 1, "b:1": 1}, "retries": -1}),
+        ))
+        .unwrap();
+        assert_eq!(b.retries, 1);
+    }
+
+    #[test]
+    fn probes_go_to_the_checked_port_with_the_node_name() {
+        let b = checked(
+            json!({"nodes": {"10.0.0.1:80": 1, "svc.local:8080": 1},
+                "checks": {"active": {"port": 9000}}}),
+            "test/lb-targets",
+        );
+        let c = b.checker.as_ref().unwrap();
+        assert!(c.health("10.0.0.1", 9000).is_some());
+        assert!(c.health("svc.local", 9000).is_some());
+        assert_eq!(
+            b.targets,
+            vec![
+                TargetSpec {
+                    host: "10.0.0.1".into(),
+                    port: 9000,
+                    host_header: None
+                },
+                TargetSpec {
+                    host: "svc.local".into(),
+                    port: 9000,
+                    host_header: Some("svc.local".into())
+                },
+            ]
+        );
+        let b = checked(
+            json!({"nodes": {"10.0.0.1:80": 1}, "pass_host": "rewrite", "upstream_host": "api.example",
+                "checks": {"active": {}}}),
+            "test/lb-rewrite",
+        );
+        assert_eq!(b.targets[0].host_header.as_deref(), Some("api.example"));
+        assert!(Balancer::owned(
+            &upstream(json!({"nodes": {"a:1": 1}, "checks": {"passive": {}}})),
+            "test/bad"
+        )
+        .is_err());
     }
 
     #[test]

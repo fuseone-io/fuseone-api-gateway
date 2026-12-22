@@ -286,14 +286,26 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                     .and_then(|s| s.upstream_id.as_deref())
                     .and_then(|id| upstreams.get(id).copied())
             });
+        // health state is kept per upstream object: inline ones by their owner
+        let owner = if r.upstream.is_some() {
+            Some(format!("routes/{}", r.id))
+        } else if r.upstream_id.is_none() {
+            service
+                .filter(|s| s.upstream.is_some())
+                .map(|s| format!("services/{}", s.id))
+        } else {
+            None
+        };
         let balancer = match upstream {
-            Some(up) => match Balancer::new(up) {
-                Ok(b) => Some(Arc::new(b)),
-                Err(e) => {
-                    errors.push(e);
-                    None
+            Some(up) => {
+                match owner.map_or_else(|| Balancer::new(up), |o| Balancer::owned(up, &o)) {
+                    Ok(b) => Some(Arc::new(b)),
+                    Err(e) => {
+                        errors.push(e);
+                        None
+                    }
                 }
-            },
+            }
             // ai-proxy calls the provider itself: no upstream needed
             None if AI_ORIGINS.iter().any(|p| merged.contains_key(*p)) => None,
             None => {
@@ -730,11 +742,17 @@ mod tests {
         assert_eq!(c.revision, 7);
         let a = route(&c, "/a");
         assert!(a.error.is_none());
-        assert_eq!(a.balancer.as_ref().unwrap().pick().host, "one");
+        assert_eq!(a.balancer.as_ref().unwrap().pick(&[]).unwrap().host, "one");
         let names: Vec<_> = a.plugins.iter().map(|p| p.name()).collect();
         assert_eq!(names, vec!["key-auth", "limit-count"], "sorted by priority");
         assert_eq!(
-            route(&c, "/b").balancer.as_ref().unwrap().pick().host,
+            route(&c, "/b")
+                .balancer
+                .as_ref()
+                .unwrap()
+                .pick(&[])
+                .unwrap()
+                .host,
             "two"
         );
         assert_eq!(route(&c, "/c").plugins.len(), 2);

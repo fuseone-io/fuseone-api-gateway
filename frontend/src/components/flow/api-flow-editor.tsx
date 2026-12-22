@@ -70,6 +70,7 @@ import type { ApiDefinition, ApiFlow, PolicyInstance, FlowContract } from "@/typ
 import { ContractPanel } from "./contract-panel"
 import { hasContract, countContractResponses } from "@/lib/contract-utils"
 import { routeExposureWarnings } from "@/lib/route-exposure"
+import { withActiveCheck, withPassiveCheck } from "@/lib/health-checks"
 
 interface ApiFlowEditorProps {
   api: ApiDefinition
@@ -1202,28 +1203,9 @@ function EndpointSheet({
               <div className="flex items-center gap-2">
                 <Switch
                   checked={!!ep.checks?.active}
-                  onCheckedChange={(checked) => {
-                    if (checked) {
-                      updateEndpoint({
-                        checks: {
-                          ...ep.checks,
-                          active: {
-                            type: "http",
-                            http_path: "/health",
-                            timeout: 2,
-                            concurrency: 1,
-                            healthy: { interval: 15, successes: 2 },
-                            unhealthy: { interval: 5, http_failures: 3 },
-                          },
-                        },
-                      })
-                    } else {
-                      const newChecks = ep.checks?.passive
-                        ? { passive: ep.checks.passive }
-                        : undefined
-                      updateEndpoint({ checks: newChecks })
-                    }
-                  }}
+                  onCheckedChange={(checked) =>
+                    updateEndpoint({ checks: withActiveCheck(ep.checks, checked) })
+                  }
                   disabled={readOnly}
                 />
                 <Label className="text-[10px] text-muted-foreground font-semibold">Active Health Check</Label>
@@ -1493,27 +1475,15 @@ function EndpointSheet({
               <div className="flex items-center gap-2">
                 <Switch
                   checked={!!ep.checks?.passive}
-                  onCheckedChange={(checked) => {
-                    if (checked) {
-                      updateEndpoint({
-                        checks: {
-                          ...ep.checks,
-                          passive: {
-                            type: "http",
-                            unhealthy: { http_failures: 3, tcp_failures: 3, timeouts: 3 },
-                          },
-                        },
-                      })
-                    } else {
-                      const newChecks = ep.checks?.active
-                        ? { active: ep.checks.active }
-                        : undefined
-                      updateEndpoint({ checks: newChecks })
-                    }
-                  }}
-                  disabled={readOnly}
+                  onCheckedChange={(checked) =>
+                    updateEndpoint({ checks: withPassiveCheck(ep.checks, checked) })
+                  }
+                  disabled={readOnly || !ep.checks?.active}
                 />
                 <Label className="text-[10px] text-muted-foreground font-semibold">Passive Health Check</Label>
+                {!ep.checks?.active && (
+                  <span className="text-[10px] text-muted-foreground">needs the active check</span>
+                )}
               </div>
               {ep.checks?.passive && (
                 <div className="pl-4 space-y-2">

@@ -9,8 +9,10 @@
 //! on 429, 5xx or the statuses configured, and around instances that
 //! ai-rate-limiting has exhausted.
 //!
-//! Not supported yet: `checks` (active health checks), the `semantic`
-//! balancer and the `logging` summaries for the loggers.
+//! Instances with `checks` leave the rotation while unhealthy (see
+//! [`crate::health`]); the `semantic` balancer picks by the meaning of the
+//! prompt (see [`super::semantic`]). Not supported yet: the `logging`
+//! summaries for the loggers.
 
 use super::convert::{self, AnthropicStream, Parsed};
 use super::eventstream;
@@ -701,7 +703,8 @@ impl Origin for Flight {
                         Ok(s) => return Ok(s),
                         Err(f) => f,
                     };
-                if multi.instances.len() == 1 {
+                // the semantic balancer has no fallback on errors, as in APISIX
+                if multi.instances.len() == 1 || matches!(multi.balancer, Balancer::Semantic(_)) {
                     return failure.into_answer();
                 }
                 tried.push(picked);
@@ -834,6 +837,8 @@ enum Balancer {
         hash_on: String,
         key: Option<String>,
     },
+    /// By the meaning of the prompt (see [`super::semantic`]).
+    Semantic(Box<super::semantic::Semantic>),
 }
 
 /// ai-proxy-multi's instances and how it picks them.
@@ -904,6 +909,13 @@ impl Multi {
             return Ok(0);
         }
         let mut skipped: Vec<usize> = tried.to_vec();
+        // unhealthy instances are left out, unless none is healthy
+        let unhealthy: Vec<usize> = (0..self.instances.len())
+            .filter(|&i| !self.instances[i].healthy())
+            .collect();
+        if unhealthy.len() < self.instances.len() {
+            skipped.extend(unhealthy);
+        }
         for _ in 0..self.instances.len() {
             let Some(i) = self.next(&skipped, req, ctx) else {
                 return Err("all upstream servers tried".into());
@@ -922,7 +934,8 @@ impl Multi {
 
     fn next(&self, skipped: &[usize], req: &RequestInfo, ctx: &PluginCtx) -> Option<usize> {
         match &self.balancer {
-            Balancer::RoundRobin => {
+            // only for the first pick (see `access_io`); never retried
+            Balancer::RoundRobin | Balancer::Semantic(_) => {
                 for (g, members) in self.groups.iter().enumerate() {
                     if members.is_empty() {
                         continue;
@@ -993,6 +1006,7 @@ struct MultiConf {
     balancer: Option<BalancerConf>,
     fallback_strategy: Option<Value>,
     fallback_http_statuses: Option<Vec<u16>>,
+    semantic_opts: Option<Value>,
     max_retries: Option<u64>,
     retry_on_failure_within_ms: Option<u64>,
 }
@@ -1004,7 +1018,8 @@ pub struct AiProxyMulti {
 }
 
 impl AiProxyMulti {
-    pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
+    /// `owner` names who configured it: instance health is kept under it.
+    pub fn from_conf(conf: &Value, owner: &str) -> Result<Self, BuildError> {
         let c: MultiConf = crate::plugins::parse(MULTI, conf)?;
         if c.instances.is_empty() {
             return Err(invalid(
@@ -1035,12 +1050,6 @@ impl AiProxyMulti {
                     format!("instances[{}]: auth and weight are required", i + 1),
                 ));
             }
-            if ic.checks.is_some() {
-                return Err(invalid(
-                    MULTI,
-                    "instance health checks (checks) are not supported by this gateway yet",
-                ));
-            }
             if let Some(j) = instances.iter().position(|x| x.name == name) {
                 return Err(invalid(
                     MULTI,
@@ -1051,10 +1060,17 @@ impl AiProxyMulti {
                     ),
                 ));
             }
-            let inst = Instance::from_conf(MULTI, ic, name.clone()).map_err(|e| match e {
+            let checks = ic.checks.clone();
+            let mut inst = Instance::from_conf(MULTI, ic, name.clone()).map_err(|e| match e {
                 BuildError::Invalid(m) => BuildError::Invalid(format!("{m} (instance '{name}')")),
                 other => other,
             })?;
+            if let Some(checks) = checks {
+                inst.health = Some(
+                    inst.checker(&format!("{owner}|{MULTI}|{name}"), &checks)
+                        .map_err(|e| invalid(MULTI, format!("instances[{}]: {e}", i + 1)))?,
+                );
+            }
             instances.push(Arc::new(inst));
         }
         let balancer = match &c.balancer {
@@ -1077,12 +1093,10 @@ impl AiProxyMulti {
                         key: b.key.clone(),
                     }
                 }
-                Some("semantic") => {
-                    return Err(invalid(
-                        MULTI,
-                        "the semantic balancer is not supported by this gateway yet",
-                    ))
-                }
+                Some("semantic") => Balancer::Semantic(Box::new(
+                    super::semantic::Semantic::from_conf(c.semantic_opts.as_ref(), &c.instances)
+                        .map_err(|e| invalid(MULTI, e))?,
+                )),
                 Some(other) => {
                     return Err(invalid(
                         MULTI,
@@ -1211,9 +1225,16 @@ impl Plugin for AiProxyMulti {
                 Ok(r) => r,
                 Err(reply) => return Outcome::Reply(reply),
             };
-            let picked = match self.multi.pick(&[], req, ctx).await {
-                Ok(i) => i,
-                Err(e) => return Outcome::Reply(text_reply(503, &e)),
+            let picked = match &self.multi.balancer {
+                Balancer::Semantic(s) => {
+                    let choice = s.pick(request.protocol, &request.body).await;
+                    ctx.response_headers.extend(choice.headers);
+                    choice.index
+                }
+                _ => match self.multi.pick(&[], req, ctx).await {
+                    Ok(i) => i,
+                    Err(e) => return Outcome::Reply(text_reply(503, &e)),
+                },
             };
             ai(ctx).instance = self.multi.instances[picked].name.clone();
             ctx.origin = Some(Arc::new(Flight {
@@ -1438,7 +1459,7 @@ mod tests {
     }
 
     fn multi(conf: Value) -> AiProxyMulti {
-        AiProxyMulti::from_conf(&conf).unwrap()
+        AiProxyMulti::from_conf(&conf, "test").unwrap()
     }
 
     fn instance(name: &str, addr: &str, priority: i64) -> Value {
@@ -1490,21 +1511,74 @@ mod tests {
     }
 
     #[test]
+    fn multi_skips_unhealthy_instances() {
+        use crate::health::Outcome;
+        let (addr, _) = http_server(|_| chat_answer());
+        let checks = json!({"active": {"http_path": "/hc", "unhealthy": {"http_failures": 1}}});
+        let mut a = instance("a", &addr, 0);
+        a["checks"] = checks.clone();
+        a["auth"]["query"] = json!({"key": "k 1"});
+        let mut b = instance("b", &addr, 0);
+        b["checks"] = checks;
+        let p =
+            AiProxyMulti::from_conf(&json!({"instances": [a, b]}), "test/multi-health").unwrap();
+        // the probes carry the instance's credentials
+        let ha = p.multi.instances[0].health.clone().unwrap();
+        assert!(ha
+            .checker
+            .checks()
+            .active
+            .req_headers
+            .contains(&"x-instance: a".to_string()));
+        assert_eq!(ha.checker.checks().active.path, "/hc?key=k%201");
+        assert_eq!(
+            ha.port,
+            addr.rsplit(':').next().unwrap().parse::<u16>().unwrap()
+        );
+        let picks = |p: &AiProxyMulti| -> Vec<String> {
+            (0..4)
+                .map(|_| {
+                    let (req, mut ctx) = post("/chat", r#"{"messages":[]}"#);
+                    serve(p, &req, &mut ctx);
+                    ctx.ai.unwrap().instance
+                })
+                .collect()
+        };
+        ha.checker
+            .report(&ha.host, ha.port, Outcome::Status(Some(500)), true);
+        assert_eq!(picks(&p), vec!["b", "b", "b", "b"]);
+        // every instance unhealthy: all of them again
+        let hb = p.multi.instances[1].health.clone().unwrap();
+        hb.checker
+            .report(&hb.host, hb.port, Outcome::Status(Some(500)), true);
+        let mut all = picks(&p);
+        all.sort();
+        assert_eq!(all, vec!["a", "a", "b", "b"]);
+    }
+
+    #[test]
     fn multi_configuration_errors() {
-        let dup = AiProxyMulti::from_conf(&json!({"instances": [
+        let dup = AiProxyMulti::from_conf(
+            &json!({"instances": [
             {"name": "a", "provider": "openai", "weight": 1, "auth": {}},
-            {"name": "a", "provider": "openai", "weight": 1, "auth": {}}]}));
+            {"name": "a", "provider": "openai", "weight": 1, "auth": {}}]}),
+            "test",
+        );
         assert!(
             matches!(dup, Err(BuildError::Invalid(m)) if m.contains("duplicate instance name 'a' at instances[1] and instances[2]"))
         );
         let chash = AiProxyMulti::from_conf(
             &json!({"balancer": {"algorithm": "chash", "hash_on": "header"},
             "instances": [{"name": "a", "provider": "openai", "weight": 1, "auth": {}}]}),
+            "test",
         );
         assert!(chash.is_err());
-        let bad_endpoint = AiProxyMulti::from_conf(&json!({"instances": [
-            {"name": "a", "provider": "openai", "weight": 1, "auth": {}, "override": {"endpoint": "llm:80"}}]}));
+        let bad_endpoint = AiProxyMulti::from_conf(
+            &json!({"instances": [
+            {"name": "a", "provider": "openai", "weight": 1, "auth": {}, "override": {"endpoint": "llm:80"}}]}),
+            "test",
+        );
         assert!(bad_endpoint.is_err());
-        assert!(AiProxyMulti::from_conf(&json!({"instances": []})).is_err());
+        assert!(AiProxyMulti::from_conf(&json!({"instances": []}), "test").is_err());
     }
 }

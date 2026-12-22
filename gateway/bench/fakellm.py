@@ -181,6 +181,17 @@ class Llm(http.server.BaseHTTPRequestHandler):
             return self.predict(req, path, echo)
         if path.endswith("/chat/completions"):
             return self.openai_chat(req, model, echo)
+        if path.endswith("/embeddings") and model == "bag":
+            # the semantic balancer's embeddings: how often each topic word
+            # appears, so similarity follows the words
+            if self.headers.get("authorization") != "Bearer emb":
+                return self.send(401, json.dumps({"error": "bad key"}))
+            texts = req.get("input")
+            texts = [texts] if isinstance(texts, str) else texts
+            return self.send(200, json.dumps({"object": "list", "data": [
+                {"object": "embedding", "index": i,
+                 "embedding": [t.count(w) + 0.01 for w in ("code", "poem", "weather")]}
+                for i, t in enumerate(texts)]}))
         if path.endswith("/embeddings"):
             return self.send(200, json.dumps({
                 "object": "list", "model": model, "echo": echo,
@@ -194,6 +205,10 @@ class Llm(http.server.BaseHTTPRequestHandler):
     do_PUT = do_PATCH = do_DELETE = do_POST
 
     def do_GET(self):
+        if self.path.split("?")[0] == "/health":
+            ok = self.headers.get("authorization") == "Bearer hc" and "key=k%201" in self.path
+            self.send(200 if ok else 500, json.dumps({"ok": ok}))
+            return
         self.send(200, json.dumps({"passthrough": True, "echo": self.echo(b"")}))
 
     def token(self, raw):

@@ -744,7 +744,9 @@ pub fn build(
         ))),
         "uri-blocker" => Ok(Some(Box::new(restrictions::UriBlocker::from_conf(conf)?))),
         "ai-proxy" => Ok(Some(Box::new(ai::proxy::AiProxy::from_conf(conf)?))),
-        "ai-proxy-multi" => Ok(Some(Box::new(ai::proxy::AiProxyMulti::from_conf(conf)?))),
+        "ai-proxy-multi" => Ok(Some(Box::new(ai::proxy::AiProxyMulti::from_conf(
+            conf, owner,
+        )?))),
         "ai-rate-limiting" => Ok(Some(Box::new(
             ai::rate_limiting::AiRateLimiting::from_conf(conf, &key)?,
         ))),

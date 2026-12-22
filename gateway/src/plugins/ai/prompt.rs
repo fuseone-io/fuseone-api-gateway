@@ -60,9 +60,9 @@ fn message_texts(message: &Value, typed: bool) -> Vec<String> {
 
 /// A message as the guard reads it: role and text.
 #[derive(Debug, PartialEq)]
-struct Message {
-    role: Option<String>,
-    content: String,
+pub(crate) struct Message {
+    pub role: Option<String>,
+    pub content: String,
 }
 
 fn role(v: &Value) -> Option<String> {
@@ -70,7 +70,7 @@ fn role(v: &Value) -> Option<String> {
 }
 
 /// `protocols.get_messages`: each protocol's messages with their text.
-fn messages(protocol: Protocol, body: &Value) -> Vec<Message> {
+pub(crate) fn messages(protocol: Protocol, body: &Value) -> Vec<Message> {
     let mut out = Vec::new();
     let push = |out: &mut Vec<Message>, role: Option<String>, texts: Vec<String>| {
         if !texts.is_empty() {

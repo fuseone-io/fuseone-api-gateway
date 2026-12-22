@@ -16,6 +16,7 @@ pub mod prompt;
 pub mod provider;
 pub mod proxy;
 pub mod rate_limiting;
+pub mod semantic;
 pub mod sse;
 
 use crate::lua::{cjson_decode, lua_number};
