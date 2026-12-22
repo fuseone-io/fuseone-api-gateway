@@ -1073,6 +1073,56 @@ def keycloak_token(user):
         return json.loads(r.read())["access_token"]
 
 
+def keycloak_jwt_check(args):
+    """keycloak-jwt (FuseOne's own, fuseone-gw only): Keycloak's own tokens
+    against the expected answers."""
+    admin(args.admin, "consumers", {"username": "conffuse", "plugins": {
+        "keycloak-jwt": {"client_id": "fuse"}}})
+    kc = {"issuer": KC, "claims_to_headers": {"X-Sub": "sub", "X-Roles": "realm_access.roles"}}
+    route = lambda rid, conf: admin(args.admin, f"routes/b6-kj-{rid}", {
+        "uri": f"/conf/b6/kj-{rid}", "upstream_id": "bench", "plugins": {"keycloak-jwt": conf}})
+    route("plain", kc)
+    route("admin", {**kc, "required_realm_roles": ["admin"], "propagate_auth_header": False})
+    route("client-roles", {**kc, "required_client_roles": {"fuse": ["uma_protection"]}})
+    route("aud", {**kc, "audience": "somebody-else"})
+    route("other-realm", {**kc, "issuer": "http://keycloak:8080/realms/master"})
+    time.sleep(1.5)
+
+    def grant(user, scope=None):
+        form = {"grant_type": "password", "client_id": "fuse", "client_secret": "fuse-secret",
+                "username": user, "password": f"{user}-pw"}
+        if scope:
+            form["scope"] = scope
+        with urllib.request.urlopen(f"{KC_HOST}/protocol/openid-connect/token",
+                                    urllib.parse.urlencode(form).encode()) as r:
+            return json.loads(r.read())
+    ann, bob = grant("ann", "openid"), grant("bob")
+    as_ = lambda t: {"Authorization": f"Bearer {t}"}
+    checks = [
+        ("valid", "/conf/b6/kj-plain", as_(bob["access_token"]), 200,
+         lambda b: b["consumer"] == "conffuse" and b["auth"].startswith("Bearer ")),
+        ("query token", "/conf/b6/kj-plain?access_token=" + bob["access_token"], {}, 200, None),
+        ("ID token refused", "/conf/b6/kj-plain", as_(ann["id_token"]), 401, None),
+        ("refresh token refused", "/conf/b6/kj-plain", as_(ann["refresh_token"]), 401, None),
+        ("no token", "/conf/b6/kj-plain", {}, 401, None),
+        ("tampered", "/conf/b6/kj-plain", as_(bob["access_token"][:-4] + "AAAA"), 401, None),
+        ("admin role", "/conf/b6/kj-admin", as_(ann["access_token"]), 200,
+         lambda b: b["auth"] == ""),
+        ("admin role missing", "/conf/b6/kj-admin", as_(bob["access_token"]), 403, None),
+        ("client role missing", "/conf/b6/kj-client-roles", as_(ann["access_token"]), 403, None),
+        ("audience", "/conf/b6/kj-aud", as_(bob["access_token"]), 401, None),
+        ("other realm", "/conf/b6/kj-other-realm", as_(bob["access_token"]), 401, None),
+    ]
+    out = []
+    for name, path, headers, want, body_ok in checks:
+        status, _, body = http("GET", args.gw + path, headers, None)
+        ok = status == want
+        if ok and body_ok:
+            ok = body_ok(json.loads(body))
+        out.append((f"keycloak-jwt {name}", ok, f": {status} {body[:120]}" if not ok else ""))
+    return out
+
+
 def keycloak_cases():
     ann, bob = keycloak_token("ann"), keycloak_token("bob")
     as_ = lambda t: {"Authorization": f"Bearer {t}"}
@@ -1987,7 +2037,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + keycloak_jwt_check(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

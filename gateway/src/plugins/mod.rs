@@ -14,8 +14,8 @@ pub mod transform;
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
 pub use auth::{
-    authz_keycloak, basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, ldap_auth, opa,
-    openid_connect,
+    authz_keycloak, basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, keycloak_jwt,
+    ldap_auth, opa, openid_connect,
 };
 pub use security::{
     consumer_restriction, cors, csrf, request_validation, restrictions, threat_protection,
@@ -370,6 +370,8 @@ pub struct Consumers {
     pub by_hmac_key: HashMap<String, (Arc<Consumer>, String)>,
     /// ldap-auth user_dn -> consumer
     pub by_ldap_dn: HashMap<String, Arc<Consumer>>,
+    /// keycloak-jwt client_id -> consumer
+    pub by_keycloak_client: HashMap<String, Arc<Consumer>>,
 }
 
 impl Consumers {
@@ -458,6 +460,7 @@ pub const AUTH_PLUGINS: &[&str] = &[
     "jwt-auth",
     "hmac-auth",
     "ldap-auth",
+    "keycloak-jwt",
     "wolf-rbac",
     "multi-auth",
     "jwe-decrypt",
@@ -476,6 +479,7 @@ pub fn index_credential(
         "jwt-auth" => jwt_auth::index(conf, consumer, index),
         "hmac-auth" => hmac_auth::index(conf, consumer, index),
         "ldap-auth" => ldap_auth::index(conf, consumer, index),
+        "keycloak-jwt" => keycloak_jwt::index(conf, consumer, index),
         // Credentials of auth plugins this gateway does not run yet: routes
         // that use those plugins already fail closed.
         _ => Ok(()),
@@ -628,6 +632,7 @@ pub fn build(
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
         "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
         "ldap-auth" => Ok(Some(Box::new(ldap_auth::LdapAuth::from_conf(conf)?))),
+        "keycloak-jwt" => Ok(Some(Box::new(keycloak_jwt::KeycloakJwt::from_conf(conf)?))),
         "authz-keycloak" => Ok(Some(Box::new(authz_keycloak::AuthzKeycloak::from_conf(
             conf,
         )?))),

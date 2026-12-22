@@ -123,6 +123,7 @@ services:
     volumes:
       - ${APISIX_CONFIG:-./apisix.yaml}:/usr/local/apisix/conf/config.yaml:ro
       - ../../custom-plugins:/opt/custom-plugins:ro
+      - ./stubs:/opt/bench-stubs:ro
       - ./.logs:/logs
     environment: &secret-env
       BENCH_VAULT_TOKEN: bench-root
