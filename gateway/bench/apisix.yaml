@@ -98,6 +98,8 @@ plugins:
   - ai-cache
   - ai-rag
   - proxy-cache
+  - graphql-proxy-cache
+  - public-api
 plugin_attr:
   prometheus:
     export_addr:

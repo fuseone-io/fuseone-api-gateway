@@ -157,7 +157,7 @@ pub fn json_body(ctx: &PluginCtx, max: usize, too_large: u16) -> Result<(Value, 
 }
 
 /// Why a body is not JSON, in cjson's words where they can be told.
-fn json_error(body: &[u8]) -> String {
+pub(crate) fn json_error(body: &[u8]) -> String {
     match serde_json::from_slice::<Value>(body) {
         Err(e) if e.is_eof() => "Expected value but found T_END".into(),
         Err(e) => format!("invalid JSON at line {} column {}", e.line(), e.column()),

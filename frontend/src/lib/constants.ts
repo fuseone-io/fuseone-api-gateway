@@ -82,6 +82,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "limit-count", label: "Request Quota", description: "Limit total requests in a time window", category: "traffic", phase: "request", icon: "Hash" },
   { name: "traffic-split", label: "Traffic Split", description: "Split traffic between upstreams (canary)", category: "traffic", phase: "request", icon: "GitBranch" },
   { name: "request-id", label: "Request ID", description: "Add unique request ID header", category: "traffic", phase: "request", icon: "Fingerprint" },
+  { name: "public-api", label: "Public API", description: "Serve a plugin's own API (the GraphQL cache purge) on a route", category: "traffic", phase: "request", icon: "Globe" },
   { name: "proxy-cache", label: "Proxy Cache", description: "Cache upstream responses", category: "traffic", phase: "request", icon: "Database" },
   { name: "api-breaker", label: "Circuit Breaker", description: "Circuit breaker to protect unhealthy upstreams", category: "traffic", phase: "request", icon: "Zap" },
   { name: "proxy-mirror", label: "Traffic Mirror", description: "Mirror traffic to a secondary upstream", category: "traffic", phase: "request", icon: "Copy" },
@@ -148,6 +149,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "graphql-depth-limit", label: "Depth Limit", description: "Limit GraphQL query nesting depth to prevent abuse", category: "graphql", phase: "request", icon: "Layers" },
   { name: "graphql-complexity", label: "Complexity Limit", description: "Cost-based complexity analysis with field weights", category: "graphql", phase: "request", icon: "Calculator" },
   { name: "graphql-allowlist", label: "Query Allowlist", description: "Only allow pre-registered persisted queries", category: "graphql", phase: "request", icon: "ListChecks" },
+  { name: "graphql-proxy-cache", label: "GraphQL Cache", description: "Cache query answers; mutations always reach the upstream", category: "graphql", phase: "request", icon: "Database" },
   { name: "graphql-introspection-guard", label: "Introspection Guard", description: "Block introspection queries in production", category: "graphql", phase: "request", icon: "EyeOff" },
 ]
 

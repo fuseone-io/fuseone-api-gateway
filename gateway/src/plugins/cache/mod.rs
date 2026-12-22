@@ -7,6 +7,8 @@
 //! per process, with APISIX's defaults when nothing is given.
 
 pub mod disk;
+pub mod graphql_parse;
+pub mod graphql_proxy_cache;
 pub mod memory;
 pub mod proxy_cache;
 

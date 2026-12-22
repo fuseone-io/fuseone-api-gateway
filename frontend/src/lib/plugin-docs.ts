@@ -1212,6 +1212,41 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
     relatedPlugins: ["proxy-rewrite", "response-rewrite", "ai-cache"],
   },
 
+  "graphql-proxy-cache": {
+    overview:
+      "GraphQL Cache keeps the answers to GraphQL queries and serves them again from the gateway. Plain proxy caching does not fit GraphQL: every query goes to the same URL, usually as a POST, and the query itself is in the body. This plugin reads the query from GET (?query=) or POST (application/json or application/graphql), parses it, and keys the answer by the route, the consumer (or client address) and the whole request body, so the same query with other variables is another entry. A mutation is never cached: it goes to the upstream with the cache status BYPASS. Each answer carries Apisix-Cache-Status (MISS, HIT, EXPIRED, BYPASS) and Apisix-Cache-Key, the key you give the purge API.",
+    useCases: [
+      "Cache read-mostly GraphQL queries (catalogs, configuration, profiles) without touching the GraphQL server",
+      "Absorb traffic peaks on popular queries",
+      "Give each consumer their own cached answers for queries that depend on who asks",
+    ],
+    bestPractices: [
+      "Leave Per-Consumer Entries on unless the answers are the same for everyone",
+      "Use a short Cache TTL for data that changes, and purge entries when the data behind them changes",
+      "To purge, read Apisix-Cache-Key from a cached answer and send PURGE /apisix/plugin/graphql-proxy-cache/{strategy}/{route_id}/{key} to a route with Public API (and authentication)",
+      "Send queries the same way each time: the key covers the body byte for byte, so other spacing or field order is another entry",
+    ],
+    cautions: [
+      "Only GET and POST are accepted (405 otherwise); a body that is not a GraphQL query answers 400",
+      "The parser knows less than the GraphQL spec: subscription, null and block strings are refused with 400, as are queries nested deeper than about 65 levels",
+      "The memory strategy does not survive a restart, and each gateway instance has its own cache",
+      "The key includes the route's configuration version: changing the plugin's settings starts with empty entries",
+    ],
+    examples: [
+      {
+        title: "Cache Queries in Memory for a Minute",
+        description: "Query answers kept 60 seconds in the memory zone, per consumer",
+        config: { cache_strategy: "memory", cache_zone: "memory_cache", cache_ttl: 60 },
+      },
+      {
+        title: "Shared Disk Cache",
+        description: "Answers that are the same for everyone, on disk for five minutes",
+        config: { cache_strategy: "disk", cache_zone: "disk_cache_one", consumer_isolation: false },
+      },
+    ],
+    relatedPlugins: ["public-api", "proxy-cache", "graphql-depth-limit"],
+  },
+
   "api-breaker": {
     overview:
       "API Breaker implements the circuit breaker pattern to protect upstream services from cascading failures. It monitors upstream error rates and, when failures exceed a configurable threshold, 'opens' the circuit to return errors immediately without forwarding requests. After a cooldown period, the circuit enters a 'half-open' state where a limited number of test requests are allowed through to check if the upstream has recovered.",
@@ -3994,37 +4029,27 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "public-api": {
     overview:
-      "Public API exposes an internal plugin's API endpoint as a public route on the gateway. Some plugins (like batch-requests or jwt-auth) have internal endpoints that are not accessible by default. This plugin allows you to create a route that forwards to those internal plugin APIs, making them available to external clients.",
+      "Public API serves a plugin's own API on a route. Plugin APIs are not reachable until a route with public-api exposes them, so you choose where they live and which plugins (authentication, IP restriction) guard them. The gateway has one such API: the GraphQL cache purge, PURGE /apisix/plugin/graphql-proxy-cache/{strategy}/{route_id}/{key}. Any other request to the route answers 404.",
     useCases: [
-      "Expose the batch-requests endpoint so clients can send batch API calls",
-      "Make the jwt-auth token signing endpoint available for clients to obtain tokens",
-      "Expose plugin health check or status endpoints to external monitoring systems",
-      "Create public access to internal plugin APIs that need to be called directly by clients",
+      "Let a service remove a GraphQL answer from the cache after the data behind it changed",
+      "Put the purge API behind key-auth or jwt-auth so only trusted callers reach it",
     ],
     bestPractices: [
-      "Always protect public-api routes with authentication — exposing internal APIs without auth is a security risk",
-      "Only expose the specific plugin APIs that clients genuinely need access to",
-      "Use IP restriction in addition to authentication to limit access to known clients",
-      "Document which internal APIs you expose so other teams know they are available",
+      "Give the route the path /apisix/plugin/graphql-proxy-cache/* and leave API Path empty",
+      "Always add an authentication plugin to the route: without one, anyone can purge entries",
+      "Add IP restriction when only internal services should call it",
     ],
     cautions: [
-      "Exposing internal plugin APIs increases your attack surface — carefully evaluate what you make public",
-      "Some internal APIs may return sensitive information about gateway configuration or state",
-      "The plugin URI must match exactly the internal API path — mismatches will return 404",
-      "Without proper auth, anyone can call the exposed internal API",
+      "Without authentication, anyone who can reach the gateway can empty cache entries",
+      "A fixed API Path serves that one path whatever the request's: leave it empty for the purge API",
     ],
     examples: [
       {
-        title: "Expose Batch Requests API",
-        description: "Make the batch-requests pipeline endpoint publicly accessible",
-        config: { uri: "/apisix/batch-requests" },
-      },
-      {
-        title: "Expose JWT Sign Endpoint",
-        description: "Allow clients to request JWT tokens via a public route",
-        config: { uri: "/apisix/plugin/jwt/sign" },
+        title: "Expose the GraphQL Cache Purge",
+        description: "On a route whose path is /apisix/plugin/graphql-proxy-cache/*, guarded by key-auth on the same route",
+        config: {},
       },
     ],
-    relatedPlugins: ["batch-requests", "jwt-auth"],
+    relatedPlugins: ["graphql-proxy-cache", "key-auth", "ip-restriction"],
   },
 }

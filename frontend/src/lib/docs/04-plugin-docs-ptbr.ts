@@ -1159,7 +1159,7 @@ O upstream sem a chave \`upstream\` recebe o tráfego restante no upstream padr�
 O campo \`cache_key\` define como a chave de cache é composta. O \`cache_ttl\` define o tempo de vida em segundos. O \`cache_bypass\` permite forçar a busca no upstream (ex: se o parâmetro \`nocache=1\` estiver presente).
 
 **Headers de resposta:**
-- \`X-Cache-Status\`: HIT (do cache), MISS (do upstream) ou BYPASS (ignorou cache)
+- \`Apisix-Cache-Status\`: HIT (do cache), MISS (do upstream), EXPIRED, STALE ou BYPASS (ignorou cache)
 
 > **Nota:** Apenas requisições GET são cacheadas por padrão. Respostas com \`Set-Cookie\` ou \`Cache-Control: no-cache\` não são cacheadas.
 
@@ -3044,6 +3044,7 @@ O API Gateway oferece os seguintes plugins para proteger APIs GraphQL:
 - **graphql-complexity**: Análise de custo/complexidade com pesos por campo
 - **graphql-allowlist**: Permite apenas consultas pré-registradas (persisted queries)
 - **graphql-introspection-guard**: Bloqueia consultas de introspection em produção
+- **graphql-proxy-cache**: Guarda as respostas de consultas (mutations passam direto)
 
 > **Dica:** Para APIs GraphQL em produção, habilite pelo menos \`graphql-depth-limit\` e \`graphql-introspection-guard\` como proteção básica. Para máxima segurança, use \`graphql-allowlist\` com persisted queries.`,
           subsections: [
@@ -3211,6 +3212,39 @@ O plugin detecta automaticamente consultas que incluem \`__schema\` ou \`__type\
 - Habilite em produção, desabilite em desenvolvimento e staging
 - Forneça documentação da API por outros meios (Swagger/AsyncAPI gerado, portal de desenvolvedor)
 - Combine com \`graphql-allowlist\` para máxima segurança`,
+            },
+            {
+              id: "graphql-proxy-cache",
+              title: "graphql-proxy-cache",
+              body: `O plugin **graphql-proxy-cache** guarda as respostas de consultas GraphQL e as serve de novo pelo gateway, sem chamar o servidor GraphQL.
+
+**Por que não usar o proxy-cache?** Em GraphQL todas as consultas vão para a mesma URL, quase sempre por POST, com a consulta no corpo. O proxy-cache chaveia pela URL e não lê o corpo. O graphql-proxy-cache lê a consulta (GET \`?query=\` ou POST \`application/json\` / \`application/graphql\`), confere que ela é GraphQL válido e chaveia pela rota, pelo consumidor (ou endereço do cliente) e pelo corpo inteiro: a mesma consulta com outras variáveis é outra entrada.
+
+**Mutations nunca são cacheadas:** vão ao upstream com \`Apisix-Cache-Status: BYPASS\`.
+
+**Configuração:**
+
+\`\`\`json
+{
+  "cache_strategy": "memory",
+  "cache_zone": "memory_cache",
+  "cache_ttl": 60,
+  "consumer_isolation": true
+}
+\`\`\`
+
+**Headers de resposta:**
+- \`Apisix-Cache-Status\`: MISS, HIT, EXPIRED ou BYPASS
+- \`Apisix-Cache-Key\`: a chave da entrada, usada para removê-la
+
+**Removendo uma entrada (purge):** crie uma rota com o caminho \`/apisix/plugin/graphql-proxy-cache/*\`, o plugin \`public-api\` e um plugin de autenticação. Depois envie \`PURGE /apisix/plugin/graphql-proxy-cache/{strategy}/{route_id}/{chave}\`: 200 removida, 404 não encontrada, 400 estratégia errada.
+
+> **Atenção:** só GET e POST são aceitos (405 nos outros). Um corpo que não é consulta GraphQL responde 400. O parser recusa \`subscription\`, \`null\`, block strings e consultas aninhadas além de uns 65 níveis.
+
+**Boas práticas:**
+- Mantenha \`consumer_isolation\` ligado, a menos que a resposta seja igual para todos
+- Use TTL curto para dados que mudam e faça purge quando os dados mudarem
+- Envie a consulta sempre igual: espaços ou ordem de campos diferentes geram outra entrada`,
             },
           ],
         },
