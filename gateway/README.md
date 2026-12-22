@@ -588,6 +588,8 @@ error pages (502, 504) and run the response phases, as in APISIX.
   Its `tls` is honored (TLS to the server, certificate verified against the server's
   name); APISIX passes it to lua-resty-logger-socket, which reads `ssl`, so APISIX
   always sends in the clear. A send that fails is logged (APISIX drops it silently).
+  Text that reached `flush_limit` while a send was under way is sent after it (APISIX
+  leaves it in the buffer until the next entry).
   The line's APP-NAME stays `apisix` and its PROCID is the gateway's process id.
 - Secrets: references are resolved with each configuration, not with each
   request, and a manager that fails keeps the last value it gave. Vault's KV

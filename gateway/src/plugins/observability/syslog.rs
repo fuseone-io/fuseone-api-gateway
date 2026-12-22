@@ -146,10 +146,22 @@ impl SocketLogger {
     }
 
     /// Sends the buffer; a flush already under way leaves it for the next.
+    /// Text that reached `flush_limit` while a flush was under way is sent
+    /// after it (the Lua logger leaves it for the next text logged).
     async fn flush(self: Arc<Self>) {
-        if self.flushing.swap(true, Ordering::AcqRel) {
-            return;
+        loop {
+            if self.flushing.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            self.flush_once().await;
+            self.flushing.store(false, Ordering::Release);
+            if self.pending().data.len() < self.flush_limit {
+                return;
+            }
         }
+    }
+
+    async fn flush_once(&self) {
         let mut packet = Vec::new();
         let mut result = Ok(());
         for attempt in 0..=MAX_RETRY {
@@ -180,7 +192,6 @@ impl SocketLogger {
                  retries: {e}"
             ));
         }
-        self.flushing.store(false, Ordering::Release);
     }
 
     async fn send(&self, packet: &[u8]) -> Result<(), String> {
@@ -465,6 +476,25 @@ mod tests {
         logger.log(b"two\n").unwrap();
         let n = sock.recv(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"two\n");
+    }
+
+    #[tokio::test]
+    async fn text_logged_during_a_flush_is_sent_after_it() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = sock.local_addr().unwrap().port();
+        let logger = Arc::new(SocketLogger::new(target(port, true), 1, 100));
+        for line in ["a\n", "b\n", "c\n", "d\n"] {
+            logger.log(line.as_bytes()).unwrap();
+        }
+        // every line arrives, without a further one to push them out
+        let mut got = Vec::new();
+        let mut buf = [0u8; 100];
+        while got.len() < 8 {
+            let r = tokio::time::timeout(Duration::from_secs(2), sock.recv(&mut buf)).await;
+            let n = r.expect("all lines sent").unwrap();
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"a\nb\nc\nd\n");
     }
 
     #[tokio::test]

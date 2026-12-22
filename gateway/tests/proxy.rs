@@ -3337,7 +3337,12 @@ fn stream_traffic_split_and_syslog() {
     // each connection is logged when it ends
     eventually("connections logged", || {
         let lines = lines.lock().unwrap();
-        let entries: Vec<Value> = lines.iter().map(|l| syslog_entry(l, "-")).collect();
+        // a datagram holds the lines buffered together
+        let entries: Vec<Value> = lines
+            .iter()
+            .flat_map(|d| d.split_inclusive('\n'))
+            .map(|l| syslog_entry(l, "-"))
+            .collect();
         let served = entries.iter().any(|e| {
             e["route_id"] == "split"
                 && e["status"] == "200"
@@ -3371,7 +3376,8 @@ fn syslog_sends_http_entries() {
         .unwrap();
     assert_eq!(r.status(), 200);
     eventually("the request logged", || !lines.lock().unwrap().is_empty());
-    let e = syslog_entry(&lines.lock().unwrap()[0], "api.test");
+    let first = lines.lock().unwrap()[0].clone();
+    let e = syslog_entry(first.split_inclusive('\n').next().unwrap(), "api.test");
     assert_eq!(e["route_id"], "r1");
     assert_eq!(e["request"]["uri"], "/get?x=1");
     assert_eq!(e["response"]["status"], 200);

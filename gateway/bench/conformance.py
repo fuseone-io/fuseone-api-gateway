@@ -3509,7 +3509,9 @@ def syslog_crosscheck(args):
         out = {"apisix": [], "gw": []}
         for sender, conn, text in records:
             if sender in senders:
-                out[senders[sender]].append((conn, text))
+                # a datagram holds the lines buffered together
+                for line in text.splitlines():
+                    out[senders[sender]].append((conn, line))
         return out
 
     def probe_free(entry, gw):
