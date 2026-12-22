@@ -1073,16 +1073,16 @@ def keycloak_token(user):
         return json.loads(r.read())["access_token"]
 
 
-def keycloak_jwt_check(args):
-    """keycloak-jwt (FuseOne's own, fuseone-gw only): Keycloak's own tokens
+def oidc_jwt_check(args):
+    """oidc-jwt (FuseOne's own, fuseone-gw only): Keycloak's own tokens
     against the expected answers."""
     admin(args.admin, "consumers", {"username": "conffuse", "plugins": {
-        "keycloak-jwt": {"client_id": "fuse"}}})
-    kc = {"issuer": KC, "claims_to_headers": {"X-Sub": "sub", "X-Roles": "realm_access.roles"}}
+        "oidc-jwt": {"client_id": "fuse"}}})
+    kc = {"provider": "keycloak", "issuer": KC, "claims_to_headers": {"X-Sub": "sub", "X-Roles": "realm_access.roles"}}
     route = lambda rid, conf: admin(args.admin, f"routes/b6-kj-{rid}", {
-        "uri": f"/conf/b6/kj-{rid}", "upstream_id": "bench", "plugins": {"keycloak-jwt": conf}})
+        "uri": f"/conf/b6/kj-{rid}", "upstream_id": "bench", "plugins": {"oidc-jwt": conf}})
     route("plain", kc)
-    route("admin", {**kc, "required_realm_roles": ["admin"], "propagate_auth_header": False})
+    route("admin", {**kc, "required_roles": ["admin"], "propagate_auth_header": False})
     route("client-roles", {**kc, "required_client_roles": {"fuse": ["uma_protection"]}})
     route("aud", {**kc, "audience": "somebody-else"})
     route("other-realm", {**kc, "issuer": "http://keycloak:8080/realms/master"})
@@ -1119,7 +1119,7 @@ def keycloak_jwt_check(args):
         ok = status == want
         if ok and body_ok:
             ok = body_ok(json.loads(body))
-        out.append((f"keycloak-jwt {name}", ok, f": {status} {body[:120]}" if not ok else ""))
+        out.append((f"oidc-jwt {name}", ok, f": {status} {body[:120]}" if not ok else ""))
     return out
 
 
@@ -2037,7 +2037,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + keycloak_jwt_check(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

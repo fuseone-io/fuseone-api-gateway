@@ -61,7 +61,7 @@ plugins:
   - opa
   - ldap-auth
   - authz-keycloak
-  - keycloak-jwt
+  - oidc-jwt
   - openid-connect
   - graphql-allowlist
   - graphql-depth-limit

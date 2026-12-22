@@ -1,19 +1,25 @@
-//! `keycloak-jwt`: FuseOne's own. Keycloak access tokens as credentials,
-//! after Gravitee's JWT plan.
+//! `oidc-jwt`: FuseOne's own. Access tokens of an OpenID Connect provider
+//! as credentials, after Gravitee's JWT plan, with presets for Keycloak,
+//! Okta, Auth0 and Microsoft Entra ID (`provider`).
 //!
 //! The token (`Authorization: Bearer`, else the `access_token` query
-//! argument) is verified with the realm's keys: the JWKS its discovery
-//! document names (`issuer` is the realm URL), a `jwks_uri`, or a
+//! argument) is verified with the provider's keys: the JWKS its discovery
+//! document names (`issuer`, or `discovery`), a `jwks_uri`, or a
 //! `public_key`. Then:
-//! - `iss` must be the realm, `aud` one of `audience` when given, `exp` and
-//!   `nbf` hold (with `clock_skew`), and `typ` one of `token_types`
-//!   (`Bearer`: Keycloak's ID and refresh tokens are refused);
-//! - the client claim (`client_id_claim`, by default `azp`, else `aud`, else
-//!   `client_id`, as Gravitee reads it) names the consumer whose credential
-//!   is `{"client_id": ...}`;
-//! - `required_realm_roles` (`realm_access.roles`), `required_client_roles`
-//!   (`resource_access.<client>.roles`) and `required_scopes` (`scope`) must
-//!   all be held, else 403;
+//! - `iss` must be `issuer` (Entra's `{tenantid}` placeholder is the token's
+//!   `tid`, limited to `allowed_tenants` when given), `aud` one of `audience`
+//!   when given, `exp` and `nbf` hold (with `clock_skew`), and `typ` one of
+//!   `token_types` when given (Keycloak: `Bearer`, so its ID and refresh
+//!   tokens are refused);
+//! - the client claim (`client_id_claim`, else the provider's: Keycloak
+//!   `azp`/`aud`/`client_id` as Gravitee reads it, Okta `cid`, Auth0
+//!   `azp`/`client_id`, Entra `azp`/`appid`) names the consumer whose
+//!   credential is `{"client_id": ...}`;
+//! - `required_roles` (in `roles_claim`, else the provider's: Keycloak
+//!   `realm_access.roles`, Okta `groups`, Auth0 `permissions`, Entra
+//!   `roles`), Keycloak's `required_client_roles`
+//!   (`resource_access.<client>.roles`) and `required_scopes` (`scopes_claim`,
+//!   else `scope`, or `scp` for Okta and Entra) must all be held, else 403;
 //! - `claims_to_headers` sends claims upstream (the client's headers of the
 //!   same names are replaced or removed), and `propagate_auth_header: false`
 //!   keeps the token from the upstream.
@@ -33,7 +39,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-const NAME: &str = "keycloak-jwt";
+const NAME: &str = "oidc-jwt";
 /// An unknown `kid` refetches the JWKS at most this often.
 const REFETCH_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -60,7 +66,9 @@ impl OneOrMany {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Conf {
+    provider: Option<String>,
     issuer: Option<String>,
+    discovery: Option<String>,
     jwks_uri: Option<String>,
     public_key: Option<String>,
     algorithms: Option<Vec<String>>,
@@ -68,12 +76,16 @@ struct Conf {
     token_types: Option<Vec<String>>,
     #[serde(default)]
     clock_skew: i64,
-    client_id_claim: Option<String>,
+    client_id_claim: Option<OneOrMany>,
+    roles_claim: Option<OneOrMany>,
+    scopes_claim: Option<String>,
+    #[serde(default)]
+    allowed_tenants: Vec<String>,
     #[serde(default = "yes")]
     consumer_required: bool,
     anonymous_consumer: Option<String>,
     #[serde(default)]
-    required_realm_roles: Vec<String>,
+    required_roles: Vec<String>,
     #[serde(default)]
     required_client_roles: HashMap<String, Vec<String>>,
     #[serde(default)]
@@ -98,18 +110,88 @@ enum Keys {
     Given(Vec<DecodingKey>),
 }
 
-pub struct KeycloakJwt {
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Provider {
+    Keycloak,
+    Okta,
+    Auth0,
+    Entra,
+    Generic,
+}
+
+impl Provider {
+    fn parse(name: Option<&str>) -> Result<Self, BuildError> {
+        Ok(match name.unwrap_or("generic") {
+            "keycloak" => Provider::Keycloak,
+            "okta" => Provider::Okta,
+            "auth0" => Provider::Auth0,
+            "entra" => Provider::Entra,
+            "generic" => Provider::Generic,
+            other => {
+                return Err(invalid(
+                    NAME,
+                    format!("provider {other}: use keycloak, okta, auth0, entra or generic"),
+                ))
+            }
+        })
+    }
+
+    fn client_claims(self) -> &'static [&'static str] {
+        match self {
+            Provider::Keycloak => &["azp", "aud", "client_id"],
+            Provider::Okta => &["cid"],
+            Provider::Auth0 => &["azp", "client_id"],
+            Provider::Entra => &["azp", "appid"],
+            Provider::Generic => &["azp", "client_id", "aud"],
+        }
+    }
+
+    fn roles_claims(self) -> &'static [&'static str] {
+        match self {
+            Provider::Keycloak => &["realm_access.roles"],
+            Provider::Okta => &["groups"],
+            Provider::Auth0 => &["permissions"],
+            Provider::Entra => &["roles"],
+            Provider::Generic => &[],
+        }
+    }
+
+    fn scopes_claim(self) -> &'static str {
+        match self {
+            Provider::Okta | Provider::Entra => "scp",
+            _ => "scope",
+        }
+    }
+
+    fn token_types(self) -> Vec<String> {
+        match self {
+            Provider::Keycloak => vec!["Bearer".into()],
+            _ => Vec::new(),
+        }
+    }
+}
+
+fn path(p: &str) -> Vec<String> {
+    p.split('.').map(str::to_string).collect()
+}
+
+pub struct OidcJwt {
     issuer: Option<String>,
+    /// `issuer` holds Entra's `{tenantid}`.
+    tenant_template: bool,
     discovery: Option<String>,
     keys: Keys,
     algorithms: Vec<Algorithm>,
     audience: Option<Vec<String>>,
     token_types: Vec<String>,
     clock_skew: u64,
-    client_id_claim: Option<String>,
+    client_id_claims: Vec<String>,
+    roles_claims: Vec<Vec<String>>,
+    scopes_claim: Vec<String>,
+    allowed_tenants: Vec<String>,
     consumer_required: bool,
     anonymous_consumer: Option<String>,
-    required_realm_roles: Vec<String>,
+    required_roles: Vec<String>,
     required_client_roles: Vec<(String, Vec<String>)>,
     required_scopes: Vec<String>,
     claims_to_headers: Vec<(String, Vec<String>)>,
@@ -183,22 +265,49 @@ fn header_value(v: &Value) -> Option<String> {
     }
 }
 
-impl KeycloakJwt {
+impl OidcJwt {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: Conf = parse(NAME, conf)?;
+        let provider = Provider::parse(c.provider.as_deref())?;
         let given = [c.jwks_uri.is_some(), c.public_key.is_some()];
         if given.iter().filter(|g| **g).count() > 1 {
             return Err(invalid(NAME, "set jwks_uri or public_key, not both"));
         }
-        if c.issuer.is_none() && c.jwks_uri.is_none() && c.public_key.is_none() {
+        if c.issuer.is_none()
+            && c.discovery.is_none()
+            && c.jwks_uri.is_none()
+            && c.public_key.is_none()
+        {
             return Err(invalid(
                 NAME,
-                "set issuer (the realm URL), jwks_uri or public_key",
+                "set issuer, discovery, jwks_uri or public_key",
             ));
         }
-        let issuer = c.issuer.map(|i| i.trim_end_matches('/').to_string());
+        // Keycloak's and Okta's issuers have no trailing slash; Auth0's and
+        // Entra v1's have one: kept as written
+        let issuer = c.issuer;
         if let Some(i) = &issuer {
             http_url("issuer", i)?;
+        }
+        if let Some(d) = &c.discovery {
+            http_url("discovery", d)?;
+        }
+        let tenant_template = issuer.as_deref().is_some_and(|i| i.contains("{tenantid}"));
+        if !c.allowed_tenants.is_empty() && provider != Provider::Entra {
+            return Err(invalid(NAME, "allowed_tenants is for provider entra"));
+        }
+        if !c.required_client_roles.is_empty() && provider != Provider::Keycloak {
+            return Err(invalid(
+                NAME,
+                "required_client_roles is for provider keycloak",
+            ));
+        }
+        let roles_claims: Vec<Vec<String>> = match c.roles_claim {
+            Some(r) => r.into_vec().iter().map(|p| path(p)).collect(),
+            None => provider.roles_claims().iter().map(|p| path(p)).collect(),
+        };
+        if !c.required_roles.is_empty() && roles_claims.is_empty() {
+            return Err(invalid(NAME, "required_roles needs roles_claim"));
         }
         if let Some(u) = &c.jwks_uri {
             http_url("jwks_uri", u)?;
@@ -257,25 +366,41 @@ impl KeycloakJwt {
             .danger_accept_invalid_certs(!c.ssl_verify)
             .build()
             .map_err(|e| invalid(NAME, e))?;
-        Ok(KeycloakJwt {
-            discovery: issuer
-                .as_ref()
-                .map(|i| format!("{i}/.well-known/openid-configuration")),
+        Ok(OidcJwt {
+            discovery: c.discovery.or_else(|| {
+                // Entra's multi-tenant issuer: the keys are common to all
+                let i = issuer.as_deref()?.replace("{tenantid}", "common");
+                Some(format!(
+                    "{}/.well-known/openid-configuration",
+                    i.trim_end_matches('/')
+                ))
+            }),
+            tenant_template,
             issuer,
             keys,
             algorithms,
             audience: c.audience.map(OneOrMany::into_vec),
-            token_types: c.token_types.unwrap_or_else(|| vec!["Bearer".into()]),
+            token_types: c.token_types.unwrap_or_else(|| provider.token_types()),
             clock_skew: c.clock_skew as u64,
-            client_id_claim: c.client_id_claim,
+            client_id_claims: match c.client_id_claim {
+                Some(c) => c.into_vec(),
+                None => provider
+                    .client_claims()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect(),
+            },
+            roles_claims,
+            scopes_claim: path(c.scopes_claim.as_deref().unwrap_or(provider.scopes_claim())),
+            allowed_tenants: c.allowed_tenants,
             consumer_required: c.consumer_required,
             anonymous_consumer: c.anonymous_consumer,
-            required_realm_roles: c.required_realm_roles,
+            required_roles: c.required_roles,
             required_client_roles,
             required_scopes: c.required_scopes,
             claims_to_headers,
             propagate_auth_header: c.propagate_auth_header,
-            realm: auth::realm(NAME, c.realm, "keycloak")?,
+            realm: auth::realm(NAME, c.realm, "oidc")?,
             client,
             discovered: Mutex::new(None),
         })
@@ -438,7 +563,9 @@ impl KeycloakJwt {
             None => validation.validate_aud = false,
         }
         if let Some(iss) = &self.issuer {
-            validation.set_issuer(&[iss]);
+            if !self.tenant_template {
+                validation.set_issuer(&[iss]);
+            }
             validation.required_spec_claims.insert("iss".into());
         }
         let keys = self
@@ -449,7 +576,12 @@ impl KeycloakJwt {
             match jsonwebtoken::decode::<Value>(token, key, &validation) {
                 Ok(data) => {
                     let typ = data.claims.get("typ").and_then(Value::as_str);
-                    if typ.is_some_and(|t| !self.token_types.iter().any(|x| x == t)) {
+                    if !self.token_types.is_empty()
+                        && typ.is_some_and(|t| !self.token_types.iter().any(|x| x == t))
+                    {
+                        return Err(invalid_token);
+                    }
+                    if !self.tenant_ok(&data.claims) {
                         return Err(invalid_token);
                     }
                     return Ok(data.claims);
@@ -473,28 +605,44 @@ impl KeycloakJwt {
         })
     }
 
-    /// Gravitee's client id: the configured claim, else `azp`, else a single
-    /// `aud`, else `client_id`.
+    /// Entra: the issuer with the token's tenant, which must be allowed.
+    fn tenant_ok(&self, claims: &Value) -> bool {
+        let tid = claims.get("tid").and_then(Value::as_str);
+        if !self.allowed_tenants.is_empty()
+            && !tid.is_some_and(|t| self.allowed_tenants.iter().any(|a| a == t))
+        {
+            return false;
+        }
+        if !self.tenant_template {
+            return true;
+        }
+        let (Some(iss), Some(tid)) = (self.issuer.as_deref(), tid) else {
+            return false;
+        };
+        claims.get("iss").and_then(Value::as_str) == Some(&iss.replace("{tenantid}", tid))
+    }
+
+    /// The client id: the first of the client claims the token has (Gravitee
+    /// reads `azp`, then `aud`, then `client_id`).
     fn client_id<'a>(&self, claims: &'a Value) -> Vec<&'a str> {
-        match &self.client_id_claim {
-            Some(c) => strings(claims.get(c)),
-            None => {
-                for c in ["azp", "aud", "client_id"] {
-                    let found = strings(claims.get(c));
-                    if !found.is_empty() {
-                        return found;
-                    }
-                }
-                Vec::new()
+        for c in &self.client_id_claims {
+            let found = strings(claims.get(c));
+            if !found.is_empty() {
+                return found;
             }
         }
+        Vec::new()
     }
 
     fn authorized(&self, claims: &Value) -> bool {
         let has_all =
             |held: Vec<&str>, wanted: &[String]| wanted.iter().all(|w| held.contains(&w.as_str()));
-        let realm_roles = strings(claims.pointer("/realm_access/roles"));
-        if !has_all(realm_roles, &self.required_realm_roles) {
+        let roles: Vec<&str> = self
+            .roles_claims
+            .iter()
+            .flat_map(|p| strings(claim(claims, p)))
+            .collect();
+        if !has_all(roles, &self.required_roles) {
             return false;
         }
         for (client, roles) in &self.required_client_roles {
@@ -508,11 +656,11 @@ impl KeycloakJwt {
                 return false;
             }
         }
-        let scopes: Vec<&str> = claims
-            .get("scope")
-            .and_then(Value::as_str)
-            .map(|s| s.split(' ').filter(|x| !x.is_empty()).collect())
-            .unwrap_or_default();
+        // a space-separated string (scope, Entra's scp) or a list (Okta's scp)
+        let scopes: Vec<&str> = match claim(claims, &self.scopes_claim) {
+            Some(Value::String(s)) => s.split(' ').filter(|x| !x.is_empty()).collect(),
+            other => strings(other),
+        };
         has_all(scopes, &self.required_scopes)
     }
 
@@ -564,7 +712,7 @@ impl KeycloakJwt {
         let consumer: Option<Arc<Consumer>> = self
             .client_id(&claims)
             .iter()
-            .find_map(|id| consumers.by_keycloak_client.get(*id).cloned());
+            .find_map(|id| consumers.by_oidc_client.get(*id).cloned());
         match consumer {
             Some(c) => ctx.consumer = Some(c),
             None if self.consumer_required => return fail(ctx, "Invalid consumer"),
@@ -598,21 +746,18 @@ pub fn index(conf: &Value, consumer: &Arc<Consumer>, idx: &mut Consumers) -> Res
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
     else {
-        return Err("keycloak-jwt credential needs client_id".into());
+        return Err("oidc-jwt credential needs client_id".into());
     };
-    match idx
-        .by_keycloak_client
-        .insert(id.to_string(), consumer.clone())
-    {
+    match idx.by_oidc_client.insert(id.to_string(), consumer.clone()) {
         Some(other) => Err(format!(
-            "consumers {} and {} share the keycloak-jwt client_id {id}",
+            "consumers {} and {} share the oidc-jwt client_id {id}",
             other.username, consumer.username
         )),
         None => Ok(()),
     }
 }
 
-impl Plugin for KeycloakJwt {
+impl Plugin for OidcJwt {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -713,6 +858,15 @@ mod tests {
                "email": "ann@example.com"})
     }
 
+    /// The plugin with the Keycloak preset unless `provider` is given.
+    fn kc(conf: &Value) -> Result<OidcJwt, BuildError> {
+        let mut conf = conf.clone();
+        if conf.get("provider").is_none() {
+            conf["provider"] = json!("keycloak");
+        }
+        OidcJwt::from_conf(&conf)
+    }
+
     fn consumers() -> Consumers {
         let mut c = Consumers::default();
         let app = c.add("fuse-app");
@@ -720,7 +874,7 @@ mod tests {
         c
     }
 
-    fn run(p: &KeycloakJwt, req: &Req, ctx: &mut PluginCtx) -> Outcome {
+    fn run(p: &OidcJwt, req: &Req, ctx: &mut PluginCtx) -> Outcome {
         block_on(p.access_io(&req.info(), ctx, &consumers()))
     }
 
@@ -742,7 +896,7 @@ mod tests {
     #[test]
     fn a_realm_token_identifies_the_client_consumer() {
         let (iss, seen) = realm();
-        let p = KeycloakJwt::from_conf(&json!({"issuer": iss,
+        let p = kc(&json!({"issuer": iss,
             "claims_to_headers": {"X-User-ID": "sub", "X-Roles": "realm_access.roles", "X-None": "nope"}}))
         .unwrap();
         let mut ctx = PluginCtx::default();
@@ -771,7 +925,7 @@ mod tests {
     #[test]
     fn tokens_that_do_not_hold_are_refused() {
         let (iss, _) = realm();
-        let p = KeycloakJwt::from_conf(&json!({"issuer": iss, "audience": "account"})).unwrap();
+        let p = kc(&json!({"issuer": iss, "audience": "account"})).unwrap();
         let ask = |c: Value, kid: Option<&str>| {
             refused(run(&p, &bearer(&token(&c, kid)), &mut PluginCtx::default()))
         };
@@ -841,10 +995,9 @@ mod tests {
         ) else {
             panic!()
         };
-        assert!(r.headers.contains(&(
-            "www-authenticate".into(),
-            "Bearer realm=\"keycloak\"".into()
-        )));
+        assert!(r
+            .headers
+            .contains(&("www-authenticate".into(), "Bearer realm=\"oidc\"".into())));
     }
 
     #[test]
@@ -853,7 +1006,7 @@ mod tests {
         let ask = |conf: Value| {
             let mut conf = conf;
             conf["issuer"] = json!(iss);
-            let p = KeycloakJwt::from_conf(&conf).unwrap();
+            let p = kc(&conf).unwrap();
             run(
                 &p,
                 &bearer(&token(&claims(&iss), None)),
@@ -861,15 +1014,12 @@ mod tests {
             )
         };
         assert!(matches!(
-            ask(json!({"required_realm_roles": ["member", "admin"],
+            ask(json!({"required_roles": ["member", "admin"],
             "required_client_roles": {"fuse": ["reader"]}, "required_scopes": ["orders"]})),
             Outcome::Continue
         ));
         let forbidden = (403, msg("Insufficient permissions"));
-        assert_eq!(
-            refused(ask(json!({"required_realm_roles": ["root"]}))),
-            forbidden
-        );
+        assert_eq!(refused(ask(json!({"required_roles": ["root"]}))), forbidden);
         assert_eq!(
             refused(ask(json!({"required_client_roles": {"fuse": ["writer"]}}))),
             forbidden
@@ -890,7 +1040,7 @@ mod tests {
         let run_with = |conf: Value, c: Value| {
             let mut conf = conf;
             conf["issuer"] = json!(iss);
-            let p = KeycloakJwt::from_conf(&conf).unwrap();
+            let p = kc(&conf).unwrap();
             let mut ctx = PluginCtx::default();
             let out = run(&p, &bearer(&token(&c, None)), &mut ctx);
             (out, ctx.consumer.map(|c| c.username.clone()))
@@ -923,7 +1073,7 @@ mod tests {
     #[test]
     fn query_tokens_given_keys_and_hidden_credentials() {
         let iss = "http://kc/realms/r";
-        let p = KeycloakJwt::from_conf(&json!({"issuer": iss, "public_key": RSA_PUBLIC,
+        let p = kc(&json!({"issuer": iss, "public_key": RSA_PUBLIC,
             "propagate_auth_header": false}))
         .unwrap();
         let t = token(&claims(iss), None);
@@ -940,12 +1090,117 @@ mod tests {
 
     #[test]
     fn an_unreachable_realm_answers_503() {
-        let p = KeycloakJwt::from_conf(&json!({"issuer": "http://127.0.0.1:1/realms/r"})).unwrap();
+        let p = kc(&json!({"issuer": "http://127.0.0.1:1/realms/r"})).unwrap();
         let t = token(&claims("http://127.0.0.1:1/realms/r"), None);
         assert_eq!(
             refused(run(&p, &bearer(&t), &mut PluginCtx::default())),
             (503, msg("Unable to verify the JWT token"))
         );
+    }
+
+    /// A token signed with the fixture key, checked by a plugin that
+    /// verifies with the fixture public key.
+    fn given_key(conf: Value, c: &Value) -> (Outcome, Option<String>, Vec<(String, String)>) {
+        let mut conf = conf;
+        conf["public_key"] = json!(RSA_PUBLIC);
+        let p = OidcJwt::from_conf(&conf).unwrap();
+        let mut ctx = PluginCtx::default();
+        let out = run(&p, &bearer(&token(c, None)), &mut ctx);
+        (
+            out,
+            ctx.consumer.map(|c| c.username.clone()),
+            ctx.set_headers,
+        )
+    }
+
+    #[test]
+    fn okta_preset() {
+        let iss = "https://acme.okta.com/oauth2/default";
+        let c = json!({"iss": iss, "cid": "fuse", "aud": "api://default", "exp": now() + 60,
+                       "scp": ["orders", "openid"], "groups": ["Everyone", "Admins"], "uid": "00u1"});
+        let conf = json!({"provider": "okta", "issuer": iss, "audience": "api://default",
+                          "required_roles": ["Admins"], "required_scopes": ["orders"]});
+        let (out, consumer, _) = given_key(conf.clone(), &c);
+        assert!(matches!(out, Outcome::Continue));
+        assert_eq!(consumer.as_deref(), Some("fuse-app"));
+        let mut missing = conf.clone();
+        missing["required_scopes"] = json!(["admin"]);
+        assert_eq!(refused(given_key(missing, &c).0).0, 403);
+        // Okta's tokens have no typ: nothing is checked
+        let mut typed = c.clone();
+        typed["typ"] = json!("whatever");
+        assert!(matches!(given_key(conf, &typed).0, Outcome::Continue));
+    }
+
+    #[test]
+    fn auth0_preset() {
+        let iss = "https://acme.eu.auth0.com/";
+        let c = json!({"iss": iss, "azp": "fuse", "aud": ["https://api.acme", "https://acme.eu.auth0.com/userinfo"],
+                       "exp": now() + 60, "scope": "read:orders write:orders",
+                       "permissions": ["read:orders"], "gty": "client-credentials"});
+        let conf = json!({"provider": "auth0", "issuer": iss, "audience": "https://api.acme",
+                          "required_roles": ["read:orders"], "required_scopes": ["write:orders"],
+                          "claims_to_headers": {"X-Permissions": "permissions"}});
+        let (out, consumer, headers) = given_key(conf.clone(), &c);
+        assert!(matches!(out, Outcome::Continue));
+        assert_eq!(consumer.as_deref(), Some("fuse-app"));
+        assert_eq!(
+            headers,
+            [("X-Permissions".to_string(), "read:orders".to_string())]
+        );
+        let mut other = conf;
+        other["required_roles"] = json!(["delete:orders"]);
+        assert_eq!(refused(given_key(other, &c).0).0, 403);
+    }
+
+    #[test]
+    fn entra_preset_with_tenants() {
+        let template = "https://login.microsoftonline.com/{tenantid}/v2.0";
+        let tok = |tid: &str, iss_tid: &str| {
+            json!({
+            "iss": format!("https://login.microsoftonline.com/{iss_tid}/v2.0"), "tid": tid,
+            "azp": "fuse", "aud": "api://orders", "exp": now() + 60,
+            "scp": "Orders.Read Orders.Write", "roles": ["Orders.Admin"]})
+        };
+        let conf = json!({"provider": "entra", "issuer": template, "audience": "api://orders",
+                          "allowed_tenants": ["t1", "t2"], "required_roles": ["Orders.Admin"],
+                          "required_scopes": ["Orders.Read"]});
+        let (out, consumer, _) = given_key(conf.clone(), &tok("t1", "t1"));
+        assert!(matches!(out, Outcome::Continue));
+        assert_eq!(consumer.as_deref(), Some("fuse-app"));
+        let invalid = (401, msg("Invalid JWT token"));
+        // another tenant, or an issuer not of the token's tenant
+        assert_eq!(
+            refused(given_key(conf.clone(), &tok("t9", "t9")).0),
+            invalid
+        );
+        assert_eq!(
+            refused(given_key(conf.clone(), &tok("t1", "t2")).0),
+            invalid
+        );
+        // v1 tokens name the client in appid
+        let mut v1 = tok("t2", "t2");
+        v1.as_object_mut().unwrap().remove("azp");
+        v1["appid"] = json!("fuse");
+        assert_eq!(given_key(conf, &v1).1.as_deref(), Some("fuse-app"));
+        // the discovery of a multi-tenant issuer is the common one
+        let p = OidcJwt::from_conf(&json!({"provider": "entra", "issuer": template})).unwrap();
+        assert_eq!(
+            p.discovery.as_deref(),
+            Some("https://login.microsoftonline.com/common/v2.0/.well-known/openid-configuration")
+        );
+    }
+
+    #[test]
+    fn generic_needs_a_roles_claim_and_accepts_overrides() {
+        let iss = "https://idp.example";
+        let c = json!({"iss": iss, "client_id": "fuse", "exp": now() + 60,
+                       "authz": {"groups": ["ops"]}, "perms": "a b"});
+        let conf = json!({"issuer": iss, "roles_claim": "authz.groups", "required_roles": ["ops"],
+                          "scopes_claim": "perms", "required_scopes": ["b"]});
+        let (out, consumer, _) = given_key(conf, &c);
+        assert!(matches!(out, Outcome::Continue));
+        assert_eq!(consumer.as_deref(), Some("fuse-app"));
     }
 
     #[test]
@@ -961,9 +1216,13 @@ mod tests {
             json!({"issuer": "http://kc/r", "claims_to_headers": {"X-A": 1}}),
             json!({"issuer": "http://kc/r", "claims_to_headers": {"bad header": "sub"}}),
             json!({"issuer": "http://kc/r", "unknown": true}),
+            json!({"issuer": "http://kc/r", "provider": "ping"}),
+            json!({"issuer": "http://kc/r", "provider": "okta", "required_client_roles": {"a": ["b"]}}),
+            json!({"issuer": "http://kc/r", "provider": "okta", "allowed_tenants": ["t"]}),
+            json!({"issuer": "http://kc/r", "provider": "generic", "required_roles": ["a"]}),
         ];
         for conf in bad {
-            assert!(KeycloakJwt::from_conf(&conf).is_err(), "{conf}");
+            assert!(kc(&conf).is_err(), "{conf}");
         }
         let mut c = Consumers::default();
         let (a, b) = (c.add("a"), c.add("b"));

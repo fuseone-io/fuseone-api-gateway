@@ -7,8 +7,8 @@ pub mod forward_auth;
 pub mod hmac_auth;
 pub mod jwt_auth;
 pub mod key_auth;
-pub mod keycloak_jwt;
 pub mod ldap_auth;
+pub mod oidc_jwt;
 pub mod opa;
 pub mod openid_connect;
 
