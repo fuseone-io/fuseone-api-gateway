@@ -285,6 +285,7 @@ def setup(base):
     routes.update(secret_routes())
     routes.update(normalization_routes())
     routes.update(block9_routes())
+    routes.update(block9b_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -1956,7 +1957,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases()
 
 
 
@@ -2213,6 +2214,107 @@ def block9_cases():
         ("ai template unknown", "POST", "/conf/b9/template", h, json.dumps({"template_name": "x"})),
     ]
     return cases
+
+
+def block9b_routes():
+    """The AI providers of block 4b-1: Gemini, Vertex AI (a service account
+    token from fakellm's /token), Bedrock (SigV4, event stream) and the
+    Anthropic-to-OpenAI converter."""
+    ai = lambda **plugins: {"no_upstream": True, "plugins": plugins}
+    key = subprocess.run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"],
+                         capture_output=True, text=True, check=True).stdout
+    sa = json.dumps({"type": "service_account", "client_email": "bench@bench.iam.gserviceaccount.com",
+                     "private_key": key, "token_uri": LLM + "/token", "project_id": "bench"})
+    vertex = lambda path: {"ai-proxy": {"provider": "vertex-ai", "auth": {"gcp": {"service_account_json": sa}},
+                                        "override": {"endpoint": LLM + path}}}
+    aws = {"aws": {"access_key_id": "AK", "secret_access_key": "SK", "session_token": "st"}}
+    bedrock = lambda **extra: {"ai-proxy": {"provider": "bedrock", "auth": aws,
+                                            "provider_conf": {"region": "us-east-1"},
+                                            "override": {"endpoint": LLM}, **extra}}
+    return {
+        "b9-gemini": {"uri": "/conf/b9/gemini", **ai(**{"ai-proxy": {
+            "provider": "gemini", "auth": {"header": {"Authorization": "Bearer gem"}},
+            "override": {"endpoint": LLM + "/v1beta/openai/chat/completions", "llm_options": {"max_tokens": 20}}}})},
+        "b9-vertex": {"uri": "/conf/b9/vertex", **ai(**vertex(
+            "/v1beta1/projects/p/locations/r/endpoints/openapi/chat/completions"))},
+        "b9-vertex-emb": {"uri": "/conf/b9/vertex-emb", **ai(**vertex(
+            "/v1/projects/p/locations/r/publishers/google/models/text-embedding-005:predict"))},
+        "b9-vertex-nopath": {"uri": "/conf/b9/vertex-nopath", **ai(**vertex(""))},
+        "b9-bedrock": {"uri": "/conf/b9/bedrock/*", **ai(**bedrock(
+            options={"model": "bench.model-v1:0"},
+            override={"endpoint": LLM, "llm_options": {"max_tokens": 30}}))},
+        "b9-bedrock-client": {"uri": "/conf/b9/bedrock-client/*", **ai(**bedrock())},
+        "b9-conv": {"uri": "/conf/b9/conv/*", **ai(**{"ai-proxy": ai_proxy()})},
+        "b9-conv-openai": {"uri": "/conf/b9/conv-openai/*", **ai(**{"ai-proxy": ai_proxy(
+            provider="openai", options={"model": "echo"},
+            override={"endpoint": LLM + "/v1/chat/completions", "llm_options": {"max_tokens": 7}})})},
+    }
+
+
+def block9b_cases():
+    h = {"Content-Type": "application/json", "Accept": "application/json", "X-Custom": "1",
+         "Authorization": "Bearer client"}
+    ant = {**h, "x-api-key": "client-key", "anthropic-version": "2023-06-01", "anthropic-beta": "b1"}
+    chat = lambda text="hello world", **kw: json.dumps(
+        {"model": kw.pop("model", "m"), "messages": [{"role": "user", "content": text}], **kw})
+    converse = lambda **kw: json.dumps(
+        {"messages": [{"role": "user", "content": [{"text": "hello world"}]}],
+         "inferenceConfig": {"temperature": 0.5}, **kw})
+    messages = lambda model="echo", **kw: json.dumps(
+        {"model": model, "max_tokens": 64, "system": "be brief",
+         "messages": [{"role": "user", "content": "hello world"}], **kw})
+    tools = [{"name": "get.weather", "description": "weather of a city",
+              "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
+             {"type": "web_search_20250305", "name": "web_search"}]
+    history = [{"role": "user", "content": [{"type": "text", "text": "weather in Rio?"}]},
+               {"role": "assistant", "content": [{"type": "text", "text": "checking"},
+                                                 {"type": "tool_use", "id": "t1", "name": "get.weather",
+                                                  "input": {"city": "Rio"}}]},
+               {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+                                             "content": [{"type": "text", "text": "sunny"}]}]}]
+    return [
+        ("ai gemini", "POST", "/conf/b9/gemini", h, chat(max_tokens=3)),
+        ("ai gemini stream", "POST", "/conf/b9/gemini", h, chat(stream=True)),
+        ("ai vertex chat", "POST", "/conf/b9/vertex", h, chat()),
+        ("ai vertex chat stream", "POST", "/conf/b9/vertex", h, chat(stream=True)),
+        ("ai vertex embeddings", "POST", "/conf/b9/vertex-emb", h, json.dumps(
+            {"model": "text-embedding-005", "input": ["hello world", ["a", 1, 2.5]]})),
+        ("ai vertex embeddings text", "POST", "/conf/b9/vertex-emb", h, json.dumps({"input": "one two"})),
+        ("ai vertex embeddings bad", "POST", "/conf/b9/vertex-emb", h, json.dumps({"input": [True]})),
+        ("ai vertex no path", "POST", "/conf/b9/vertex-nopath", h, chat()),
+        ("ai bedrock", "POST", "/conf/b9/bedrock/model/x/converse", h, converse(model="ignored")),
+        ("ai bedrock stream", "POST", "/conf/b9/bedrock/model/x/converse", h, converse(stream=True)),
+        ("ai bedrock client model", "POST", "/conf/b9/bedrock-client/converse", h,
+         converse(model="client.model:1")),
+        ("ai bedrock no model", "POST", "/conf/b9/bedrock-client/converse", h, converse()),
+        ("ai bedrock 429", "POST", "/conf/b9/bedrock-client/converse", h, converse(model="fail-429")),
+        ("ai bedrock anthropic client", "POST", "/conf/b9/bedrock/v1/messages", h, messages()),
+        ("ai convert", "POST", "/conf/b9/conv/v1/messages", ant, messages(temperature=0.5, top_p=0.9,
+                                                                    stop_sequences=["END"],
+                                                                    metadata={"user_id": "u1"})),
+        ("ai convert stream", "POST", "/conf/b9/conv/v1/messages", ant, messages(stream=True)),
+        ("ai convert words", "POST", "/conf/b9/conv/v1/messages", ant, messages("m")),
+        ("ai convert words stream", "POST", "/conf/b9/conv/v1/messages", ant, messages("m", stream=True)),
+        ("ai convert tools", "POST", "/conf/b9/conv/v1/messages", ant, json.dumps(
+            {"model": "tools", "max_tokens": 64, "tools": tools,
+             "tool_choice": {"type": "tool", "name": "get.weather"}, "messages": history})),
+        ("ai convert tools stream", "POST", "/conf/b9/conv/v1/messages", ant, json.dumps(
+            {"model": "tools", "max_tokens": 64, "tools": tools, "stream": True, "messages": history})),
+        ("ai convert request shape", "POST", "/conf/b9/conv/v1/messages", ant, json.dumps(
+            {"model": "echo", "max_tokens": 64, "tools": tools, "tool_choice": {"type": "any"},
+             "thinking": {"type": "enabled", "budget_tokens": 3000},
+             "output_format": {"type": "json_schema", "schema": {"type": "object",
+                                                                 "properties": {"a": {"type": "string"}}}},
+             "system": [{"type": "text", "text": "x-anthropic-billing-header: cc_version=1; cch=ab12;"},
+                        {"type": "text", "text": " Rules."}],
+             "messages": history})),
+        ("ai convert error", "POST", "/conf/b9/conv/v1/messages", ant, messages("fail-400")),
+        ("ai convert 429", "POST", "/conf/b9/conv/v1/messages", ant, messages("fail-429")),
+        ("ai convert no messages", "POST", "/conf/b9/conv/v1/messages", ant, json.dumps({"model": "m"})),
+        ("ai convert bad message", "POST", "/conf/b9/conv/v1/messages", ant,
+         json.dumps({"model": "m", "messages": [{"content": "x"}]})),
+        ("ai convert openai", "POST", "/conf/b9/conv-openai/v1/messages", ant, messages("m")),
+    ]
 
 
 JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")

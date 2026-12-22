@@ -6,13 +6,26 @@ streamed (SSE). Every answer carries an `echo` of what the gateway sent:
 path, query, the headers that matter and the body, so both gateways can be
 compared on the request too.
 
-The model chooses the behavior: `fail-429`, `fail-500`, `fail-503` answer
-those statuses, `slow` waits 3 s, `empty` answers 200 without a body. Token
-counts are deterministic: prompt tokens are the words of the messages,
-completion tokens are 5.
+The model chooses the behavior: `fail-400`, `fail-429`, `fail-500`,
+`fail-503` answer those statuses, `slow` waits 3 s, `empty` answers 200
+without a body; on OpenAI chat, `echo` answers the echo as the message text
+(for converters, which keep only what they know) and `tools` answers tool
+calls. Token counts are deterministic: prompt tokens are the words of the
+messages, completion tokens are 5.
+
+Also: Vertex AI's predict API (paths ending in `:predict`), Google's OAuth
+token endpoint (`/token`, for service account assertions) and Bedrock's
+Converse API (`/model/<id>/converse` and `/converse-stream`, the stream as
+AWS event stream frames), whose requests must be signed (SigV4) with the
+access key AK and the secret key SK.
 """
+import binascii
+import hashlib
+import hmac
 import http.server
 import json
+import re
+import struct
 import sys
 import time
 import urllib.parse
@@ -21,6 +34,45 @@ ECHOED_HEADERS = ("authorization", "api-key", "x-api-key", "anthropic-version",
                   "anthropic-beta", "content-type", "host", "x-custom", "user-agent",
                   "accept", "x-forwarded-for", "openai-organization")
 CREATED = 1700000000
+
+
+def sigv4_ok(method, path, headers, body):
+    """Whether the request's SigV4 signature is SK's: the path is signed
+    escaped twice, as AWS services other than S3 want."""
+    auth = headers.get("authorization", "")
+    m = re.match(r"AWS4-HMAC-SHA256 Credential=AK/(\d{8})/([^/]+)/([^/]+)/aws4_request, "
+                 r"SignedHeaders=([^,]+), Signature=([0-9a-f]+)$", auth)
+    if not m:
+        return False
+    day, region, service, signed, signature = m.groups()
+    canonical_path = "/".join(urllib.parse.quote(seg, safe="-_.~") for seg in path.split("/"))
+    names = signed.split(";")
+    canonical = "\n".join([method, canonical_path, "",
+                           "".join(f"{n}:{(headers.get(n) or '').strip()}\n" for n in names),
+                           signed, hashlib.sha256(body).hexdigest()])
+    scope = f"{day}/{region}/{service}/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", headers.get("x-amz-date", ""), scope,
+                         hashlib.sha256(canonical.encode()).hexdigest()])
+    key = b"AWS4SK"
+    for part in (day, region, service, "aws4_request"):
+        key = hmac.new(key, part.encode(), hashlib.sha256).digest()
+    return hmac.compare_digest(hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest(), signature)
+
+
+def frame(event_type, payload):
+    """An AWS event stream frame with string headers."""
+    headers = b""
+    for k, v in ((":event-type", event_type), (":content-type", "application/json"),
+                 (":message-type", "event")):
+        headers += bytes([len(k)]) + k.encode() + b"\x07" + struct.pack(">H", len(v)) + v.encode()
+    # Sorted keys: the frames are binary, so the bench cannot normalise
+    # the echoed body, whose key order is only the sender's hash order.
+    data = json.dumps(payload, sort_keys=True).encode()
+    total = 16 + len(headers) + len(data)
+    prelude = struct.pack(">II", total, len(headers))
+    head = prelude + struct.pack(">I", binascii.crc32(prelude))
+    msg = head + headers + data
+    return msg + struct.pack(">I", binascii.crc32(msg))
 
 
 def words(messages):
@@ -95,7 +147,7 @@ class Llm(http.server.BaseHTTPRequestHandler):
         }
 
     def fail(self, model):
-        if model in ("fail-429", "fail-500", "fail-503"):
+        if model in ("fail-400", "fail-429", "fail-500", "fail-503"):
             status = int(model[5:])
             self.send(status, json.dumps({"error": {"message": f"bench {status}", "type": "bench"}}),
                       extra=[("x-bench-error", str(status))])
@@ -117,9 +169,16 @@ class Llm(http.server.BaseHTTPRequestHandler):
             req = {}
         model = req.get("model", "none")
         path = urllib.parse.urlparse(self.path).path
+        if path == "/token":
+            return self.token(raw)
+        m = re.match(r"^/model/([^/]+)/(converse|converse-stream)$", path)
+        if m:
+            return self.bedrock(raw, req, urllib.parse.unquote(m.group(1)), m.group(2))
         if self.fail(model):
             return
         echo = self.echo(raw)
+        if path.endswith(":predict"):
+            return self.predict(req, path, echo)
         if path.endswith("/chat/completions"):
             return self.openai_chat(req, model, echo)
         if path.endswith("/embeddings"):
@@ -137,25 +196,99 @@ class Llm(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send(200, json.dumps({"passthrough": True, "echo": self.echo(b"")}))
 
+    def token(self, raw):
+        form = urllib.parse.parse_qs(raw.decode())
+        assertion = form.get("assertion", [""])[0]
+        if form.get("grant_type") != ["urn:ietf:params:oauth:grant-type:jwt-bearer"] \
+                or assertion.count(".") != 2:
+            return self.send(400, json.dumps({"error": "invalid_grant"}))
+        return self.send(200, json.dumps({"access_token": "vertex-token", "expires_in": 3600,
+                                          "token_type": "Bearer"}))
+
+    def predict(self, req, path, echo):
+        instances = req.get("instances") if isinstance(req.get("instances"), list) else []
+        return self.send(200, json.dumps({"echo": echo, "predictions": [
+            {"embeddings": {"values": [0.5, i + 0.25],
+                            "statistics": {"token_count": len(str(x.get("content", "")).split())}}}
+            for i, x in enumerate(instances)]}))
+
+    def bedrock(self, raw, req, model, kind):
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        signed = sigv4_ok("POST", urllib.parse.urlparse(self.path).path, headers, raw)
+        echo = self.echo(raw)
+        echo["headers"].pop("authorization", None)
+        echo["signed"] = signed
+        echo["model"] = model
+        echo["security_token"] = headers.get("x-amz-security-token")
+        if not signed:
+            return self.send(403, json.dumps({"message": "The request signature we calculated "
+                                              "does not match the signature you provided.", "echo": echo}))
+        if model in ("fail-429", "fail-500"):
+            return self.send(int(model[5:]), json.dumps({"message": "bench", "echo": echo}))
+        prompt = words(req.get("messages"))
+        usage = {"inputTokens": prompt, "outputTokens": 5, "totalTokens": prompt + 5}
+        if kind == "converse":
+            return self.send(200, json.dumps({
+                "output": {"message": {"role": "assistant", "content": [{"text": "one two three four five"}]}},
+                "stopReason": "end_turn", "usage": usage, "metrics": {"latencyMs": 1}, "echo": echo}))
+        self.send_response(200)
+        self.send_header("content-type", "application/vnd.amazon.eventstream")
+        self.send_header("transfer-encoding", "chunked")
+        self.end_headers()
+        frames = [frame("messageStart", {"role": "assistant", "p": "x" * 3, "echo": echo})]
+        for word in ("one ", "two ", "three ", "four ", "five"):
+            frames.append(frame("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": word}, "p": "ab"}))
+        frames += [frame("contentBlockStop", {"contentBlockIndex": 0, "p": "abc"}),
+                   frame("messageStop", {"stopReason": "end_turn", "p": "abcd"}),
+                   frame("metadata", {"usage": usage, "metrics": {"latencyMs": 1}, "p": "abcde"})]
+        data = b"".join(frames)
+        # cut across frame boundaries, as a network would
+        for i in range(0, len(data), 97):
+            part = data[i:i + 97]
+            self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+            self.wfile.flush()
+        self.end_stream()
+
     def openai_chat(self, req, model, echo):
         prompt = words(req.get("messages"))
         usage = {"prompt_tokens": prompt, "completion_tokens": 5, "total_tokens": prompt + 5}
         base = {"id": "chatcmpl-bench", "created": CREATED, "model": model}
+        text = "one two three four five"
+        if model == "echo":
+            text = json.dumps(echo, sort_keys=True)
+        tool_calls = None
+        if model == "tools":
+            tool_calls = [{"id": "call_1", "type": "function", "function": {
+                "name": (req.get("tools") or [{}])[0].get("function", {}).get("name", "f"),
+                "arguments": "{\"city\":\"Rio\"}"}}]
         if not req.get("stream"):
+            message = {"role": "assistant", "content": text}
+            if tool_calls:
+                message = {"role": "assistant", "content": None, "tool_calls": tool_calls}
             return self.send(200, json.dumps({
                 **base, "object": "chat.completion", "echo": echo,
-                "choices": [{"index": 0, "finish_reason": "stop",
-                             "message": {"role": "assistant", "content": "one two three four five"}}],
+                "choices": [{"index": 0, "finish_reason": "tool_calls" if tool_calls else "stop",
+                             "message": message}],
                 "usage": usage}), extra=[("x-bench-upstream", "llm")])
         self.start_stream()
         chunk = {**base, "object": "chat.completion.chunk"}
         self.chunk("data: " + json.dumps({**chunk, "echo": echo, "choices": [
             {"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]}) + "\n\n")
-        for word in ("one ", "two ", "three ", "four ", "five"):
-            self.chunk("data: " + json.dumps({**chunk, "choices": [
-                {"index": 0, "delta": {"content": word}, "finish_reason": None}]}) + "\n\n")
+        if tool_calls:
+            call = tool_calls[0]
+            self.chunk("data: " + json.dumps({**chunk, "choices": [{"index": 0, "finish_reason": None,
+                "delta": {"tool_calls": [{"index": 0, "id": call["id"], "type": "function",
+                                          "function": {"name": call["function"]["name"], "arguments": ""}}]}}]}) + "\n\n")
+            for part in ('{"city"', ':"Rio"}'):
+                self.chunk("data: " + json.dumps({**chunk, "choices": [{"index": 0, "finish_reason": None,
+                    "delta": {"tool_calls": [{"index": 0, "function": {"arguments": part}}]}}]}) + "\n\n")
+        else:
+            parts = [text] if model == "echo" else ["one ", "two ", "three ", "four ", "five"]
+            for word in parts:
+                self.chunk("data: " + json.dumps({**chunk, "choices": [
+                    {"index": 0, "delta": {"content": word}, "finish_reason": None}]}) + "\n\n")
         self.chunk("data: " + json.dumps({**chunk, "choices": [
-            {"index": 0, "delta": {}, "finish_reason": "stop"}]}) + "\n\n")
+            {"index": 0, "delta": {}, "finish_reason": "tool_calls" if tool_calls else "stop"}]}) + "\n\n")
         if (req.get("stream_options") or {}).get("include_usage"):
             self.chunk("data: " + json.dumps({**chunk, "choices": [], "usage": usage}) + "\n\n")
         self.chunk("data: [DONE]\n\n")

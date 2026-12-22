@@ -13,18 +13,15 @@
 //! credentials: that consumer loses the credential (APISIX skips it), so the
 //! reference itself never authenticates anyone.
 
+use crate::cloud::{amz_date, google_token, now_secs, sigv4};
 use crate::config::Snapshot;
-use crate::plugins::observability::civil;
 use crate::plugins::AUTH_PLUGINS;
 use base64::Engine;
 use log::{error, warn};
-use openssl::hash::{hash, MessageDigest};
-use openssl::pkey::PKey;
-use openssl::sign::Signer;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const SECRET_PREFIX: &str = "$secret://";
 const ENV_PREFIX: &str = "$ENV://";
@@ -50,6 +47,20 @@ pub fn is_ref(s: &str) -> bool {
     s.starts_with(SECRET_PREFIX)
         || s.get(..ENV_PREFIX.len())
             .is_some_and(|p| p.eq_ignore_ascii_case(ENV_PREFIX))
+}
+
+/// A reference after literal text, as in `Bearer $secret://...`: the
+/// text and the reference (to the end of the value). A fuseone-gw
+/// extension: APISIX resolves whole values only.
+fn embedded_ref(s: &str) -> Option<(&str, &str)> {
+    if is_ref(s) {
+        return None;
+    }
+    let i = s
+        .match_indices('$')
+        .map(|(i, _)| i)
+        .find(|&i| is_ref(&s[i..]))?;
+    Some((&s[..i], &s[i..]))
 }
 
 fn parse(s: &str) -> Result<Ref, String> {
@@ -123,80 +134,6 @@ fn normpath(path: &str) -> String {
         }
     }
     format!("/{}", parts.join("/"))
-}
-
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
-}
-
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    PKey::hmac(key)
-        .and_then(|k| {
-            let mut s = Signer::new(MessageDigest::sha256(), &k)?;
-            s.update(data)?;
-            s.sign_to_vec()
-        })
-        .unwrap_or_default()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    hash(MessageDigest::sha256(), data)
-        .map(|d| hex(&d))
-        .unwrap_or_default()
-}
-
-fn amz_date(secs: i64) -> String {
-    let (y, mo, d, h, mi, s) = civil(secs);
-    format!("{y:04}{mo:02}{d:02}T{h:02}{mi:02}{s:02}Z")
-}
-
-/// AWS Signature Version 4: the Authorization header of a request whose
-/// headers (lower-case names) include host and x-amz-date.
-fn sigv4(
-    method: &str,
-    path: &str,
-    query: &str,
-    headers: &[(&str, &str)],
-    body: &[u8],
-    (access_key, secret_key): (&str, &str),
-    (region, service): (&str, &str),
-) -> String {
-    let mut headers: Vec<(&str, &str)> = headers.to_vec();
-    headers.sort();
-    let canonical_headers: String = headers
-        .iter()
-        .map(|(k, v)| format!("{k}:{}\n", v.trim()))
-        .collect();
-    let signed: Vec<&str> = headers.iter().map(|(k, _)| *k).collect();
-    let signed = signed.join(";");
-    let canonical = format!(
-        "{method}\n{path}\n{query}\n{canonical_headers}\n{signed}\n{}",
-        sha256_hex(body)
-    );
-    let date = headers
-        .iter()
-        .find(|(k, _)| *k == "x-amz-date")
-        .map(|(_, v)| *v)
-        .unwrap_or_default();
-    let day = &date[..8.min(date.len())];
-    let scope = format!("{day}/{region}/{service}/aws4_request");
-    let to_sign = format!(
-        "AWS4-HMAC-SHA256\n{date}\n{scope}\n{}",
-        sha256_hex(canonical.as_bytes())
-    );
-    let mut key = hmac_sha256(format!("AWS4{secret_key}").as_bytes(), day.as_bytes());
-    for part in [region, service, "aws4_request"] {
-        key = hmac_sha256(&key, part.as_bytes());
-    }
-    let signature = hex(&hmac_sha256(&key, to_sign.as_bytes()));
-    format!("AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed}, Signature={signature}")
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or_default()
 }
 
 /// A GCP access token, reused until a minute before it expires.
@@ -472,40 +409,13 @@ impl Fetcher {
             Some(t) => t,
             None => {
                 let now = now_secs();
-                let claims = json!({"iss": email, "aud": token_uri, "scope": scope,
-                    "iat": now, "exp": now + 3600});
-                let jwt = jsonwebtoken::EncodingKey::from_rsa_pem(text("private_key").as_bytes())
-                    .and_then(|k| {
-                        jsonwebtoken::encode(
-                            &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::RS256),
-                            &claims,
-                            &k,
-                        )
-                    })
-                    .map_err(|e| fail(format!("failed to sign the google oauth assertion: {e}")))?;
-                let resp = http
-                    .post(token_uri)
-                    .form(&[
-                        ("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"),
-                        ("assertion", jwt.as_str()),
-                    ])
-                    .send()
+                let t = google_token(http, email, text("private_key"), token_uri, &scope)
                     .await
-                    .map_err(|e| fail(e.to_string()))?;
-                let ok = resp.status().is_success();
-                let body: Value = resp.json().await.unwrap_or(Value::Null);
-                let t = body.get("access_token").and_then(Value::as_str);
-                let (Some(t), true) = (t, ok) else {
-                    return Err(fail("failed to get google oauth token".into()));
-                };
+                    .map_err(fail)?;
                 let token = GcpToken {
-                    token: t.to_string(),
-                    kind: body
-                        .get("token_type")
-                        .and_then(Value::as_str)
-                        .unwrap_or("Bearer")
-                        .to_string(),
-                    expires: now + body.get("expires_in").and_then(Value::as_i64).unwrap_or(0),
+                    token: t.token,
+                    kind: t.kind,
+                    expires: now + t.expires_in,
                 };
                 self.gcp_tokens
                     .lock()
@@ -580,7 +490,7 @@ fn strings_mut<'a>(v: &'a mut Value, out: &mut Vec<&'a mut String>) {
 
 fn has_ref(v: &Value) -> bool {
     match v {
-        Value::String(s) => is_ref(s),
+        Value::String(s) => is_ref(s) || embedded_ref(s).is_some(),
         Value::Array(l) => l.iter().any(has_ref),
         Value::Object(m) => m.values().any(has_ref),
         _ => false,
@@ -593,6 +503,10 @@ fn substitute(v: &mut Value, values: &HashMap<String, Value>) {
         Value::String(s) => {
             if let Some(r) = values.get(s.as_str()) {
                 *v = r.clone();
+            } else if let Some((text, r)) = embedded_ref(s) {
+                if let Some(Value::String(value)) = values.get(r) {
+                    *v = Value::String(format!("{text}{value}"));
+                }
             }
         }
         Value::Array(l) => l.iter_mut().for_each(|v| substitute(v, values)),
@@ -608,7 +522,13 @@ impl Resolver {
         for_each_conf(snapshot, |v| {
             let mut found = Vec::new();
             strings_mut(v, &mut found);
-            refs.extend(found.into_iter().filter(|s| is_ref(s)).map(|s| s.clone()));
+            refs.extend(found.into_iter().filter_map(|s| {
+                if is_ref(s) {
+                    Some(s.clone())
+                } else {
+                    embedded_ref(s).map(|(_, r)| r.to_string())
+                }
+            }));
         });
         if refs.is_empty() {
             return;
@@ -820,6 +740,32 @@ mod tests {
             Some("s3cret")
         );
         assert_eq!(env_or(Some(&json!("literal"))).as_deref(), Some("literal"));
+    }
+
+    #[tokio::test]
+    async fn references_after_a_prefix() {
+        std::env::set_var("FOGW_TEST_AI_KEY", "sk-1");
+        let mut s = snapshot(json!({"routes": [{"id": "r", "uri": "/", "plugins": {
+            "ai-proxy": {"auth": {"header": {
+                "Authorization": "Bearer $env://FOGW_TEST_AI_KEY",
+                "X-Plain": "$env://FOGW_TEST_AI_KEY",
+                "X-Missing": "Bearer $env://FOGW_TEST_UNSET",
+                "X-Literal": "cost $5"}}}}}]}));
+        Resolver::default().resolve(&mut s).await;
+        assert_eq!(
+            s.routes[0].plugins["ai-proxy"]["auth"]["header"],
+            json!({"Authorization": "Bearer sk-1", "X-Plain": "sk-1",
+                   "X-Missing": "Bearer $env://FOGW_TEST_UNSET", "X-Literal": "cost $5"})
+        );
+        assert_eq!(
+            embedded_ref("Bearer $env://X"),
+            Some(("Bearer ", "$env://X"))
+        );
+        assert_eq!(embedded_ref("$env://X"), None);
+        assert_eq!(
+            embedded_ref("a$b $secret://vault/1/k"),
+            Some(("a$b ", "$secret://vault/1/k"))
+        );
     }
 
     #[test]

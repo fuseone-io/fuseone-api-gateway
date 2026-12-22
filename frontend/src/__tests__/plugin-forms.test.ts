@@ -127,6 +127,21 @@ describe("AI gateway forms", () => {
     ]))
   })
 
+  it("ai-proxy reaches Gemini, Vertex AI and Bedrock with their own credentials", () => {
+    expect(field("ai-proxy", "provider")?.options?.map((o) => o.value)).toEqual(expect.arrayContaining([
+      "gemini", "vertex-ai", "bedrock",
+    ]))
+    for (const key of ["auth.aws.access_key_id", "auth.aws.secret_access_key", "auth.aws.session_token"]) {
+      expect(field("ai-proxy", key)?.type).toBe("password")
+    }
+    // the region is the only provider_conf field Bedrock reads
+    const bedrock = PLUGIN_FORM_REGISTRY["ai-proxy"].groups.find((g) => g.title === "Bedrock")
+    expect(bedrock?.visibleWhen).toEqual({ field: "provider", value: "bedrock" })
+    expect(bedrock?.fields.map((f) => f.key)).toContain("provider_conf.region")
+    // a token lifetime cap for the Vertex AI service account
+    expect(keys("ai-proxy")).toContain("auth.gcp.max_ttl")
+  })
+
   // a text field would save the instances as a string
   it("ai-proxy-multi sets its instances in the JSON tab and tunes fallback", () => {
     expect(keys("ai-proxy-multi")).not.toContain("instances")
