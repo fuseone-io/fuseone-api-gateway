@@ -30,6 +30,7 @@
 //! datagrams make a session with a node of the route's upstream.
 
 mod hello;
+mod mqtt;
 mod udp;
 
 use crate::config::{Service, Snapshot, StreamRoute as RouteConf};
@@ -55,7 +56,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// The plugins a stream route may use.
-pub const PLUGINS: &[&str] = &["ip-restriction", "limit-conn"];
+pub const PLUGINS: &[&str] = &["ip-restriction", "limit-conn", "mqtt-proxy"];
 
 /// nginx's `proxy_connect_timeout` default.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -194,6 +195,8 @@ pub struct Route {
     pub passthrough: bool,
     /// By descending priority.
     pub plugins: Vec<PluginRef>,
+    /// `mqtt-proxy`: the CONNECT packet is read and checked (priority 1000).
+    mqtt: Option<mqtt::Conf>,
     pub balancer: Option<Arc<Balancer>>,
     /// Set when the route cannot be served: the connections it takes are
     /// closed rather than left to a broader route.
@@ -388,10 +391,13 @@ fn compile_route(
     let plugins = crate::engine::build_chain(
         &merged,
         owner,
-        |name| !PLUGINS.contains(&name),
+        |name| !PLUGINS.contains(&name) || name == "mqtt-proxy",
         upstreams,
         &mut errors,
     );
+    let mqtt = merged
+        .get("mqtt-proxy")
+        .and_then(|c| mqtt::Conf::from_conf(c).map_err(|e| errors.push(e)).ok());
 
     // Upstream: route inline, route reference, service inline, service reference.
     fn by_id<'a, 'u>(
@@ -445,6 +451,7 @@ fn compile_route(
             .collect(),
         passthrough: r.tls_passthrough == Some(true),
         plugins,
+        mqtt,
         balancer,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
     }
@@ -718,7 +725,7 @@ fn count(route: &str, result: &str) {
 }
 
 async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &Shared) {
-    let Some((client, sni, raw)) = open(client, local, peer, shared).await else {
+    let Some((mut client, sni, raw)) = open(client, local, peer, shared).await else {
         count("", "tls_error");
         return;
     };
@@ -728,16 +735,34 @@ async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &
     };
     // Only what the connection needs outlives this: a long connection must
     // not keep the whole configuration revision it started with.
-    let Some((route_id, balancer, ctx)) =
-        admit(&shared.store.load_full(), local, peer, sni.as_deref())
+    let mut read = Vec::new();
+    let preread = Preread::Stream(&mut *client, &mut read);
+    let admitted = admit(
+        &shared.store.load_full(),
+        local,
+        peer,
+        sni.as_deref(),
+        preread,
+    )
+    .await;
+    let Some(Admitted {
+        route_id,
+        balancer,
+        ctx,
+        key,
+    }) = admitted
     else {
         return;
     };
+    if !read.is_empty() {
+        // what the plugins read goes first
+        client = Box::new(hello::Rewind::new(read, client));
+    }
     if !ctx.delay.is_zero() {
         tokio::time::sleep(ctx.delay).await;
     }
     // Encrypted bytes go on as they are.
-    let Some(upstream) = connect(&balancer, &shared.dns, !raw).await else {
+    let Some(upstream) = connect(&balancer, key.as_deref(), &shared.dns, !raw).await else {
         warn!("stream route {route_id}: no upstream node reachable");
         count(&route_id, "upstream_error");
         return;
@@ -848,15 +873,23 @@ fn servername<S>(s: &tokio_openssl::SslStream<S>) -> Option<String> {
         .map(crate::tls::normalize_sni)
 }
 
-/// Finds the connection's route and runs its plugins: the route's id and
-/// upstream, and the plugins' context (delay, held counts); `None` when
-/// the connection is to be closed.
-fn admit(
+/// What the plugins may read of the client before its upstream gets it.
+enum Preread<'a> {
+    /// A connection: what is read is kept here, to be sent on first.
+    Stream(&'a mut dyn Io, &'a mut Vec<u8>),
+    /// The datagram that opens a UDP session.
+    Datagram(&'a [u8]),
+}
+
+/// Finds the connection's route and runs its plugins; `None` when the
+/// connection is to be closed.
+async fn admit(
     cfg: &crate::engine::Compiled,
     local: SocketAddr,
     peer: SocketAddr,
     sni: Option<&str>,
-) -> Option<(String, Arc<Balancer>, PluginCtx)> {
+    mut preread: Preread<'_>,
+) -> Option<Admitted> {
     let Some(route) = cfg.stream.find(local, peer, sni) else {
         debug!("stream: no route for {peer} on {local}");
         count("", "no_route");
@@ -891,7 +924,17 @@ fn admit(
         plugin_metadata: cfg.plugin_metadata.clone(),
         ..Default::default()
     };
+    // mqtt-proxy runs at its priority, 1000: after ip-restriction and
+    // limit-conn, so a refused client is closed without being waited for
+    let mut mqtt_pending = route.mqtt.as_ref();
     for p in &route.plugins {
+        if p.priority() <= 1000 {
+            if let Some(m) = mqtt_pending.take() {
+                if !mqtt_check(m, &mut preread, &mut ctx, &route.id, peer).await {
+                    return None;
+                }
+            }
+        }
         if let Outcome::Reply(r) = p.access(&req, &mut ctx, &cfg.consumers) {
             debug!(
                 "stream route {}: {} refused {peer} ({})",
@@ -903,17 +946,78 @@ fn admit(
             return None;
         }
     }
+    if let Some(m) = mqtt_pending {
+        if !mqtt_check(m, &mut preread, &mut ctx, &route.id, peer).await {
+            return None;
+        }
+    }
+    let key = balancer.hash_key(&req, &ctx);
     ctx.plugin_metadata = Default::default();
-    Some((route.id.clone(), balancer, ctx))
+    Some(Admitted {
+        route_id: route.id.clone(),
+        balancer,
+        ctx,
+        key,
+    })
+}
+
+/// `mqtt-proxy`: reads and checks the CONNECT packet, and sets
+/// `mqtt_client_id`; false when the connection is to be closed.
+async fn mqtt_check(
+    conf: &mqtt::Conf,
+    preread: &mut Preread<'_>,
+    ctx: &mut PluginCtx,
+    route: &str,
+    peer: SocketAddr,
+) -> bool {
+    let checked = match preread {
+        Preread::Stream(s, buf) => tokio::time::timeout(PREREAD_TIMEOUT, mqtt::read(s, buf, conf))
+            .await
+            .unwrap_or_else(|_| Err("no CONNECT packet in time".into())),
+        Preread::Datagram(d) => d
+            .get(..5)
+            .ok_or_else(|| "datagram too short".to_string())
+            .and_then(mqtt::packet_len)
+            .and_then(|n| {
+                let packet = d.get(..n).ok_or("datagram too short")?;
+                mqtt::check(packet, conf)
+            }),
+    };
+    match checked {
+        Ok(id) => {
+            ctx.mqtt_client_id = id;
+            true
+        }
+        Err(e) => {
+            debug!("stream route {route}: mqtt-proxy closes {peer}: {e}");
+            count(route, "refused");
+            false
+        }
+    }
+}
+
+/// A connection or UDP session let through: its route's id and upstream,
+/// the plugins' context (delay, held counts), and the key of a `chash`
+/// upstream.
+struct Admitted {
+    route_id: String,
+    balancer: Arc<Balancer>,
+    ctx: PluginCtx,
+    key: Option<String>,
 }
 
 /// Connects to a node of the upstream, trying others when that fails.
 /// `tls`: whether the upstream's `tls` scheme applies (not to bytes passed
 /// through still encrypted).
-async fn connect(b: &Balancer, dns: &DnsCache, tls: bool) -> Option<Box<dyn Io>> {
+async fn connect(
+    b: &Balancer,
+    key: Option<&str>,
+    dns: &DnsCache,
+    tls: bool,
+) -> Option<Box<dyn Io>> {
     let started = Instant::now();
     let mut tried = Vec::new();
-    while let Some(node) = b.pick(&tried) {
+    while let Some(node) = b.pick_keyed(key, &tried) {
         tried.push(node.clone());
         let timeout = b.timeouts.connect.unwrap_or(CONNECT_TIMEOUT);
         let attempt = async {

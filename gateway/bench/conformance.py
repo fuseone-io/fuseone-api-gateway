@@ -3152,8 +3152,16 @@ def grpc_web_crosscheck(args):
     return results
 
 
+def container_ip(service):
+    """The bench network address of a compose service: chash upstreams name
+    nodes by address, as APISIX hashes the resolved one."""
+    return subprocess.run(
+        ["docker", "inspect", "-f", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",
+         f"fogw-bench-{service}-1"], check=True, capture_output=True, text=True).stdout.strip()
+
+
 def stream_setup(base):
-    """Stream routes on 9100-9113 (published as 191xx by APISIX, 291xx by
+    """Stream routes on 9100-9115 (published as 191xx by APISIX, 291xx by
     fuseone-gw) over tcpecho; 9111-9113 are UDP."""
     def up(*nodes):
         return {"type": "roundrobin", "nodes": [
@@ -3162,6 +3170,9 @@ def stream_setup(base):
     # by reference: APISIX's stream proxy does not resolve the host names of
     # a service's inline upstream ("no host allowed"); fuseone-gw does
     admin(base, "upstreams/st-up", up(("tcpecho", 9001)))
+    ip = container_ip("tcpecho")
+    brokers = {"type": "chash", "hash_on": "vars", "key": "mqtt_client_id",
+               "nodes": {f"{ip}:9000": 1, f"{ip}:9001": 1}}
     admin(base, "services/st-svc", {"upstream_id": "st-up",
                                     "plugins": {"ip-restriction": {"whitelist": ["0.0.0.0/0"]}}})
     for rid, route in {
@@ -3194,6 +3205,11 @@ def stream_setup(base):
                         "plugins": {"ip-restriction": {"blacklist": ["0.0.0.0/0"]}}},
         # no scheme: the listener's protocol
         "st-udp-plain": {"server_port": 9113, "upstream": echo},
+        # mqtt-proxy: each client id to its echo port by consistent hashing
+        "st-mqtt": {"server_port": 9114, "upstream": brokers,
+                    "plugins": {"mqtt-proxy": {"protocol_level": 4}}},
+        "st-mqtt5": {"server_port": 9115, "upstream": brokers,
+                     "plugins": {"mqtt-proxy": {"protocol_level": 5}}},
     }.items():
         admin(base, f"stream_routes/{rid}", route)
 
@@ -3264,6 +3280,8 @@ def stream_case(port, name):
         return out
     if name.startswith("udp"):
         return udp_case(port, name)
+    if name.startswith("mqtt"):
+        return mqtt_case(port, name)
     if name == "retry":
         return [call(str(i)) for i in range(4)]
     if name == "keepalive":
@@ -3272,6 +3290,44 @@ def stream_case(port, name):
         c.close()
         return out
     return call(name)
+
+
+def mqtt_connect(level, client_id, name="MQTT"):
+    """A CONNECT packet; client ids short enough that no byte is a newline."""
+    body = len(name).to_bytes(2, "big") + name.encode() + bytes([level, 2, 0, 60])
+    if level == 5:
+        body += b"\x00"
+    body += len(client_id).to_bytes(2, "big") + client_id.encode()
+    return bytes([0x10, len(body)]) + body
+
+
+def mqtt_case(port, name):
+    """The echo port each CONNECT reached ("closed" when refused)."""
+    import socket
+
+    def call(packet):
+        try:
+            s = socket.create_connection(("127.0.0.1", port), timeout=3)
+            s.sendall(packet + b"\n")
+            got = s.makefile("rb").readline()
+            s.close()
+        except OSError:
+            return "closed"
+        return got.split(b":", 1)[0].decode() if got else "closed"
+
+    _, what, *rest = name.split(" ")
+    level = int(rest[0]) if rest else 4
+    if what == "spread":
+        return [call(mqtt_connect(level, f"c{i}")) for i in range(16)]
+    if what == "same":
+        return [call(mqtt_connect(level, "dev-7")) for _ in range(4)]
+    if what == "anonymous":
+        return [call(mqtt_connect(level, "")) for _ in range(3)]
+    if what == "name":
+        return call(mqtt_connect(level, "c1", "MQIsdp"))
+    if what == "http":
+        return call(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+    return call(mqtt_connect(level, what))
 
 
 def udp_case(port, name):
@@ -3341,6 +3397,13 @@ STREAM_CASES = [
     ("udp many answers", 11, "udp twice"),
     ("udp ip-restriction", 12, "udp denied"),
     ("udp upstream without scheme", 13, "udp plain"),
+    ("mqtt clients spread by id", 14, "mqtt spread"),
+    ("mqtt a client keeps its broker", 14, "mqtt same"),
+    ("mqtt empty client id", 14, "mqtt anonymous"),
+    ("mqtt other level", 14, "mqtt spread 5"),
+    ("mqtt other protocol name", 14, "mqtt name"),
+    ("mqtt not mqtt", 14, "mqtt http"),
+    ("mqtt 5 clients by id", 15, "mqtt spread 5"),
 ]
 
 
@@ -3351,6 +3414,41 @@ def stream_crosscheck(args):
     for name, n, case in STREAM_CASES:
         a, g = stream_case(19100 + n, case), stream_case(29100 + n, case)
         results.append((f"stream {name}", a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
+def chash_crosscheck(args):
+    """Consistent hashing over the upstream's a, b and d nodes, by address:
+    which node each key reaches through each gateway."""
+    ip = container_ip("upstream")
+    nodes = {f"{ip}:8081": 1, f"{ip}:8082": 1, f"{ip}:8084": 2}
+    for rid, (hash_on, key) in {
+        "ch-header": ("header", "x-user"),
+        "ch-cookie": ("cookie", "sid"),
+        "ch-arg": ("vars", "arg_u"),
+        "ch-combo": ("vars_combinations", "$http_x_user-$arg_u"),
+        "ch-uri": ("vars", "uri"),
+    }.items():
+        admin(getattr(args, "admin", "http://127.0.0.1:19180"), f"routes/{rid}", {"uri": f"/conf/ch/{rid}/*", "upstream": {
+            "type": "chash", "hash_on": hash_on, "key": key, "nodes": nodes}})
+    time.sleep(1.5)
+
+    def node(base, path, headers=None):
+        status, _, body = http("GET", base + path, headers or {})
+        return body.strip() if status == 200 else status
+
+    cases = {
+        "chash header": lambda b: [node(b, "/conf/ch/ch-header/x", {"X-User": f"user-{i}"}) for i in range(24)],
+        "chash cookie": lambda b: [node(b, "/conf/ch/ch-cookie/x", {"Cookie": f"a=1; sid=s{i}"}) for i in range(24)],
+        "chash argument": lambda b: [node(b, f"/conf/ch/ch-arg/x?u={i}") for i in range(24)],
+        "chash vars_combinations": lambda b: [node(b, f"/conf/ch/ch-combo/x?u={i}", {"X-User": "k"}) for i in range(24)],
+        "chash uri": lambda b: [node(b, f"/conf/ch/ch-uri/p{i}") for i in range(24)],
+        "chash no key: client address": lambda b: [node(b, "/conf/ch/ch-header/x") for _ in range(4)],
+    }
+    results = []
+    for name, run in cases.items():
+        a, g = run(args.apisix), run(args.gw)
+        results.append((name, a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
     return results
 
 
@@ -3564,7 +3662,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + stream_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + stream_crosscheck(args) + chash_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

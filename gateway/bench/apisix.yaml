@@ -20,6 +20,8 @@ apisix:
       - addr: 9110
         tls: true
         tls_passthrough: true
+      - 9114
+      - 9115
     udp:
       - 9111
       - 9112

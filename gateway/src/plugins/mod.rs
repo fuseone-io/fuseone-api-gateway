@@ -212,6 +212,9 @@ pub struct PluginCtx {
     pub upstream_body: Option<bytes::Bytes>,
     /// Largest request body allowed (client-control); checked as it streams.
     pub client_max_body_size: Option<u64>,
+    /// The client id of a stream connection's MQTT CONNECT packet
+    /// (`mqtt-proxy`), the variable `mqtt_client_id`.
+    pub mqtt_client_id: Option<String>,
     /// Upstream chosen by a plugin (traffic-split) instead of the route's.
     pub upstream: Option<Arc<crate::lb::Balancer>>,
     /// Content encoding of a response whose body a plugin rewrites (the

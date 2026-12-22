@@ -1,10 +1,14 @@
-//! Upstream selection: weighted round robin over the upstream nodes that
-//! are healthy (all of them when none is), retries on other nodes.
+//! Upstream selection over the upstream nodes that are healthy (all of them
+//! when none is): weighted round robin, or consistent hashing on a key
+//! (`chash`, see [`chash`]); retries on other nodes.
+
+mod chash;
 
 use crate::config::{Node, Upstream};
 use crate::health::{Checker, TargetSpec};
+use crate::plugins::{PluginCtx, RequestInfo};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -44,6 +48,29 @@ pub struct Balancer {
     pub targets: Vec<TargetSpec>,
     /// Nodes in the ring.
     distinct: usize,
+    /// `type: chash`.
+    hash: Option<Hash>,
+}
+
+/// What a `chash` upstream hashes, and its rings.
+#[derive(Debug)]
+struct Hash {
+    on: HashOn,
+    /// Every node's ring.
+    all: Arc<chash::Ring>,
+    /// The ring of the healthy nodes, for the health it was made for.
+    healthy: Mutex<Option<(Vec<bool>, Arc<chash::Ring>)>>,
+}
+
+/// APISIX's `hash_on`.
+#[derive(Debug)]
+enum HashOn {
+    /// A variable: `vars` (the key), `header` (`http_<key>`), `cookie`
+    /// (`cookie_<key>`).
+    Var(String),
+    Consumer,
+    /// `vars_combinations`: a `$var` template.
+    Template(crate::vars::Template),
 }
 
 impl Balancer {
@@ -82,11 +109,28 @@ impl Balancer {
         if nodes.is_empty() {
             return Err("upstream has no nodes with weight > 0".into());
         }
-        if let Some(t) = up.lb_type.as_deref() {
-            if t != "roundrobin" {
-                return Err(format!("upstream type {t} is not supported yet"));
+        let hash = match up.lb_type.as_deref().unwrap_or("roundrobin") {
+            "roundrobin" => None,
+            "chash" => {
+                let key = up.key.as_deref().filter(|k| !k.is_empty());
+                let key = key.ok_or("upstream type chash needs a key")?;
+                let on = match up.hash_on.as_deref().unwrap_or("vars") {
+                    "vars" => HashOn::Var(key.to_string()),
+                    "header" => HashOn::Var(format!("http_{key}")),
+                    "cookie" => HashOn::Var(format!("cookie_{key}")),
+                    "consumer" => HashOn::Consumer,
+                    "vars_combinations" => HashOn::Template(crate::vars::Template::parse(key)),
+                    other => return Err(format!("invalid hash_on {other}")),
+                };
+                let ring = chash::Ring::new(nodes.iter().map(|n| (*n).clone()).collect());
+                Some(Hash {
+                    on,
+                    all: Arc::new(ring),
+                    healthy: Mutex::new(None),
+                })
             }
-        }
+            t => return Err(format!("upstream type {t} is not supported yet")),
+        };
         let g = nodes.iter().fold(0, |acc, n| gcd(acc, n.weight));
         // Interleave by weight so that a heavy node is not hit in long bursts.
         let mut ring = Vec::new();
@@ -178,7 +222,72 @@ impl Balancer {
             retry_timeout,
             checker,
             targets,
+            hash,
         })
+    }
+
+    /// The key a `chash` upstream hashes for this request or connection,
+    /// as APISIX's `fetch_chash_hash_key`: the client's address when the
+    /// key has no value. `None` for other upstreams.
+    pub fn hash_key(&self, req: &RequestInfo, ctx: &PluginCtx) -> Option<String> {
+        let hash = self.hash.as_ref()?;
+        let key = match &hash.on {
+            HashOn::Var(name) => crate::vars::get(name, req, ctx).map(|v| v.into_owned()),
+            HashOn::Consumer => ctx.consumer_name().map(str::to_string),
+            HashOn::Template(t) => {
+                let (s, resolved) = t.resolve_req(req, ctx);
+                (resolved > 0).then_some(s)
+            }
+        };
+        Some(key.unwrap_or_else(|| ctx.client_ip(req).to_string()))
+    }
+
+    /// The node for `key` (see [`hash_key`](Self::hash_key)) not in
+    /// `tried`: by the ring of the healthy nodes on a `chash` upstream,
+    /// else as [`pick`](Self::pick).
+    pub fn pick_keyed(&self, key: Option<&str>, tried: &[Node]) -> Option<Node> {
+        let (Some(hash), Some(key)) = (&self.hash, key) else {
+            return self.pick(tried);
+        };
+        let ring = self.healthy_ring(hash);
+        let node = ring.walk(key).find(|n| !tried.contains(n)).cloned();
+        node
+    }
+
+    /// The ring of the healthy nodes, all of them when every node or none
+    /// is, as APISIX rebuilds its picker over the healthy ones.
+    fn healthy_ring(&self, hash: &Hash) -> Arc<chash::Ring> {
+        if self.checker.is_none() {
+            return hash.all.clone();
+        }
+        let up: Vec<bool> = hash.all.nodes.iter().map(|n| self.healthy(n)).collect();
+        if up.iter().all(|u| *u) || !up.iter().any(|u| *u) {
+            return hash.all.clone();
+        }
+        let mut cached = self.lock_healthy(hash);
+        if let Some((mask, ring)) = cached.as_ref() {
+            if *mask == up {
+                return ring.clone();
+            }
+        }
+        let nodes = hash
+            .all
+            .nodes
+            .iter()
+            .zip(&up)
+            .filter(|(_, u)| **u)
+            .map(|(n, _)| n.clone())
+            .collect();
+        let ring = Arc::new(chash::Ring::new(nodes));
+        *cached = Some((up, ring.clone()));
+        ring
+    }
+
+    fn lock_healthy<'a>(
+        &self,
+        hash: &'a Hash,
+    ) -> std::sync::MutexGuard<'a, Option<(Vec<bool>, Arc<chash::Ring>)>> {
+        hash.healthy.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     /// Nodes that can be picked.
@@ -383,6 +492,14 @@ mod tests {
     fn rejects_unsupported_settings() {
         assert!(Balancer::new(&upstream(json!({"nodes": {}}))).is_err());
         assert!(Balancer::new(&upstream(json!({"type": "chash", "nodes": {"a:1": 1}}))).is_err());
+        assert!(Balancer::new(&upstream(
+            json!({"type": "least_conn", "nodes": {"a:1": 1}})
+        ))
+        .is_err());
+        assert!(Balancer::new(&upstream(
+            json!({"type": "chash", "key": "x", "hash_on": "body", "nodes": {"a:1": 1}})
+        ))
+        .is_err());
         assert!(Balancer::new(&upstream(json!({"scheme": "ws", "nodes": {"a:1": 1}}))).is_err());
     }
 
@@ -411,5 +528,100 @@ mod tests {
         assert!(b("grpc").grpc && !b("grpc").tls);
         assert!(b("grpcs").grpc && b("grpcs").tls);
         assert!(!b("http").grpc && !b("https").grpc);
+    }
+
+    #[test]
+    fn chash_keys_come_from_vars_headers_cookies_and_templates() {
+        use crate::plugins::testutil::Req;
+        use crate::plugins::PluginCtx;
+        let nodes = json!({"10.0.0.1:80": 1, "10.0.0.2:80": 1, "10.0.0.3:80": 1});
+        let b = |hash_on: &str, key: &str| {
+            Balancer::new(&upstream(
+                json!({"type": "chash", "hash_on": hash_on, "key": key, "nodes": nodes}),
+            ))
+            .unwrap()
+        };
+        let req = Req::get("/a?user=jo")
+            .header("x-user", "ann")
+            .header("cookie", "sid=s1")
+            .with_ip("192.0.2.7");
+        let ctx = PluginCtx::default();
+        let key = |b: Balancer| b.hash_key(&req.info(), &ctx);
+        assert_eq!(key(b("vars", "arg_user")).as_deref(), Some("jo"));
+        assert_eq!(key(b("header", "x-user")).as_deref(), Some("ann"));
+        assert_eq!(key(b("cookie", "sid")).as_deref(), Some("s1"));
+        assert_eq!(
+            key(b("vars_combinations", "$arg_user-$http_x_user")).as_deref(),
+            Some("jo-ann")
+        );
+        // no value, or no consumer: the client's address
+        assert_eq!(key(b("header", "x-none")).as_deref(), Some("192.0.2.7"));
+        assert_eq!(key(b("consumer", "x")).as_deref(), Some("192.0.2.7"));
+        assert_eq!(
+            key(b("vars_combinations", "$arg_none$http_none")).as_deref(),
+            Some("192.0.2.7")
+        );
+        // round robin has no key
+        let rr = Balancer::new(&upstream(json!({"nodes": nodes}))).unwrap();
+        assert_eq!(rr.hash_key(&req.info(), &ctx), None);
+    }
+
+    #[test]
+    fn chash_sends_a_key_to_one_node_and_retries_along_the_ring() {
+        let b = Balancer::new(&upstream(json!({"type": "chash", "key": "remote_addr",
+            "nodes": {"10.0.0.1:80": 1, "10.0.0.2:80": 1, "10.0.0.3:80": 1}})))
+        .unwrap();
+        // the same node every time (resty.chash: client-1 is on 10.0.0.3)
+        for _ in 0..5 {
+            assert_eq!(
+                b.pick_keyed(Some("client-1"), &[]).unwrap().host,
+                "10.0.0.3"
+            );
+        }
+        let first = b.pick_keyed(Some("client-1"), &[]).unwrap();
+        let second = b
+            .pick_keyed(Some("client-1"), std::slice::from_ref(&first))
+            .unwrap();
+        assert_eq!(second.host, "10.0.0.1");
+        let third = b
+            .pick_keyed(Some("client-1"), &[first.clone(), second.clone()])
+            .unwrap();
+        assert_eq!(third.host, "10.0.0.2");
+        assert_eq!(
+            b.pick_keyed(Some("client-1"), &[first, second, third]),
+            None
+        );
+        // without a key: round robin
+        let hosts: std::collections::HashSet<String> = (0..3)
+            .map(|_| b.pick_keyed(None, &[]).unwrap().host)
+            .collect();
+        assert_eq!(hosts.len(), 3);
+    }
+
+    #[test]
+    fn chash_skips_unhealthy_nodes_with_their_own_ring() {
+        use crate::health::Outcome;
+        let b = checked(
+            json!({"type": "chash", "key": "remote_addr",
+                   "nodes": {"10.0.0.1:80": 1, "10.0.0.2:80": 1, "10.0.0.3:80": 1},
+                   "checks": {"active": {"unhealthy": {"http_failures": 1}}}}),
+            "test/chash-health",
+        );
+        assert_eq!(
+            b.pick_keyed(Some("client-1"), &[]).unwrap().host,
+            "10.0.0.3"
+        );
+        let c = b.checker.clone().unwrap();
+        c.report("10.0.0.3", 80, Outcome::Status(Some(500)), true);
+        // the ring of 10.0.0.1 and 10.0.0.2, as APISIX's picker over them
+        let ring = chash::Ring::new(
+            b.ring
+                .iter()
+                .filter(|n| n.host != "10.0.0.3")
+                .cloned()
+                .collect(),
+        );
+        let want = ring.walk("client-1").next().unwrap().host.clone();
+        assert_eq!(b.pick_keyed(Some("client-1"), &[]).unwrap().host, want);
     }
 }
