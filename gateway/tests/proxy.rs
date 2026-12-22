@@ -3256,6 +3256,7 @@ fn mqtt_proxy_sends_each_client_to_its_broker() {
         let text = client().get(&gw.metrics).send().unwrap().text().unwrap();
         // the readiness probes, which send nothing, are refused too
         text.contains(r#"fuseone_gw_stream_connections_total{result="refused",route="mqtt"} "#)
-            && text.contains(r#"fuseone_gw_stream_connections_total{result="refused",route="deny"} 1"#)
+            && text
+                .contains(r#"fuseone_gw_stream_connections_total{result="refused",route="deny"} 1"#)
     });
 }
