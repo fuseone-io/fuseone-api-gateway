@@ -22,7 +22,7 @@ import (
 // DataPlanes is what the server needs of the data plane registry.
 type DataPlanes interface {
 	BySerial(ctx context.Context, serial string) (*repository.DataPlane, error)
-	Seen(ctx context.Context, id uuid.UUID, revision int64, addr, version, hostname string) error
+	Seen(ctx context.Context, id uuid.UUID, c repository.Contact) error
 }
 
 // ServerTLS is the control plane's TLS: 1.3 only, the client certificate
@@ -102,12 +102,16 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		zap.String("environment", dp.EnvironmentSlug), zap.String("addr", addr),
 		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", req.Version))
 
+	contact := func(revision int64) repository.Contact {
+		return repository.Contact{Revision: revision, Addr: addr, Version: req.Version,
+			Hostname: req.Hostname, StreamPorts: req.StreamPorts}
+	}
 	send := func(snap repository.ConfigSnapshot) error {
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
 			Environment: dp.EnvironmentSlug, Config: snap.JSON}); err != nil {
 			return err
 		}
-		if err := s.dps.Seen(ctx, dp.ID, snap.Revision, addr, req.Version, req.Hostname); err != nil {
+		if err := s.dps.Seen(ctx, dp.ID, contact(snap.Revision)); err != nil {
 			s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
 		}
 		return nil
@@ -123,7 +127,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 	for {
 		select {
 		case <-beat.C:
-			if err := s.dps.Seen(ctx, dp.ID, sent, addr, req.Version, req.Hostname); err != nil {
+			if err := s.dps.Seen(ctx, dp.ID, contact(sent)); err != nil {
 				s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
 			}
 		case <-ctx.Done():

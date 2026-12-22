@@ -66,12 +66,30 @@ func TestImportCopiesEveryGatewayResourceOfAnEnvironment(t *testing.T) {
 	if _, ok := store.all["protos"]["hello"]; !ok {
 		t.Fatalf("protos, for grpc-transcode: %v", store.all["protos"])
 	}
-	if _, ok := store.all["stream_routes"]; ok {
-		t.Fatal("stream_routes is not a gateway kind")
+	if _, ok := store.all["stream_routes"]["9"]; !ok {
+		t.Fatalf("stream routes, for the stream proxy: %v", store.all["stream_routes"])
 	}
 	// Every kind is present, empty or not: absent ones are emptied.
 	if m, ok := store.all["upstreams"]; !ok || len(m) != 0 {
 		t.Fatalf("upstreams: %v", m)
+	}
+}
+
+func TestImportFromAGatewayWithoutStreamProxy(t *testing.T) {
+	admin := &fakeAdmin{noStream: true, objs: map[string]map[string]any{
+		"routes/1": {"id": "1", "uri": "/a"},
+	}}
+	srv := httptest.NewServer(admin)
+	defer srv.Close()
+	c := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	store := &fakeReplacer{}
+	if _, counts, err := ImportGatewayConfig(context.Background(), c, store, uuid.New()); err != nil {
+		t.Fatal(err)
+	} else if counts["routes"] != 1 || counts["stream_routes"] != 0 {
+		t.Fatalf("counts %v", counts)
+	}
+	if m, ok := store.all["stream_routes"]; !ok || len(m) != 0 {
+		t.Fatalf("stream routes emptied: %v", m)
 	}
 }
 

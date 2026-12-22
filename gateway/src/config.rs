@@ -29,6 +29,37 @@ pub struct Snapshot {
     /// Protocol buffer definitions (the APISIX `protos` resource), for
     /// grpc-transcode.
     pub protos: Vec<ProtoDef>,
+    /// Layer 4 routes: TCP connections proxied by the port they arrive on
+    /// (see `stream`).
+    pub stream_routes: Vec<StreamRoute>,
+}
+
+/// A stream route (the APISIX `stream_routes` resource): which TCP
+/// connections it takes, by the gateway port and address they arrive on and
+/// the client address, and where they go.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StreamRoute {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub name: Option<String>,
+    /// Client address or CIDR.
+    pub remote_addr: Option<String>,
+    /// Gateway address or CIDR the connection arrived on.
+    pub server_addr: Option<String>,
+    pub server_port: Option<u16>,
+    /// TLS server names: routes for TLS connections the gateway terminates.
+    pub sni: Option<String>,
+    pub snis: Vec<String>,
+    pub tls_passthrough: Option<bool>,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub service_id: Option<String>,
+    #[serde(deserialize_with = "opt_id_string")]
+    pub upstream_id: Option<String>,
+    pub upstream: Option<Upstream>,
+    pub plugins: Map<String, Value>,
+    /// An xRPC protocol (redis, dubbo...): not supported.
+    pub protocol: Option<Value>,
 }
 
 /// A `.proto` file's text, or a base64 `FileDescriptorSet` (`protoc
@@ -296,6 +327,7 @@ impl Snapshot {
             .chain(self.services.iter_mut().map(|s| &mut s.plugins))
             .chain(self.consumers.iter_mut().map(|c| &mut c.plugins))
             .chain(self.platform_flows.iter_mut().map(|f| &mut f.plugins))
+            .chain(self.stream_routes.iter_mut().map(|r| &mut r.plugins))
             .chain(
                 self.plugin_configs
                     .iter_mut()

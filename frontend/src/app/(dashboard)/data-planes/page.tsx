@@ -167,7 +167,14 @@ export default function DataPlanesPage() {
                       )}
                     </TableCell>
                     <TableCell className="text-sm">{relative(dp.last_seen_at, locale, t("never"))}</TableCell>
-                    <TableCell className="font-mono text-xs">{dp.version || "–"}</TableCell>
+                    <TableCell className="font-mono text-xs">
+                      {dp.version || "–"}
+                      {dp.stream_ports && (
+                        <div className="text-muted-foreground" title={t("streamPortsHint")}>
+                          {t("streamPorts", { ports: dp.stream_ports })}
+                        </div>
+                      )}
+                    </TableCell>
                     <TableCell className="text-sm">
                       <span className={s.expiresSoon ? "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400" : undefined}>
                         {s.expiresSoon && <TriangleAlert className="h-3.5 w-3.5" />}

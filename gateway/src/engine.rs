@@ -167,6 +167,8 @@ pub struct Compiled {
     pub consumer_body_limit: Option<usize>,
     /// Compiled protos by id, for grpc-transcode.
     pub protos: plugins::transform::grpc_transcode::proto::Protos,
+    /// Stream (layer 4) routes.
+    pub stream: crate::stream::Routes,
 }
 
 fn disabled(conf: &Value) -> bool {
@@ -179,7 +181,7 @@ fn disabled(conf: &Value) -> bool {
 /// Builds the plugins of `set`, sorted by descending priority. `owner` names
 /// the object each plugin comes from (`route:1`, `service:s`...), which keys
 /// its state. Problems are appended to `errors`.
-fn build_chain(
+pub(crate) fn build_chain(
     set: &Map<String, Value>,
     owner: impl Fn(&str) -> String,
     skip: impl Fn(&str) -> bool,
@@ -415,9 +417,11 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     }
     let tls = CertStore::compile(&s.ssls, &mut warnings);
     let protos = plugins::transform::grpc_transcode::proto::compile_all(&s.protos, &mut warnings);
+    let stream = crate::stream::compile(s, &upstreams, &services, &mut warnings);
 
     Compiled {
         protos,
+        stream,
         consumer_body_limit: consumer_limit,
         revision,
         router: Router::new(&specs),

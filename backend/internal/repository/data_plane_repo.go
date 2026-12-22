@@ -24,6 +24,14 @@ type DataPlane struct {
 	LastAddr        string     `json:"last_addr"`
 	Version         string     `json:"version"`
 	Hostname        string     `json:"hostname"`
+	// The ports it may open for stream routes (its --stream-ports).
+	StreamPorts string `json:"stream_ports"`
+}
+
+// Contact is what a data plane told on its last contact.
+type Contact struct {
+	Revision                             int64
+	Addr, Version, Hostname, StreamPorts string
 }
 
 // RevokedChannel announces each revoked certificate serial, so a running
@@ -39,13 +47,13 @@ func NewDataPlaneRepository(pool *pgxpool.Pool) *DataPlaneRepository {
 }
 
 const dataPlaneColumns = `d.id, d.environment_id, e.slug, d.name, d.cert_serial, d.cert_expires_at,
-	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname`
+	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports`
 
 func scanDataPlane(row pgx.Row) (*DataPlane, error) {
 	var d DataPlane
 	err := row.Scan(&d.ID, &d.EnvironmentID, &d.EnvironmentSlug, &d.Name, &d.CertSerial,
 		&d.CertExpiresAt, &d.CreatedAt, &d.RevokedAt, &d.LastSeenAt, &d.LastRevision,
-		&d.LastAddr, &d.Version, &d.Hostname)
+		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts)
 	if err != nil {
 		return nil, err
 	}
@@ -103,9 +111,10 @@ func (r *DataPlaneRepository) Revoke(ctx context.Context, env uuid.UUID, name st
 
 // Seen records a contact: the revision sent, the peer address and what the
 // data plane reported about itself.
-func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, revision int64, addr, version, hostname string) error {
+func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, c Contact) error {
 	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
-		last_addr = $3, version = $4, hostname = $5 WHERE id = $1`, id, revision, addr, version, hostname)
+		last_addr = $3, version = $4, hostname = $5, stream_ports = $6 WHERE id = $1`,
+		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts)
 	return err
 }
 

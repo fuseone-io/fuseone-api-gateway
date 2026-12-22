@@ -21,6 +21,7 @@ pub mod proxy;
 pub mod redis;
 pub mod router;
 pub mod secrets;
+pub mod stream;
 pub mod tls;
 pub mod uri;
 pub mod vars;

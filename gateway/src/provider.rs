@@ -44,7 +44,13 @@ impl Source {
                     async move {
                         let resp = req.send().await.map_err(|e| format!("{resource}: {e}"))?;
                         if !resp.status().is_success() {
-                            return Err(format!("{resource}: HTTP {}", resp.status()));
+                            let status = resp.status();
+                            let body = resp.text().await.unwrap_or_default();
+                            // APISIX without stream_proxy has no stream routes.
+                            if resource == "stream_routes" && stream_disabled(status, &body) {
+                                return Ok(serde_json::json!({"list": []}));
+                            }
+                            return Err(format!("{resource}: HTTP {status}"));
                         }
                         resp.json::<serde_json::Value>()
                             .await
@@ -62,6 +68,7 @@ impl Source {
                     plugin_metadata,
                     secrets,
                     protos,
+                    stream_routes,
                 ) = tokio::try_join!(
                     get("routes"),
                     get("services"),
@@ -72,7 +79,8 @@ impl Source {
                     get("consumer_groups"),
                     get("plugin_metadata"),
                     get("secrets"),
-                    get("protos")
+                    get("protos"),
+                    get("stream_routes")
                 )?;
                 Ok(Snapshot {
                     routes: parse_admin_list(&routes)?,
@@ -90,11 +98,17 @@ impl Source {
                     // Not an APISIX resource.
                     platform_flows: Vec::new(),
                     protos: parse_admin_list(&protos)?,
+                    stream_routes: parse_admin_list(&stream_routes)?,
                 })
             }
             Source::ControlPlane(_) => Err("the control plane streams, it is not polled".into()),
         }
     }
+}
+
+/// What APISIX answers for stream routes when its stream proxy is off.
+fn stream_disabled(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST && body.contains("stream mode is disabled")
 }
 
 pub type Store = Arc<ArcSwap<Compiled>>;
@@ -201,4 +215,17 @@ fn poll(source: Source, compose: Compose, interval: Duration) -> Result<Store, S
         })
         .map_err(|e| e.to_string())?;
     Ok(store)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apisix_without_stream_proxy_has_no_stream_routes() {
+        let body = r#"{"error_msg":"stream mode is disabled, can not add stream routes"}"#;
+        assert!(stream_disabled(reqwest::StatusCode::BAD_REQUEST, body));
+        assert!(!stream_disabled(reqwest::StatusCode::BAD_REQUEST, "{}"));
+        assert!(!stream_disabled(reqwest::StatusCode::UNAUTHORIZED, body));
+    }
 }

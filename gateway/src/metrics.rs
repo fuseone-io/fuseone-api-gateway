@@ -17,6 +17,9 @@ pub struct Metrics {
     pub llm_prompt_tokens: IntCounterVec,
     pub llm_completion_tokens: IntCounterVec,
     pub llm_latency: HistogramVec,
+    pub stream_connections: IntCounterVec,
+    pub stream_active: IntGauge,
+    pub stream_ports: IntGauge,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -76,6 +79,23 @@ pub fn metrics() -> &'static Metrics {
             "LLM answer time: to its end (total) and, for streams, to its first byte (ttft)",
             &["route", "node", "type"],
             vec![0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0]
+        )
+        .unwrap(),
+        stream_connections: register_int_counter_vec!(
+            "fuseone_gw_stream_connections_total",
+            "Stream (TCP) connections handled, by route and result (proxied, \
+             idle_timeout, refused, upstream_error, error, no_route)",
+            &["route", "result"]
+        )
+        .unwrap(),
+        stream_active: register_int_gauge!(
+            "fuseone_gw_stream_active_connections",
+            "Stream (TCP) connections being proxied"
+        )
+        .unwrap(),
+        stream_ports: register_int_gauge!(
+            "fuseone_gw_stream_route_ports",
+            "Ports opened for stream routes (not counting --stream-listen)"
         )
         .unwrap(),
     })

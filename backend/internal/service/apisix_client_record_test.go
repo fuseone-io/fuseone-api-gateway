@@ -25,6 +25,8 @@ type fakeAdmin struct {
 	mu   sync.Mutex
 	objs map[string]map[string]any // "routes/1" -> value
 	next int
+	// noStream answers stream routes as an APISIX without stream_proxy.
+	noStream bool
 }
 
 func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +61,11 @@ func (f *fakeAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		reply(path, f.objs[path])
 	case http.MethodGet:
+		if f.noStream && path == "stream_routes" {
+			w.WriteHeader(400)
+			_, _ = w.Write([]byte(`{"error_msg":"stream mode is disabled, can not add stream routes"}`))
+			return
+		}
 		if !strings.Contains(path, "/") { // a list
 			var list []map[string]any
 			for key, v := range f.objs {
@@ -174,8 +181,11 @@ func TestWritesAreRecordedWithTheStoredValue(t *testing.T) {
 	if _, err := c.CreateWithID(ctx, "protos", "hello", json.RawMessage(`{"content":"syntax = \"proto3\";"}`)); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := c.CreateWithID(ctx, "stream_routes", "s1", json.RawMessage(`{"server_port":9100}`)); err != nil {
+		t.Fatal(err)
+	}
 
-	if len(rec.got) != 5 {
+	if len(rec.got) != 6 {
 		t.Fatalf("recorded %d changes: %+v", len(rec.got), rec.got)
 	}
 	put := rec.got[0]
@@ -199,12 +209,16 @@ func TestWritesAreRecordedWithTheStoredValue(t *testing.T) {
 	if p := rec.got[4]; p.kind != "protos" || p.id != "hello" || p.value["content"] == nil {
 		t.Fatalf("protos: %+v", p)
 	}
+	// and so do stream routes, for the stream proxy
+	if s := rec.got[5]; s.kind != "stream_routes" || s.id != "s1" || s.value["server_port"] == nil {
+		t.Fatalf("stream routes: %+v", s)
+	}
 }
 
 func TestOnlyGatewayKindsAreRecorded(t *testing.T) {
 	c, rec, _ := newRecordingClient(t)
 	ctx := context.Background()
-	for _, resource := range []string{"stream_routes", "secrets", "secrets/vault/x", "consumers/ann/credentials"} {
+	for _, resource := range []string{"secrets", "secrets/vault/x", "consumers/ann/credentials"} {
 		if _, err := c.CreateWithID(ctx, resource, "x", json.RawMessage(`{}`)); err != nil {
 			t.Fatal(err)
 		}

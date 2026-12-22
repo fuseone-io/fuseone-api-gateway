@@ -26,6 +26,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/page-header"
+import { StreamPortWarning } from "@/components/stream-port-warning"
 import { api } from "@/lib/api-client"
 
 const STREAM_PLUGINS = [
@@ -293,6 +294,7 @@ export default function NewStreamRoutePage() {
                 <p className="text-xs text-muted-foreground">
                   {t("serverPortHint")}
                 </p>
+                <StreamPortWarning port={serverPort} />
               </div>
             </div>
             <div className="space-y-2">

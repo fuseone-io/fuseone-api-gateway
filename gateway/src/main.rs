@@ -174,6 +174,21 @@ struct Args {
     /// Worker threads (default: number of CPUs).
     #[arg(long, env = "FUSEONE_GW_THREADS")]
     threads: Option<usize>,
+
+    /// Ports stream (TCP) routes may open, e.g. `9100-9199,5432`. A port of
+    /// this set is listened on while a stream route names it in
+    /// `server_port`, and closed when no route does; no restart needed.
+    #[arg(long, env = "FUSEONE_GW_STREAM_PORTS")]
+    stream_ports: Option<String>,
+
+    /// Address the stream route ports are opened on.
+    #[arg(long, env = "FUSEONE_GW_STREAM_BIND", default_value = "0.0.0.0")]
+    stream_bind: std::net::IpAddr,
+
+    /// Stream listeners always open (`0.0.0.0:9100,...`). They also take
+    /// stream routes that name no port.
+    #[arg(long, env = "FUSEONE_GW_STREAM_LISTEN", value_delimiter = ',')]
+    stream_listen: Vec<String>,
 }
 
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
@@ -226,6 +241,21 @@ fn main() {
         }
     };
     fuseone_gw::router::set_uri_params(args.uri_params);
+    let stream_ports = match &args.stream_ports {
+        Some(p) => fuseone_gw::stream::Ports::parse(p)
+            .unwrap_or_else(|e| fail(&format!("--stream-ports: {e}"))),
+        None => Default::default(),
+    };
+    fuseone_gw::stream::set_ports(stream_ports.clone());
+    // Bound before anything else, so that a taken port stops the start.
+    let stream_listeners: Vec<std::net::TcpListener> = args
+        .stream_listen
+        .iter()
+        .map(|a| {
+            std::net::TcpListener::bind(a.as_str())
+                .unwrap_or_else(|e| fail(&format!("--stream-listen {a}: {e}")))
+        })
+        .collect();
     if let Some(conf) = &args.proxy_cache {
         if let Err(e) = fuseone_gw::plugins::cache::configure(conf) {
             fail(&format!("--proxy-cache: {e}"));
@@ -266,11 +296,12 @@ fn main() {
     let mut server = Server::new_with_opt_and_conf(None, conf);
     server.bootstrap();
 
+    let dns = Arc::new(DnsCache::new(Duration::from_secs(args.dns_ttl_secs)));
     let mut app = pingora::proxy::http_proxy(
         &server.configuration,
         Gateway {
             store: store.clone(),
-            dns: Arc::new(DnsCache::new(Duration::from_secs(args.dns_ttl_secs))),
+            dns: dns.clone(),
             keepalive_secs: args.keepalive_timeout_secs,
         },
     );
@@ -306,6 +337,21 @@ fn main() {
         proxy.add_tls_with_settings(addr, None, tls);
     }
     server.add_service(proxy);
+
+    if !stream_ports.is_empty() || !stream_listeners.is_empty() {
+        let mut stream = pingora::services::background::background_service(
+            "stream",
+            fuseone_gw::stream::Listeners {
+                store: store.clone(),
+                dns,
+                bind: args.stream_bind,
+                ports: stream_ports,
+                fixed: std::sync::Mutex::new(stream_listeners),
+            },
+        );
+        stream.threads = Some(server.configuration.threads);
+        server.add_service(stream);
+    }
 
     let mut prom = pingora_prometheus::prometheus_http_service();
     prom.add_tcp(&args.metrics_listen);
