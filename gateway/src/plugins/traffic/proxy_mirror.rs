@@ -43,9 +43,6 @@ impl ProxyMirror {
                 format!("host {:?} is not scheme://host[:port]", c.host),
             ));
         }
-        if c.host.starts_with("grpc") {
-            return Err(BuildError::Unsupported(format!("{NAME} to a gRPC host")));
-        }
         if let Some(p) = &c.path {
             if !PATH.is_match(p) {
                 return Err(invalid(
@@ -189,9 +186,8 @@ mod tests {
                 "{conf}"
             );
         }
-        assert!(matches!(
-            ProxyMirror::from_conf(&json!({"host": "grpc://s:50051"})),
-            Err(BuildError::Unsupported(_))
-        ));
+        // gRPC hosts mirror gRPC routes
+        assert!(ProxyMirror::from_conf(&json!({"host": "grpc://s:50051"})).is_ok());
+        assert!(ProxyMirror::from_conf(&json!({"host": "grpcs://[::1]"})).is_ok());
     }
 }

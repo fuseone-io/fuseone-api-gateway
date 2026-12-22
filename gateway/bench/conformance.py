@@ -300,6 +300,7 @@ def setup(base):
     transcode_protos(base)
     routes.update(transcode_routes())
     routes.update(grpc_web_routes())
+    routes.update(grpc_mirror_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -3020,6 +3021,60 @@ def grpc_web_routes():
     return routes
 
 
+def grpc_mirror_routes():
+    """proxy-mirror on gRPC routes: copies go to grpcsink over HTTP/2."""
+    up = {"scheme": "grpc", "type": "roundrobin", "nodes": {"grpc:9000": 1}}
+    sink = {"proxy-mirror": {"host": "grpc://grpcsink:9500"}}
+    return {
+        "g6m-web": {"uri": "/conf/g6m/web/*", "upstream": up, "plugins": {"grpc-web": {}, **sink}},
+        "g6m-path": {"uri": "/conf/g6m/path/*", "upstream": up,
+                     "plugins": {"grpc-web": {}, "proxy-mirror": {"host": "grpc://grpcsink:9500", "path": "/ignored"}}},
+        "g6m-transcode": {"uri": "/conf/g6m/transcode", "upstream": up, "plugins": {
+            "grpc-transcode": {"proto_id": "gt-hello", "service": "hello.HelloService", "method": "SayHello"}, **sink}},
+        "g6m-http-route": {"uri": "/conf/g6m/http", "plugins": sink,
+                           "upstream": {"type": "roundrobin", "nodes": {"upstream:80": 1}}},
+        "g6m-http-host": {"uri": "/conf/g6m/http-host/*", "upstream": up,
+                          "plugins": {"grpc-web": {}, "proxy-mirror": {"host": "http://grpcsink:9501"}}},
+    }
+
+
+GRPC_MIRROR_CASES = [
+    ("grpc-web", "POST", "/conf/g6m/web/hello.HelloService/SayHello?x=1",
+     {"Content-Type": "application/grpc-web-text", "X-Grpc-Web": "1", "X-Custom": "a"}, None),
+    ("path ignored", "POST", "/conf/g6m/path/hello.HelloService/SayHello",
+     {"Content-Type": "application/grpc-web"}, None),
+    ("transcode", "GET", "/conf/g6m/transcode?greeting=hi", {}, None),
+    ("http route", "GET", "/conf/g6m/http", {}, None),
+    ("http host", "POST", "/conf/g6m/http-host/hello.HelloService/SayHello",
+     {"Content-Type": "application/grpc-web"}, None),
+]
+
+
+def grpc_mirror_copies(base, name, method, path, headers):
+    http("DELETE", "http://127.0.0.1:19501/calls")
+    body = None
+    if method == "POST":
+        frame = grpc_web_frame(b"\x0a\x02oi")
+        body = base64.b64encode(frame) if "text" in headers.get("Content-Type", "") else frame
+    status = grpc_web_answer(base, method, path, headers, body)[0]
+    time.sleep(0.5)
+    calls = json.loads(http("GET", "http://127.0.0.1:19501/calls")[2])
+    # each gateway its own port; fuseone-gw's HTTP client adds Accept: */*
+    # to copies without one (a documented difference)
+    port = base.rsplit(":", 1)[1]
+    return status, [sorted((k, v.replace(port, "PORT")) for k, v in c["headers"] if k not in ("user-agent", "accept"))
+                    + [("body", c["body"])] for c in calls]
+
+
+def grpc_mirror_crosscheck(args):
+    """What grpcsink got from each gateway's copies."""
+    results = []
+    for name, method, path, headers, _ in GRPC_MIRROR_CASES:
+        a, g = (grpc_mirror_copies(base, name, method, path, headers) for base in (args.apisix, args.gw))
+        results.append((f"grpc mirror {name}", a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
 def grpc_web_frame(message):
     return b"\0" + len(message).to_bytes(4, "big") + message
 
@@ -3306,7 +3361,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")
