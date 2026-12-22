@@ -97,6 +97,7 @@ plugins:
   - ai-aliyun-content-moderation
   - ai-cache
   - ai-rag
+  - proxy-cache
 plugin_attr:
   prometheus:
     export_addr:

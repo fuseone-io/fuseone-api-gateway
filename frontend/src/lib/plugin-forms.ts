@@ -8,7 +8,7 @@ export interface PluginFieldDef {
   key: string                    // JSON path in config (supports dot notation: "abort.http_status")
   label: string
   description?: string
-  type: "string" | "number" | "integer" | "boolean" | "enum" | "password" | "string-array" | "text"
+  type: "string" | "number" | "integer" | "boolean" | "enum" | "password" | "string-array" | "integer-array" | "text"
   required?: boolean
   defaultValue?: unknown
   placeholder?: string
@@ -21,6 +21,17 @@ export interface PluginFieldDef {
   suffix?: string               // e.g., "req/s", "ms", "seconds"
   // Conditional rendering
   visibleWhen?: { field: string; value?: unknown; notValue?: unknown }
+}
+
+/** Adds a typed item to a list field: trimmed text, or a whole number for
+ * integer lists. Empty, invalid and repeated items leave the list as is. */
+export function addArrayItem(items: unknown[], input: string, integer: boolean): unknown[] {
+  const trimmed = input.trim()
+  if (!trimmed) return items
+  const item = integer ? Number(trimmed) : trimmed
+  if (integer && !Number.isInteger(item)) return items
+  if (items.includes(item)) return items
+  return [...items, item]
 }
 
 export interface PluginFieldGroup {
@@ -517,27 +528,37 @@ const PROXY_CACHE: PluginFormDef = {
   pluginName: "proxy-cache",
   groups: [
     {
-      title: "Cache Settings",
+      title: "Where Answers Are Kept",
+      description: "Disk keeps answers in files that survive restarts and lets the upstream's Cache-Control, Expires or X-Accel-Expires decide how long; memory keeps them in the gateway's memory for Cache TTL and follows the client's Cache-Control when asked. The zone must be of the same kind (default zones: disk_cache_one on disk, memory_cache in memory).",
       fields: [
         { key: "cache_strategy", label: "Cache Strategy", type: "enum", defaultValue: "disk", options: [
           { value: "disk", label: "Disk" },
           { value: "memory", label: "Memory" },
         ]},
-        { key: "cache_zone", label: "Cache Zone", type: "string", defaultValue: "disk_cache_one", description: "Name of the cache zone" },
-        { key: "cache_key", label: "Cache Key", type: "string", defaultValue: "$host$request_uri", description: "NGINX variables for cache key" },
-        { key: "cache_bypass", label: "Cache Bypass", type: "string", placeholder: "$arg_nocache", description: "NGINX variable — bypass cache when non-empty/non-zero" },
-        { key: "cache_method", label: "Cache Methods", type: "string-array", placeholder: "GET", description: "HTTP methods to cache" },
-        { key: "cache_http_status", label: "Cache Status Codes", type: "string-array", placeholder: "200", description: "HTTP status codes to cache" },
-        { key: "hide_cache_headers", label: "Hide Cache Headers", type: "boolean", defaultValue: false },
-        { key: "no_cache", label: "No Cache Condition", type: "string", placeholder: "$arg_skip_cache", description: "NGINX variable — skip caching when non-empty/non-zero" },
+        { key: "cache_zone", label: "Cache Zone", type: "string", defaultValue: "disk_cache_one", description: "A zone of the gateway's cache configuration, of the chosen kind" },
+        { key: "cache_ttl", label: "Cache TTL", type: "integer", defaultValue: 300, min: 1, suffix: "s", description: "Memory only: how long an answer is kept (disk follows the upstream's headers)" },
+        { key: "max_resp_body_size", label: "Largest Body", type: "integer", defaultValue: 67108864, min: 1, suffix: "bytes", description: "Larger answers pass through without being kept" },
       ],
     },
     {
-      title: "TTL Settings",
+      title: "What Is Cached",
+      fields: [
+        { key: "cache_key", label: "Cache Key", type: "string-array", defaultValue: ["$host", "$request_uri"], description: "Parts joined into the key: $variables or text (two characters or more)" },
+        { key: "cache_method", label: "Cache Methods", type: "string-array", defaultValue: ["GET", "HEAD"], placeholder: "GET", description: "GET, HEAD or POST" },
+        { key: "cache_http_status", label: "Cache Status Codes", type: "integer-array", defaultValue: [200, 301, 404], placeholder: "200", description: "Answers with other statuses are not kept" },
+        { key: "consumer_isolation", label: "Per-Consumer Entries", type: "boolean", defaultValue: true, description: "Each authenticated consumer gets its own entries, unless the key already names the consumer" },
+        { key: "cache_set_cookie", label: "Keep Answers That Set Cookies", type: "boolean", defaultValue: false, description: "Off: answers with Set-Cookie are never kept (memory only; disk never keeps them)" },
+      ],
+    },
+    {
+      title: "Skipping the Cache",
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "cache_ttl", label: "Cache TTL", type: "integer", defaultValue: 300, suffix: "s", description: "Default cache time-to-live" },
+        { key: "cache_bypass", label: "Bypass When", type: "string-array", placeholder: "$arg_nocache", description: "Values joined: when not empty and not 0, the answer comes from the upstream" },
+        { key: "no_cache", label: "Do Not Store When", type: "string-array", placeholder: "$arg_nostore", description: "Values joined: when not empty and not 0, the answer is not kept" },
+        { key: "cache_control", label: "Follow Client Cache-Control", type: "boolean", defaultValue: false, description: "Memory only: no-cache, no-store, max-age, max-stale, min-fresh and only-if-cached from the client; the upstream's max-age sets how long" },
+        { key: "hide_cache_headers", label: "Hide Cache Headers", type: "boolean", defaultValue: false, description: "Remove Cache-Control and Expires from the answers sent" },
       ],
     },
   ],
@@ -873,7 +894,7 @@ const API_BREAKER: PluginFormDef = {
       fields: [
         { key: "break_response_code", label: "Break Response Code", type: "integer", required: true, defaultValue: 502, min: 200, max: 599, description: "Status code returned when circuit is open" },
         { key: "max_breaker_sec", label: "Max Break Duration", type: "integer", defaultValue: 300, suffix: "s", description: "Maximum time the circuit stays open (exponential backoff up to this)" },
-        { key: "unhealthy.http_statuses", label: "Unhealthy Status Codes", type: "string-array", placeholder: "500", description: "Response codes that count as failures" },
+        { key: "unhealthy.http_statuses", label: "Unhealthy Status Codes", type: "integer-array", placeholder: "500", description: "Response codes that count as failures" },
         { key: "unhealthy.failures", label: "Failure Threshold", type: "integer", defaultValue: 3, min: 1, description: "Consecutive failures before opening circuit" },
       ],
     },
@@ -882,7 +903,7 @@ const API_BREAKER: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "healthy.http_statuses", label: "Healthy Status Codes", type: "string-array", placeholder: "200", description: "Response codes that count as success (to close circuit)" },
+        { key: "healthy.http_statuses", label: "Healthy Status Codes", type: "integer-array", placeholder: "200", description: "Response codes that count as success (to close circuit)" },
         { key: "healthy.successes", label: "Success Threshold", type: "integer", defaultValue: 3, min: 1, description: "Consecutive successes before closing circuit" },
       ],
     },

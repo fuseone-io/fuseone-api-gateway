@@ -40,6 +40,7 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
         "route_id" => Some(b(req.route_id)),
         "service_id" => req.service_id.map(b),
         "consumer_name" => ctx.consumer_name().map(b),
+        "remote_user" => remote_user(req).map(Cow::Owned),
         "consumer_group_id" => ctx.consumer.as_deref()?.group_id.as_deref().map(b),
         // declared by APISIX's nginx.conf, set by opentelemetry's set_ngx_var
         "opentelemetry_context_traceparent"
@@ -111,6 +112,23 @@ fn arg<'a>(query: &'a str, name: &str) -> Option<&'a str> {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         k.eq_ignore_ascii_case(name).then_some(v)
     })
+}
+
+/// `$remote_user`: the user of a Basic Authorization header.
+fn remote_user(req: &RequestInfo) -> Option<String> {
+    use base64::Engine;
+    let v = req.header("authorization")?;
+    let (scheme, cred) = v.trim_start().split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(cred.trim())
+        .ok()?;
+    let raw = String::from_utf8(raw).ok()?;
+    // nginx wants "user:password", with a user
+    let (user, _) = raw.split_once(':')?;
+    (!user.is_empty()).then(|| user.to_string())
 }
 
 fn cookie<'a>(req: &'a RequestInfo, name: &str) -> Option<&'a str> {
@@ -239,6 +257,23 @@ mod tests {
 
     fn var(name: &str, req: &Req, ctx: &PluginCtx) -> Option<String> {
         get(name, &req.info(), ctx).map(Cow::into_owned)
+    }
+
+    #[test]
+    fn remote_user_is_the_basic_auth_user() {
+        let ctx = PluginCtx::default();
+        // "jack:pw", ":pw" and "jack" in base64
+        for (auth, user) in [
+            ("Basic amFjazpwdw==", Some("jack")),
+            ("basic amFjazpwdw==", Some("jack")),
+            ("Basic OnB3", None),
+            ("Basic amFjaw==", None),
+            ("Bearer amFjazpwdw==", None),
+        ] {
+            let req = Req::get("/").header("authorization", auth);
+            assert_eq!(var("remote_user", &req, &ctx).as_deref(), user, "{auth}");
+        }
+        assert_eq!(var("remote_user", &Req::get("/"), &ctx), None);
     }
 
     #[test]
