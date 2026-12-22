@@ -442,6 +442,8 @@ error pages (502, 504) and run the response phases, as in APISIX.
   endpoint (400 on providers without one); APISIX takes it for a messages request. Token metrics are
   the gateway's own (`fuseone_gw_llm_prompt_tokens_total`,
   `fuseone_gw_llm_completion_tokens_total`, `fuseone_gw_llm_latency_seconds`).
+- Secret references are also resolved after literal text, to the end of the value
+  (`"Bearer $secret://vault/1/openai/key"`). APISIX resolves whole values only.
 - ai-prompt-template renders values only: Lua blocks (`{% %}`) and includes are refused
   when configured, and tables print as JSON (APISIX: `table: 0x...`). ai-prompt-guard
   patterns are Rust regexes (no look-around).
