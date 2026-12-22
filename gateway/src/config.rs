@@ -243,6 +243,10 @@ pub struct Upstream {
     pub id: Option<String>,
     #[serde(rename = "type")]
     pub lb_type: Option<String>,
+    /// `chash`: what the key is (`vars`, `header`, `cookie`, `consumer`,
+    /// `vars_combinations`) and its name or template.
+    pub hash_on: Option<String>,
+    pub key: Option<String>,
     #[serde(deserialize_with = "nodes")]
     pub nodes: Vec<Node>,
     pub scheme: Option<String>,

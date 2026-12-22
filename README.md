@@ -78,13 +78,13 @@ What works today:
 - **Platform flows**: policies the platform runs before or after every API's own, which APIs cannot override.
 - Secret references (`$env://`, `$secret://` with Vault, AWS Secrets Manager and GCP Secret Manager), the managers set up in the console.
 - gRPC: proxying over HTTP/2 with or without TLS, gRPC-Web for browsers (server streams included), and JSON transcoding with protos managed in the console.
-- Stream proxy (TCP and UDP): stream routes by gateway port, gateway address, client address and TLS server name, upstreams with retries, health checks and TLS, `ip-restriction` and `limit-conn`. Ports open and close as routes come and go, within a range the operator allows, without a restart; TLS ports terminate TLS or pass it through by SNI.
+- Stream proxy (TCP and UDP): stream routes by gateway port, gateway address, client address and TLS server name, upstreams with retries, health checks and TLS, `ip-restriction`, `limit-conn` and `mqtt-proxy` (with consistent hashing, each MQTT client to its broker). Ports open and close as routes come and go, within a range the operator allows, without a restart; TLS ports terminate TLS or pass it through by SNI.
 - TLS with SNI certificates and post-quantum key exchange (X25519MLKEM768); client connection limits (header timeout, keep-alive limits).
-- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 1384 out of 1384 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
+- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 1397 out of 1397 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
 
 What is missing:
 
-- Stream proxy: the stream plugins `traffic-split`, `syslog` and `mqtt-proxy`.
+- Stream proxy: the stream plugins `traffic-split` and `syslog`.
 - Production hardening of the operations side, and a published image or Helm chart.
 
 To compare it with APISIX, start the platform with the `fuseone-gw` profile: it reads the routes from APISIX's Admin API and serves them on port **9081**. Platform flows and the certificates recorded by the console come only from the control plane: [`gateway/README.md`](gateway/README.md) shows how to run fuseone-gw from it (`--control-plane`), as the demo in [`deploy/demo`](deploy/demo) does.

@@ -11,7 +11,7 @@
 //! A listener on a wildcard address answers from the address the client
 //! sent to, and matches `server_addr` against it (`IP_PKTINFO`), as nginx.
 
-use super::{admit, count, Shared};
+use super::{admit, count, Admitted, Preread, Shared};
 use crate::health::Outcome as Health;
 use crate::lb::Balancer;
 use crate::metrics::metrics;
@@ -365,12 +365,21 @@ pub(super) async fn serve(sock: UdpSocket, shared: Arc<Shared>) {
             }
         }
         let local = SocketAddr::new(d.local.unwrap_or(bound.ip()), bound.port());
-        let Some((route_id, balancer, ctx)) = admit(
+        let admitted = admit(
             &shared.store.load_full(),
             canonical(local),
             canonical(d.peer),
             None,
-        ) else {
+            Preread::Datagram(&data),
+        )
+        .await;
+        let Some(Admitted {
+            route_id,
+            balancer,
+            ctx,
+            key,
+        }) = admitted
+        else {
             continue;
         };
         let (tx, rx) = mpsc::channel(QUEUE);
@@ -382,6 +391,7 @@ pub(super) async fn serve(sock: UdpSocket, shared: Arc<Shared>) {
             local: d.local,
             route_id,
             balancer,
+            key,
         };
         let shared = shared.clone();
         tokio::spawn(async move {
@@ -399,6 +409,8 @@ struct Session {
     local: Option<IpAddr>,
     route_id: String,
     balancer: Arc<Balancer>,
+    /// The key of a `chash` upstream.
+    key: Option<String>,
 }
 
 impl Session {
@@ -412,7 +424,7 @@ impl Session {
             count(&self.route_id, "error");
             return;
         }
-        let Some(up) = connect(b, &shared.dns).await else {
+        let Some(up) = connect(b, self.key.as_deref(), &shared.dns).await else {
             count(&self.route_id, "upstream_error");
             return;
         };
@@ -456,9 +468,9 @@ impl Session {
 /// A socket to a node of the upstream, trying others when resolving or
 /// binding fails. Nothing tells whether a UDP node listens before it
 /// answers, so passive health checks only see these failures.
-async fn connect(b: &Balancer, dns: &crate::dns::DnsCache) -> Option<UdpSocket> {
+async fn connect(b: &Balancer, key: Option<&str>, dns: &crate::dns::DnsCache) -> Option<UdpSocket> {
     let mut tried = Vec::new();
-    while let Some(node) = b.pick(&tried) {
+    while let Some(node) = b.pick_keyed(key, &tried) {
         tried.push(node.clone());
         let attempt = async {
             let addr = dns.resolve(&node.host, node.port).await?;

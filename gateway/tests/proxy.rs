@@ -3175,3 +3175,87 @@ fn stream_udp_ports_proxy_datagrams_by_client_session() {
                 .contains(r#"fuseone_gw_stream_connections_total{result="proxied",route="idle"} "#)
     });
 }
+
+/// An MQTT CONNECT packet (3.1.1 or 5, with no properties).
+fn mqtt_connect(level: u8, client_id: &str) -> Vec<u8> {
+    let mut body = vec![0, 4];
+    body.extend_from_slice(b"MQTT");
+    body.extend_from_slice(&[level, 0x02, 0, 60]);
+    if level == 5 {
+        body.push(0);
+    }
+    body.extend_from_slice(&(client_id.len() as u16).to_be_bytes());
+    body.extend_from_slice(client_id.as_bytes());
+    let mut p = vec![0x10, body.len() as u8];
+    p.extend(body);
+    p
+}
+
+/// Sends `packet` on a new connection to `port`: the tag of the echo that
+/// answered, or "closed".
+fn mqtt_call(port: u16, packet: &[u8]) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    if s.write_all(packet).is_err() {
+        return "closed".into();
+    }
+    let mut buf = [0u8; 2];
+    match s.read_exact(&mut buf) {
+        Ok(()) => String::from_utf8_lossy(&buf[..1]).into(),
+        Err(_) => "closed".into(),
+    }
+}
+
+#[test]
+fn mqtt_proxy_sends_each_client_to_its_broker() {
+    let (a, b) = (start_tcp_echo("a"), start_tcp_echo("b"));
+    let (p1, p2) = (free_port(), free_port());
+    let brokers = json!({"type": "chash", "hash_on": "vars", "key": "mqtt_client_id",
+        "nodes": {format!("127.0.0.1:{a}"): 1, format!("127.0.0.1:{b}"): 1}});
+    let gw = start_gateway_with(
+        json!({"stream_routes": [
+            {"id": "mqtt", "server_port": p1, "upstream": brokers,
+             "plugins": {"mqtt-proxy": {"protocol_level": 4}}},
+            {"id": "deny", "server_port": p2, "upstream": brokers,
+             "plugins": {"mqtt-proxy": {"protocol_level": 4},
+                         "ip-restriction": {"blacklist": ["127.0.0.0/8"]}}}
+        ]}),
+        &["--stream-ports", &format!("{p1},{p2}")],
+    );
+    eventually("port of mqtt opens", || {
+        TcpStream::connect(("127.0.0.1", p1)).is_ok()
+    });
+    // each client id keeps its broker; the ids spread over both
+    let mut seen = std::collections::HashSet::new();
+    for i in 0..12 {
+        let id = format!("sensor-{i}");
+        let first = mqtt_call(p1, &mqtt_connect(4, &id));
+        assert!(first == "a" || first == "b", "{id}: {first}");
+        for _ in 0..3 {
+            assert_eq!(mqtt_call(p1, &mqtt_connect(4, &id)), first, "{id}");
+        }
+        seen.insert(first);
+    }
+    assert_eq!(seen.len(), 2, "both brokers get clients");
+    // no client id: the client's address is hashed, so one broker
+    let anonymous = mqtt_call(p1, &mqtt_connect(4, ""));
+    for _ in 0..3 {
+        assert_eq!(mqtt_call(p1, &mqtt_connect(4, "")), anonymous);
+    }
+    // another protocol level, or not MQTT at all: closed
+    assert_eq!(mqtt_call(p1, &mqtt_connect(5, "sensor-1")), "closed");
+    assert_eq!(mqtt_call(p1, b"GET / HTTP/1.1\r\n\r\n"), "closed");
+    // a refused client is closed without its CONNECT being waited for
+    let started = Instant::now();
+    let mut s = TcpStream::connect(("127.0.0.1", p2)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    assert!(matches!(s.read(&mut [0u8; 1]), Ok(0) | Err(_)));
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    eventually("refusals counted", || {
+        let text = client().get(&gw.metrics).send().unwrap().text().unwrap();
+        // the readiness probes, which send nothing, are refused too
+        text.contains(r#"fuseone_gw_stream_connections_total{result="refused",route="mqtt"} "#)
+            && text.contains(r#"fuseone_gw_stream_connections_total{result="refused",route="deny"} 1"#)
+    });
+}

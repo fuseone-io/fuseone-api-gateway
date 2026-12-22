@@ -142,6 +142,8 @@ pub struct Ctx {
     node: Option<Node>,
     /// Nodes tried for this request, the current one last.
     tried: Vec<Node>,
+    /// The key of a `chash` upstream, taken once the plugins ran.
+    hash_key: Option<String>,
     /// No further node is tried after this (the upstream's retry_timeout).
     retry_deadline: Option<Instant>,
     /// The upstream proxied to: the route's, or one chosen by a plugin.
@@ -553,6 +555,7 @@ impl ProxyHttp for Gateway {
             plugin: PluginCtx::default(),
             node: None,
             tried: Vec::new(),
+            hash_key: None,
             retry_deadline: None,
             balancer: None,
             path: String::new(),
@@ -685,6 +688,13 @@ impl ProxyHttp for Gateway {
         };
         ctx.plugin.config = Some(cfg.clone());
         let outcome = pipeline::run(&cfg, route, &flows, &info, &mut ctx.plugin).await;
+        // as APISIX's balancer phase: the variables as the plugins left them
+        ctx.hash_key = ctx
+            .plugin
+            .upstream
+            .as_ref()
+            .or(route.balancer.as_ref())
+            .and_then(|b| b.hash_key(&info, &ctx.plugin));
         if let Some(ip) = &ctx.plugin.client_ip {
             ctx.client_ip = ip.clone();
         }
@@ -769,7 +779,7 @@ impl ProxyHttp for Gateway {
         } else {
             &[]
         };
-        let Some(node) = balancer.pick(exclude) else {
+        let Some(node) = balancer.pick_keyed(ctx.hash_key.as_deref(), exclude) else {
             return Err(Error::explain(
                 ErrorType::HTTPStatus(502),
                 "all upstream servers tried",
