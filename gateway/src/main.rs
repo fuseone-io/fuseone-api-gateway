@@ -210,6 +210,47 @@ struct Args {
     /// stream routes that name no port.
     #[arg(long, env = "FUSEONE_GW_STREAM_UDP_LISTEN", value_delimiter = ',')]
     stream_udp_listen: Vec<String>,
+
+    /// Keep every request's access log in this bucket, as Parquet files under
+    /// `logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/`: `s3://bucket/prefix`
+    /// (S3 and compatibles; endpoint and keys from the AWS_* variables),
+    /// `gs://...`, `az://...`, or a local directory.
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE", requires = "log_store_wal_dir")]
+    log_store: Option<String>,
+
+    /// Directory of the log store's write-ahead log: records wait there,
+    /// safe from a crash, until their file is uploaded.
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE_WAL_DIR")]
+    log_store_wal_dir: Option<PathBuf>,
+
+    /// Environment the log files are filed under.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOG_STORE_ENVIRONMENT",
+        default_value = "default"
+    )]
+    log_store_environment: String,
+
+    /// This data plane's name in the files' metadata (default: the host name).
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE_DATA_PLANE")]
+    log_store_data_plane: Option<String>,
+
+    /// Longest a record waits before its file is uploaded, in seconds.
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE_FLUSH_SECS", default_value_t = 60)]
+    log_store_flush_secs: u64,
+
+    /// Pending megabytes that trigger an upload before the interval.
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE_FLUSH_MB", default_value_t = 64)]
+    log_store_flush_mb: u64,
+
+    /// Pending megabytes past which new records are dropped (while the
+    /// bucket cannot be reached).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOG_STORE_MAX_PENDING_MB",
+        default_value_t = 1024
+    )]
+    log_store_max_pending_mb: u64,
 }
 
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
@@ -326,6 +367,23 @@ fn main() {
         }
     }
 
+    if let Some(url) = &args.log_store {
+        use fuseone_gw::logstore::{bucket, sink, writer};
+        let bucket = bucket::open(url).unwrap_or_else(|e| fail(&format!("--log-store: {e}")));
+        let mut c = writer::Config::new(args.log_store_wal_dir.clone().unwrap_or_default());
+        c.environment = args.log_store_environment.clone();
+        c.data_plane = args
+            .log_store_data_plane
+            .clone()
+            .unwrap_or_else(|| fuseone_gw::plugins::observability::hostname().to_string());
+        c.flush_interval = Duration::from_secs(args.log_store_flush_secs.max(1));
+        c.flush_bytes = args.log_store_flush_mb.max(1) << 20;
+        c.max_pending_bytes = args.log_store_max_pending_mb.max(1) << 20;
+        let w = writer::Writer::open(c, bucket).unwrap_or_else(|e| fail(&e));
+        sink::start(w).unwrap_or_else(|e| fail(&e));
+        log::info!("log store: access logs to {url}");
+    }
+
     let pid = std::process::id();
     let conf = ServerConf {
         threads: args
@@ -408,6 +466,13 @@ fn main() {
         );
         stream.threads = Some(server.configuration.threads);
         server.add_service(stream);
+    }
+
+    if args.log_store.is_some() {
+        server.add_service(pingora::services::background::background_service(
+            "log store",
+            fuseone_gw::logstore::sink::Shutdown,
+        ));
     }
 
     let mut prom = pingora_prometheus::prometheus_http_service();

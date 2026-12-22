@@ -421,6 +421,56 @@ connections are closed. Metrics: `fuseone_gw_stream_connections_total`
 (by route and result; a UDP session counts as a connection), `fuseone_gw_stream_active_connections`,
 `fuseone_gw_stream_route_ports`.
 
+## Log store
+
+The gateway's own log engine. With `--log-store`, every request and every stream connection
+(or UDP session) is kept as a row of a Parquet file in a bucket: no database, no collector,
+no other service. Reading them back (`fuseone-gw logs serve`, the console's Logs page) is
+the next stage; this one writes.
+
+```sh
+fuseone-gw ... --log-store s3://my-logs/gw --log-store-wal-dir /var/lib/fuseone-gw/wal \
+  [--log-store-environment prod] [--log-store-flush-secs 60]
+```
+
+| Flag | Default | |
+|---|---|---|
+| `--log-store` | | `s3://bucket/prefix` (S3, MinIO, RustFS, R2...: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP=true` for a plain-HTTP endpoint, or the instance's role), `gs://bucket/prefix` (`GOOGLE_SERVICE_ACCOUNT` or the workload identity), `az://container/prefix` (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`...), or a local directory |
+| `--log-store-wal-dir` | required | the write-ahead log: a local directory that survives restarts |
+| `--log-store-environment` | `default` | the environment the files are filed under |
+| `--log-store-data-plane` | host name | kept in each file's metadata |
+| `--log-store-flush-secs` | 60 | longest a record waits for upload |
+| `--log-store-flush-mb` | 64 | pending megabytes that trigger an upload earlier |
+| `--log-store-max-pending-mb` | 1024 | past it (the bucket is unreachable) new records are dropped |
+
+Each one has an environment variable too (`FUSEONE_GW_LOG_STORE`, `FUSEONE_GW_LOG_STORE_WAL_DIR`...).
+
+How it writes: the proxy hands each record to a queue and never waits on it. A thread of its
+own appends the records to the write-ahead log (adapted from fusescope-engine's fs-wal:
+segments with checksummed records, synced in groups) and, once the flush interval or size is
+reached, writes one Parquet file per UTC hour and uploads it to
+`{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`.
+Only after every file of a flush is uploaded does the log's checkpoint move past its records.
+A failed upload keeps them and is retried (1 s, doubling up to 60 s); a crash loses nothing
+that was synced (a few hundred milliseconds at most), and the next start uploads it. File
+names are the log's instance id and the position of the first record they hold, so an upload
+repeated after a crash replaces the same file instead of duplicating its rows. On shutdown
+(SIGTERM) what is pending is uploaded.
+
+The files: rows sorted by time, zstd, statistics per page, bloom filters on `trace_id`,
+`route_id`, `consumer` and `client_ip`, and the schema version, environment, data plane and
+log range in their metadata. Columns: `timestamp` (ns, UTC), `id` (a ULID), `kind` (`http`
+or `stream`), `route_id`, `service_id`, `consumer`, `method`, `host`, `uri` (path and query
+as sent), `status` (for a stream connection nginx's: 200, 502, or 1 when a plugin refused
+it), `client_ip`, `protocol`, `upstream_addr`, `upstream_status`, `latency_ms`,
+`upstream_latency_ms`, `request_bytes`, `response_bytes`, `user_agent`, `trace_id` and
+`span_id` (from the opentelemetry plugin's span, or the request's `traceparent`). Bodies are
+not kept.
+
+Metrics: `fuseone_gw_logstore_records_total` (by result: accepted, dropped, error),
+`fuseone_gw_logstore_uploads_total` (ok, error), `fuseone_gw_logstore_upload_bytes_total`,
+`fuseone_gw_logstore_pending_records`.
+
 ## Plugins
 
 | Plugin | Status | Notes |

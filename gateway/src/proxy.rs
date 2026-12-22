@@ -396,6 +396,57 @@ fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
     }
 }
 
+/// What the log store keeps of a request.
+fn access_record(
+    session: &Session,
+    ctx: &Ctx,
+    served: &observability::Served,
+) -> crate::logstore::Record {
+    use crate::logstore::{record::traceparent, Record};
+    let req = session.req_header();
+    let header = |name: &str| {
+        req.headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let route = ctx.route.map(|i| &ctx.cfg.routes[i]);
+    let (trace_id, span_id) = match &ctx.plugin.span {
+        Some(span) => (Some(span.trace_id.clone()), Some(span.span_id.clone())),
+        None => header("traceparent")
+            .and_then(|v| traceparent(&v))
+            .map_or((None, None), |(t, s)| (Some(t), Some(s))),
+    };
+    let time_ns = Record::nanos(served.start);
+    Record {
+        time_ns,
+        id: Record::new_id(time_ns),
+        kind: "http".into(),
+        route_id: route.map(|r| r.id.clone()),
+        service_id: route.and_then(|r| r.service_id.clone()),
+        consumer: ctx.plugin.consumer_name().map(str::to_string),
+        method: Some(req.method.to_string()),
+        host: (!ctx.norm_host.is_empty()).then(|| ctx.norm_host.clone()),
+        uri: Some(
+            req.uri
+                .path_and_query()
+                .map_or_else(|| req.uri.to_string(), |p| p.to_string()),
+        ),
+        status: served.status,
+        client_ip: ctx.client_ip.clone(),
+        protocol: served.protocol.clone(),
+        upstream_addr: served.upstream_addr.clone(),
+        upstream_status: ctx.plugin.upstream_status,
+        latency_ms: served.request_time * 1000.0,
+        upstream_latency_ms: served.upstream_response_time.map(|t| t * 1000.0),
+        request_bytes: served.request_length,
+        response_bytes: served.bytes_sent,
+        user_agent: header("user-agent"),
+        trace_id,
+        span_id,
+    }
+}
+
 /// Answers with a reply produced by a plugin or the gateway. The response
 /// phases of the request's plugins run on it, as on a proxied response.
 async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Result<()> {
@@ -1232,10 +1283,18 @@ impl ProxyHttp for Gateway {
                 b.report(node, health::Outcome::Status(Some(status)));
             }
         }
-        if !ctx.plugin.responders.is_empty() {
+        let store = crate::logstore::enabled();
+        if store && ctx.plugin.responders.is_empty() {
+            let mut served = served(session, ctx);
+            served.status = status;
+            crate::logstore::record(access_record(session, ctx, &served));
+        } else if !ctx.plugin.responders.is_empty() {
             ctx.plugin.response_failed = e.is_some();
             let mut served = served(session, ctx);
             served.status = status;
+            if store {
+                crate::logstore::record(access_record(session, ctx, &served));
+            }
             ctx.plugin.served = Some(Box::new(served));
             let info = request_info(
                 session.req_header(),
