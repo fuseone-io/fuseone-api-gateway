@@ -100,6 +100,7 @@ plugins:
   - proxy-cache
   - graphql-proxy-cache
   - public-api
+  - grpc-transcode
 plugin_attr:
   prometheus:
     export_addr:

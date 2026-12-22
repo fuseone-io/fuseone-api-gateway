@@ -720,6 +720,7 @@ dependencies = [
  "pingora-prometheus",
  "prometheus",
  "prost",
+ "prost-reflect",
  "protox",
  "rand 0.8.8",
  "regex",

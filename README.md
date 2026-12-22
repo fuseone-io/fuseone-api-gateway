@@ -78,7 +78,7 @@ What works today:
 - **Platform flows**: policies the platform runs before or after every API's own, which APIs cannot override.
 - Secret references (`$env://`, `$secret://` with Vault, AWS Secrets Manager and GCP Secret Manager), the managers set up in the console.
 - TLS with SNI certificates and post-quantum key exchange (X25519MLKEM768); client connection limits (header timeout, keep-alive limits).
-- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 968 out of 968 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
+- Conformance: a bench sends the same requests to APISIX and fuseone-gw and compares their answers; 1329 out of 1329 cases behave identically (see [`gateway/README.md`](gateway/README.md) for the plugin list and the deliberate differences).
 
 What is missing:
 

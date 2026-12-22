@@ -181,6 +181,9 @@ pub struct Ctx {
     upstream_headers: Option<http::HeaderMap>,
     /// `ip:port` of the upstream node.
     upstream_addr: Option<String>,
+    /// The client's session, wrapped to send a plugin's body upstream for
+    /// a request that had none (see [`crate::inject`]).
+    injected: Option<crate::inject::Slot>,
 }
 
 impl Ctx {
@@ -548,6 +551,7 @@ impl ProxyHttp for Gateway {
             upstream_done: None,
             upstream_headers: None,
             upstream_addr: None,
+            injected: None,
             body: None,
             gzip: None,
             mirror: None,
@@ -716,6 +720,9 @@ impl ProxyHttp for Gateway {
                 .or(p.request_body.as_ref().map(|b| &b.data[..]));
             let no_body = read.is_none() && session.is_body_empty();
             ctx.mirror = Some(mirror::Pending::new(url, read, no_body));
+        }
+        if ctx.plugin.upstream_body.is_some() && session.is_body_empty() {
+            ctx.injected = Some(crate::inject::wrap(session));
         }
         Ok(false)
     }
@@ -1109,7 +1116,25 @@ impl ProxyHttp for Gateway {
         Ok(None)
     }
 
+    /// An answer with trailers (gRPC) ends with them rather than with a last
+    /// body chunk: a body held for the plugins' filters, or being
+    /// compressed, is finished here and sent in their place.
+    async fn response_trailer_filter(
+        &self,
+        session: &mut Session,
+        _trailers: &mut http::HeaderMap,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Bytes>> {
+        let pending = ctx.body.is_some() || ctx.gzip.is_some();
+        let mut body = None;
+        self.response_body_filter(session, &mut body, true, ctx)?;
+        Ok(pending.then(|| body.unwrap_or_default()))
+    }
+
     async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
+        if let Some(slot) = ctx.injected.take() {
+            crate::inject::unwrap(session, &slot, e.is_some());
+        }
         let written = session.response_written().map(|r| r.status.as_u16());
         if ctx.plugin.upstream_status.is_none() && ctx.node.is_some() && e.is_some() {
             // the upstream could not be reached or did not answer in time

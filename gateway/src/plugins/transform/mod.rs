@@ -2,6 +2,7 @@
 
 pub mod data_masking;
 pub mod fault_injection;
+pub mod grpc_transcode;
 pub mod gzip;
 pub mod mocking;
 pub mod proxy_rewrite;

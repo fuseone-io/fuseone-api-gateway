@@ -165,6 +165,8 @@ pub struct Compiled {
     pub plugin_metadata: Arc<HashMap<String, Value>>,
     /// The most request body consumers' plugins read.
     pub consumer_body_limit: Option<usize>,
+    /// Compiled protos by id, for grpc-transcode.
+    pub protos: plugins::transform::grpc_transcode::proto::Protos,
 }
 
 fn disabled(conf: &Value) -> bool {
@@ -412,8 +414,10 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .max();
     }
     let tls = CertStore::compile(&s.ssls, &mut warnings);
+    let protos = plugins::transform::grpc_transcode::proto::compile_all(&s.protos, &mut warnings);
 
     Compiled {
+        protos,
         consumer_body_limit: consumer_limit,
         revision,
         router: Router::new(&specs),

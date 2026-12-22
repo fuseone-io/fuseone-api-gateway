@@ -2344,3 +2344,122 @@ fn proxies_grpc_over_h2c_with_trailers() {
         200
     );
 }
+
+/// A gRPC server answering every call with the message it got, and
+/// `/t.Echo/Missing` with a trailers-only NOT_FOUND. Each call's path and
+/// body go to the returned list.
+type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+fn start_grpc_echo_upstream(rt: &tokio::runtime::Runtime) -> (u16, Calls) {
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    rt.spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut conn = h2::server::handshake(tcp).await.unwrap();
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let path = req.uri().path().to_string();
+                        let mut body = req.into_body();
+                        let mut received = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            let chunk = chunk.unwrap();
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            received.extend_from_slice(&chunk);
+                        }
+                        seen.lock().unwrap().push((path.clone(), received.clone()));
+                        let resp =
+                            http::Response::builder().header("content-type", "application/grpc");
+                        if path.ends_with("/Missing") {
+                            let resp = resp.header("grpc-status", "5").body(()).unwrap();
+                            respond.send_response(resp, true).unwrap();
+                            return;
+                        }
+                        let mut send = respond
+                            .send_response(resp.body(()).unwrap(), false)
+                            .unwrap();
+                        send.send_data(received.into(), false).unwrap();
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().unwrap());
+                        send.send_trailers(trailers).unwrap();
+                    });
+                }
+            });
+        }
+    });
+    (port, calls)
+}
+
+#[test]
+fn grpc_transcode_turns_queries_and_json_into_grpc_calls() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (up, calls) = start_grpc_echo_upstream(&rt);
+    let proto = "syntax = \"proto3\"; package t;
+        message Req { string name = 1; int32 n = 2; repeated string tags = 3; }
+        service Echo { rpc Say(Req) returns (Req); rpc Missing(Req) returns (Req); }";
+    let route = |id: &str, method: &str| {
+        json!({"id": id, "uri": format!("/{id}"),
+               "upstream": {"scheme": "grpc", "nodes": {format!("127.0.0.1:{up}"): 1}},
+               "plugins": {"grpc-transcode": {"proto_id": "p", "service": "t.Echo", "method": method, "deadline": 1500}}})
+    };
+    let gw = start_gateway(json!({
+        "protos": [{"id": "p", "content": proto}],
+        "routes": [route("say", "Say"), route("missing", "Missing"), route("nope", "Nope")]
+    }));
+    let c = client();
+    // a GET has no body: the gateway sends the message all the same, and the
+    // connection stays usable
+    for _ in 0..3 {
+        let r = c
+            .get(format!("{}/say?name=world&n=5&tags=a&tags=b", gw.base))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-type"], "application/json");
+        let v: Value = r.json().unwrap();
+        assert_eq!(v, json!({"name": "world", "n": 5, "tags": ["a", "b"]}));
+    }
+    let (path, body) = calls.lock().unwrap()[0].clone();
+    assert_eq!(path, "/t.Echo/Say");
+    assert_eq!(&body[..5], &[0, 0, 0, 0, body.len() as u8 - 5]);
+    let r = c
+        .post(format!("{}/say", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"name": "json", "n": "7"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().unwrap(),
+        json!({"name": "json", "n": 7, "tags": []})
+    );
+    let r = c
+        .post(format!("{}/say", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"name": 5}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 400, "a number is no string");
+    // a gRPC error status maps to HTTP
+    assert_eq!(
+        c.get(format!("{}/missing", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        c.get(format!("{}/nope", gw.base)).send().unwrap().status(),
+        503
+    );
+}
