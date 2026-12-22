@@ -1867,7 +1867,7 @@ const AI_PROXY: PluginFormDef = {
       fields: [
         { key: "provider_conf.project_id", label: "GCP Project ID", type: "string", description: "With the region, or an Endpoint above instead" },
         { key: "provider_conf.region", label: "GCP Region", type: "string", placeholder: "us-central1" },
-        { key: "auth.gcp.service_account_json", label: "Service Account JSON", type: "password", description: "GCP service account key JSON content; empty to use the gateway's GCP_SERVICE_ACCOUNT variable" },
+        { key: "auth.gcp.service_account_json", label: "Service Account JSON", type: "password", description: "GCP service account key JSON content. To use the gateway's GCP_SERVICE_ACCOUNT variable instead, set auth.gcp to {} in the JSON tab" },
         { key: "auth.gcp.max_ttl", label: "Token Max TTL", type: "integer", suffix: "s", min: 1, description: "Caps how long an access token is reused" },
       ],
     },
