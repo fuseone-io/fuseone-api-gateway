@@ -27,6 +27,7 @@ import {
   Wifi,
   Workflow,
   Zap,
+  Binary,
   type LucideIcon,
 } from "lucide-react"
 import Link from "next/link"
@@ -97,6 +98,7 @@ const navGroups: NavGroup[] = [
       { path: "/platform-flows", labelKey: "platformFlows", icon: Waypoints },
       { path: "/ssl", labelKey: "sslCertificates", icon: Lock },
       { path: "/stream-routes", labelKey: "streamProxy", icon: Wifi },
+      { path: "/protos", labelKey: "grpcProtos", icon: Binary },
       { path: "/secrets", labelKey: "secrets", icon: KeyRound },
     ],
   },

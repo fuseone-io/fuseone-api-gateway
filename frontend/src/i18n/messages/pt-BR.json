@@ -100,7 +100,8 @@
     "administration": "Administração",
     "auditLog": "Log de Auditoria",
     "settings": "Configurações",
-    "documentation": "Documentação"
+    "documentation": "Documentação",
+    "grpcProtos": "gRPC Protos"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
@@ -130,7 +131,8 @@
     "sla": "SLA",
     "traces": "Rastreamentos",
     "design": "Design Studio",
-    "tracing": "Rastreamento"
+    "tracing": "Rastreamento",
+    "protos": "gRPC Protos"
   },
   "navUser": {
     "profile": "Perfil",
@@ -2653,6 +2655,41 @@
       "never": "Nunca conectou",
       "revoked": "Revogado",
       "expired": "Certificado expirado"
+    }
+  },
+  "protos": {
+    "title": "gRPC Protos",
+    "description": "Definições protobuf para a transcodificação gRPC",
+    "info": "Um proto guarda um arquivo .proto ou um descriptor set em base64. Rotas com a política gRPC Transcode o referenciam pelo ID e chamam um método unário dos seus serviços: clientes HTTP enviam JSON, formulário ou query string e recebem JSON.",
+    "newProto": "Novo Proto",
+    "search": "Buscar por ID, descrição ou serviço",
+    "empty": "Nenhum proto cadastrado",
+    "noMatch": "Nenhum proto corresponde à busca",
+    "id": "ID",
+    "format": "Formato",
+    "services": "Serviços",
+    "descriptionLabel": "Descrição",
+    "descriptionPlaceholder": "Para que serve este proto",
+    "source": "fonte .proto",
+    "descriptorSet": "Descriptor set",
+    "content": "Conteúdo",
+    "upload": "Carregar arquivo",
+    "contentHelp": "Cole um arquivo .proto ou carregue um. Imports dos tipos padrão do protobuf são resolvidos; se ele importa arquivos seus, carregue um descriptor set: protoc --include_imports --descriptor_set_out=api.pb api.proto",
+    "methodsTitle": "Métodos unários encontrados",
+    "noUnary": "nenhum método unário",
+    "dialogDescription": "As rotas referenciam o proto pelo ID, que não pode ser alterado depois.",
+    "editTitle": "Editar proto {id}",
+    "created": "Proto criado",
+    "updated": "Proto atualizado",
+    "saveFailed": "Não foi possível salvar o proto",
+    "deleted": "Proto excluído",
+    "deleteFailed": "Não foi possível excluir o proto",
+    "deleteTitle": "Excluir proto?",
+    "deleteDescription": "Rotas que transcodificam com {id} passarão a ser atendidas sem transcodificação.",
+    "errors": {
+      "id": "O ID aceita de 1 a 64 letras, dígitos, '-', '_' ou '.'",
+      "content": "O conteúdo está vazio",
+      "tooLarge": "O conteúdo passa de 1 MiB"
     }
   }
 }
