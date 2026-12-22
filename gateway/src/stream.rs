@@ -9,12 +9,13 @@
 //!
 //! A connection goes to the first route, in configuration order, whose
 //! `server_port`, `server_addr` and `remote_addr` it meets (as APISIX's
-//! `ip_port` router). The route's plugins (`ip-restriction`, `limit-conn`)
-//! run once, when the connection is accepted; then the gateway connects to
-//! a node of the upstream, trying further nodes when connecting fails, and
-//! copies bytes both ways until either side closes or nothing moves for the
-//! idle timeout. A connection no route takes, or that a plugin refuses, is
-//! closed.
+//! `ip_port` router). The route's plugins (`ip-restriction`, `limit-conn`,
+//! `mqtt-proxy`, `traffic-split`) run once, when the connection is
+//! accepted; then the gateway connects to a node of the upstream (or of the
+//! one traffic-split chose), trying further nodes when connecting fails,
+//! and copies bytes both ways until either side closes or nothing moves for
+//! the idle timeout. A connection no route takes, or that a plugin refuses,
+//! is closed. `syslog` logs each connection when it ends.
 //!
 //! TLS, by port, as APISIX's `stream_proxy` listeners: on
 //! `--stream-tls-ports` the gateway terminates TLS with the certificate of
@@ -56,7 +57,19 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 /// The plugins a stream route may use.
-pub const PLUGINS: &[&str] = &["ip-restriction", "limit-conn", "mqtt-proxy"];
+pub const PLUGINS: &[&str] = &[
+    "ip-restriction",
+    "limit-conn",
+    "mqtt-proxy",
+    "traffic-split",
+    "syslog",
+];
+
+/// The `status` a refused connection or session is logged with.
+const REFUSED: u16 = 1;
+
+/// The plugins with a log phase, run when a connection or session ends.
+const LOGGERS: &[&str] = &["syslog"];
 
 /// nginx's `proxy_connect_timeout` default.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -388,11 +401,11 @@ fn compile_route(
             format!("service:{}", r.service_id.as_deref().unwrap_or_default())
         }
     };
-    let plugins = crate::engine::build_chain(
+    let plugins = crate::engine::build_chain_with(
         &merged,
         owner,
         |name| !PLUGINS.contains(&name) || name == "mqtt-proxy",
-        upstreams,
+        |name, conf, owner| build_plugin(name, conf, owner, upstreams),
         &mut errors,
     );
     let mqtt = merged
@@ -454,6 +467,26 @@ fn compile_route(
         mqtt,
         balancer,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
+    }
+}
+
+/// Builds a stream route's plugin: traffic-split's upstreams are stream
+/// upstreams, and syslog logs only with a `log_format`.
+fn build_plugin(
+    name: &str,
+    conf: &Value,
+    owner: &str,
+    upstreams: &plugins::Upstreams,
+) -> Result<Option<Box<dyn plugins::Plugin>>, plugins::BuildError> {
+    use crate::plugins::observability::syslog::Syslog;
+    use crate::plugins::traffic::traffic_split::TrafficSplit;
+    match name {
+        "traffic-split" => Ok(Some(Box::new(TrafficSplit::for_stream(conf, upstreams)?))),
+        "syslog" => Ok(
+            Syslog::for_stream(conf, &plugins::state_key(owner, name, conf))?
+                .map(|p| Box::new(p) as Box<dyn plugins::Plugin>),
+        ),
+        _ => plugins::build(name, conf, owner, upstreams),
     }
 }
 
@@ -725,6 +758,7 @@ fn count(route: &str, result: &str) {
 }
 
 async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &Shared) {
+    let start = Start::now();
     let Some((mut client, sni, raw)) = open(client, local, peer, shared).await else {
         count("", "tls_error");
         return;
@@ -743,37 +777,84 @@ async fn serve(client: TcpStream, local: SocketAddr, peer: SocketAddr, shared: &
         peer,
         sni.as_deref(),
         preread,
+        &start,
     )
     .await;
-    let Some(Admitted {
-        route_id,
-        balancer,
-        ctx,
-        key,
-    }) = admitted
-    else {
+    let Some(mut a) = admitted else {
         return;
+    };
+    let route_id = a.route_id.clone();
+    let balancer = a.balancer.clone();
+    let mut totals = Totals {
+        bytes_received: read.len() as u64,
+        ..Default::default()
     };
     if !read.is_empty() {
         // what the plugins read goes first
         client = Box::new(hello::Rewind::new(read, client));
     }
-    if !ctx.delay.is_zero() {
-        tokio::time::sleep(ctx.delay).await;
+    if !a.ctx.delay.is_zero() {
+        tokio::time::sleep(a.ctx.delay).await;
     }
     // Encrypted bytes go on as they are.
-    let Some(upstream) = connect(&balancer, key.as_deref(), &shared.dns, !raw).await else {
+    let connected = connect(&balancer, a.key.as_deref(), &shared.dns, !raw).await;
+    totals.upstream_addr = connected.tried.clone();
+    let Some((upstream, connect_time)) = connected.stream else {
         warn!("stream route {route_id}: no upstream node reachable");
         count(&route_id, "upstream_error");
+        a.log(local, peer, &start, Proto::Tcp, 502, totals);
         return;
     };
+    totals.upstream_connect_time = Some(connect_time);
     let idle = idle(&balancer);
     metrics().stream_active.inc();
-    let result = relay(client, upstream, idle).await;
+    let relayed = relay(client, upstream, idle).await;
     metrics().stream_active.dec();
-    count(&route_id, if result { "proxied" } else { "idle_timeout" });
+    count(
+        &route_id,
+        if relayed.idle {
+            "idle_timeout"
+        } else {
+            "proxied"
+        },
+    );
+    totals.bytes_received += relayed.client_read;
+    totals.bytes_sent = relayed.client_written;
+    totals.upstream_bytes_sent = relayed.upstream_written;
+    totals.upstream_bytes_received = relayed.upstream_read;
+    a.log(local, peer, &start, Proto::Tcp, 200, totals);
     // limit-conn's counts are released here, with ctx.
-    drop(ctx);
+    drop(a);
+}
+
+/// When a connection or session started.
+pub(crate) struct Start {
+    wall: f64,
+    at: Instant,
+}
+
+impl Start {
+    fn now() -> Self {
+        Start {
+            wall: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64(),
+            at: Instant::now(),
+        }
+    }
+}
+
+/// What a connection or session moved, for the log phase.
+#[derive(Default)]
+pub(crate) struct Totals {
+    bytes_sent: u64,
+    bytes_received: u64,
+    upstream_bytes_sent: u64,
+    upstream_bytes_received: u64,
+    /// The nodes tried, "a:1, b:2" (nginx's `upstream_addr`).
+    upstream_addr: Option<String>,
+    upstream_connect_time: Option<f64>,
 }
 
 /// How long a connection or a UDP session may go without a byte moving:
@@ -889,6 +970,7 @@ async fn admit(
     peer: SocketAddr,
     sni: Option<&str>,
     mut preread: Preread<'_>,
+    start: &Start,
 ) -> Option<Admitted> {
     let Some(route) = cfg.stream.find(local, peer, sni) else {
         debug!("stream: no route for {peer} on {local}");
@@ -904,38 +986,45 @@ async fn admit(
         }
     };
     // The plugins run once per connection.
+    let proto = match preread {
+        Preread::Stream(..) => Proto::Tcp,
+        Preread::Datagram(_) => Proto::Udp,
+    };
+    let mut a = Admitted {
+        route_id: route.id.clone(),
+        service_id: route.service_id.clone(),
+        loggers: route
+            .plugins
+            .iter()
+            .filter(|p| LOGGERS.contains(&p.name()))
+            .cloned()
+            .collect(),
+        balancer,
+        ctx: PluginCtx {
+            server_addr: Some(local),
+            remote_port: Some(peer.port()),
+            plugin_metadata: cfg.plugin_metadata.clone(),
+            ..Default::default()
+        },
+        key: None,
+    };
     let headers = http::HeaderMap::new();
     let ip = peer.ip().to_string();
-    let req = RequestInfo {
-        method: "",
-        path: "",
-        query: None,
-        host: "",
-        headers: &headers,
-        client_ip: &ip,
-        https: false,
-        http10: false,
-        route_id: &route.id,
-        service_id: route.service_id.as_deref(),
-    };
-    let mut ctx = PluginCtx {
-        server_addr: Some(local),
-        remote_port: Some(peer.port()),
-        plugin_metadata: cfg.plugin_metadata.clone(),
-        ..Default::default()
-    };
+    let req = request(&route.id, route.service_id.as_deref(), &headers, &ip);
     // mqtt-proxy runs at its priority, 1000: after ip-restriction and
     // limit-conn, so a refused client is closed without being waited for
     let mut mqtt_pending = route.mqtt.as_ref();
+    let mut refused = None;
     for p in &route.plugins {
         if p.priority() <= 1000 {
             if let Some(m) = mqtt_pending.take() {
-                if !mqtt_check(m, &mut preread, &mut ctx, &route.id, peer).await {
-                    return None;
+                if !mqtt_check(m, &mut preread, &mut a.ctx, &route.id, peer).await {
+                    refused = Some(503);
+                    break;
                 }
             }
         }
-        if let Outcome::Reply(r) = p.access(&req, &mut ctx, &cfg.consumers) {
+        if let Outcome::Reply(r) = p.access(&req, &mut a.ctx, &cfg.consumers) {
             debug!(
                 "stream route {}: {} refused {peer} ({})",
                 route.id,
@@ -943,22 +1032,38 @@ async fn admit(
                 r.status
             );
             count(&route.id, "refused");
-            return None;
+            refused = Some(r.status);
+            break;
         }
     }
-    if let Some(m) = mqtt_pending {
-        if !mqtt_check(m, &mut preread, &mut ctx, &route.id, peer).await {
-            return None;
+    if refused.is_none() {
+        if let Some(m) = mqtt_pending {
+            if !mqtt_check(m, &mut preread, &mut a.ctx, &route.id, peer).await {
+                refused = Some(503);
+            }
         }
     }
-    let key = balancer.hash_key(&req, &ctx);
-    ctx.plugin_metadata = Default::default();
-    Some(Admitted {
-        route_id: route.id.clone(),
-        balancer,
-        ctx,
-        key,
-    })
+    if let Some(code) = refused {
+        debug!("stream route {}: closing {peer} ({code})", route.id);
+        let totals = Totals {
+            bytes_received: match &preread {
+                Preread::Stream(_, read) => read.len() as u64,
+                Preread::Datagram(d) => d.len() as u64,
+            },
+            ..Default::default()
+        };
+        // APISIX closes a refused session with ngx.exit(1): nginx logs
+        // status 1, whatever code the plugin gave
+        a.log(local, peer, start, proto, REFUSED, totals);
+        return None;
+    }
+    // traffic-split's choice
+    if let Some(b) = a.ctx.upstream.take() {
+        a.balancer = b;
+    }
+    a.key = a.balancer.hash_key(&req, &a.ctx);
+    a.ctx.plugin_metadata = Default::default();
+    Some(a)
 }
 
 /// `mqtt-proxy`: reads and checks the CONNECT packet, and sets
@@ -997,31 +1102,104 @@ async fn mqtt_check(
 }
 
 /// A connection or UDP session let through: its route's id and upstream,
-/// the plugins' context (delay, held counts), and the key of a `chash`
-/// upstream.
+/// the plugins' context (delay, held counts), the key of a `chash`
+/// upstream, and the plugins that log it when it ends.
 struct Admitted {
     route_id: String,
+    service_id: Option<String>,
+    loggers: Vec<PluginRef>,
     balancer: Arc<Balancer>,
     ctx: PluginCtx,
     key: Option<String>,
 }
 
+/// A connection as the plugins see it.
+fn request<'a>(
+    route_id: &'a str,
+    service_id: Option<&'a str>,
+    headers: &'a http::HeaderMap,
+    ip: &'a str,
+) -> RequestInfo<'a> {
+    RequestInfo {
+        method: "",
+        path: "",
+        query: None,
+        host: "",
+        headers,
+        client_ip: ip,
+        https: false,
+        http10: false,
+        route_id,
+        service_id,
+    }
+}
+
+impl Admitted {
+    /// The log phase: the loggers get the connection or session as it
+    /// ended, with nginx's `status` (200, or the code that closed it).
+    fn log(
+        &mut self,
+        local: SocketAddr,
+        peer: SocketAddr,
+        start: &Start,
+        proto: Proto,
+        status: u16,
+        t: Totals,
+    ) {
+        if self.loggers.is_empty() {
+            return;
+        }
+        self.ctx.served = Some(Box::new(plugins::observability::Served {
+            status,
+            bytes_sent: t.bytes_sent,
+            upstream_addr: t.upstream_addr,
+            upstream_connect_time: t.upstream_connect_time,
+            start: start.wall,
+            request_time: start.at.elapsed().as_secs_f64(),
+            server_addr: local.ip().to_canonical().to_string(),
+            server_port: local.port(),
+            remote_port: Some(peer.port()),
+            stream: Some(plugins::observability::StreamServed {
+                protocol: match proto {
+                    Proto::Tcp => "TCP",
+                    Proto::Udp => "UDP",
+                },
+                bytes_received: t.bytes_received,
+                upstream_bytes_sent: t.upstream_bytes_sent,
+                upstream_bytes_received: t.upstream_bytes_received,
+            }),
+            ..Default::default()
+        }));
+        let headers = http::HeaderMap::new();
+        let ip = peer.ip().to_canonical().to_string();
+        let loggers = std::mem::take(&mut self.loggers);
+        let mut ctx = std::mem::take(&mut self.ctx);
+        {
+            let req = request(&self.route_id, self.service_id.as_deref(), &headers, &ip);
+            for p in &loggers {
+                p.log(&req, &mut ctx);
+            }
+        }
+        self.ctx = ctx;
+        self.loggers = loggers;
+    }
+}
+
 /// Connects to a node of the upstream, trying others when that fails.
 /// `tls`: whether the upstream's `tls` scheme applies (not to bytes passed
 /// through still encrypted).
-async fn connect(
-    b: &Balancer,
-    key: Option<&str>,
-    dns: &DnsCache,
-    tls: bool,
-) -> Option<Box<dyn Io>> {
+async fn connect(b: &Balancer, key: Option<&str>, dns: &DnsCache, tls: bool) -> Connected {
     let started = Instant::now();
     let mut tried = Vec::new();
+    let mut addrs: Vec<String> = Vec::new();
     while let Some(node) = b.pick_keyed(key, &tried) {
         tried.push(node.clone());
+        let attempt_start = Instant::now();
         let timeout = b.timeouts.connect.unwrap_or(CONNECT_TIMEOUT);
+        let addrs = &mut addrs;
         let attempt = async {
             let addr = dns.resolve(&node.host, node.port).await?;
+            addrs.push(addr.to_string());
             let tcp = TcpStream::connect(addr).await?;
             let _ = tcp.set_nodelay(true);
             if !(b.tls && tls) {
@@ -1041,7 +1219,10 @@ async fn connect(
                 if b.passive() {
                     b.report(&node, Health::Success);
                 }
-                return Some(s);
+                return Connected {
+                    stream: Some((s, attempt_start.elapsed().as_secs_f64())),
+                    tried: Some(addrs.join(", ")),
+                };
             }
             Ok(Err(e)) => {
                 debug!("stream: connecting to {}:{}: {e}", node.host, node.port);
@@ -1063,24 +1244,35 @@ async fn connect(
             break;
         }
     }
-    None
+    Connected {
+        stream: None,
+        tried: (!addrs.is_empty()).then(|| addrs.join(", ")),
+    }
 }
 
-/// Copies both ways until both sides are done; `false` when the
-/// connection was closed for being idle.
-async fn relay(client: Box<dyn Io>, upstream: Box<dyn Io>, idle: Duration) -> bool {
+/// The upstream connection and its connect time, and the addresses tried.
+struct Connected {
+    stream: Option<(Box<dyn Io>, f64)>,
+    tried: Option<String>,
+}
+
+/// What a relay moved, and whether it ended for being idle.
+#[derive(Debug, Default)]
+struct Relayed {
+    idle: bool,
+    client_read: u64,
+    client_written: u64,
+    upstream_read: u64,
+    upstream_written: u64,
+}
+
+/// Copies both ways until both sides are done, or nothing moved for
+/// `idle`.
+async fn relay(client: Box<dyn Io>, upstream: Box<dyn Io>, idle: Duration) -> Relayed {
     let start = Instant::now();
     let last = Arc::new(AtomicU64::new(0));
-    let mut client = Tracked {
-        inner: client,
-        start,
-        last: last.clone(),
-    };
-    let mut upstream = Tracked {
-        inner: upstream,
-        start,
-        last: last.clone(),
-    };
+    let mut client = Tracked::new(client, start, last.clone());
+    let mut upstream = Tracked::new(upstream, start, last.clone());
     let watch = async {
         loop {
             let since = start
@@ -1092,25 +1284,44 @@ async fn relay(client: Box<dyn Io>, upstream: Box<dyn Io>, idle: Duration) -> bo
             tokio::time::sleep(idle - since).await;
         }
     };
-    tokio::select! {
+    let idle = tokio::select! {
         r = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
             if let Err(e) = r {
                 debug!("stream: relay ended: {e}");
             }
-            true
+            false
         }
-        _ = watch => false,
+        _ = watch => true,
+    };
+    Relayed {
+        idle,
+        client_read: client.read,
+        client_written: client.written,
+        upstream_read: upstream.read,
+        upstream_written: upstream.written,
     }
 }
 
-/// A stream that notes when bytes last moved through it.
+/// A stream that counts its bytes and notes when they last moved.
 struct Tracked<S> {
     inner: S,
     start: Instant,
     last: Arc<AtomicU64>,
+    read: u64,
+    written: u64,
 }
 
 impl<S> Tracked<S> {
+    fn new(inner: S, start: Instant, last: Arc<AtomicU64>) -> Self {
+        Tracked {
+            inner,
+            start,
+            last,
+            read: 0,
+            written: 0,
+        }
+    }
+
     fn touch(&self) {
         self.last
             .store(self.start.elapsed().as_millis() as u64, Ordering::Relaxed);
@@ -1126,6 +1337,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Tracked<S> {
         let before = buf.filled().len();
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
         if matches!(r, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.read += (buf.filled().len() - before) as u64;
             self.touch();
         }
         r
@@ -1139,8 +1351,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Tracked<S> {
         data: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let r = Pin::new(&mut self.inner).poll_write(cx, data);
-        if matches!(r, Poll::Ready(Ok(n)) if n > 0) {
-            self.touch();
+        if let Poll::Ready(Ok(n)) = r {
+            if n > 0 {
+                self.written += n as u64;
+                self.touch();
+            }
         }
         r
     }
@@ -1382,7 +1597,9 @@ mod tests {
             far_client.write_all(b"x").await.unwrap();
         }
         assert!(!relayed.is_finished());
-        assert!(!relayed.await.unwrap(), "closed for being idle");
+        let relayed = relayed.await.unwrap();
+        assert!(relayed.idle, "closed for being idle");
+        assert_eq!((relayed.client_read, relayed.upstream_written), (3, 3));
         assert!(started.elapsed() >= Duration::from_millis(500));
     }
 

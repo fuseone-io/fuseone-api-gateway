@@ -392,6 +392,7 @@ fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
         server_addr: server.map(|a| a.ip().to_string()).unwrap_or_default(),
         server_port: server.map_or(0, |a| a.port()),
         remote_port: inet(session.client_addr()).map(|a| a.port()),
+        stream: None,
     }
 }
 

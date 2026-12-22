@@ -77,7 +77,16 @@ impl Balancer {
     /// A balancer whose health state is kept under the upstream's id, or
     /// under its settings when it has none.
     pub fn new(up: &Upstream) -> Result<Self, String> {
-        let owner = match &up.id {
+        Self::owned(up, &Self::default_owner(up))
+    }
+
+    /// [`Balancer::new`] for a stream route ([`Balancer::stream`]).
+    pub fn new_stream(up: &Upstream) -> Result<Self, String> {
+        Self::stream(up, &Self::default_owner(up))
+    }
+
+    fn default_owner(up: &Upstream) -> String {
+        match &up.id {
             Some(id) => format!("upstreams/{id}"),
             None => format!(
                 "upstream:{}|{}",
@@ -88,8 +97,7 @@ impl Balancer {
                     .collect::<Vec<_>>()
                     .join(",")
             ),
-        };
-        Self::owned(up, &owner)
+        }
     }
 
     /// A balancer whose health state is kept under `owner` (`routes/1`...).

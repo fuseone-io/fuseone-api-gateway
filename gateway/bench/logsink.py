@@ -4,7 +4,10 @@ file as {"path", "headers", "body"}:
   a GET answers as Elasticsearch 8 does to its version probe),
 - TCP connections on 5140 (path "tcp"; body is what the connection sent),
 - UDP datagrams on 5140 (path "udp"),
-- syslog lines over TLS on 5141 (path "sls"; one record per line).
+- syslog lines over TLS on 5141 (path "sls"; one record per line),
+- syslog over TCP on 5514 (path "syslog-tcp"; one record per line as it
+  arrives, headers "from" and "conn", the connection's number) and UDP on
+  5514 (path "syslog-udp"; one record per datagram, header "from").
 
 It is also the OpenID Connect provider of the openid-connect cases, under
 /idp/: discovery, JWKS (kid k1 is tests/fixtures/jwt-rs256-test.pub) and a
@@ -350,6 +353,32 @@ class SyslogTls(socketserver.BaseRequestHandler):
                 record("sls", {}, line.decode(errors="replace"))
 
 
+CONNS = iter(range(1, 1 << 30))
+
+
+class Syslog(socketserver.BaseRequestHandler):
+    """The syslog plugin keeps its connection open: lines are recorded as
+    they arrive."""
+    def handle(self):
+        with LOCK:
+            conn = next(CONNS)
+        peer = self.client_address[0]
+        buf = b""
+        while chunk := self.request.recv(65536):
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                record("syslog-tcp", {"from": peer, "conn": conn}, line.decode(errors="replace"))
+
+
+def syslog_udp():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("0.0.0.0", 5514))
+    while True:
+        data, peer = sock.recvfrom(65535)
+        record("syslog-udp", {"from": peer[0]}, data.decode(errors="replace"))
+
+
 def udp():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind(("0.0.0.0", 5140))
@@ -359,6 +388,9 @@ def udp():
 
 
 threading.Thread(target=udp, daemon=True).start()
+threading.Thread(target=syslog_udp, daemon=True).start()
+syslog = socketserver.ThreadingTCPServer(("0.0.0.0", 5514), Syslog)
+threading.Thread(target=syslog.serve_forever, daemon=True).start()
 tcp = socketserver.ThreadingTCPServer(("0.0.0.0", 5140), Tcp)
 sls = socketserver.ThreadingTCPServer(("0.0.0.0", 5141), SyslogTls)
 threading.Thread(target=sls.serve_forever, daemon=True).start()

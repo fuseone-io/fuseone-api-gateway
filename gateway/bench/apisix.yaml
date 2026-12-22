@@ -22,6 +22,8 @@ apisix:
         tls_passthrough: true
       - 9114
       - 9115
+      - 9116
+      - 9117
     udp:
       - 9111
       - 9112
@@ -104,6 +106,7 @@ plugins:
   - http-logger
   - tcp-logger
   - udp-logger
+  - syslog
   - file-logger
   - elasticsearch-logger
   - clickhouse-logger

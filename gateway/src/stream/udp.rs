@@ -11,7 +11,7 @@
 //! A listener on a wildcard address answers from the address the client
 //! sent to, and matches `server_addr` against it (`IP_PKTINFO`), as nginx.
 
-use super::{admit, count, Admitted, Preread, Shared};
+use super::{admit, count, Admitted, Preread, Proto, Shared, Start, Totals};
 use crate::health::Outcome as Health;
 use crate::lb::Balancer;
 use crate::metrics::metrics;
@@ -365,21 +365,17 @@ pub(super) async fn serve(sock: UdpSocket, shared: Arc<Shared>) {
             }
         }
         let local = SocketAddr::new(d.local.unwrap_or(bound.ip()), bound.port());
+        let start = Start::now();
         let admitted = admit(
             &shared.store.load_full(),
             canonical(local),
             canonical(d.peer),
             None,
             Preread::Datagram(&data),
+            &start,
         )
         .await;
-        let Some(Admitted {
-            route_id,
-            balancer,
-            ctx,
-            key,
-        }) = admitted
-        else {
+        let Some(admitted) = admitted else {
             continue;
         };
         let (tx, rx) = mpsc::channel(QUEUE);
@@ -389,16 +385,14 @@ pub(super) async fn serve(sock: UdpSocket, shared: Arc<Shared>) {
             sock: sock.clone(),
             peer: d.peer,
             local: d.local,
-            route_id,
-            balancer,
-            key,
+            bound: canonical(local),
+            start,
+            admitted,
         };
         let shared = shared.clone();
-        tokio::spawn(async move {
-            s.run(rx, &shared).await;
-            // limit-conn's counts are released here, with ctx.
-            drop(ctx);
-        });
+        // limit-conn's counts are released when the session ends, with
+        // its context.
+        tokio::spawn(async move { s.run(rx, &shared).await });
     }
 }
 
@@ -407,28 +401,37 @@ struct Session {
     sock: Arc<UdpSocket>,
     peer: SocketAddr,
     local: Option<IpAddr>,
-    route_id: String,
-    balancer: Arc<Balancer>,
-    /// The key of a `chash` upstream.
-    key: Option<String>,
+    /// The address the client sent to.
+    bound: SocketAddr,
+    start: Start,
+    admitted: Admitted,
 }
 
 impl Session {
-    async fn run(self, mut rx: mpsc::Receiver<Vec<u8>>, shared: &Shared) {
-        let b = &self.balancer;
+    async fn run(mut self, mut rx: mpsc::Receiver<Vec<u8>>, shared: &Shared) {
+        let b = self.admitted.balancer.clone();
+        let route_id = self.admitted.route_id.clone();
         if b.tls {
             debug!(
-                "stream route {}: TLS upstream on a UDP port, dropping {}",
-                self.route_id, self.peer
+                "stream route {route_id}: TLS upstream on a UDP port, dropping {}",
+                self.peer
             );
-            count(&self.route_id, "error");
+            count(&route_id, "error");
             return;
         }
-        let Some(up) = connect(b, self.key.as_deref(), &shared.dns).await else {
-            count(&self.route_id, "upstream_error");
+        let peer = canonical(self.peer);
+        let mut totals = Totals::default();
+        let connect_start = Instant::now();
+        let (up, tried) = connect(&b, self.admitted.key.as_deref(), &shared.dns).await;
+        totals.upstream_addr = tried;
+        let Some(up) = up else {
+            count(&route_id, "upstream_error");
+            self.admitted
+                .log(self.bound, peer, &self.start, Proto::Udp, 502, totals);
             return;
         };
-        let idle = super::idle(b);
+        totals.upstream_connect_time = Some(connect_start.elapsed().as_secs_f64());
+        let idle = super::idle(&b);
         metrics().stream_active.inc();
         let mut buf = vec![0u8; BUF];
         let mut last = Instant::now();
@@ -436,9 +439,13 @@ impl Session {
             tokio::select! {
                 m = rx.recv() => match m {
                     Some(d) => {
-                        if let Err(e) = up.send(&d).await {
-                            debug!("stream route {}: udp send: {e}", self.route_id);
-                            break "upstream_error";
+                        totals.bytes_received += d.len() as u64;
+                        match up.send(&d).await {
+                            Ok(n) => totals.upstream_bytes_sent += n as u64,
+                            Err(e) => {
+                                debug!("stream route {route_id}: udp send: {e}");
+                                break "upstream_error";
+                            }
                         }
                         last = Instant::now();
                     }
@@ -447,13 +454,15 @@ impl Session {
                 },
                 r = up.recv(&mut buf) => match r {
                     Ok(n) => {
-                        if let Err(e) = send(&self.sock, &buf[..n], self.peer, self.local).await {
-                            debug!("stream route {}: udp answer to {}: {e}", self.route_id, self.peer);
+                        totals.upstream_bytes_received += n as u64;
+                        match send(&self.sock, &buf[..n], self.peer, self.local).await {
+                            Ok(()) => totals.bytes_sent += n as u64,
+                            Err(e) => debug!("stream route {route_id}: udp answer to {}: {e}", self.peer),
                         }
                         last = Instant::now();
                     }
                     Err(e) => {
-                        debug!("stream route {}: udp upstream: {e}", self.route_id);
+                        debug!("stream route {route_id}: udp upstream: {e}");
                         break "upstream_error";
                     }
                 },
@@ -461,19 +470,29 @@ impl Session {
             }
         };
         metrics().stream_active.dec();
-        count(&self.route_id, result);
+        count(&route_id, result);
+        self.admitted
+            .log(self.bound, peer, &self.start, Proto::Udp, 200, totals);
     }
 }
 
 /// A socket to a node of the upstream, trying others when resolving or
 /// binding fails. Nothing tells whether a UDP node listens before it
 /// answers, so passive health checks only see these failures.
-async fn connect(b: &Balancer, key: Option<&str>, dns: &crate::dns::DnsCache) -> Option<UdpSocket> {
+/// Also the addresses tried (nginx's `upstream_addr`).
+async fn connect(
+    b: &Balancer,
+    key: Option<&str>,
+    dns: &crate::dns::DnsCache,
+) -> (Option<UdpSocket>, Option<String>) {
     let mut tried = Vec::new();
+    let mut addrs: Vec<String> = Vec::new();
     while let Some(node) = b.pick_keyed(key, &tried) {
         tried.push(node.clone());
+        let addrs = &mut addrs;
         let attempt = async {
             let addr = dns.resolve(&node.host, node.port).await?;
+            addrs.push(addr.to_string());
             let any: SocketAddr = if addr.is_ipv4() {
                 "0.0.0.0:0".parse().unwrap()
             } else {
@@ -484,7 +503,7 @@ async fn connect(b: &Balancer, key: Option<&str>, dns: &crate::dns::DnsCache) ->
             Ok::<_, io::Error>(s)
         };
         match attempt.await {
-            Ok(s) => return Some(s),
+            Ok(s) => return (Some(s), Some(addrs.join(", "))),
             Err(e) => {
                 debug!("stream: udp to {}:{}: {e}", node.host, node.port);
                 if b.passive() {
@@ -496,7 +515,7 @@ async fn connect(b: &Balancer, key: Option<&str>, dns: &crate::dns::DnsCache) ->
             break;
         }
     }
-    None
+    (None, (!addrs.is_empty()).then(|| addrs.join(", ")))
 }
 
 #[cfg(test)]

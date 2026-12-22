@@ -14,6 +14,7 @@ pub mod otlp;
 pub mod rocketmq_logger;
 pub mod skywalking_logger;
 pub mod sls_logger;
+pub mod syslog;
 pub mod tcp_logger;
 pub mod udp_logger;
 
@@ -127,6 +128,61 @@ pub struct Served {
     pub server_addr: String,
     pub server_port: u16,
     pub remote_port: Option<u16>,
+    /// Set for a stream connection or UDP session: its variables are
+    /// nginx's stream module's, all text.
+    pub stream: Option<StreamServed>,
+}
+
+/// What a stream connection or UDP session moved (`start` and
+/// `request_time` of [`Served`] are its start and `session_time`,
+/// `bytes_sent` the bytes sent to the client).
+#[derive(Debug, Clone, Default)]
+pub struct StreamServed {
+    /// "TCP" or "UDP".
+    pub protocol: &'static str,
+    pub bytes_received: u64,
+    pub upstream_bytes_sent: u64,
+    pub upstream_bytes_received: u64,
+}
+
+/// A variable of a stream session, as nginx's stream module and APISIX's
+/// stream context give it: text, `None` for the HTTP ones.
+fn stream_var(
+    name: &str,
+    req: &RequestInfo,
+    ctx: &PluginCtx,
+    s: &Served,
+    st: &StreamServed,
+) -> Option<Value> {
+    let text = |v: String| Some(Value::from(v));
+    let upstream = s.upstream_addr.is_some();
+    match name {
+        // nginx pads it: a refused session's 1 is "001"
+        "status" => text(format!("{:03}", s.status)),
+        "bytes_sent" => text(s.bytes_sent.to_string()),
+        "bytes_received" => text(st.bytes_received.to_string()),
+        "session_time" => text(format!("{:.3}", s.request_time)),
+        "protocol" => text(st.protocol.to_string()),
+        "upstream_addr" => s.upstream_addr.clone().map(Value::from),
+        "upstream_bytes_sent" if upstream => text(st.upstream_bytes_sent.to_string()),
+        "upstream_bytes_received" if upstream => text(st.upstream_bytes_received.to_string()),
+        "upstream_connect_time" => s
+            .upstream_connect_time
+            .map(|t| Value::from(format!("{t:.3}"))),
+        "msec" => text(format!("{:.3}", s.start + s.request_time)),
+        "time_iso8601" => text(time_iso8601(s.start + s.request_time)),
+        "time_local" => text(time_local(s.start + s.request_time)),
+        "server_addr" => text(s.server_addr.clone()),
+        "server_port" => text(s.server_port.to_string()),
+        "remote_port" => s.remote_port.map(|p| Value::from(p.to_string())),
+        "hostname" => text(hostname().to_string()),
+        "pid" => text(std::process::id().to_string()),
+        "remote_addr" | "binary_remote_addr" | "route_id" | "route_name" | "service_id"
+        | "service_name" | "mqtt_client_id" | "ssl_server_name" => {
+            crate::vars::get(name, req, ctx).map(|v| Value::from(v.into_owned()))
+        }
+        _ => None,
+    }
 }
 
 /// A JSON number, integral when it has no fraction (as cjson prints it).
@@ -282,6 +338,9 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
     let Some(s) = ctx.served.as_deref() else {
         return crate::vars::get(name, req, ctx).map(|v| Value::from(v.into_owned()));
     };
+    if let Some(st) = &s.stream {
+        return stream_var(name, req, ctx, s, st);
+    }
     let text = |v: String| Some(Value::from(v));
     if let Some(h) = name.strip_prefix("sent_http_") {
         return header(&s.response_headers, h).map(Value::from);
@@ -390,5 +449,66 @@ mod tests {
             var_text("status", &req.info(), &ctx).as_deref(),
             Some("200")
         );
+    }
+
+    #[test]
+    fn stream_variables_are_text_as_nginx_gives_them() {
+        let mut req = Req::get("/");
+        req.host = String::new();
+        req.route_id = "st1".into();
+        let served = |upstream: bool| Served {
+            status: 200,
+            bytes_sent: 11,
+            upstream_addr: upstream.then(|| "10.0.0.2:9000".into()),
+            upstream_connect_time: upstream.then_some(0.0012),
+            start: 1797796515.0,
+            request_time: 0.3031,
+            server_addr: "10.0.0.1".into(),
+            server_port: 9116,
+            remote_port: Some(49798),
+            stream: Some(StreamServed {
+                protocol: "TCP",
+                bytes_received: 6,
+                upstream_bytes_sent: 6,
+                upstream_bytes_received: 11,
+            }),
+            ..Default::default()
+        };
+        let ctx = PluginCtx {
+            served: Some(Box::new(served(true))),
+            ..Default::default()
+        };
+        let v = |n: &str| var(n, &req.info(), &ctx);
+        assert_eq!(v("status"), Some(Value::from("200")));
+        assert_eq!(v("bytes_sent"), Some(Value::from("11")));
+        assert_eq!(v("bytes_received"), Some(Value::from("6")));
+        assert_eq!(v("session_time"), Some(Value::from("0.303")));
+        assert_eq!(v("protocol"), Some(Value::from("TCP")));
+        assert_eq!(v("upstream_addr"), Some(Value::from("10.0.0.2:9000")));
+        assert_eq!(v("upstream_bytes_received"), Some(Value::from("11")));
+        assert_eq!(v("upstream_connect_time"), Some(Value::from("0.001")));
+        assert_eq!(v("msec"), Some(Value::from("1797796515.303")));
+        assert_eq!(v("server_port"), Some(Value::from("9116")));
+        assert_eq!(v("remote_port"), Some(Value::from("49798")));
+        assert_eq!(v("route_id"), Some(Value::from("st1")));
+        assert_eq!(v("remote_addr"), Some(Value::from("10.0.0.1")));
+        // HTTP's variables are not there
+        for n in ["host", "request_time", "uri", "http_user_agent", "nope"] {
+            assert_eq!(v(n), None, "{n}");
+        }
+        // nor the upstream's, without one
+        let ctx = PluginCtx {
+            served: Some(Box::new(served(false))),
+            ..Default::default()
+        };
+        assert_eq!(var("upstream_bytes_sent", &req.info(), &ctx), None);
+        assert_eq!(var("upstream_connect_time", &req.info(), &ctx), None);
+        let mut refused = served(false);
+        refused.status = 1;
+        let ctx = PluginCtx {
+            served: Some(Box::new(refused)),
+            ..Default::default()
+        };
+        assert_eq!(var("status", &req.info(), &ctx), Some(Value::from("001")));
     }
 }
