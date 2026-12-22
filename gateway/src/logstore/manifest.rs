@@ -1,0 +1,183 @@
+//! What a compactor did in an hour, and so which files of it a reader reads.
+//!
+//! The compactor writes its outputs (`c-*.parquet`) first, then this
+//! manifest, naming the outputs and the files they replace, then (later)
+//! deletes the replaced files. A reader reads:
+//! - a compactor's output only when the manifest names it (one left by a
+//!   compactor that died before its manifest is ignored, then deleted);
+//! - a data plane's file unless the manifest replaced that very version of
+//!   it. A data plane that crashed after an upload sends the same name
+//!   again, with the same records and maybe more: that new version is read,
+//!   and records seen twice are dropped by id.
+
+use object_store::path::Path;
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
+use serde::{Deserialize, Serialize};
+
+use crate::logstore::layout::{self, COMPACTED, MANIFEST};
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Manifest {
+    pub version: u32,
+    /// Compactor outputs to read.
+    pub outputs: Vec<String>,
+    /// Files whose records are in the outputs.
+    pub replaced: Vec<Replaced>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Replaced {
+    pub name: String,
+    /// The version replaced (see [`version`]).
+    pub version: String,
+    /// When, in Unix nanoseconds: it is deleted a while after.
+    pub at_ns: i64,
+}
+
+/// A file's version: its ETag, or its size and time.
+pub fn version(meta: &ObjectMeta) -> String {
+    meta.e_tag.clone().unwrap_or_else(|| {
+        format!(
+            "{}-{}",
+            meta.size,
+            meta.last_modified.timestamp_nanos_opt().unwrap_or_default()
+        )
+    })
+}
+
+impl Manifest {
+    /// The files to read among those listed in an hour.
+    pub fn live<'a>(&self, files: &'a [ObjectMeta]) -> Vec<&'a ObjectMeta> {
+        files
+            .iter()
+            .filter(|f| layout::is_data(&f.location))
+            .filter(|f| {
+                let name = layout::name(&f.location);
+                if name.starts_with(COMPACTED) {
+                    self.outputs.iter().any(|o| o == name)
+                } else {
+                    let v = version(f);
+                    !self
+                        .replaced
+                        .iter()
+                        .any(|r| r.name == name && r.version == v)
+                }
+            })
+            .collect()
+    }
+}
+
+/// The manifest of an hour (empty when there is none), with what was listed
+/// in it.
+pub async fn hour(
+    store: &dyn ObjectStore,
+    dir: &Path,
+) -> Result<(Manifest, Vec<ObjectMeta>), String> {
+    use futures::TryStreamExt;
+    let files: Vec<ObjectMeta> = store
+        .list(Some(dir))
+        .try_collect()
+        .await
+        .map_err(|e| format!("list {dir}: {e}"))?;
+    let manifest = if files.iter().any(|f| layout::name(&f.location) == MANIFEST) {
+        load(store, &dir.clone().join(MANIFEST)).await?
+    } else {
+        Manifest::default()
+    };
+    Ok((manifest, files))
+}
+
+async fn load(store: &dyn ObjectStore, path: &Path) -> Result<Manifest, String> {
+    match store.get(path).await {
+        Ok(got) => {
+            let bytes = got.bytes().await.map_err(|e| format!("read {path}: {e}"))?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
+        }
+        Err(object_store::Error::NotFound { .. }) => Ok(Manifest::default()),
+        Err(e) => Err(format!("read {path}: {e}")),
+    }
+}
+
+pub async fn save(store: &dyn ObjectStore, dir: &Path, m: &Manifest) -> Result<(), String> {
+    let path = dir.clone().join(MANIFEST);
+    let body = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
+    store
+        .put(&path, PutPayload::from(body))
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("write {path}: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta(name: &str, etag: &str) -> ObjectMeta {
+        ObjectMeta {
+            location: Path::from(format!("logs/p/2026/12/22/10/{name}")),
+            last_modified: Default::default(),
+            size: 10,
+            e_tag: Some(etag.into()),
+            version: None,
+        }
+    }
+
+    #[test]
+    fn readers_skip_what_was_replaced_and_unnamed_outputs() {
+        let files = [
+            meta("a-1-1.parquet", "e1"),
+            meta("b-1-1.parquet", "e2"),
+            meta("c-1.parquet", "e3"),
+            meta("c-2.parquet", "e4"),
+            meta("_compacted.json", "e5"),
+            meta("_lease.json", "e6"),
+        ];
+        let names = |m: &Manifest| -> Vec<&str> {
+            m.live(&files)
+                .iter()
+                .map(|f| layout::name(&f.location))
+                .collect()
+        };
+        assert_eq!(
+            names(&Manifest::default()),
+            ["a-1-1.parquet", "b-1-1.parquet"],
+            "an output without a manifest is a leftover"
+        );
+        let m = Manifest {
+            version: 1,
+            outputs: vec!["c-1.parquet".into()],
+            replaced: vec![
+                Replaced {
+                    name: "a-1-1.parquet".into(),
+                    version: "e1".into(),
+                    at_ns: 0,
+                },
+                Replaced {
+                    name: "b-1-1.parquet".into(),
+                    version: "old".into(),
+                    at_ns: 0,
+                },
+            ],
+        };
+        // b was uploaded again after its first version was compacted.
+        assert_eq!(names(&m), ["b-1-1.parquet", "c-1.parquet"]);
+    }
+
+    #[tokio::test]
+    async fn manifests_round_trip() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let dir = Path::from("logs/p/2026/12/22/10");
+        let (m, files) = hour(b.store.as_ref(), &dir).await.unwrap();
+        assert_eq!((m, files.len()), (Manifest::default(), 0));
+        let m = Manifest {
+            version: 1,
+            outputs: vec!["c-1.parquet".into()],
+            replaced: vec![],
+        };
+        save(b.store.as_ref(), &dir, &m).await.unwrap();
+        let (got, files) = hour(b.store.as_ref(), &dir).await.unwrap();
+        assert_eq!(got, m);
+        assert_eq!(files.len(), 1);
+    }
+}

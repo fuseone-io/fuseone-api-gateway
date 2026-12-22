@@ -3616,3 +3616,87 @@ fn the_log_store_keeps_stream_connections() {
         .unwrap();
     assert_eq!(refused.status, 1);
 }
+
+#[test]
+fn logs_serve_answers_queries_from_the_bucket() {
+    let upstream = start_echo_upstream();
+    let store = tempfile::tempdir().unwrap();
+    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
+    let gw = start_gateway_with(
+        base_config(upstream),
+        &[
+            "--log-store",
+            bucket.to_str().unwrap(),
+            "--log-store-wal-dir",
+            wal.to_str().unwrap(),
+            "--log-store-environment",
+            "prod",
+            "--log-store-flush-secs",
+            "1",
+        ],
+    );
+    let c = client();
+    for i in 0..3 {
+        let r = c.get(format!("{}/get?n={i}", gw.base)).send().unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    let r = c
+        .get(format!("{}/secure/x", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    eventually("the requests uploaded", || {
+        log_store_records(&bucket).len() == 4
+    });
+
+    let (port, mport) = (free_port(), free_port());
+    let mut logs = Command::new(env!("CARGO_BIN_EXE_fuseone-gw"))
+        .args([
+            "logs",
+            "serve",
+            "--store",
+            bucket.to_str().unwrap(),
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--metrics-listen",
+            &format!("127.0.0.1:{mport}"),
+            "--token",
+            "t0ken",
+            "--environment",
+            "prod",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let api = format!("http://127.0.0.1:{port}");
+    eventually("logs serve starts", || {
+        c.get(format!("{api}/healthz")).send().is_ok()
+    });
+    let get = |q: &str| {
+        c.get(format!("{api}/v1/logs?{q}"))
+            .bearer_auth("t0ken")
+            .send()
+            .unwrap()
+    };
+    assert_eq!(
+        c.get(format!("{api}/v1/logs")).send().unwrap().status(),
+        401
+    );
+    let r = get("limit=10");
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().unwrap();
+    let recs = body["records"].as_array().unwrap();
+    let ours: Vec<&Value> = recs.iter().filter(|r| r["route_id"].is_string()).collect();
+    assert_eq!(ours.len(), 4, "{body}");
+    assert_eq!(ours[0]["consumer"], "alice", "newest first");
+    assert_eq!(ours[3]["uri"], "/get?n=0");
+    let body: Value = get("consumer=alice").json().unwrap();
+    assert_eq!(body["records"].as_array().unwrap().len(), 1);
+    let body: Value = get("route_id=open&q=n%3D2").json().unwrap();
+    assert_eq!(body["records"][0]["uri"], "/get?n=2");
+    assert_eq!(get("status=nope").status(), 400);
+    let _ = logs.kill();
+    let _ = logs.wait();
+}
