@@ -2910,3 +2910,108 @@ fn stream_routes_retry_nodes_and_speak_tls_upstream() {
     );
     drop(gw);
 }
+
+/// A TLS client connection to a stream port: the name in the certificate
+/// the client got, and the connection.
+fn stream_tls(
+    port: u16,
+    sni: &str,
+) -> Result<(String, openssl::ssl::SslStream<TcpStream>), String> {
+    use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
+    let tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+    b.set_verify(SslVerifyMode::NONE);
+    let s = b
+        .build()
+        .configure()
+        .unwrap()
+        .verify_hostname(false)
+        .use_server_name_indication(!sni.is_empty())
+        .connect(if sni.is_empty() { "none" } else { sni }, tcp)
+        .map_err(|e| e.to_string())?;
+    let name = s
+        .ssl()
+        .peer_certificate()
+        .and_then(|c| c.subject_alt_names())
+        .and_then(|names| names.iter().find_map(|n| n.dnsname().map(str::to_string)))
+        .unwrap_or_default();
+    Ok((name, s))
+}
+
+fn tls_line(s: &mut openssl::ssl::SslStream<TcpStream>, msg: &str) -> String {
+    s.write_all(format!("{msg}\n").as_bytes()).unwrap();
+    let mut out = Vec::new();
+    let mut byte = [0u8; 1];
+    while s.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
+        out.push(byte[0]);
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn stream_ports_terminate_or_pass_tls_through_by_server_name() {
+    let echo = |tag| json!({"nodes": {format!("127.0.0.1:{}", start_tcp_echo(tag)): 1}});
+    let backend = json!({"nodes": {format!("127.0.0.1:{}", start_tls_upstream("X25519")): 1}});
+    let certs = tempfile::tempdir().unwrap();
+    write_cert(certs.path(), "db", &["db.test"]);
+    let (tls, pass, mixed) = (free_port(), free_port(), free_port());
+    let gw = start_gateway_with(
+        json!({"stream_routes": [
+            {"id": "tls-db", "server_port": tls, "sni": "db.test", "upstream": echo("db")},
+            {"id": "tls-other", "server_port": tls, "upstream": echo("other")},
+            {"id": "pass", "server_port": pass, "sni": "backend.test", "upstream": backend},
+            {"id": "mixed-pass", "server_port": mixed, "snis": ["backend.test"],
+             "tls_passthrough": true, "upstream": backend},
+            {"id": "mixed-db", "server_port": mixed, "sni": "*.test", "upstream": echo("mixed")}
+        ]}),
+        &[
+            "--tls-cert-dir",
+            certs.path().to_str().unwrap(),
+            "--stream-ports",
+            &format!("{tls},{pass},{mixed}"),
+            "--stream-tls-ports",
+            &format!("{tls},{mixed}"),
+            "--stream-passthrough-ports",
+            &format!("{pass},{mixed}"),
+            "--stream-bind",
+            "127.0.0.1",
+            "--tls-fallback-sni",
+            "db.test",
+        ],
+    );
+    eventually("ports open", || {
+        [tls, pass, mixed]
+            .iter()
+            .all(|p| TcpStream::connect(("127.0.0.1", *p)).is_ok())
+    });
+
+    // terminated: the gateway's certificate, decrypted bytes upstream, the
+    // route chosen by the server name
+    let (name, mut s) = stream_tls(tls, "db.test").unwrap();
+    assert_eq!(name, "db.test");
+    assert_eq!(tls_line(&mut s, "hi"), "db:hi");
+    assert!(stream_tls(tls, "nobody.test").is_err(), "no certificate");
+    // no server name: the fallback's certificate and route, as APISIX
+    let (name, mut s) = stream_tls(tls, "").unwrap();
+    assert_eq!(name, "db.test");
+    assert_eq!(tls_line(&mut s, "fb"), "db:fb");
+    assert_eq!(stream_call(tls, "plain"), Err("closed".into()), "not TLS");
+
+    // passed through: the backend's own certificate and answer
+    let (name, mut s) = stream_tls(pass, "backend.test").unwrap();
+    assert_eq!(name, "backend.test");
+    s.write_all(b"GET / HTTP/1.1\r\nHost: backend.test\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    let _ = s.read_to_string(&mut answer);
+    assert!(answer.starts_with("HTTP/1.1 200 OK"), "{answer}");
+
+    // both on one port, as each route says
+    let (name, _) = stream_tls(mixed, "backend.test").unwrap();
+    assert_eq!(name, "backend.test");
+    let (name, mut s) = stream_tls(mixed, "db.test").unwrap();
+    assert_eq!(name, "db.test");
+    assert_eq!(tls_line(&mut s, "x"), "mixed:x");
+    drop(gw);
+}

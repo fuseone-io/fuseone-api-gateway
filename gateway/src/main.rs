@@ -189,6 +189,17 @@ struct Args {
     /// stream routes that name no port.
     #[arg(long, env = "FUSEONE_GW_STREAM_LISTEN", value_delimiter = ',')]
     stream_listen: Vec<String>,
+
+    /// Stream ports that terminate TLS, with the certificates of the
+    /// configuration chosen by SNI; routes may match by `sni`.
+    #[arg(long, env = "FUSEONE_GW_STREAM_TLS_PORTS")]
+    stream_tls_ports: Option<String>,
+
+    /// Stream ports that read the SNI of the ClientHello and pass TLS
+    /// through encrypted. A port in both lists does what its route says
+    /// (`tls_passthrough`).
+    #[arg(long, env = "FUSEONE_GW_STREAM_PASSTHROUGH_PORTS")]
+    stream_passthrough_ports: Option<String>,
 }
 
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
@@ -246,7 +257,19 @@ fn main() {
             .unwrap_or_else(|e| fail(&format!("--stream-ports: {e}"))),
         None => Default::default(),
     };
-    fuseone_gw::stream::set_ports(stream_ports.clone());
+    let stream_tls = |flag: &str, v: &Option<String>| match v {
+        Some(p) => {
+            fuseone_gw::stream::Ports::parse(p).unwrap_or_else(|e| fail(&format!("{flag}: {e}")))
+        }
+        None => Default::default(),
+    };
+    let stream_modes = fuseone_gw::stream::Modes {
+        ports: stream_ports.clone(),
+        tls: stream_tls("--stream-tls-ports", &args.stream_tls_ports),
+        passthrough: stream_tls("--stream-passthrough-ports", &args.stream_passthrough_ports),
+    };
+    let terminates = !stream_modes.tls.is_empty();
+    fuseone_gw::stream::set_modes(stream_modes);
     // Bound before anything else, so that a taken port stops the start.
     let stream_listeners: Vec<std::net::TcpListener> = args
         .stream_listen
@@ -347,6 +370,14 @@ fn main() {
                 bind: args.stream_bind,
                 ports: stream_ports,
                 fixed: std::sync::Mutex::new(stream_listeners),
+                fallback_sni: args.tls_fallback_sni.as_deref().map(normalize_sni),
+                acceptor: terminates.then(|| {
+                    let fallback = args.tls_fallback_sni.as_deref().map(normalize_sni);
+                    Arc::new(
+                        fuseone_gw::stream::acceptor(store.clone(), &args.tls_groups, fallback)
+                            .unwrap_or_else(|e| fail(&format!("stream TLS: {e}"))),
+                    )
+                }),
             },
         );
         stream.threads = Some(server.configuration.threads);
