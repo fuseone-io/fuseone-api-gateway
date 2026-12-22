@@ -68,6 +68,44 @@ services:
       VAULT_DEV_ROOT_TOKEN_ID: bench-root
     cap_add: [IPC_LOCK]
 
+  # opa plugin: a real Open Policy Agent with the policies in opa/
+  opa:
+    image: openpolicyagent/opa:1.10.1
+    command: ["run", "--server", "--disable-telemetry", "--addr=0.0.0.0:8181", "/policies"]
+    volumes:
+      - ./opa:/policies:ro
+
+  # authz-keycloak's server: realm bench (keycloak/bench-realm.json). Tokens
+  # name http://keycloak:8080 as issuer however they are asked for (18180 on
+  # the host).
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.3
+    command: ["start-dev", "--import-realm", "--hostname=http://keycloak:8080", "--http-port=8080"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "18180:8080"
+
+  # ldap-auth's directory: users ann and bob under ou=users,dc=example,dc=org
+  ldap:
+    image: bitnamilegacy/openldap:2.6
+    environment:
+      LDAP_ROOT: dc=example,dc=org
+      LDAP_ADMIN_USERNAME: admin
+      LDAP_ADMIN_PASSWORD: admin-pw
+      LDAP_USERS: ann,bob
+      LDAP_PASSWORDS: ann-pw,bob-pw
+      # ldaps on 1636 (use_tls), with the bench's self-signed certificate
+      LDAP_ENABLE_TLS: "yes"
+      LDAP_TLS_CERT_FILE: /certs/bench.crt
+      LDAP_TLS_KEY_FILE: /certs/bench.key
+      LDAP_TLS_CA_FILE: /certs/bench.crt
+    volumes:
+      - ./certs:/certs:ro
+
   logsink:
     image: python:3.13-alpine
     command: ["python3", "-u", "/logsink.py", "/logs/sink.jsonl"]
@@ -85,6 +123,7 @@ services:
     volumes:
       - ${APISIX_CONFIG:-./apisix.yaml}:/usr/local/apisix/conf/config.yaml:ro
       - ../../custom-plugins:/opt/custom-plugins:ro
+      - ./stubs:/opt/bench-stubs:ro
       - ./.logs:/logs
     environment: &secret-env
       BENCH_VAULT_TOKEN: bench-root

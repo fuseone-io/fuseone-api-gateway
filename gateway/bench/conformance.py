@@ -262,7 +262,9 @@ def setup(base):
     routes.update(block3_routes())
     routes.update(block3b_routes())
     routes.update(block4_routes())
+    routes.update(opa_routes(base))
     routes.update(block5_routes())
+    routes.update(block6_routes(base))
     routes.update(graphql_routes())
     routes.update(threat_routes())
     routes.update(masking_routes())
@@ -411,6 +413,32 @@ def block3b_routes():
         "b3-hmac": {"uri": "/conf/b3/hmac", "plugins": {"hmac-auth": {}}},
         "b3-hmac-body": {"uri": "/conf/b3/hmac-body", "plugins": {"hmac-auth": {
             "validate_request_body": True, "signed_headers": ["date", "digest"]}}},
+    }
+
+
+def opa_routes(base):
+    """opa against a real OPA server (opa/bench.rego). The upstream answers
+    X-User-ID under /conf/b4/."""
+    admin(base, "services/conf-opa-svc", {"name": "opasvc", "desc": "for opa",
+                                          "upstream_id": "bench"})
+    opa = lambda policy, **extra: {"host": "http://opa:8181", "policy": policy, **extra}
+    return {
+        "b4-opa": {"uri": "/conf/b4/opa", "plugins": {"opa": opa(
+            "bench/decide", send_headers_upstream=["X-User-ID", "X-Missing"])}},
+        "b4-opa-echo": {"uri": "/conf/b4/opa-echo", "name": "opa echo", "plugins": {
+            "opa": opa("bench/echo")}},
+        "b4-opa-echo-all": {"uri": "/conf/b4/opa-echo-all", "service_id": "conf-opa-svc",
+                            "labels": {"team": "a"}, "plugins": {
+            "key-auth": {}, "opa": opa("bench/echo", with_route=True, with_service=True,
+                                       with_consumer=True)}},
+        "b4-opa-echo-anon": {"uri": "/conf/b4/opa-echo-anon", "plugins": {
+            "opa": opa("bench/echo", with_route=True, with_service=True, with_consumer=True)}},
+        "b4-opa-undefined": {"uri": "/conf/b4/opa-undefined", "plugins": {
+            "opa": opa("bench/nothing/here")}},
+        "b4-opa-noallow": {"uri": "/conf/b4/opa-noallow", "plugins": {
+            "opa": opa("bench/noallow")}},
+        "b4-opa-down": {"uri": "/conf/b4/opa-down", "plugins": {"opa": {
+            "host": "http://127.0.0.1:1", "policy": "bench/decide", "timeout": 500}}},
     }
 
 
@@ -975,6 +1003,199 @@ def block5_routes():
     }
 
 
+def block6_routes(base):
+    """External auth against real servers: ldap-auth against OpenLDAP (users
+    ann and bob; only ann is a consumer). The upstream echoes the credentials
+    and consumer under /conf/b6/."""
+    admin(base, "consumers", {"username": "confldap", "plugins": {
+        "ldap-auth": {"user_dn": "cn=ann,ou=users,dc=example,dc=org"}}})
+    ldap = {"ldap_uri": "ldap:1389", "base_dn": "ou=users,dc=example,dc=org"}
+    route = lambda path, conf: {"uri": f"/conf/b6/{path}", "plugins": {"ldap-auth": conf}}
+    return {
+        "b6-ldap": route("ldap", ldap),
+        "b6-ldap-hide": route("ldap-hide", {**ldap, "hide_credentials": True, "realm": "corp"}),
+        "b6-ldap-uid": route("ldap-uid", {**ldap, "uid": "uid"}),
+        "b6-ldap-down": route("ldap-down", {**ldap, "ldap_uri": "127.0.0.1:1"}),
+        **keycloak_routes(),
+        "b6-ldaps": route("ldaps", {**ldap, "ldap_uri": "ldap:1636", "use_tls": True}),
+        # the certificate is self-signed
+        "b6-ldaps-verify": route("ldaps-verify", {**ldap, "ldap_uri": "ldap:1636", "use_tls": True,
+                                                  "tls_verify": True}),
+    }
+
+
+KC = "http://keycloak:8080/realms/bench"
+KC_HOST = "http://127.0.0.1:18180/realms/bench"
+
+
+def keycloak_routes():
+    """authz-keycloak against Keycloak (keycloak/bench-realm.json): bob is a
+    member (orders GET), ann an admin too (orders POST, reports)."""
+    token = f"{KC}/protocol/openid-connect/token"
+    kc = {"client_id": "fuse", "token_endpoint": token}
+    lazy = {"client_id": "fuse", "client_secret": "fuse-secret",
+            "discovery": f"{KC}/.well-known/uma2-configuration", "lazy_load_paths": True}
+    route = lambda path, conf, uri=None: {"uri": uri or f"/conf/b6/{path}",
+                                          "plugins": {"authz-keycloak": conf}}
+    return {
+        "b6-kc-read": route("kc-read", {**kc, "permissions": ["orders#GET"]}),
+        "b6-kc-write": route("kc-write", {**kc, "permissions": ["orders#POST"]}),
+        "b6-kc-both": route("kc-both", {**kc, "permissions": ["orders#GET, POST"]}),
+        "b6-kc-two": route("kc-two", {**kc, "permissions": ["orders#GET", "reports"]}),
+        "b6-kc-method": route("kc-method", {**kc, "permissions": ["orders"], "http_method_as_scope": True}),
+        "b6-kc-redirect": route("kc-redirect", {**kc, "permissions": ["reports"],
+                                                "access_denied_redirect_uri": "https://example.com/denied"}),
+        "b6-kc-none": route("kc-none", kc),
+        "b6-kc-permissive": route("kc-permissive", {**kc, "policy_enforcement_mode": "PERMISSIVE"}),
+        "b6-kc-disc": route("kc-disc", {"client_id": "fuse", "permissions": ["reports"],
+                                        "discovery": f"{KC}/.well-known/openid-configuration"}),
+        "b6-kc-lazy": route("kc-lazy", {**lazy, "http_method_as_scope": True}, "/conf/b6/kc-lazy/*"),
+        # the service account token is kept per token endpoint and client:
+        # the secret is not asked for again
+        "b6-kc-lazy-bad": route("kc-lazy-bad", {**lazy, "client_secret": "wrong"}),
+        "b6-kc-lazy-unknown": route("kc-lazy-unknown", {**lazy, "client_id": "nobody"}),
+        "b6-kc-login": route("kc-login", {**kc, "client_secret": "fuse-secret", "permissions": ["orders#GET"],
+            "password_grant_token_generation_incoming_uri": "/conf/b6/kc-login"}),
+        "b6-kc-down": route("kc-down", {**kc, "token_endpoint": "http://127.0.0.1:1/token",
+                                        "permissions": ["a"]}),
+        "b6-kc-disc-down": route("kc-disc-down", {"client_id": "fuse", "permissions": ["a"],
+            "discovery": "http://127.0.0.1:1/.well-known/openid-configuration"}),
+        "b6-kc-disc-404": route("kc-disc-404", {"client_id": "fuse", "permissions": ["a"],
+            "discovery": f"{KC}/.well-known/nothing"}),
+    }
+
+
+def keycloak_token(user):
+    form = urllib.parse.urlencode({"grant_type": "password", "client_id": "fuse",
+                                   "client_secret": "fuse-secret", "username": user,
+                                   "password": f"{user}-pw"}).encode()
+    with urllib.request.urlopen(f"{KC_HOST}/protocol/openid-connect/token", form) as r:
+        return json.loads(r.read())["access_token"]
+
+
+def oidc_jwt_check(args):
+    """oidc-jwt (FuseOne's own, fuseone-gw only): Keycloak's own tokens
+    against the expected answers."""
+    admin(args.admin, "consumers", {"username": "conffuse", "plugins": {
+        "oidc-jwt": {"client_id": "fuse"}}})
+    kc = {"provider": "keycloak", "issuer": KC, "claims_to_headers": {"X-Sub": "sub", "X-Roles": "realm_access.roles"}}
+    route = lambda rid, conf: admin(args.admin, f"routes/b6-kj-{rid}", {
+        "uri": f"/conf/b6/kj-{rid}", "upstream_id": "bench", "plugins": {"oidc-jwt": conf}})
+    route("plain", kc)
+    route("admin", {**kc, "required_roles": ["admin"], "propagate_auth_header": False})
+    route("client-roles", {**kc, "required_client_roles": {"fuse": ["uma_protection"]}})
+    route("aud", {**kc, "audience": "somebody-else"})
+    route("other-realm", {**kc, "issuer": "http://keycloak:8080/realms/master"})
+    time.sleep(1.5)
+
+    def grant(user, scope=None):
+        form = {"grant_type": "password", "client_id": "fuse", "client_secret": "fuse-secret",
+                "username": user, "password": f"{user}-pw"}
+        if scope:
+            form["scope"] = scope
+        with urllib.request.urlopen(f"{KC_HOST}/protocol/openid-connect/token",
+                                    urllib.parse.urlencode(form).encode()) as r:
+            return json.loads(r.read())
+    ann, bob = grant("ann", "openid"), grant("bob")
+    as_ = lambda t: {"Authorization": f"Bearer {t}"}
+    checks = [
+        ("valid", "/conf/b6/kj-plain", as_(bob["access_token"]), 200,
+         lambda b: b["consumer"] == "conffuse" and b["auth"].startswith("Bearer ")),
+        ("query token", "/conf/b6/kj-plain?access_token=" + bob["access_token"], {}, 200, None),
+        ("ID token refused", "/conf/b6/kj-plain", as_(ann["id_token"]), 401, None),
+        ("refresh token refused", "/conf/b6/kj-plain", as_(ann["refresh_token"]), 401, None),
+        ("no token", "/conf/b6/kj-plain", {}, 401, None),
+        ("tampered", "/conf/b6/kj-plain", as_(bob["access_token"][:-4] + "AAAA"), 401, None),
+        ("admin role", "/conf/b6/kj-admin", as_(ann["access_token"]), 200,
+         lambda b: b["auth"] == ""),
+        ("admin role missing", "/conf/b6/kj-admin", as_(bob["access_token"]), 403, None),
+        ("client role missing", "/conf/b6/kj-client-roles", as_(ann["access_token"]), 403, None),
+        ("audience", "/conf/b6/kj-aud", as_(bob["access_token"]), 401, None),
+        ("other realm", "/conf/b6/kj-other-realm", as_(bob["access_token"]), 401, None),
+    ]
+    out = []
+    for name, path, headers, want, body_ok in checks:
+        status, _, body = http("GET", args.gw + path, headers, None)
+        ok = status == want
+        if ok and body_ok:
+            ok = body_ok(json.loads(body))
+        out.append((f"oidc-jwt {name}", ok, f": {status} {body[:120]}" if not ok else ""))
+    return out
+
+
+def keycloak_cases():
+    ann, bob = keycloak_token("ann"), keycloak_token("bob")
+    as_ = lambda t: {"Authorization": f"Bearer {t}"}
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    return [
+        ("kc read", "GET", "/conf/b6/kc-read", as_(bob)),
+        ("kc bare token", "GET", "/conf/b6/kc-read", {"Authorization": bob}),
+        ("kc lowercase bearer", "GET", "/conf/b6/kc-read", {"Authorization": f"bearer {bob}"}),
+        ("kc no token", "GET", "/conf/b6/kc-read", {}),
+        ("kc bad token", "GET", "/conf/b6/kc-read", as_("not-a-token")),
+        ("kc write, admin", "GET", "/conf/b6/kc-write", as_(ann)),
+        ("kc write, member", "GET", "/conf/b6/kc-write", as_(bob)),
+        ("kc both scopes, admin", "GET", "/conf/b6/kc-both", as_(ann)),
+        ("kc both scopes, member", "GET", "/conf/b6/kc-both", as_(bob)),
+        ("kc two permissions, admin", "GET", "/conf/b6/kc-two", as_(ann)),
+        ("kc two permissions, member", "GET", "/conf/b6/kc-two", as_(bob)),
+        ("kc method scope GET", "GET", "/conf/b6/kc-method", as_(bob)),
+        ("kc method scope POST", "POST", "/conf/b6/kc-method", as_(bob), "x"),
+        ("kc method scope POST admin", "POST", "/conf/b6/kc-method", as_(ann), "x"),
+        ("kc denied, redirect", "GET", "/conf/b6/kc-redirect", as_(bob)),
+        ("kc allowed, redirect", "GET", "/conf/b6/kc-redirect", as_(ann)),
+        ("kc no permissions", "GET", "/conf/b6/kc-none", as_(ann)),
+        ("kc permissive", "GET", "/conf/b6/kc-permissive", as_(bob)),
+        ("kc discovery", "GET", "/conf/b6/kc-disc", as_(ann)),
+        ("kc discovery, denied", "GET", "/conf/b6/kc-disc", as_(bob)),
+        ("kc lazy orders GET", "GET", "/conf/b6/kc-lazy/orders/7", as_(bob)),
+        ("kc lazy orders POST", "POST", "/conf/b6/kc-lazy/orders/7", as_(bob), "x"),
+        ("kc lazy orders POST admin", "POST", "/conf/b6/kc-lazy/orders/7", as_(ann), "x"),
+        ("kc lazy reports", "GET", "/conf/b6/kc-lazy/reports", as_(bob)),
+        ("kc lazy unknown path", "GET", "/conf/b6/kc-lazy/other", as_(ann)),
+        ("kc lazy, kept service token", "GET", "/conf/b6/kc-lazy-bad", as_(ann)),
+        ("kc lazy unknown client", "GET", "/conf/b6/kc-lazy-unknown", as_(ann)),
+        ("kc login", "POST", "/conf/b6/kc-login", form, "username=bob&password=bob-pw"),
+        ("kc login wrong password", "POST", "/conf/b6/kc-login", form, "username=bob&password=nope"),
+        ("kc login no username", "POST", "/conf/b6/kc-login", form, "password=bob-pw"),
+        ("kc login no password", "POST", "/conf/b6/kc-login", form, "username=bob"),
+        ("kc login other type", "POST", "/conf/b6/kc-login",
+         {"Content-Type": "application/x-www-form-urlencoded; charset=utf-8"}, "username=bob&password=bob-pw"),
+        ("kc login GET", "GET", "/conf/b6/kc-login", as_(bob)),
+        ("kc token endpoint down", "GET", "/conf/b6/kc-down", as_(bob)),
+        ("kc discovery down", "GET", "/conf/b6/kc-disc-down", as_(bob)),
+        ("kc discovery 404", "GET", "/conf/b6/kc-disc-404", as_(bob)),
+    ]
+
+
+def block6_cases():
+    basic = lambda s: {"Authorization": "Basic " + base64.b64encode(s.encode()).decode(),
+                       "X-Consumer-Username": "spoof", "X-Credential-Identifier": "spoof"}
+    return [
+        ("ldap valid", "GET", "/conf/b6/ldap", basic("ann:ann-pw")),
+        ("ldap valid, credentials hidden", "GET", "/conf/b6/ldap-hide", basic("ann:ann-pw")),
+        ("ldap wrong password", "GET", "/conf/b6/ldap", basic("ann:nope")),
+        ("ldap wrong password, realm", "GET", "/conf/b6/ldap-hide", basic("ann:nope")),
+        ("ldap empty password", "GET", "/conf/b6/ldap", basic("ann:")),
+        ("ldap empty fields at the end", "GET", "/conf/b6/ldap", basic("ann::")),
+        ("ldap whitespace password", "GET", "/conf/b6/ldap", basic("ann: ")),
+        ("ldap no colon", "GET", "/conf/b6/ldap", basic("ann")),
+        ("ldap whitespace removed", "GET", "/conf/b6/ldap", basic(" an n : ann-pw ")),
+        ("ldap cut at the second colon", "GET", "/conf/b6/ldap", basic("ann:ann-pw:more")),
+        ("ldap lowercase scheme", "GET", "/conf/b6/ldap",
+         {"Authorization": "basic " + base64.b64encode(b"ann:ann-pw").decode()}),
+        ("ldap bound, not a consumer", "GET", "/conf/b6/ldap", basic("bob:bob-pw")),
+        ("ldap no authorization", "GET", "/conf/b6/ldap", {}),
+        ("ldap bearer", "GET", "/conf/b6/ldap", {"Authorization": "Bearer x"}),
+        ("ldap bad base64", "GET", "/conf/b6/ldap", {"Authorization": "Basic %%%"}),
+        ("ldap other uid", "GET", "/conf/b6/ldap-uid", basic("ann:ann-pw")),
+        ("ldap server down", "GET", "/conf/b6/ldap-down", basic("ann:ann-pw")),
+        ("ldaps valid", "GET", "/conf/b6/ldaps", basic("ann:ann-pw")),
+        ("ldaps wrong password", "GET", "/conf/b6/ldaps", basic("ann:nope")),
+        ("ldaps untrusted certificate", "GET", "/conf/b6/ldaps-verify", basic("ann:ann-pw")),
+    ] + keycloak_cases()
+
+
 def block5_cases():
     now = int(time.time())
     claims = {"iss": "https://idp.example", "sub": "u1", "aud": "fuse-client", "scope": "read write",
@@ -1059,6 +1280,20 @@ LOG_FORMAT = {**{v: "$" + v for v in LOG_VARS + LOG_TYPED}, "lit": "x", "num": 5
 def block4_cases():
     good = {"Authorization": "Bearer good"}
     return [
+        ("opa allowed", "GET", "/conf/b4/opa", {"x-opa": "allow", "X-User-ID": "spoof"}),
+        ("opa allowed, header removed", "GET", "/conf/b4/opa", {"x-opa": "bare", "X-User-ID": "spoof",
+                                                                "X-Missing": "spoof"}),
+        ("opa 401 with headers", "GET", "/conf/b4/opa", {"x-opa": "401"}),
+        ("opa object reason", "GET", "/conf/b4/opa", {"x-opa": "object"}),
+        ("opa default deny", "GET", "/conf/b4/opa", {}),
+        ("opa input", "POST", "/conf/b4/opa-echo?a=1&b&c=x&c=y&d=&e=%41+b",
+         {"X-Multi": "1", "Accept": "application/json", "Content-Type": "text/plain"}, "body"),
+        ("opa input route service consumer", "GET", "/conf/b4/opa-echo-all?x=1",
+         {"apikey": "conf-ann-key"}),
+        ("opa input no consumer", "GET", "/conf/b4/opa-echo-anon", {}),
+        ("opa undefined policy", "GET", "/conf/b4/opa-undefined", {}),
+        ("opa result without allow", "GET", "/conf/b4/opa-noallow", {}),
+        ("opa server down", "GET", "/conf/b4/opa-down", {}),
         ("forward-auth allowed", "GET", "/conf/b4/fa", good),
         ("forward-auth spoofed header", "GET", "/conf/b4/fa", {**good, "X-User-ID": "admin"}),
         ("forward-auth denied", "GET", "/conf/b4/fa?a=1&b", {"Authorization": "Bearer bad"}),
@@ -1583,7 +1818,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
 
 
 
@@ -1710,6 +1945,20 @@ def json_normalized(resp):
         return resp
 
 
+def tokens_masked(resp):
+    """Keycloak's token answers: each token is new, compare the fields."""
+    status, headers, body = resp
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return resp
+    if isinstance(answer, dict):
+        for k in ("access_token", "refresh_token", "id_token", "session_state"):
+            if k in answer:
+                answer[k] = "<token>"
+    return status, headers, json.dumps(answer, sort_keys=True)
+
+
 def userinfo_decoded(resp):
     """X-Userinfo is base64 JSON whose key order APISIX's Lua tables pick at
     random: compare it decoded."""
@@ -1767,7 +2016,9 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/w2/"))
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/w2/"))
+        if path.startswith("/conf/b6/kc-login"):
+            a, g = tokens_masked(a), tokens_masked(g)
         if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
             a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
@@ -1786,7 +2037,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

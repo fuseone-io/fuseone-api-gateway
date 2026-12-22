@@ -20,6 +20,8 @@ import {
   Save,
   ShieldCheck,
   Fingerprint,
+  Server,
+  BadgeCheck,
   Shuffle,
   Trash2,
   X,
@@ -64,7 +66,7 @@ import {
 } from "@/components/ui/collapsible"
 import { PageHeader } from "@/components/page-header"
 import { PLUGINS, getCategoryMeta, AUTH_PLUGINS } from "@/lib/constants"
-import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
+import { PLUGIN_FORM_REGISTRY, credentialForm } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
 import {
@@ -87,6 +89,8 @@ const AUTH_LABELS: Record<AuthMethod, { label: string; icon: typeof Key }> = {
   "basic-auth": { label: "Basic Auth", icon: Lock },
   "jwt-auth": { label: "JWT", icon: ShieldCheck },
   "hmac-auth": { label: "HMAC", icon: Fingerprint },
+  "ldap-auth": { label: "LDAP", icon: Server },
+  "oidc-jwt": { label: "OIDC JWT", icon: BadgeCheck },
 }
 
 function getAuthMethod(plugins?: Record<string, unknown>): AuthMethod | null {
@@ -512,9 +516,9 @@ export default function ApplicationDetailPage() {
                         </div>
                       </div>
                     ) : (
-                      PLUGIN_FORM_REGISTRY[authMethod] && (
+                      credentialForm(authMethod) && (
                         <PluginFormRenderer
-                          formDef={PLUGIN_FORM_REGISTRY[authMethod]}
+                          formDef={credentialForm(authMethod)!}
                           config={authConfig}
                           onChange={setAuthConfig}
                           readOnly={false}

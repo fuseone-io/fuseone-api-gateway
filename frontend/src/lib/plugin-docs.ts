@@ -488,6 +488,50 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
     relatedPlugins: ["openid-connect", "forward-auth", "authz-casdoor"],
   },
 
+  "oidc-jwt": {
+    overview:
+      "OIDC JWT accepts the access tokens of an OpenID Connect provider as application credentials, after Gravitee's JWT plan. Tokens are verified locally with the provider's public keys (the JWKS named by the issuer's discovery document), so the provider is not called on each request. Presets for Keycloak, Okta, Auth0 and Microsoft Entra ID know where each provider puts the client id, roles and scopes. Runs on the FuseOne Gateway only.",
+    useCases: [
+      "Let applications registered in Keycloak, Okta, Auth0 or Entra ID call APIs with their own tokens",
+      "Require realm, client or app roles and OAuth scopes per route",
+      "Identify the calling application (azp, cid, appid) for plans, rate limits and analytics",
+      "Accept tokens from several Entra ID tenants with an allow list",
+    ],
+    bestPractices: [
+      "Set audience whenever the provider issues tokens for several APIs",
+      "Keep the provider preset and override only the claims your provider customizes",
+      "Send identity to the upstream with claims_to_headers instead of the whole token (propagate_auth_header: false)",
+    ],
+    cautions: [
+      "Revoked tokens stay valid until they expire: keep access token lifetimes short",
+      "Keycloak ID and refresh tokens are refused (typ must be Bearer); other providers' ID tokens are refused by audience",
+      "Runs on the FuseOne Gateway only: environments on the previous gateway engine do not have it",
+    ],
+    examples: [
+      {
+        title: "Keycloak realm",
+        description: "Tokens of the acme realm, with a realm role",
+        config: {
+          provider: "keycloak",
+          issuer: "https://sso.example.com/realms/acme",
+          required_roles: ["orders-reader"],
+          claims_to_headers: { "X-User-ID": "sub" },
+        },
+      },
+      {
+        title: "Auth0 API",
+        description: "Machine-to-machine tokens with RBAC permissions",
+        config: {
+          provider: "auth0",
+          issuer: "https://acme.eu.auth0.com/",
+          audience: "https://api.acme.com",
+          required_roles: ["read:orders"],
+        },
+      },
+    ],
+    relatedPlugins: ["openid-connect", "authz-keycloak", "jwt-auth"],
+  },
+
   opa: {
     overview:
       "Open Policy Agent (OPA) authorization sends incoming request metadata to an OPA server for policy evaluation. OPA uses the Rego policy language to make allow/deny decisions based on request attributes such as method, path, headers, and user identity. This decouples authorization logic from the gateway, enabling policy-as-code workflows.",

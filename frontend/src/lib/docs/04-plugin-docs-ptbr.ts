@@ -36,6 +36,7 @@ O API Gateway oferece diversas estratégias de autenticação que podem ser comb
 - **cas-auth**: Autenticação via Central Authentication Service (CAS)
 - **wolf-rbac**: Controle de acesso baseado em roles via Wolf
 - **opa**: Autorização via Open Policy Agent com políticas Rego
+- **oidc-jwt**: Tokens de acesso do Keycloak, Okta, Auth0 ou Entra ID como credencial da aplicação (somente FuseOne Gateway)
 
 > **Dica:** Você pode habilitar mais de um plugin de autenticação na mesma rota. O API Gateway tentará cada um em ordem e aceitará o primeiro que for bem-sucedido.`,
           subsections: [
@@ -451,7 +452,7 @@ allow {
 }
 \`\`\`
 
-O campo \`policy\` define o caminho da política no OPA. Os campos \`with_route\`, \`with_consumer\` e \`with_service\` controlam quais dados são enviados ao OPA como input.
+O campo \`policy\` define o caminho da política no OPA. Os campos \`with_route\`, \`with_consumer\` e \`with_service\` controlam quais dados são enviados ao OPA como input. A política pode responder \`{"allow": false, "status_code": 401, "reason": "...", "headers": {...}}\` para controlar a recusa, e \`send_headers_upstream\` lista os \`headers\` do resultado que seguem para o upstream quando a requisição é permitida.
 
 > **Dica:** O OPA permite testar políticas unitariamente com \`opa test\`, facilitando o desenvolvimento e a validação antes de deploy.
 
@@ -460,6 +461,61 @@ O campo \`policy\` define o caminho da política no OPA. Os campos \`with_route\
 - Teste unitariamente cada política com \`opa test\`
 - Use bundles para distribuir políticas automaticamente ao OPA
 - Monitore o tempo de avaliação das políticas para evitar impacto na latência`,
+            },
+            {
+              id: "oidc-jwt",
+              title: "oidc-jwt",
+              body: `O plugin **oidc-jwt** usa os tokens de acesso emitidos pelo seu provedor de identidade como credencial da aplicação, no modelo do *JWT plan* do Gravitee. O token é validado localmente, com as chaves públicas do provedor (JWKS obtido pelo discovery do \`issuer\`), sem chamada ao provedor a cada requisição. Disponível somente no FuseOne Gateway.
+
+**O que é validado:**
+- Assinatura (RS256 por padrão; \`algorithms\` aceita RS, PS, ES e EdDSA)
+- \`iss\` igual ao \`issuer\`, \`aud\` em \`audience\` (quando configurado), \`exp\` e \`nbf\` (com \`clock_skew\`)
+- No Keycloak, \`typ\` = \`Bearer\`: ID tokens e refresh tokens são recusados
+- O client do token identifica a aplicação: crie a aplicação com a credencial **OIDC JWT** e informe o Client ID
+- Papéis (\`required_roles\`) e escopos (\`required_scopes\`); faltando algum, a resposta é 403
+
+**Presets por provedor (\`provider\`):**
+
+| Provedor | Client | Papéis | Escopos |
+|---|---|---|---|
+| keycloak | azp, aud, client_id | realm_access.roles (+ \`required_client_roles\`) | scope |
+| okta | cid | groups | scp |
+| auth0 | azp, client_id | permissions | scope |
+| entra | azp, appid | roles | scp |
+| generic | azp, client_id, aud | \`roles_claim\` | scope |
+
+Qualquer preset pode ser sobrescrito com \`client_id_claim\`, \`roles_claim\` e \`scopes_claim\`.
+
+**Exemplo (Keycloak):**
+
+\`\`\`json
+{
+  "provider": "keycloak",
+  "issuer": "https://sso.example.com/realms/acme",
+  "required_roles": ["orders-reader"],
+  "required_client_roles": {"orders-api": ["read"]},
+  "claims_to_headers": {"X-User-ID": "sub", "X-Roles": "realm_access.roles"}
+}
+\`\`\`
+
+**Exemplo (Entra ID multi-tenant):**
+
+\`\`\`json
+{
+  "provider": "entra",
+  "issuer": "https://login.microsoftonline.com/{tenantid}/v2.0",
+  "audience": "api://orders",
+  "allowed_tenants": ["<tenant-id>"],
+  "required_roles": ["Orders.Read"]
+}
+\`\`\`
+
+O token é lido do header \`Authorization: Bearer\` ou do parâmetro \`access_token\`. Com \`propagate_auth_header: false\` ele não segue para o upstream. Os headers de \`claims_to_headers\` enviados pelo cliente são sempre substituídos ou removidos.
+
+**Boas práticas:**
+- Configure \`audience\` sempre que o provedor emitir tokens para várias APIs (Auth0 e Entra exigem)
+- Prefira papéis e escopos no token a listas de usuários no gateway
+- Use \`anonymous_consumer\` apenas quando a rota tiver um acesso público intencional`,
             },
           ],
         },

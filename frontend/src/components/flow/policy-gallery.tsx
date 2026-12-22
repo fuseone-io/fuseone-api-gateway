@@ -172,6 +172,11 @@ function PluginCard({
               <IconComp className={`h-3.5 w-3.5 ${colors.text}`} />
             </div>
             <span className="text-sm font-medium truncate flex-1 min-w-0">{plugin.label}</span>
+            {plugin.gatewayOnly && (
+              <Badge variant="outline" className="text-[9px] px-1 py-0 shrink-0" title="Runs on the FuseOne Gateway only">
+                FuseOne GW
+              </Badge>
+            )}
             {isAdded ? (
               <Badge variant="secondary" className="text-[9px] px-1 py-0 shrink-0">
                 added

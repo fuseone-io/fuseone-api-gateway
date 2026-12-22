@@ -13,6 +13,8 @@ import {
   ShieldCheck,
   Fingerprint,
   Shuffle,
+  Server,
+  BadgeCheck,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -32,7 +34,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/page-header"
-import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
+import { credentialForm } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { api } from "@/lib/api-client"
 import type { APISIXConsumerGroup } from "@/types/apisix"
@@ -42,6 +44,8 @@ const AUTH_METHODS = [
   { value: "basic-auth", label: "Basic Auth", icon: Lock, description: "HTTP Basic authentication with username and password" },
   { value: "jwt-auth", label: "JWT", icon: ShieldCheck, description: "JSON Web Token-based authentication" },
   { value: "hmac-auth", label: "HMAC", icon: Fingerprint, description: "HMAC signature-based authentication" },
+  { value: "ldap-auth", label: "LDAP", icon: Server, description: "Directory user (LDAP or Active Directory bind)" },
+  { value: "oidc-jwt", label: "OIDC JWT", icon: BadgeCheck, description: "Tokens issued to an identity provider client (Keycloak, Okta, Auth0, Entra ID). FuseOne Gateway only" },
 ] as const
 
 type AuthMethod = (typeof AUTH_METHODS)[number]["value"]
@@ -302,9 +306,9 @@ export default function NewApplicationPage() {
               )}
 
               {authMethod !== "key-auth" &&
-                PLUGIN_FORM_REGISTRY[authMethod] && (
+                credentialForm(authMethod) && (
                   <PluginFormRenderer
-                    formDef={PLUGIN_FORM_REGISTRY[authMethod]}
+                    formDef={credentialForm(authMethod)!}
                     config={authConfig}
                     onChange={setAuthConfig}
                     readOnly={false}
@@ -331,6 +335,10 @@ function getCredentialSummary(
       return `Consumer Key: ${config.key || "—"}`
     case "hmac-auth":
       return `Access Key: ${config.access_key || "—"}`
+    case "ldap-auth":
+      return `User DN: ${config.user_dn || "—"}`
+    case "oidc-jwt":
+      return `Client ID: ${config.client_id || "—"}`
     default:
       return ""
   }

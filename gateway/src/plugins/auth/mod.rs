@@ -1,11 +1,15 @@
 //! Behaviour shared by the auth plugins, as in APISIX 3.21: the realm in
 //! `WWW-Authenticate`, and the fallback to an `anonymous_consumer`. The auth plugins live here too.
 
+pub mod authz_keycloak;
 pub mod basic_auth;
 pub mod forward_auth;
 pub mod hmac_auth;
 pub mod jwt_auth;
 pub mod key_auth;
+pub mod ldap_auth;
+pub mod oidc_jwt;
+pub mod opa;
 pub mod openid_connect;
 
 use super::{BuildError, Consumers, Outcome, PluginCtx, Reply};

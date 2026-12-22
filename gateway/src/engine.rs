@@ -23,6 +23,21 @@ pub struct RouteMeta {
     pub name: Option<String>,
     pub service_name: Option<String>,
     pub uris: Vec<String>,
+    /// The route and its service as written, without their upstream (opa's
+    /// `with_route` and `with_service`).
+    pub route: Option<Arc<Value>>,
+    pub service: Option<Arc<Value>>,
+}
+
+/// `raw` without its `upstream`, as opa hands a route or service to the policy.
+fn without_upstream(raw: Option<&Arc<Value>>) -> Option<Arc<Value>> {
+    raw.map(|v| {
+        let mut v = (**v).clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("upstream");
+        }
+        Arc::new(v)
+    })
 }
 
 pub struct CompiledRoute {
@@ -321,6 +336,8 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 name: r.name.clone(),
                 service_name: service.and_then(|s| s.name.clone()),
                 uris: r.all_uris(),
+                route: without_upstream(r.raw.as_ref()),
+                service: without_upstream(service.and_then(|s| s.raw.as_ref())),
             }),
             matcher,
             service_id: r.service_id.clone(),
@@ -505,6 +522,7 @@ fn compile_consumers(
             custom_id: c.custom_id().map(str::to_string),
             plugins,
             error,
+            raw: c.raw.clone(),
         });
         index.by_name.insert(c.username.clone(), consumer.clone());
         for (name, conf) in c.plugins.iter().filter(|(n, _)| is_auth(n)) {

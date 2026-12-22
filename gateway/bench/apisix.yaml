@@ -1,7 +1,7 @@
 apisix:
   node_listen: 9080
   # FuseOne's own plugins (../../custom-plugins), as in the dashboard's compose
-  extra_lua_path: "/opt/custom-plugins/?.lua"
+  extra_lua_path: "/opt/custom-plugins/?.lua;/opt/bench-stubs/?.lua"
   enable_admin: true
   ssl:
     # Certificate for clients that send no SNI (tls-bench.sh's openssl s_time).
@@ -58,6 +58,10 @@ plugins:
   - client-control
   - hmac-auth
   - forward-auth
+  - opa
+  - ldap-auth
+  - authz-keycloak
+  - oidc-jwt
   - openid-connect
   - graphql-allowlist
   - graphql-depth-limit

@@ -13,7 +13,10 @@ pub mod transform;
 
 // Plugins live in a folder per category; the registry below addresses them
 // by name only.
-pub use auth::{basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, openid_connect};
+pub use auth::{
+    authz_keycloak, basic_auth, forward_auth, hmac_auth, jwt_auth, key_auth, ldap_auth, oidc_jwt,
+    opa, openid_connect,
+};
 pub use security::{
     consumer_restriction, cors, csrf, request_validation, restrictions, threat_protection,
 };
@@ -96,6 +99,8 @@ pub struct Consumer {
     /// Set when those plugins cannot be built: requests by this consumer
     /// answer 503 rather than run without them.
     pub error: Option<String>,
+    /// The consumer as written (opa's `with_consumer`).
+    pub raw: Option<Arc<Value>>,
 }
 
 impl Consumer {
@@ -106,6 +111,7 @@ impl Consumer {
             custom_id: None,
             plugins: Vec::new(),
             error: None,
+            raw: None,
         }
     }
 }
@@ -206,6 +212,10 @@ pub struct PluginCtx {
     pub plugin_metadata: Arc<HashMap<String, Value>>,
     /// The matched route's labels (set by the pipeline).
     pub route_meta: Option<Arc<crate::engine::RouteMeta>>,
+    /// The listening address the request came in on (nginx's `server_addr`
+    /// and `server_port`), and the client's port (`remote_port`).
+    pub server_addr: Option<std::net::SocketAddr>,
+    pub remote_port: Option<u16>,
     /// Phase and plugin times, when fuseone-timing runs for the request.
     pub timing: Option<Box<observability::fuseone_timing::Timing>>,
     /// The request's span, once opentelemetry started it.
@@ -358,6 +368,10 @@ pub struct Consumers {
     pub by_jwt_key: HashMap<String, (Arc<Consumer>, Arc<jwt_auth::Credential>)>,
     /// hmac-auth key_id -> consumer and secret key
     pub by_hmac_key: HashMap<String, (Arc<Consumer>, String)>,
+    /// ldap-auth user_dn -> consumer
+    pub by_ldap_dn: HashMap<String, Arc<Consumer>>,
+    /// oidc-jwt client_id -> consumer
+    pub by_oidc_client: HashMap<String, Arc<Consumer>>,
 }
 
 impl Consumers {
@@ -446,6 +460,7 @@ pub const AUTH_PLUGINS: &[&str] = &[
     "jwt-auth",
     "hmac-auth",
     "ldap-auth",
+    "oidc-jwt",
     "wolf-rbac",
     "multi-auth",
     "jwe-decrypt",
@@ -463,6 +478,8 @@ pub fn index_credential(
         "basic-auth" => basic_auth::index(conf, consumer, index),
         "jwt-auth" => jwt_auth::index(conf, consumer, index),
         "hmac-auth" => hmac_auth::index(conf, consumer, index),
+        "ldap-auth" => ldap_auth::index(conf, consumer, index),
+        "oidc-jwt" => oidc_jwt::index(conf, consumer, index),
         // Credentials of auth plugins this gateway does not run yet: routes
         // that use those plugins already fail closed.
         _ => Ok(()),
@@ -613,6 +630,12 @@ pub fn build(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),
         "forward-auth" => Ok(Some(Box::new(forward_auth::ForwardAuth::from_conf(conf)?))),
+        "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
+        "ldap-auth" => Ok(Some(Box::new(ldap_auth::LdapAuth::from_conf(conf)?))),
+        "oidc-jwt" => Ok(Some(Box::new(oidc_jwt::OidcJwt::from_conf(conf)?))),
+        "authz-keycloak" => Ok(Some(Box::new(authz_keycloak::AuthzKeycloak::from_conf(
+            conf,
+        )?))),
         "openid-connect" => Ok(Some(Box::new(openid_connect::OpenidConnect::from_conf(
             conf,
         )?))),
@@ -948,10 +971,10 @@ mod tests {
 
     #[test]
     fn unknown_plugins_are_reported_as_unsupported() {
-        let err = build("authz-keycloak", &json!({}), "route:1", &Upstreams::new())
+        let err = build("wolf-rbac", &json!({}), "route:1", &Upstreams::new())
             .err()
             .unwrap();
-        assert_eq!(err, BuildError::Unsupported("authz-keycloak".into()));
+        assert_eq!(err, BuildError::Unsupported("wolf-rbac".into()));
     }
 
     #[test]

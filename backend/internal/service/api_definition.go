@@ -512,6 +512,8 @@ var authConsumerFields = map[string][]string{
 	"basic-auth": {"username", "password"},
 	"jwt-auth":   {"key", "secret", "public_key", "algorithm", "exp", "base64_secret"},
 	"hmac-auth":  {"key_id", "secret_key"},
+	"ldap-auth":  {"user_dn"},
+	"oidc-jwt":   {"client_id"},
 }
 
 // stripConsumerCredentials removes consumer-level credential fields from auth

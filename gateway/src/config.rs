@@ -6,6 +6,7 @@ use serde::de::{self, Deserializer};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// A full configuration snapshot.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
@@ -123,8 +124,11 @@ pub struct PluginSet {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Route {
+    /// The resource as written (see [`keeps_raw`]).
+    #[serde(skip)]
+    pub raw: Option<Arc<Value>>,
     #[serde(deserialize_with = "id_string")]
     pub id: String,
     pub name: Option<String>,
@@ -173,8 +177,11 @@ impl Route {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Service {
+    /// The resource as written (see [`keeps_raw`]).
+    #[serde(skip)]
+    pub raw: Option<Arc<Value>>,
     #[serde(deserialize_with = "id_string")]
     pub id: String,
     pub name: Option<String>,
@@ -230,8 +237,11 @@ pub struct Timeout {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
-#[serde(default)]
+#[serde(default, remote = "Self")]
 pub struct Consumer {
+    /// The resource as written (see [`keeps_raw`]).
+    #[serde(skip)]
+    pub raw: Option<Arc<Value>>,
     pub username: String,
     pub plugins: Map<String, Value>,
     #[serde(deserialize_with = "opt_id_string")]
@@ -301,6 +311,24 @@ pub fn parse_admin_list<T: serde::de::DeserializeOwned>(body: &Value) -> Result<
 
 // --- helpers -------------------------------------------------------------
 
+/// Routes, services and consumers keep the JSON they were read from: opa
+/// sends it to the policy (`with_route`, `with_service`, `with_consumer`) as
+/// APISIX sends its stored copy. `#[serde(remote = "Self")]` turns the
+/// derived implementation into an inherent `deserialize`, used here.
+macro_rules! keeps_raw {
+    ($($t:ident),*) => {$(
+        impl<'de> Deserialize<'de> for $t {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let raw = Value::deserialize(d)?;
+                let mut out = $t::deserialize(&raw).map_err(de::Error::custom)?;
+                out.raw = Some(Arc::new(raw));
+                Ok(out)
+            }
+        }
+    )*};
+}
+keeps_raw!(Route, Service, Consumer);
+
 fn id_from_value(v: Value) -> Result<String, String> {
     match v {
         Value::String(s) => Ok(s),
@@ -359,6 +387,28 @@ fn split_host_port(addr: &str) -> Result<(String, u16), String> {
 
 #[cfg(test)]
 mod tests {
+    /// Plugins that hand the resource itself to another service (opa's
+    /// with_route, with_service, with_consumer) send it as it was written,
+    /// whichever way the configuration arrived.
+    #[test]
+    fn routes_services_and_consumers_keep_what_was_written() {
+        let route = serde_json::json!({"id": 1, "uri": "/a", "desc": "d", "upstream": {"nodes": {"u:80": 1}}});
+        let service = serde_json::json!({"id": "s", "name": "n", "labels": {"k": "v"}});
+        let consumer = serde_json::json!({"username": "u", "desc": "x", "plugins": {"key-auth": {"key": "k"}}});
+        let snap = Snapshot::from_json(
+            &serde_json::json!({"routes": [route], "services": [service], "consumers": [consumer]})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(snap.routes[0].raw.as_deref(), Some(&route));
+        assert_eq!(snap.routes[0].id, "1");
+        assert_eq!(snap.services[0].raw.as_deref(), Some(&service));
+        assert_eq!(snap.consumers[0].raw.as_deref(), Some(&consumer));
+        let listed: Vec<Route> =
+            parse_admin_list(&serde_json::json!({"list": [{"value": route}]})).unwrap();
+        assert_eq!(listed[0].raw.as_deref(), Some(&route));
+    }
+
     /// The console validates platform flows with the same examples
     /// (backend/internal/handler/platform_flow_test.go).
     #[test]

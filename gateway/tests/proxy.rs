@@ -238,8 +238,8 @@ fn base_config(upstream: u16) -> Value {
             {"id": "rewrite", "uri": "/old/*", "upstream_id": "u1",
              "plugins": {"proxy-rewrite": {"regex_uri": ["^/old/(.*)", "/new/$1"],
                                            "headers": {"set": {"X-Env": "demo"}}}}},
-            {"id": "unsupported", "uri": "/keycloak", "upstream_id": "u1",
-             "plugins": {"authz-keycloak": {}}}
+            {"id": "unsupported", "uri": "/unsupported", "upstream_id": "u1",
+             "plugins": {"wolf-rbac": {}}}
         ],
         "upstreams": [{"id": "u1", "nodes": {format!("127.0.0.1:{upstream}"): 1}}],
         "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
@@ -264,6 +264,35 @@ fn proxies_to_the_upstream_with_forwarding_headers() {
     );
     assert_eq!(echo["headers"]["x-forwarded-for"], "127.0.0.1");
     assert_eq!(echo["headers"]["x-forwarded-proto"], "http");
+}
+
+/// As APISIX 3.21 (no trusted addresses): X-Forwarded-Proto, -Host and
+/// -Port are set before any plugin runs, replacing what the client sent.
+/// The host keeps the Host header's port; the port is that one, or the
+/// listener's.
+#[test]
+fn forwarding_headers_replace_the_clients() {
+    let gw = start_gateway(base_config(start_echo_upstream()));
+    let listener_port = gw.base.rsplit(':').next().unwrap().to_string();
+    let send = |host: &str| -> Value {
+        client()
+            .get(format!("{}/get", gw.base))
+            .header("host", host)
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "evil.example")
+            .header("x-forwarded-port", "1")
+            .send()
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let echo = send("API.example.com:8443");
+    assert_eq!(echo["headers"]["x-forwarded-proto"], "http");
+    assert_eq!(echo["headers"]["x-forwarded-host"], "API.example.com:8443");
+    assert_eq!(echo["headers"]["x-forwarded-port"], "8443");
+    let echo = send("api.example.com");
+    assert_eq!(echo["headers"]["x-forwarded-host"], "api.example.com");
+    assert_eq!(echo["headers"]["x-forwarded-port"], listener_port.as_str());
 }
 
 #[test]
@@ -340,7 +369,7 @@ fn route_with_unsupported_plugin_fails_closed() {
     let gw = start_gateway(base_config(start_echo_upstream()));
     assert_eq!(
         client()
-            .get(format!("{}/keycloak", gw.base))
+            .get(format!("{}/unsupported", gw.base))
             .send()
             .unwrap()
             .status(),
