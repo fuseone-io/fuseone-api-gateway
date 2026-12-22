@@ -22,44 +22,80 @@ use std::time::{Duration, Instant};
 
 pub const SERVER: &str = "fuseone-gw";
 
-/// Largest request body that can be read before proxying and still be sent
-/// upstream: Pingora replays a body read early from its retry buffer, which
-/// holds 64 KiB.
+/// Size of Pingora's retry buffer, from which it sends upstream a body read
+/// before proxying. A body over it is sent whole only when its length is
+/// declared (see [`read_body`]).
 pub const REPLAY_LIMIT: usize = 64 * 1024;
 
+/// How a body read for the plugins reaches the upstream.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Replay {
+    /// Nothing was read: it is proxied as it arrives.
+    Untouched,
+    /// Pingora's retry buffer holds all of it.
+    Whole,
+    /// The retry buffer holds the last bytes only: Pingora sends them once,
+    /// and the request body filter puts the whole body in their place.
+    Tail,
+    /// Read past the retry buffer with no declared length: cannot be sent.
+    Lost,
+}
+
 /// Reads the request body, up to `limit` bytes, for the plugins that need it.
-async fn read_body(session: &mut Session, limit: usize) -> Result<RequestBody> {
+///
+/// Pingora sends upstream what its retry buffer kept, and only when it kept
+/// everything it was given. With a declared length, the buffer is turned on
+/// for the last `REPLAY_LIMIT` bytes or fewer, so it keeps them and its replay
+/// stands for the whole body (no read exceeds `REPLAY_LIMIT`, so the last
+/// bytes are never read before it is on). Chunked bodies are buffered from
+/// the start, and are lost past `REPLAY_LIMIT`.
+async fn read_body(session: &mut Session, limit: usize) -> Result<(RequestBody, Replay)> {
     let declared = session
         .req_header()
         .headers
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
-    // Keep a copy Pingora sends upstream (see REPLAY_LIMIT).
-    session.enable_retry_buffering();
     let mut data = Vec::new();
     if declared.is_some_and(|d| d > limit as u64) {
-        return Ok(RequestBody {
+        let body = RequestBody {
             data: Bytes::new(),
             complete: false,
             declared,
-        });
+        };
+        return Ok((body, Replay::Untouched));
     }
-    while let Some(chunk) = session.read_request_body().await? {
+    let mut buffering = false;
+    loop {
+        let left = declared.map(|d| d.saturating_sub(data.len() as u64));
+        if !buffering && left.is_none_or(|l| l <= REPLAY_LIMIT as u64) {
+            session.enable_retry_buffering();
+            buffering = true;
+        }
+        let Some(chunk) = session.read_request_body().await? else {
+            break;
+        };
         data.extend_from_slice(&chunk);
         if data.len() > limit {
-            return Ok(RequestBody {
+            let body = RequestBody {
                 data: data.into(),
                 complete: false,
                 declared,
-            });
+            };
+            return Ok((body, Replay::Lost));
         }
     }
-    Ok(RequestBody {
+    let replay = match (data.len() <= REPLAY_LIMIT, declared) {
+        (true, _) => Replay::Whole,
+        (false, Some(_)) => Replay::Tail,
+        (false, None) => Replay::Lost,
+    };
+    let body = RequestBody {
         data: data.into(),
         complete: true,
         declared,
-    })
+    };
+    Ok((body, replay))
 }
 
 const CONSUMER_HEADERS: [&str; 3] = [
@@ -123,6 +159,10 @@ pub struct Ctx {
     gzip: Option<Gzip>,
     /// Copy of the request being put together (proxy-mirror).
     mirror: Option<mirror::Pending>,
+    /// The whole body, read for the plugins, that stands in for the last
+    /// bytes Pingora replays (see [`Replay::Tail`]).
+    replay_whole: Option<Bytes>,
+    body_replay: Replay,
     /// Unix time the request started, for the loggers.
     started_at: f64,
     /// When the upstream was picked, and how long after that it was
@@ -416,6 +456,8 @@ impl ProxyHttp for Gateway {
             body: None,
             gzip: None,
             mirror: None,
+            replay_whole: None,
+            body_replay: Replay::Untouched,
             body_bytes: 0,
             norm_host: String::new(),
         }
@@ -503,7 +545,12 @@ impl ProxyHttp for Gateway {
             &ctx.plugin,
         );
         if let Some(limit) = cfg.body_limit(route, &flows) {
-            ctx.plugin.request_body = Some(read_body(session, limit).await?);
+            let (body, replay) = read_body(session, limit).await?;
+            if replay == Replay::Tail {
+                ctx.replay_whole = Some(body.data.clone());
+            }
+            ctx.body_replay = replay;
+            ctx.plugin.request_body = Some(body);
         }
         let req = session.req_header();
         let info = RequestInfo {
@@ -529,21 +576,15 @@ impl ProxyHttp for Gateway {
             send_reply(session, reply, ctx).await?;
             return Ok(true);
         }
-        if let Some(body) = &ctx.plugin.request_body {
-            let size = ctx
-                .plugin
-                .upstream_body
-                .as_ref()
-                .map_or(body.data.len(), Bytes::len);
-            if !body.complete || body.data.len() > REPLAY_LIMIT || size > REPLAY_LIMIT {
-                // The body was read for the plugins and cannot be sent on whole.
-                warn!(
-                    "route {}: request body over {REPLAY_LIMIT} bytes on a route whose plugins read it",
-                    route.id
-                );
-                send_reply(session, Reply::status_page(413), ctx).await?;
-                return Ok(true);
-            }
+        if ctx.body_replay == Replay::Lost {
+            // read for the plugins, past what can be sent on
+            warn!(
+                "route {}: request body without Content-Length over {REPLAY_LIMIT} bytes, \
+                 or over the plugins' limit, on a route whose plugins read it",
+                route.id
+            );
+            send_reply(session, Reply::status_page(413), ctx).await?;
+            return Ok(true);
         }
         if let Some(url) = ctx.plugin.mirror.take() {
             // the plugins let the request through: it is copied (nginx's
@@ -715,6 +756,10 @@ impl ProxyHttp for Gateway {
         end_of_stream: bool,
         ctx: &mut Ctx,
     ) -> Result<()> {
+        if let Some(whole) = ctx.replay_whole.take() {
+            // Pingora's replay of the last bytes: the body read whole
+            *body = Some(whole);
+        }
         let keep = ctx.plugin.capture_request_body;
         if let (true, Some(chunk)) = (keep > ctx.plugin.captured_request_body.len(), body.as_ref())
         {

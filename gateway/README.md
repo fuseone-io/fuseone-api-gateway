@@ -302,10 +302,12 @@ APISIX Admin API source has none.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-590/590 identical (request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+605/605 identical (request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
-`validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs. Upstream failures answer nginx's
+`validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs,
+up to the plugin's own limit (a body declared larger is not read: the plugin decides, and
+what it lets through is proxied as it arrives). Upstream failures answer nginx's
 error pages (502, 504) and run the response phases, as in APISIX.
 
 ## Deliberate differences from APISIX
@@ -331,9 +333,11 @@ error pages (502, 504) and run the response phases, as in APISIX.
   dict keeps it until it needs the room.
 - response-rewrite decodes gzip bodies for `filters`; other encodings are passed through
   unfiltered (APISIX also decodes Brotli when its library is installed).
-- A request body read for the plugins is sent upstream from Pingora's replay buffer,
-  which holds 64 KiB: on routes whose plugins read the body, larger bodies answer 413
-  (APISIX reads up to `max_req_body_size`, 64 MiB by default).
+- On routes whose plugins read the request body, a body without a declared length
+  (HTTP/1.1 chunked, HTTP/2 without `content-length`) over 64 KiB answers 413: Pingora
+  sends a body read before proxying from its 64 KiB retry buffer. With `Content-Length`,
+  bodies of any size up to the plugins' limit are sent whole (the buffer keeps the last
+  64 KiB, which stand for the whole body); APISIX reads either kind.
 - request-validation sends the validated JSON upstream re-encoded by serde (APISIX:
   by cjson), so key order and number formatting may differ; the values do not. Malformed
   JSON is rejected with serde's message instead of cjson's. When several properties fail,
@@ -377,7 +381,7 @@ error pages (502, 504) and run the response phases, as in APISIX.
   (schema defaults filled in, the service's fields merged, the consumer's plugins with
   their credentials). Policies should read the route's own fields.
 - authz-keycloak: with `password_grant_token_generation_incoming_uri` the route's request
-  bodies are read before the plugins run (bodies over 64 KiB answer 413). The service
+  bodies are read before the plugins run (see the request bodies above). The service
   account token is kept per token endpoint and client, as APISIX's `access-tokens` cache.
   A non-JSON answer's 503 text says `JSON decoding failed: invalid JSON` (APISIX gives
   cjson's message).
@@ -390,8 +394,8 @@ error pages (502, 504) and run the response phases, as in APISIX.
   are refused, as lua-resty-openidc refuses them. Caches (discovery, JWKS,
   introspection) are per gateway process; APISIX's are per nginx worker. The provider
   is called with Rust's HTTP client (no `User-Agent`, an `Accept: */*`).
-- GraphQL plugins and threat-protection: a request body over 64 KiB answers 413 (see
-  the replay buffer above); the Lua plugins read any size. threat-protection reports
+- GraphQL plugins and threat-protection: a request body without a declared length over
+  64 KiB answers 413 (see the request bodies above); the Lua plugins read any. threat-protection reports
   a chunked body over `max_body_size` as one byte over it (the rest is not read);
   when several arguments, headers or JSON members are threats, the one reported may
   differ (Lua walks them in hash order).

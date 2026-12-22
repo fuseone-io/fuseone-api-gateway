@@ -240,9 +240,29 @@ class Http(http.server.BaseHTTPRequestHandler):
 
     do_PUT = do_DELETE = do_PATCH = do_HEAD = callout
 
+    def read_any_body(self):
+        """The request body, sized or chunked."""
+        if "chunked" not in self.headers.get("transfer-encoding", "").lower():
+            return self.rfile.read(int(self.headers.get("content-length", 0)))
+        out = b""
+        while True:
+            size = int(self.rfile.readline().split(b";")[0].strip(), 16)
+            if size == 0:
+                while self.rfile.readline() not in (b"\r\n", b"\n", b""):
+                    pass
+                return out
+            out += self.rfile.read(size)
+            self.rfile.readline()
+
     def do_POST(self):
         if self.path.startswith("/callout/"):
             return self.callout()
+        if self.path.startswith("/conf/b8/"):
+            # large bodies: what arrived, not recorded
+            body = self.read_any_body()
+            return self.answer(200, json.dumps({
+                "length": len(body), "sha256": hashlib.sha256(body).hexdigest(),
+                "framing": "chunked" if self.headers.get("transfer-encoding") else "length"}))
         if self.path == "/v1/traces":
             # opentelemetry's collector: spans decoded into the log
             body = self.rfile.read(int(self.headers.get("content-length", 0)))

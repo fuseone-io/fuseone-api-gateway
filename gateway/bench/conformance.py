@@ -68,8 +68,11 @@ def basic(user_pass: str) -> str:
 
 def http(method, url, headers=None, body=None, timeout=5):
     """Gzip bodies are decoded: the compressed bytes differ between zlib builds."""
-    req = urllib.request.Request(url, method=method, headers=headers or {},
-                                 data=body.encode() if body else None)
+    # a list of byte chunks is sent chunked
+    data = body.encode() if isinstance(body, str) and body else body or None
+    if isinstance(data, list):
+        data = iter(data)
+    req = urllib.request.Request(url, method=method, headers=headers or {}, data=data)
     try:
         r = OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as e:
@@ -268,6 +271,7 @@ def setup(base):
     routes.update(block5_routes())
     routes.update(block6_routes(base))
     routes.update(block7_routes())
+    routes.update(block8_routes())
     routes.update(graphql_routes())
     routes.update(threat_routes())
     routes.update(masking_routes())
@@ -1259,6 +1263,42 @@ def block7_cases():
     ]
 
 
+def block8_routes():
+    """Bodies read by the plugins and sent on, around and far over Pingora's
+    64 KiB replay buffer; the upstream answers their length and digest."""
+    sink = {"type": "roundrobin", "nodes": {"logsink:80": 1}}
+    return {
+        "b8-validate": {"uri": "/conf/b8/validate", "upstream": sink, "plugins": {"request-validation": {
+            "body_schema": {"type": "object", "required": ["item"]}}}},
+        "b8-gql": {"uri": "/conf/b8/gql", "upstream": sink, "plugins": {"graphql-depth-limit": {
+            "max_depth": 3}}},
+        "b8-plain": {"uri": "/conf/b8/plain", "upstream": sink},
+        # bodies over the plugin's own limit are not read
+        "b8-validate-max": {"uri": "/conf/b8/validate-max", "upstream": sink, "plugins": {"request-validation": {
+            "body_schema": {"type": "object"}, "max_req_body_size": 1000}}},
+    }
+
+
+def block8_cases():
+    json_ct = {"Content-Type": "application/json"}
+    item = lambda n: json.dumps({"item": "x" * n})
+    gql = lambda n, q="{ a { b } }": json.dumps({"query": q, "variables": {"pad": "y" * n}})
+    cases = []
+    for n in (65_000, 65_523, 65_524, 65_525, 1 << 20, 3 << 20):  # 65_524: 64 KiB in all
+        cases.append((f"body validate {n}", "POST", "/conf/b8/validate", json_ct, item(n)))
+    for n in (65_000, 70_000, 2 << 20):
+        cases.append((f"body gql {n}", "POST", "/conf/b8/gql", json_ct, gql(n)))
+    cases += [
+        ("body gql deep, large", "POST", "/conf/b8/gql", json_ct, gql(1 << 20, "{ a { b { c { d } } } }")),
+        ("body validate invalid, large", "POST", "/conf/b8/validate", json_ct, json.dumps({"x": "z" * (1 << 20)})),
+        ("body plain 3 MiB", "POST", "/conf/b8/plain", json_ct, item(3 << 20)),
+        ("body over the plugin's limit", "POST", "/conf/b8/validate-max", json_ct, item(5000)),
+        ("body under the plugin's limit", "POST", "/conf/b8/validate-max", json_ct, item(500)),
+        ("body validate chunked, small", "POST", "/conf/b8/validate", json_ct, [item(1000).encode()]),
+    ]
+    return cases
+
+
 def block6_cases():
     basic = lambda s: {"Authorization": "Basic " + base64.b64encode(s.encode()).decode(),
                        "X-Consumer-Username": "spoof", "X-Credential-Identifier": "spoof"}
@@ -1909,7 +1949,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases()
 
 
 
@@ -2107,7 +2147,7 @@ def main():
         a = http(method, args.apisix + path, headers, body)
         g = http(method, args.gw + path, headers, body)
         # bodies of proxied 200s come from the same upstream; compare errors
-        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/b7/",
+        full = path.startswith(("/conf/b3/", "/conf/b4/", "/conf/b5/", "/conf/b6/", "/conf/b7/", "/conf/b8/",
                                 "/conf/w2/"))
         if path.startswith("/conf/b6/kc-login"):
             a, g = tokens_masked(a), tokens_masked(g)
