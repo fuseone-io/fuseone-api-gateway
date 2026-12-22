@@ -1130,9 +1130,58 @@ fn request_validation_checks_and_forwards_the_body() {
     assert_eq!(r.status(), 400);
     assert_eq!(r.text().unwrap(), "property \"item\" is required");
 
-    // a body read for the plugins is replayed from a 64 KiB buffer
-    let big = format!(r#"{{"item": "{}"}}"#, "x".repeat(70 * 1024));
-    assert_eq!(post(big).status(), 413);
+    // bodies over Pingora's 64 KiB replay buffer are sent whole
+    let item = "x".repeat(3 << 20);
+    let r = post(format!(r#"{{"item": "{item}"}}"#));
+    assert_eq!(r.status(), 200);
+    let echoed: Value = r.json().unwrap();
+    let sent: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    assert_eq!(sent, json!({"item": item, "qty": 1}));
+}
+
+#[test]
+fn large_bodies_read_by_the_plugins_reach_the_upstream_whole() {
+    let up = start_echo_upstream();
+    let gw = start_gateway(json!({
+        "routes": [{"id": "gql", "uri": "/graphql",
+                    "upstream": {"nodes": {format!("127.0.0.1:{up}"): 1}},
+                    "plugins": {"graphql-depth-limit": {"max_depth": 3}}}]
+    }));
+    let c = client();
+    let url = format!("{}/graphql", gw.base);
+    // around the buffer's size and far over it, unchanged by the plugin
+    for size in [65_535, 65_536, 65_537, 131_072, 1 << 20, 5 << 20] {
+        let pad = "y".repeat(size);
+        let body = json!({"query": "{ a { b } }", "variables": {"pad": pad}}).to_string();
+        let r = c
+            .post(&url)
+            .header("content-type", "application/json")
+            .body(body.clone())
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200, "{size}");
+        let echoed: Value = r.json().unwrap();
+        assert_eq!(echoed["body"].as_str(), Some(body.as_str()), "{size}");
+    }
+    // still checked: the plugin saw the whole body
+    let deep =
+        json!({"query": "{ a { b { c { d } } } }", "variables": {"pad": "z".repeat(1 << 20)}});
+    let r = c.post(&url).body(deep.to_string()).send().unwrap();
+    assert_eq!(r.status(), 400);
+    // without a declared length, what the replay buffer holds only
+    let chunked = |n: usize| {
+        let body = json!({"query": "{ a }", "variables": {"pad": "w".repeat(n)}}).to_string();
+        let r = c
+            .post(&url)
+            .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+                body.into_bytes(),
+            )))
+            .send()
+            .unwrap();
+        r.status()
+    };
+    assert_eq!(chunked(1000), 200);
+    assert_eq!(chunked(100_000), 413);
 }
 
 #[test]
