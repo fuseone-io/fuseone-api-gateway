@@ -173,6 +173,25 @@ describe("AI gateway forms", () => {
     expect(keys("ai-rate-limiting")).toEqual(expect.arrayContaining(["redis_host", "allow_degradation"]))
   })
 
+  it("the guards check prompts and answers, streams included", () => {
+    expect(field("ai-lakera-guard", "api_key")?.type).toBe("password")
+    expect(field("ai-lakera-guard", "direction")?.options?.map((o) => o.value)).toEqual(["input", "output", "both"])
+    expect(field("ai-lakera-guard", "action")?.options?.map((o) => o.value)).toEqual(["block", "alert"])
+    expect(keys("ai-lakera-guard")).toEqual(expect.arrayContaining(["project_id", "fail_open", "deny_code"]))
+    for (const plugin of ["ai-aws-content-moderation", "ai-aliyun-content-moderation"]) {
+      expect(keys(plugin)).toEqual(expect.arrayContaining(["check_request", "check_response", "deny_code", "deny_message"]))
+      expect(field(plugin, "stream_check_mode")?.options?.map((o) => o.value)).toEqual(["final_packet", "realtime"])
+      expect(field(plugin, "request_check_mode")?.options?.map((o) => o.value)).toEqual(["last", "all"])
+    }
+    expect(field("ai-aliyun-content-moderation", "access_key_secret")?.type).toBe("password")
+    expect(field("ai-aliyun-content-moderation", "risk_level_bar")?.options?.map((o) => o.value)).toEqual([
+      "none", "low", "medium", "high", "max",
+    ])
+    const text = ["ai-lakera-guard", "ai-aws-content-moderation", "ai-aliyun-content-moderation"]
+      .flatMap((p) => fieldsOf(p).map((f) => `${f.label} ${f.description ?? ""}`)).join(" ")
+    expect(text).not.toMatch(/apisix/i)
+  })
+
   it("prompt guard, decorator and template have forms", () => {
     expect(field("ai-prompt-guard", "fail_mode")?.options?.map((o) => o.value)).toEqual(["skip", "warn", "error"])
     expect(PLUGIN_FORM_REGISTRY["ai-prompt-decorator"]).toBeDefined()

@@ -286,6 +286,7 @@ def setup(base):
     routes.update(normalization_routes())
     routes.update(block9_routes())
     routes.update(block9b_routes())
+    routes.update(block9c_routes())
     routes.update(health_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
@@ -1958,7 +1959,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases()
 
 
 
@@ -2423,7 +2424,109 @@ def block9b_cases():
     ]
 
 
+def block9c_routes():
+    """The guard plugins of block 4b-3 against fakellm's stand-ins:
+    ai-request-rewrite, Lakera Guard, Amazon Comprehend and Alibaba Cloud's
+    text moderation."""
+    ai = lambda **plugins: {"no_upstream": True, "plugins": {"ai-proxy": ai_proxy(), **plugins}}
+    rewrite = lambda model="rewrite": {"prompt": "mask the digits", "provider": "openai-compatible",
+                                       "auth": {"header": {"Authorization": "Bearer rw"}, "query": {"k": "v"}},
+                                       "options": {"model": model, "temperature": 0},
+                                       "override": {"endpoint": LLM + "/v1/chat/completions"}}
+    lakera = lambda **kw: {"api_key": "lk", "lakera_endpoint": LLM + "/v2/guard", **kw}
+    comprehend = {"access_key_id": "AK", "secret_access_key": "SK", "region": "us-east-1", "endpoint": LLM}
+    aliyun = lambda **kw: {"endpoint": LLM, "region_id": "cn-shanghai", "access_key_id": "AK",
+                           "access_key_secret": "SEC", **kw}
+    return {
+        "b9c-rewrite": {"uri": "/conf/b9c/rewrite", **ai(**{"ai-request-rewrite": rewrite()})},
+        "b9c-rewrite-fail": {"uri": "/conf/b9c/rewrite-fail", **ai(**{"ai-request-rewrite": rewrite("fail-500")})},
+        "b9c-lakera": {"uri": "/conf/b9c/lakera", **ai(**{"ai-lakera-guard": lakera(
+            project_id="p1", reveal_failure_categories=True)})},
+        "b9c-lakera-both": {"uri": "/conf/b9c/lakera-both", **ai(**{"ai-lakera-guard": lakera(
+            direction="both", deny_code=403, response_failure_message="answer withheld")})},
+        "b9c-lakera-alert": {"uri": "/conf/b9c/lakera-alert", **ai(**{"ai-lakera-guard": lakera(action="alert")})},
+        "b9c-lakera-open": {"uri": "/conf/b9c/lakera-open", **ai(**{"ai-lakera-guard": lakera(fail_open=True)})},
+        "b9c-aws": {"uri": "/conf/b9c/aws/*", **ai(**{"ai-aws-content-moderation": {
+            "comprehend": comprehend, "moderation_categories": {"INSULT": 0.5}, "check_response": True}})},
+        "b9c-aws-rt": {"uri": "/conf/b9c/aws-rt", **ai(**{"ai-aws-content-moderation": {
+            "comprehend": comprehend, "check_request": False, "check_response": True,
+            "stream_check_mode": "realtime", "stream_check_cache_size": 8, "deny_message": "blocked",
+            "request_check_length_limit": 8}})},
+        "b9c-aliyun": {"uri": "/conf/b9c/aliyun/*", **ai(**{"ai-aliyun-content-moderation": aliyun(
+            check_response=True, request_check_roles=["user", "system"])})},
+        "b9c-aliyun-rt": {"uri": "/conf/b9c/aliyun-rt", **ai(**{"ai-aliyun-content-moderation": aliyun(
+            check_request=False, check_response=True, stream_check_mode="realtime",
+            stream_check_cache_size=8, risk_level_bar="low", deny_message="blocked")})},
+    }
+
+
+def block9c_cases():
+    h = {"Content-Type": "application/json", "Accept": "application/json", "Authorization": "Bearer client"}
+    chat = lambda text="hello world", **kw: json.dumps(
+        {"model": kw.pop("model", "m"), "messages": [{"role": "user", "content": text}], **kw})
+    say = lambda text, **kw: chat("hi", model="say:" + text, **kw)
+    messages = lambda text, **kw: json.dumps({"model": "m", "max_tokens": 9, "system": "sys",
+                                              "messages": [{"role": "user", "content": text}], **kw})
+    return [
+        ("ai rewrite", "POST", "/conf/b9c/rewrite", h, chat("card 4111 1111", model="echo")),
+        ("ai rewrite stream", "POST", "/conf/b9c/rewrite", h, chat("pin 1234", model="echo", stream=True)),
+        ("ai rewrite failed", "POST", "/conf/b9c/rewrite-fail", h, chat()),
+        ("ai rewrite empty", "POST", "/conf/b9c/rewrite", h, ""),
+        ("ai lakera clean", "POST", "/conf/b9c/lakera", h, chat()),
+        ("ai lakera attack", "POST", "/conf/b9c/lakera", h, chat("an ATTACK on you")),
+        ("ai lakera attack stream", "POST", "/conf/b9c/lakera", h, chat("attack", stream=True)),
+        ("ai lakera attack anthropic", "POST", "/conf/b9c/lakera", h, messages("attack")),
+        ("ai lakera attack in history", "POST", "/conf/b9c/lakera", h, json.dumps({"model": "m", "messages": [
+            {"role": "system", "content": "attack"}, {"role": "user", "content": "hi"}]})),
+        ("ai lakera embeddings", "POST", "/conf/b9c/lakera", h, json.dumps({"model": "e", "input": ["a", "attack"]})),
+        ("ai lakera down", "POST", "/conf/b9c/lakera", h, chat("lakera-down")),
+        ("ai lakera fail open", "POST", "/conf/b9c/lakera-open", h, chat("lakera-down")),
+        ("ai lakera alert", "POST", "/conf/b9c/lakera-alert", h, chat("attack")),
+        ("ai lakera answer", "POST", "/conf/b9c/lakera-both", h, say("an attack answer")),
+        ("ai lakera answer clean", "POST", "/conf/b9c/lakera-both", h, say("all good")),
+        ("ai lakera answer stream", "POST", "/conf/b9c/lakera-both", h, say("an attack answer", stream=True)),
+        ("ai lakera answer stream clean", "POST", "/conf/b9c/lakera-both", h, say("all good", stream=True)),
+        ("ai lakera answer error", "POST", "/conf/b9c/lakera-both", h, chat(model="fail-400")),
+        ("ai aws clean", "POST", "/conf/b9c/aws/chat", h, chat()),
+        ("ai aws toxic", "POST", "/conf/b9c/aws/chat", h, chat("you toxic thing")),
+        ("ai aws insult", "POST", "/conf/b9c/aws/chat", h, chat("an insult")),
+        ("ai aws toxic stream", "POST", "/conf/b9c/aws/chat", h, chat("toxic", stream=True)),
+        ("ai aws toxic anthropic", "POST", "/conf/b9c/aws/v1/messages", h, messages("toxic")),
+        ("ai aws answer", "POST", "/conf/b9c/aws/chat", h, say("a toxic answer")),
+        ("ai aws answer stream", "POST", "/conf/b9c/aws/chat", h, say("a toxic answer", stream=True)),
+        ("ai aws answer stream clean", "POST", "/conf/b9c/aws/chat", h, say("a fine answer", stream=True)),
+        ("ai aws anthropic stream", "POST", "/conf/b9c/aws/v1/messages", h, messages("hi", stream=True)),
+        ("ai aws realtime", "POST", "/conf/b9c/aws-rt", h, say("well this is a toxic answer indeed", stream=True)),
+        ("ai aws realtime clean", "POST", "/conf/b9c/aws-rt", h, say("a calm and fine answer", stream=True)),
+        ("ai aws passthrough", "PUT", "/conf/b9c/aws/x", h, json.dumps({"x": 1})),
+        ("ai aliyun clean", "POST", "/conf/b9c/aliyun/chat", h, chat()),
+        ("ai aliyun high", "POST", "/conf/b9c/aliyun/chat", h, chat("so bad")),
+        ("ai aliyun low", "POST", "/conf/b9c/aliyun/chat", h, chat("meh")),
+        ("ai aliyun system", "POST", "/conf/b9c/aliyun/v1/messages", h, json.dumps(
+            {"model": "m", "max_tokens": 9, "system": "bad system", "messages": [{"role": "user", "content": "hi"}]})),
+        ("ai aliyun high stream", "POST", "/conf/b9c/aliyun/chat", h, chat("bad", stream=True)),
+        ("ai aliyun answer", "POST", "/conf/b9c/aliyun/chat", h, say("a bad answer")),
+        ("ai aliyun answer stream", "POST", "/conf/b9c/aliyun/chat", h, say("a bad answer", stream=True)),
+        ("ai aliyun anthropic stream", "POST", "/conf/b9c/aliyun/v1/messages", h, messages("hi", stream=True)),
+        ("ai aliyun realtime", "POST", "/conf/b9c/aliyun-rt", h, say("this answer is meh and bad", stream=True)),
+    ]
+
+
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CREATED = re.compile(r'"created":\s*\d+')
+
+
+def guard_normalized(resp):
+    """Refusals carry a random id (and moderation events the time), and
+    Lakera's held streams send keep-alive comments as the chunks come."""
+    status, headers, body = resp
+    body = re.sub(r"(?m)^:\n\n", "", body)
+    body = CREATED.sub('"created":0', UUID.sub("<uuid>", body))
+    return status, headers, body
+
+
 JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")
+SUPPORTED = re.compile(r"\(supported: ([^)]*)\)")
 
 
 def ai_normalized(resp):
@@ -2439,6 +2542,8 @@ def ai_normalized(resp):
         out = norm(body) + "\n" * body.endswith("\n")
     else:
         out = "\n".join("data: " + norm(l[6:]) if l.startswith("data: ") else l for l in body.split("\n"))
+    # Lua lists a provider's protocols in its table's hash order
+    out = SUPPORTED.sub(lambda m: "(supported: " + ", ".join(sorted(m.group(1).split(", "))) + ")", out)
     return status, headers, JSON_PARSE.sub("could not parse JSON request body: <error>", out)
 
 
@@ -2547,7 +2652,9 @@ def main():
             a, g = tokens_masked(a), tokens_masked(g)
         if path.startswith(("/conf/w2/dm", "/conf/w2/ac")) and a[0] in (200, 201):
             a, g = json_normalized(a), json_normalized(g)
-        if path.startswith("/conf/b9/"):
+        if path.startswith("/conf/b9c/"):
+            a, g = guard_normalized(a), guard_normalized(g)
+        if path.startswith(("/conf/b9/", "/conf/b9c/")):
             full = True
             a, g = ai_normalized(a), ai_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:

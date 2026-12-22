@@ -16,6 +16,7 @@
 
 use super::convert::{self, AnthropicStream, Parsed};
 use super::eventstream;
+use super::guard;
 use super::provider::{self, Converter, Instance, InstanceConf, Outgoing};
 use super::sse::{self, Splitter, StreamState};
 use super::{read_request, text_reply, AiCtx, Protocol, Request, Usage, DEFAULT_MAX_BODY};
@@ -216,32 +217,9 @@ fn note_answer(ctx: &mut PluginCtx, protocol: Protocol, body: &[u8]) {
     let raw = v.get("usage").filter(|u| u.is_object());
     a.usage = raw.and_then(|u| Usage::of(protocol, u));
     a.raw_usage = raw.cloned();
-    let texts: Vec<&str> = match protocol {
-        Protocol::OpenaiChat => v
-            .get("choices")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.get("message")?.get("content")?.as_str())
-            .collect(),
-        Protocol::AnthropicMessages => v
-            .get("content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|b| b.get("text")?.as_str())
-            .collect(),
-        Protocol::BedrockConverse => v
-            .pointer("/output/message/content")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|b| b.get("text")?.as_str())
-            .collect(),
-        _ => Vec::new(),
-    };
-    a.response_text = texts.join(" ");
+    let text = super::guard::response_text(protocol, &v);
+    a.text_ready = text.is_some();
+    a.response_text = text.unwrap_or_default();
     a.has_tool_calls = match protocol {
         Protocol::OpenaiChat => v
             .get("choices")
@@ -270,6 +248,10 @@ fn note_stream(ctx: &mut PluginCtx, state: &StreamState) {
     a.raw_usage = state.raw_usage.clone();
     a.has_tool_calls = state.has_tool_calls;
     a.response_text = state.texts.concat();
+    a.done = state.done;
+    a.text_ready = state.usage.is_some() || state.done;
+    a.stream_usage = state.usage.is_some();
+    a.stream_failed = state.failed;
 }
 
 fn transport_failure(e: &reqwest::Error) -> Failure {
@@ -414,6 +396,14 @@ async fn attempt(
             }
         }
         note_answer(ctx, protocol, &body);
+        let mut status = status;
+        if guard::active(ctx) {
+            let f = guard::run(ctx, status, body).await;
+            if let Some(Some(s)) = f.stop {
+                status = s;
+            }
+            body = f.body;
+        }
         return Ok(Streamed {
             status,
             headers,
@@ -439,14 +429,16 @@ async fn attempt(
         deadline: call.max_stream.map(|d| started + d),
         max_bytes: call.max_response_bytes,
         read: 0,
-        first: None,
+        pending: std::collections::VecDeque::new(),
+        sent: false,
         ended: false,
     };
     // the status is not sent before there is something to send
     loop {
         match stream.read_complete(ctx).await {
-            Read::Complete(bytes) => {
-                stream.first = Some(bytes);
+            Read::Complete(parts) => {
+                stream.pending.extend(parts);
+                stream.sent = true;
                 break;
             }
             Read::More => {}
@@ -466,15 +458,23 @@ async fn attempt(
             return Err(f);
         }
     }
+    let body: Box<dyn BodySource> = if guard::active(ctx) {
+        Box::new(guard::Guarded::new(Box::new(stream), status))
+    } else {
+        Box::new(stream)
+    };
     Ok(Streamed {
         status,
         headers,
-        body: Box::new(stream),
+        body,
     })
 }
 
 enum Read {
-    Complete(Bytes),
+    /// Parts to send: the bytes of the complete events of a read, or each
+    /// converted event (an empty part when the read that ends a converted
+    /// stream converts to nothing: the guards hear of it, as in APISIX).
+    Complete(Vec<Bytes>),
     More,
     End,
     Over(Failure),
@@ -530,8 +530,11 @@ struct SseStream {
     deadline: Option<Instant>,
     max_bytes: Option<u64>,
     read: u64,
-    /// The first events, read before the status was sent.
-    first: Option<Bytes>,
+    /// Parts read and not sent yet (the first ones are read before the
+    /// status is sent).
+    pending: std::collections::VecDeque<Bytes>,
+    /// Something was sent.
+    sent: bool,
     ended: bool,
 }
 
@@ -555,38 +558,53 @@ impl SseStream {
                 if self.read == 0 {
                     ai(ctx).ttft_ms = ms(self.started);
                 }
+                let before = self.state.texts.len();
                 self.read += c.len() as u64;
-                let out: Bytes = match &mut self.framing {
+                let out: Vec<Bytes> = match &mut self.framing {
                     Framing::Events(frames) => {
                         for f in frames.push(&c) {
                             self.state.read_frame(&f);
                         }
-                        c
+                        vec![c]
                     }
                     Framing::Sse(splitter) => {
                         let complete = splitter.push(&c);
                         if complete.is_empty() {
                             return Read::More;
                         }
-                        let mut converted = String::new();
+                        let mut converted = Vec::new();
                         for e in sse::parse(&complete) {
                             self.state.read(self.target, &e);
                             if let (Some(conv), Some(parsed)) = (&mut self.conv, openai_event(&e)) {
-                                converted.push_str(&conv.convert(match &parsed {
+                                let events = conv.convert(match &parsed {
                                     Some(v) => Parsed::Data(v),
                                     None => Parsed::Done,
-                                }));
+                                });
+                                // one part per event: the guards see them one by one
+                                converted.extend(
+                                    events
+                                        .split_inclusive("\n\n")
+                                        .map(|e| Bytes::from(e.to_string())),
+                                );
                             }
                         }
                         if self.conv.is_some() {
-                            Bytes::from(converted)
+                            if converted.is_empty() && self.state.done && self.sent {
+                                converted.push(Bytes::new());
+                            }
+                            converted
                         } else {
-                            complete.into()
+                            vec![complete.into()]
                         }
                     }
                 };
                 note_stream(ctx, &self.state);
-                if out.is_empty() {
+                {
+                    let a = ai(ctx);
+                    a.chunk_seq += 1;
+                    a.chunk_texts = self.state.texts[before..].to_vec();
+                }
+                if out.is_empty() || (out.len() == 1 && out[0].is_empty() && !self.sent) {
                     return Read::More;
                 }
                 Read::Complete(out)
@@ -630,24 +648,40 @@ impl SseStream {
 impl BodySource for SseStream {
     fn next<'a>(&'a mut self, ctx: &'a mut PluginCtx) -> PartFuture<'a> {
         Box::pin(async move {
-            if let Some(first) = self.first.take() {
-                return Some(Ok(first));
+            if let Some(part) = self.pending.pop_front() {
+                return Some(Ok(part));
             }
             loop {
                 // limits are checked after each forwarded part: the client
                 // sees the stream end early
-                if self.ended || self.over_limits(None).is_some() {
+                if self.ended {
+                    return None;
+                }
+                if self.over_limits(None).is_some() {
+                    ai(ctx).aborted = true;
                     return None;
                 }
                 match self.read_complete(ctx).await {
-                    Read::Complete(b) => return Some(Ok(b)),
+                    Read::Complete(parts) => {
+                        self.sent = true;
+                        self.pending.extend(parts);
+                        if let Some(part) = self.pending.pop_front() {
+                            return Some(Ok(part));
+                        }
+                    }
                     Read::More => {}
-                    Read::End | Read::Over(_) => {
+                    Read::End => {
                         self.ended = true;
+                        return None;
+                    }
+                    Read::Over(_) => {
+                        self.ended = true;
+                        ai(ctx).aborted = true;
                         return None;
                     }
                     Read::Broken(e) => {
                         self.ended = true;
+                        ai(ctx).aborted = true;
                         log::error!("ai-proxy: stream broken: {e}");
                         return None;
                     }
@@ -1439,6 +1473,60 @@ mod tests {
         let sent = &seen.lock().unwrap()[0];
         assert!(sent
             .ends_with(r#"{"messages":[],"stream":true,"stream_options":{"include_usage":true}}"#));
+    }
+
+    /// Records the parts it is given.
+    struct Spy(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl guard::ResponseGuard for Spy {
+        fn filter<'a>(
+            &'a mut self,
+            _: &'a mut PluginCtx,
+            _: u16,
+            body: &'a [u8],
+        ) -> guard::GuardFuture<'a> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(body).into_owned());
+            Box::pin(async { guard::Verdict::Pass })
+        }
+    }
+
+    #[test]
+    fn converted_streams_reach_the_guards_event_by_event() {
+        let (addr, _) = http_server(|_| {
+            sse(concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n",
+            ))
+        });
+        let p = AiProxy::from_conf(&json!({"provider": "openai-compatible", "auth": {},
+            "override": {"endpoint": format!("http://{addr}/v1/chat/completions")}}))
+        .unwrap();
+        let (req, mut ctx) = post(
+            "/v1/messages",
+            r#"{"model":"m","max_tokens":5,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        );
+        let parts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        block_on(async {
+            let info = req.info();
+            assert_eq!(
+                p.access(&info, &mut ctx, &Consumers::default()),
+                Outcome::Continue
+            );
+            guard::add(&mut ctx, Box::new(Spy(parts.clone())));
+            let origin = ctx.origin.take().unwrap();
+            let mut s = origin.respond(&info, &mut ctx).await.ok().unwrap();
+            while s.body.next(&mut ctx).await.is_some() {}
+        });
+        let parts = parts.lock().unwrap();
+        assert!(parts.len() > 3, "{parts:?}");
+        assert!(
+            parts.iter().all(|p| p.matches("event: ").count() == 1),
+            "{parts:?}"
+        );
     }
 
     #[test]

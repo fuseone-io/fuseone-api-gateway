@@ -30,7 +30,7 @@ fn max_body() -> usize {
 }
 
 /// Replaces the request body for the plugins after and the upstream.
-fn replace_body(ctx: &mut PluginCtx, data: bytes::Bytes) {
+pub(crate) fn replace_body(ctx: &mut PluginCtx, data: bytes::Bytes) {
     ctx.request_body = Some(RequestBody {
         declared: Some(data.len() as u64),
         complete: true,

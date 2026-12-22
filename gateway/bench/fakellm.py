@@ -18,7 +18,16 @@ token endpoint (`/token`, for service account assertions) and Bedrock's
 Converse API (`/model/<id>/converse` and `/converse-stream`, the stream as
 AWS event stream frames), whose requests must be signed (SigV4) with the
 access key AK and the secret key SK.
+
+For the guard plugins: `say:<text>` answers <text> (streamed word by word),
+`rewrite` answers its user message with the digits masked (ai-request-
+rewrite); Lakera Guard (`/v2/guard`, key `lk`: flags "attack", fails on
+"lakera-down"), Amazon Comprehend's DetectToxicContent (`POST /` with
+X-Amz-Target, SigV4: "toxic" is toxic, "insult" an insult) and Alibaba
+Cloud's TextModerationPlus (`POST /` form, HMAC-SHA1 with the secret SEC:
+"bad" is high risk, "meh" low).
 """
+import base64
 import binascii
 import hashlib
 import hmac
@@ -57,6 +66,18 @@ def sigv4_ok(method, path, headers, body):
     for part in (day, region, service, "aws4_request"):
         key = hmac.new(key, part.encode(), hashlib.sha256).digest()
     return hmac.compare_digest(hmac.new(key, to_sign.encode(), hashlib.sha256).hexdigest(), signature)
+
+
+def rfc3986(s):
+    return urllib.parse.quote(s, safe="-_.~")
+
+
+def aliyun_ok(params):
+    """Whether an Alibaba Cloud RPC request is signed with the secret SEC."""
+    pairs = sorted(f"{rfc3986(k)}={rfc3986(v)}" for k, v in params.items() if k != "Signature")
+    to_sign = "POST&%2F&" + rfc3986("&".join(pairs))
+    digest = hmac.new(b"SEC&", to_sign.encode(), hashlib.sha1).digest()
+    return hmac.compare_digest(base64.b64encode(digest).decode(), params.get("Signature", ""))
 
 
 def frame(event_type, payload):
@@ -171,6 +192,12 @@ class Llm(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         if path == "/token":
             return self.token(raw)
+        if path == "/v2/guard":
+            return self.lakera(req)
+        if path == "/" and self.headers.get("x-amz-target"):
+            return self.comprehend(raw, req)
+        if path == "/" and "form-urlencoded" in self.headers.get("content-type", ""):
+            return self.aliyun(raw)
         m = re.match(r"^/model/([^/]+)/(converse|converse-stream)$", path)
         if m:
             return self.bedrock(raw, req, urllib.parse.unquote(m.group(1)), m.group(2))
@@ -210,6 +237,48 @@ class Llm(http.server.BaseHTTPRequestHandler):
             self.send(200 if ok else 500, json.dumps({"ok": ok}))
             return
         self.send(200, json.dumps({"passthrough": True, "echo": self.echo(b"")}))
+
+    def lakera(self, req):
+        if self.headers.get("authorization") != "Bearer lk":
+            return self.send(401, json.dumps({"error": "bad key"}))
+        text = " ".join(str(m.get("content", "")) for m in req.get("messages") or [] if isinstance(m, dict))
+        if "lakera-down" in text:
+            return self.send(500, json.dumps({"error": "down"}))
+        flagged = "attack" in text.lower()
+        return self.send(200, json.dumps({
+            "flagged": flagged,
+            "breakdown": [
+                {"project_id": req.get("project_id"), "detector_type": "prompt_attack",
+                 "detected": flagged, "result": "l1_confident" if flagged else "l5_unlikely"},
+                {"detector_type": "pii/email", "detected": False},
+            ],
+            "metadata": {"request_uuid": "bench-uuid"}}))
+
+    def comprehend(self, raw, req):
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        if headers.get("x-amz-target") != "Comprehend_20171127.DetectToxicContent" \
+                or not sigv4_ok("POST", "/", headers, raw):
+            return self.send(400, json.dumps({"__type": "InvalidSignatureException",
+                                              "message": "bad signature"}),
+                             "application/x-amz-json-1.1")
+        results = []
+        for seg in req.get("TextSegments") or []:
+            text = seg.get("Text", "")
+            results.append({
+                "Toxicity": 0.9 if "toxic" in text else 0.1,
+                "Labels": [{"Name": "INSULT", "Score": 0.8 if "insult" in text else 0.05},
+                           {"Name": "PROFANITY", "Score": 0.01}]})
+        return self.send(200, json.dumps({"ResultList": results}), "application/x-amz-json-1.1")
+
+    def aliyun(self, raw):
+        params = {k: v[0] for k, v in urllib.parse.parse_qs(raw.decode(), keep_blank_values=True).items()}
+        if not aliyun_ok(params) or params.get("Action") != "TextModerationPlus":
+            return self.send(400, json.dumps({"Code": "SignatureDoesNotMatch"}),
+                             extra=[("x-acs-request-id", "bench-req")])
+        content = json.loads(params.get("ServiceParameters", "{}")).get("content", "")
+        level = "high" if "bad" in content else "low" if "meh" in content else "none"
+        return self.send(200, json.dumps({"Code": 200, "RequestId": "bench-req", "Data": {
+            "RiskLevel": level, "Advice": [{"Answer": "bench advice for " + params.get("Service", "")}]}}))
 
     def token(self, raw):
         form = urllib.parse.parse_qs(raw.decode())
@@ -271,6 +340,11 @@ class Llm(http.server.BaseHTTPRequestHandler):
         text = "one two three four five"
         if model == "echo":
             text = json.dumps(echo, sort_keys=True)
+        if isinstance(model, str) and model.startswith("say:"):
+            text = model[4:]
+        if model == "rewrite":
+            users = [m.get("content") for m in req.get("messages") or [] if m.get("role") == "user"]
+            text = re.sub(r"[0-9]", "*", users[-1] if users else "")
         tool_calls = None
         if model == "tools":
             tool_calls = [{"id": "call_1", "type": "function", "function": {
@@ -299,6 +373,8 @@ class Llm(http.server.BaseHTTPRequestHandler):
                     "delta": {"tool_calls": [{"index": 0, "function": {"arguments": part}}]}}]}) + "\n\n")
         else:
             parts = [text] if model == "echo" else ["one ", "two ", "three ", "four ", "five"]
+            if isinstance(model, str) and model.startswith("say:"):
+                parts = [w + " " for w in text.split(" ")[:-1]] + text.split(" ")[-1:]
             for word in parts:
                 self.chunk("data: " + json.dumps({**chunk, "choices": [
                     {"index": 0, "delta": {"content": word}, "finish_reason": None}]}) + "\n\n")

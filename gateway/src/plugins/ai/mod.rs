@@ -12,10 +12,14 @@
 pub mod convert;
 pub mod cost_expr;
 pub mod eventstream;
+pub mod guard;
+pub mod lakera;
+pub mod moderation;
 pub mod prompt;
 pub mod provider;
 pub mod proxy;
 pub mod rate_limiting;
+pub mod rewrite;
 pub mod semantic;
 pub mod sse;
 
@@ -379,6 +383,24 @@ pub struct AiCtx {
     pub response_text: String,
     /// Refused by ai-rate-limiting: nothing to charge.
     pub rate_limited: bool,
+    /// The guards' response filters.
+    pub guards: guard::Guards,
+    /// The answer is complete (`llm_request_done`).
+    pub done: bool,
+    /// `response_text` is set (`llm_response_text` is not nil): for a stream,
+    /// once its usage or its last event came.
+    pub text_ready: bool,
+    /// Counts the reads of a stream, and the texts of the last one
+    /// (`llm_response_chunk_seq`, `llm_response_contents_in_chunk`).
+    pub chunk_seq: u64,
+    pub chunk_texts: Vec<String>,
+    /// The stream reported its usage, or an error.
+    pub stream_usage: bool,
+    pub stream_failed: bool,
+    /// The stream was cut short (a limit, a broken connection).
+    pub aborted: bool,
+    /// `llm_content_risk_level`, set by the moderation plugins.
+    pub risk_level: Option<String>,
 }
 
 /// The `llm_*` (and `request_type`, `request_llm_model`) variables.
@@ -405,7 +427,7 @@ pub fn var(name: &str, ctx: &PluginCtx) -> Option<String> {
         "llm_tool_count" => n(ai.map_or(0, |a| a.tool_count as u64)),
         "llm_has_tool_calls" => Some(ai.is_some_and(|a| a.has_tool_calls).to_string()),
         "llm_end_user_id" => Some(ai.map(|a| a.end_user_id.clone()).unwrap_or_default()),
-        "llm_content_risk_level" => Some(String::new()),
+        "llm_content_risk_level" => Some(ai.and_then(|a| a.risk_level.clone()).unwrap_or_default()),
         _ => None,
     }
 }

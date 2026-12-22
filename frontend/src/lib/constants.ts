@@ -138,7 +138,9 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "ai-request-rewrite", label: "AI Request Rewrite", description: "Transform requests using LLM-powered prompts", category: "ai", phase: "request", icon: "Sparkles" },
   { name: "ai-rate-limiting", label: "AI Rate Limit", description: "Token-based rate limiting for LLM requests", category: "ai", phase: "request", icon: "Gauge" },
   { name: "ai-rag", label: "AI RAG", description: "Retrieval-Augmented Generation with vector search", category: "ai", phase: "request", icon: "BookOpen" },
-  { name: "ai-aws-content-moderation", label: "Content Moderation", description: "Moderate LLM content via AWS Comprehend", category: "ai", phase: "request", icon: "Eye" },
+  { name: "ai-aws-content-moderation", label: "Content Moderation", description: "Moderate prompts and answers via AWS Comprehend", category: "ai", phase: "request", icon: "Eye" },
+  { name: "ai-aliyun-content-moderation", label: "Aliyun Moderation", description: "Moderate prompts and answers via Aliyun text moderation", category: "ai", phase: "request", icon: "Eye" },
+  { name: "ai-lakera-guard", label: "Lakera Guard", description: "Catch prompt injection and leaks with Lakera Guard", category: "ai", phase: "request", icon: "ShieldCheck" },
 
   // GraphQL (request phase)
   { name: "degraphql", label: "REST-to-GraphQL", description: "Convert REST API endpoints into GraphQL queries", category: "graphql", phase: "request", icon: "ArrowLeftRight" },

@@ -2136,6 +2136,52 @@ const AI_RAG: PluginFormDef = {
   ],
 }
 
+const GUARD_CHECKS = (defaults: { roles: string; mode: "last" | "all"; requestLimit: number; responseLimit: number }): PluginFieldGroup[] => [
+  {
+    title: "What to Check",
+    fields: [
+      { key: "check_request", label: "Check Prompts", type: "boolean", defaultValue: true, description: "Check the client's messages before the model sees them" },
+      { key: "check_response", label: "Check Answers", type: "boolean", defaultValue: false, description: "Check the model's answer before the client gets it" },
+      { key: "request_check_mode", label: "Messages to Check", type: "enum", defaultValue: defaults.mode, options: [
+        { value: "last", label: "The last message only" },
+        { value: "all", label: "The whole conversation" },
+      ]},
+      { key: "request_check_length_limit", label: "Prompt Text per Call", type: "integer", defaultValue: defaults.requestLimit, min: 1, description: "Longer prompts are checked in several pieces" },
+      { key: "response_check_length_limit", label: "Answer Text per Call", type: "integer", defaultValue: defaults.responseLimit, min: 1 },
+    ],
+  },
+  {
+    title: "Streamed Answers",
+    description: `Messages checked by default: ${defaults.roles}. Set request_check_roles in the JSON tab to change them.`,
+    collapsible: true,
+    defaultOpen: false,
+    fields: [
+      { key: "stream_check_mode", label: "Stream Check", type: "enum", defaultValue: "final_packet", options: [
+        { value: "final_packet", label: "At the end (marks the risk in the last event)" },
+        { value: "realtime", label: "While it streams (cuts it on a finding)" },
+      ]},
+      { key: "stream_check_cache_size", label: "Batch Size", type: "integer", defaultValue: 128, min: 1, suffix: "chars", visibleWhen: { field: "stream_check_mode", value: "realtime" } },
+      { key: "stream_check_interval", label: "Batch Interval", type: "number", defaultValue: 3, min: 0.1, step: 0.1, suffix: "s", visibleWhen: { field: "stream_check_mode", value: "realtime" } },
+    ],
+  },
+  {
+    title: "Refusal and Failures",
+    collapsible: true,
+    defaultOpen: false,
+    fields: [
+      { key: "deny_code", label: "Refusal Status", type: "integer", defaultValue: 200, min: 200, max: 599, description: "200 keeps chat clients working: the refusal arrives as the model's answer" },
+      { key: "deny_message", label: "Refusal Message", type: "string" },
+      { key: "fail_mode", label: "Unsupported Requests", type: "enum", defaultValue: "skip", options: [
+        { value: "skip", label: "Let them through" },
+        { value: "warn", label: "Let them through and log" },
+        { value: "error", label: "Refuse them" },
+      ]},
+      { key: "timeout", label: "Timeout", type: "integer", defaultValue: 10000, min: 1, suffix: "ms" },
+      { key: "ssl_verify", label: "Verify TLS", type: "boolean", defaultValue: true },
+    ],
+  },
+]
+
 const AI_AWS_CONTENT_MODERATION: PluginFormDef = {
   pluginName: "ai-aws-content-moderation",
   groups: [
@@ -2166,6 +2212,74 @@ const AI_AWS_CONTENT_MODERATION: PluginFormDef = {
         { key: "moderation_categories.HARASSMENT_OR_ABUSE", label: "Harassment / Abuse", type: "number", min: 0, max: 1, step: 0.05 },
         { key: "moderation_categories.SEXUAL", label: "Sexual Content", type: "number", min: 0, max: 1, step: 0.05 },
         { key: "moderation_categories.VIOLENCE_OR_THREAT", label: "Violence / Threat", type: "number", min: 0, max: 1, step: 0.05 },
+      ],
+    },
+    ...GUARD_CHECKS({ roles: "user, tool, system and assistant", mode: "all", requestLimit: 1000, responseLimit: 1000 }),
+  ],
+}
+
+const AI_ALIYUN_CONTENT_MODERATION: PluginFormDef = {
+  pluginName: "ai-aliyun-content-moderation",
+  groups: [
+    {
+      title: "Aliyun Text Moderation",
+      fields: [
+        { key: "endpoint", label: "Endpoint", type: "string", required: true, placeholder: "https://green-cip.cn-shanghai.aliyuncs.com" },
+        { key: "region_id", label: "Region", type: "string", required: true, placeholder: "cn-shanghai" },
+        { key: "access_key_id", label: "Access Key ID", type: "password", required: true },
+        { key: "access_key_secret", label: "Access Key Secret", type: "password", required: true },
+        { key: "risk_level_bar", label: "Refuse From", type: "enum", defaultValue: "high", options: [
+          { value: "none", label: "none" },
+          { value: "low", label: "low" },
+          { value: "medium", label: "medium" },
+          { value: "high", label: "high" },
+          { value: "max", label: "max" },
+        ], description: "The lowest risk level that is refused" },
+        { key: "request_check_service", label: "Prompt Service", type: "string", defaultValue: "llm_query_moderation" },
+        { key: "response_check_service", label: "Answer Service", type: "string", defaultValue: "llm_response_moderation" },
+      ],
+    },
+    ...GUARD_CHECKS({ roles: "user", mode: "last", requestLimit: 2000, responseLimit: 5000 }),
+  ],
+}
+
+const AI_LAKERA_GUARD: PluginFormDef = {
+  pluginName: "ai-lakera-guard",
+  groups: [
+    {
+      title: "Lakera Guard",
+      fields: [
+        { key: "api_key", label: "API Key", type: "password", required: true },
+        { key: "project_id", label: "Project ID", type: "string", description: "Applies the project's policy instead of the default one" },
+        { key: "lakera_endpoint", label: "Endpoint", type: "string", defaultValue: "https://api.lakera.ai/v2/guard", description: "For a self-hosted Lakera Guard" },
+        { key: "direction", label: "Scan", type: "enum", defaultValue: "input", options: [
+          { value: "input", label: "Prompts" },
+          { value: "output", label: "Answers" },
+          { value: "both", label: "Prompts and answers" },
+        ]},
+        { key: "action", label: "On a Finding", type: "enum", defaultValue: "block", options: [
+          { value: "block", label: "Refuse" },
+          { value: "alert", label: "Let it through and log" },
+        ]},
+      ],
+    },
+    {
+      title: "Refusal and Failures",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "deny_code", label: "Refusal Status", type: "integer", defaultValue: 200, min: 200, max: 599, description: "200 keeps chat clients working: the refusal arrives as the model's answer" },
+        { key: "request_failure_message", label: "Prompt Refusal", type: "string", defaultValue: "Request blocked by Lakera Guard" },
+        { key: "response_failure_message", label: "Answer Refusal", type: "string", defaultValue: "Response blocked by Lakera Guard" },
+        { key: "reveal_failure_categories", label: "Name the Findings", type: "boolean", defaultValue: false, description: "Add the detector types to the refusal" },
+        { key: "fail_open", label: "Allow When Unreachable", type: "boolean", defaultValue: false, description: "Let requests through when Lakera Guard fails" },
+        { key: "fail_mode", label: "Unsupported Requests", type: "enum", defaultValue: "skip", options: [
+          { value: "skip", label: "Let them through" },
+          { value: "warn", label: "Let them through and log" },
+          { value: "error", label: "Refuse them" },
+        ]},
+        { key: "timeout", label: "Timeout", type: "integer", defaultValue: 5000, min: 1, suffix: "ms" },
+        { key: "ssl_verify", label: "Verify TLS", type: "boolean", defaultValue: true },
       ],
     },
   ],
@@ -2374,6 +2488,8 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "ai-rate-limiting": AI_RATE_LIMITING,
   "ai-rag": AI_RAG,
   "ai-aws-content-moderation": AI_AWS_CONTENT_MODERATION,
+  "ai-aliyun-content-moderation": AI_ALIYUN_CONTENT_MODERATION,
+  "ai-lakera-guard": AI_LAKERA_GUARD,
   // FuseOne Custom Plugins
   "http-callout": HTTP_CALLOUT,
   "data-masking": DATA_MASKING,

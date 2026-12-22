@@ -3176,7 +3176,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "ai-aws-content-moderation": {
     overview:
-      "Content Moderation uses AWS Comprehend to analyze LLM prompts and responses for harmful content. It detects profanity, hate speech, insults, harassment, sexual content, and violence using ML-based classification. You can set per-category confidence thresholds and block requests that exceed them.",
+      "Content Moderation sends prompts, answers or both to Amazon Comprehend's toxicity detection. Comprehend scores the text for profanity, hate speech, insults, harassment, sexual content and violence; a score above the overall threshold or a category's own threshold refuses the request. Refusals come back in the client's protocol (by default with status 200, as the model's answer), so chat clients show them like any other reply. Streamed answers are checked at their end (the risk is marked in the last event) or while they stream, in batches, cutting the stream on a finding.",
     useCases: [
       "Filter user prompts for harmful content before they reach the LLM",
       "Ensure LLM responses don't contain inappropriate content before returning to users",
@@ -3184,47 +3184,122 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
       "Protect your brand by preventing the AI from generating offensive outputs",
     ],
     bestPractices: [
-      "Start with a moderate default threshold (0.7) and adjust per category based on your requirements",
+      "Start with a moderate overall threshold (0.7) and adjust per category based on your requirements",
       "Set lower thresholds for HATE_SPEECH and VIOLENCE_OR_THREAT (0.5) to catch borderline content",
       "Set higher thresholds for PROFANITY (0.8) to avoid false positives on casual language",
       "Test with real examples from your domain to calibrate thresholds appropriately",
       "Use in combination with ai-prompt-guard for layered defense (regex + ML)",
     ],
     cautions: [
-      "AWS Comprehend calls add latency (100-300ms) and cost to every request",
+      "Each check is a Comprehend call: it adds latency (100-300ms) and cost",
       "Moderation is not perfect — some harmful content may pass, and some benign content may be flagged",
-      "Requires valid AWS credentials with access to the Comprehend API",
-      "Content moderation works best in English — accuracy may vary for other languages",
+      "Requires AWS credentials allowed to call comprehend:DetectToxicContent",
+      "Comprehend's toxicity detection reads English text only",
+      "Answers are checked only when check_response is on; realtime stream checks send partial answers before the client has them all",
     ],
     examples: [
       {
         title: "Standard Content Filter",
-        description: "Moderate with balanced thresholds across all categories",
+        description: "Check prompts with one threshold for every category",
         config: {
-          access_key: "AKIA...",
-          secret_key: "...",
-          region: "us-east-1",
-          default_threshold: 0.7,
+          comprehend: { access_key_id: "AKIA...", secret_access_key: "...", region: "us-east-1" },
+          moderation_threshold: 0.7,
         },
       },
       {
-        title: "Strict Moderation",
-        description: "Low thresholds for a child-safe application",
+        title: "Strict Moderation, Answers Included",
+        description: "Low thresholds for a child-safe application, streamed answers checked as they arrive",
         config: {
-          access_key: "AKIA...",
-          secret_key: "...",
-          region: "us-east-1",
-          default_threshold: 0.5,
-          categories: {
+          comprehend: { access_key_id: "AKIA...", secret_access_key: "...", region: "us-east-1" },
+          moderation_threshold: 0.5,
+          moderation_categories: {
             PROFANITY: 0.4,
             HATE_SPEECH: 0.3,
             SEXUAL: 0.3,
             VIOLENCE_OR_THREAT: 0.3,
           },
+          check_response: true,
+          stream_check_mode: "realtime",
         },
       },
     ],
-    relatedPlugins: ["ai-prompt-guard", "ai-proxy"],
+    relatedPlugins: ["ai-prompt-guard", "ai-lakera-guard", "ai-proxy"],
+  },
+
+  "ai-aliyun-content-moderation": {
+    overview:
+      "Aliyun Moderation sends prompts, answers or both to Alibaba Cloud's text moderation for large models (TextModerationPlus). The service returns a risk level, and anything at or above the configured level is refused, with the service's suggested answer or your own message. It reads Chinese and English, which makes it the choice for models serving Chinese-speaking users.",
+    useCases: [
+      "Meet content rules for models served in mainland China",
+      "Check Chinese and English prompts and answers with one service",
+      "Answer refused prompts with the moderation service's suggested reply",
+    ],
+    bestPractices: [
+      "Start with risk_level_bar high and lower it once you have seen what is flagged",
+      "Use the region closest to the gateway: each check is a call to it",
+      "Leave deny_code at 200 so chat clients show the refusal as an answer",
+    ],
+    cautions: [
+      "Requires an Alibaba Cloud AccessKey allowed to call the text moderation service",
+      "Only the last user message is checked by default (request_check_mode: last)",
+      "Realtime stream checks send partial answers before the client has them all",
+    ],
+    examples: [
+      {
+        title: "Prompts and Answers",
+        description: "Refuse medium risk and above, in both directions",
+        config: {
+          endpoint: "https://green-cip.cn-shanghai.aliyuncs.com",
+          region_id: "cn-shanghai",
+          access_key_id: "LTAI...",
+          access_key_secret: "...",
+          risk_level_bar: "medium",
+          check_response: true,
+        },
+      },
+    ],
+    relatedPlugins: ["ai-aws-content-moderation", "ai-lakera-guard", "ai-proxy"],
+  },
+
+  "ai-lakera-guard": {
+    overview:
+      "Lakera Guard catches prompt injection, jailbreaks, leaked personal data, unwanted links and policy violations. The gateway sends the conversation to Lakera's screening API before the model sees it, and the answer too when direction is output or both. A flagged request is refused in the client's protocol, or only logged in alert mode. Streamed answers are held and scanned whole at their end, so a flagged answer never reaches the client.",
+    useCases: [
+      "Stop prompt injection and jailbreak attempts before they reach the model",
+      "Keep personal data out of prompts sent to third-party models",
+      "Catch a model's answer that leaks its system prompt or private data",
+      "Watch what would be flagged (alert mode) before enforcing it",
+    ],
+    bestPractices: [
+      "Start with action alert to see what is flagged, then switch to block",
+      "Create a Lakera project and set project_id to apply its policy",
+      "Decide fail_open on purpose: off refuses requests while Lakera is unreachable",
+    ],
+    cautions: [
+      "Each scan is a call to Lakera: it adds latency to every request",
+      "Scanning answers holds streamed answers until they end: the client sees no tokens until then",
+      "Prompts and answers are sent to Lakera, or to your self-hosted Lakera Guard",
+    ],
+    examples: [
+      {
+        title: "Block Prompt Attacks",
+        description: "Scan prompts with a project's policy",
+        config: {
+          api_key: "lak-...",
+          project_id: "project-...",
+        },
+      },
+      {
+        title: "Scan Both Ways, Log Only",
+        description: "Watch prompts and answers without refusing them",
+        config: {
+          api_key: "lak-...",
+          direction: "both",
+          action: "alert",
+        },
+      },
+    ],
+    relatedPlugins: ["ai-prompt-guard", "ai-aws-content-moderation", "ai-proxy"],
   },
 
   // ─── GraphQL ────────────────────────────────────────────────
