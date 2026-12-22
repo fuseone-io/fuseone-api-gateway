@@ -3015,3 +3015,163 @@ fn stream_ports_terminate_or_pass_tls_through_by_server_name() {
     assert_eq!(tls_line(&mut s, "x"), "mixed:x");
     drop(gw);
 }
+
+/// A UDP upstream: answers each datagram with "<tag>:<sender port>:<data>",
+/// twice when the data starts with "2x".
+fn start_udp_echo(tag: &'static str) -> u16 {
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sock.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        while let Ok((n, from)) = sock.recv_from(&mut buf) {
+            let data = String::from_utf8_lossy(&buf[..n]).to_string();
+            let out = format!("{tag}:{}:{data}", from.port());
+            for _ in 0..if data.starts_with("2x") { 2 } else { 1 } {
+                let _ = sock.send_to(out.as_bytes(), from);
+            }
+        }
+    });
+    port
+}
+
+/// A UDP client of the gateway's stream port at `ip`.
+struct UdpConn(std::net::UdpSocket);
+
+impl UdpConn {
+    fn open(ip: &str, port: u16) -> Self {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.connect((ip, port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(700)))
+            .unwrap();
+        UdpConn(s)
+    }
+
+    /// Sends a datagram and reads the answer: `Err("silent")` when none
+    /// comes, `Err("refused")` when the port is closed.
+    fn call(&self, msg: &str) -> Result<String, String> {
+        self.0.send(msg.as_bytes()).map_err(|e| e.to_string())?;
+        self.recv()
+    }
+
+    fn recv(&self) -> Result<String, String> {
+        let mut buf = [0u8; 65536];
+        match self.0.recv(&mut buf) {
+            Ok(n) => Ok(String::from_utf8_lossy(&buf[..n]).to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Err("refused".into()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                Err("silent".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+/// The answer's tag and data, without the port the upstream saw.
+fn udp_body(answer: &str) -> String {
+    let mut parts = answer.splitn(3, ':');
+    let tag = parts.next().unwrap_or_default();
+    let _port = parts.next();
+    format!("{tag}:{}", parts.next().unwrap_or_default())
+}
+
+/// The port the upstream saw the datagram come from.
+fn udp_source(answer: &str) -> String {
+    answer.split(':').nth(1).unwrap_or_default().to_string()
+}
+
+#[test]
+fn stream_udp_ports_proxy_datagrams_by_client_session() {
+    let (a, b) = (start_udp_echo("a"), start_udp_echo("b"));
+    let (p1, p2, p3, p4, fixed) = (
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+    );
+    let up = |p: u16| json!({"scheme": "udp", "nodes": {format!("127.0.0.1:{p}"): 1}});
+    let mut config = json!({
+        "stream_routes": [
+            // the gateway listens on any address: replies come from the one
+            // the client sent to, and server_addr sees it
+            {"id": "u2", "server_port": p1, "server_addr": "127.0.0.2", "upstream": up(b)},
+            {"id": "u1", "server_port": p1, "upstream": up(a)},
+            {"id": "deny", "server_port": p2, "upstream": up(a),
+             "plugins": {"ip-restriction": {"blacklist": ["127.0.0.0/8"]}}},
+            {"id": "tls", "server_port": p3,
+             "upstream": {"scheme": "tls", "nodes": {format!("127.0.0.1:{a}"): 1}}},
+            {"id": "idle", "server_port": p4,
+             "upstream": {"nodes": {format!("127.0.0.1:{a}"): 1},
+                          "timeout": {"connect": 1, "send": 1, "read": 1}}},
+            {"id": "any", "upstream": up(b)}
+        ]
+    });
+    let gw = start_gateway_with(
+        config.clone(),
+        &[
+            "--stream-udp-ports",
+            &format!("{p1},{p2},{p3},{p4}"),
+            "--stream-udp-listen",
+            &format!("127.0.0.1:{fixed}"),
+        ],
+    );
+    let c = UdpConn::open("127.0.0.1", p1);
+    eventually("port of u1 opens", || {
+        c.call("hi").map(|r| udp_body(&r)).as_deref() == Ok("a:hi")
+    });
+    // a client's datagrams are one session: one upstream socket
+    let first = c.call("one").unwrap();
+    let second = c.call("two").unwrap();
+    assert_eq!(udp_body(&second), "a:two");
+    assert_eq!(udp_source(&first), udp_source(&second));
+    // another client, another session
+    let other = UdpConn::open("127.0.0.1", p1).call("x").unwrap();
+    assert_ne!(udp_source(&other), udp_source(&first));
+    // an upstream may answer one datagram many times
+    assert_eq!(udp_body(&c.call("2x").unwrap()), "a:2x");
+    assert_eq!(udp_body(&c.recv().unwrap()), "a:2x");
+    // sent to 127.0.0.2: routed by it, answered from it
+    let to2 = UdpConn::open("127.0.0.2", p1);
+    assert_eq!(udp_body(&to2.call("y").unwrap()), "b:y");
+
+    assert_eq!(
+        UdpConn::open("127.0.0.1", p2).call("x"),
+        Err("silent".into())
+    );
+    assert_eq!(
+        UdpConn::open("127.0.0.1", p3).call("x"),
+        Err("silent".into()),
+        "no TLS over UDP"
+    );
+    // a route that names no port takes the fixed listener's datagrams
+    assert_eq!(
+        udp_body(&UdpConn::open("127.0.0.1", fixed).call("f").unwrap()),
+        "b:f"
+    );
+
+    // the session ends after the upstream's timeout without traffic
+    let i = UdpConn::open("127.0.0.1", p4);
+    let before = i.call("1").unwrap();
+    assert_eq!(udp_source(&i.call("2").unwrap()), udp_source(&before));
+    thread::sleep(Duration::from_millis(1500));
+    assert_ne!(udp_source(&i.call("3").unwrap()), udp_source(&before));
+
+    // u1 and u2 go: p1 closes
+    config["stream_routes"] = json!([config["stream_routes"][2].clone()]);
+    write_config(&gw.config, &config);
+    eventually("p1 closes", || c.call("z") == Err("refused".into()));
+
+    // sessions are counted when they end
+    eventually("sessions counted", || {
+        let text = client().get(&gw.metrics).send().unwrap().text().unwrap();
+        text.contains(r#"fuseone_gw_stream_connections_total{result="refused",route="deny"} 1"#)
+            && text.contains(r#"fuseone_gw_stream_connections_total{result="error",route="tls"} 1"#)
+            && text
+                .contains(r#"fuseone_gw_stream_connections_total{result="proxied",route="idle"} "#)
+    });
+}

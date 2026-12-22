@@ -200,6 +200,16 @@ struct Args {
     /// (`tls_passthrough`).
     #[arg(long, env = "FUSEONE_GW_STREAM_PASSTHROUGH_PORTS")]
     stream_passthrough_ports: Option<String>,
+
+    /// Ports stream routes may open for UDP, as `--stream-ports` for TCP. A
+    /// port may be in both.
+    #[arg(long, env = "FUSEONE_GW_STREAM_UDP_PORTS")]
+    stream_udp_ports: Option<String>,
+
+    /// UDP stream listeners always open (`0.0.0.0:5353,...`). They also take
+    /// stream routes that name no port.
+    #[arg(long, env = "FUSEONE_GW_STREAM_UDP_LISTEN", value_delimiter = ',')]
+    stream_udp_listen: Vec<String>,
 }
 
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
@@ -267,7 +277,9 @@ fn main() {
         ports: stream_ports.clone(),
         tls: stream_tls("--stream-tls-ports", &args.stream_tls_ports),
         passthrough: stream_tls("--stream-passthrough-ports", &args.stream_passthrough_ports),
+        udp: stream_tls("--stream-udp-ports", &args.stream_udp_ports),
     };
+    let stream_udp_ports = stream_modes.udp.clone();
     let terminates = !stream_modes.tls.is_empty();
     fuseone_gw::stream::set_modes(stream_modes);
     // Bound before anything else, so that a taken port stops the start.
@@ -277,6 +289,14 @@ fn main() {
         .map(|a| {
             std::net::TcpListener::bind(a.as_str())
                 .unwrap_or_else(|e| fail(&format!("--stream-listen {a}: {e}")))
+        })
+        .collect();
+    let stream_udp: Vec<std::net::UdpSocket> = args
+        .stream_udp_listen
+        .iter()
+        .map(|a| {
+            std::net::UdpSocket::bind(a.as_str())
+                .unwrap_or_else(|e| fail(&format!("--stream-udp-listen {a}: {e}")))
         })
         .collect();
     if let Some(conf) = &args.proxy_cache {
@@ -361,7 +381,11 @@ fn main() {
     }
     server.add_service(proxy);
 
-    if !stream_ports.is_empty() || !stream_listeners.is_empty() {
+    if !stream_ports.is_empty()
+        || !stream_listeners.is_empty()
+        || !stream_udp_ports.is_empty()
+        || !stream_udp.is_empty()
+    {
         let mut stream = pingora::services::background::background_service(
             "stream",
             fuseone_gw::stream::Listeners {
@@ -369,7 +393,9 @@ fn main() {
                 dns,
                 bind: args.stream_bind,
                 ports: stream_ports,
+                udp_ports: stream_udp_ports,
                 fixed: std::sync::Mutex::new(stream_listeners),
+                fixed_udp: std::sync::Mutex::new(stream_udp),
                 fallback_sni: args.tls_fallback_sni.as_deref().map(normalize_sni),
                 acceptor: terminates.then(|| {
                     let fallback = args.tls_fallback_sni.as_deref().map(normalize_sni);

@@ -2542,7 +2542,7 @@
     "serverAddress": "Server Address",
     "serverAddressHint": "The gateway address that accepted the connection",
     "serverPort": "Server Port",
-    "serverPortHint": "The gateway port the connection arrives on. The API Gateway listens on it while a route uses it, if it is within the data plane's --stream-ports",
+    "serverPortHint": "The gateway port the connection arrives on. The API Gateway listens on it while a route uses it, if it is within the data plane's --stream-ports (TCP) or --stream-udp-ports (UDP)",
     "sniLabel": "SNI (TLS Server Name)",
     "sniHint": "Match by TLS Server Name Indication. Requires TLS-enabled stream listener.",
     "upstream": "Upstream",
@@ -2579,7 +2579,7 @@
     "detailDescription": "Edit TCP/UDP stream proxy route",
     "notFound": "Stream route not found",
     "backToList": "Back to Stream Proxy",
-    "portClosedOn": "Port {port} is outside the --stream-ports of {names}: they will not listen on it"
+    "portClosedOn": "Port {port} is outside the --stream-ports and --stream-udp-ports of {names}: they will not listen on it"
   },
   "platformFlows": {
     "title": "Platform Flows",
@@ -2658,7 +2658,7 @@
       "expired": "Certificate expired"
     },
     "streamPorts": "stream {ports}",
-    "streamPortsHint": "Ports this data plane opens for stream routes (--stream-ports)"
+    "streamPortsHint": "Ports this data plane opens for stream routes, TCP or UDP (--stream-ports, --stream-udp-ports)"
   },
   "protos": {
     "title": "gRPC Protos",

@@ -7,7 +7,7 @@ import { dataPlanesClosedTo } from "@/lib/data-planes"
 import { useDataPlaneStore } from "@/stores/data-plane-store"
 
 /** Warns when the data planes in service will not open a stream route's
- * port: it is outside their --stream-ports. */
+ * port: it is outside their --stream-ports and --stream-udp-ports. */
 export function StreamPortWarning({ port }: { port: string }) {
   const t = useTranslations("streamRoutes")
   const dataPlanes = useDataPlaneStore((s) => s.dataPlanes)
