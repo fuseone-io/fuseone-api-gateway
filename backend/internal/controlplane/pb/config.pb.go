@@ -34,8 +34,12 @@ type WatchRequest struct {
 	// The revision the data plane already serves (from its cache), 0 if none.
 	KnownRevision uint64 `protobuf:"varint,1,opt,name=known_revision,json=knownRevision,proto3" json:"known_revision,omitempty"`
 	// fuseone-gw version and host, shown in the console.
-	Version       string `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
-	Hostname      string `protobuf:"bytes,3,opt,name=hostname,proto3" json:"hostname,omitempty"`
+	Version  string `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	Hostname string `protobuf:"bytes,3,opt,name=hostname,proto3" json:"hostname,omitempty"`
+	// The ports the data plane may open for stream routes (its
+	// --stream-ports, e.g. "9100-9199,5432"; empty: none). The console warns
+	// of stream routes on other ports.
+	StreamPorts   string `protobuf:"bytes,4,opt,name=stream_ports,json=streamPorts,proto3" json:"stream_ports,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -87,6 +91,13 @@ func (x *WatchRequest) GetVersion() string {
 func (x *WatchRequest) GetHostname() string {
 	if x != nil {
 		return x.Hostname
+	}
+	return ""
+}
+
+func (x *WatchRequest) GetStreamPorts() string {
+	if x != nil {
+		return x.StreamPorts
 	}
 	return ""
 }
@@ -160,11 +171,12 @@ var File_fuseone_controlplane_v1_config_proto protoreflect.FileDescriptor
 
 const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\n" +
-	"$fuseone/controlplane/v1/config.proto\x12\x17fuseone.controlplane.v1\"k\n" +
+	"$fuseone/controlplane/v1/config.proto\x12\x17fuseone.controlplane.v1\"\x8e\x01\n" +
 	"\fWatchRequest\x12%\n" +
 	"\x0eknown_revision\x18\x01 \x01(\x04R\rknownRevision\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
-	"\bhostname\x18\x03 \x01(\tR\bhostname\"f\n" +
+	"\bhostname\x18\x03 \x01(\tR\bhostname\x12!\n" +
+	"\fstream_ports\x18\x04 \x01(\tR\vstreamPorts\"f\n" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +

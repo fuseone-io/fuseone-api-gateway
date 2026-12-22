@@ -2708,3 +2708,205 @@ fn grpc_routes_are_mirrored_over_http2() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(copies.lock().unwrap().len(), 1);
 }
+
+/// TCP upstream that answers each chunk it reads with `<tag>:<chunk>`.
+fn start_tcp_echo(tag: &'static str) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = s.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    let mut out = format!("{tag}:").into_bytes();
+                    out.extend_from_slice(&buf[..n]);
+                    if s.write_all(&out).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+/// A TCP connection to the gateway's stream port.
+struct StreamConn(BufReader<TcpStream>);
+
+impl StreamConn {
+    fn open(port: u16) -> Result<Self, String> {
+        let s = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+        s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        Ok(StreamConn(BufReader::new(s)))
+    }
+
+    /// Sends a line and reads the answer; `Err("closed")` when the gateway
+    /// closed the connection instead.
+    fn call(&mut self, msg: &str) -> Result<String, String> {
+        self.0
+            .get_mut()
+            .write_all(format!("{msg}\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        match self.0.read_line(&mut line) {
+            Ok(0) => Err("closed".into()),
+            Ok(_) => Ok(line.trim_end().to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Err("closed".into()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+}
+
+fn stream_call(port: u16, msg: &str) -> Result<String, String> {
+    StreamConn::open(port)?.call(msg)
+}
+
+fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ok() {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn stream_routes_open_their_ports_and_proxy_tcp() {
+    let (a, b) = (start_tcp_echo("a"), start_tcp_echo("b"));
+    let (p1, p2, p3, outside, fixed) = (
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+        free_port(),
+    );
+    let up = |p: u16| json!({"nodes": {format!("127.0.0.1:{p}"): 1}});
+    let mut config = json!({
+        "upstreams": [{"id": "ub", "nodes": {format!("127.0.0.1:{b}"): 1}}],
+        "stream_routes": [
+            {"id": "s1", "server_port": p1, "upstream": up(a)},
+            {"id": "deny", "server_port": p2, "upstream": up(a),
+             "plugins": {"ip-restriction": {"blacklist": ["127.0.0.0/8"]}}},
+            {"id": "far", "server_port": outside, "upstream": up(a)},
+            {"id": "any", "upstream_id": "ub"}
+        ]
+    });
+    let gw = start_gateway_with(
+        config.clone(),
+        &[
+            "--stream-ports",
+            &format!("{p1},{p2},{p3}"),
+            "--stream-bind",
+            "127.0.0.1",
+            "--stream-listen",
+            &format!("127.0.0.1:{fixed}"),
+        ],
+    );
+    eventually("port of s1 opens", || {
+        stream_call(p1, "hi").as_deref() == Ok("a:hi")
+    });
+    // the same connection carries further bytes
+    let mut held = StreamConn::open(p1).unwrap();
+    assert_eq!(held.call("one").unwrap(), "a:one");
+    assert_eq!(held.call("two").unwrap(), "a:two");
+    assert_eq!(stream_call(p2, "x"), Err("closed".into()), "ip-restriction");
+    // a route that names no port takes the fixed listener's connections
+    assert_eq!(stream_call(fixed, "x").unwrap(), "b:x");
+    assert!(
+        TcpStream::connect(("127.0.0.1", outside)).is_err(),
+        "ports outside --stream-ports stay closed"
+    );
+
+    // s1 goes, s3 comes with a connection limit: p1 closes, p3 opens, and
+    // the connection already on p1 keeps going
+    config["stream_routes"][0] = json!({"id": "s3", "server_port": p3, "upstream_id": "ub",
+        "plugins": {"limit-conn": {"conn": 1, "burst": 0, "default_conn_delay": 0.1,
+                                   "key": "remote_addr"}}});
+    write_config(&gw.config, &config);
+    eventually("p1 closes", || {
+        TcpStream::connect(("127.0.0.1", p1)).is_err()
+    });
+    assert_eq!(held.call("three").unwrap(), "a:three");
+    eventually("port of s3 opens", || {
+        stream_call(p3, "hi").as_deref() == Ok("b:hi")
+    });
+    // the probe's count goes once its connection is torn down
+    let mut first = None;
+    eventually("a first connection", || {
+        let mut c = StreamConn::open(p3).unwrap();
+        let ok = c.call("1").as_deref() == Ok("b:1");
+        first = ok.then_some(c);
+        ok
+    });
+    assert_eq!(stream_call(p3, "2"), Err("closed".into()), "over conn");
+    drop(first);
+    eventually("the count is released", || {
+        stream_call(p3, "3").as_deref() == Ok("b:3")
+    });
+
+    // connections are counted when they end
+    eventually("connections counted", || {
+        let text = client().get(&gw.metrics).send().unwrap().text().unwrap();
+        text.contains(r#"fuseone_gw_stream_connections_total{result="refused",route="deny"} 1"#)
+            && text.contains(r#"fuseone_gw_stream_connections_total{result="proxied",route="s1"} "#)
+    });
+}
+
+#[test]
+fn stream_routes_retry_nodes_and_speak_tls_upstream() {
+    let echo = start_tcp_echo("e");
+    let backend = start_tls_upstream("X25519MLKEM768");
+    let dead = free_port();
+    let (retry, tls, tls_verified) = (free_port(), free_port(), free_port());
+    let tls_up = |verify: bool| {
+        json!({"scheme": "tls", "tls": {"verify": verify},
+               "nodes": {format!("127.0.0.1:{backend}"): 1}})
+    };
+    let gw = start_gateway_with(
+        json!({"stream_routes": [
+            {"id": "retry", "server_port": retry,
+             "upstream": {"nodes": [{"host": "127.0.0.1", "port": dead, "weight": 1},
+                                    {"host": "127.0.0.1", "port": echo, "weight": 1}],
+                          "timeout": {"connect": 1, "send": 5, "read": 5}}},
+            {"id": "tls", "server_port": tls, "upstream": tls_up(false)},
+            {"id": "tls-verified", "server_port": tls_verified, "upstream": tls_up(true)}
+        ]}),
+        &[
+            "--stream-ports",
+            &format!("{retry},{tls},{tls_verified}"),
+            "--stream-bind",
+            "127.0.0.1",
+        ],
+    );
+    eventually("ports open", || {
+        [retry, tls, tls_verified]
+            .iter()
+            .all(|p| TcpStream::connect(("127.0.0.1", *p)).is_ok())
+    });
+    // whichever node comes first, the connection reaches the live one
+    for i in 0..4 {
+        assert_eq!(
+            stream_call(retry, &i.to_string()).unwrap(),
+            format!("e:{i}")
+        );
+    }
+    // the gateway speaks TLS to the node; the client speaks plain HTTP
+    let mut c = StreamConn::open(tls).unwrap();
+    assert_eq!(
+        c.call("GET / HTTP/1.1\r\nHost: backend.test\r\n\r")
+            .unwrap(),
+        "HTTP/1.1 200 OK"
+    );
+    let mut rest = String::new();
+    let _ = c.0.read_to_string(&mut rest);
+    assert!(rest.contains("X25519MLKEM768"), "{rest}");
+    // a self-signed node fails verification: the connection is closed
+    assert_eq!(
+        stream_call(tls_verified, "GET / HTTP/1.1\r\n\r"),
+        Err("closed".into())
+    );
+    drop(gw);
+}

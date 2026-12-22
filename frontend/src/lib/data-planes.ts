@@ -24,3 +24,25 @@ export function dataPlaneStatus(
     expiresSoon: state !== "revoked" && expires > now && expires - now < EXPIRES_SOON_MS,
   }
 }
+
+/** Whether `port` is within `ports`, as --stream-ports takes them
+ * ("9100-9199,5432"). */
+export function streamPortsInclude(ports: string, port: number): boolean {
+  return ports
+    .split(",")
+    .map((p) => p.trim())
+    .filter(Boolean)
+    .some((p) => {
+      const [from, to = from] = p.split("-").map((n) => Number(n.trim()))
+      return port >= from && port <= to
+    })
+}
+
+/** The data planes in service (connected now or before) that will not open
+ * `port` for a stream route: it is not within their --stream-ports. */
+export function dataPlanesClosedTo(dataPlanes: DataPlane[], port: number, now: number = Date.now()): string[] {
+  return dataPlanes
+    .filter((dp) => ["online", "offline"].includes(dataPlaneStatus(dp, 0, now).state))
+    .filter((dp) => !streamPortsInclude(dp.stream_ports ?? "", port))
+    .map((dp) => dp.name)
+}

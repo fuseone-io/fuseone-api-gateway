@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, vi } from "vitest"
-import { dataPlaneStatus, ONLINE_WITHIN_MS } from "@/lib/data-planes"
+import { dataPlaneStatus, dataPlanesClosedTo, streamPortsInclude, ONLINE_WITHIN_MS } from "@/lib/data-planes"
 import type { DataPlane } from "@/types/data-plane"
 
 vi.mock("@/lib/api-client", () => ({
@@ -24,7 +24,31 @@ const dp = (patch: Partial<DataPlane>): DataPlane => ({
   last_addr: "10.0.0.1:5000",
   version: "0.1.0",
   hostname: "gw-1",
+  stream_ports: "",
   ...patch,
+})
+
+describe("stream ports", () => {
+  it("reads --stream-ports as the data plane reports it", () => {
+    expect(streamPortsInclude("9100-9199,5432", 9100)).toBe(true)
+    expect(streamPortsInclude("9100-9199,5432", 9199)).toBe(true)
+    expect(streamPortsInclude("9100-9199,5432", 5432)).toBe(true)
+    expect(streamPortsInclude("9100-9199,5432", 9200)).toBe(false)
+    expect(streamPortsInclude("", 9100)).toBe(false)
+  })
+
+  it("names the live data planes that will not open a stream route's port", () => {
+    const planes = [
+      dp({ name: "edge-1", stream_ports: "9100-9199" }),
+      dp({ name: "edge-2", stream_ports: "" }),
+      dp({ name: "old", stream_ports: "", revoked_at: ago(1000) }),
+      dp({ name: "new", stream_ports: "", last_seen_at: null }),
+    ]
+    expect(dataPlanesClosedTo(planes, 9100, now)).toEqual(["edge-2"])
+    expect(dataPlanesClosedTo(planes, 5432, now)).toEqual(["edge-1", "edge-2"])
+    // no data plane: nothing to warn of
+    expect(dataPlanesClosedTo([], 9100, now)).toEqual([])
+  })
 })
 
 describe("dataPlaneStatus", () => {

@@ -27,6 +27,9 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
     }
     match name {
         "remote_addr" => Some(b(ctx.client_ip(req))),
+        "remote_port" => ctx.remote_port.map(|p| Cow::Owned(p.to_string())),
+        "server_addr" => ctx.server_addr.map(|a| Cow::Owned(a.ip().to_string())),
+        "server_port" => ctx.server_addr.map(|a| Cow::Owned(a.port().to_string())),
         "uri" => Some(b(req.path)),
         "request_uri" => Some(match req.query {
             Some(q) => Cow::Owned(format!("{}?{q}", req.path)),
@@ -274,6 +277,18 @@ mod tests {
             assert_eq!(var("remote_user", &req, &ctx).as_deref(), user, "{auth}");
         }
         assert_eq!(var("remote_user", &Req::get("/"), &ctx), None);
+    }
+
+    #[test]
+    fn connection_addresses() {
+        let req = Req::get("/");
+        let mut ctx = PluginCtx::default();
+        assert_eq!(var("server_addr", &req, &ctx), None);
+        ctx.server_addr = Some("10.1.2.3:9100".parse().unwrap());
+        ctx.remote_port = Some(51000);
+        assert_eq!(var("server_addr", &req, &ctx).as_deref(), Some("10.1.2.3"));
+        assert_eq!(var("server_port", &req, &ctx).as_deref(), Some("9100"));
+        assert_eq!(var("remote_port", &req, &ctx).as_deref(), Some("51000"));
     }
 
     #[test]

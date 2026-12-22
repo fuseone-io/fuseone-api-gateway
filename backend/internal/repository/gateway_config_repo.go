@@ -17,7 +17,7 @@ import (
 var ConfigKinds = []string{
 	"routes", "services", "upstreams", "consumers", "plugin_configs",
 	"global_rules", "consumer_groups", "ssls", "plugin_metadata", "secrets",
-	"protos",
+	"protos", "stream_routes",
 }
 
 // GatewayOnlyKinds are resources only fuseone-gw has: kept in Postgres

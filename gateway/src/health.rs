@@ -682,7 +682,7 @@ pub async fn probe(a: &Active, t: &TargetSpec) -> Outcome {
     }
 }
 
-async fn tls(
+pub(crate) async fn tls(
     stream: tokio::net::TcpStream,
     sni: &str,
     verify: bool,

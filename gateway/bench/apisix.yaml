@@ -1,5 +1,18 @@
 apisix:
   node_listen: 9080
+  # stream routes (conformance.py's stream_crosscheck); fuseone-gw opens the
+  # same ports as routes name them (FUSEONE_GW_STREAM_PORTS)
+  proxy_mode: http&stream
+  stream_proxy:
+    tcp:
+      - 9100
+      - 9101
+      - 9102
+      - 9103
+      - 9104
+      - 9105
+      - 9106
+      - 9107
   # FuseOne's own plugins (../../custom-plugins), as in the dashboard's compose
   extra_lua_path: "/opt/custom-plugins/?.lua;/opt/bench-stubs/?.lua"
   enable_admin: true

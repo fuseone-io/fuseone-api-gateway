@@ -301,6 +301,7 @@ def setup(base):
     routes.update(transcode_routes())
     routes.update(grpc_web_routes())
     routes.update(grpc_mirror_routes())
+    stream_setup(base)
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -3151,6 +3152,116 @@ def grpc_web_crosscheck(args):
     return results
 
 
+def stream_setup(base):
+    """Stream routes on 9100-9107 (published as 191xx by APISIX, 291xx by
+    fuseone-gw) over tcpecho."""
+    def up(*nodes):
+        return {"type": "roundrobin", "nodes": [
+            {"host": h, "port": p, "weight": 1} for h, p in nodes]}
+    echo = up(("tcpecho", 9000))
+    # by reference: APISIX's stream proxy does not resolve the host names of
+    # a service's inline upstream ("no host allowed"); fuseone-gw does
+    admin(base, "upstreams/st-up", up(("tcpecho", 9001)))
+    admin(base, "services/st-svc", {"upstream_id": "st-up",
+                                    "plugins": {"ip-restriction": {"whitelist": ["0.0.0.0/0"]}}})
+    for rid, route in {
+        "st-basic": {"server_port": 9100, "upstream": echo},
+        "st-banner": {"server_port": 9101, "upstream": up(("tcpecho", 9002))},
+        "st-deny": {"server_port": 9102, "upstream": echo,
+                    "plugins": {"ip-restriction": {"blacklist": ["0.0.0.0/0"]}}},
+        "st-allow": {"server_port": 9103, "upstream": echo,
+                     "plugins": {"ip-restriction": {"whitelist": ["0.0.0.0/0"]}}},
+        "st-limit": {"server_port": 9104, "upstream": echo,
+                     "plugins": {"limit-conn": {"conn": 1, "burst": 0, "default_conn_delay": 0.1,
+                                                "key": "remote_addr"}}},
+        # a dead node first or second: connections still reach the live one
+        "st-retry": {"server_port": 9105, "upstream": up(("127.0.0.1", 9), ("tcpecho", 9000))},
+        "st-service": {"server_port": 9106, "service_id": "st-svc"},
+        # nobody connects from there: no route takes the port's connections
+        "st-remote": {"server_port": 9107, "remote_addr": "203.0.113.7", "upstream": echo},
+    }.items():
+        admin(base, f"stream_routes/{rid}", route)
+
+
+class StreamConn:
+    def __init__(self, port):
+        import socket
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=3)
+        self.f = self.s.makefile("rb")
+
+    def line(self):
+        try:
+            got = self.f.readline()
+        except (ConnectionError, TimeoutError, OSError) as e:
+            return f"error {type(e).__name__}"
+        return got.decode().rstrip("\n") if got else "closed"
+
+    def call(self, msg):
+        try:
+            self.s.sendall(msg.encode() + b"\n")
+        except (ConnectionError, OSError):
+            return "closed"
+        return self.line()
+
+    def close(self):
+        self.s.close()
+
+
+def stream_case(port, name):
+    """What a client sees of stream case `name` on `port` (9100 + n, as
+    published)."""
+    def call(msg):
+        try:
+            c = StreamConn(port)
+        except OSError as e:
+            return f"refused {type(e).__name__}"
+        try:
+            return c.call(msg)
+        finally:
+            c.close()
+    if name == "banner":
+        c = StreamConn(port)
+        out = [c.line(), c.call("x"), c.call("y")]
+        c.close()
+        return out
+    if name == "limit":
+        first = StreamConn(port)
+        out = [first.call("1"), call("2")]
+        first.close()
+        time.sleep(0.3)
+        return out + [call("3")]
+    if name == "retry":
+        return [call(str(i)) for i in range(4)]
+    if name == "keepalive":
+        c = StreamConn(port)
+        out = [c.call(str(i)) for i in range(3)]
+        c.close()
+        return out
+    return call(name)
+
+
+STREAM_CASES = [
+    ("basic", 0, "hello"),
+    ("keepalive", 0, "keepalive"),
+    ("server speaks first", 1, "banner"),
+    ("ip-restriction blacklist", 2, "denied"),
+    ("ip-restriction whitelist", 3, "allowed"),
+    ("limit-conn", 4, "limit"),
+    ("retry past a dead node", 5, "retry"),
+    ("service upstream and plugins", 6, "svc"),
+    ("no route for the client", 7, "nobody"),
+]
+
+
+def stream_crosscheck(args):
+    """TCP connections through both gateways' stream proxies."""
+    results = []
+    for name, n, case in STREAM_CASES:
+        a, g = stream_case(19100 + n, case), stream_case(29100 + n, case)
+        results.append((f"stream {name}", a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
 def grpc_crosscheck(args):
     """gRPC through both gateways with grpcurl: reflection, every streaming
     kind, statuses, metadata, plugins, grpcs upstreams, the TLS listener;
@@ -3361,7 +3472,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + stream_crosscheck(args) + grpc_mirror_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

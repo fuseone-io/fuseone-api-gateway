@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -27,6 +28,10 @@ func ImportGatewayConfig(ctx context.Context, client *APISIXClient, store Config
 	counts := make(map[string]int, len(repository.ConfigKinds))
 	for _, kind := range repository.ConfigKinds {
 		list, err := client.List(ctx, kind)
+		if err != nil && kind == "stream_routes" && streamDisabled(err) {
+			// APISIX without stream_proxy has no stream routes.
+			list, err = &APISIXListResponse{}, nil
+		}
 		if err != nil {
 			return 0, nil, fmt.Errorf("listing %s: %w", kind, err)
 		}
@@ -58,4 +63,11 @@ func ImportGatewayConfig(ctx context.Context, client *APISIXClient, store Config
 	}
 	rev, err := store.ReplaceAll(ctx, env, all)
 	return rev, counts, err
+}
+
+// streamDisabled tells the error APISIX answers for stream routes when its
+// stream proxy is off.
+func streamDisabled(err error) bool {
+	var ge *GatewayError
+	return errors.As(err, &ge) && ge.Status == 400 && strings.Contains(ge.Message, "stream mode is disabled")
 }

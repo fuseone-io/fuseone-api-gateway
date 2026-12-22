@@ -326,6 +326,7 @@ async fn watch(
         known_revision: f.known,
         version: env!("CARGO_PKG_VERSION").to_string(),
         hostname: hostname(),
+        stream_ports: crate::stream::allowed().to_string(),
     };
     let mut stream = tokio::select! {
         r = client.watch(request) => match r {
@@ -900,6 +901,7 @@ mod tests {
         assert_eq!(call.tls13_group, "TLSv1.3 X25519MLKEM768");
         assert_eq!(call.req.version, env!("CARGO_PKG_VERSION"));
         assert_eq!(call.req.known_revision, 0);
+        assert_eq!(call.req.stream_ports, "", "no --stream-ports");
 
         cp.push(&call, routes(8, &["a", "b"]));
         eventually(&store, &["a", "b"]);

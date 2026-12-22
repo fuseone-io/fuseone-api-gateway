@@ -67,7 +67,8 @@ func TestSeenRecordsTheLastContact(t *testing.T) {
 	env := newEnv(t, pool, "production")
 	dp, _ := repo.Register(ctx, env, "edge-1", "01", time.Now().Add(time.Hour))
 
-	if err := repo.Seen(ctx, dp.ID, 7, "10.0.0.5:4431", "0.1.0", "host-a"); err != nil {
+	if err := repo.Seen(ctx, dp.ID, Contact{Revision: 7, Addr: "10.0.0.5:4431",
+		Version: "0.1.0", Hostname: "host-a", StreamPorts: "9100-9199"}); err != nil {
 		t.Fatal(err)
 	}
 	list, err := repo.List(ctx, env)
@@ -76,7 +77,7 @@ func TestSeenRecordsTheLastContact(t *testing.T) {
 	}
 	got := list[0]
 	if got.LastRevision != 7 || got.LastAddr != "10.0.0.5:4431" || got.Version != "0.1.0" ||
-		got.Hostname != "host-a" || got.LastSeenAt == nil {
+		got.Hostname != "host-a" || got.StreamPorts != "9100-9199" || got.LastSeenAt == nil {
 		t.Fatalf("got %+v", got)
 	}
 }

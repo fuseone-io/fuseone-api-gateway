@@ -113,8 +113,8 @@ func TestGatewayConfigRejectsUnknownKinds(t *testing.T) {
 	pool, _ := testPool(t)
 	repo := NewGatewayConfigRepository(pool)
 	env := newEnv(t, pool, "a")
-	if _, err := repo.Put(context.Background(), env, "stream_routes", "1", raw(`{}`)); err == nil {
-		t.Fatal("stream_routes accepted")
+	if _, err := repo.Put(context.Background(), env, "credentials", "1", raw(`{}`)); err == nil {
+		t.Fatal("credentials accepted")
 	}
 }
 

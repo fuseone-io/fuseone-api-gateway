@@ -67,6 +67,16 @@ impl Balancer {
 
     /// A balancer whose health state is kept under `owner` (`routes/1`...).
     pub fn owned(up: &Upstream, owner: &str) -> Result<Self, String> {
+        Self::build(up, owner, false)
+    }
+
+    /// A balancer for a stream route: `tls` connects with TLS, `udp` is not
+    /// supported yet, any other scheme is plain TCP.
+    pub fn stream(up: &Upstream, owner: &str) -> Result<Self, String> {
+        Self::build(up, owner, true)
+    }
+
+    fn build(up: &Upstream, owner: &str, stream: bool) -> Result<Self, String> {
         let nodes: Vec<&Node> = up.nodes.iter().filter(|n| n.weight > 0).collect();
         if nodes.is_empty() {
             return Err("upstream has no nodes with weight > 0".into());
@@ -88,6 +98,12 @@ impl Balancer {
             }
         }
         let (tls, grpc) = match up.scheme.as_deref().unwrap_or("http") {
+            "udp" if stream => return Err("udp upstreams are not supported yet".into()),
+            "tls" if stream => (true, false),
+            _ if stream => (false, false),
+            s @ ("tcp" | "tls" | "udp") => {
+                return Err(format!("upstream scheme {s} is for stream routes"))
+            }
             "http" => (false, false),
             "https" => (true, false),
             "grpc" => (false, true),
@@ -368,6 +384,24 @@ mod tests {
         assert!(Balancer::new(&upstream(json!({"nodes": {}}))).is_err());
         assert!(Balancer::new(&upstream(json!({"type": "chash", "nodes": {"a:1": 1}}))).is_err());
         assert!(Balancer::new(&upstream(json!({"scheme": "ws", "nodes": {"a:1": 1}}))).is_err());
+    }
+
+    #[test]
+    fn stream_schemes_are_for_stream_routes() {
+        let up = |scheme: &str| upstream(json!({"scheme": scheme, "nodes": {"a:1": 1}}));
+        for scheme in ["tcp", "tls", "udp"] {
+            let e = Balancer::new(&up(scheme)).unwrap_err();
+            assert!(e.contains("stream routes"), "{scheme}: {e}");
+        }
+        let tls = Balancer::stream(&up("tls"), "test/stream-tls").unwrap();
+        assert!(tls.tls && !tls.grpc);
+        assert!(!Balancer::stream(&up("tcp"), "test/stream-tcp").unwrap().tls);
+        // no scheme: plain TCP
+        let plain = upstream(json!({"nodes": {"a:1": 1}}));
+        assert!(!Balancer::stream(&plain, "test/stream-plain").unwrap().tls);
+        assert!(Balancer::stream(&up("udp"), "test/stream-udp")
+            .unwrap_err()
+            .contains("udp"));
     }
 
     #[test]

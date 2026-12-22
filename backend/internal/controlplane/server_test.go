@@ -25,7 +25,7 @@ import (
 type fakeDataPlanes struct {
 	mu   sync.Mutex
 	dps  map[string]*repository.DataPlane
-	seen []int64
+	seen []repository.Contact
 }
 
 func (f *fakeDataPlanes) BySerial(_ context.Context, serial string) (*repository.DataPlane, error) {
@@ -34,10 +34,10 @@ func (f *fakeDataPlanes) BySerial(_ context.Context, serial string) (*repository
 	return f.dps[serial], nil
 }
 
-func (f *fakeDataPlanes) Seen(_ context.Context, _ uuid.UUID, rev int64, _, _, _ string) error {
+func (f *fakeDataPlanes) Seen(_ context.Context, _ uuid.UUID, c repository.Contact) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.seen = append(f.seen, rev)
+	f.seen = append(f.seen, c)
 	return nil
 }
 
@@ -126,7 +126,7 @@ func watch(t *testing.T, c pb.ConfigDiscoveryClient) pb.ConfigDiscovery_WatchCli
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	t.Cleanup(cancel)
-	stream, err := c.Watch(ctx, &pb.WatchRequest{Version: "test", Hostname: "h"})
+	stream, err := c.Watch(ctx, &pb.WatchRequest{Version: "test", Hostname: "h", StreamPorts: "9100-9199"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +167,7 @@ func TestADataPlaneGetsItsEnvironmentThenEachNewRevision(t *testing.T) {
 	}
 	e.dps.mu.Lock()
 	defer e.dps.mu.Unlock()
-	if len(e.dps.seen) < 2 || e.dps.seen[len(e.dps.seen)-1] != 5 {
+	if len(e.dps.seen) < 2 || e.dps.seen[len(e.dps.seen)-1].Revision != 5 {
 		t.Fatalf("contacts recorded: %v", e.dps.seen)
 	}
 }
@@ -259,9 +259,10 @@ func TestALiveStreamIsRecordedAsSeen(t *testing.T) {
 	}
 	e.dps.mu.Lock()
 	defer e.dps.mu.Unlock()
-	for _, rev := range e.dps.seen {
-		if rev != 7 {
-			t.Fatalf("seen %v", e.dps.seen)
+	for _, c := range e.dps.seen {
+		// the ports it may open for stream routes, for the console
+		if c.Revision != 7 || c.Version != "test" || c.Hostname != "h" || c.StreamPorts != "9100-9199" {
+			t.Fatalf("seen %+v", e.dps.seen)
 		}
 	}
 }

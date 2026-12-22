@@ -166,6 +166,13 @@ services:
     volumes:
       - ./grpcsink.py:/grpcsink.py:ro
 
+  # stream proxy: line echo on 9000 and 9001, a greeting first on 9002
+  tcpecho:
+    image: python:3.13-alpine
+    command: ["python3", "-u", "/tcpecho.py", "9000", "9001", "9002/banner"]
+    volumes:
+      - ./tcpecho.py:/tcpecho.py:ro
+
   apisix:
     image: apache/apisix:3.21.0-debian
     cpuset: "${APISIX_CPUS:-0,6}"
@@ -183,6 +190,7 @@ services:
     ports:
       - "19080:9080"
       - "19180:9180"
+      - "19100-19107:9100-9107"
 
   fuseone-gw:
     build:
@@ -211,7 +219,9 @@ services:
       FUSEONE_GW_RELOAD_INTERVAL_MS: "250"
       FUSEONE_GW_THREADS: ${GW_THREADS:-2}
       FUSEONE_GW_WORK_STEALING: ${GW_WORK_STEALING:-false}
+      FUSEONE_GW_STREAM_PORTS: 9100-9119
       RUST_LOG: warn
     ports:
       - "29080:9080"
       - "29091:9091"
+      - "29100-29107:9100-9107"
