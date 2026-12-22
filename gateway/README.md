@@ -271,6 +271,24 @@ health checks and retries:
 One checker runs per upstream (by id, or per route or service for inline upstreams), and
 keeps its counts while the configuration changes elsewhere.
 
+### gRPC
+
+`scheme: grpc` proxies over HTTP/2 without TLS (h2c) and `scheme: grpcs` over HTTP/2 with
+TLS, as APISIX's `@grpc_pass`:
+
+- Clients reach the gateway over HTTP/2: by ALPN on `--listen-tls`, or without TLS on
+  `--listen`, which takes HTTP/2 (prior knowledge) next to HTTP/1.1 as APISIX's
+  `http2 on` (`--http2 false` turns it off).
+- Unary calls and streams in both directions are relayed as they come, trailers
+  (`grpc-status`, `grpc-message`) included.
+- The upstream gets `:authority` from `pass_host`, `content-type: application/grpc` and
+  `te: trailers`. The client's headers go on as sent: no `X-Real-IP`, and no
+  `X-Forwarded-For` added, as APISIX's grpc location.
+- Plugins run as on any route. A plugin's rejection is an HTTP status (401, 403...), which
+  gRPC clients map to their codes (Unauthenticated, PermissionDenied...), as with APISIX.
+- `tls.verify`, timeouts and retries apply as on HTTP upstreams. Active health checks
+  probe over http, https or tcp as configured, as APISIX's (tcp suits gRPC nodes).
+
 ## Plugins
 
 | Plugin | Status | Notes |
@@ -340,7 +358,7 @@ keeps its counts while the configuration changes elsewhere.
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
 request id, cookies) and, for plugins that rewrite them, the bodies of proxied responses:
-942/942 identical (graphql-proxy-cache in memory and on disk: GET and POST queries, variables, fragments, mutations, statuses, cookies, the request errors and nesting limits, and the purge API with each gateway's own keys; proxy-cache in memory and on disk: hits, statuses, methods, HEAD, Vary variants, Cache-Control both ways, Expires, X-Accel-Expires, cookies, bypass and no_cache, size limit, consumers, PURGE and expiry; health checks and retries against nginx nodes that pass or fail their probe and their traffic, active, tcp, passive, all down and an unprobed interval, ai-proxy-multi instance checks with auth on the probe, and the semantic balancer against stand-in embeddings; request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; the AI plugins against a stand-in provider (`bench/fakellm.py`: OpenAI, Azure, Anthropic, Gemini, Vertex AI (token endpoint and `:predict`) and Bedrock (checking the SigV4 signatures, plain and event-stream answers) APIs, plain and streamed, with an echo of the request each gateway sent; the Anthropic and Vertex converters both ways), fallbacks, token budgets, prompt plugins, ai-request-rewrite and the guards (stand-in Lakera, Comprehend with SigV4 checked and Aliyun with its signature checked, plain and streamed answers, converted streams too), ai-cache against Redis 8 (misses, hits, streams, bypass, size limit, Redis down, semantic hits through fakellm's embeddings) and ai-rag against stand-in Azure services included; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
+968/968 identical (gRPC through both gateways with grpcurl: reflection, unary calls, streams from the server, from the client and both ways, statuses, metadata, a 300 KB message, key-auth, ip-restriction and proxy-rewrite on gRPC routes, grpcs upstreams, a node down, a retry past a dead node, pass_host node and rewrite, the TLS listener, and a gRPC route called over HTTP/1.1; graphql-proxy-cache in memory and on disk: GET and POST queries, variables, fragments, mutations, statuses, cookies, the request errors and nesting limits, and the purge API with each gateway's own keys; proxy-cache in memory and on disk: hits, statuses, methods, HEAD, Vary variants, Cache-Control both ways, Expires, X-Accel-Expires, cookies, bypass and no_cache, size limit, consumers, PURGE and expiry; health checks and retries against nginx nodes that pass or fail their probe and their traffic, active, tcp, passive, all down and an unprobed interval, ai-proxy-multi instance checks with auth on the probe, and the semantic balancer against stand-in embeddings; request bodies from 64 KiB to 3 MiB read by the plugins and sent on, checked by length and digest; the AI plugins against a stand-in provider (`bench/fakellm.py`: OpenAI, Azure, Anthropic, Gemini, Vertex AI (token endpoint and `:predict`) and Bedrock (checking the SigV4 signatures, plain and event-stream answers) APIs, plain and streamed, with an echo of the request each gateway sent; the Anthropic and Vertex converters both ways), fallbacks, token budgets, prompt plugins, ai-request-rewrite and the guards (stand-in Lakera, Comprehend with SigV4 checked and Aliyun with its signature checked, plain and streamed answers, converted streams too), ai-cache against Redis 8 (misses, hits, streams, bypass, size limit, Redis down, semantic hits through fakellm's embeddings) and ai-rag against stand-in Azure services included; request paths with traversal and encoding variations, route parameters, proxy-rewrite of decoded paths; http, tcp, udp, file, Elasticsearch, ClickHouse, SkyWalking, SLS, Kafka and RocketMQ log entries included; secret references in Vault, AWS Secrets Manager (a stand-in that checks the SigV4 signatures), GCP Secret Manager (a stand-in) and the environment; openid-connect against a stand-in provider in `bench/logsink.py`, with the introspection requests it gets compared too; opa against OPA, ldap-auth against OpenLDAP (ldap and ldaps) and authz-keycloak against Keycloak 26 with an imported realm (`bench/keycloak/`); limit-count against Redis, a one-node Redis Cluster and Redis Sentinel; oidc-jwt, which APISIX lacks, checked against Keycloak's own tokens on fuseone-gw alone (a no-op stub in `bench/stubs/` lets APISIX's Admin API store its routes); FuseOne's GraphQL plugins, loaded into the bench APISIX from `custom-plugins/`, with 200 random queries scanned alike), plus csrf tokens issued by each gateway accepted by the other.
 
 Plugins that read the request body (request-validation with a `body_schema`, hmac-auth with
 `validate_request_body`, forward-auth with `request_method: POST`) get it before any plugin runs,
@@ -389,6 +407,9 @@ error pages (502, 504) and run the response phases, as in APISIX.
   copied, and at most 1024 copies are in flight. The copy carries the headers sent
   upstream, `X-Forwarded-*` included. HTTPS mirrors verify the certificate (nginx's
   `proxy_ssl_verify` is off). gRPC mirrors are not supported (route answers 503).
+- Upstream timeouts have no default: a request (or a gRPC stream) waits for a silent
+  upstream until one side closes, where APISIX's nginx gives up after 60 s. Set `timeout`
+  on the upstream to bound it.
 - Loggers: `server.version` is fuseone-gw's version; `request.headers` are the headers
   sent upstream (as in APISIX) without the proxy's `X-Forwarded-For` and `X-Real-IP`;
   `bytes_sent` and `request_length` are computed from the headers and body sizes.

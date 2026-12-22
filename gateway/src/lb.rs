@@ -30,6 +30,8 @@ pub struct Balancer {
     ring: Vec<Node>,
     next: AtomicUsize,
     pub tls: bool,
+    /// `grpc` or `grpcs`: HTTP/2 to the nodes, with or without TLS.
+    pub grpc: bool,
     /// Verify the upstream certificate and host name.
     pub verify: bool,
     pub pass_host: PassHost,
@@ -85,9 +87,11 @@ impl Balancer {
                 }
             }
         }
-        let tls = match up.scheme.as_deref().unwrap_or("http") {
-            "http" => false,
-            "https" => true,
+        let (tls, grpc) = match up.scheme.as_deref().unwrap_or("http") {
+            "http" => (false, false),
+            "https" => (true, false),
+            "grpc" => (false, true),
+            "grpcs" => (true, true),
             other => return Err(format!("upstream scheme {other} is not supported yet")),
         };
         let pass_host = match up.pass_host.as_deref().unwrap_or("pass") {
@@ -150,6 +154,7 @@ impl Balancer {
             ring,
             next: AtomicUsize::new(0),
             tls,
+            grpc,
             verify: up.tls.as_ref().and_then(|t| t.verify).unwrap_or(true),
             pass_host,
             timeouts,
@@ -362,6 +367,16 @@ mod tests {
     fn rejects_unsupported_settings() {
         assert!(Balancer::new(&upstream(json!({"nodes": {}}))).is_err());
         assert!(Balancer::new(&upstream(json!({"type": "chash", "nodes": {"a:1": 1}}))).is_err());
-        assert!(Balancer::new(&upstream(json!({"scheme": "grpc", "nodes": {"a:1": 1}}))).is_err());
+        assert!(Balancer::new(&upstream(json!({"scheme": "ws", "nodes": {"a:1": 1}}))).is_err());
+    }
+
+    #[test]
+    fn grpc_schemes_speak_http2() {
+        let b = |scheme: &str| {
+            Balancer::new(&upstream(json!({"scheme": scheme, "nodes": {"a:1": 1}}))).unwrap()
+        };
+        assert!(b("grpc").grpc && !b("grpc").tls);
+        assert!(b("grpcs").grpc && b("grpcs").tls);
+        assert!(!b("http").grpc && !b("https").grpc);
     }
 }

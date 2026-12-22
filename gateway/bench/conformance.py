@@ -296,6 +296,7 @@ def setup(base):
     routes.update(block9d_routes())
     routes.update(cache_routes())
     routes.update(health_routes())
+    routes.update(grpc_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -2535,6 +2536,7 @@ def guard_normalized(resp):
 
 JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")
 SUPPORTED = re.compile(r"\(supported: ([^)]*)\)")
+GRPC_CT = re.compile(r'received unexpected content-type "(text/plain; charset=utf-8|application/json)"')
 GQL_JSON = re.compile(r"(?<=invalid graphql request, )[^\"]*")
 
 
@@ -2762,7 +2764,7 @@ def graphql_cache_cases():
     gq = lambda n, **h: {"X-V": str(n), "Content-Type": "application/graphql", **h}
     v = lambda n, **h: {"X-V": str(n), **h}
     body = lambda query, **kw: json.dumps({"query": query, **kw})
-    deep = lambda n: "{a" * n + "}" * n
+    deep = lambda n: "{" + field + "{a" * (n - 1) + "}" * n
     out = []
     for name, base in [("mem", "/conf/c5/gql-mem/q"), ("disk", "/conf/c5/gql-disk/q")]:
         g = f"gql {name}"
@@ -2796,12 +2798,12 @@ def graphql_cache_cases():
         ("gql put", "PUT", b, gq(1), "{ a }"),
         ("gql get without query", "GET", b, v(1)),
         ("gql get empty query", "GET", b + "?query=", v(1)),
-        ("gql get two queries", "GET", b + "?query=%7Ba%7D&query=%7Bb%7D", v(1)),
+        ("gql get two queries", "GET", b + f"?query=%7Ba%7D&query=%7Bb%7D&run={RUN}", v(1)),
         ("gql get plus", "GET", b + f"?query=%7B+{field}+%7D", v(1)),
         ("gql post empty", "POST", b, gq(1), ""),
         ("gql post text", "POST", b, v(1, **{"Content-Type": "text/plain"}), "{ a }"),
         ("gql post no type", "POST", b, v(1), "{ a }"),
-        ("gql json charset", "POST", b, js(1, **{"Content-Type": "application/json; charset=utf-8"}), body("{ a }")),
+        ("gql json charset", "POST", b, js(1, **{"Content-Type": "application/json; charset=utf-8"}), body(f"{{ {field} cs }}")),
         ("gql json invalid", "POST", b, js(1), "{"),
         ("gql json no query", "POST", b, js(1), "{}"),
         ("gql json null query", "POST", b, js(1), '{"query": null}'),
@@ -2813,12 +2815,100 @@ def graphql_cache_cases():
         ("gql subscription", "POST", b, gq(1), "subscription { a }"),
         ("gql null value", "POST", b, gq(1), "{ a(x: null) }"),
         ("gql deep objects", "POST", b, gq(1), "{ a(x: " + "{b: " * 65 + "1" + "}" * 65 + ") }"),
-        ("gql deep lists", "POST", b, gq(1), "{ a(x: " + "[" * 96 + "]" * 96 + ") }"),
+        ("gql deep lists", "POST", b, gq(1), "{ " + field + "(x: " + "[" * 96 + "]" * 96 + ") }"),
         ("gql deeper lists", "POST", b, gq(1), "{ a(x: " + "[" * 97 + "]" * 97 + ") }"),
-        ("gql list types", "POST", b, gq(1), "query Q($v: " + "[" * 12 + "Int!" + "]!" * 12 + ") { a }"),
+        ("gql list types", "POST", b, gq(1), "query Q($v: " + "[" * 12 + "Int!" + "]!" * 12 + ") { " + field + " }"),
         ("gql purge api unknown", "GET", "/apisix/plugin/graphql-proxy-cache/memory/x/y", {}),
     ]
     return out
+
+
+def grpc_routes():
+    """gRPC upstreams (bench `grpc`: grpcbin), told apart by authority."""
+    up = lambda scheme="grpc", node="grpc:9000", **kw: {"scheme": scheme, "type": "roundrobin", "nodes": {node: 1}, **kw}
+    r = lambda name, plugins=None, **upstream: {"uri": "/*", "hosts": [f"{name}.grpc.test"],
+                                                "plugins": plugins or {}, "upstream": up(**upstream)}
+    return {
+        "g6-open": r("open"),
+        "g6-auth": r("auth", {"key-auth": {}}),
+        "g6-deny": r("deny", {"ip-restriction": {"blacklist": ["0.0.0.0/0"]}}),
+        "g6-rewrite": r("rewrite", {"proxy-rewrite": {"headers": {"set": {"x-env": "bench"}, "remove": ["x-drop"]}}}),
+        "g6-tls": r("tls", scheme="grpcs", node="grpc:9001", tls={"verify": False}),
+        "g6-down": r("down", node="127.0.0.1:1"),
+        "g6-retry": {"uri": "/*", "hosts": ["retry.grpc.test"], "upstream": {
+            "scheme": "grpc", "type": "roundrobin", "nodes": {"127.0.0.1:1": 1, "grpc:9000": 1}}},
+        "g6-node": r("node", pass_host="node"),
+        "g6-rewrite-host": r("host", pass_host="rewrite", upstream_host="inner.grpc.test"),
+    }
+
+
+GRPC_CASES = [
+    # (name, authority, grpcurl arguments after the address)
+    ("list", "open", "list"),
+    ("describe", "open", "describe hello.HelloService"),
+    ("unary", "open", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("server stream", "open", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/LotsOfReplies"),
+    ("client stream", "open", "-d '{\"greeting\":\"a\"}{\"greeting\":\"b\"}{\"greeting\":\"c\"}' {addr} hello.HelloService/LotsOfGreetings"),
+    ("bidi stream", "open", "-d '{\"greeting\":\"a\"}{\"greeting\":\"b\"}' {addr} hello.HelloService/BidiHello"),
+    ("status", "open", "-d '{\"code\":5,\"reason\":\"nope\"}' {addr} grpcbin.GRPCBin/SpecificError"),
+    ("status unknown", "open", "-d '{\"code\":2,\"reason\":\"x\"}' {addr} grpcbin.GRPCBin/SpecificError"),
+    ("metadata", "open", "-H 'x-forwarded-for: 1.2.3.4' -H 'x-custom: a' {addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("large message", "open", "-d @ {addr} grpcbin.GRPCBin/DummyUnary < /tmp/large.json | md5sum"),
+    ("unknown method", "open", "{addr} hello.HelloService/Nope"),
+    ("auth missing", "auth", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("auth wrong", "auth", "-H 'apikey: nope' -d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("auth consumer", "auth", "-H 'apikey: conf-ann-key' {addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("denied", "deny", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("rewrite headers", "rewrite", "-H 'x-drop: 1' {addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("grpcs upstream", "tls", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("grpcs stream", "tls", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/LotsOfReplies"),
+    ("retry", "retry", "-d '{\"greeting\":\"a\"}' {addr} hello.HelloService/SayHello"),
+    ("retry again", "retry", "-d '{\"greeting\":\"b\"}' {addr} hello.HelloService/SayHello"),
+    ("upstream down", "down", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("pass_host node", "node", "{addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("pass_host rewrite", "host", "{addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("tls listener", "open@tls", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("tls listener stream", "open@tls", "-d '{\"greeting\":\"a\"}{\"greeting\":\"b\"}' {addr} hello.HelloService/BidiHello"),
+]
+
+
+def grpc_answers(host):
+    """Every GRPC_CASES call against one gateway (by its compose name), in
+    one grpcurl container: name -> exit status and output."""
+    lines = ['printf \'{"f_string": "%s"}\' "$(head -c 300000 /dev/zero | tr "\\0" x)" > /tmp/large.json']
+    for name, authority, call in GRPC_CASES:
+        target, tls = (f"{host}:9443", "-insecure -servername bench.test") if authority.endswith("@tls") else (f"{host}:9080", "-plaintext")
+        authority = authority.split("@")[0] + ".grpc.test"
+        call = call if "{addr}" in call else call.replace("list", "{addr} list").replace("describe", "{addr} describe", 1)
+        cmd = f"grpcurl {tls} -max-time 10 -authority {authority} " + call.replace("{addr}", target)
+        lines.append(f"echo '=== {name}'; {cmd} 2>&1; echo \"exit=$?\"")
+    out = subprocess.run(["docker", "run", "--rm", "--network", "fogw-bench_default", "--entrypoint", "sh",
+                          "fullstorydev/grpcurl:latest-alpine", "-c", "\n".join(lines)],
+                         capture_output=True, text=True, timeout=300).stdout
+    answers = {}
+    for block in out.split("=== ")[1:]:
+        name, _, rest = block.partition("\n")
+        # plugin replies: JSON labeled text/plain by APISIX (see comparable)
+        answers[name] = GRPC_CT.sub("<content-type>", rest.strip())
+    return answers
+
+
+def grpc_crosscheck(args):
+    """gRPC through both gateways with grpcurl: reflection, every streaming
+    kind, statuses, metadata, plugins, grpcs upstreams, the TLS listener;
+    and a gRPC route called over HTTP/1.1."""
+    a, g = grpc_answers("apisix"), grpc_answers("fuseone-gw")
+    results = []
+    for name, _, _ in GRPC_CASES:
+        same = a.get(name) == g.get(name)
+        results.append((f"grpc {name}", same and name in a,
+                        "" if same else f"\n       apisix:     {a.get(name)!r}\n       fuseone-gw: {g.get(name)!r}"))
+    frame = "\0\0\0\0\x04\n\x02oi"
+    h1 = [comparable(http("POST", base + "/hello.HelloService/SayHello",
+                          {"Host": "open.grpc.test", "Content-Type": "application/grpc"}, frame), True)
+          for base in (args.apisix, args.gw)]
+    results.append(("grpc over http/1.1", h1[0] == h1[1], "" if h1[0] == h1[1] else f"\n       apisix:     {h1[0]}\n       fuseone-gw: {h1[1]}"))
+    return results
 
 
 def graphql_cache_crosscheck(args):
@@ -3007,7 +3097,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

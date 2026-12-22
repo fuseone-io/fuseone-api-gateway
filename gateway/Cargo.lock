@@ -708,6 +708,7 @@ dependencies = [
  "env_logger",
  "flate2",
  "foreign-types",
+ "h2",
  "http",
  "hyper-util",
  "jsonwebtoken",

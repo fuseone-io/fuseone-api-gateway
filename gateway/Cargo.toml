@@ -65,6 +65,7 @@ tonic-prost-build = "0.14"
 [dev-dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 tempfile = "3"
+h2 = "0.4"
 
 [profile.release]
 lto = "thin"
