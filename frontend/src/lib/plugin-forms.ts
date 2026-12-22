@@ -674,11 +674,12 @@ const GRPC_TRANSCODE: PluginFormDef = {
   groups: [
     {
       title: "gRPC Mapping",
+      description: "The route calls one unary method: the request's JSON body, form or query becomes its input message",
       fields: [
-        { key: "proto_id", label: "Proto ID", type: "string", required: true, description: "ID of the proto definition in the gateway" },
-        { key: "service", label: "Service Name", type: "string", required: true, placeholder: "package.ServiceName", description: "Fully qualified gRPC service name" },
-        { key: "method", label: "Method", type: "string", required: true, placeholder: "MethodName", description: "gRPC method to invoke" },
-        { key: "deadline", label: "Deadline", type: "number", defaultValue: 0, suffix: "ms", description: "Request deadline (0 = no timeout)" },
+        { key: "proto_id", label: "Proto ID", type: "string", required: true, description: "ID of a proto under Configuration > gRPC Protos" },
+        { key: "service", label: "Service Name", type: "string", required: true, placeholder: "package.ServiceName", description: "Fully qualified gRPC service name, package included" },
+        { key: "method", label: "Method", type: "string", required: true, placeholder: "MethodName", description: "Unary gRPC method to invoke" },
+        { key: "deadline", label: "Deadline", type: "number", defaultValue: 0, min: 0, suffix: "ms", description: "Sent to the service as grpc-timeout (0 = none)" },
       ],
     },
     {
@@ -686,8 +687,24 @@ const GRPC_TRANSCODE: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "pb_option", label: "Protobuf Options", type: "string-array", description: "Protobuf serialization options" },
-        { key: "show_status_in_body", label: "Show Status in Body", type: "boolean", defaultValue: false },
+        {
+          key: "pb_option",
+          label: "Protobuf Options",
+          type: "string-array",
+          placeholder: "enum_as_value",
+          description:
+            "enum_as_name | enum_as_value; int64_as_number | int64_as_string | int64_as_hexstring; auto_default_values | no_default_values | use_default_values | use_default_metatable",
+        },
+        { key: "show_status_in_body", label: "Show Status in Body", type: "boolean", defaultValue: false, description: "Put the decoded grpc-status-details-bin in the error body" },
+        {
+          key: "status_detail_type",
+          label: "Status Detail Type",
+          type: "string",
+          placeholder: "google.rpc.ErrorInfo",
+          description: "Message type the error details are decoded as (must be in the proto)",
+          visibleWhen: { field: "show_status_in_body", value: true },
+        },
+        { key: "max_resp_body_size", label: "Max Response Size", type: "integer", defaultValue: 67108864, min: 1, suffix: "bytes", description: "Largest answer transcoded" },
       ],
     },
   ],
@@ -1584,7 +1601,8 @@ const GRPC_WEB: PluginFormDef = {
     {
       title: "gRPC-Web",
       fields: [
-        { key: "cors_allow_headers", label: "CORS Allow Headers", type: "string", defaultValue: "content-type,x-grpc-web,x-user-agent", description: "Comma-separated headers allowed for CORS" },
+        { key: "cors_allow_headers", label: "CORS Allow Headers", type: "string", defaultValue: "content-type,x-grpc-web,x-user-agent", description: "Headers a browser may send, answered to preflight requests (comma-separated)" },
+        { key: "max_req_body_size", label: "Max Request Size", type: "integer", defaultValue: 67108864, min: 1, suffix: "bytes", description: "Larger requests are refused with 400" },
       ],
     },
   ],

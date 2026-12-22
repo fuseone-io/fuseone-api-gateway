@@ -2175,3 +2175,478 @@ fn ai_streams_are_chunked_on_kept_alive_connections() {
         assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
     }
 }
+
+/// h2c upstream for gRPC routes: answers each request with its headers as
+/// JSON, the request body appended, and gRPC trailers.
+fn start_h2c_upstream(rt: &tokio::runtime::Runtime) -> u16 {
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    rt.spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut conn = h2::server::handshake(tcp).await.unwrap();
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    tokio::spawn(async move {
+                        let mut headers = serde_json::Map::new();
+                        headers.insert(
+                            ":authority".into(),
+                            json!(req.uri().authority().map(|a| a.to_string())),
+                        );
+                        headers.insert(":path".into(), json!(req.uri().path()));
+                        for (k, v) in req.headers() {
+                            headers.insert(k.to_string(), json!(v.to_str().unwrap()));
+                        }
+                        let mut body = req.into_body();
+                        let mut received = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            let chunk = chunk.unwrap();
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            received.extend_from_slice(&chunk);
+                        }
+                        let resp = http::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut send = respond.send_response(resp, false).unwrap();
+                        let mut out = Value::Object(headers).to_string().into_bytes();
+                        out.push(b'\n');
+                        out.extend_from_slice(&received);
+                        send.send_data(out.into(), false).unwrap();
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", "5".parse().unwrap());
+                        trailers.insert("grpc-message", "not found".parse().unwrap());
+                        send.send_trailers(trailers).unwrap();
+                    });
+                }
+            });
+        }
+    });
+    port
+}
+
+struct H2Answer {
+    status: u16,
+    headers: Value,
+    body: Vec<u8>,
+    trailers: Option<http::HeaderMap>,
+}
+
+/// One h2c (prior knowledge) request to the gateway.
+fn h2c_call(
+    rt: &tokio::runtime::Runtime,
+    base: &str,
+    path: &str,
+    extra: &[(&str, &str)],
+) -> H2Answer {
+    let addr = base.trim_start_matches("http://").to_string();
+    let (path, extra): (String, Vec<(String, String)>) = (
+        path.to_string(),
+        extra
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
+    rt.block_on(async move {
+        let tcp = tokio::net::TcpStream::connect(&addr).await.unwrap();
+        let (client, conn) = h2::client::handshake(tcp).await.unwrap();
+        tokio::spawn(conn);
+        let mut client = client.ready().await.unwrap();
+        let mut req = http::Request::builder()
+            .method("POST")
+            .uri(format!("http://grpc.test{path}"))
+            .header("content-type", "application/grpc+proto");
+        for (k, v) in &extra {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        let (resp, mut send) = client.send_request(req.body(()).unwrap(), false).unwrap();
+        send.send_data(bytes::Bytes::from_static(b"\0\0\0\0\x02hi"), true)
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp)
+            .await
+            .unwrap()
+            .unwrap();
+        let status = resp.status().as_u16();
+        let mut body = resp.into_body();
+        let mut data = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            data.extend_from_slice(&chunk);
+        }
+        let trailers = body.trailers().await.unwrap();
+        let text = String::from_utf8_lossy(&data);
+        let headers = text
+            .lines()
+            .next()
+            .and_then(|l| serde_json::from_str(l).ok())
+            .unwrap_or(Value::Null);
+        H2Answer {
+            status,
+            headers,
+            body: data,
+            trailers,
+        }
+    })
+}
+
+#[test]
+fn proxies_grpc_over_h2c_with_trailers() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let up = start_h2c_upstream(&rt);
+    let gw = start_gateway(json!({
+        "routes": [
+            {"id": "grpc", "uri": "/pkg.Svc/*",
+             "upstream": {"scheme": "grpc", "nodes": {format!("127.0.0.1:{up}"): 1}},
+             "plugins": {"proxy-rewrite": {"headers": {"set": {"x-env": "demo"}}}}},
+            {"id": "open", "uri": "/get", "upstream": {"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}}}
+        ]
+    }));
+    let answer = h2c_call(
+        &rt,
+        &gw.base,
+        "/pkg.Svc/Get",
+        &[("x-forwarded-for", "10.0.0.1")],
+    );
+    assert_eq!(answer.status, 200);
+    let trailers = answer.trailers.expect("gRPC trailers relayed");
+    assert_eq!(trailers["grpc-status"], "5");
+    assert_eq!(trailers["grpc-message"], "not found");
+    let h = &answer.headers;
+    assert_eq!(h[":path"], "/pkg.Svc/Get");
+    assert_eq!(
+        h[":authority"], "grpc.test",
+        "pass_host pass keeps the client's authority"
+    );
+    // as APISIX's @grpc_pass: its own content type and TE, the client's
+    // forwarding headers untouched, none added
+    assert_eq!(h["content-type"], "application/grpc");
+    assert_eq!(h["te"], "trailers");
+    assert_eq!(h["x-forwarded-for"], "10.0.0.1");
+    assert!(h.get("x-real-ip").is_none(), "{h}");
+    assert_eq!(h["x-env"], "demo", "plugins still change the request");
+    assert!(
+        answer.body.ends_with(b"\0\0\0\0\x02hi"),
+        "request body relayed"
+    );
+    // HTTP/1.1 still served on the same port
+    assert_eq!(
+        client()
+            .get(format!("{}/get", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+}
+
+/// A gRPC server answering every call with the message it got, and
+/// `/t.Echo/Missing` with a trailers-only NOT_FOUND. Each call's path and
+/// body go to the returned list.
+type Calls = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+fn start_grpc_echo_upstream(rt: &tokio::runtime::Runtime) -> (u16, Calls) {
+    let listener = rt
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    rt.spawn(async move {
+        loop {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut conn = h2::server::handshake(tcp).await.unwrap();
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let seen = seen.clone();
+                    tokio::spawn(async move {
+                        let path = req.uri().path().to_string();
+                        let mut body = req.into_body();
+                        let mut received = Vec::new();
+                        while let Some(chunk) = body.data().await {
+                            let chunk = chunk.unwrap();
+                            let _ = body.flow_control().release_capacity(chunk.len());
+                            received.extend_from_slice(&chunk);
+                        }
+                        seen.lock().unwrap().push((path.clone(), received.clone()));
+                        let resp =
+                            http::Response::builder().header("content-type", "application/grpc");
+                        if path.ends_with("/Missing") {
+                            let resp = resp.header("grpc-status", "5").body(()).unwrap();
+                            respond.send_response(resp, true).unwrap();
+                            return;
+                        }
+                        let mut send = respond
+                            .send_response(resp.body(()).unwrap(), false)
+                            .unwrap();
+                        let mut trailers = http::HeaderMap::new();
+                        if path.ends_with("/Stream") {
+                            // a server stream: the message three times, apart
+                            for _ in 0..3 {
+                                send.send_data(received.clone().into(), false).unwrap();
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            }
+                            trailers.insert("grpc-status", "7".parse().unwrap());
+                            trailers.insert("grpc-message", "enough".parse().unwrap());
+                        } else {
+                            send.send_data(received.into(), false).unwrap();
+                            trailers.insert("grpc-status", "0".parse().unwrap());
+                        }
+                        send.send_trailers(trailers).unwrap();
+                    });
+                }
+            });
+        }
+    });
+    (port, calls)
+}
+
+#[test]
+fn grpc_transcode_turns_queries_and_json_into_grpc_calls() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (up, calls) = start_grpc_echo_upstream(&rt);
+    let proto = "syntax = \"proto3\"; package t;
+        message Req { string name = 1; int32 n = 2; repeated string tags = 3; }
+        service Echo { rpc Say(Req) returns (Req); rpc Missing(Req) returns (Req); }";
+    let route = |id: &str, method: &str| {
+        json!({"id": id, "uri": format!("/{id}"),
+               "upstream": {"scheme": "grpc", "nodes": {format!("127.0.0.1:{up}"): 1}},
+               "plugins": {"grpc-transcode": {"proto_id": "p", "service": "t.Echo", "method": method, "deadline": 1500}}})
+    };
+    let gw = start_gateway(json!({
+        "protos": [{"id": "p", "content": proto}],
+        "routes": [route("say", "Say"), route("missing", "Missing"), route("nope", "Nope")]
+    }));
+    let c = client();
+    // a GET has no body: the gateway sends the message all the same, and the
+    // connection stays usable
+    for _ in 0..3 {
+        let r = c
+            .get(format!("{}/say?name=world&n=5&tags=a&tags=b", gw.base))
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-type"], "application/json");
+        let v: Value = r.json().unwrap();
+        assert_eq!(v, json!({"name": "world", "n": 5, "tags": ["a", "b"]}));
+    }
+    let (path, body) = calls.lock().unwrap()[0].clone();
+    assert_eq!(path, "/t.Echo/Say");
+    assert_eq!(&body[..5], &[0, 0, 0, 0, body.len() as u8 - 5]);
+    let r = c
+        .post(format!("{}/say", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"name": "json", "n": "7"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<Value>().unwrap(),
+        json!({"name": "json", "n": 7, "tags": []})
+    );
+    let r = c
+        .post(format!("{}/say", gw.base))
+        .header("content-type", "application/json")
+        .body(r#"{"name": 5}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 400, "a number is no string");
+    // a gRPC error status maps to HTTP
+    assert_eq!(
+        c.get(format!("{}/missing", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        c.get(format!("{}/nope", gw.base)).send().unwrap().status(),
+        503
+    );
+}
+
+/// Decodes gRPC-Web text: base64 pieces, each padded on its own.
+fn grpc_web_text(body: &[u8]) -> Vec<u8> {
+    use base64::Engine;
+    let mut out = Vec::new();
+    let mut piece = Vec::new();
+    for (i, &c) in body.iter().enumerate() {
+        piece.push(c);
+        let ends = c == b'=' && body.get(i + 1) != Some(&b'=');
+        if ends || i + 1 == body.len() {
+            out.extend(
+                base64::engine::general_purpose::STANDARD
+                    .decode(&piece)
+                    .unwrap(),
+            );
+            piece.clear();
+        }
+    }
+    out
+}
+
+fn grpc_web_trailer(status: &str, message: &str) -> Vec<u8> {
+    let text = format!("grpc-status:{status}\r\ngrpc-message:{message}\r\n");
+    [
+        vec![0x80],
+        (text.len() as u32).to_be_bytes().to_vec(),
+        text.into_bytes(),
+    ]
+    .concat()
+}
+
+#[test]
+fn grpc_web_calls_reach_grpc_services_and_stream_back() {
+    use base64::Engine;
+    use std::io::Read;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (up, calls) = start_grpc_echo_upstream(&rt);
+    let upstream = json!({"scheme": "grpc", "nodes": {format!("127.0.0.1:{up}"): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "web", "uri": "/web/*", "upstream": upstream, "plugins": {"grpc-web": {}}},
+        {"id": "cors", "uri": "/cors/*", "upstream": upstream,
+         "plugins": {"grpc-web": {"cors_allow_headers": "content-type,x-grpc-web,authorization"},
+                     "cors": {"allow_origins": "https://app.example"}}}
+    ]}));
+    let c = client();
+    let frame = [&[0u8, 0, 0, 0, 3][..], b"\x0a\x01x"].concat();
+    let post = |path: &str, mime: &str, body: Vec<u8>| {
+        c.post(format!("{}{path}", gw.base))
+            .header("content-type", mime)
+            .header("x-grpc-web", "1")
+            .body(body)
+            .send()
+            .unwrap()
+    };
+
+    // binary: the message, then the trailers as a last frame; the connection
+    // stays usable
+    for _ in 0..2 {
+        let r = post(
+            "/web/t.Echo/Say",
+            "application/grpc-web+proto",
+            frame.clone(),
+        );
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["content-type"], "application/grpc-web+proto");
+        assert_eq!(r.headers()["access-control-allow-origin"], "*");
+        assert_eq!(
+            r.headers()["access-control-expose-headers"],
+            "grpc-message,grpc-status"
+        );
+        assert_eq!(
+            r.bytes().unwrap().to_vec(),
+            [frame.clone(), grpc_web_trailer("0", "")].concat()
+        );
+    }
+    let (path, body) = calls.lock().unwrap()[0].clone();
+    assert_eq!(path, "/t.Echo/Say", "the route's wildcard is the gRPC path");
+    assert_eq!(body, frame);
+
+    // text: base64 both ways
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&frame);
+    let r = post(
+        "/web/t.Echo/Say",
+        "application/grpc-web-text",
+        b64.into_bytes(),
+    );
+    assert_eq!(r.headers()["content-type"], "application/grpc-web-text");
+    assert_eq!(
+        grpc_web_text(&r.bytes().unwrap()),
+        [frame.clone(), grpc_web_trailer("0", "")].concat()
+    );
+
+    // a server stream comes as it is sent, its status at the end
+    let started = std::time::Instant::now();
+    let mut r = post("/web/t.Echo/Stream", "application/grpc-web", frame.clone());
+    let mut first = vec![0u8; frame.len()];
+    r.read_exact(&mut first).unwrap();
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(500),
+        "streamed"
+    );
+    let mut rest = Vec::new();
+    r.read_to_end(&mut rest).unwrap();
+    assert!(started.elapsed() >= std::time::Duration::from_millis(800));
+    assert_eq!(
+        [first, rest].concat(),
+        [frame.repeat(3), grpc_web_trailer("7", "enough")].concat()
+    );
+
+    // a trailers-only answer: the status in the headers, no frame
+    let r = post("/web/t.Echo/Missing", "application/grpc-web", frame.clone());
+    assert_eq!(r.headers()["grpc-status"], "5");
+    assert!(r.bytes().unwrap().is_empty());
+
+    // what the plugin refuses
+    let r = c
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{}/web/t.Echo/Say", gw.base),
+        )
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 204);
+    assert!(
+        r.headers().get("content-type").is_none(),
+        "a bare 204, as nginx's"
+    );
+    assert_eq!(r.headers()["access-control-allow-methods"], "POST");
+    assert_eq!(
+        r.headers()["access-control-allow-headers"],
+        "content-type,x-grpc-web,x-user-agent"
+    );
+    assert_eq!(
+        c.get(format!("{}/web/t.Echo/Say", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        405
+    );
+    assert_eq!(
+        post("/web/t.Echo/Say", "application/grpc", frame.clone()).status(),
+        400
+    );
+    assert_eq!(
+        post("/web/t.Echo/Say", "application/grpc-web", Vec::new()).status(),
+        400
+    );
+    assert_eq!(
+        post(
+            "/web/t.Echo/Say",
+            "application/grpc-web-text",
+            b"%%".to_vec()
+        )
+        .status(),
+        400
+    );
+
+    // with cors, the allowed origin is cors'
+    let r = c
+        .post(format!("{}/cors/t.Echo/Say", gw.base))
+        .header("content-type", "application/grpc-web")
+        .header("origin", "https://app.example")
+        .body(frame.clone())
+        .send()
+        .unwrap();
+    assert_eq!(
+        r.headers()["access-control-allow-origin"],
+        "https://app.example"
+    );
+    assert_eq!(
+        r.headers()["access-control-expose-headers"],
+        "grpc-message,grpc-status"
+    );
+}

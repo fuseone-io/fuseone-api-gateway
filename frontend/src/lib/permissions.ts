@@ -29,6 +29,7 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   { group: "Global Policies", permissions: ["global_rules:read", "global_rules:write"] },
   { group: "SSL Certificates", permissions: ["ssl:read", "ssl:write"] },
   { group: "Stream Proxy", permissions: ["stream_routes:read", "stream_routes:write"] },
+  { group: "gRPC Protos", permissions: ["protos:read", "protos:write"] },
   { group: "Secrets", permissions: ["secrets:read", "secrets:write"] },
   { group: "Event Gateway", permissions: ["kafka:read", "kafka:write"] },
   { group: "AI Gateway", permissions: ["ai_metrics:read"] },

@@ -26,6 +26,7 @@ const SEGMENT_KEY_MAP: Record<string, string> = {
   "data-planes": "dataPlanes",
   ssl: "ssl",
   "stream-routes": "streamRoutes",
+  protos: "protos",
   secrets: "secrets",
   monitoring: "monitoring",
   audit: "audit",

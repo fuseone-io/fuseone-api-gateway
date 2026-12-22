@@ -61,6 +61,7 @@ impl Source {
                     consumer_groups,
                     plugin_metadata,
                     secrets,
+                    protos,
                 ) = tokio::try_join!(
                     get("routes"),
                     get("services"),
@@ -70,7 +71,8 @@ impl Source {
                     get("global_rules"),
                     get("consumer_groups"),
                     get("plugin_metadata"),
-                    get("secrets")
+                    get("secrets"),
+                    get("protos")
                 )?;
                 Ok(Snapshot {
                     routes: parse_admin_list(&routes)?,
@@ -87,6 +89,7 @@ impl Source {
                     ssls: Vec::new(),
                     // Not an APISIX resource.
                     platform_flows: Vec::new(),
+                    protos: parse_admin_list(&protos)?,
                 })
             }
             Source::ControlPlane(_) => Err("the control plane streams, it is not polled".into()),

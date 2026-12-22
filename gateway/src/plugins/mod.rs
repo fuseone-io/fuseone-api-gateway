@@ -153,6 +153,14 @@ pub struct PluginCtx {
     pub ai: Option<Box<ai::AiCtx>>,
     /// What proxy-cache learned of the request, for its response phases.
     pub proxy_cache: Option<Box<cache::proxy_cache::State>>,
+    /// What grpc-transcode learned of the request, for its response phases.
+    pub grpc_transcode: Option<Box<transform::grpc_transcode::State>>,
+    /// What grpc-web learned of the request; the proxy translates the
+    /// response body with it as it streams.
+    pub grpc_web: Option<Box<transform::grpc_web::State>>,
+    /// cors allowed the request's origin (APISIX's `ctx.cors_allow_origins`):
+    /// grpc-web then leaves Access-Control-Allow-Origin to it.
+    pub cors_allow_origins: bool,
     /// Body of a plugin's reply when it is not text (a cached answer):
     /// sent in place of [`Reply::body`].
     pub reply_body: Option<bytes::Bytes>,
@@ -330,6 +338,14 @@ impl Reply {
     /// The page answered when a plugin rejects with a status only, shaped
     /// like nginx's default error page (APISIX answers that page).
     pub fn status_page(status: u16) -> Self {
+        if status == 204 {
+            // nginx sends a 204 bare: no page, no Content-Type
+            return Reply {
+                status,
+                headers: Vec::new(),
+                body: String::new(),
+            };
+        }
         // nginx's titles, where they differ from the standard reasons
         let nginx = match status {
             401 => Some("Authorization Required"),
@@ -679,6 +695,12 @@ pub fn build(
             request_validation::RequestValidation::from_conf(conf)?,
         ))),
         "hmac-auth" => Ok(Some(Box::new(hmac_auth::HmacAuth::from_conf(conf)?))),
+        "grpc-web" => Ok(Some(Box::new(transform::grpc_web::GrpcWeb::from_conf(
+            conf,
+        )?))),
+        "grpc-transcode" => Ok(Some(Box::new(
+            transform::grpc_transcode::GrpcTranscode::from_conf(conf)?,
+        ))),
         "response-rewrite" => Ok(Some(Box::new(
             response_rewrite::ResponseRewrite::from_conf(conf)?,
         ))),

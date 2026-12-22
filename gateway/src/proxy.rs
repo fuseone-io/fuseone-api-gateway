@@ -18,6 +18,7 @@ use bytes::Bytes;
 use log::warn;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
+use pingora::protocols::ALPN;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -180,6 +181,9 @@ pub struct Ctx {
     upstream_headers: Option<http::HeaderMap>,
     /// `ip:port` of the upstream node.
     upstream_addr: Option<String>,
+    /// The client's session, wrapped to send a plugin's body upstream for
+    /// a request that had none (see [`crate::inject`]).
+    injected: Option<crate::inject::Slot>,
 }
 
 impl Ctx {
@@ -416,6 +420,9 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             body.truncate(filters.limit());
             filters.run(&mut body, &mut ctx.plugin);
         }
+        if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+            body = web.whole(&body);
+        }
         note_response_encoding(&mut ctx.plugin, &h);
         capture_response_body(&mut ctx.plugin, &body);
         if let Some(level) = ctx.plugin.gzip {
@@ -483,6 +490,9 @@ async fn send_streamed(
         }
         whole.truncate(filters.limit());
         filters.run(&mut whole, &mut ctx.plugin);
+        if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+            whole = web.whole(&whole);
+        }
         capture_response_body(&mut ctx.plugin, &whole);
         h.remove_header("transfer-encoding");
         h.insert_header("content-length", whole.len().to_string())?;
@@ -505,6 +515,10 @@ async fn send_streamed(
         match part {
             Ok(b) if b.is_empty() => {}
             Ok(b) => {
+                let b = match ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+                    Some(web) => Bytes::from(web.chunk(&b)),
+                    None => b,
+                };
                 capture_response_body(&mut ctx.plugin, &b);
                 session.write_response_body(Some(b), false).await?;
             }
@@ -513,6 +527,15 @@ async fn send_streamed(
                 warn!("response body: {e}");
                 break;
             }
+        }
+    }
+    if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+        let tail = web.finish();
+        if !tail.is_empty() {
+            capture_response_body(&mut ctx.plugin, &tail);
+            session
+                .write_response_body(Some(tail.into()), false)
+                .await?;
         }
     }
     session.write_response_body(None, true).await?;
@@ -547,6 +570,7 @@ impl ProxyHttp for Gateway {
             upstream_done: None,
             upstream_headers: None,
             upstream_addr: None,
+            injected: None,
             body: None,
             gzip: None,
             mirror: None,
@@ -716,6 +740,9 @@ impl ProxyHttp for Gateway {
             let no_body = read.is_none() && session.is_body_empty();
             ctx.mirror = Some(mirror::Pending::new(url, read, no_body));
         }
+        if ctx.plugin.upstream_body.is_some() && session.is_body_empty() {
+            ctx.injected = Some(crate::inject::wrap(session));
+        }
         Ok(false)
     }
 
@@ -764,6 +791,10 @@ impl ProxyHttp for Gateway {
             }
         };
         let mut peer = HttpPeer::new(addr, balancer.tls, node.host.clone());
+        if balancer.grpc {
+            // h2c without TLS (no ALPN to ask), h2 by ALPN with it
+            peer.options.alpn = ALPN::H2;
+        }
         peer.options.verify_cert = balancer.verify;
         peer.options.verify_hostname = balancer.verify;
         peer.options.connection_timeout = balancer.timeouts.connect;
@@ -864,22 +895,29 @@ impl ProxyHttp for Gateway {
             up.insert_header("host", h)?;
         }
 
-        let xff = match up
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-        {
-            Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
-            _ => ctx.client_ip.clone(),
-        };
-        up.insert_header("x-forwarded-for", xff)?;
-        up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
-        up.insert_header(
-            "x-forwarded-proto",
-            if ctx.https { "https" } else { "http" },
-        )?;
-        if !ctx.host.is_empty() {
-            up.insert_header("x-forwarded-host", ctx.host.as_str())?;
+        if balancer.grpc {
+            // APISIX's @grpc_pass sets these three and none of proxy_pass's
+            // forwarding headers
+            up.insert_header("content-type", "application/grpc")?;
+            up.insert_header("te", "trailers")?;
+        } else {
+            let xff = match up
+                .headers
+                .get("x-forwarded-for")
+                .and_then(|v| v.to_str().ok())
+            {
+                Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
+                _ => ctx.client_ip.clone(),
+            };
+            up.insert_header("x-forwarded-for", xff)?;
+            up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
+            up.insert_header(
+                "x-forwarded-proto",
+                if ctx.https { "https" } else { "http" },
+            )?;
+            if !ctx.host.is_empty() {
+                up.insert_header("x-forwarded-host", ctx.host.as_str())?;
+            }
         }
 
         // Never trust a consumer identity sent by the client. (APISIX only
@@ -1040,6 +1078,10 @@ impl ProxyHttp for Gateway {
             resp.remove_header("content-length");
             resp.insert_header("transfer-encoding", "chunked")?;
             ctx.body = Some((filters, Vec::new()));
+        } else if ctx.plugin.grpc_web.as_deref().is_some_and(|w| w.active()) {
+            // gRPC-Web adds the trailer frame: the length is not the upstream's
+            resp.remove_header("content-length");
+            resp.insert_header("transfer-encoding", "chunked")?;
         }
         note_response_encoding(&mut ctx.plugin, resp);
         if let Some(level) = ctx.plugin.gzip {
@@ -1075,6 +1117,14 @@ impl ProxyHttp for Gateway {
                 *body = Some(Bytes::from(buf));
             }
         }
+        if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
+            // gRPC-Web: messages in the client's encoding, then the trailers
+            let mut out = body.take().map(|c| web.chunk(&c)).unwrap_or_default();
+            if end_of_stream {
+                out.extend_from_slice(&web.finish());
+            }
+            *body = (!out.is_empty()).then(|| Bytes::from(out));
+        }
         if let Some(chunk) = body.as_ref() {
             capture_response_body(&mut ctx.plugin, chunk);
         }
@@ -1097,7 +1147,33 @@ impl ProxyHttp for Gateway {
         Ok(None)
     }
 
+    /// An answer with trailers (gRPC) ends with them rather than with a last
+    /// body chunk: a body held for the plugins' filters, being compressed,
+    /// or translated to gRPC-Web, is finished here and sent in their place.
+    async fn response_trailer_filter(
+        &self,
+        session: &mut Session,
+        trailers: &mut http::HeaderMap,
+        ctx: &mut Ctx,
+    ) -> Result<Option<Bytes>> {
+        let web = match ctx.plugin.grpc_web.as_deref_mut().filter(|w| w.active()) {
+            Some(w) => {
+                // gRPC-Web carries the trailers in the body
+                w.trailers(trailers);
+                true
+            }
+            None => false,
+        };
+        let pending = web || ctx.body.is_some() || ctx.gzip.is_some();
+        let mut body = None;
+        self.response_body_filter(session, &mut body, true, ctx)?;
+        Ok(pending.then(|| body.unwrap_or_default()))
+    }
+
     async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
+        if let Some(slot) = ctx.injected.take() {
+            crate::inject::unwrap(session, &slot, e.is_some());
+        }
         let written = session.response_written().map(|r| r.status.as_u16());
         if ctx.plugin.upstream_status.is_none() && ctx.node.is_some() && e.is_some() {
             // the upstream could not be reached or did not answer in time

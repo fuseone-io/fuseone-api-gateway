@@ -127,7 +127,7 @@ func (s *BackupService) CreateBackup(ctx context.Context, cfg BackupConfig) (*Ba
 	// Collect and write APISIX resources
 	apisixResources := []string{
 		"routes", "services", "upstreams", "consumers",
-		"ssls", "global_rules", "plugin_configs", "stream_routes",
+		"ssls", "global_rules", "plugin_configs", "stream_routes", "protos",
 	}
 
 	apisixDir := filepath.Join(dir, "apisix")
@@ -380,7 +380,7 @@ func (s *BackupService) Restore(ctx context.Context, cfg BackupConfig, sha strin
 
 	// Restore APISIX resources in order: upstreams -> services -> routes (dependency order)
 	restoreOrder := []string{
-		"upstreams", "services", "consumers",
+		"protos", "upstreams", "services", "consumers",
 		"global_rules", "plugin_configs",
 		"routes", "stream_routes", "ssls",
 	}

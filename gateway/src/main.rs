@@ -138,6 +138,11 @@ struct Args {
     /// which measured 20-40% faster in bench/.
     #[arg(long, env = "FUSEONE_GW_WORK_STEALING", default_value_t = false, action = clap::ArgAction::Set)]
     work_stealing: bool,
+    /// Accept HTTP/2 without TLS (h2c, prior knowledge) on `--listen`, next
+    /// to HTTP/1.1, as APISIX's `http2 on`: gRPC clients use it. The TLS
+    /// listener negotiates HTTP/2 by ALPN either way.
+    #[arg(long, env = "FUSEONE_GW_HTTP2", default_value_t = true, action = clap::ArgAction::Set)]
+    http2: bool,
 
     /// Proxies (addresses or CIDRs, comma-separated) whose X-Forwarded-Proto
     /// is believed, e.g. a TLS-terminating load balancer. As APISIX's
@@ -274,6 +279,7 @@ fn main() {
     // serving N requests is reused N - 1 times (0 serves one, as nginx).
     options.keepalive_request_limit = Some(args.keepalive_requests.saturating_sub(1));
     options.h2_idle_timeout = Some(Duration::from_secs(args.keepalive_timeout_secs));
+    options.h2c = args.http2;
     app.server_options = Some(options);
     let mut proxy = Service::new(
         "fuseone-gw".to_string(),

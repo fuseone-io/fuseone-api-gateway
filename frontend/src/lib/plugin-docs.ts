@@ -1536,35 +1536,49 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "grpc-transcode": {
     overview:
-      "gRPC Transcode converts HTTP/JSON requests into gRPC calls and vice versa. This allows clients to access gRPC services using standard REST APIs without needing a gRPC client. The plugin uses Protocol Buffer definitions to handle the conversion automatically.",
+      "gRPC Transcode lets plain HTTP clients call a unary gRPC method. The request's JSON body (POST, PUT or PATCH with application/json), form body (other POSTs) or query string becomes the method's input message; the service's answer comes back as JSON, and gRPC statuses become HTTP ones (NOT_FOUND → 404, UNAUTHENTICATED → 401...). The messages come from a proto stored under gRPC Protos: a .proto file or a base64 descriptor set.",
     useCases: [
-      "Expose gRPC microservices as RESTful APIs for web and mobile clients",
-      "Allow browser-based applications to call gRPC services without gRPC-Web",
-      "Create a unified REST API gateway for a mix of REST and gRPC backend services",
-      "Enable API testing tools (Postman, curl) to interact with gRPC services",
+      "Expose a few gRPC methods to web, mobile or partner clients as JSON",
+      "Keep existing REST clients working while a service moves to gRPC",
+      "Call gRPC services from curl, Postman or low-code tools without a gRPC client",
     ],
     bestPractices: [
-      "Upload the .proto file definition to ensure correct transcoding",
-      "Map gRPC methods to RESTful HTTP methods (GET, POST, PUT, DELETE) following HTTP API design guidelines",
-      "Handle gRPC error codes to HTTP status code mapping explicitly",
+      "Store the proto first (Configuration > gRPC Protos); use a descriptor set (protoc --include_imports --descriptor_set_out) when it imports your own files",
+      "Use one route per method; restrict the route's methods to the ones clients use",
+      "Set a deadline so the service knows how long the caller waits",
+      "Use int64_as_string when 64-bit ids exceed JavaScript's safe integers",
     ],
     cautions: [
-      "Streaming gRPC methods are not fully supported via REST transcoding",
-      "Complex Protocol Buffer types (nested messages, oneofs) may require careful mapping",
-      "Performance overhead exists for JSON <-> Protobuf serialization/deserialization",
+      "Only unary methods are transcoded; streams need a gRPC client",
+      "Query and form values are strings: ?flag=false sends true (any non-empty value is true); send JSON for false",
+      "Fields are not read from path segments; use the body or the query",
+      "An empty list or map is written as {} in the JSON answer",
     ],
     examples: [
       {
-        title: "Basic gRPC Transcoding",
-        description: "Transcode HTTP requests to a gRPC service",
+        title: "Query or JSON to a gRPC method",
+        description: "GET /hello?name=Ana or a POST with {\"name\": \"Ana\"} calls Greeter.SayHello",
         config: {
-          proto_id: "1",
-          service: "example.UserService",
+          proto_id: "hello",
+          service: "helloworld.Greeter",
+          method: "SayHello",
+          deadline: 3000,
+        },
+      },
+      {
+        title: "Errors in the body, 64-bit ids as strings",
+        description: "Decodes the service's rich error details and keeps large integers exact",
+        config: {
+          proto_id: "users",
+          service: "users.UserService",
           method: "GetUser",
+          pb_option: ["int64_as_string", "enum_as_value"],
+          show_status_in_body: true,
+          status_detail_type: "google.rpc.ErrorInfo",
         },
       },
     ],
-    relatedPlugins: ["proxy-rewrite", "response-rewrite"],
+    relatedPlugins: ["proxy-rewrite", "response-rewrite", "proxy-cache"],
   },
 
   "fault-injection": {
@@ -1695,9 +1709,10 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
       "Enable progressive migration from REST to gRPC without breaking browser-based clients",
     ],
     bestPractices: [
-      "Ensure your upstream gRPC service is accessible via HTTP/2 from the gateway",
-      "Use the gRPC-Web text format (application/grpc-web-text) for better compatibility with browser debugging tools",
-      "Combine with CORS plugin to allow cross-origin gRPC-Web requests from browser applications",
+      "End the route's URI with a /* segment (e.g. /grpc/*): what it matches becomes the gRPC path, so /grpc/helloworld.Greeter/SayHello calls helloworld.Greeter/SayHello",
+      "Use an upstream with the grpc or grpcs scheme",
+      "Without the CORS policy any origin is allowed; add the CORS policy to restrict origins",
+      "Add the headers your client sends (e.g. authorization) to CORS Allow Headers",
     ],
     cautions: [
       "Server-side streaming works, but bidirectional streaming is not supported by the gRPC-Web protocol",
@@ -1707,11 +1722,16 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
     examples: [
       {
         title: "Enable gRPC-Web Support",
-        description: "Enable gRPC-Web protocol translation with default settings",
+        description: "On a route with URI /grpc/* and a grpc upstream: browsers call /grpc/<package.Service>/<Method>",
         config: {},
       },
+      {
+        title: "Clients that send a token",
+        description: "Lets browsers send an Authorization header, for an auth policy on the same route",
+        config: { cors_allow_headers: "content-type,x-grpc-web,x-user-agent,authorization" },
+      },
     ],
-    relatedPlugins: ["grpc-transcode", "cors", "proxy-rewrite"],
+    relatedPlugins: ["grpc-transcode", "cors", "key-auth"],
   },
 
   gzip: {

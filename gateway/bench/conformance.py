@@ -296,6 +296,10 @@ def setup(base):
     routes.update(block9d_routes())
     routes.update(cache_routes())
     routes.update(health_routes())
+    routes.update(grpc_routes())
+    transcode_protos(base)
+    routes.update(transcode_routes())
+    routes.update(grpc_web_routes())
     for rid, route in routes.items():
         if route.pop("no_upstream", False):
             admin(base, f"routes/{rid}", route)
@@ -1967,7 +1971,7 @@ def cases():
         ("not in group", "GET", "/conf/group", {"apikey": "conf-ann-key"}),
         ("plugin config no key", "GET", "/conf/pc", {}),
         ("plugin config key", "GET", "/conf/pc", {"apikey": "conf-ann-key"}),
-    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases() + cache_cases()
+    ] + wave1_cases() + block3_cases() + block3b_cases() + block4_cases() + block5_cases() + block6_cases() + block7_cases() + block8_cases() + graphql_cases() + threat_cases() + masking_cases() + callout_cases() + composition_cases() + meta_filter_cases() + block9_cases() + block9b_cases() + block9c_cases() + block9d_cases() + cache_cases() + transcode_cases()
 
 
 
@@ -2535,6 +2539,7 @@ def guard_normalized(resp):
 
 JSON_PARSE = re.compile(r"could not parse JSON request body: [^\"]*")
 SUPPORTED = re.compile(r"\(supported: ([^)]*)\)")
+GRPC_CT = re.compile(r'received unexpected content-type "(text/plain; charset=utf-8|application/json)"')
 GQL_JSON = re.compile(r"(?<=invalid graphql request, )[^\"]*")
 
 
@@ -2762,7 +2767,7 @@ def graphql_cache_cases():
     gq = lambda n, **h: {"X-V": str(n), "Content-Type": "application/graphql", **h}
     v = lambda n, **h: {"X-V": str(n), **h}
     body = lambda query, **kw: json.dumps({"query": query, **kw})
-    deep = lambda n: "{a" * n + "}" * n
+    deep = lambda n: "{" + field + "{a" * (n - 1) + "}" * n
     out = []
     for name, base in [("mem", "/conf/c5/gql-mem/q"), ("disk", "/conf/c5/gql-disk/q")]:
         g = f"gql {name}"
@@ -2796,12 +2801,12 @@ def graphql_cache_cases():
         ("gql put", "PUT", b, gq(1), "{ a }"),
         ("gql get without query", "GET", b, v(1)),
         ("gql get empty query", "GET", b + "?query=", v(1)),
-        ("gql get two queries", "GET", b + "?query=%7Ba%7D&query=%7Bb%7D", v(1)),
+        ("gql get two queries", "GET", b + f"?query=%7Ba%7D&query=%7Bb%7D&run={RUN}", v(1)),
         ("gql get plus", "GET", b + f"?query=%7B+{field}+%7D", v(1)),
         ("gql post empty", "POST", b, gq(1), ""),
         ("gql post text", "POST", b, v(1, **{"Content-Type": "text/plain"}), "{ a }"),
         ("gql post no type", "POST", b, v(1), "{ a }"),
-        ("gql json charset", "POST", b, js(1, **{"Content-Type": "application/json; charset=utf-8"}), body("{ a }")),
+        ("gql json charset", "POST", b, js(1, **{"Content-Type": "application/json; charset=utf-8"}), body(f"{{ {field} cs }}")),
         ("gql json invalid", "POST", b, js(1), "{"),
         ("gql json no query", "POST", b, js(1), "{}"),
         ("gql json null query", "POST", b, js(1), '{"query": null}'),
@@ -2813,12 +2818,300 @@ def graphql_cache_cases():
         ("gql subscription", "POST", b, gq(1), "subscription { a }"),
         ("gql null value", "POST", b, gq(1), "{ a(x: null) }"),
         ("gql deep objects", "POST", b, gq(1), "{ a(x: " + "{b: " * 65 + "1" + "}" * 65 + ") }"),
-        ("gql deep lists", "POST", b, gq(1), "{ a(x: " + "[" * 96 + "]" * 96 + ") }"),
+        ("gql deep lists", "POST", b, gq(1), "{ " + field + "(x: " + "[" * 96 + "]" * 96 + ") }"),
         ("gql deeper lists", "POST", b, gq(1), "{ a(x: " + "[" * 97 + "]" * 97 + ") }"),
-        ("gql list types", "POST", b, gq(1), "query Q($v: " + "[" * 12 + "Int!" + "]!" * 12 + ") { a }"),
+        ("gql list types", "POST", b, gq(1), "query Q($v: " + "[" * 12 + "Int!" + "]!" * 12 + ") { " + field + " }"),
         ("gql purge api unknown", "GET", "/apisix/plugin/graphql-proxy-cache/memory/x/y", {}),
     ]
     return out
+
+
+GRPC_DIR = __import__("os").path.join(__import__("os").path.dirname(__file__), "grpc")
+
+
+def transcode_protos(base):
+    """grpcbin's proto as source, hello's as a compiled descriptor set, and
+    one with maps over field numbers grpcbin echoes. (The Admin API refuses
+    a proto that does not compile.)"""
+    read = lambda name: open(__import__("os").path.join(GRPC_DIR, name)).read()
+    admin(base, "protos/gt-bin", {"content": read("grpcbin.proto")})
+    admin(base, "protos/gt-hello", {"content": read("hello.protoset.b64").strip()})
+    admin(base, "protos/gt-map", {"content": """syntax = "proto3"; package grpcbin;
+message Sub { string f_string = 1; }
+message M { map<string, string> m = 2; Sub s = 7; map<string, Sub> ms = 14; }
+service GRPCBin { rpc DummyUnary(M) returns (M); }"""})
+
+
+def transcode_routes():
+    """grpc-transcode over grpcbin: JSON, forms and queries become calls."""
+    up = {"scheme": "grpc", "type": "roundrobin", "nodes": {"grpc:9000": 1}}
+    def r(name, method, proto="gt-bin", service="grpcbin.GRPCBin", **conf):
+        return {f"g6t-{name}": {"uri": f"/conf/g6t/{name}", "upstream": up, "plugins": {"grpc-transcode": {
+            "proto_id": proto, "service": service, "method": method, **conf}}}}
+    routes = {}
+    for route in [
+        r("dummy", "DummyUnary"),
+        r("opts", "DummyUnary", pb_option=["enum_as_value", "int64_as_string", "no_default_values"]),
+        r("hex", "DummyUnary", pb_option=["int64_as_hexstring", "use_default_metatable"]),
+        r("use", "DummyUnary", pb_option=["use_default_values", "enum_as_value"]),
+        r("index", "Index"),
+        r("headers", "HeadersUnary", deadline=1500),
+        r("err", "SpecificError"),
+        r("err-body", "SpecificError", show_status_in_body=True),
+        r("err-detail", "SpecificError", show_status_in_body=True, status_detail_type="grpcbin.EmptyMessage"),
+        r("nomethod", "Nope"),
+        r("hello", "SayHello", proto="gt-hello", service="hello.HelloService"),
+        r("map", "DummyUnary", proto="gt-map"),
+        r("noproto", "DummyUnary", proto="gt-none"),
+    ]:
+        routes.update(route)
+    return routes
+
+
+def transcode_cases():
+    j = {"Content-Type": "application/json"}
+    form = {"Content-Type": "application/x-www-form-urlencoded"}
+    d = "/conf/g6t/dummy"
+    out = [
+        ("g6t query", "GET", d + "?f_string=a&f_int32=5&f_bool=true&f_float=1.5&f_enum=ENUM_1&f_strings=x&f_strings=y", {}),
+        ("g6t query bare key", "GET", d + "?f_bool", {}),
+        ("g6t query bad", "GET", d + "?f_string", {}),
+        ("g6t query int32 text", "GET", d + "?f_int32=abc&f_int64=0x10", {}),
+        ("g6t empty", "GET", d, {}),
+        ("g6t json", "POST", d, j, '{"f_string":"a","f_int64":"9007199254740993","f_sub":{"f_string":"s"},"f_subs":[{"f_string":"t"},{}]}'),
+        ("g6t json put", "PUT", d, j, '{"f_string":"put"}'),
+        ("g6t json delete", "DELETE", d + "?f_string=q", j, '{"f_string":"del"}'),
+        ("g6t json invalid", "PATCH", d + "?f_string=q", j, "not json"),
+        ("g6t json false", "POST", d, j, "false"),
+        ("g6t json string", "POST", d, j, '"str"'),
+        ("g6t json array", "POST", d, j, "[1]"),
+        ("g6t form", "POST", d, form, "f_string=a&f_int32=7&f_strings=x&f_strings=y"),
+        ("g6t post any body", "POST", d + "?f_string=q", {"Content-Type": "text/plain"}, "f_string=a"),
+        ("g6t escapes", "POST", d, j, '{"f_string":"a\\u0001b\\"/\\u007f\\n"}'),
+        ("g6t grpc-web", "POST", d, {**j, "X-Grpc-Web": "1"}, '{"f_string":"w"}'),
+        ("g6t opts", "GET", "/conf/g6t/opts?f_int64=4294967296&f_enum=ENUM_2&f_string=s", {}),
+        ("g6t opts small", "GET", "/conf/g6t/opts?f_int64=-2147483648&f_int32=0", {}),
+        ("g6t hex", "GET", "/conf/g6t/hex?f_int64=-9007199254740993", {}),
+        ("g6t use defaults", "GET", "/conf/g6t/use?f_string=a&f_enum=ENUM_1", {}),
+        ("g6t index", "GET", "/conf/g6t/index", {}),
+        ("g6t headers", "GET", "/conf/g6t/headers", {"User-Agent": "bench"}),
+        ("g6t status", "POST", "/conf/g6t/err", j, '{"code":5,"reason":"nope"}'),
+        ("g6t status unauth", "GET", "/conf/g6t/err?code=16", {}),
+        ("g6t status unknown code", "GET", "/conf/g6t/err?code=42", {}),
+        ("g6t status ok", "GET", "/conf/g6t/err?code=0", {}),
+        ("g6t status in body", "GET", "/conf/g6t/err-body?code=3&reason=bad", {}),
+        ("g6t status detail type", "GET", "/conf/g6t/err-detail?code=3", {}),
+        ("g6t no method", "GET", "/conf/g6t/nomethod", {}),
+        ("g6t proto2 descriptor set", "POST", "/conf/g6t/hello", j, '{"greeting":"oi"}'),
+        ("g6t proto2 required missing", "GET", "/conf/g6t/hello", {}),
+        ("g6t no proto", "GET", "/conf/g6t/noproto?f_string=a", {}),
+        # (both maps at once: APISIX adds one's entries to the other's, an
+        # order-dependent leak fuseone-gw does not reproduce)
+        ("g6t map", "POST", "/conf/g6t/map", j, '{"m":{"a":"x","b":"y"},"s":{"f_string":"z"}}'),
+        ("g6t map of messages", "POST", "/conf/g6t/map", j, '{"ms":{"k":{"f_string":"v"}},"s":{"f_string":"z"}}'),
+        ("g6t map empty", "POST", "/conf/g6t/map", j, '{"m":[],"ms":{}}'),
+        ("g6t map bad value", "POST", "/conf/g6t/map", j, '{"m":{"a":5}}'),
+        ("g6t map message raw", "POST", "/conf/g6t/map", j, '{"ms":{"a":{"f_string":5}}}'),
+    ]
+    # the coercions APISIX's Lua makes, field by field
+    values = ['5', '5.5', '2147483648', '9007199254740993', '1e20', '"5"', '"0x10"', '" 7"', '"abc"', '""',
+              '"ENUM_1"', 'true', 'false', 'null', '[]', '{}', '[1]', '["a"]', '"inf"', '"nan"', '"#5"', '"+-5"',
+              '[false]', '[null]']
+    fields = ["f_string", "f_int32", "f_int64", "f_bool", "f_float", "f_enum", "f_bytes", "f_strings",
+              "f_int32s", "f_int64s", "f_bools", "f_floats", "f_enums", "f_subs", "f_sub"]
+    for f in fields:
+        for v in values:
+            if f in ("f_sub", "f_subs") and not v.startswith(("[", "{")):
+                continue
+            out.append((f"g6t {f} {v}", "POST", d, j, f'{{"{f}": {v}}}'))
+    # Left out: requests APISIX answers 500 (a message field given a number,
+    # a string or null; a body of a number or null). Its Lua error leaves the
+    # worker on the proto's protobuf state, and opentelemetry's exporter
+    # then fails on that worker until APISIX restarts. Unit tests cover them.
+    return out
+
+
+def grpc_routes():
+    """gRPC upstreams (bench `grpc`: grpcbin), told apart by authority."""
+    up = lambda scheme="grpc", node="grpc:9000", **kw: {"scheme": scheme, "type": "roundrobin", "nodes": {node: 1}, **kw}
+    r = lambda name, plugins=None, **upstream: {"uri": "/*", "hosts": [f"{name}.grpc.test"],
+                                                "plugins": plugins or {}, "upstream": up(**upstream)}
+    return {
+        "g6-open": r("open"),
+        "g6-auth": r("auth", {"key-auth": {}}),
+        "g6-deny": r("deny", {"ip-restriction": {"blacklist": ["0.0.0.0/0"]}}),
+        "g6-rewrite": r("rewrite", {"proxy-rewrite": {"headers": {"set": {"x-env": "bench"}, "remove": ["x-drop"]}}}),
+        "g6-tls": r("tls", scheme="grpcs", node="grpc:9001", tls={"verify": False}),
+        "g6-down": r("down", node="127.0.0.1:1"),
+        "g6-retry": {"uri": "/*", "hosts": ["retry.grpc.test"], "upstream": {
+            "scheme": "grpc", "type": "roundrobin", "nodes": {"127.0.0.1:1": 1, "grpc:9000": 1}}},
+        "g6-node": r("node", pass_host="node"),
+        "g6-rewrite-host": r("host", pass_host="rewrite", upstream_host="inner.grpc.test"),
+    }
+
+
+GRPC_CASES = [
+    # (name, authority, grpcurl arguments after the address)
+    ("list", "open", "list"),
+    ("describe", "open", "describe hello.HelloService"),
+    ("unary", "open", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("server stream", "open", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/LotsOfReplies"),
+    ("client stream", "open", "-d '{\"greeting\":\"a\"}{\"greeting\":\"b\"}{\"greeting\":\"c\"}' {addr} hello.HelloService/LotsOfGreetings"),
+    ("bidi stream", "open", "-d '{\"greeting\":\"a\"}{\"greeting\":\"b\"}' {addr} hello.HelloService/BidiHello"),
+    ("status", "open", "-d '{\"code\":5,\"reason\":\"nope\"}' {addr} grpcbin.GRPCBin/SpecificError"),
+    ("status unknown", "open", "-d '{\"code\":2,\"reason\":\"x\"}' {addr} grpcbin.GRPCBin/SpecificError"),
+    ("metadata", "open", "-H 'x-forwarded-for: 1.2.3.4' -H 'x-custom: a' {addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("large message", "open", "-d @ {addr} grpcbin.GRPCBin/DummyUnary < /tmp/large.json | md5sum"),
+    ("unknown method", "open", "{addr} hello.HelloService/Nope"),
+    ("auth missing", "auth", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("auth wrong", "auth", "-H 'apikey: nope' -d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("auth consumer", "auth", "-H 'apikey: conf-ann-key' {addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("denied", "deny", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("rewrite headers", "rewrite", "-H 'x-drop: 1' {addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("grpcs upstream", "tls", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("grpcs stream", "tls", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/LotsOfReplies"),
+    ("retry", "retry", "-d '{\"greeting\":\"a\"}' {addr} hello.HelloService/SayHello"),
+    ("retry again", "retry", "-d '{\"greeting\":\"b\"}' {addr} hello.HelloService/SayHello"),
+    ("upstream down", "down", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("pass_host node", "node", "{addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("pass_host rewrite", "host", "{addr} grpcbin.GRPCBin/HeadersUnary"),
+    ("tls listener", "open@tls", "-d '{\"greeting\":\"oi\"}' {addr} hello.HelloService/SayHello"),
+    ("tls listener stream", "open@tls", "-d '{\"greeting\":\"a\"}{\"greeting\":\"b\"}' {addr} hello.HelloService/BidiHello"),
+]
+
+
+def grpc_answers(host):
+    """Every GRPC_CASES call against one gateway (by its compose name), in
+    one grpcurl container: name -> exit status and output."""
+    lines = ['printf \'{"f_string": "%s"}\' "$(head -c 300000 /dev/zero | tr "\\0" x)" > /tmp/large.json']
+    for name, authority, call in GRPC_CASES:
+        target, tls = (f"{host}:9443", "-insecure -servername bench.test") if authority.endswith("@tls") else (f"{host}:9080", "-plaintext")
+        authority = authority.split("@")[0] + ".grpc.test"
+        call = call if "{addr}" in call else call.replace("list", "{addr} list").replace("describe", "{addr} describe", 1)
+        cmd = f"grpcurl {tls} -max-time 10 -authority {authority} " + call.replace("{addr}", target)
+        lines.append(f"echo '=== {name}'; {cmd} 2>&1; echo \"exit=$?\"")
+    out = subprocess.run(["docker", "run", "--rm", "--network", "fogw-bench_default", "--entrypoint", "sh",
+                          "fullstorydev/grpcurl:latest-alpine", "-c", "\n".join(lines)],
+                         capture_output=True, text=True, timeout=300).stdout
+    answers = {}
+    for block in out.split("=== ")[1:]:
+        name, _, rest = block.partition("\n")
+        # plugin replies: JSON labeled text/plain by APISIX (see comparable)
+        answers[name] = GRPC_CT.sub("<content-type>", rest.strip())
+    return answers
+
+
+def grpc_web_routes():
+    """grpc-web over grpcbin: the route's wildcard is the gRPC path."""
+    up = {"scheme": "grpc", "type": "roundrobin", "nodes": {"grpc:9000": 1}}
+    def r(name, uri=None, upstream=up, **plugins):
+        return {f"g6w-{name}": {"uri": uri or f"/conf/g6w/{name}/*", "upstream": upstream,
+                                "plugins": {"grpc-web": {}, **plugins}}}
+    routes = {}
+    for route in [
+        r("bin"),
+        r("exact", uri="/conf/g6w/exact"),
+        r("small", **{"grpc-web": {"max_req_body_size": 10, "cors_allow_headers": "a,b"}}),
+        r("cors", cors={"allow_origins": "https://app.example", "allow_headers": "x-a"}),
+        r("auth", **{"key-auth": {}}),
+        r("down", upstream={"scheme": "grpc", "type": "roundrobin", "nodes": {"127.0.0.1:9": 1}}),
+    ]:
+        routes.update(route)
+    return routes
+
+
+def grpc_web_frame(message):
+    return b"\0" + len(message).to_bytes(4, "big") + message
+
+
+GRPC_WEB_HELLO = grpc_web_frame(b"\x0a\x02oi")
+GRPC_WEB_CASES = [
+    # name, method, path, headers, body
+    ("hello", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("hello +proto", "POST", "/conf/g6w/bin/hello.HelloService/SayHello?a=1", {"Content-Type": "application/grpc-web+proto"}, GRPC_WEB_HELLO),
+    ("hello text", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(GRPC_WEB_HELLO)),
+    ("hello text+proto", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text+proto"}, base64.b64encode(GRPC_WEB_HELLO)),
+    ("text unpadded", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(grpc_web_frame(b"\x0a\x01o")).rstrip(b"=")),
+    ("text invalid", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, b"%%%%"),
+    ("stream", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/DummyServerStream", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"\x0a\x01x")),
+    ("stream text", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/DummyServerStream", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(grpc_web_frame(b"\x0a\x01x"))),
+    ("error status", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/SpecificError", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"\x08\x03\x12\x03bad")),
+    ("error text", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/SpecificError", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(grpc_web_frame(b"\x08\x05"))),
+    ("unknown method", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/Nope", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("empty message", "POST", "/conf/g6w/bin/grpcbin.GRPCBin/Empty", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"")),
+    ("no wildcard", "POST", "/conf/g6w/exact", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("preflight", "OPTIONS", "/conf/g6w/bin/hello.HelloService/SayHello", {"Origin": "https://x.example", "Access-Control-Request-Method": "POST"}, None),
+    ("preflight custom", "OPTIONS", "/conf/g6w/small/hello.HelloService/SayHello", {}, None),
+    ("get", "GET", "/conf/g6w/bin/hello.HelloService/SayHello", {}, None),
+    ("grpc content type", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc"}, GRPC_WEB_HELLO),
+    ("charset", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web; charset=utf-8"}, GRPC_WEB_HELLO),
+    ("no content type", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {}, GRPC_WEB_HELLO),
+    ("empty body", "POST", "/conf/g6w/bin/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, b""),
+    ("too large", "POST", "/conf/g6w/small/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO + b"\0\0"),
+    ("fits", "POST", "/conf/g6w/small/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, grpc_web_frame(b"\x0a\x01o")),
+    ("cors origin", "POST", "/conf/g6w/cors/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web", "Origin": "https://app.example"}, GRPC_WEB_HELLO),
+    ("cors other origin", "POST", "/conf/g6w/cors/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web", "Origin": "https://evil.example"}, GRPC_WEB_HELLO),
+    ("cors preflight", "OPTIONS", "/conf/g6w/cors/hello.HelloService/SayHello", {"Origin": "https://app.example", "Access-Control-Request-Method": "POST"}, None),
+    ("auth refused", "POST", "/conf/g6w/auth/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web"}, GRPC_WEB_HELLO),
+    ("upstream down", "POST", "/conf/g6w/down/hello.HelloService/SayHello", {"Content-Type": "application/grpc-web-text"}, base64.b64encode(GRPC_WEB_HELLO)),
+]
+GRPC_WEB_HEADERS = ("content-type", "access-control-allow-origin", "access-control-allow-methods",
+                    "access-control-allow-headers", "access-control-expose-headers", "access-control-max-age",
+                    "grpc-status", "grpc-message")
+
+
+def grpc_web_text_decoded(body):
+    """gRPC-Web text: base64 pieces, each padded on its own (APISIX encodes
+    each chunk nginx hands it, which differ from the gateway's)."""
+    out = b""
+    for piece in re.findall(rb"[A-Za-z0-9+/]*=*", body):
+        if piece:
+            out += base64.b64decode(piece + b"=" * (-len(piece) % 4))
+    return out
+
+
+def grpc_web_answer(base, method, path, headers, body):
+    req = urllib.request.Request(base + path, method=method, headers=headers, data=body)
+    try:
+        r = OPENER.open(req, timeout=10)
+    except urllib.error.HTTPError as e:
+        r = e
+    with r:
+        got = {k.lower(): v for k, v in r.headers.items()}
+        data = r.read()
+    status = r.status if hasattr(r, "status") else r.code
+    if got.get("content-type", "").startswith("application/grpc-web-text") and status == 200 or "down" in path:
+        data = grpc_web_text_decoded(data)
+    text = SIGNATURE.sub("<hr>SIGNATURE</body>", data.decode("latin-1"))
+    return status, {h: got.get(h) for h in GRPC_WEB_HEADERS}, text
+
+
+def grpc_web_crosscheck(args):
+    """grpc-web through both gateways: unary calls and server streams, binary
+    and text, statuses in trailers and in headers, CORS, refusals."""
+    results = []
+    for name, method, path, headers, body in GRPC_WEB_CASES:
+        a, g = (grpc_web_answer(base, method, path, headers, body) for base in (args.apisix, args.gw))
+        results.append((f"grpc-web {name}", a == g, "" if a == g else f"\n       apisix:     {a}\n       fuseone-gw: {g}"))
+    return results
+
+
+def grpc_crosscheck(args):
+    """gRPC through both gateways with grpcurl: reflection, every streaming
+    kind, statuses, metadata, plugins, grpcs upstreams, the TLS listener;
+    and a gRPC route called over HTTP/1.1."""
+    a, g = grpc_answers("apisix"), grpc_answers("fuseone-gw")
+    results = []
+    for name, _, _ in GRPC_CASES:
+        same = a.get(name) == g.get(name)
+        results.append((f"grpc {name}", same and name in a,
+                        "" if same else f"\n       apisix:     {a.get(name)!r}\n       fuseone-gw: {g.get(name)!r}"))
+    frame = "\0\0\0\0\x04\n\x02oi"
+    h1 = [comparable(http("POST", base + "/hello.HelloService/SayHello",
+                          {"Host": "open.grpc.test", "Content-Type": "application/grpc"}, frame), True)
+          for base in (args.apisix, args.gw)]
+    results.append(("grpc over http/1.1", h1[0] == h1[1], "" if h1[0] == h1[1] else f"\n       apisix:     {h1[0]}\n       fuseone-gw: {h1[1]}"))
+    return results
 
 
 def graphql_cache_crosscheck(args):
@@ -2988,6 +3281,12 @@ def main():
         if path.startswith(("/conf/b9/", "/conf/b9c/", "/conf/b9d/")):
             full = True
             a, g = ai_normalized(a), ai_normalized(g)
+        if path.startswith("/conf/g6t/"):
+            # the transcoded answer is cjson's: keys in random order; grpcbin
+            # echoes the listener's port
+            full = True
+            a, g = ((r[0], r[1], r[2].replace(port, "PORT")) for r, port in ((a, "19080"), (g, "29080")))
+            a, g = json_normalized(a), json_normalized(g)
         if path.startswith("/conf/b5/") and a[0] == 200:
             a, g = userinfo_decoded(a), userinfo_decoded(g)
         if name.startswith("gql json invalid"):
@@ -3007,7 +3306,7 @@ def main():
     for name, ok, detail in logs:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} log {name}{detail}")
-    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
+    intro = normalization_crosscheck(args) + secrets_crosscheck(args) + kafka_crosscheck(args) + rocketmq_crosscheck(args) + introspection_crosscheck(args) + graphql_fuzz(args) + graphql_cache_crosscheck(args) + grpc_crosscheck(args) + grpc_web_crosscheck(args) + callout_crosscheck(args) + composition_crosscheck(args) + otel_crosscheck(args) + oidc_jwt_check(args) + health_crosscheck(args)
     for name, ok, detail in intro:
         failures += not ok
         print(f"  {'ok  ' if ok else 'DIFF'} {name}{detail}")

@@ -171,8 +171,11 @@ func TestWritesAreRecordedWithTheStoredValue(t *testing.T) {
 	if err := c.Delete(ctx, "routes", "r1"); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := c.CreateWithID(ctx, "protos", "hello", json.RawMessage(`{"content":"syntax = \"proto3\";"}`)); err != nil {
+		t.Fatal(err)
+	}
 
-	if len(rec.got) != 4 {
+	if len(rec.got) != 5 {
 		t.Fatalf("recorded %d changes: %+v", len(rec.got), rec.got)
 	}
 	put := rec.got[0]
@@ -191,6 +194,10 @@ func TestWritesAreRecordedWithTheStoredValue(t *testing.T) {
 	}
 	if del := rec.got[3]; del.op != "delete" || del.kind != "routes" || del.id != "r1" {
 		t.Fatalf("delete: %+v", del)
+	}
+	// grpc-transcode's protos reach the data planes too
+	if p := rec.got[4]; p.kind != "protos" || p.id != "hello" || p.value["content"] == nil {
+		t.Fatalf("protos: %+v", p)
 	}
 }
 
