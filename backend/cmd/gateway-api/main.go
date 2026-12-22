@@ -249,6 +249,7 @@ func main() {
 	pluginMetadataHandler := handler.NewAPISIXResourceHandler(registry, auditLogger, "plugin_metadata")
 	streamRouteHandler := handler.NewAPISIXResourceHandler(registry, auditLogger, "stream_routes")
 	apisixSecretHandler := handler.NewAPISIXResourceHandler(registry, auditLogger, "secrets")
+	protoHandler := handler.NewAPISIXResourceHandler(registry, auditLogger, "protos")
 
 	// Setup router
 	gin.SetMode(gin.ReleaseMode)
@@ -392,6 +393,7 @@ func main() {
 		registerResourceRoutes(api, "apisix/plugin-metadata", pluginMetadataHandler, "plugins")
 		registerResourceRoutes(api, "apisix/stream-routes", streamRouteHandler, "stream_routes")
 		registerResourceRoutes(api, "apisix/secrets", apisixSecretHandler, "secrets")
+		registerResourceRoutes(api, "apisix/protos", protoHandler, "protos")
 
 		// Data planes: anyone who sees monitoring sees them; revoking is an admin's.
 		api.GET("/data-planes", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.List)

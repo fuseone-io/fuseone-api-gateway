@@ -100,7 +100,8 @@
     "administration": "Administration",
     "auditLog": "Audit Log",
     "settings": "Settings",
-    "documentation": "Documentation"
+    "documentation": "Documentation",
+    "grpcProtos": "gRPC Protos"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
@@ -130,7 +131,8 @@
     "sla": "SLA",
     "traces": "Traces",
     "design": "Design Studio",
-    "tracing": "Tracing"
+    "tracing": "Tracing",
+    "protos": "gRPC Protos"
   },
   "navUser": {
     "profile": "Profile",
@@ -2653,6 +2655,41 @@
       "never": "Never connected",
       "revoked": "Revoked",
       "expired": "Certificate expired"
+    }
+  },
+  "protos": {
+    "title": "gRPC Protos",
+    "description": "Protocol buffer definitions for gRPC transcoding",
+    "info": "A proto holds a .proto file or a base64 descriptor set. Routes with the gRPC Transcode policy name it by ID and call one unary method of its services, so HTTP clients can send JSON, forms or query strings and get JSON back.",
+    "newProto": "New Proto",
+    "search": "Search by ID, description or service",
+    "empty": "No protos yet",
+    "noMatch": "No protos match the search",
+    "id": "ID",
+    "format": "Format",
+    "services": "Services",
+    "descriptionLabel": "Description",
+    "descriptionPlaceholder": "What this proto is for",
+    "source": ".proto source",
+    "descriptorSet": "Descriptor set",
+    "content": "Content",
+    "upload": "Load file",
+    "contentHelp": "Paste a .proto file, or load one. Imports of protobuf's well-known types resolve; for imports of your own files, load a descriptor set: protoc --include_imports --descriptor_set_out=api.pb api.proto",
+    "methodsTitle": "Unary methods found",
+    "noUnary": "no unary methods",
+    "dialogDescription": "Routes reference the proto by its ID, which cannot change later.",
+    "editTitle": "Edit proto {id}",
+    "created": "Proto created",
+    "updated": "Proto updated",
+    "saveFailed": "Could not save the proto",
+    "deleted": "Proto deleted",
+    "deleteFailed": "Could not delete the proto",
+    "deleteTitle": "Delete proto?",
+    "deleteDescription": "Routes that transcode with {id} will be served without transcoding.",
+    "errors": {
+      "id": "The ID takes 1 to 64 letters, digits, '-', '_' or '.'",
+      "content": "The content is empty",
+      "tooLarge": "The content exceeds 1 MiB"
     }
   }
 }

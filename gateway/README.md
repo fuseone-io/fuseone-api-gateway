@@ -298,7 +298,8 @@ form or query arguments become the method's input message, and its answer comes 
 JSON. The messages come from a `protos` resource (as APISIX's `/apisix/admin/protos`): a
 `.proto` file (imports of protobuf's well-known types resolve) or a base64
 `FileDescriptorSet` (`protoc --include_imports --descriptor_set_out`). Protos compile when
-the configuration loads, through a pure Rust compiler (no `protoc`).
+the configuration loads, through a pure Rust compiler (no `protoc`). The console manages them
+under Configuration > gRPC Protos, and the control plane sends them to the data planes.
 
 Requests and answers go through a port of what APISIX does with lua-protobuf and cjson,
 measured field by field against APISIX: `map_message`'s choice of the request table (JSON
