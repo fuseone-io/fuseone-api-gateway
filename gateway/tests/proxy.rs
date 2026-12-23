@@ -2127,7 +2127,7 @@ fn ai_routes_call_the_provider_and_count_tokens() {
     // tokens in the metrics
     let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
     assert!(
-        metrics.contains("fuseone_gw_llm_completion_tokens_total{model=\"m\",node=\"ai-proxy-openai-compatible\",route=\"chat\"} 10"),
+        metrics.contains("fuseone_gw_llm_completion_tokens_total{model=\"m\",node=\"ai-proxy-openai-compatible\",provider=\"openai-compatible\",route=\"chat\"} 10"),
         "{metrics}"
     );
 }
