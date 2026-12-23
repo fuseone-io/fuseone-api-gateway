@@ -640,19 +640,39 @@ the reference, passes 5312. The differences:
   absolute URI gains a trailing `/` (1), and `CONNECT` is not proxied (1).
 - 4 tests the reference fails pass here.
 
+**Detection** ([GoTestWAF](https://github.com/wallarm/gotestwaf), 667
+attacks with evasions and 141 legitimate texts, `block` mode):
+
+| Profile | Attacks blocked | Legitimate texts let through |
+|---|---|---|
+| Paranoia level 1 | 49% | 91% |
+| Paranoia level 1, without the PHP, Java and IIS groups (933, 944, 952-954) | 49% | 91% |
+| Paranoia level 2 | 58% | 38% |
+| Paranoia level 3 | 60% | 28% |
+| Paranoia level 4 | 65% | 0% |
+
+Coraza's own server, with the same rules at level 1, blocks the same attacks
+(330 of 668 against 329 of 667 here): the gateway loses nothing to the
+engine. Above level 1 the Core Rule Set needs exceptions for the
+application's own traffic (`directives`, `remove_rules`) before it can
+block. Leaving out the generic groups (930, 931, 934) does cost detection:
+file inclusion attacks went from 100% to 25% blocked.
+
 **Cost**, on the bench (2 threads, one physical core, 64 connections, clean
 traffic, `block` mode):
 
 | Route | GET, requests/s | 1.3 KiB JSON POST, requests/s |
 |---|---|---|
 | No profile | 33k | 27k |
-| CRS, paranoia level 1 | 2.9k | 450 |
-| Same, without the groups for PHP, Java, IIS, file and remote inclusion, web shells and data leaks | 4.0k | 630 |
+| Paranoia level 1 | 3.0k | 445 |
+| Same, without the PHP, Java and IIS groups | 3.4k | 500 |
 
 One request at a time, the full profile adds 0.34 ms to a GET and 2.7 ms to
 the JSON POST (p50). That is the engine's CRS cost (coraza-rs records
 0.86 ms for CRS phases 1 and 2 with ten arguments), not the gateway's: bind
 profiles where the risk is, and leave out the groups that do not apply.
+The allocator does not change it: jemalloc measured as mimalloc (the
+default), the system allocator 10% slower.
 
 Known limits: a chunked request body over 64 KiB that the WAF reads cannot be
 sent on (413, as with plugins that read the body); a body declared over the
