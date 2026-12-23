@@ -100,6 +100,7 @@ requests and slow clients):
 |---|---|---|
 | Request headers sent within | 60s, from the connection or the request's first byte (`client_header_timeout`; a byte now and then does not keep a connection) | `--client-header-timeout-secs` |
 | Idle kept-alive connection | 60s, HTTP/2 included (`keepalive_timeout`) | `--keepalive-timeout-secs` |
+| Upstream connect, send and between two reads, when the upstream sets no `timeout` | 60s each, then 504 (`proxy_connect_timeout`, `proxy_send_timeout`, `proxy_read_timeout`); gRPC streams too | `--upstream-timeout-secs` |
 | Requests per HTTP/1.1 connection | 1000 (`keepalive_requests`); HTTP/2 connections are limited by idle time only | `--keepalive-requests` |
 | Request line, a header line, all headers | 8 KiB / 8 KiB / 32 KiB: 414 or 400 | |
 
@@ -692,9 +693,6 @@ error pages (502, 504) and run the response phases, as in APISIX.
   state, and the opentelemetry exporter then fails on that worker until a restart.
   Answers of more than `max_resp_body_size` bytes are cut there; APISIX sends the rest
   of the body, untranscoded, after the transcoded part.
-- Upstream timeouts have no default: a request (or a gRPC stream) waits for a silent
-  upstream until one side closes, where APISIX's nginx gives up after 60 s. Set `timeout`
-  on the upstream to bound it.
 - Loggers: `server.version` is fuseone-gw's version; `request.headers` are the headers
   sent upstream (as in APISIX) without the proxy's `X-Forwarded-For` and `X-Real-IP`;
   `bytes_sent` and `request_length` are computed from the headers and body sizes.
