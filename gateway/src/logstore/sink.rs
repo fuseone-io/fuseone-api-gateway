@@ -228,6 +228,45 @@ struct Batch {
     raw: u64,
 }
 
+impl Batch {
+    fn new(raw: &[u8], records: usize) -> Batch {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let body = gz
+            .write_all(raw)
+            .and_then(|_| gz.finish())
+            .unwrap_or_default();
+        Batch {
+            body,
+            records,
+            raw: raw.len() as u64,
+        }
+    }
+
+    /// Its two halves, for a log store that cannot take it whole.
+    fn halves(&self) -> Option<(Batch, Batch)> {
+        use std::io::Read;
+        if self.records < 2 {
+            return None;
+        }
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&self.body[..])
+            .read_to_end(&mut raw)
+            .ok()?;
+        let ends: Vec<usize> = raw
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| **b == b'\n')
+            .map(|(i, _)| i + 1)
+            .collect();
+        let half = ends.len() / 2;
+        let cut = *ends.get(half.checked_sub(1)?)?;
+        Some((
+            Batch::new(&raw[..cut], half),
+            Batch::new(&raw[cut..], ends.len() - half),
+        ))
+    }
+}
+
 /// How a send went.
 #[derive(Debug, PartialEq)]
 pub enum Sent {
@@ -308,16 +347,7 @@ impl Shipper {
             return;
         }
         let raw = std::mem::take(&mut self.open);
-        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        let body = gz
-            .write_all(&raw)
-            .and_then(|_| gz.finish())
-            .unwrap_or_default();
-        self.ready.push_back(Batch {
-            body,
-            records: self.open_records,
-            raw: raw.len() as u64,
-        });
+        self.ready.push_back(Batch::new(&raw, self.open_records));
         self.open_records = 0;
         self.open_since = None;
     }
@@ -357,6 +387,19 @@ impl Shipper {
                     m.logstore_batches.with_label_values(&["ok"]).inc();
                     m.logstore_records
                         .with_label_values(&["accepted"])
+                        .inc_by(records);
+                }
+                Ok(resp) if resp.status().as_u16() == 413 && batch.records > 1 => {
+                    // Larger than the log store keeps waiting: in halves.
+                    if let Some((a, b)) = batch.halves() {
+                        self.ready.pop_front();
+                        self.ready.push_front(b);
+                        self.ready.push_front(a);
+                        continue;
+                    }
+                    m.logstore_batches.with_label_values(&["refused"]).inc();
+                    m.logstore_records
+                        .with_label_values(&["error"])
                         .inc_by(records);
                 }
                 Ok(resp) if matches!(resp.status().as_u16(), 400 | 413 | 422) => {
@@ -604,6 +647,32 @@ pub(crate) mod tests {
             .collect();
         let want: Vec<_> = [0, 1, 2, 6, 7, 8].map(|i| sent[i].id).to_vec();
         assert_eq!(ids, want);
+    }
+
+    // A log store whose cap is below a batch refuses it with 413: halves
+    // are sent instead, down to single records.
+    #[tokio::test]
+    async fn a_batch_too_large_for_the_log_store_is_split() {
+        let (url, got) = fake_store(vec![413, 413]);
+        let mut c = config(&url);
+        c.batch_records = 100;
+        let mut s = Shipper::new(c).unwrap();
+        for i in 0..4 {
+            assert!(s.push(&sample(i)));
+        }
+        s.seal();
+        assert_eq!(s.send().await, Sent::Done);
+        let got = got.lock().unwrap();
+        let sizes: Vec<usize> = got.iter().map(|g| g.records.len()).collect();
+        assert_eq!(sizes, [1, 1, 2], "{got:?}");
+        let mut times: Vec<i64> = got
+            .iter()
+            .flat_map(|g| g.records.iter().map(|r| r.time_ns))
+            .collect();
+        times.sort();
+        let want: Vec<i64> = (0..4).map(|i| sample(i).time_ns).collect();
+        assert_eq!(times, want, "each record once");
+        assert_eq!(s.budget().used(), 0);
     }
 
     #[tokio::test]
