@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import type { DataPlane } from "@/types/data-plane"
 
 /** The control plane records a live stream every minute: a data plane seen

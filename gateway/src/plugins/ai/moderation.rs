@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Content moderation by a cloud service: `ai-aws-content-moderation`
 //! (Amazon Comprehend's toxicity detection) and
 //! `ai-aliyun-content-moderation` (Alibaba Cloud's text moderation for

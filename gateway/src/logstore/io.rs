@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Reading a Parquet file from the bucket by ranges (its footer, then the
 //! row groups and bloom filters asked for).
 

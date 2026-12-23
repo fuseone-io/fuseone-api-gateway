@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 export interface TimeSeriesPoint {
   ts: string
   requests_total: number

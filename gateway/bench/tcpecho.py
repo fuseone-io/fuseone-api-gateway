@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """TCP and UDP upstream for the stream proxy conformance cases.
 
 Each port named on the command line answers every line it reads with

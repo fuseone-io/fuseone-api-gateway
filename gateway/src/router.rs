@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Route matching with APISIX semantics (lua-resty-radixtree): exact URIs,
 //! prefixes (`/foo*`), parameters (`/users/:id`, `/files/*path`); optional
 //! hosts (with `*.example.com` wildcards), methods and priority. Exact URIs

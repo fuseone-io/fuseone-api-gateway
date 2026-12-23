@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Plugins that change requests and responses, or answer in place of the upstream.
 
 pub mod data_masking;

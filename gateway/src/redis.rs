@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! A small Redis client for the counters of the limit plugins: RESP2 over
 //! TCP or TLS, connections kept per pool as lua-resty-redis keeps them,
 //! slot routing for `redis-cluster` and master/replica discovery through

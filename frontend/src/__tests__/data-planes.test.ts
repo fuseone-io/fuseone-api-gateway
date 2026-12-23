@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import { dataPlaneStatus, dataPlanesClosedTo, streamPortsInclude, ONLINE_WITHIN_MS } from "@/lib/data-planes"
 import type { DataPlane } from "@/types/data-plane"

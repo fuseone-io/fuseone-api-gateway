@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Copyright 2026 FuseOne. The grammar is ported from graphql-lua 0.0.2
+// (https://github.com/bjornbytes/graphql-lua), Copyright (c) 2015 Bjorn
+// Swenson, MIT; see THIRD-PARTY-NOTICES.txt. Changes: rewritten in Rust,
+// keeping only what graphql-proxy-cache reads.
+
 //! The GraphQL parser APISIX's graphql-proxy-cache uses (graphql-lua 0.0.2,
 //! an LPeg grammar), ported rule by rule so the same queries parse and fail
 //! on both gateways. It knows less than the GraphQL spec: no

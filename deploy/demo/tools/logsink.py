@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """Pairs the access logs of APISIX and its fuseone-gw mirror.
 
 Both gateways run the same http-logger global rule, posting here. A log entry

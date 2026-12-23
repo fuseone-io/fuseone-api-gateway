@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """Log sink for conformance.py. Appends what the loggers send to a JSON-lines
 file as {"path", "headers", "body"}:
 - HTTP POSTs on port 80 (path is the request path; ?status= picks the answer;

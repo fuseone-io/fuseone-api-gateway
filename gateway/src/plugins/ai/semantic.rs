@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! ai-proxy-multi's `semantic` balancer, as APISIX's: each instance lists
 //! `examples` of the prompts it should get. Their embeddings are fetched
 //! once (in one batch, kept for an hour); every request embeds the last user

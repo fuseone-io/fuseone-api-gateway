@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `csrf`: double-submit cookie. Every response sets a signed token cookie;
 //! unsafe methods must echo it in a header. Tokens are compatible with
 //! APISIX's, both ways.

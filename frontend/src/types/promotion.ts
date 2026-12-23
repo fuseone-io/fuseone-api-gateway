@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 export interface PromotionRequest {
   id: string
   api_definition_id: string

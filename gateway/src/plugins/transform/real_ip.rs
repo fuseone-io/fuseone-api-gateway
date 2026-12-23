@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `real-ip`: takes the client address from a variable (a header such as
 //! X-Forwarded-For or X-Real-IP, an argument...) for later plugins and the
 //! upstream request. With `trusted_addresses`, only connections from those

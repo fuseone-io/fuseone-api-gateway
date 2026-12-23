@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `http-callout` (FuseOne's own, wave 2), ported from `custom-plugins/`:
 //! calls an external service before proxying and copies fields of its
 //! JSON answer into request headers (`extract`).

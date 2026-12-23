@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `grpc-transcode`: a JSON, form or query request becomes a call to a
 //! unary gRPC method, and the method's answer JSON again. The method's
 //! messages come from a `protos` resource (a `.proto` file or a compiled

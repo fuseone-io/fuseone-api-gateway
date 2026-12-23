@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `api-composition` (FuseOne's own, wave 2), ported from `custom-plugins/`:
 //! answers the request itself from calls to other services (`steps`), run
 //! one after the other or all at once, then shaped by `response_template`.

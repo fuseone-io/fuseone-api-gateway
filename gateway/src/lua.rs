@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! How Lua (LuaJIT) prints values, for messages and signatures that must be
 //! byte-for-byte what APISIX produces.
 

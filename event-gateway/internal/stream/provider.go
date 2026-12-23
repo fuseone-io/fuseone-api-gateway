@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Package stream defines the StreamProvider interface — a protocol-agnostic
 // abstraction over messaging backends (Kafka, NATS, …).
 package stream

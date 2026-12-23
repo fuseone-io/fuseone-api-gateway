@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Configuration model, compatible with the APISIX 3.x Admin API resources
 //! (routes, services, upstreams, consumers) so that both gateways can be fed
 //! from the same source during the migration.

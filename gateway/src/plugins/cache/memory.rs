@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! In-memory cache zone, as nginx's `lua_shared_dict` that APISIX's memory
 //! strategy uses: bounded by bytes, least recently used out first, and an
 //! expired item still readable as stale until it is evicted or replaced.

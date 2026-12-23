@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Prometheus metrics, registered in the default registry served by the
 //! metrics listener.
 

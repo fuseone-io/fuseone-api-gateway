@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import type { DocCategory } from "../types"
 import { visaoGeralArticle } from "./visao-geral"
 import { conexoesArticle } from "./conexoes"

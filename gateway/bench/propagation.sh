@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Time from Admin API write until each gateway serves the new route.
 set -euo pipefail
 ADMIN=${ADMIN:-http://127.0.0.1:19180}

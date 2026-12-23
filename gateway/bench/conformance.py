@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """Sends the same requests to APISIX and fuseone-gw and compares status,
 body and selected headers. Creates its own routes and consumers (prefix
 /conf/) through the APISIX Admin API; fuseone-gw reads the same API.

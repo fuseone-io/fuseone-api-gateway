@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 use clap::Parser;
 use fuseone_gw::controlplane::ControlPlane;
 use fuseone_gw::deadline::WithHeaderDeadline;

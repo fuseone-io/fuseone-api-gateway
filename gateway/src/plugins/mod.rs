@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Native plugins. Each plugin is built once per configuration revision from
 //! its APISIX-compatible JSON configuration, so the request path does no
 //! parsing. Plugins run in descending priority, as in APISIX.

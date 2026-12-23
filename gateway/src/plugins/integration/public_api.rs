@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! public-api: exposes a plugin's API on a route, as APISIX's plugin of the
 //! same name. The one API this gateway has is graphql-proxy-cache's purge
 //! (`PURGE /apisix/plugin/graphql-proxy-cache/<strategy>/<route_id>/<key>`);

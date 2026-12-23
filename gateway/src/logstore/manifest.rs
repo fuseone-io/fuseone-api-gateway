@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! What a compactor did in an hour, and so which files of it a reader reads.
 //!
 //! The compactor writes its outputs (`c-*.parquet`) first, then this

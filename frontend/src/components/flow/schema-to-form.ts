@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import type { PluginFormDef, PluginFieldDef, PluginFieldGroup } from "@/lib/plugin-forms"
 
 // Converts a JSON Schema (from APISIX /schema/plugins/{name}) into a PluginFormDef

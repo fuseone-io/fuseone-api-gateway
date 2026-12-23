@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { PortalNav } from "@/components/portal-nav";
 import { Footer } from "@/components/landing/footer";
 

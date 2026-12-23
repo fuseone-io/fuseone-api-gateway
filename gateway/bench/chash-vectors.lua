@@ -1,3 +1,6 @@
+-- Copyright 2026 FuseOne
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Test vectors for src/lb/chash.rs, from resty.chash as APISIX uses it:
 -- docker cp bench/chash-vectors.lua fogw-bench-apisix-1:/tmp/v.lua
 -- docker exec fogw-bench-apisix-1 /usr/local/openresty/bin/resty /tmp/v.lua

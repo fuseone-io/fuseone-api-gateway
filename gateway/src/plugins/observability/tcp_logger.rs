@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `tcp-logger`: sends log batches over TCP (or TLS), one connection per
 //! batch, as APISIX 3.21's tcp-logger does.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! A lease kept in the bucket itself, so that compactors on many machines
 //! share the hours without a database: an object written only if absent
 //! (`PutMode::Create`), holding its owner and when it expires. An expired

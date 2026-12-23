@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, expect, it } from "vitest"
 import { DEFAULT_FILTERS, formatBytes, logsQuery, statusTone } from "@/lib/logs"
 

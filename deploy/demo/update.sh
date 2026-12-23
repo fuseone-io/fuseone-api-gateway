@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Switches the demo to another image tag (after ship.sh loaded it).
 #   ./update.sh <image tag>
 set -euo pipefail

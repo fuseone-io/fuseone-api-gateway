@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! UDP on stream ports, as nginx's `listen ... udp` in a stream server.
 //!
 //! The datagrams from one client address make a session: the first one

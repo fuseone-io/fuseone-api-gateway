@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The `protos` of a configuration, compiled as APISIX's grpc-transcode
 //! compiles them: the content is `.proto` source, or else a base64
 //! `FileDescriptorSet`; services are indexed as `package.Service`.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 /** A platform flow: policies the gateway runs on every matching route,
  * before (`pre`) or after (`post`) the route's own. Routes cannot override
  * nor disable them. */

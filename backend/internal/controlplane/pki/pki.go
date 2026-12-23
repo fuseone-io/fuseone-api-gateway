@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Package pki is the control plane's certificate authority: it issues each
 // data plane its client certificate (the data plane's identity) and the
 // control plane its server certificate. Keys are ECDSA P-256.

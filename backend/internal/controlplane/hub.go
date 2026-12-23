@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Package controlplane streams each environment's gateway configuration from
 // Postgres to the fuseone-gw data planes of that environment, over gRPC.
 package controlplane

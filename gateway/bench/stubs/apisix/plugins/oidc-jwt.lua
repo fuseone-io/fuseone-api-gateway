@@ -1,3 +1,6 @@
+-- Copyright 2026 FuseOne
+-- SPDX-License-Identifier: Apache-2.0
+
 -- Bench only: lets the Admin API store oidc-jwt routes and credentials,
 -- which only fuseone-gw runs (conformance.py's keycloak_jwt_check asks
 -- fuseone-gw alone). On APISIX it does nothing.

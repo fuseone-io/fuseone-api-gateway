@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! JSON Schema validation with the semantics and error messages of
 //! `lua-resty-jsonschema`, which APISIX's request-validation answers with.
 //!

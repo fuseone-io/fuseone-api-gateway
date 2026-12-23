@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `basic-auth`: HTTP Basic authentication against consumer credentials.
 //! Compatible with the APISIX 3.21 plugin.
 

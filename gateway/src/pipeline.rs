@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Runs a request through the plugins in APISIX order:
 //!
 //! 1. global rules, rewrite phase

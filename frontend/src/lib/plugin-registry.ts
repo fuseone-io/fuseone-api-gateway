@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Shared plugin registry — fetches all plugins from APISIX API,
 // enriches with hardcoded metadata, and caches at module level.
 

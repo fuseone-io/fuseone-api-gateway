@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `consumer-restriction`: allows or denies by consumer name, consumer group,
 //! route or service. Compatible with the APISIX 3.21 plugin.
 

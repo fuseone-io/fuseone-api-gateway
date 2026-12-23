@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Unified "API" abstraction that maps to APISIX Service + N Routes + Upstream + Plugins
 
 import { getPluginDef } from "@/lib/constants"

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `authz-keycloak`: asks Keycloak's authorization services whether the
 //! request's bearer token holds the route's permissions, as APISIX 3.21's
 //! authz-keycloak does.

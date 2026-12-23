@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `limit-req`: leaky bucket per key (local policy), as resty.limit.req.
 //! Requests over `rate` per second wait (up to `burst` of them) unless
 //! `nodelay`; beyond the burst they are rejected.

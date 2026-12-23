@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Sends the copies of requests picked by proxy-mirror, as nginx's `mirror`
 //! does for APISIX: same method, the headers sent upstream (Host included),
 //! the whole body; the answer is read and thrown away. Copies go out in the

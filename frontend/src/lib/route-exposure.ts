@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // What a route exposes beyond its own operation: the gateway forwards only
 // what routes map, so a wildcard or a route without methods maps more than it
 // may seem.

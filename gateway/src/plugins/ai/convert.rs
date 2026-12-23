@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Protocol converters, as APISIX 3.21's `ai-protocols/converters` have
 //! them: Anthropic messages clients on an OpenAI chat provider (request,
 //! answer and stream), and OpenAI embeddings clients on Vertex AI's predict

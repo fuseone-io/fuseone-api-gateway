@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 export interface AlertChannel {
   type: "webhook" | "slack" | "teams" | "email"
   config: Record<string, unknown>

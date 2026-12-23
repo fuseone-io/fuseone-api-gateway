@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The control plane source: one gRPC `Watch` stream to the control plane,
 //! which answers with this data plane's environment configuration, then with
 //! every new revision. The data plane is known by its client certificate.

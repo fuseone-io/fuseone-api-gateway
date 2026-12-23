@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 /** The plugins a stream route takes, and the configuration each starts with. */
 export const STREAM_PLUGINS = [
   {

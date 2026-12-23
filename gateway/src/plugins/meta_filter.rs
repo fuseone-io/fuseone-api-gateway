@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! A plugin's `_meta.filter`, as APISIX's `meta_filter`: a `vars` expression
 //! deciding whether the plugin runs for a request.
 //!

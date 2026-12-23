@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `opentelemetry`, as FuseOne's patched APISIX plugin (`custom-plugins/`):
 //! a server span per request, W3C trace context read from and passed to
 //! the upstream (`traceparent`, `tracestate`), sent to the collector of the

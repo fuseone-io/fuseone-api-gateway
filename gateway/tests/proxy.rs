@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! End-to-end tests: run the gateway binary against an echo upstream and
 //! check behavior over real sockets.
 

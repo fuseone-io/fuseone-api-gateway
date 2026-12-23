@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `clickhouse-logger`: inserts log entries into a ClickHouse table over its
 //! HTTP interface (`INSERT ... FORMAT JSONEachRow`), as APISIX 3.21's
 //! clickhouse-logger does.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `traffic-split`: sends a weighted share of the requests matching a rule
 //! to other upstreams (canary, blue-green, A/B).
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! State that outlives a configuration revision: counters of limit-count,
 //! limit-req and limit-conn. Plugins are rebuilt on every revision; looking
 //! their state up here by (owner, plugin, configuration) keeps counters when

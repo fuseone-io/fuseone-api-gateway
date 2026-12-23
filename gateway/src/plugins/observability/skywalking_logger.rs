@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `skywalking-logger`: sends log entries in batches to a SkyWalking OAP
 //! (`POST /v3/logs`), as APISIX 3.21's skywalking-logger does: each entry
 //! carries the log as a JSON string, the service names, the request's URI as

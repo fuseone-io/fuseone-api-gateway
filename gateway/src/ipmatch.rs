@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! IP address and CIDR matching, as APISIX's `core.ip.create_ip_matcher`:
 //! entries are addresses (`10.0.0.1`, `::1`) or networks (`10.0.0.0/8`).
 
