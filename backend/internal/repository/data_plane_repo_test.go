@@ -188,16 +188,36 @@ func TestAnOlderStreamsHeartbeatIsIgnored(t *testing.T) {
 	dp, _ := repo.Register(ctx, env, "plane-1", "01", time.Now().Add(time.Hour))
 	a := Contact{Stream: "a", Revision: 78, Addr: "10.0.0.1:1000", Hostname: "old", Version: "0.1.0"}
 	b := Contact{Stream: "b", Revision: 80, Addr: "10.0.0.2:2000", Hostname: "new", Version: "0.2.0"}
-	_ = repo.Opened(ctx, dp.ID, a)
-	_ = repo.Opened(ctx, dp.ID, b)
-	_, _ = repo.Applied(ctx, dp.ID, b.Addr, Applied{Serving: 80})
+	if err := repo.Opened(ctx, dp.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Opened(ctx, dp.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := repo.Applied(ctx, dp.ID, b.Addr, Applied{Serving: 80}); err != nil || !ok {
+		t.Fatalf("current report: accepted=%v err=%v", ok, err)
+	}
+	checkCurrent := func(phase string) time.Time {
+		t.Helper()
+		v, err := repo.BySerial(ctx, "01")
+		if err != nil || v == nil || v.LastSeenAt == nil {
+			t.Fatalf("%s: contact=%+v err=%v", phase, v, err)
+		}
+		if v.Hostname != b.Hostname || v.LastAddr != b.Addr || v.Version != b.Version ||
+			v.LastRevision != b.Revision || v.AppliedRevision == nil || *v.AppliedRevision != 80 {
+			t.Fatalf("%s: got host %s sent %d", phase, v.Hostname, v.LastRevision)
+		}
+		return *v.LastSeenAt
+	}
+	before := checkCurrent("before stale heartbeat")
 	if err := repo.Seen(ctx, dp.ID, a); err != nil {
 		t.Fatal(err)
 	}
-	_ = repo.Seen(ctx, dp.ID, b)
-	v, _ := repo.BySerial(ctx, "01")
-	if v.Hostname != "new" || v.LastAddr != b.Addr || v.Version != "0.2.0" || v.LastRevision != 80 ||
-		v.AppliedRevision == nil || *v.AppliedRevision != 80 {
-		t.Fatalf("contact: %+v", v)
+	if after := checkCurrent("after stale heartbeat"); !after.Equal(before) {
+		t.Fatalf("stale heartbeat changed last_seen_at from %s to %s", before, after)
 	}
+	if err := repo.Seen(ctx, dp.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	checkCurrent("after current heartbeat")
 }
