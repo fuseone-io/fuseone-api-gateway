@@ -28,6 +28,7 @@ import {
   Workflow,
   Zap,
   Binary,
+  Logs,
   type LucideIcon,
 } from "lucide-react"
 import Link from "next/link"
@@ -119,6 +120,7 @@ const navGroups: NavGroup[] = [
     items: [
       { path: "/testing", labelKey: "testing", icon: FlaskConical },
       { path: "/monitoring", labelKey: "monitoring", icon: Activity, badge: "firing" },
+      { path: "/logs", labelKey: "logs", icon: Logs },
       { path: "/data-planes", labelKey: "dataPlanes", icon: Server },
       { path: "/reports", labelKey: "reports", icon: FileBarChart },
     ],

@@ -1,0 +1,84 @@
+/** An access log record, as the log store keeps it. */
+export interface LogRecord {
+  id: string
+  time: string
+  kind: "http" | "stream"
+  route_id: string | null
+  service_id: string | null
+  consumer: string | null
+  method: string | null
+  host: string | null
+  uri: string | null
+  status: number
+  client_ip: string
+  protocol: string
+  upstream_addr: string | null
+  upstream_status: number | null
+  latency_ms: number
+  upstream_latency_ms: number | null
+  request_bytes: number
+  response_bytes: number
+  user_agent: string | null
+  trace_id: string | null
+  span_id: string | null
+}
+
+/** What a page cost the log engine. */
+export interface LogsScanned {
+  hours: number
+  files: number
+  row_groups: number
+  row_groups_skipped: number
+  rows: number
+}
+
+export interface LogsPage {
+  records: LogRecord[]
+  next_cursor: string | null
+  scanned: LogsScanned
+}
+
+export type LogRange = "15m" | "1h" | "6h" | "24h" | "7d"
+
+export interface LogFilters {
+  range: LogRange
+  route_id: string
+  consumer: string
+  status: string
+  method: string
+  client_ip: string
+  trace_id: string
+  q: string
+}
+
+export type LogEngineType = "none" | "logstore"
+
+/** An environment's log engine, as the console sees it (never its token). */
+export interface LogEngine {
+  engine: LogEngineType
+  url: string
+  store_environment: string
+  has_token: boolean
+  updated_at?: string
+}
+
+export interface LogEngineInput {
+  engine: LogEngineType
+  url: string
+  store_environment: string
+  token?: string
+  clear_token?: boolean
+}
+
+export interface LogEngineTestResult {
+  success: boolean
+  message: string
+  latency_ms: number
+  environments?: string[]
+}
+
+export interface CurrentLogEngine {
+  environment_id: string
+  engine: LogEngineType
+  configured: boolean
+}

@@ -101,7 +101,8 @@
     "auditLog": "Log de Auditoria",
     "settings": "Configurações",
     "documentation": "Documentação",
-    "grpcProtos": "gRPC Protos"
+    "grpcProtos": "gRPC Protos",
+    "logs": "Logs"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
@@ -132,7 +133,8 @@
     "traces": "Rastreamentos",
     "design": "Design Studio",
     "tracing": "Rastreamento",
-    "protos": "gRPC Protos"
+    "protos": "gRPC Protos",
+    "logs": "Logs"
   },
   "navUser": {
     "profile": "Perfil",
@@ -1134,7 +1136,8 @@
       "newEnvironmentDescription": "Adicione um novo ambiente de gateway",
       "optionalDescription": "Descrição opcional",
       "leaveEmptyToKeep": "Deixe vazio para manter o atual",
-      "deleteConfirmMessage": "Tem certeza que deseja excluir {name}? Esta ação não pode ser desfeita."
+      "deleteConfirmMessage": "Tem certeza que deseja excluir {name}? Esta ação não pode ser desfeita.",
+      "logEngine": "Motor de logs"
     },
     "connection": {
       "title": "Conexão do Gateway",
@@ -2694,5 +2697,67 @@
       "content": "O conteúdo está vazio",
       "tooLarge": "O conteúdo passa de 1 MiB"
     }
+  },
+  "logs": {
+    "title": "Logs",
+    "description": "Cada requisição e conexão stream deste ambiente, lidas do seu motor de logs",
+    "refresh": "Atualizar",
+    "search": "Buscar",
+    "clear": "Limpar",
+    "notConfigured": "Este ambiente não tem motor de logs",
+    "notConfiguredHint": "Escolha onde os logs de acesso ficam em Configurações > Ambientes. O log store do próprio API Gateway guarda os logs como arquivos Parquet no seu bucket (S3, MinIO, GCS, Azure), sem banco de dados.",
+    "configure": "Configurar um motor de logs",
+    "range": {
+      "15m": "Últimos 15 min",
+      "1h": "Última hora",
+      "6h": "Últimas 6 horas",
+      "24h": "Últimas 24 horas",
+      "7d": "Últimos 7 dias"
+    },
+    "anyStatus": "Qualquer status",
+    "time": "Horário",
+    "status": "Status",
+    "method": "Método",
+    "request": "Requisição",
+    "route": "Rota",
+    "service": "Serviço",
+    "consumer": "Consumidor",
+    "latency": "Latência",
+    "clientIp": "IP do cliente",
+    "traceId": "Trace ID",
+    "spanId": "Span ID",
+    "text": "Texto na URI, host, agente…",
+    "kind": "Tipo",
+    "host": "Host",
+    "uri": "URI",
+    "protocol": "Protocolo",
+    "userAgent": "User agent",
+    "upstream": "Upstream",
+    "upstreamStatus": "Status do upstream",
+    "upstreamLatency": "Latência do upstream",
+    "requestBytes": "Tamanho da requisição",
+    "responseBytes": "Tamanho da resposta",
+    "empty": "Nenhuma requisição com esses filtros neste período.",
+    "loadMore": "Carregar mais",
+    "scanned": "{records} registros · {files} arquivos lidos · {skipped} de {groups} row groups pulados"
+  },
+  "logEngine": {
+    "title": "Motor de logs: {name}",
+    "description": "Onde o console lê os logs de acesso deste ambiente.",
+    "engine": "Motor",
+    "none": "Nenhum",
+    "logstore": "Log store do API Gateway",
+    "noneHint": "A página Logs fica vazia para este ambiente.",
+    "logstoreHint": "Os data planes gravam arquivos Parquet num bucket (--log-store); o `fuseone-gw logs serve` busca e compacta. Sem banco de dados.",
+    "url": "URL do log store",
+    "urlHint": "O endereço do `fuseone-gw logs serve` (o --listen dele), como o backend do console o alcança.",
+    "token": "Token",
+    "tokenKept": "Salvo: deixe vazio para manter",
+    "clearToken": "Remover o token salvo",
+    "storeEnvironment": "Ambiente no log store",
+    "storeEnvironmentHint": "O --log-store-environment dos data planes. Vazio: {slug}.",
+    "test": "Testar conexão",
+    "testOk": "Conectado em {ms} ms. Ambientes no bucket: {environments}",
+    "saved": "Motor de logs de {name} salvo"
   }
 }
