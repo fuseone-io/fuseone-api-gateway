@@ -199,7 +199,7 @@ async fn compact_leased(
     let store = bucket.store.as_ref();
     let now_ns = clock();
     // Read again: another compactor may have finished before the lease.
-    let (mut m, files) = manifest::hour(store, dir).await?;
+    let (mut m, files, mut base) = manifest::hour_for_update(store, dir).await?;
     let ins: Vec<ObjectMeta> = inputs(cfg, &m, &files).into_iter().cloned().collect();
     if ins.len() >= 2 {
         let (outputs, n) = merge(bucket, cfg, env, dir, &ins).await?;
@@ -211,10 +211,7 @@ async fn compact_leased(
             );
             return Ok(());
         }
-        report.compacted += 1;
-        report.inputs += ins.len();
-        report.outputs += outputs.len();
-        report.records += n;
+        let n_outputs = outputs.len();
         for f in &ins {
             let name = layout::name(&f.location).to_string();
             m.outputs.retain(|o| *o != name);
@@ -226,10 +223,23 @@ async fn compact_leased(
         }
         m.outputs.extend(outputs);
         m.version = 1;
-        manifest::save(store, dir, &m).await?;
+        match manifest::save(store, dir, &m, &base).await? {
+            manifest::Saved::Published(v) => base = v,
+            manifest::Saved::Superseded => {
+                log::warn!(
+                    "log store: another compactor published {dir} meanwhile; \
+                     these outputs are left to be deleted"
+                );
+                return Ok(());
+            }
+        }
+        report.compacted += 1;
+        report.inputs += ins.len();
+        report.outputs += n_outputs;
+        report.records += n;
     }
     let trash = garbage(cfg, &m, &files, now_ns);
-    if !trash.is_empty() {
+    if !trash.is_empty() && held.held_at(clock()) {
         for f in &trash {
             match store.delete(&f.location).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => report.deleted += 1,
@@ -243,8 +253,10 @@ async fn compact_leased(
         let before = m.replaced.len();
         m.replaced
             .retain(|r| !gone.iter().any(|(n, v)| *n == r.name && *v == r.version));
+        // Superseded: the successor's manifest lists them still; it drops
+        // them on its own cleanup, as they are gone.
         if m.replaced.len() != before && held.held_at(clock()) {
-            manifest::save(store, dir, &m).await?;
+            manifest::save(store, dir, &m, &base).await?;
         }
     }
     Ok(())
@@ -641,6 +653,154 @@ mod tests {
         let page = run(&b, &all()).await.unwrap();
         assert_eq!(page.records.len(), 140_000);
         assert_eq!(page.scanned.files, 3);
+    }
+
+    /// A bucket that lets another compactor take an hour over right before
+    /// a manifest is written: the write is stalled while it publishes.
+    struct Stalled {
+        inner: Arc<object_store::memory::InMemory>,
+        meanwhile: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    }
+
+    impl std::fmt::Debug for Stalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Stalled")
+        }
+    }
+
+    impl std::fmt::Display for Stalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Stalled")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Stalled {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if layout::name(location) == manifest_name() {
+                let taken = self.meanwhile.lock().unwrap().take();
+                if let Some(other) = taken {
+                    other.await;
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    fn manifest_name() -> &'static str {
+        crate::logstore::layout::MANIFEST
+    }
+
+    // A's lease runs out while its manifest write is stalled in the store;
+    // B takes the hour over and publishes first. A's write must not land:
+    // B keeps the lease and its manifest, and reads stay whole.
+    #[tokio::test]
+    async fn a_stalled_publish_does_not_replace_its_successors_manifest() {
+        use object_store::ObjectStoreExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..4).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let local = store(tmp.path(), &recs, 1).await;
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        {
+            use futures::TryStreamExt;
+            let all: Vec<ObjectMeta> = local.store.list(None).try_collect().await.unwrap();
+            for f in all {
+                let bytes = local
+                    .store
+                    .get(&f.location)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                inner.put(&f.location, bytes.into()).await.unwrap();
+            }
+        }
+        let dir = layout::hour(&local.prefix, "prod", T0 / HOUR_NS);
+        let now = T0 + 3 * HOUR_NS;
+        let later = now + 2 * ns(cfg().lease_ttl);
+        let b_manifest = Manifest {
+            version: 1,
+            outputs: vec!["c-b.parquet".into()],
+            replaced: vec![],
+        };
+        let meanwhile = {
+            let (inner, dir, b_manifest) = (inner.clone(), dir.clone(), b_manifest.clone());
+            Box::pin(async move {
+                let s = inner.as_ref();
+                let b = lease::acquire(s, &dir.clone().join(LEASE), "B", HOUR_NS, later)
+                    .await
+                    .unwrap();
+                assert!(b.is_some(), "A's lease ran out");
+                let (_, _, base) = manifest::hour_for_update(s, &dir).await.unwrap();
+                s.put(&dir.clone().join("c-b.parquet"), "b".into())
+                    .await
+                    .unwrap();
+                let saved = manifest::save(s, &dir, &b_manifest, &base).await.unwrap();
+                assert!(matches!(saved, manifest::Saved::Published(_)));
+            }) as futures::future::BoxFuture<'static, ()>
+        };
+        let racing = Bucket {
+            store: Arc::new(Stalled {
+                inner: inner.clone(),
+                meanwhile: std::sync::Mutex::new(Some(meanwhile)),
+            }),
+            prefix: local.prefix.clone(),
+            url: "memory://".into(),
+        };
+        let r = pass(&racing, &cfg(), now).await.unwrap();
+        assert_eq!(r.compacted, 0, "{r:?}");
+        let (m, _) = manifest::hour(inner.as_ref(), &dir).await.unwrap();
+        assert_eq!(m, b_manifest, "A replaced B's manifest");
+        let c = lease::acquire(inner.as_ref(), &dir.clone().join(LEASE), "C", 1, later + 1)
+            .await
+            .unwrap();
+        assert!(c.is_none(), "B no longer holds the hour");
     }
 }
 

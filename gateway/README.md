@@ -552,7 +552,10 @@ hours of the last 48 that ended more than an hour ago have their small files mer
 that moment), and 10 minutes later the replaced files are deleted. Late records (a log
 store that was cut off from the bucket) are merged by a later pass. Several compactors share the hours
 through a lease per hour kept in the bucket (`_lease.json`, written only if absent,
-taken over by a conditional update once expired): no database, no coordinator. Flags:
+taken over by a conditional update once expired): no database, no coordinator. The manifest
+is also written conditionally, over the version the compactor read, so one that ran past its
+lease cannot replace its successor's. A local directory has no conditional updates: run one
+compactor there. Flags:
 `--compact-interval-secs`, `--compact-lookback-hours`, `--compact-settle-mins`,
 `--compact-target-mb`, `--compact-delete-after-mins`, `--compact-environments`. Metrics:
 `fuseone_gw_logstore_compactions_total`, `fuseone_gw_logstore_compacted_files_total`,

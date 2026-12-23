@@ -12,9 +12,18 @@
 //!   it. A data plane that crashed after an upload sends the same name
 //!   again, with the same records and maybe more: that new version is read,
 //!   and records seen twice are dropped by id.
+//!
+//! A compactor publishes only over the manifest it read when it started
+//! (a conditional write on its version): one that ran past its lease and
+//! wakes after a successor published cannot put back an older state. A
+//! store without conditional updates (a local directory) compares the
+//! version just before writing, which leaves a window: there, run one
+//! compactor.
 
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt, PutPayload};
+use object_store::{
+    ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::logstore::layout::{self, COMPACTED, MANIFEST};
@@ -82,6 +91,19 @@ pub async fn hour(
     store: &dyn ObjectStore,
     dir: &Path,
 ) -> Result<(Manifest, Vec<ObjectMeta>), String> {
+    hour_for_update(store, dir)
+        .await
+        .map(|(m, files, _)| (m, files))
+}
+
+/// The version of the manifest a compactor read: none when there was none.
+pub type Base = Option<UpdateVersion>;
+
+/// As [`hour`], with the manifest's version, to publish over it with [`save`].
+pub async fn hour_for_update(
+    store: &dyn ObjectStore,
+    dir: &Path,
+) -> Result<(Manifest, Vec<ObjectMeta>, Base), String> {
     use futures::TryStreamExt;
     let mut missing = String::new();
     for _ in 0..SETTLE_TRIES {
@@ -90,17 +112,17 @@ pub async fn hour(
             .try_collect()
             .await
             .map_err(|e| format!("list {dir}: {e}"))?;
-        let manifest = if files.iter().any(|f| layout::name(&f.location) == MANIFEST) {
+        let (manifest, base) = if files.iter().any(|f| layout::name(&f.location) == MANIFEST) {
             load(store, &dir.clone().join(MANIFEST)).await?
         } else {
-            Manifest::default()
+            (Manifest::default(), None)
         };
         match manifest.outputs.iter().find(|o| {
             !files
                 .iter()
                 .any(|f| layout::name(&f.location) == o.as_str())
         }) {
-            None => return Ok((manifest, files)),
+            None => return Ok((manifest, files, base)),
             Some(o) => missing = o.clone(),
         }
     }
@@ -110,25 +132,77 @@ pub async fn hour(
     ))
 }
 
-async fn load(store: &dyn ObjectStore, path: &Path) -> Result<Manifest, String> {
+async fn load(store: &dyn ObjectStore, path: &Path) -> Result<(Manifest, Base), String> {
     match store.get(path).await {
         Ok(got) => {
+            let base = UpdateVersion {
+                e_tag: got.meta.e_tag.clone(),
+                version: got.meta.version.clone(),
+            };
             let bytes = got.bytes().await.map_err(|e| format!("read {path}: {e}"))?;
-            serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))
+            let m = serde_json::from_slice(&bytes).map_err(|e| format!("{path}: {e}"))?;
+            Ok((m, Some(base)))
         }
-        Err(object_store::Error::NotFound { .. }) => Ok(Manifest::default()),
+        Err(object_store::Error::NotFound { .. }) => Ok((Manifest::default(), None)),
         Err(e) => Err(format!("read {path}: {e}")),
     }
 }
 
-pub async fn save(store: &dyn ObjectStore, dir: &Path, m: &Manifest) -> Result<(), String> {
+/// What came of publishing a manifest.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Saved {
+    /// Written: its version, to publish over it again.
+    Published(Base),
+    /// Someone published since `base` was read: nothing was written.
+    Superseded,
+}
+
+/// Publishes `m` over the manifest read at `base`, unless it changed since.
+pub async fn save(
+    store: &dyn ObjectStore,
+    dir: &Path,
+    m: &Manifest,
+    base: &Base,
+) -> Result<Saved, String> {
     let path = dir.clone().join(MANIFEST);
     let body = serde_json::to_vec_pretty(m).map_err(|e| e.to_string())?;
-    store
-        .put(&path, PutPayload::from(body))
-        .await
-        .map(|_| ())
-        .map_err(|e| format!("write {path}: {e}"))
+    let fail = |e: object_store::Error| format!("write {path}: {e}");
+    let mode = match base {
+        None => PutMode::Create,
+        Some(v) => PutMode::Update(v.clone()),
+    };
+    let put = |mode: PutMode| {
+        let opts = PutOptions {
+            mode,
+            ..Default::default()
+        };
+        store.put_opts(&path, PutPayload::from(body.clone()), opts)
+    };
+    let published = |r: object_store::PutResult| {
+        Saved::Published(Some(UpdateVersion {
+            e_tag: r.e_tag,
+            version: r.version,
+        }))
+    };
+    match put(mode).await {
+        Ok(r) => Ok(published(r)),
+        Err(object_store::Error::AlreadyExists { .. })
+        | Err(object_store::Error::Precondition { .. }) => Ok(Saved::Superseded),
+        Err(object_store::Error::NotImplemented { .. }) => {
+            // No conditional update here: compare, then write.
+            let now = match store.head(&path).await {
+                Ok(meta) => Some((meta.e_tag, meta.version)),
+                Err(object_store::Error::NotFound { .. }) => None,
+                Err(e) => return Err(fail(e)),
+            };
+            let read = base.as_ref().map(|v| (v.e_tag.clone(), v.version.clone()));
+            if now != read {
+                return Ok(Saved::Superseded);
+            }
+            put(PutMode::Overwrite).await.map(published).map_err(fail)
+        }
+        Err(e) => Err(fail(e)),
+    }
 }
 
 #[cfg(test)]
@@ -205,7 +279,7 @@ mod tests {
             )
             .await
             .unwrap();
-        save(b.store.as_ref(), &dir, &m).await.unwrap();
+        save(b.store.as_ref(), &dir, &m, &None).await.unwrap();
         let (got, files) = hour(b.store.as_ref(), &dir).await.unwrap();
         assert_eq!(got, m);
         assert_eq!(files.len(), 2);
@@ -225,8 +299,72 @@ mod tests {
             outputs: vec!["c-new.parquet".into()],
             replaced: vec![],
         };
-        save(b.store.as_ref(), &dir, &m).await.unwrap();
+        save(b.store.as_ref(), &dir, &m, &None).await.unwrap();
         let err = hour(b.store.as_ref(), &dir).await.unwrap_err();
         assert!(err.contains("c-new.parquet"), "{err}");
+    }
+
+    fn named(output: &str) -> Manifest {
+        Manifest {
+            version: 1,
+            outputs: vec![output.into()],
+            replaced: vec![],
+        }
+    }
+
+    // A read the hour, then stalled (past its lease); B took the hour over
+    // and published. A wakes and publishes what it prepared: B's manifest
+    // must stay, whatever kind of store.
+    async fn a_late_publisher_does_not_replace_its_successor(store: &dyn ObjectStore) {
+        let dir = Path::from("logs/p/2026/12/22/10");
+        for name in ["c-a.parquet", "c-b.parquet"] {
+            store
+                .put(&dir.clone().join(name), PutPayload::from_static(b"x"))
+                .await
+                .unwrap();
+        }
+        let (_, _, a_base) = hour_for_update(store, &dir).await.unwrap();
+        let (_, _, b_base) = hour_for_update(store, &dir).await.unwrap();
+        let b = named("c-b.parquet");
+        let saved = save(store, &dir, &b, &b_base).await.unwrap();
+        assert!(matches!(saved, Saved::Published(_)), "{saved:?}");
+        let late = save(store, &dir, &named("c-a.parquet"), &a_base)
+            .await
+            .unwrap();
+        assert_eq!(late, Saved::Superseded);
+        assert_eq!(hour(store, &dir).await.unwrap().0, b);
+
+        // And again once a manifest exists: B publishes over its own.
+        let Saved::Published(b_next) = saved else {
+            unreachable!()
+        };
+        let (_, _, a_base) = hour_for_update(store, &dir).await.unwrap();
+        let b2 = Manifest {
+            version: 1,
+            outputs: vec!["c-b.parquet".into(), "c-a.parquet".into()],
+            replaced: vec![],
+        };
+        assert!(matches!(
+            save(store, &dir, &b2, &b_next).await.unwrap(),
+            Saved::Published(_)
+        ));
+        let late = save(store, &dir, &named("c-a.parquet"), &a_base)
+            .await
+            .unwrap();
+        assert_eq!(late, Saved::Superseded);
+        assert_eq!(hour(store, &dir).await.unwrap().0, b2);
+    }
+
+    #[tokio::test]
+    async fn a_late_publisher_does_not_replace_its_successor_in_a_bucket() {
+        a_late_publisher_does_not_replace_its_successor(&object_store::memory::InMemory::new())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_late_publisher_does_not_replace_its_successor_in_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        a_late_publisher_does_not_replace_its_successor(b.store.as_ref()).await;
     }
 }
