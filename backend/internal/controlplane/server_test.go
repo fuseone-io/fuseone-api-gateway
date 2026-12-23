@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,9 +27,22 @@ import (
 
 // fakeDataPlanes knows data planes by serial and records contacts.
 type fakeDataPlanes struct {
-	mu   sync.Mutex
-	dps  map[string]*repository.DataPlane
-	seen []repository.Contact
+	mu      sync.Mutex
+	dps     map[string]*repository.DataPlane
+	seen    []repository.Contact
+	applied []applied
+}
+
+type applied struct {
+	id uuid.UUID
+	a  repository.Applied
+}
+
+func (f *fakeDataPlanes) Applied(_ context.Context, id uuid.UUID, a repository.Applied) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.applied = append(f.applied, applied{id, a})
+	return nil
 }
 
 func (f *fakeDataPlanes) BySerial(_ context.Context, serial string) (*repository.DataPlane, error) {
@@ -267,5 +281,64 @@ func TestALiveStreamIsRecordedAsSeen(t *testing.T) {
 		if c.Revision != 7 || c.Version != "test" || c.Hostname != "h" || c.StreamPorts != "9100-9199" {
 			t.Fatalf("seen %+v", e.dps.seen)
 		}
+	}
+}
+
+// A data plane tells what it serves after each snapshot: the revision it
+// applied, or one it refused and why. It is recorded for that data plane.
+func TestADataPlaneReportsWhatItServes(t *testing.T) {
+	e := start(t)
+	c, serial := e.dataPlane(t, "edge-1", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := c.Report(ctx, &pb.ApplyReport{Serving: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Report(ctx, &pb.ApplyReport{Serving: 4, Refused: 5, Error: "route r1: bad uri"}); err != nil {
+		t.Fatal(err)
+	}
+	e.dps.mu.Lock()
+	defer e.dps.mu.Unlock()
+	id := e.dps.dps[serial].ID
+	want := []applied{
+		{id, repository.Applied{Serving: 4}},
+		{id, repository.Applied{Serving: 4, Refused: 5, Error: "route r1: bad uri"}},
+	}
+	if len(e.dps.applied) != 2 || e.dps.applied[0] != want[0] || e.dps.applied[1] != want[1] {
+		t.Fatalf("recorded %+v, want %+v", e.dps.applied, want)
+	}
+}
+
+// Only a known, unrevoked data plane reports.
+func TestUnknownDataPlanesCannotReport(t *testing.T) {
+	e := start(t)
+	c, _ := e.dataPlane(t, "edge-9", false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := c.Report(ctx, &pb.ApplyReport{Serving: 1})
+	if status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("want PermissionDenied, got %v", err)
+	}
+	e.dps.mu.Lock()
+	defer e.dps.mu.Unlock()
+	if len(e.dps.applied) != 0 {
+		t.Fatalf("recorded %+v", e.dps.applied)
+	}
+}
+
+// An error longer than the console shows is cut, not refused.
+func TestALongApplyErrorIsCut(t *testing.T) {
+	e := start(t)
+	c, _ := e.dataPlane(t, "edge-1", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	long := strings.Repeat("x", 10_000)
+	if _, err := c.Report(ctx, &pb.ApplyReport{Serving: 1, Refused: 2, Error: long}); err != nil {
+		t.Fatal(err)
+	}
+	e.dps.mu.Lock()
+	defer e.dps.mu.Unlock()
+	if got := len(e.dps.applied[0].a.Error); got > maxApplyError+len("…") {
+		t.Fatalf("error kept at %d bytes", got)
 	}
 }

@@ -110,3 +110,33 @@ func TestRevokingIsAnnounced(t *testing.T) {
 		t.Fatalf("notification %v %v", n, err)
 	}
 }
+
+// What a data plane reports it serves is kept apart from what was sent:
+// none until it reports, then the revision applied and the last refused.
+func TestAppliedRecordsWhatADataPlaneServes(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewDataPlaneRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "production")
+	dp, _ := repo.Register(ctx, env, "edge-1", "01", time.Now().Add(time.Hour))
+	_ = repo.Seen(ctx, dp.ID, Contact{Revision: 9})
+
+	list, _ := repo.List(ctx, env)
+	if list[0].AppliedRevision != nil || list[0].AppliedAt != nil {
+		t.Fatalf("before any report: %+v", list[0])
+	}
+	if err := repo.Applied(ctx, dp.ID, Applied{Serving: 8, Refused: 9, Error: "bad route"}); err != nil {
+		t.Fatal(err)
+	}
+	list, _ = repo.List(ctx, env)
+	got := list[0]
+	if got.AppliedRevision == nil || *got.AppliedRevision != 8 || got.AppliedAt == nil ||
+		got.RefusedRevision != 9 || got.ApplyError != "bad route" || got.LastRevision != 9 {
+		t.Fatalf("after a refusal: %+v", got)
+	}
+	_ = repo.Applied(ctx, dp.ID, Applied{Serving: 10})
+	again, _ := repo.BySerial(ctx, "01")
+	if *again.AppliedRevision != 10 || again.RefusedRevision != 0 || again.ApplyError != "" {
+		t.Fatalf("after serving: %+v", again)
+	}
+}

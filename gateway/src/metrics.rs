@@ -14,6 +14,7 @@ pub struct Metrics {
     pub requests: IntCounterVec,
     pub latency: HistogramVec,
     pub config_revision: IntGauge,
+    pub control_plane_revision: IntGauge,
     pub config_reloads: IntCounterVec,
     pub tls_handshakes: IntCounterVec,
     pub tls_sni_misses: IntCounterVec,
@@ -53,6 +54,11 @@ pub fn metrics() -> &'static Metrics {
         config_revision: register_int_gauge!(
             "fuseone_gw_config_revision",
             "Revision of the configuration being served"
+        )
+        .unwrap(),
+        control_plane_revision: register_int_gauge!(
+            "fuseone_gw_control_plane_revision",
+            "Control plane revision served (0: none, or not following a control plane)"
         )
         .unwrap(),
         config_reloads: register_int_counter_vec!(

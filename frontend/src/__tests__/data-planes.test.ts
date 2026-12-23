@@ -28,6 +28,10 @@ const dp = (patch: Partial<DataPlane>): DataPlane => ({
   version: "0.1.0",
   hostname: "gw-1",
   stream_ports: "",
+  applied_revision: 42,
+  applied_at: ago(10_000),
+  refused_revision: 0,
+  apply_error: "",
   ...patch,
 })
 
@@ -56,11 +60,43 @@ describe("stream ports", () => {
 
 describe("dataPlaneStatus", () => {
   it("tells connected, in-sync data planes", () => {
-    expect(dataPlaneStatus(dp({}), 42, now)).toEqual({ state: "online", inSync: true, expiresSoon: false })
+    expect(dataPlaneStatus(dp({}), 42, now)).toEqual({
+      state: "online",
+      inSync: true,
+      sync: "in-sync",
+      applied: 42,
+      traffic: "serving",
+      refused: null,
+      expiresSoon: false,
+    })
   })
 
   it("tells a data plane behind the environment's revision", () => {
-    expect(dataPlaneStatus(dp({ last_revision: 40 }), 42, now)).toMatchObject({ state: "online", inSync: false })
+    expect(dataPlaneStatus(dp({ last_revision: 40, applied_revision: 40 }), 42, now)).toMatchObject({
+      state: "online",
+      inSync: false,
+      sync: "behind",
+    })
+  })
+
+  // Sent is not applied: a revision the data plane did not take is not in sync.
+  it("goes by the revision applied, not the one sent", () => {
+    const s = dataPlaneStatus(
+      dp({ last_revision: 42, applied_revision: 41, refused_revision: 42, apply_error: "route r1: bad uri" }),
+      42,
+      now,
+    )
+    expect(s).toMatchObject({ inSync: false, sync: "behind", applied: 41, traffic: "serving" })
+    expect(s.refused).toEqual({ revision: 42, error: "route r1: bad uri" })
+  })
+
+  it("does not claim sync for a data plane that does not report", () => {
+    const s = dataPlaneStatus(dp({ applied_revision: null, applied_at: null }), 42, now)
+    expect(s).toMatchObject({ inSync: false, sync: "unknown", applied: null, traffic: "unknown" })
+  })
+
+  it("tells a data plane that serves no configuration yet", () => {
+    expect(dataPlaneStatus(dp({ applied_revision: 0 }), 42, now).traffic).toBe("none")
   })
 
   it("tells offline, never connected, revoked and expired data planes", () => {

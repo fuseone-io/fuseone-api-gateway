@@ -29,6 +29,20 @@ type DataPlane struct {
 	Hostname        string     `json:"hostname"`
 	// The ports it may open for stream routes (its --stream-ports).
 	StreamPorts string `json:"stream_ports"`
+	// The revision it reports it serves: nil until it reports (a data
+	// plane from before the report never does). LastRevision is only what
+	// was sent.
+	AppliedRevision *int64     `json:"applied_revision"`
+	AppliedAt       *time.Time `json:"applied_at"`
+	// The last revision it refused (0: none since it last served one), and why.
+	RefusedRevision int64  `json:"refused_revision"`
+	ApplyError      string `json:"apply_error"`
+}
+
+// Applied is what a data plane reports it serves.
+type Applied struct {
+	Serving, Refused int64
+	Error            string
 }
 
 // Contact is what a data plane told on its last contact.
@@ -50,13 +64,15 @@ func NewDataPlaneRepository(pool *pgxpool.Pool) *DataPlaneRepository {
 }
 
 const dataPlaneColumns = `d.id, d.environment_id, e.slug, d.name, d.cert_serial, d.cert_expires_at,
-	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports`
+	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports,
+	d.applied_revision, d.applied_at, d.refused_revision, d.apply_error`
 
 func scanDataPlane(row pgx.Row) (*DataPlane, error) {
 	var d DataPlane
 	err := row.Scan(&d.ID, &d.EnvironmentID, &d.EnvironmentSlug, &d.Name, &d.CertSerial,
 		&d.CertExpiresAt, &d.CreatedAt, &d.RevokedAt, &d.LastSeenAt, &d.LastRevision,
-		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts)
+		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts,
+		&d.AppliedRevision, &d.AppliedAt, &d.RefusedRevision, &d.ApplyError)
 	if err != nil {
 		return nil, err
 	}
@@ -118,6 +134,13 @@ func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, c Contact)
 	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
 		last_addr = $3, version = $4, hostname = $5, stream_ports = $6 WHERE id = $1`,
 		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts)
+	return err
+}
+
+// Applied records what a data plane reports it serves.
+func (r *DataPlaneRepository) Applied(ctx context.Context, id uuid.UUID, a Applied) error {
+	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET applied_revision = $2, applied_at = NOW(),
+		refused_revision = $3, apply_error = $4 WHERE id = $1`, id, a.Serving, a.Refused, a.Error)
 	return err
 }
 

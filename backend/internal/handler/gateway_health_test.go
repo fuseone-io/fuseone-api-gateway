@@ -1,0 +1,160 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+package handler
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const gwMetrics = `# TYPE fuseone_gw_requests_total counter
+fuseone_gw_requests_total{route="1",status="200"} 90
+fuseone_gw_requests_total{route="1",status="502"} 4
+fuseone_gw_requests_total{route="2",status="503"} 6
+# TYPE fuseone_gw_control_plane_revision gauge
+fuseone_gw_control_plane_revision 12
+# TYPE fuseone_gw_config_reloads_total counter
+fuseone_gw_config_reloads_total{result="ok"} 5
+fuseone_gw_config_reloads_total{result="error"} 1
+# TYPE fuseone_gw_stream_active_connections gauge
+fuseone_gw_stream_active_connections 3
+# TYPE fuseone_gw_logstore_pending_records gauge
+fuseone_gw_logstore_pending_records 40
+`
+
+const apisixMetrics = `# TYPE apisix_etcd_reachable gauge
+apisix_etcd_reachable 1
+# TYPE apisix_http_requests_total gauge
+apisix_http_requests_total 77
+# TYPE apisix_node_info gauge
+apisix_node_info{hostname="a1",version="3.15.0"} 1
+`
+
+func metricsServer(t *testing.T, path, body string) *httptest.Server {
+	t.Helper()
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(s.Close)
+	return s
+}
+
+// fuseone-gw's own metrics: its requests, errors, control plane revision
+// and queues. Nothing about etcd, which it does not use.
+func TestGatewayHealth_ReadsFuseoneGw(t *testing.T) {
+	gw := metricsServer(t, "/metrics", gwMetrics)
+	h := gatewayHealth(context.Background(), http.DefaultClient, gw.URL+"/metrics")
+	if !h.Available || h.Engine != engineGw {
+		t.Fatalf("health: %+v", h)
+	}
+	g := h.Gw
+	if g == nil || g.TotalRequests != 100 || g.ServerErrors != 10 || g.ControlPlaneRevision != 12 ||
+		g.ReloadErrors != 1 || g.StreamConnections != 3 || g.LogStorePending != 40 {
+		t.Fatalf("gw: %+v", g)
+	}
+	if h.EtcdReachable != nil || h.Connections != nil || h.SharedMemory != nil {
+		t.Fatalf("an etcd state for fuseone-gw: %+v", h)
+	}
+}
+
+// A metrics URL with a path is read as given; one without is APISIX's
+// default path, as before.
+func TestGatewayHealth_PathOnlyAddedWhenThereIsNone(t *testing.T) {
+	ax := metricsServer(t, "/apisix/prometheus/metrics", apisixMetrics)
+	h := gatewayHealth(context.Background(), http.DefaultClient, ax.URL)
+	if !h.Available || h.Engine != engineAPISIX || h.EtcdReachable == nil || !*h.EtcdReachable ||
+		h.TotalRequests != 77 {
+		t.Fatalf("apisix: %+v", h)
+	}
+	if h.Node == nil || h.Node.Version != "3.15.0" {
+		t.Fatalf("node: %+v", h.Node)
+	}
+}
+
+// Each source is read at once, each with its own deadline: a slow one is
+// reported as such, and does not hold the others.
+func TestGatewayHealth_SourcesInParallelWithATimeout(t *testing.T) {
+	gw := metricsServer(t, "/metrics", gwMetrics)
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+	client := &http.Client{Timeout: 300 * time.Millisecond}
+	start := time.Now()
+	h := gatewayHealth(context.Background(), client, slow.URL+"/metrics, "+gw.URL+"/metrics")
+	if took := time.Since(start); took > 2*time.Second {
+		t.Fatalf("took %v", took)
+	}
+	if !h.Available || len(h.Sources) != 2 {
+		t.Fatalf("health: %+v", h)
+	}
+	if h.Sources[0].Available || h.Sources[0].Message == "" {
+		t.Errorf("slow source: %+v", h.Sources[0])
+	}
+	if !h.Sources[1].Available || h.Gw == nil || h.Gw.TotalRequests != 100 {
+		t.Errorf("gw source: %+v / %+v", h.Sources[1], h.Gw)
+	}
+}
+
+// Several replicas: their counts are added.
+func TestGatewayHealth_ReplicasAreAdded(t *testing.T) {
+	a := metricsServer(t, "/metrics", gwMetrics)
+	b := metricsServer(t, "/metrics", gwMetrics)
+	h := gatewayHealth(context.Background(), http.DefaultClient, a.URL+"/metrics,"+b.URL+"/metrics")
+	if h.Gw == nil || h.Gw.TotalRequests != 200 || h.Gw.StreamConnections != 6 {
+		t.Fatalf("gw: %+v", h.Gw)
+	}
+}
+
+// No source answers: unavailable, with why.
+func TestGatewayHealth_NothingAnswers(t *testing.T) {
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	h := gatewayHealth(context.Background(), http.DefaultClient, down.URL+"/metrics")
+	if h.Available || !strings.Contains(h.Message, "503") {
+		t.Fatalf("health: %+v", h)
+	}
+}
+
+// At most a few sources are read at a time.
+func TestGatewayHealth_BoundedParallelism(t *testing.T) {
+	var now, most atomic.Int32
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := now.Add(1)
+		for {
+			m := most.Load()
+			if n <= m || most.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		now.Add(-1)
+		_, _ = w.Write([]byte(gwMetrics))
+	}))
+	defer s.Close()
+	urls := strings.TrimSuffix(strings.Repeat(s.URL+"/metrics,", 12), ",")
+	h := gatewayHealth(context.Background(), http.DefaultClient, urls)
+	if len(h.Sources) != 12 || !h.Available {
+		t.Fatalf("health: %+v", h)
+	}
+	if most.Load() > maxHealthScrapes {
+		t.Fatalf("%d at once, at most %d", most.Load(), maxHealthScrapes)
+	}
+}

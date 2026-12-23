@@ -167,6 +167,105 @@ func (x *ConfigSnapshot) GetConfig() []byte {
 	return nil
 }
 
+type ApplyReport struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The control plane revision the data plane serves (0: none yet).
+	Serving uint64 `protobuf:"varint,1,opt,name=serving,proto3" json:"serving,omitempty"`
+	// A revision it received and could not serve, 0 if none: it goes on
+	// serving the previous one. Why, in error.
+	Refused       uint64 `protobuf:"varint,2,opt,name=refused,proto3" json:"refused,omitempty"`
+	Error         string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApplyReport) Reset() {
+	*x = ApplyReport{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplyReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplyReport) ProtoMessage() {}
+
+func (x *ApplyReport) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplyReport.ProtoReflect.Descriptor instead.
+func (*ApplyReport) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *ApplyReport) GetServing() uint64 {
+	if x != nil {
+		return x.Serving
+	}
+	return 0
+}
+
+func (x *ApplyReport) GetRefused() uint64 {
+	if x != nil {
+		return x.Refused
+	}
+	return 0
+}
+
+func (x *ApplyReport) GetError() string {
+	if x != nil {
+		return x.Error
+	}
+	return ""
+}
+
+type ApplyAck struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ApplyAck) Reset() {
+	*x = ApplyAck{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ApplyAck) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ApplyAck) ProtoMessage() {}
+
+func (x *ApplyAck) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ApplyAck.ProtoReflect.Descriptor instead.
+func (*ApplyAck) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{3}
+}
+
 var File_fuseone_controlplane_v1_config_proto protoreflect.FileDescriptor
 
 const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
@@ -180,9 +279,16 @@ const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06config\x18\x03 \x01(\fR\x06config2l\n" +
+	"\x06config\x18\x03 \x01(\fR\x06config\"W\n" +
+	"\vApplyReport\x12\x18\n" +
+	"\aserving\x18\x01 \x01(\x04R\aserving\x12\x18\n" +
+	"\arefused\x18\x02 \x01(\x04R\arefused\x12\x14\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\"\n" +
+	"\n" +
+	"\bApplyAck2\xbf\x01\n" +
 	"\x0fConfigDiscovery\x12Y\n" +
-	"\x05Watch\x12%.fuseone.controlplane.v1.WatchRequest\x1a'.fuseone.controlplane.v1.ConfigSnapshot0\x01B<Z:github.com/fuseone/api-gateway/internal/controlplane/pb;pbb\x06proto3"
+	"\x05Watch\x12%.fuseone.controlplane.v1.WatchRequest\x1a'.fuseone.controlplane.v1.ConfigSnapshot0\x01\x12Q\n" +
+	"\x06Report\x12$.fuseone.controlplane.v1.ApplyReport\x1a!.fuseone.controlplane.v1.ApplyAckB<Z:github.com/fuseone/api-gateway/internal/controlplane/pb;pbb\x06proto3"
 
 var (
 	file_fuseone_controlplane_v1_config_proto_rawDescOnce sync.Once
@@ -196,16 +302,20 @@ func file_fuseone_controlplane_v1_config_proto_rawDescGZIP() []byte {
 	return file_fuseone_controlplane_v1_config_proto_rawDescData
 }
 
-var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
+var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_fuseone_controlplane_v1_config_proto_goTypes = []any{
 	(*WatchRequest)(nil),   // 0: fuseone.controlplane.v1.WatchRequest
 	(*ConfigSnapshot)(nil), // 1: fuseone.controlplane.v1.ConfigSnapshot
+	(*ApplyReport)(nil),    // 2: fuseone.controlplane.v1.ApplyReport
+	(*ApplyAck)(nil),       // 3: fuseone.controlplane.v1.ApplyAck
 }
 var file_fuseone_controlplane_v1_config_proto_depIdxs = []int32{
 	0, // 0: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
-	1, // 1: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
-	1, // [1:2] is the sub-list for method output_type
-	0, // [0:1] is the sub-list for method input_type
+	2, // 1: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
+	1, // 2: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
+	3, // 3: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
+	2, // [2:4] is the sub-list for method output_type
+	0, // [0:2] is the sub-list for method input_type
 	0, // [0:0] is the sub-list for extension type_name
 	0, // [0:0] is the sub-list for extension extendee
 	0, // [0:0] is the sub-list for field type_name
@@ -222,7 +332,7 @@ func file_fuseone_controlplane_v1_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fuseone_controlplane_v1_config_proto_rawDesc), len(file_fuseone_controlplane_v1_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   2,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

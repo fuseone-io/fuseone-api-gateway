@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -26,6 +27,7 @@ import (
 type DataPlanes interface {
 	BySerial(ctx context.Context, serial string) (*repository.DataPlane, error)
 	Seen(ctx context.Context, id uuid.UUID, c repository.Contact) error
+	Applied(ctx context.Context, id uuid.UUID, a repository.Applied) error
 }
 
 // ServerTLS is the control plane's TLS: 1.3 only, the client certificate
@@ -149,4 +151,27 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			sent = snap.Revision
 		}
 	}
+}
+
+// maxApplyError is the most of a refusal's reason kept: the console shows
+// it, and a data plane's error must not fill the registry.
+const maxApplyError = 2048
+
+// Report records what the data plane serves: the console tells the
+// revision applied from the revision sent by it.
+func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck, error) {
+	dp, _, err := s.dataPlane(ctx)
+	if err != nil {
+		return nil, err
+	}
+	why := req.Error
+	if len(why) > maxApplyError {
+		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
+	}
+	a := repository.Applied{Serving: int64(req.Serving), Refused: int64(req.Refused), Error: why}
+	if err := s.dps.Applied(ctx, dp.ID, a); err != nil {
+		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
+		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
+	}
+	return &pb.ApplyAck{}, nil
 }

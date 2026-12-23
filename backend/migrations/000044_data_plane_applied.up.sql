@@ -1,0 +1,7 @@
+-- What each data plane reports it serves: the revision it applied (NULL
+-- until it reports, as data planes from before the report do not), and the
+-- last revision it refused, with why.
+ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS applied_revision BIGINT;
+ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;
+ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS refused_revision BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS apply_error TEXT NOT NULL DEFAULT '';

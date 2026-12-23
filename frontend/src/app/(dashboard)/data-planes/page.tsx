@@ -8,7 +8,6 @@ import { useLocale, useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { Server, MoreHorizontal, Ban, RefreshCw, TriangleAlert } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Badge } from "@/components/ui/badge"
 import {
   Table,
   TableBody,
@@ -36,26 +35,8 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { useDataPlaneStore } from "@/stores/data-plane-store"
-import { dataPlaneStatus, type DataPlaneState } from "@/lib/data-planes"
-
-const STATE_STYLE: Record<DataPlaneState, string> = {
-  online: "bg-emerald-600/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/15",
-  offline: "bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/15",
-  never: "bg-muted text-muted-foreground hover:bg-muted",
-  revoked: "bg-destructive/15 text-destructive hover:bg-destructive/15",
-  expired: "bg-destructive/15 text-destructive hover:bg-destructive/15",
-}
-
-function relative(iso: string | null, locale: string, never: string): string {
-  if (!iso) return never
-  const secs = Math.round((new Date(iso).getTime() - Date.now()) / 1000)
-  const rtf = new Intl.RelativeTimeFormat(locale, { numeric: "auto" })
-  const abs = Math.abs(secs)
-  if (abs < 60) return rtf.format(secs, "second")
-  if (abs < 3600) return rtf.format(Math.round(secs / 60), "minute")
-  if (abs < 86400) return rtf.format(Math.round(secs / 3600), "hour")
-  return rtf.format(Math.round(secs / 86400), "day")
-}
+import { dataPlaneStatus } from "@/lib/data-planes"
+import { DataPlaneRevision, DataPlaneStateBadge, relativeTime } from "@/components/data-plane-status"
 
 export default function DataPlanesPage() {
   const t = useTranslations("dataPlanes")
@@ -157,19 +138,12 @@ export default function DataPlanesPage() {
                       </div>
                     </TableCell>
                     <TableCell>
-                      <Badge className={STATE_STYLE[s.state]}>{t(`state.${s.state}`)}</Badge>
+                      <DataPlaneStateBadge state={s.state} />
                     </TableCell>
                     <TableCell className="tabular-nums">
-                      {dp.last_seen_at ? (
-                        <span className={s.inSync ? undefined : "text-amber-600 dark:text-amber-400"}>
-                          {dp.last_revision}
-                          {!s.inSync && active && ` · ${t("behind", { n: revision - dp.last_revision })}`}
-                        </span>
-                      ) : (
-                        <span className="text-muted-foreground">–</span>
-                      )}
+                      <DataPlaneRevision dp={dp} status={s} revision={revision} />
                     </TableCell>
-                    <TableCell className="text-sm">{relative(dp.last_seen_at, locale, t("never"))}</TableCell>
+                    <TableCell className="text-sm">{relativeTime(dp.last_seen_at, locale, t("never"))}</TableCell>
                     <TableCell className="font-mono text-xs">
                       {dp.version || "–"}
                       {dp.stream_ports && (
@@ -181,7 +155,7 @@ export default function DataPlanesPage() {
                     <TableCell className="text-sm">
                       <span className={s.expiresSoon ? "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400" : undefined}>
                         {s.expiresSoon && <TriangleAlert className="h-3.5 w-3.5" />}
-                        {t("expires", { when: relative(dp.cert_expires_at, locale, "") })}
+                        {t("expires", { when: relativeTime(dp.cert_expires_at, locale, "") })}
                       </span>
                     </TableCell>
                     <TableCell>

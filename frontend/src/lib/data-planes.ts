@@ -10,20 +10,44 @@ const EXPIRES_SOON_MS = 30 * 86_400_000
 
 export type DataPlaneState = "online" | "offline" | "never" | "revoked" | "expired"
 
-export function dataPlaneStatus(
-  dp: DataPlane,
-  revision: number,
-  now: number = Date.now(),
-): { state: DataPlaneState; inSync: boolean; expiresSoon: boolean } {
+/** Whether a data plane serves the environment's revision: by the revision
+ * it reports it applied, never by the one sent. "unknown" for a data plane
+ * that does not report. */
+export type DataPlaneSync = "in-sync" | "behind" | "unknown"
+
+/** Whether it can serve traffic: a configuration served ("serving"), none
+ * yet ("none"), or not reported ("unknown"). */
+export type DataPlaneTraffic = "serving" | "none" | "unknown"
+
+export interface DataPlaneStatus {
+  state: DataPlaneState
+  inSync: boolean
+  sync: DataPlaneSync
+  /** The revision it reports it serves, null if it does not report. */
+  applied: number | null
+  traffic: DataPlaneTraffic
+  /** A revision it refused since, and why. */
+  refused: { revision: number; error: string } | null
+  expiresSoon: boolean
+}
+
+export function dataPlaneStatus(dp: DataPlane, revision: number, now: number = Date.now()): DataPlaneStatus {
   const expires = new Date(dp.cert_expires_at).getTime()
   let state: DataPlaneState
   if (dp.revoked_at) state = "revoked"
   else if (expires <= now) state = "expired"
   else if (!dp.last_seen_at) state = "never"
   else state = now - new Date(dp.last_seen_at).getTime() <= ONLINE_WITHIN_MS ? "online" : "offline"
+  const applied = dp.applied_revision ?? null
+  const sync: DataPlaneSync = applied === null ? "unknown" : applied >= revision ? "in-sync" : "behind"
+  const traffic: DataPlaneTraffic = applied === null ? "unknown" : applied > 0 ? "serving" : "none"
   return {
     state,
-    inSync: dp.last_revision >= revision,
+    inSync: sync === "in-sync",
+    sync,
+    applied,
+    traffic,
+    refused: dp.refused_revision > 0 ? { revision: dp.refused_revision, error: dp.apply_error } : null,
     expiresSoon: state !== "revoked" && expires > now && expires - now < EXPIRES_SOON_MS,
   }
 }
