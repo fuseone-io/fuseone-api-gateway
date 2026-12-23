@@ -100,7 +100,7 @@ requests and slow clients):
 |---|---|---|
 | Request headers sent within | 60s, from the connection or the request's first byte (`client_header_timeout`; a byte now and then does not keep a connection) | `--client-header-timeout-secs` |
 | Idle kept-alive connection | 60s, HTTP/2 included (`keepalive_timeout`) | `--keepalive-timeout-secs` |
-| Wait on SIGTERM before exiting | 300s, Pingora's default: no new connections from the start, requests under way finish meanwhile. Pingora waits the whole period, so set it under your orchestrator's kill timeout (Kubernetes: `terminationGracePeriodSeconds`, 30s by default), and over 10s with `--log-store` | `--shutdown-grace-secs` |
+| Wait on SIGTERM before exiting | 300s, Pingora's default: no new connections from the start, requests under way finish meanwhile. Pingora waits the whole period, so set it under your orchestrator's kill timeout (Kubernetes: `terminationGracePeriodSeconds`, 30s by default), leaving 10s after it with `--log-store`: the records waiting are sent once the requests are over | `--shutdown-grace-secs` |
 | Upstream connect, send and between two reads, when the upstream sets no `timeout` | 60s each, then 504 (`proxy_connect_timeout`, `proxy_send_timeout`, `proxy_read_timeout`); gRPC streams too | `--upstream-timeout-secs` |
 | Requests per HTTP/1.1 connection | 1000 (`keepalive_requests`); HTTP/2 connections are limited by idle time only | `--keepalive-requests` |
 | Request line, a header line, all headers | 8 KiB / 8 KiB / 32 KiB: 414 or 400 | |

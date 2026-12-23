@@ -134,8 +134,8 @@ struct Args {
     /// accepting connections at once, and the requests under way have this
     /// long to finish. Pingora waits the whole period, even with nothing
     /// left to finish, so keep it under the orchestrator's kill timeout
-    /// (Kubernetes' terminationGracePeriodSeconds, 30 s by default), and
-    /// over 10 s with --log-store (records waiting are sent then).
+    /// (Kubernetes' terminationGracePeriodSeconds, 30 s by default); with
+    /// --log-store, the records waiting are sent after it, for up to 10 s.
     #[arg(long, env = "FUSEONE_GW_SHUTDOWN_GRACE_SECS", default_value_t = 300)]
     shutdown_grace_secs: u64,
 
@@ -733,16 +733,15 @@ fn main() {
         server.add_service(stream);
     }
 
-    if args.log_store.is_some() {
-        server.add_service(pingora::services::background::background_service(
-            "log store",
-            fuseone_gw::logstore::sink::Shutdown,
-        ));
-    }
-
     let mut prom = pingora_prometheus::prometheus_http_service();
     prom.add_tcp(&args.metrics_listen);
     server.add_service(prom);
 
-    server.run_forever();
+    // As run_forever, with the log store's queue emptied once the runtimes
+    // are gone: no request is left to log by then.
+    server.run(pingora::server::RunArgs::default());
+    if args.log_store.is_some() {
+        fuseone_gw::logstore::sink::stop(Duration::from_secs(10));
+    }
+    std::process::exit(0)
 }

@@ -14,8 +14,9 @@
 
 use std::collections::VecDeque;
 use std::io::Write;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use log::{error, warn};
@@ -25,6 +26,8 @@ use crate::metrics::metrics;
 
 /// Records waiting for the thread. Past it they are dropped.
 const QUEUE: usize = 65_536;
+/// Records the thread takes from the queue before it looks at its batches.
+const ROUND: usize = 4_096;
 /// How long the thread waits for records before looking at the clock.
 const TICK: Duration = Duration::from_millis(100);
 /// Longest wait after a failed send.
@@ -86,12 +89,72 @@ pub fn check_url(url: &str) -> Result<String, String> {
 }
 
 pub enum Msg {
-    Record(Box<Record>),
+    /// A record as its NDJSON line, its bytes taken from the [`Budget`].
+    Record(Vec<u8>),
     /// Send what is waiting and stop; answered when done.
     Stop(Duration, mpsc::Sender<()>),
 }
 
-static SINK: OnceLock<SyncSender<Msg>> = OnceLock::new();
+/// The NDJSON bytes waiting, in the queue and in batches, against
+/// `max_pending_bytes`: taken when the proxy hands a record over, given
+/// back when its batch is kept, refused or dropped.
+#[derive(Clone)]
+pub struct Budget {
+    used: Arc<AtomicU64>,
+    max: u64,
+}
+
+impl Budget {
+    fn new(max: u64) -> Budget {
+        Budget {
+            used: Arc::new(AtomicU64::new(0)),
+            max,
+        }
+    }
+
+    /// Takes `n` bytes; false past the cap.
+    fn take(&self, n: u64) -> bool {
+        let mut u = self.used.load(Ordering::Acquire);
+        loop {
+            if u.saturating_add(n) > self.max {
+                return false;
+            }
+            match self
+                .used
+                .compare_exchange_weak(u, u + n, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return true,
+                Err(now) => u = now,
+            }
+        }
+    }
+
+    fn give(&self, n: u64) {
+        let mut u = self.used.load(Ordering::Acquire);
+        loop {
+            match self.used.compare_exchange_weak(
+                u,
+                u.saturating_sub(n),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => u = now,
+            }
+        }
+    }
+
+    pub fn used(&self) -> u64 {
+        self.used.load(Ordering::Acquire)
+    }
+}
+
+struct Sink {
+    tx: SyncSender<Msg>,
+    budget: Budget,
+}
+
+static SINK: OnceLock<Sink> = OnceLock::new();
 
 /// Whether this process sends its access logs to a log store.
 pub fn enabled() -> bool {
@@ -100,18 +163,37 @@ pub fn enabled() -> bool {
 
 /// Hands a record to the log store, never waiting.
 pub fn record(r: Record) {
-    if let Some(tx) = SINK.get() {
-        offer(tx, r);
+    if let Some(sink) = SINK.get() {
+        offer(&sink.tx, &sink.budget, r);
     }
 }
 
-fn offer(tx: &SyncSender<Msg>, r: Record) {
-    match tx.try_send(Msg::Record(Box::new(r))) {
-        Ok(()) => {}
-        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => metrics()
+fn line(r: &Record) -> Option<Vec<u8>> {
+    let mut line = serde_json::to_vec(r).ok()?;
+    line.push(b'\n');
+    Some(line)
+}
+
+fn offer(tx: &SyncSender<Msg>, budget: &Budget, r: Record) {
+    let dropped = || {
+        metrics()
             .logstore_records
             .with_label_values(&["dropped"])
-            .inc(),
+            .inc()
+    };
+    let Some(line) = line(&r) else {
+        return dropped();
+    };
+    let n = line.len() as u64;
+    if !budget.take(n) {
+        return dropped();
+    }
+    match tx.try_send(Msg::Record(line)) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+            budget.give(n);
+            dropped();
+        }
     }
 }
 
@@ -119,7 +201,8 @@ fn offer(tx: &SyncSender<Msg>, r: Record) {
 pub fn start(config: Config) -> Result<(), String> {
     let shipper = Shipper::new(config)?;
     let (tx, rx) = mpsc::sync_channel(QUEUE);
-    SINK.set(tx)
+    let budget = shipper.budget();
+    SINK.set(Sink { tx, budget })
         .map_err(|_| "the log store is already started".to_string())?;
     std::thread::Builder::new()
         .name("logstore".into())
@@ -130,9 +213,9 @@ pub fn start(config: Config) -> Result<(), String> {
 
 /// Sends what is waiting and stops the thread, waiting at most `wait`.
 pub fn stop(wait: Duration) {
-    if let Some(tx) = SINK.get() {
+    if let Some(sink) = SINK.get() {
         let (done, rx) = mpsc::channel();
-        if tx.send(Msg::Stop(wait, done)).is_ok() {
+        if sink.tx.send(Msg::Stop(wait, done)).is_ok() {
             let _ = rx.recv_timeout(wait + Duration::from_secs(1));
         }
     }
@@ -162,7 +245,7 @@ pub struct Shipper {
     open_records: usize,
     open_since: Option<Instant>,
     ready: VecDeque<Batch>,
-    pending: u64,
+    budget: Budget,
 }
 
 impl Shipper {
@@ -172,6 +255,7 @@ impl Shipper {
             "{base}/v1/ingest?environment={}",
             url::form_urlencoded::byte_serialize(config.environment.as_bytes()).collect::<String>()
         );
+        let budget = Budget::new(config.max_pending_bytes);
         let client = reqwest::Client::builder()
             .timeout(config.timeout)
             .build()
@@ -184,30 +268,38 @@ impl Shipper {
             open_records: 0,
             open_since: None,
             ready: VecDeque::new(),
-            pending: 0,
+            budget,
         })
+    }
+
+    /// The bytes waiting, for the proxy's side of the queue.
+    pub fn budget(&self) -> Budget {
+        self.budget.clone()
     }
 
     /// Adds a record to the open batch; false if it was dropped.
     pub fn push(&mut self, r: &Record) -> bool {
-        let Ok(mut line) = serde_json::to_vec(r) else {
+        let Some(line) = line(r) else {
             return false;
         };
-        line.push(b'\n');
-        if self.pending + line.len() as u64 > self.config.max_pending_bytes {
+        if !self.budget.take(line.len() as u64) {
             return false;
         }
+        self.push_line(&line);
+        true
+    }
+
+    /// Adds a line whose bytes were taken from the budget.
+    fn push_line(&mut self, line: &[u8]) {
         if self.open.len() + line.len() > self.config.batch_bytes {
             self.seal();
         }
-        self.pending += line.len() as u64;
-        self.open.extend_from_slice(&line);
+        self.open.extend_from_slice(line);
         self.open_records += 1;
         self.open_since.get_or_insert_with(Instant::now);
         if self.open_records >= self.config.batch_records {
             self.seal();
         }
-        true
     }
 
     /// Closes the open batch, if any, for sending.
@@ -288,7 +380,7 @@ impl Shipper {
                 }
             }
             self.ready.pop_front();
-            self.pending -= raw;
+            self.budget.give(raw);
         }
         Sent::Done
     }
@@ -309,22 +401,22 @@ pub fn run(mut shipper: Shipper, rx: Receiver<Msg>, tick: Duration) {
     let dropped = |n: u64| m.logstore_records.with_label_values(&["dropped"]).inc_by(n);
     loop {
         let mut stop = None;
+        let mut taken = 0;
         match rx.recv_timeout(tick) {
             Ok(msg) => {
                 let mut next = Some(msg);
                 while let Some(msg) = next.take() {
                     match msg {
-                        Msg::Record(r) => {
-                            if !shipper.push(&r) {
-                                dropped(1);
-                            }
-                        }
+                        Msg::Record(line) => shipper.push_line(&line),
                         Msg::Stop(wait, done) => {
                             stop = Some((wait, done));
                             break;
                         }
                     }
-                    next = rx.try_recv().ok();
+                    taken += 1;
+                    if taken < ROUND {
+                        next = rx.try_recv().ok();
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -372,17 +464,6 @@ pub fn run(mut shipper: Shipper, rx: Receiver<Msg>, tick: Duration) {
             }
         }
         m.logstore_pending.set(shipper.waiting() as i64);
-    }
-}
-
-/// Sends what is waiting when the server shuts down.
-pub struct Shutdown;
-
-#[async_trait::async_trait]
-impl pingora::services::background::BackgroundService for Shutdown {
-    async fn start(&self, mut shutdown: pingora::server::ShutdownWatch) {
-        let _ = shutdown.changed().await;
-        let _ = tokio::task::spawn_blocking(|| stop(Duration::from_secs(10))).await;
     }
 }
 
@@ -547,16 +628,16 @@ pub(crate) mod tests {
         c.batch_records = 1000;
         c.batch_interval = Duration::from_millis(50);
         let (tx, rx) = mpsc::sync_channel(16);
-        let thread = std::thread::spawn(move || {
-            run(Shipper::new(c).unwrap(), rx, Duration::from_millis(10))
-        });
-        offer(&tx, sample(0));
+        let shipper = Shipper::new(c).unwrap();
+        let budget = shipper.budget();
+        let thread = std::thread::spawn(move || run(shipper, rx, Duration::from_millis(10)));
+        offer(&tx, &budget, sample(0));
         let deadline = Instant::now() + Duration::from_secs(5);
         while got.lock().unwrap().is_empty() {
             assert!(Instant::now() < deadline, "not sent by the interval");
             std::thread::sleep(Duration::from_millis(10));
         }
-        offer(&tx, sample(1));
+        offer(&tx, &budget, sample(1));
         let (done, wait) = mpsc::channel();
         tx.send(Msg::Stop(Duration::from_secs(5), done)).unwrap();
         wait.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -565,15 +646,33 @@ pub(crate) mod tests {
         assert_eq!(n, 2);
     }
 
+    // While the thread waits on the network, what the proxy queues counts
+    // against the same cap as the batches.
+    #[test]
+    fn records_queued_count_against_the_cap() {
+        let mut c = config("http://127.0.0.1:9");
+        let line = serde_json::to_vec(&sample(0)).unwrap().len() as u64 + 1;
+        c.max_pending_bytes = line * 2 + line / 2;
+        let s = Shipper::new(c).unwrap();
+        let budget = s.budget();
+        let (tx, rx) = mpsc::sync_channel(16);
+        offer(&tx, &budget, sample(0));
+        offer(&tx, &budget, sample(1));
+        offer(&tx, &budget, sample(2));
+        assert_eq!(rx.try_iter().count(), 2, "the third is past the cap");
+        assert!(budget.used() <= line * 2 + line / 2);
+    }
+
     #[test]
     fn a_full_queue_drops_without_waiting() {
         let (tx, _rx) = mpsc::sync_channel(1);
+        let budget = Budget::new(u64::MAX);
         let before = metrics()
             .logstore_records
             .with_label_values(&["dropped"])
             .get();
-        offer(&tx, sample(0));
-        offer(&tx, sample(1));
+        offer(&tx, &budget, sample(0));
+        offer(&tx, &budget, sample(1));
         let after = metrics()
             .logstore_records
             .with_label_values(&["dropped"])
