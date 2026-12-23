@@ -190,6 +190,93 @@ eventGateway:
   extraEnv: []
 
 # =============================================================================
+# Log store — fuseone-gw's own log engine, a service of its own
+#
+# The data planes send their access logs here (--log-store
+# http://<release>-logstore:9095 --log-store-token <ingestToken>) and keep
+# nothing on disk. Each pod keeps what it gets in a write-ahead log on its own
+# volume, uploads it as Parquet to the bucket, answers the console's queries
+# and compacts the bucket. Scale with replicas.
+#
+# In the console: Settings > Environments > Log engine, URL
+# http://<release>-logstore:9095 and the queryToken.
+#
+# The fuseone-gw image is not published yet: build it from gateway/Dockerfile.
+# =============================================================================
+logstore:
+  enabled: false
+
+  image:
+    repository: devopsfuseone/fuseone-gw
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+  replicas: 2
+
+  # The bucket: s3://bucket/prefix (S3 and compatibles: set AWS_REGION and,
+  # for MinIO/RustFS/R2, AWS_ENDPOINT and AWS_ALLOW_HTTP in extraEnv),
+  # gs://bucket/prefix or az://container/prefix.
+  store: ""
+  # Environment of queries that name none.
+  environment: "default"
+  # Longest a record waits before its file is uploaded, in seconds.
+  flushSecs: 60
+  # Megabytes waiting per environment past which batches are refused (the
+  # data planes send them again later).
+  maxPendingMb: 1024
+  maxRangeHours: 168
+  # Compact the bucket in these pods (leases share the hours out).
+  compact: true
+
+  secrets:
+    # Use an existing Secret with keys query-token, ingest-token and,
+    # optionally, aws-access-key-id and aws-secret-access-key.
+    existingSecret: ""
+    queryToken: ""
+    ingestToken: ""
+    awsAccessKeyId: ""
+    awsSecretAccessKey: ""
+
+  persistence:
+    # The write-ahead logs: records wait there until uploaded. Without a
+    # persistent volume, a pod lost before its upload loses up to flushSecs
+    # of records.
+    enabled: true
+    storageClass: ""
+    size: 10Gi
+
+  service:
+    port: 9095
+    metricsPort: 9091
+    annotations: {}
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+  # The image runs as the distroless nonroot user (65532). On OpenShift,
+  # set podSecurityContext to {} so the restricted SCC assigns the user and
+  # fsGroup.
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+  #  - {name: AWS_REGION, value: us-east-1}
+
+# =============================================================================
 # etcd — distributed key-value store for APISIX
 #
 # Uses the local charts/etcd chart (quay.io/coreos/etcd — NOT Bitnami).

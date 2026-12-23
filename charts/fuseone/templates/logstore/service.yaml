@@ -1,0 +1,41 @@
+{{- if .Values.logstore.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fuseone.fullname" . }}-logstore
+  labels:
+    {{- include "fuseone.logstore.labels" . | nindent 4 }}
+  {{- with .Values.logstore.service.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: api
+      port: {{ .Values.logstore.service.port }}
+      targetPort: api
+      protocol: TCP
+    - name: metrics
+      port: {{ .Values.logstore.service.metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "fuseone.logstore.selectorLabels" . | nindent 4 }}
+---
+# Stable names for the StatefulSet's pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fuseone.fullname" . }}-logstore-headless
+  labels:
+    {{- include "fuseone.logstore.labels" . | nindent 4 }}
+spec:
+  clusterIP: None
+  ports:
+    - name: api
+      port: {{ .Values.logstore.service.port }}
+      targetPort: api
+  selector:
+    {{- include "fuseone.logstore.selectorLabels" . | nindent 4 }}
+{{- end }}

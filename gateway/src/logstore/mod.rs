@@ -1,10 +1,15 @@
-//! The log store: the gateway's own log engine. Each request (and stream
-//! connection) is written to a local write-ahead log, gathered into Parquet
-//! files and uploaded to a bucket (S3 and compatibles, GCS, Azure Blob or a
-//! directory), under `logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/`.
+//! The log store: the gateway's own log engine, a service of its own
+//! (`fuseone-gw logs serve`). The data planes send it a record of each
+//! request and stream connection, in batches (`sink`), and keep nothing on
+//! disk. The log store writes them to its write-ahead log (`ingest`),
+//! gathers them into Parquet files uploaded to a bucket (S3 and compatibles,
+//! GCS, Azure Blob or a directory) under
+//! `logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/`, answers queries straight
+//! from the bucket and compacts it.
 
 pub mod bucket;
 pub mod compact;
+pub mod ingest;
 pub mod io;
 pub mod layout;
 pub mod lease;

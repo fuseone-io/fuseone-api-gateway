@@ -2748,7 +2748,7 @@
     "none": "None",
     "logstore": "API Gateway log store",
     "noneHint": "The Logs page stays empty for this environment.",
-    "logstoreHint": "Data planes write Parquet files to a bucket (--log-store); `fuseone-gw logs serve` searches and compacts them. No database.",
+    "logstoreHint": "A service of its own (`fuseone-gw logs serve`): the data planes send it their records, it keeps them as Parquet in a bucket, searches and compacts them. No database.",
     "url": "Log store URL",
     "urlHint": "The address of `fuseone-gw logs serve` (its --listen), as the console's backend reaches it.",
     "token": "Token",

@@ -115,6 +115,31 @@ app.kubernetes.io/component: event-gateway
 {{- end }}
 
 {{/*
+Log store labels
+*/}}
+{{- define "fuseone.logstore.labels" -}}
+{{ include "fuseone.labels" . }}
+app.kubernetes.io/component: logstore
+{{- end }}
+
+{{- define "fuseone.logstore.selectorLabels" -}}
+{{ include "fuseone.selectorLabels" . }}
+app.kubernetes.io/component: logstore
+{{- end }}
+
+{{/*
+Log store internal URL: the data planes' --log-store and the console's log
+engine URL.
+*/}}
+{{- define "fuseone.logstore.url" -}}
+{{- printf "http://%s-logstore:%s" (include "fuseone.fullname" .) (.Values.logstore.service.port | toString) }}
+{{- end }}
+
+{{- define "fuseone.logstore.secretName" -}}
+{{- .Values.logstore.secrets.existingSecret | default (printf "%s-logstore" (include "fuseone.fullname" .)) }}
+{{- end }}
+
+{{/*
 Event Gateway internal URL
 */}}
 {{- define "fuseone.eventGateway.url" -}}

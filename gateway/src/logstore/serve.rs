@@ -7,8 +7,11 @@
 //! GET /v1/logs?environment=prod&from=...&to=...&route_id=...&status=5xx&q=...&limit=100&cursor=...
 //! GET /v1/environments
 //! GET /healthz
+//! POST /v1/ingest?environment=prod   (with --wal-dir: the data planes' batches)
 //! ```
 
+use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use log::{error, info};
@@ -16,6 +19,7 @@ use serde_json::{json, Value};
 
 use crate::logstore::bucket::Bucket;
 use crate::logstore::compact::{self, Config as CompactConfig};
+use crate::logstore::ingest::{Ingest, Refused};
 use crate::logstore::layout::{self, parse_time, HOUR_NS};
 use crate::logstore::query::{self, Query};
 use crate::logstore::record::Record;
@@ -23,6 +27,12 @@ use crate::metrics::metrics;
 
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
+/// Largest batch body taken, as sent (gzipped or not).
+pub const MAX_BODY: usize = 16 << 20;
+/// Largest batch once ungzipped.
+pub const MAX_DECODED: u64 = 128 << 20;
+/// Most records in a batch.
+pub const MAX_RECORDS: usize = 100_000;
 
 /// The query API.
 pub struct Api {
@@ -33,6 +43,10 @@ pub struct Api {
     pub environment: String,
     /// Widest time range of a query.
     pub max_range: Duration,
+    /// Where the data planes' batches go (with --wal-dir).
+    pub ingest: Option<Arc<Ingest>>,
+    /// Bearer token the data planes must send, when set.
+    pub ingest_token: Option<String>,
 }
 
 /// A reply: status and JSON body.
@@ -40,6 +54,14 @@ pub type Reply = (u16, Value);
 
 fn bad(msg: impl Into<String>) -> Reply {
     (400, json!({"error": msg.into()}))
+}
+
+fn authorized(token: Option<&String>, authorization: Option<&str>) -> bool {
+    let Some(token) = token else { return true };
+    let given = authorization
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .unwrap_or("");
+    constant_time_eq(given.as_bytes(), token.as_bytes())
 }
 
 impl Api {
@@ -54,13 +76,8 @@ impl Api {
         if path == "/healthz" {
             return (200, json!({"status": "ok"}));
         }
-        if let Some(token) = &self.token {
-            let given = authorization
-                .and_then(|a| a.strip_prefix("Bearer "))
-                .unwrap_or("");
-            if !constant_time_eq(given.as_bytes(), token.as_bytes()) {
-                return (401, json!({"error": "missing or wrong bearer token"}));
-            }
+        if !authorized(self.token.as_ref(), authorization) {
+            return (401, json!({"error": "missing or wrong bearer token"}));
         }
         if method != "GET" {
             return (405, json!({"error": "only GET"}));
@@ -72,6 +89,81 @@ impl Api {
                 Err(e) => failed(e),
             },
             _ => (404, json!({"error": "not found"})),
+        }
+    }
+
+    /// Keeps a data plane's batch: NDJSON records, gzipped or not.
+    /// Answered once they are synced to the write-ahead log.
+    pub async fn ingest(
+        &self,
+        query: Option<&str>,
+        authorization: Option<&str>,
+        encoding: Option<&str>,
+        body: &[u8],
+    ) -> Reply {
+        let Some(ingest) = &self.ingest else {
+            return (
+                404,
+                json!({"error": "this log store takes no batches (no --wal-dir)"}),
+            );
+        };
+        if !authorized(self.ingest_token.as_ref(), authorization) {
+            return (401, json!({"error": "missing or wrong bearer token"}));
+        }
+        let environment = url::form_urlencoded::parse(query.unwrap_or("").as_bytes())
+            .find(|(k, _)| k == "environment")
+            .map(|(_, v)| v.to_string())
+            .unwrap_or_default();
+        let raw = match encoding.map(str::trim) {
+            None | Some("") | Some("identity") => body.to_vec(),
+            Some("gzip") => {
+                let mut out = vec![];
+                let read = flate2::read::GzDecoder::new(body)
+                    .take(MAX_DECODED + 1)
+                    .read_to_end(&mut out);
+                if let Err(e) = read {
+                    return bad(format!("bad gzip: {e}"));
+                }
+                if out.len() as u64 > MAX_DECODED {
+                    return (413, json!({"error": "batch too large"}));
+                }
+                out
+            }
+            Some(other) => {
+                return (
+                    415,
+                    json!({"error": format!("content-encoding {other} not taken")}),
+                )
+            }
+        };
+        let mut records = vec![];
+        for (i, line) in raw.split(|b| *b == b'\n').enumerate() {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            match serde_json::from_slice::<Record>(line) {
+                Ok(r) => records.push(r),
+                Err(e) => return bad(format!("line {}: {e}", i + 1)),
+            }
+            if records.len() > MAX_RECORDS {
+                return (
+                    413,
+                    json!({"error": format!("more than {MAX_RECORDS} records")}),
+                );
+            }
+        }
+        let n = records.len();
+        match ingest.accept(&environment, records).await {
+            Ok(()) => (200, json!({ "accepted": n })),
+            Err(Refused::Environment(e)) => bad(e),
+            Err(Refused::Full) => (
+                503,
+                json!({"error": "the log store is full: the bucket is not keeping up"}),
+            ),
+            Err(Refused::Failed(e)) => {
+                error!("logs: ingest: {e}");
+                (500, json!({ "error": e }))
+            }
         }
     }
 
@@ -244,9 +336,28 @@ impl pingora::apps::http_app::ServeHttp for Api {
             req.uri.path().to_string(),
             req.uri.query().map(str::to_string),
         );
-        let (status, body) = self
-            .handle(&method, &path, query.as_deref(), auth.as_deref())
-            .await;
+        let (status, body) = if method == "POST" && path == "/v1/ingest" {
+            let encoding = req
+                .headers
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            match read_body(session).await {
+                Ok(body) => {
+                    self.ingest(
+                        query.as_deref(),
+                        auth.as_deref(),
+                        encoding.as_deref(),
+                        &body,
+                    )
+                    .await
+                }
+                Err(reply) => reply,
+            }
+        } else {
+            self.handle(&method, &path, query.as_deref(), auth.as_deref())
+                .await
+        };
         let body = serde_json::to_vec(&body).unwrap_or_default();
         http::Response::builder()
             .status(status)
@@ -255,6 +366,25 @@ impl pingora::apps::http_app::ServeHttp for Api {
             .header("cache-control", "no-store")
             .body(body)
             .unwrap_or_default()
+    }
+}
+
+/// A request's body, up to MAX_BODY.
+async fn read_body(
+    session: &mut pingora::protocols::http::ServerSession,
+) -> Result<Vec<u8>, Reply> {
+    let mut body = vec![];
+    loop {
+        match session.read_request_body().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > MAX_BODY {
+                    return Err((413, json!({"error": "batch too large"})));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => return Ok(body),
+            Err(e) => return Err(bad(format!("reading the body: {e}"))),
+        }
     }
 }
 
@@ -379,6 +509,8 @@ mod tests {
             token: Some("s3cret".into()),
             environment: "prod".into(),
             max_range: Duration::from_secs(400 * 86_400),
+            ingest: None,
+            ingest_token: None,
         };
         let range = "from=2026-12-22T09:00:00Z&to=2026-12-22T12:00:00Z";
         assert_eq!(api.handle("GET", "/healthz", None, None).await.0, 200);
@@ -424,5 +556,77 @@ mod tests {
 
         let (_, body) = api.handle("GET", "/v1/environments", None, auth).await;
         assert_eq!(body["environments"], json!(["prod"]));
+    }
+
+    #[tokio::test]
+    async fn batches_from_the_data_planes_are_kept_and_read() {
+        use crate::logstore::ingest;
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let bucket = crate::logstore::bucket::open(tmp.path().join("b").to_str().unwrap()).unwrap();
+        let mut c = ingest::Config::new(tmp.path().join("wal"));
+        c.flush_interval = Duration::from_secs(3600);
+        let keep = Arc::new(Ingest::open(c, bucket.clone()).unwrap());
+        let mut api = Api {
+            bucket,
+            token: Some("q".into()),
+            environment: "prod".into(),
+            max_range: Duration::from_secs(400 * 86_400),
+            ingest: None,
+            ingest_token: Some("in".into()),
+        };
+        let recs: Vec<Record> = (0..2)
+            .map(|i| rec(i, T0 + i64::from(i) * 1_000_000_000))
+            .collect();
+        let ndjson: String = recs
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap() + "\n")
+            .collect();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(ndjson.as_bytes()).unwrap();
+        let gz = gz.finish().unwrap();
+        let env = Some("environment=prod");
+        let (by, q) = (Some("Bearer in"), Some("Bearer q"));
+
+        assert_eq!(
+            api.ingest(env, by, Some("gzip"), &gz).await.0,
+            404,
+            "no --wal-dir"
+        );
+        api.ingest = Some(keep.clone());
+        assert_eq!(
+            api.ingest(env, q, Some("gzip"), &gz).await.0,
+            401,
+            "the query token"
+        );
+        assert_eq!(api.ingest(env, None, Some("gzip"), &gz).await.0, 401);
+        assert_eq!(
+            api.ingest(None, by, Some("gzip"), &gz).await.0,
+            400,
+            "no environment"
+        );
+        assert_eq!(
+            api.ingest(Some("environment=../x"), by, Some("gzip"), &gz)
+                .await
+                .0,
+            400
+        );
+        assert_eq!(api.ingest(env, by, Some("br"), &gz).await.0, 415);
+        assert_eq!(api.ingest(env, by, Some("gzip"), b"nope").await.0, 400);
+        let (status, body) = api.ingest(env, by, None, b"{\"id\": 1}\nnot json\n").await;
+        assert_eq!(status, 400, "{body}");
+        let (status, body) = api.ingest(env, by, Some("gzip"), &gz).await;
+        assert_eq!((status, body), (200, json!({"accepted": 2})));
+        let (status, _) = api.ingest(env, by, None, ndjson.as_bytes()).await;
+        assert_eq!(status, 200, "plain NDJSON too");
+        // The ingest token reads nothing.
+        assert_eq!(api.handle("GET", "/v1/logs", None, by).await.0, 401);
+
+        keep.stop(Duration::from_secs(10));
+        let range = "from=2026-12-22T09:00:00Z&to=2026-12-22T12:00:00Z";
+        let (status, body) = api.handle("GET", "/v1/logs", Some(range), q).await;
+        assert_eq!(status, 200, "{body}");
+        // Sent twice, read once.
+        assert_eq!(body["records"].as_array().unwrap().len(), 2, "{body}");
     }
 }

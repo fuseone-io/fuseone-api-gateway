@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! {prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/
-//!     {instance}-{segment}-{offset}.parquet   a data plane's flush
+//!     {instance}-{segment}-{offset}.parquet   a log store writer's flush
 //!     c-{id}.parquet                          a compactor's output
 //!     _compacted.json                         what the compactor replaced
 //!     _lease.json                             the compactor working on it
@@ -15,6 +15,15 @@ pub const MANIFEST: &str = "_compacted.json";
 pub const LEASE: &str = "_lease.json";
 /// Name prefix of a compactor's output.
 pub const COMPACTED: &str = "c-";
+
+/// Whether `env` can name an environment's folder: 1 to 64 letters,
+/// digits, `-` or `_`.
+pub fn valid_environment(env: &str) -> bool {
+    (1..=64).contains(&env.len())
+        && env
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// `{prefix}/logs/{env}`.
 pub fn environment(prefix: &Path, env: &str) -> Path {

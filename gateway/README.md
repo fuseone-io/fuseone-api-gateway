@@ -423,42 +423,68 @@ connections are closed. Metrics: `fuseone_gw_stream_connections_total`
 
 ## Log store
 
-The gateway's own log engine. With `--log-store`, every request and every stream connection
-(or UDP session) is kept as a row of a Parquet file in a bucket: no database, no collector,
-no other service. The same binary reads them back and compacts them (`fuseone-gw logs`,
-below): the bucket is the only place the logs live.
+The gateway's own log engine. Every request and every stream connection (or UDP session) is
+kept as a row of a Parquet file in a bucket: no database, no other log engine. It is a
+service of its own, `fuseone-gw logs serve`, apart from the data planes:
 
-```sh
-fuseone-gw ... --log-store s3://my-logs/gw --log-store-wal-dir /var/lib/fuseone-gw/wal \
-  [--log-store-environment prod] [--log-store-flush-secs 60]
+```text
+data planes (stateless) --POST /v1/ingest--> fuseone-gw logs serve --Parquet--> bucket
+   --log-store http://logs:9095               (WAL on its own volume)     ^
+                                               answers GET /v1/logs ------'
 ```
 
-| Flag | Default | |
+The data planes keep nothing on disk and hold no bucket credentials: they send batches and
+forget them once the log store has answered.
+
+```sh
+fuseone-gw ... --log-store http://logs:9095 --log-store-token "$INGEST_TOKEN" \
+  [--log-store-environment prod]
+```
+
+| Flag (data plane) | Default | |
 |---|---|---|
-| `--log-store` | | `s3://bucket/prefix` (S3, MinIO, RustFS, R2...: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP=true` for a plain-HTTP endpoint, or the instance's role), `gs://bucket/prefix` (`GOOGLE_SERVICE_ACCOUNT` or the workload identity), `az://container/prefix` (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`...), or a local directory |
-| `--log-store-wal-dir` | required | the write-ahead log: a local directory that survives restarts |
-| `--log-store-environment` | `default` | the environment the files are filed under |
-| `--log-store-data-plane` | host name | kept in each file's metadata |
-| `--log-store-flush-secs` | 60 | longest a record waits for upload |
-| `--log-store-flush-mb` | 64 | pending megabytes that trigger an upload earlier |
-| `--log-store-max-pending-mb` | 1024 | past it (the bucket is unreachable) new records are dropped |
+| `--log-store` | | the log store's address, `http(s)://host:port` |
+| `--log-store-token` | | bearer token the log store expects (its `--ingest-token`) |
+| `--log-store-environment` | `default` | the environment the records are filed under |
+| `--log-store-batch-ms` | 1000 | longest a record waits before its batch is sent |
+| `--log-store-max-pending-mb` | 64 | megabytes held in memory while the log store cannot be reached; past it new records are dropped |
 
-Each one has an environment variable too (`FUSEONE_GW_LOG_STORE`, `FUSEONE_GW_LOG_STORE_WAL_DIR`...).
+Each one has an environment variable too (`FUSEONE_GW_LOG_STORE`, `FUSEONE_GW_LOG_STORE_TOKEN`...).
 
-How it writes: the proxy hands each record to a queue and never waits on it. A thread of its
-own appends the records to the write-ahead log (adapted from fusescope-engine's fs-wal:
-segments with checksummed records, synced in groups) and, once the flush interval or size is
-reached, writes one Parquet file per UTC hour and uploads it to
+How a data plane sends: the proxy hands each record to a queue and never waits on it. A
+thread of its own gathers records into batches (5000 records or 4 MB of NDJSON at most, or
+`--log-store-batch-ms`), gzips them and sends them to `POST /v1/ingest?environment=...`.
+A batch that fails waits and goes again, in order (0.5 s, doubling up to 30 s); one the log
+store refuses as malformed (400) is dropped. On shutdown (SIGTERM) what is waiting is sent,
+for up to 10 s. If the log store answered but the answer was lost, a batch can be kept twice:
+queries and compaction drop the copies by id.
+
+How the log store keeps them: a batch is answered once its records are synced to a
+write-ahead log (adapted from fusescope-engine's fs-wal: segments with checksummed records,
+synced in groups), one per environment under `--wal-dir`. Once the flush interval or size is
+reached, one Parquet file per UTC hour is written and uploaded to
 `{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`.
 Only after every file of a flush is uploaded does the log's checkpoint move past its records.
 A failed upload keeps them and is retried (1 s, doubling up to 60 s); a crash loses nothing
-that was synced (a few hundred milliseconds at most), and the next start uploads it. File
-names are the log's instance id and the position of the first record they hold, so an upload
-repeated after a crash replaces the same file instead of duplicating its rows. On shutdown
-(SIGTERM) what is pending is uploaded.
+that was answered, and the next start uploads it. File names are the log's instance id and the
+position of the first record they hold, so an upload repeated after a crash replaces the same
+file instead of duplicating its rows. While the bucket cannot be reached, the log fills up to
+`--max-pending-mb` per environment; past it batches are refused (503) and the data planes keep
+them a while. On shutdown (SIGTERM) what is pending is uploaded.
+
+| Flag (`logs serve`) | Default | |
+|---|---|---|
+| `--store` | required | `s3://bucket/prefix` (S3, MinIO, RustFS, R2...: `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`, `AWS_ENDPOINT`, `AWS_ALLOW_HTTP=true` for a plain-HTTP endpoint, or the instance's role), `gs://bucket/prefix` (`GOOGLE_SERVICE_ACCOUNT` or the workload identity), `az://container/prefix` (`AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`...), or a local directory |
+| `--wal-dir` | | the write-ahead logs; with it the process takes batches. Keep it on a persistent volume |
+| `--ingest-token` | | bearer token the data planes send |
+| `--token` | | bearer token the console's backend sends to query |
+| `--instance` | host name | kept in each file's metadata |
+| `--flush-secs` | 60 | longest a record waits for upload (and before queries see it) |
+| `--flush-mb` | 64 | pending megabytes that trigger an upload earlier |
+| `--max-pending-mb` | 1024 | per environment; past it batches are refused |
 
 The files: rows sorted by time, zstd, statistics per page, bloom filters on `trace_id`,
-`route_id`, `consumer` and `client_ip`, and the schema version, environment, data plane and
+`route_id`, `consumer` and `client_ip`, and the schema version, environment, writer and
 log range in their metadata. Columns: `timestamp` (ns, UTC), `id` (a ULID), `kind` (`http`
 or `stream`), `route_id`, `service_id`, `consumer`, `method`, `host`, `uri` (path and query
 as sent), `status` (for a stream connection nginx's: 200, 502, or 1 when a plugin refused
@@ -467,18 +493,24 @@ it), `client_ip`, `protocol`, `upstream_addr`, `upstream_status`, `latency_ms`,
 `span_id` (from the opentelemetry plugin's span, or the request's `traceparent`). Bodies are
 not kept.
 
-Metrics: `fuseone_gw_logstore_records_total` (by result: accepted, dropped, error),
+Metrics of a data plane: `fuseone_gw_logstore_records_total` (by result: accepted, dropped,
+error), `fuseone_gw_logstore_batches_total` (ok, error, refused),
+`fuseone_gw_logstore_pending_records`. Of the log store:
+`fuseone_gw_logstore_ingested_records_total` (accepted, refused),
 `fuseone_gw_logstore_uploads_total` (ok, error), `fuseone_gw_logstore_upload_bytes_total`,
 `fuseone_gw_logstore_pending_records`.
 
+On Kubernetes or OpenShift the Helm chart runs it as a StatefulSet (`logstore.enabled`), one
+volume per pod for its write-ahead logs; see `charts/fuseone/values.yaml`.
+
 ### Reading and compacting: `fuseone-gw logs`
 
-A process of its own, apart from the data planes, reading the same bucket and keeping
-nothing else: run as many as the queries need.
+The same process answers queries from the bucket and compacts it; `logs compact` only
+compacts.
 
 ```sh
-fuseone-gw logs serve --store s3://my-logs/gw --token "$LOGS_TOKEN" [--listen 0.0.0.0:9095] \
-  [--environment prod] [--no-compact]
+fuseone-gw logs serve --store s3://my-logs/gw --wal-dir /data/wal --ingest-token "$INGEST_TOKEN" \
+  --token "$LOGS_TOKEN" [--listen 0.0.0.0:9095] [--environment prod] [--no-compact]
 fuseone-gw logs compact --store s3://my-logs/gw
 ```
 
@@ -506,8 +538,8 @@ Compaction (in `serve` unless `--no-compact`, or alone with `compact`): every 5 
 hours of the last 48 that ended more than an hour ago have their small files merged into
 `c-*.parquet` files of up to 128 MB, sorted by time, duplicates dropped. Then a
 `_compacted.json` manifest names the outputs and the files they replace (readers switch at
-that moment), and 10 minutes later the replaced files are deleted. Late records (a data
-plane that was cut off) are merged by a later pass. Several compactors share the hours
+that moment), and 10 minutes later the replaced files are deleted. Late records (a log
+store that was cut off from the bucket) are merged by a later pass. Several compactors share the hours
 through a lease per hour kept in the bucket (`_lease.json`, written only if absent,
 taken over by a conditional update once expired): no database, no coordinator. Flags:
 `--compact-interval-secs`, `--compact-lookback-hours`, `--compact-settle-mins`,
