@@ -1207,6 +1207,9 @@ impl ProxyHttp for Gateway {
         if let Some(chunk) = body.as_ref() {
             crate::plugins::cache::proxy_cache::capture_upstream(&mut ctx.plugin, chunk);
         }
+        if end_of_stream {
+            crate::plugins::cache::proxy_cache::upstream_ended(&mut ctx.plugin);
+        }
         if let Some((filters, buf)) = ctx.body.as_mut() {
             if let Some(chunk) = body.take() {
                 let room = filters.limit().saturating_sub(buf.len());

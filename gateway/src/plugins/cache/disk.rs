@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 const MAGIC: &[u8] = b"FUSEONE-GW-CACHE 1\n";
 /// nginx's `inactive` in APISIX's template.
@@ -131,6 +132,8 @@ pub struct Store {
     /// Keys whose answer is being written: writers, and whether a purge
     /// came meanwhile.
     pending: Mutex<std::collections::HashMap<String, (usize, bool)>>,
+    /// Woken each time a pending write ends.
+    settled: tokio::sync::Notify,
 }
 
 impl Store {
@@ -143,6 +146,7 @@ impl Store {
             index: Arc::default(),
             manager: OnceLock::new(),
             pending: Mutex::default(),
+            settled: tokio::sync::Notify::new(),
         }
     }
 
@@ -242,18 +246,33 @@ impl Store {
         Ok(())
     }
 
-    /// Marks `key` as being written, before the request ends: a purge
-    /// from then on reaches the answer (nginx has the file in place by
-    /// then; here it is written after).
-    pub fn begin_write(&self, key: &str) {
-        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-        pending.entry(key.to_string()).or_insert((0, false)).0 += 1;
+    /// Waits, up to `limit`, while an answer to `key` is being written:
+    /// nginx has the file in place when the answer ends, so the request
+    /// after it finds the file; here it lands a little after.
+    pub async fn settle(&self, key: &str, limit: Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        loop {
+            let woken = self.settled.notified();
+            tokio::pin!(woken);
+            // registered before looking, so a write ending in between wakes it
+            woken.as_mut().enable();
+            if !self.is_pending(key) {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, woken).await.is_err() {
+                return;
+            }
+        }
     }
 
-    /// Writes an answer announced by `begin_write(key)` (stored under
-    /// `c.key`, a variant's key maybe), and drops it if purged meanwhile.
-    pub async fn write_pending(&self, key: &str, c: &Cached) -> std::io::Result<()> {
-        let written = self.write(c).await;
+    pub(super) fn is_pending(&self, key: &str) -> bool {
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.contains_key(key)
+    }
+
+    /// Ends a write announced by `begin_write(key)`; whether a purge came
+    /// meanwhile.
+    fn end_write(&self, key: &str) -> bool {
         let purged = {
             let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             match pending.get_mut(key) {
@@ -268,7 +287,29 @@ impl Store {
                 None => false,
             }
         };
-        if purged {
+        self.settled.notify_waiters();
+        purged
+    }
+
+    /// A write announced by `begin_write(key)` that will not happen.
+    pub fn abandon_write(&self, key: &str) {
+        self.end_write(key);
+    }
+
+    /// Marks `key` as being written, before the request ends: a purge
+    /// from then on reaches the answer, and a read waits for it (see
+    /// `settle`). nginx has the file in place by then; here it is written
+    /// after.
+    pub fn begin_write(&self, key: &str) {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.entry(key.to_string()).or_insert((0, false)).0 += 1;
+    }
+
+    /// Writes an answer announced by `begin_write(key)` (stored under
+    /// `c.key`, a variant's key maybe), and drops it if purged meanwhile.
+    pub async fn write_pending(&self, key: &str, c: &Cached) -> std::io::Result<()> {
+        let written = self.write(c).await;
+        if self.end_write(key) {
             self.remove_file(&c.key).await;
         }
         written
@@ -442,6 +483,41 @@ mod tests {
             s.write_pending("host/p", &c).await.unwrap();
             assert_eq!(s.read("host/p").await, Some(c.clone()));
             assert!(!s.remove("host/q").await);
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// nginx has the file in place when the answer ends: a request that
+    /// comes next finds it, though here the write lands a little later.
+    #[test]
+    fn a_read_waits_for_a_write_under_way() {
+        let root = dir("settle");
+        let c = cached("host/s", "late");
+        block_on(async {
+            let s = Arc::new(Store::new(root.clone(), vec![1, 2], 1 << 20, 1 << 20));
+            s.begin_write("host/s");
+            let (w, late) = (s.clone(), c.clone());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                w.write_pending("host/s", &late).await.unwrap();
+            });
+            let started = std::time::Instant::now();
+            s.settle("host/s", Duration::from_secs(2)).await;
+            assert_eq!(s.read("host/s").await, Some(c.clone()));
+            assert!(started.elapsed() < Duration::from_secs(1));
+
+            // nothing under way: no wait; one that never ends: up to the limit
+            let started = std::time::Instant::now();
+            s.settle("host/none", Duration::from_secs(2)).await;
+            assert!(started.elapsed() < Duration::from_millis(50));
+            s.begin_write("host/stuck");
+            let started = std::time::Instant::now();
+            s.settle("host/stuck", Duration::from_millis(300)).await;
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_millis(290) && took < Duration::from_secs(1),
+                "{took:?}"
+            );
         });
         let _ = std::fs::remove_dir_all(root);
     }
