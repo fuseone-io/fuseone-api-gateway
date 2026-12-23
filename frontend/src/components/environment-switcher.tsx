@@ -4,6 +4,7 @@
 "use client"
 
 import { useEffect } from "react"
+import { toast } from "sonner"
 import { Check, ChevronDown, Server } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import {
@@ -19,7 +20,7 @@ export function EnvironmentSwitcher() {
     useEnvironmentStore()
 
   useEffect(() => {
-    fetchEnvironments()
+    fetchEnvironments().catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
   }, [fetchEnvironments])
 
   const current = activeEnvironment()
