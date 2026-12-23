@@ -18,6 +18,9 @@ use std::time::Duration;
 #[derive(Parser, Debug)]
 #[command(version)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// JSON snapshot with routes, services, upstreams and consumers.
     #[arg(long, env = "FUSEONE_GW_CONFIG", conflicts_with_all = ["admin_url", "control_plane"])]
     config: Option<PathBuf>,
@@ -253,6 +256,186 @@ struct Args {
     log_store_max_pending_mb: u64,
 }
 
+#[derive(clap::Subcommand, Debug)]
+enum Command {
+    /// The log store's own process: queries over HTTP and compaction of the
+    /// bucket the data planes write to with --log-store.
+    Logs {
+        #[command(subcommand)]
+        role: LogsRole,
+    },
+}
+
+#[derive(clap::Subcommand, Debug)]
+enum LogsRole {
+    /// Answer queries over HTTP (and compact, unless --no-compact).
+    Serve(LogsServe),
+    /// Only compact.
+    Compact(LogsCommon),
+}
+
+#[derive(clap::Args, Debug)]
+struct LogsServe {
+    #[command(flatten)]
+    common: LogsCommon,
+
+    /// Query API listener.
+    #[arg(long, env = "FUSEONE_GW_LOGS_LISTEN", default_value = "0.0.0.0:9095")]
+    listen: String,
+
+    /// Bearer token callers must send (the console's backend).
+    #[arg(long, env = "FUSEONE_GW_LOGS_TOKEN")]
+    token: Option<String>,
+
+    /// Environment of queries that name none.
+    #[arg(long, env = "FUSEONE_GW_LOGS_ENVIRONMENT", default_value = "default")]
+    environment: String,
+
+    /// Widest time range of a query, in hours.
+    #[arg(long, env = "FUSEONE_GW_LOGS_MAX_RANGE_HOURS", default_value_t = 168)]
+    max_range_hours: u64,
+
+    /// Do not compact: another process does.
+    #[arg(long, env = "FUSEONE_GW_LOGS_NO_COMPACT", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
+    no_compact: bool,
+}
+
+#[derive(clap::Args, Debug)]
+struct LogsCommon {
+    /// The bucket the data planes write to (as their --log-store).
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE")]
+    store: String,
+
+    /// Metrics listener.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_METRICS_LISTEN",
+        default_value = "127.0.0.1:9091"
+    )]
+    metrics_listen: String,
+
+    /// Environments to compact (default: every one in the bucket).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOGS_COMPACT_ENVIRONMENTS",
+        value_delimiter = ','
+    )]
+    compact_environments: Vec<String>,
+
+    /// Seconds between compaction passes.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOGS_COMPACT_INTERVAL_SECS",
+        default_value_t = 300
+    )]
+    compact_interval_secs: u64,
+
+    /// Hours looked back at by each pass.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOGS_COMPACT_LOOKBACK_HOURS",
+        default_value_t = 48
+    )]
+    compact_lookback_hours: u64,
+
+    /// Minutes after an hour ends before it is compacted (late records).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOGS_COMPACT_SETTLE_MINS",
+        default_value_t = 60
+    )]
+    compact_settle_mins: u64,
+
+    /// Size, in MB, compacted files are cut at.
+    #[arg(long, env = "FUSEONE_GW_LOGS_COMPACT_TARGET_MB", default_value_t = 128)]
+    compact_target_mb: u64,
+
+    /// Minutes replaced files are kept for queries reading them.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_LOGS_COMPACT_DELETE_AFTER_MINS",
+        default_value_t = 10
+    )]
+    compact_delete_after_mins: u64,
+}
+
+impl LogsCommon {
+    fn compactor(
+        &self,
+        bucket: fuseone_gw::logstore::bucket::Bucket,
+    ) -> fuseone_gw::logstore::serve::Compactor {
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        fuseone_gw::logstore::serve::Compactor {
+            bucket,
+            config: fuseone_gw::logstore::compact::Config {
+                environments: self.compact_environments.clone(),
+                lookback: mins(self.compact_lookback_hours * 60),
+                settle: mins(self.compact_settle_mins),
+                target_bytes: self.compact_target_mb.max(1) << 20,
+                delete_after: mins(self.compact_delete_after_mins),
+                ..Default::default()
+            },
+            interval: Duration::from_secs(self.compact_interval_secs.max(10)),
+        }
+    }
+}
+
+/// `fuseone-gw logs serve|compact`.
+fn logs(role: LogsRole) -> ! {
+    use fuseone_gw::logstore::bucket;
+    let common = match &role {
+        LogsRole::Serve(s) => &s.common,
+        LogsRole::Compact(c) => c,
+    };
+    let bucket = bucket::open(&common.store).unwrap_or_else(|e| fail(&format!("--store: {e}")));
+    let mut server = Server::new_with_opt_and_conf(
+        None,
+        ServerConf {
+            threads: 2,
+            pid_file: format!("/tmp/fuseone-gw-logs-{}.pid", std::process::id()),
+            upgrade_sock: format!("/tmp/fuseone-gw-logs-{}-upgrade.sock", std::process::id()),
+            grace_period_seconds: Some(5),
+            graceful_shutdown_timeout_seconds: Some(5),
+            ..Default::default()
+        },
+    );
+    server.bootstrap();
+    let compact = match &role {
+        LogsRole::Serve(s) => !s.no_compact,
+        LogsRole::Compact(_) => true,
+    };
+    if compact {
+        server.add_service(pingora::services::background::background_service(
+            "logs compactor",
+            common.compactor(bucket.clone()),
+        ));
+    }
+    if let LogsRole::Serve(s) = &role {
+        if s.token.is_none() {
+            log::warn!(
+                "logs: no --token: the query API is open to whoever reaches {}",
+                s.listen
+            );
+        }
+        let mut api = Service::new(
+            "logs api".to_string(),
+            fuseone_gw::logstore::serve::Api {
+                bucket: bucket.clone(),
+                token: s.token.clone(),
+                environment: s.environment.clone(),
+                max_range: Duration::from_secs(s.max_range_hours.max(1) * 3600),
+            },
+        );
+        api.add_tcp(&s.listen);
+        server.add_service(api);
+        log::info!("logs: serving {} on {}", bucket.url, s.listen);
+    }
+    let mut prom = pingora_prometheus::prometheus_http_service();
+    prom.add_tcp(&common.metrics_listen);
+    server.add_service(prom);
+    server.run_forever();
+}
+
 #[cfg(all(feature = "jemalloc", feature = "mimalloc"))]
 compile_error!("choose one allocator feature: jemalloc or mimalloc");
 
@@ -272,6 +455,9 @@ fn fail(message: &str) -> ! {
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let args = Args::parse();
+    if let Some(Command::Logs { role }) = args.command {
+        logs(role);
+    }
 
     let source = match (
         &args.config,

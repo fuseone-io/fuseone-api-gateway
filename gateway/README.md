@@ -425,8 +425,8 @@ connections are closed. Metrics: `fuseone_gw_stream_connections_total`
 
 The gateway's own log engine. With `--log-store`, every request and every stream connection
 (or UDP session) is kept as a row of a Parquet file in a bucket: no database, no collector,
-no other service. Reading them back (`fuseone-gw logs serve`, the console's Logs page) is
-the next stage; this one writes.
+no other service. The same binary reads them back and compacts them (`fuseone-gw logs`,
+below): the bucket is the only place the logs live.
 
 ```sh
 fuseone-gw ... --log-store s3://my-logs/gw --log-store-wal-dir /var/lib/fuseone-gw/wal \
@@ -470,6 +470,47 @@ not kept.
 Metrics: `fuseone_gw_logstore_records_total` (by result: accepted, dropped, error),
 `fuseone_gw_logstore_uploads_total` (ok, error), `fuseone_gw_logstore_upload_bytes_total`,
 `fuseone_gw_logstore_pending_records`.
+
+### Reading and compacting: `fuseone-gw logs`
+
+A process of its own, apart from the data planes, reading the same bucket and keeping
+nothing else: run as many as the queries need.
+
+```sh
+fuseone-gw logs serve --store s3://my-logs/gw --token "$LOGS_TOKEN" [--listen 0.0.0.0:9095] \
+  [--environment prod] [--no-compact]
+fuseone-gw logs compact --store s3://my-logs/gw
+```
+
+`serve` answers `GET /v1/logs` (and `/v1/environments`, `/healthz`) with JSON, newest first:
+
+| Parameter | |
+|---|---|
+| `environment` | default `--environment` |
+| `from`, `to` | RFC 3339, a date, or Unix milliseconds; default the last hour; at most `--max-range-hours` (168) wide |
+| `route_id`, `service_id`, `consumer`, `client_ip`, `trace_id`, `method`, `host`, `kind` | exact values |
+| `status` | `503`, `5xx` or `500-599` |
+| `min_latency_ms` | |
+| `q` | case-insensitive text in the URI, host, user agent, upstream, route, consumer or client |
+| `limit`, `cursor` | page size (100, at most 1000) and the previous page's `next_cursor` |
+
+Only the hours of the range are listed. In each file, row groups are skipped by their time
+and status statistics, and by the bloom filters of `route_id`, `consumer`, `client_ip` and
+`trace_id`; the answer's `scanned` says how much was read. With `--token`, callers send
+`Authorization: Bearer`.
+
+Compaction (in `serve` unless `--no-compact`, or alone with `compact`): every 5 minutes, the
+hours of the last 48 that ended more than an hour ago have their small files merged into
+`c-*.parquet` files of up to 128 MB, sorted by time, duplicates dropped. Then a
+`_compacted.json` manifest names the outputs and the files they replace (readers switch at
+that moment), and 10 minutes later the replaced files are deleted. Late records (a data
+plane that was cut off) are merged by a later pass. Several compactors share the hours
+through a lease per hour kept in the bucket (`_lease.json`, written only if absent,
+taken over by a conditional update once expired): no database, no coordinator. Flags:
+`--compact-interval-secs`, `--compact-lookback-hours`, `--compact-settle-mins`,
+`--compact-target-mb`, `--compact-delete-after-mins`, `--compact-environments`. Metrics:
+`fuseone_gw_logstore_compactions_total`, `fuseone_gw_logstore_compacted_files_total`,
+`fuseone_gw_logstore_deleted_files_total`.
 
 ## Plugins
 

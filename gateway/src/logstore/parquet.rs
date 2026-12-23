@@ -77,7 +77,7 @@ pub fn schema() -> SchemaRef {
         .clone()
 }
 
-fn properties(metadata: Vec<(String, String)>) -> WriterProperties {
+pub fn properties(metadata: Vec<(String, String)>) -> WriterProperties {
     let mut b = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap_or_default()))
         .set_max_row_group_row_count(Some(ROW_GROUP_ROWS))
@@ -190,15 +190,23 @@ pub fn encode(records: &[Record], metadata: Vec<(String, String)>) -> Result<Vec
 
 /// The records of a file written by [`encode`].
 pub fn decode(bytes: bytes::Bytes) -> Result<Vec<Record>, String> {
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float64Type, TimestampNanosecondType, UInt16Type, UInt64Type};
     let reader = parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(bytes)
         .map_err(|e| e.to_string())?
         .build()
         .map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for batch in reader {
-        let b = batch.map_err(|e| e.to_string())?;
+        out.extend(records(&batch.map_err(|e| e.to_string())?)?);
+    }
+    Ok(out)
+}
+
+/// The records of a batch read from a log store file.
+pub fn records(b: &RecordBatch) -> Result<Vec<Record>, String> {
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::{Float64Type, TimestampNanosecondType, UInt16Type, UInt64Type};
+    let mut out = Vec::with_capacity(b.num_rows());
+    {
         let col = |name: &str| b.column_by_name(name).cloned().ok_or(format!("no {name}"));
         let text = |name: &str| -> Result<Vec<Option<String>>, String> {
             let c = col(name)?;

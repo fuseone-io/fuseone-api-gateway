@@ -1,0 +1,661 @@
+//! The compactor: once an hour is over (and has settled), its small files
+//! (one per data plane per flush) are merged into a few large ones, sorted
+//! by time, with fresh statistics and bloom filters; reads of that hour then
+//! open a handful of files instead of hundreds.
+//!
+//! Per hour, under a lease kept in the bucket ([`crate::logstore::lease`]):
+//! 1. the files below the target size are read together, in time order
+//!    (each is sorted: a k-way merge, a batch of each in memory), records
+//!    seen twice dropped, and written to `c-{id}.parquet`, a new file each
+//!    time the target size is reached;
+//! 2. the manifest is written, naming the outputs and the files replaced
+//!    ([`crate::logstore::manifest`]): readers switch at that moment;
+//! 3. on a later pass, replaced files older than `delete_after` are deleted,
+//!    and so are outputs of a compactor that died before its manifest.
+//!
+//! Records that arrive late (a data plane that was cut from the bucket, or
+//! restarted) land in an hour already compacted: the next pass merges them
+//! with the outputs still below the target.
+
+use std::collections::{BinaryHeap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ::parquet::arrow::async_reader::{ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder};
+use ::parquet::arrow::AsyncArrowWriter;
+use futures::StreamExt;
+use object_store::buffered::BufWriter;
+use object_store::path::Path;
+use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+
+use crate::logstore::bucket::Bucket;
+use crate::logstore::io::Reader;
+use crate::logstore::layout::{self, COMPACTED, HOUR_NS, LEASE};
+use crate::logstore::lease;
+use crate::logstore::manifest::{self, Manifest, Replaced};
+use crate::logstore::parquet::{self, records};
+use crate::logstore::record::Record;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    /// Environments to compact; empty: every one found in the bucket.
+    pub environments: Vec<String>,
+    /// How far back hours are looked at.
+    pub lookback: Duration,
+    /// How long after an hour ends it is left alone for late records.
+    pub settle: Duration,
+    /// Output files are cut at this size; files at or above it are kept.
+    pub target_bytes: u64,
+    /// How long replaced files stay for readers already reading them.
+    pub delete_after: Duration,
+    /// How long a lease holds.
+    pub lease_ttl: Duration,
+    /// This compactor's name in its leases.
+    pub owner: String,
+}
+
+impl Default for Config {
+    fn default() -> Config {
+        Config {
+            environments: vec![],
+            lookback: Duration::from_secs(48 * 3600),
+            settle: Duration::from_secs(3600),
+            target_bytes: 128 << 20,
+            delete_after: Duration::from_secs(600),
+            lease_ttl: Duration::from_secs(900),
+            owner: uuid::Uuid::new_v4().simple().to_string(),
+        }
+    }
+}
+
+/// What a pass did.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+pub struct Report {
+    pub hours: usize,
+    pub compacted: usize,
+    pub inputs: usize,
+    pub outputs: usize,
+    pub records: usize,
+    pub deleted: usize,
+    pub leased_elsewhere: usize,
+}
+
+fn ns(d: Duration) -> i64 {
+    d.as_nanos().min(i64::MAX as u128) as i64
+}
+
+/// The environments under `{prefix}/logs/`.
+pub async fn environments(bucket: &Bucket) -> Result<Vec<String>, String> {
+    let dir = bucket.prefix.clone().join("logs");
+    let list = bucket
+        .store
+        .list_with_delimiter(Some(&dir))
+        .await
+        .map_err(|e| format!("list {dir}: {e}"))?;
+    Ok(list
+        .common_prefixes
+        .iter()
+        .map(|p| layout::name(p).to_string())
+        .collect())
+}
+
+/// One pass over the settled hours of the lookback window.
+pub async fn pass(bucket: &Bucket, cfg: &Config, now_ns: i64) -> Result<Report, String> {
+    let envs = if cfg.environments.is_empty() {
+        environments(bucket).await?
+    } else {
+        cfg.environments.clone()
+    };
+    let last = (now_ns - ns(cfg.settle)).div_euclid(HOUR_NS) - 1;
+    let first = (now_ns - ns(cfg.lookback)).div_euclid(HOUR_NS);
+    let mut report = Report::default();
+    for env in &envs {
+        for hour in first..=last {
+            report.hours += 1;
+            compact_hour(bucket, cfg, env, hour, now_ns, &mut report).await?;
+        }
+    }
+    Ok(report)
+}
+
+async fn compact_hour(
+    bucket: &Bucket,
+    cfg: &Config,
+    env: &str,
+    hour: i64,
+    now_ns: i64,
+    report: &mut Report,
+) -> Result<(), String> {
+    let store = bucket.store.as_ref();
+    let dir = layout::hour(&bucket.prefix, env, hour);
+    let (m, files) = manifest::hour(store, &dir).await?;
+    if !work(cfg, &m, &files, now_ns) {
+        return Ok(());
+    }
+    let lease_path = dir.clone().join(LEASE);
+    let Some(held) =
+        lease::acquire(store, &lease_path, &cfg.owner, ns(cfg.lease_ttl), now_ns).await?
+    else {
+        report.leased_elsewhere += 1;
+        return Ok(());
+    };
+    let result = compact_leased(bucket, cfg, env, &dir, now_ns, report).await;
+    lease::release(store, &held).await;
+    result
+}
+
+/// Files below the target size, to merge.
+fn inputs<'a>(cfg: &Config, m: &Manifest, files: &'a [ObjectMeta]) -> Vec<&'a ObjectMeta> {
+    m.live(files)
+        .into_iter()
+        .filter(|f| f.size < cfg.target_bytes)
+        .collect()
+}
+
+/// Whether an hour has something to merge or to delete.
+fn work(cfg: &Config, m: &Manifest, files: &[ObjectMeta], now_ns: i64) -> bool {
+    inputs(cfg, m, files).len() >= 2 || !garbage(cfg, m, files, now_ns).is_empty()
+}
+
+/// Files to delete: replaced long enough ago, or outputs no manifest names
+/// (a compactor that died before writing it).
+fn garbage(cfg: &Config, m: &Manifest, files: &[ObjectMeta], now_ns: i64) -> Vec<ObjectMeta> {
+    files
+        .iter()
+        .filter(|f| layout::is_data(&f.location))
+        .filter(|f| {
+            let name = layout::name(&f.location);
+            if name.starts_with(COMPACTED) {
+                if m.outputs.iter().any(|o| o == name) {
+                    return false;
+                }
+                let modified = f.last_modified.timestamp_nanos_opt().unwrap_or(i64::MAX);
+                return modified + ns(cfg.lease_ttl) <= now_ns;
+            }
+            let v = manifest::version(f);
+            m.replaced.iter().any(|r| {
+                r.name == name && r.version == v && r.at_ns + ns(cfg.delete_after) <= now_ns
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+async fn compact_leased(
+    bucket: &Bucket,
+    cfg: &Config,
+    env: &str,
+    dir: &Path,
+    now_ns: i64,
+    report: &mut Report,
+) -> Result<(), String> {
+    let store = bucket.store.as_ref();
+    // Read again: another compactor may have finished before the lease.
+    let (mut m, files) = manifest::hour(store, dir).await?;
+    let ins: Vec<ObjectMeta> = inputs(cfg, &m, &files).into_iter().cloned().collect();
+    if ins.len() >= 2 {
+        let (outputs, n) = merge(bucket, cfg, env, dir, &ins).await?;
+        report.compacted += 1;
+        report.inputs += ins.len();
+        report.outputs += outputs.len();
+        report.records += n;
+        for f in &ins {
+            let name = layout::name(&f.location).to_string();
+            m.outputs.retain(|o| *o != name);
+            m.replaced.push(Replaced {
+                name,
+                version: manifest::version(f),
+                at_ns: now_ns,
+            });
+        }
+        m.outputs.extend(outputs);
+        m.version = 1;
+        manifest::save(store, dir, &m).await?;
+    }
+    let trash = garbage(cfg, &m, &files, now_ns);
+    if !trash.is_empty() {
+        for f in &trash {
+            match store.delete(&f.location).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => report.deleted += 1,
+                Err(e) => return Err(format!("delete {}: {e}", f.location)),
+            }
+        }
+        let gone: Vec<(String, String)> = trash
+            .iter()
+            .map(|f| (layout::name(&f.location).to_string(), manifest::version(f)))
+            .collect();
+        let before = m.replaced.len();
+        m.replaced
+            .retain(|r| !gone.iter().any(|(n, v)| *n == r.name && *v == r.version));
+        if m.replaced.len() != before {
+            manifest::save(store, dir, &m).await?;
+        }
+    }
+    Ok(())
+}
+
+/// One input being merged: its stream and the records read ahead.
+struct Input {
+    stream: ParquetRecordBatchStream<Reader>,
+    ahead: VecDeque<Record>,
+}
+
+impl Input {
+    async fn next(&mut self) -> Result<Option<Record>, String> {
+        while self.ahead.is_empty() {
+            match self.stream.next().await {
+                Some(batch) => {
+                    self.ahead = records(&batch.map_err(|e| e.to_string())?)?.into();
+                }
+                None => return Ok(None),
+            }
+        }
+        Ok(self.ahead.pop_front())
+    }
+}
+
+/// Merges `inputs` into new outputs; their names and the records written.
+async fn merge(
+    bucket: &Bucket,
+    cfg: &Config,
+    env: &str,
+    dir: &Path,
+    inputs: &[ObjectMeta],
+) -> Result<(Vec<String>, usize), String> {
+    let mut streams = Vec::with_capacity(inputs.len());
+    for f in inputs {
+        let reader = Reader::new(bucket.store.clone(), f);
+        let stream = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .map_err(|e| format!("{}: {e}", f.location))?
+            .with_batch_size(1024)
+            .build()
+            .map_err(|e| format!("{}: {e}", f.location))?;
+        streams.push(Input {
+            stream,
+            ahead: VecDeque::new(),
+        });
+    }
+    // Min-heap on (time, id, input).
+    let mut heap = BinaryHeap::new();
+    let mut heads: Vec<Option<Record>> = Vec::with_capacity(streams.len());
+    for (i, s) in streams.iter_mut().enumerate() {
+        let r = s.next().await?;
+        if let Some(r) = &r {
+            heap.push(std::cmp::Reverse((r.time_ns, r.id, i)));
+        }
+        heads.push(r);
+    }
+    let mut out = Output::new(bucket.store.clone(), cfg, env, dir, inputs.len());
+    let mut last_id = None;
+    let mut written = 0;
+    while let Some(std::cmp::Reverse((_, _, i))) = heap.pop() {
+        let Some(r) = heads[i].take() else { continue };
+        if last_id != Some(r.id) {
+            last_id = Some(r.id);
+            out.push(r).await?;
+            written += 1;
+        }
+        let next = streams[i].next().await?;
+        if let Some(n) = &next {
+            heap.push(std::cmp::Reverse((n.time_ns, n.id, i)));
+        }
+        heads[i] = next;
+    }
+    Ok((out.finish().await?, written))
+}
+
+/// The outputs being written.
+struct Output {
+    store: Arc<dyn ObjectStore>,
+    target: u64,
+    dir: Path,
+    metadata: Vec<(String, String)>,
+    rows: Vec<Record>,
+    writer: Option<(String, AsyncArrowWriter<BufWriter>)>,
+    done: Vec<String>,
+}
+
+impl Output {
+    fn new(
+        store: Arc<dyn ObjectStore>,
+        cfg: &Config,
+        env: &str,
+        dir: &Path,
+        inputs: usize,
+    ) -> Output {
+        Output {
+            store,
+            target: cfg.target_bytes,
+            dir: dir.clone(),
+            metadata: vec![
+                ("fuseone.environment".into(), env.into()),
+                ("fuseone.compacted_from".into(), inputs.to_string()),
+                ("fuseone.compactor".into(), cfg.owner.clone()),
+            ],
+            rows: Vec::with_capacity(ROWS),
+            writer: None,
+            done: vec![],
+        }
+    }
+
+    async fn push(&mut self, r: Record) -> Result<(), String> {
+        self.rows.push(r);
+        if self.rows.len() >= ROWS {
+            self.write().await?;
+        }
+        Ok(())
+    }
+
+    async fn write(&mut self) -> Result<(), String> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        if self.writer.is_none() {
+            let name = format!("{COMPACTED}{}.parquet", uuid::Uuid::new_v4().simple());
+            let path = self.dir.clone().join(name.as_str());
+            let w = AsyncArrowWriter::try_new(
+                BufWriter::new(self.store.clone(), path),
+                parquet::schema(),
+                Some(parquet::properties(self.metadata.clone())),
+            )
+            .map_err(|e| e.to_string())?;
+            self.writer = Some((name, w));
+        }
+        let batch = parquet::batch(&self.rows)?;
+        self.rows.clear();
+        let (_, w) = self.writer.as_mut().expect("opened above");
+        w.write(&batch).await.map_err(|e| e.to_string())?;
+        // Close at a row group's end, once the file is big enough.
+        w.flush().await.map_err(|e| e.to_string())?;
+        if w.bytes_written() as u64 >= self.target {
+            self.close().await?;
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> Result<(), String> {
+        if let Some((name, w)) = self.writer.take() {
+            w.close().await.map_err(|e| format!("write {name}: {e}"))?;
+            self.done.push(name);
+        }
+        Ok(())
+    }
+
+    async fn finish(mut self) -> Result<Vec<String>, String> {
+        self.write().await?;
+        self.close().await?;
+        Ok(self.done)
+    }
+}
+
+/// Rows per row group of an output.
+const ROWS: usize = 65_536;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logstore::query::tests::{rec, store};
+    use crate::logstore::query::{run, Query};
+
+    const T0: i64 = 1_797_933_600 * 1_000_000_000; // 2026-12-22T10:00:00Z
+    const MIN: i64 = 60_000_000_000;
+
+    fn cfg() -> Config {
+        Config {
+            environments: vec!["prod".into()],
+            ..Default::default()
+        }
+    }
+
+    fn all() -> Query {
+        Query {
+            environment: "prod".into(),
+            from_ns: T0 - 24 * HOUR_NS,
+            to_ns: T0 + 24 * HOUR_NS,
+            limit: 1_000_000,
+            ..Default::default()
+        }
+    }
+
+    async fn names(b: &Bucket, hour: i64) -> Vec<String> {
+        let dir = layout::hour(&b.prefix, "prod", hour);
+        let (_, files) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        let mut v: Vec<String> = files
+            .iter()
+            .map(|f| layout::name(&f.location).to_string())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn an_hours_files_become_one_and_reads_stay_the_same() {
+        let tmp = tempfile::tempdir().unwrap();
+        // 10:00 to 10:59, flushed every 6 records: 10 files.
+        let recs: Vec<Record> = (0..60).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs, 6).await;
+        let h = T0 / HOUR_NS;
+        assert_eq!(names(&b, h).await.len(), 10);
+        let before = run(&b, &all()).await.unwrap().records;
+
+        // 10:59 + settle (1h) not reached: nothing.
+        let r = pass(&b, &cfg(), T0 + HOUR_NS + 30 * MIN).await.unwrap();
+        assert_eq!(r.compacted, 0);
+
+        let now = T0 + 2 * HOUR_NS + MIN;
+        let r = pass(&b, &cfg(), now).await.unwrap();
+        assert_eq!(
+            (r.compacted, r.inputs, r.outputs, r.records),
+            (1, 10, 1, 60)
+        );
+        let files = names(&b, h).await;
+        assert_eq!(files.len(), 12, "{files:?}"); // 10 replaced, 1 output, manifest
+        let page = run(&b, &all()).await.unwrap();
+        assert_eq!(page.records, before);
+        assert_eq!(page.scanned.files, 1);
+
+        // Too early to delete; later, deleted.
+        let r = pass(&b, &cfg(), now + MIN).await.unwrap();
+        assert_eq!((r.compacted, r.deleted), (0, 0));
+        let r = pass(&b, &cfg(), now + 11 * MIN).await.unwrap();
+        assert_eq!((r.compacted, r.deleted), (0, 10));
+        let files = names(&b, h).await;
+        assert_eq!(files.len(), 2, "{files:?}");
+        assert!(files[0].starts_with("_compacted"));
+        assert!(files[1].starts_with("c-"));
+        let dir = layout::hour(&b.prefix, "prod", h);
+        let (m, _) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        assert!(m.replaced.is_empty());
+        assert_eq!(run(&b, &all()).await.unwrap().records, before);
+        // Nothing left to do.
+        assert_eq!(pass(&b, &cfg(), now + 20 * MIN).await.unwrap().compacted, 0);
+    }
+
+    #[tokio::test]
+    async fn late_records_and_uploads_again_are_merged_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..20).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs[..10], 5).await;
+        let now = T0 + 3 * HOUR_NS;
+        pass(&b, &cfg(), now).await.unwrap();
+        // A late flush, and a data plane's file sent again (same name, more
+        // records) after its first version was compacted.
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        let late = parquet::encode(&recs[10..15], vec![]).unwrap();
+        b.store
+            .put(&dir.clone().join("late-0-0.parquet"), late.into())
+            .await
+            .unwrap();
+        let (m, files) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        let first = files
+            .iter()
+            .find(|f| {
+                m.replaced
+                    .iter()
+                    .any(|r| r.name == layout::name(&f.location))
+            })
+            .unwrap();
+        let again = parquet::encode(&[&recs[..5], &recs[15..20]].concat(), vec![]).unwrap();
+        b.store.put(&first.location, again.into()).await.unwrap();
+
+        let ids = |p: Vec<Record>| {
+            let mut v: Vec<u128> = p.iter().map(|r| r.id).collect();
+            v.sort();
+            v
+        };
+        let want = ids(recs.clone());
+        assert_eq!(ids(run(&b, &all()).await.unwrap().records), want);
+        let r = pass(&b, &cfg(), now + MIN).await.unwrap();
+        assert_eq!((r.compacted, r.inputs, r.records), (1, 3, 20));
+        let page = run(&b, &all()).await.unwrap();
+        assert_eq!(ids(page.records), want);
+        assert_eq!(page.scanned.files, 1);
+    }
+
+    #[tokio::test]
+    async fn outputs_without_a_manifest_are_ignored_then_deleted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..4).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs, 4).await;
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        let orphan = parquet::encode(&recs, vec![]).unwrap();
+        b.store
+            .put(&dir.clone().join("c-dead.parquet"), orphan.into())
+            .await
+            .unwrap();
+        assert_eq!(run(&b, &all()).await.unwrap().records.len(), 4);
+        // Long after the orphan was written (its time is the wall clock's).
+        let now = layout::parse_time("2030-01-01").unwrap();
+        let mut c = cfg();
+        c.settle = Duration::from_nanos((now - T0 - 2 * HOUR_NS) as u64);
+        c.lookback = c.settle + Duration::from_secs(3 * 3600);
+        let r = pass(&b, &c, now).await.unwrap();
+        assert_eq!((r.compacted, r.deleted), (0, 1));
+        assert_eq!(names(&b, T0 / HOUR_NS).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_leased_hour_is_left_to_its_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..4).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs, 1).await;
+        let now = T0 + 3 * HOUR_NS;
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        let held = lease::acquire(
+            b.store.as_ref(),
+            &dir.clone().join(LEASE),
+            "other",
+            HOUR_NS,
+            now,
+        )
+        .await
+        .unwrap();
+        assert!(held.is_some());
+        let r = pass(&b, &cfg(), now).await.unwrap();
+        assert_eq!((r.compacted, r.leased_elsewhere), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn outputs_are_cut_at_the_target_size() {
+        // Inputs below the target, outputs cut at a row group past it.
+        let mut c = cfg();
+        c.target_bytes = 400_000;
+        let tmp2 = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..140_000)
+            .map(|i| rec(i, T0 + i64::from(i) * 10_000_000))
+            .collect();
+        let b = store(tmp2.path(), &recs, 3_500).await;
+        let r = pass(&b, &c, T0 + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((r.inputs, r.records), (40, 140_000));
+        assert_eq!(r.outputs, 3, "{r:?}");
+        let page = run(&b, &all()).await.unwrap();
+        assert_eq!(page.records.len(), 140_000);
+        assert_eq!(page.scanned.files, 3);
+    }
+}
+
+/// Against a real store: `FUSEONE_GW_TEST_LOG_STORE=s3://bucket/prefix`
+/// with the store's AWS_* variables, then `cargo test -- --ignored s3`.
+#[cfg(test)]
+mod s3 {
+    use super::*;
+    use crate::logstore::query::tests::rec;
+    use crate::logstore::query::{run, Query};
+    use crate::logstore::writer::{Config as WriterConfig, Writer};
+
+    const T0: i64 = 1_797_933_600 * 1_000_000_000;
+    const MIN: i64 = 60_000_000_000;
+
+    #[tokio::test]
+    #[ignore]
+    async fn compaction_against_a_real_store() {
+        let url = std::env::var("FUSEONE_GW_TEST_LOG_STORE").expect("FUSEONE_GW_TEST_LOG_STORE");
+        let env = format!("test-{}", uuid::Uuid::new_v4().simple());
+        let b = crate::logstore::bucket::open(&url).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let mut wc = WriterConfig::new(tmp.path().join("wal"));
+        wc.environment = env.clone();
+        let mut w = Writer::open(wc, b.clone()).unwrap();
+        let recs: Vec<Record> = (0..600)
+            .map(|i| rec(i, T0 + i64::from(i) * 5_000_000_000))
+            .collect();
+        for chunk in recs.chunks(50) {
+            for r in chunk {
+                w.push(r).unwrap();
+            }
+            w.flush().await.unwrap();
+        }
+        let q = Query {
+            environment: env.clone(),
+            from_ns: T0,
+            to_ns: T0 + HOUR_NS,
+            limit: 10_000,
+            ..Default::default()
+        };
+        let before = run(&b, &q).await.unwrap();
+        assert_eq!((before.records.len(), before.scanned.files), (600, 12));
+
+        // The lease: conditional create, refused, taken over when expired.
+        let dir = layout::hour(&b.prefix, &env, T0 / HOUR_NS);
+        let lp = dir.clone().join(LEASE);
+        let s = b.store.as_ref();
+        let held = lease::acquire(s, &lp, "x", MIN, T0).await.unwrap();
+        assert!(held.is_some());
+        assert_eq!(
+            lease::acquire(s, &lp, "y", MIN, T0 + 1).await.unwrap(),
+            None
+        );
+        let y = lease::acquire(s, &lp, "y", MIN, T0 + 2 * MIN)
+            .await
+            .unwrap();
+        assert!(y.is_some());
+        lease::release(s, &y.unwrap()).await;
+
+        let cfg = Config {
+            environments: vec![env.clone()],
+            lookback: Duration::from_secs(4 * 3600),
+            ..Default::default()
+        };
+        let now = T0 + 3 * HOUR_NS;
+        let r = pass(&b, &cfg, now).await.unwrap();
+        assert_eq!(
+            (r.compacted, r.inputs, r.outputs, r.records),
+            (1, 12, 1, 600)
+        );
+        let after = run(&b, &q).await.unwrap();
+        assert_eq!(after.records, before.records);
+        assert_eq!(after.scanned.files, 1);
+        let r = pass(&b, &cfg, now + 11 * MIN).await.unwrap();
+        assert_eq!(r.deleted, 12);
+        assert_eq!(run(&b, &q).await.unwrap().records, before.records);
+
+        // Clean up.
+        use futures::TryStreamExt;
+        let prefix = layout::environment(&b.prefix, &env);
+        let all: Vec<ObjectMeta> = b.store.list(Some(&prefix)).try_collect().await.unwrap();
+        for f in all {
+            b.store.delete(&f.location).await.unwrap();
+        }
+    }
+}

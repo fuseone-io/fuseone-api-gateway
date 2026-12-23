@@ -24,6 +24,9 @@ pub struct Metrics {
     pub logstore_uploads: IntCounterVec,
     pub logstore_upload_bytes: IntCounter,
     pub logstore_pending: IntGauge,
+    pub logstore_compactions: IntCounterVec,
+    pub logstore_compacted_files: IntCounter,
+    pub logstore_deleted_files: IntCounter,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -124,6 +127,22 @@ pub fn metrics() -> &'static Metrics {
         logstore_pending: register_int_gauge!(
             "fuseone_gw_logstore_pending_records",
             "Access log records in the write-ahead log, waiting for upload"
+        )
+        .unwrap(),
+        logstore_compactions: register_int_counter_vec!(
+            "fuseone_gw_logstore_compactions_total",
+            "Compaction passes over the bucket (fuseone-gw logs), by result (ok, error)",
+            &["result"]
+        )
+        .unwrap(),
+        logstore_compacted_files: register_int_counter!(
+            "fuseone_gw_logstore_compacted_files_total",
+            "Small log files merged into larger ones by the compactor"
+        )
+        .unwrap(),
+        logstore_deleted_files: register_int_counter!(
+            "fuseone_gw_logstore_deleted_files_total",
+            "Log files deleted by the compactor after they were replaced"
         )
         .unwrap(),
     })

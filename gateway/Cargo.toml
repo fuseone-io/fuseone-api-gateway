@@ -57,8 +57,10 @@ prost-reflect = "0.16"
 # directory), a local write-ahead log adapted from fusescope-engine's fs-wal.
 arrow-array = "60"
 arrow-schema = "60"
-parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
-object_store = { version = "0.13", default-features = false, features = ["fs", "aws", "gcp", "azure", "tls-webpki-roots"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "object_store"] }
+# TLS to the bucket through rustls with aws-lc-rs: post-quantum key exchange
+# (X25519MLKEM768) where the store offers it.
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws", "gcp", "azure"] }
 crc32c = "0.6"
 uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
