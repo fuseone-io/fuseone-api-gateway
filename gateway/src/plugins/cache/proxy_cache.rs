@@ -106,6 +106,10 @@ pub struct State {
     buf: Vec<u8>,
     limit: usize,
     oversized: bool,
+    /// disk: where the answer goes, and whether its write was announced
+    /// when the upstream's body ended (`upstream_ended`).
+    zone: Option<Arc<disk::Store>>,
+    announced: bool,
 }
 
 impl State {
@@ -124,6 +128,8 @@ impl State {
             buf: Vec::new(),
             limit,
             oversized: false,
+            zone: None,
+            announced: false,
         }
     }
 
@@ -151,6 +157,21 @@ pub fn capture(ctx: &mut PluginCtx, chunk: &[u8]) {
 pub fn capture_upstream(ctx: &mut PluginCtx, chunk: &[u8]) {
     if let Some(s) = ctx.proxy_cache.as_mut().filter(|s| s.disk) {
         s.keep(chunk);
+    }
+}
+
+/// The upstream's body ended (disk strategy): from here, before the client
+/// has the end of the answer, a request for the key waits for its file, as
+/// nginx has the file in place when the answer ends.
+pub fn upstream_ended(ctx: &mut PluginCtx) {
+    let Some(s) = ctx.proxy_cache.as_mut().filter(|s| s.disk) else {
+        return;
+    };
+    if s.store && !s.hit && !s.oversized && !s.announced {
+        if let Some(d) = &s.zone {
+            d.begin_write(&s.key);
+            s.announced = true;
+        }
     }
 }
 
@@ -694,7 +715,7 @@ impl ProxyCache {
 
     async fn access_disk(
         &self,
-        d: &disk::Store,
+        d: &Arc<disk::Store>,
         key: String,
         req: &RequestInfo<'_>,
         ctx: &mut PluginCtx,
@@ -713,6 +734,7 @@ impl ProxyCache {
                 .as_ref()
                 .is_some_and(|b| Self::truthy(&Self::request_value(b, req, ctx)));
         let mut state = State::new(true, key, self.limit());
+        state.zone = Some(d.clone());
         // proxy_cache_methods GET HEAD POST: other methods skip the cache
         if !matches!(req.method, "GET" | "HEAD" | "POST") {
             ctx.proxy_cache = Some(Box::new(state));
@@ -728,6 +750,9 @@ impl ProxyCache {
             ctx.proxy_cache = Some(Box::new(state));
             return Outcome::Continue;
         }
+        // the answer just sent may still be on its way to the file (nginx
+        // has it in place when the answer ends)
+        d.settle(&state.key, SETTLE).await;
         let found = match d.read(&state.key).await {
             Some(main) if !main.vary.is_empty() => {
                 let sig = signature(&main.vary, req, ctx);
@@ -928,22 +953,28 @@ impl ProxyCache {
     }
 
     fn write_disk(&self, d: Arc<disk::Store>, req: &RequestInfo, ctx: &PluginCtx, state: State) {
-        let Some(upstream) = state.upstream else {
-            return;
+        let announced = state.announced;
+        let give_up = || {
+            if announced {
+                d.abandon_write(&state.key);
+            }
+        };
+        let Some(upstream) = state.upstream.as_ref() else {
+            return give_up();
         };
         let at = now();
-        let Some(ttl) = nginx_validity(&upstream, self.default_ttl, at.floor()) else {
-            return;
+        let Some(ttl) = nginx_validity(upstream, self.default_ttl, at.floor()) else {
+            return give_up();
         };
-        let Some(vary) = vary_list(joined(&upstream, "vary").as_deref()) else {
-            return;
+        let Some(vary) = vary_list(joined(upstream, "vary").as_deref()) else {
+            return give_up();
         };
         let variant = signature(&vary, req, ctx);
         let mut c = Cached {
             key: state.key,
             entry: Entry {
                 status: state.status_code,
-                headers: disk_headers(&upstream),
+                headers: disk_headers(upstream),
                 body: Bytes::from(state.buf),
                 ttl,
                 timestamp: at,
@@ -951,12 +982,18 @@ impl ProxyCache {
             vary,
             variant,
         };
+        let key = c.key.clone();
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             log::warn!("proxy-cache: no runtime to write {}", c.key);
+            if announced {
+                d.abandon_write(&key);
+            }
             return;
         };
-        let key = c.key.clone();
-        d.begin_write(&key);
+        // a body ended by trailers (no `upstream_ended`) is announced here
+        if !announced {
+            d.begin_write(&key);
+        }
         rt.spawn(async move {
             if !c.vary.is_empty() {
                 // the key's file holds one variant, the others their own
@@ -972,6 +1009,9 @@ impl ProxyCache {
         });
     }
 }
+
+/// How long a disk lookup waits for an answer still being written.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// An answer with a status and nothing else (`ngx.exit(status)`), typed
 /// as nginx's `default_type`.
@@ -1027,6 +1067,9 @@ impl Plugin for ProxyCache {
             return;
         };
         if !state.store || state.hit || state.oversized || ctx.response_failed {
+            if let (true, Some(d)) = (state.announced, &state.zone) {
+                d.abandon_write(&state.key);
+            }
             return;
         }
         match &self.zone {
@@ -1158,6 +1201,7 @@ mod tests {
                 }
                 capture_upstream(&mut ctx, body.as_bytes());
                 p.header_filter(&info, &mut h, &mut ctx);
+                upstream_ended(&mut ctx);
                 capture(&mut ctx, body.as_bytes());
                 let status = h
                     .headers
@@ -1486,6 +1530,111 @@ mod tests {
             exchange(&p, &req, (200, ok, "x")).0.as_deref(),
             Some("MISS")
         );
+    }
+
+    /// The request right after a stored answer finds it, as on nginx,
+    /// though the file is written once the answer has gone.
+    #[test]
+    fn disk_the_next_request_finds_the_answer_just_sent() {
+        let p = disk_plugin(json!({}));
+        let ok = &[
+            ("content-type", "text/plain"),
+            ("cache-control", "max-age=60"),
+        ][..];
+        block_on(async {
+            for n in 0..20 {
+                let req = get(&format!("/now/{n}"));
+                let mut ctx = PluginCtx::default();
+                let out = p
+                    .access_io(&req.info(), &mut ctx, &Consumers::default())
+                    .await;
+                let (s, ..) = respond(&p, &req, (200, ok, "first"), out, ctx);
+                assert_eq!(s.as_deref(), Some("MISS"));
+                let mut ctx = PluginCtx::default();
+                let out = p
+                    .access_io(&req.info(), &mut ctx, &Consumers::default())
+                    .await;
+                let (s, _, body, _) = respond(&p, &req, (200, ok, "second"), out, ctx);
+                assert_eq!(
+                    (s.as_deref(), body.as_slice()),
+                    (Some("HIT"), &b"first"[..]),
+                    "#{n}"
+                );
+            }
+        });
+    }
+
+    /// The write is announced when the upstream's body ends, before the
+    /// client has the end of it; an answer then not stored lets it go.
+    #[test]
+    fn disk_the_write_is_announced_when_the_body_ends() {
+        let p = disk_plugin(json!({}));
+        let Zone::Disk(d) = &p.zone else {
+            unreachable!()
+        };
+        let ok = &[
+            ("content-type", "text/plain"),
+            ("cache-control", "max-age=60"),
+        ][..];
+        block_on(async {
+            for failed in [false, true] {
+                let req = get(&format!("/ended/{failed}"));
+                let info = req.info();
+                let mut ctx = PluginCtx::default();
+                p.access_io(&info, &mut ctx, &Consumers::default()).await;
+                let key = ctx.proxy_cache.as_ref().unwrap().key.clone();
+                let mut h = upstream_resp(200, ok);
+                ctx.upstream_status = Some(200);
+                upstream_response(&mut ctx, &h);
+                p.header_filter(&info, &mut h, &mut ctx);
+                capture_upstream(&mut ctx, b"body");
+                assert!(!d.is_pending(&key), "announced before the end");
+                upstream_ended(&mut ctx);
+                assert!(d.is_pending(&key));
+                ctx.response_failed = failed;
+                p.log(&info, &mut ctx);
+                d.settle(&key, std::time::Duration::from_secs(1)).await;
+                assert!(!d.is_pending(&key));
+                assert_eq!(d.read(&key).await.is_some(), !failed, "failed: {failed}");
+            }
+        });
+    }
+
+    /// An answer that is not stored after all (it failed on the way) holds
+    /// no request back.
+    #[test]
+    fn disk_an_answer_not_stored_holds_nothing_back() {
+        let p = disk_plugin(json!({}));
+        let req = get("/failed");
+        let ok = &[
+            ("content-type", "text/plain"),
+            ("cache-control", "max-age=60"),
+        ][..];
+        block_on(async {
+            let info = req.info();
+            let mut ctx = PluginCtx::default();
+            let out = p.access_io(&info, &mut ctx, &Consumers::default()).await;
+            assert!(matches!(out, Outcome::Continue));
+            let mut h = upstream_resp(200, ok);
+            ctx.upstream_status = Some(200);
+            upstream_response(&mut ctx, &h);
+            capture_upstream(&mut ctx, b"cut");
+            p.header_filter(&info, &mut h, &mut ctx);
+            capture(&mut ctx, b"cut");
+            ctx.response_failed = true;
+            p.log(&info, &mut ctx);
+
+            let started = std::time::Instant::now();
+            let mut ctx = PluginCtx::default();
+            let out = p.access_io(&info, &mut ctx, &Consumers::default()).await;
+            let (s, ..) = respond(&p, &req, (200, ok, "whole"), out, ctx);
+            assert_eq!(s.as_deref(), Some("MISS"));
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(300),
+                "{:?}",
+                started.elapsed()
+            );
+        });
     }
 
     #[test]
