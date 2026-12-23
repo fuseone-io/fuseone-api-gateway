@@ -27,6 +27,7 @@ export const DEFAULT_WAF_FILTERS: WafEventFilters = {
 export function wafEventsQuery(f: WafEventFilters, now: number = Date.now(), cursor?: string): URLSearchParams {
   const q = new URLSearchParams()
   q.set("from", new Date(now - RANGES[f.range]).toISOString())
+  q.set("to", new Date(now).toISOString())
   q.set("waf", f.verdict)
   if (f.profile.trim()) q.set("waf_profile", f.profile.trim())
   if (f.rule.trim()) q.set("waf_rule", f.rule.trim())

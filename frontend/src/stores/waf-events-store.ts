@@ -25,13 +25,18 @@ interface WafEventsState {
 const reads = latestOnly()
 
 export const useWafEventsStore = create<WafEventsState>((set, get) => {
+  // The search the pages belong to: its filters and its instant, so that
+  // the next page asks for the same records whatever the form says since.
+  let applied: { filters: WafEventFilters; now: number } | null = null
   const run = async (more: boolean) => {
     const current = reads()
     const cursor = more ? get().nextCursor : null
-    if (more && !cursor) return
-    set({ loading: true, error: null })
+    if (more && (!cursor || !applied)) return
+    if (!more) applied = { filters: get().filters, now: Date.now() }
+    const query = applied!
+    set({ loading: true, error: null, ...(more ? {} : { nextCursor: null }) })
     try {
-      const page = await api.searchLogs(wafEventsQuery(get().filters, Date.now(), cursor ?? undefined))
+      const page = await api.searchLogs(wafEventsQuery(query.filters, query.now, cursor ?? undefined))
       if (!current()) return
       set({
         records: more ? [...get().records, ...page.records] : page.records,

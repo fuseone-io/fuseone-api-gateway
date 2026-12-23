@@ -46,6 +46,7 @@ describe("wafEventsQuery", () => {
     const q = wafEventsQuery({ ...DEFAULT_WAF_FILTERS, range: "24h" }, NOW)
     expect(q.get("waf")).toBe("events")
     expect(q.get("from")).toBe("2026-12-22T12:00:00.000Z")
+    expect(new Date(q.get("to")!).getTime()).toBe(NOW)
     expect(q.has("waf_profile")).toBe(false)
   })
 
@@ -106,6 +107,25 @@ describe("useWafEventsStore", () => {
     expect(s.records.map((r) => r.waf?.verdict)).toEqual(["blocked", "detected"])
     expect(s.nextCursor).toBeNull()
     expect(vi.mocked(api.searchLogs).mock.calls[1][0].get("cursor")).toBe("c1")
+  })
+
+  it("pages the search made, not the form edited since", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date("2026-12-23T12:00:00.000Z"))
+      vi.mocked(api.searchLogs).mockResolvedValue({ records: [], next_cursor: "c1", scanned: {} as never })
+      useWafEventsStore.getState().setFilters({ client_ip: "192.0.2.1", range: "7d" })
+      await useWafEventsStore.getState().search()
+      vi.advanceTimersByTime(60_000)
+      useWafEventsStore.getState().setFilters({ client_ip: "192.0.2.2" })
+      await useWafEventsStore.getState().loadMore()
+      const [first, second] = vi.mocked(api.searchLogs).mock.calls.map((c) => c[0])
+      expect(second.get("client_ip")).toBe("192.0.2.1")
+      expect(second.get("from")).toBe(first.get("from"))
+      expect(second.get("to")).toBe(first.get("to"))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it("keeps the error to show it", async () => {
