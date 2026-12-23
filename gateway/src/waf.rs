@@ -426,6 +426,27 @@ impl Inspection {
             .collect()
     }
 
+    /// The logged rules the request matched, with their messages, as the
+    /// log store keeps them: `[{"id": 942100, "msg": "..."}]`; `None` when
+    /// none matched.
+    pub fn matches_json(&self) -> Option<String> {
+        #[derive(serde::Serialize)]
+        struct Match<'a> {
+            id: i32,
+            msg: &'a str,
+        }
+        let rules = self.tx.matched_rules();
+        let matches: Vec<Match<'_>> = rules
+            .iter()
+            .filter(|m| m.rule.log())
+            .map(|m| Match {
+                id: m.rule_id(),
+                msg: m.message(),
+            })
+            .collect();
+        (!matches.is_empty()).then(|| serde_json::to_string(&matches).unwrap_or_default())
+    }
+
     /// Runs the logging phase (phase 5).
     pub fn finish(mut self) {
         if let Err(e) = self.tx.process_logging() {
@@ -621,6 +642,10 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         let i = waf.begin(&get("/search?q=an+attack", &h));
         assert_eq!(i.blocked(), None);
         assert_eq!(i.matched(), vec![1001, 1002]);
+        assert_eq!(
+            i.matches_json().as_deref(),
+            Some(r#"[{"id":1001,"msg":"attack in q"},{"id":1002,"msg":""}]"#)
+        );
         assert_eq!(i.profile(), "p");
         i.finish();
     }
@@ -651,6 +676,7 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         i.body(b"hello");
         assert_eq!(i.blocked(), None);
         assert!(i.matched().is_empty(), "nolog rules are left out");
+        assert_eq!(i.matches_json(), None);
     }
 
     #[test]

@@ -271,6 +271,14 @@ pub fn parse_query(
                 q.min_latency_ms = Some(v.parse().map_err(|_| format!("bad min_latency_ms {v:?}"))?)
             }
             "q" => q.text = text(v),
+            "waf" => {
+                if !["events", "pass", "detected", "blocked"].contains(&v) {
+                    return Err(format!("bad waf {v:?}: events, pass, detected or blocked"));
+                }
+                q.waf = Some(v.to_string());
+            }
+            "waf_profile" => q.waf_profile = text(v),
+            "waf_rule" => q.waf_rule = Some(v.parse().map_err(|_| format!("bad waf_rule {v:?}"))?),
             "limit" => {
                 let n: usize = v.parse().map_err(|_| format!("bad limit {v:?}"))?;
                 q.limit = n.clamp(1, MAX_LIMIT);
@@ -319,6 +327,13 @@ pub fn to_json(r: &Record) -> Value {
         "user_agent": r.user_agent,
         "trace_id": r.trace_id,
         "span_id": r.span_id,
+        "waf": r.waf_verdict.as_ref().map(|verdict| json!({
+            "profile": r.waf_profile,
+            "verdict": verdict,
+            "rules": r.waf_rules.as_deref()
+                .and_then(|j| serde_json::from_str::<Value>(j).ok())
+                .unwrap_or_else(|| json!([])),
+        })),
     })
 }
 
@@ -442,6 +457,24 @@ mod tests {
     const DAY: Duration = Duration::from_secs(86_400);
 
     #[test]
+    fn records_show_the_wafs_verdict() {
+        let r = Record {
+            waf_profile: Some("public".into()),
+            waf_verdict: Some("blocked".into()),
+            waf_rules: Some(r#"[{"id":942100,"msg":"SQL injection"}]"#.into()),
+            ..Default::default()
+        };
+        let v = to_json(&r);
+        assert_eq!(v["waf"]["profile"], "public");
+        assert_eq!(v["waf"]["verdict"], "blocked");
+        assert_eq!(
+            v["waf"]["rules"],
+            json!([{"id": 942100, "msg": "SQL injection"}])
+        );
+        assert_eq!(to_json(&Record::default())["waf"], Value::Null);
+    }
+
+    #[test]
     fn query_strings() {
         let q = parse_query("", "prod", T0, DAY).unwrap();
         assert_eq!(
@@ -474,6 +507,27 @@ mod tests {
             parse_query("status=404", "p", T0, DAY).unwrap().status,
             Some((404, 404))
         );
+        let q = parse_query(
+            "waf=events&waf_profile=public&waf_rule=942100",
+            "p",
+            T0,
+            DAY,
+        )
+        .unwrap();
+        assert_eq!(q.waf.as_deref(), Some("events"));
+        assert_eq!(q.waf_profile.as_deref(), Some("public"));
+        assert_eq!(q.waf_rule, Some(942100));
+        for v in ["blocked", "detected", "pass"] {
+            assert_eq!(
+                parse_query(&format!("waf={v}"), "p", T0, DAY)
+                    .unwrap()
+                    .waf
+                    .as_deref(),
+                Some(v)
+            );
+        }
+        assert!(parse_query("waf=all", "p", T0, DAY).is_err());
+        assert!(parse_query("waf_rule=x", "p", T0, DAY).is_err());
         assert_eq!(
             parse_query("status=400-403", "p", T0, DAY).unwrap().status,
             Some((400, 403))

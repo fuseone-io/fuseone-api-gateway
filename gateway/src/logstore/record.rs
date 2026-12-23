@@ -41,6 +41,12 @@ pub struct Record {
     /// W3C trace context, lowercase hex.
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
+    /// The WAF profile that inspected the request, if one did.
+    pub waf_profile: Option<String>,
+    /// `pass`, `detected` (rules matched, let through) or `blocked`.
+    pub waf_verdict: Option<String>,
+    /// The logged rules matched, as JSON: `[{"id": 942100, "msg": "..."}]`.
+    pub waf_rules: Option<String>,
 }
 
 impl Record {

@@ -49,6 +49,12 @@ pub struct Query {
     /// Case-insensitive text in the URI, host, user agent, upstream,
     /// route, consumer or client address.
     pub text: Option<String>,
+    /// WAF verdict: `pass`, `detected`, `blocked`, or `events` (either of
+    /// the last two).
+    pub waf: Option<String>,
+    pub waf_profile: Option<String>,
+    /// A rule the WAF matched.
+    pub waf_rule: Option<i32>,
     pub limit: usize,
     /// Records strictly older than this (time, id): the previous page's end.
     pub before: Option<(i64, u128)>,
@@ -94,6 +100,30 @@ impl Query {
                 .is_none_or(|(lo, hi)| (lo..=hi).contains(&r.status))
             && self.min_latency_ms.is_none_or(|m| r.latency_ms >= m)
             && self.text.as_deref().is_none_or(|t| text_matches(r, t))
+            && self
+                .waf
+                .as_deref()
+                .is_none_or(|w| match r.waf_verdict.as_deref() {
+                    Some(v) if w == "events" => v == "detected" || v == "blocked",
+                    v => v == Some(w),
+                })
+            && eq(&self.waf_profile, r.waf_profile.as_deref())
+            && self.waf_rule.is_none_or(|id| {
+                r.waf_rules
+                    .as_deref()
+                    .is_some_and(|rules| rules.contains(&format!("\"id\":{id},")))
+            })
+    }
+
+    /// Whether only requests the WAF inspected match.
+    fn needs_waf(&self) -> bool {
+        self.waf.is_some() || self.waf_profile.is_some() || self.waf_rule.is_some()
+    }
+
+    /// Whether only requests where the WAF matched rules can match.
+    fn needs_waf_rules(&self) -> bool {
+        self.waf_rule.is_some()
+            || matches!(self.waf.as_deref(), Some("events" | "detected" | "blocked"))
     }
 
     /// Values a row group must hold, by bloom-filtered column.
@@ -190,6 +220,26 @@ async fn read_file(
     let columns = meta.file_metadata().schema_descr().columns().to_vec();
     let index = |name: &str| columns.iter().position(|c| c.name() == name);
     let (time, status) = (index("timestamp"), index("status"));
+    // a column all null in a row group: no verdict there (or no matches)
+    let waf_column = if q.needs_waf_rules() {
+        index("waf_rules")
+    } else if q.needs_waf() {
+        index("waf_verdict")
+    } else {
+        None
+    };
+    // files from before the WAF columns hold no verdict
+    if q.needs_waf() && index("waf_verdict").is_none() {
+        let groups = meta.num_row_groups();
+        return Ok((
+            vec![],
+            Scanned {
+                row_groups: groups,
+                row_groups_skipped: groups,
+                ..Default::default()
+            },
+        ));
+    }
     let blooms: Vec<(usize, Vec<u8>)> = q
         .blooms()
         .into_iter()
@@ -215,6 +265,17 @@ async fn read_file(
                     scanned.row_groups_skipped += 1;
                     continue;
                 }
+            }
+        }
+        if let Some(c) = waf_column {
+            let col = rg.column(c);
+            let empty = col
+                .statistics()
+                .and_then(|s| s.null_count_opt())
+                .is_some_and(|n| n == rg.num_rows() as u64);
+            if empty {
+                scanned.row_groups_skipped += 1;
+                continue;
             }
         }
         for (c, v) in &blooms {
@@ -428,6 +489,75 @@ pub(crate) mod tests {
         q.trace_id = Some("ffffffffffffffffffffffffffffffff".into());
         let p = run(&b, &q).await.unwrap();
         assert_eq!((p.records.len(), p.scanned.rows), (0, 0));
+    }
+
+    /// A WAF verdict every 10th record: blocked by rule 942100 on even
+    /// tens, detected (rule 941100) on odd ones; the others passed.
+    fn with_waf(r: Record, i: u32) -> Record {
+        let (verdict, rules) = match i % 20 {
+            0 => ("blocked", Some(r#"[{"id":942100,"msg":"SQL injection"}]"#)),
+            10 => ("detected", Some(r#"[{"id":941100,"msg":"XSS"}]"#)),
+            _ => ("pass", None),
+        };
+        Record {
+            waf_profile: Some(if i < 90 { "public" } else { "watch" }.into()),
+            waf_verdict: Some(verdict.into()),
+            waf_rules: rules.map(str::to_string),
+            ..r
+        }
+    }
+
+    #[tokio::test]
+    async fn waf_events() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = three_hours()
+            .into_iter()
+            .zip(0..)
+            .map(|(r, i)| with_waf(r, i))
+            .collect();
+        let b = store(tmp.path(), &recs, 60).await;
+        let b = &b;
+        let ids = |q: Query| async move {
+            let p = run(b, &q).await.unwrap();
+            let mut v: Vec<u32> = p.records.iter().map(|r| (r.id & 0xffff) as u32).collect();
+            v.sort();
+            v
+        };
+        let mut q = query();
+        q.waf = Some("events".into());
+        assert_eq!(ids(q).await, (0..18).map(|i| i * 10).collect::<Vec<_>>());
+        let mut q = query();
+        q.waf = Some("blocked".into());
+        q.waf_profile = Some("watch".into());
+        assert_eq!(ids(q).await, vec![100, 120, 140, 160]);
+        let mut q = query();
+        q.waf_rule = Some(941100);
+        assert_eq!(ids(q).await, vec![10, 30, 50, 70, 90, 110, 130, 150, 170]);
+        let mut q = query();
+        q.waf_rule = Some(94110);
+        assert_eq!(ids(q).await, Vec::<u32>::new(), "a whole id");
+    }
+
+    #[tokio::test]
+    async fn row_groups_without_waf_events_are_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        // the middle hour alone has an event
+        let recs: Vec<Record> = three_hours()
+            .into_iter()
+            .zip(0u32..)
+            .map(|(r, i)| if i == 75 { with_waf(r, 0) } else { r })
+            .collect();
+        let b = store(tmp.path(), &recs, 60).await;
+        let mut q = query();
+        q.waf = Some("events".into());
+        let p = run(&b, &q).await.unwrap();
+        assert_eq!(p.records.len(), 1);
+        assert_eq!(
+            p.scanned.row_groups_skipped,
+            p.scanned.row_groups - 1,
+            "{:?}",
+            p.scanned
+        );
     }
 
     #[tokio::test]

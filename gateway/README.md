@@ -497,7 +497,10 @@ or `stream`), `route_id`, `service_id`, `consumer`, `method`, `host`, `uri` (pat
 as sent), `status` (for a stream connection nginx's: 200, 502, or 1 when a plugin refused
 it), `client_ip`, `protocol`, `upstream_addr`, `upstream_status`, `latency_ms`,
 `upstream_latency_ms`, `request_bytes`, `response_bytes`, `user_agent`, `trace_id` and
-`span_id` (from the opentelemetry plugin's span, or the request's `traceparent`). Bodies are
+`span_id` (from the opentelemetry plugin's span, or the request's `traceparent`), and, on a
+route a WAF profile covers, `waf_profile`, `waf_verdict` (`pass`, `detected` or `blocked`)
+and `waf_rules` (the matched rules as JSON, `[{"id":942100,"msg":"..."}]`; schema version
+2, files of version 1 read with these empty). Bodies are
 not kept.
 
 Metrics of a data plane: `fuseone_gw_logstore_records_total` (by result: accepted, dropped,
@@ -532,12 +535,15 @@ fuseone-gw logs compact --store s3://my-logs/gw
 | `route_id`, `service_id`, `consumer`, `client_ip`, `trace_id`, `method`, `host`, `kind` | exact values |
 | `status` | `503`, `5xx` or `500-599` |
 | `min_latency_ms` | |
+| `waf` | `events` (detected or blocked), `pass`, `detected` or `blocked` |
+| `waf_profile`, `waf_rule` | the profile's id; a rule id among the matched ones |
 | `q` | case-insensitive text in the URI, host, user agent, upstream, route, consumer or client |
 | `limit`, `cursor` | page size (100, at most 1000) and the previous page's `next_cursor` |
 
 Only the hours of the range are listed. In each file, row groups are skipped by their time
-and status statistics, and by the bloom filters of `route_id`, `consumer`, `client_ip` and
-`trace_id`; the answer's `scanned` says how much was read. With `--token`, callers send
+and status statistics, by the bloom filters of `route_id`, `consumer`, `client_ip` and
+`trace_id`, and, for a `waf` query, by the null count of `waf_verdict` (files and row groups
+without WAF events are not read); the answer's `scanned` says how much was read. With `--token`, callers send
 `Authorization: Bearer`.
 
 The console's Logs page uses it: set its URL and token per environment in Settings →
@@ -623,7 +629,9 @@ client's `X-Forwarded-*`, not the gateway's); the body is read once for the
 WAF and the plugins. Requests that match no route answer 404 without
 inspection. `fuseone_gw_waf_requests_total{profile,verdict}` counts `pass`,
 `detected` and `blocked`; each match is logged at `warn` with the route,
-profile and rule ids. `--waf-error-log <file>` writes Coraza's error log, one
+profile and rule ids, and the access log record keeps the profile, the
+verdict and the matched rules (see Log store), which the console's WAF →
+Events tab lists: counts, the rules matched most, and each event. `--waf-error-log <file>` writes Coraza's error log, one
 line per logged match after each request's `X-CRS-Test` marker, for the CRS
 test runner.
 

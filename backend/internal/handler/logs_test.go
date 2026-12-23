@@ -195,6 +195,12 @@ func TestLogsAreSearchedThroughTheEnvironmentsEngine(t *testing.T) {
 		q.Get("cursor") != "1.01X" || q.Has("bogus") {
 		t.Fatalf("forwarded %v", q)
 	}
+	// The WAF's events
+	do(r, "GET", "/api/logs?waf=events&waf_profile=public&waf_rule=942100", "")
+	q = serve.asked[len(serve.asked)-1].URL.Query()
+	if q.Get("waf") != "events" || q.Get("waf_profile") != "public" || q.Get("waf_rule") != "942100" {
+		t.Fatalf("forwarded %v", q)
+	}
 	// The engine's own environment name wins over the slug.
 	e := store.rows[env]
 	e.StoreEnvironment = "prod"

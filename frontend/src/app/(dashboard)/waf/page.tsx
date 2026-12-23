@@ -62,6 +62,8 @@ import {
 } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
+import { WafEvents } from "@/components/waf/waf-events"
 import { useWafProfileStore } from "@/stores/waf-profile-store"
 import {
   CRS_GROUPS,
@@ -282,49 +284,60 @@ export default function WafPage() {
         }
       />
 
-      <p className="max-w-3xl text-sm text-muted-foreground">{t("explanation")}</p>
+      <Tabs defaultValue="profiles">
+        <TabsList>
+          <TabsTrigger value="profiles">{t("events.tabProfiles")}</TabsTrigger>
+          <TabsTrigger value="events">{t("events.tabEvents")}</TabsTrigger>
+        </TabsList>
+        <TabsContent value="events" className="mt-4">
+          <WafEvents />
+        </TabsContent>
+        <TabsContent value="profiles" className="mt-4 space-y-6">
+          <p className="max-w-3xl text-sm text-muted-foreground">{t("explanation")}</p>
 
-      <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
-        <Table>
-          <TableHeader>
-            <TableRow className="bg-muted/50 hover:bg-muted/50">
-              <TableHead>{t("name")}</TableHead>
-              <TableHead>{t("mode")}</TableHead>
-              <TableHead>{t("paranoia")}</TableHead>
-              <TableHead>{t("leftOut")}</TableHead>
-              <TableHead>{t("protects")}</TableHead>
-              <TableHead className="w-[70px]" />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {loading && profiles.length === 0 ? (
-              Array.from({ length: 3 }).map((_, i) => (
-                <TableRow key={i}>
-                  {Array.from({ length: COLUMNS }).map((_, j) => (
-                    <TableCell key={j}>
-                      <Skeleton className="h-4 w-full" />
-                    </TableCell>
-                  ))}
+          <div className="overflow-hidden rounded-xl border bg-card shadow-sm">
+            <Table>
+              <TableHeader>
+                <TableRow className="bg-muted/50 hover:bg-muted/50">
+                  <TableHead>{t("name")}</TableHead>
+                  <TableHead>{t("mode")}</TableHead>
+                  <TableHead>{t("paranoia")}</TableHead>
+                  <TableHead>{t("leftOut")}</TableHead>
+                  <TableHead>{t("protects")}</TableHead>
+                  <TableHead className="w-[70px]" />
                 </TableRow>
-              ))
-            ) : profiles.length === 0 ? (
-              <TableRow>
-                <TableCell colSpan={COLUMNS} className="py-12 text-center">
-                  <div className="flex flex-col items-center gap-2">
-                    <ShieldAlert className="h-8 w-8 text-muted-foreground" />
-                    <p className="text-muted-foreground">{t("empty")}</p>
-                    <Button variant="outline" size="sm" onClick={() => open(emptyWafForm(), true)}>
-                      {t("createFirst")}
-                    </Button>
-                  </div>
-                </TableCell>
-              </TableRow>
-            ) : (
-              sorted.map(row)
-            )}
-          </TableBody>
-        </Table>
-      </div>
+              </TableHeader>
+              <TableBody>
+                {loading && profiles.length === 0 ? (
+                  Array.from({ length: 3 }).map((_, i) => (
+                    <TableRow key={i}>
+                      {Array.from({ length: COLUMNS }).map((_, j) => (
+                        <TableCell key={j}>
+                          <Skeleton className="h-4 w-full" />
+                        </TableCell>
+                      ))}
+                    </TableRow>
+                  ))
+                ) : profiles.length === 0 ? (
+                  <TableRow>
+                    <TableCell colSpan={COLUMNS} className="py-12 text-center">
+                      <div className="flex flex-col items-center gap-2">
+                        <ShieldAlert className="h-8 w-8 text-muted-foreground" />
+                        <p className="text-muted-foreground">{t("empty")}</p>
+                        <Button variant="outline" size="sm" onClick={() => open(emptyWafForm(), true)}>
+                          {t("createFirst")}
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ) : (
+                  sorted.map(row)
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </TabsContent>
+      </Tabs>
 
       <Dialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)}>
         <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-3xl">

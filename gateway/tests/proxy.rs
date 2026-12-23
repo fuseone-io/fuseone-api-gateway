@@ -4028,6 +4028,61 @@ fn a_profile_change_is_picked_up_on_reload_and_a_conflict_fails_closed() {
     });
 }
 
+#[test]
+fn the_log_store_keeps_the_wafs_verdicts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(&rules, WAF_RULES).unwrap();
+    let mut config = waf_config(start_echo_upstream());
+    config["waf_profiles"][1]["routes"] = json!(["free"]);
+    let mut flags = sending_to(&store.url, &["--log-store-environment", "prod"]);
+    flags.extend([
+        "--waf-rules".to_string(),
+        rules.to_str().unwrap().to_string(),
+    ]);
+    let gw = start_gateway_with(config, &strs(&flags));
+    let c = client();
+    assert_eq!(status(&c, format!("{}/get?q=an+attack", gw.base)), 403);
+    assert_eq!(status(&c, format!("{}/free?q=attack", gw.base)), 200);
+    assert_eq!(status(&c, format!("{}/get?q=fine", gw.base)), 200);
+    assert_eq!(
+        status(&c, format!("{}/unsupported?q=attack", gw.base)),
+        503,
+        "a route no profile names"
+    );
+    eventually("the requests uploaded", || {
+        log_store_records(&store.bucket).len() == 4
+    });
+    let recs = log_store_records(&store.bucket);
+    let waf = |i: usize| {
+        let r = &recs[i];
+        (
+            r.waf_profile.as_deref(),
+            r.waf_verdict.as_deref(),
+            r.waf_rules.as_deref(),
+        )
+    };
+    assert_eq!(
+        waf(0),
+        (
+            Some("strict"),
+            Some("blocked"),
+            Some(r#"[{"id":1001,"msg":"attack in q"}]"#)
+        )
+    );
+    assert_eq!(
+        waf(1),
+        (
+            Some("watch"),
+            Some("detected"),
+            Some(r#"[{"id":1001,"msg":"attack in q"}]"#)
+        )
+    );
+    assert_eq!(waf(2), (Some("strict"), Some("pass"), None));
+    assert_eq!(waf(3), (None, None, None));
+}
+
 /// The verdict is counted once the request is logged, after the answer.
 fn wait_for_metric(gw: &Gateway, line: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);

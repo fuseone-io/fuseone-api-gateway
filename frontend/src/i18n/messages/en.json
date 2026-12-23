@@ -2847,6 +2847,28 @@
       "iisLeakages": "IIS error leaks",
       "webShells": "Web shells",
       "rubyLeakages": "Ruby error leaks"
+    },
+    "events": {
+      "tabProfiles": "Profiles",
+      "tabEvents": "Events",
+      "allEvents": "Blocked and detected",
+      "blocked": "Blocked",
+      "detected": "Detected",
+      "anyProfile": "Any profile",
+      "rule": "Rule id",
+      "client": "Client",
+      "verdict": "Verdict",
+      "profile": "Profile",
+      "rules": "Rules",
+      "topRules": "Rules matched most",
+      "noRules": "No rules matched in these events",
+      "filterRule": "Show only this rule's events",
+      "anomaly": "anomaly score",
+      "custom": "custom",
+      "countsHint": "In the {count} events loaded. Load more for older ones.",
+      "empty": "No WAF events in this range",
+      "notConfiguredHint": "WAF events are kept in the environment's log engine, with the access logs. Configure one to see them here.",
+      "exceptionHint": "A legitimate request matched? Add an exception to its profile: the rule in Rules left out, or a SecRuleUpdateTargetById directive for the field it matched."
     }
   }
 }

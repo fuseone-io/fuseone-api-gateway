@@ -2847,6 +2847,28 @@
       "iisLeakages": "Vazamento de erros IIS",
       "webShells": "Web shells",
       "rubyLeakages": "Vazamento de erros Ruby"
+    },
+    "events": {
+      "tabProfiles": "Perfis",
+      "tabEvents": "Eventos",
+      "allEvents": "Bloqueados e detectados",
+      "blocked": "Bloqueados",
+      "detected": "Detectados",
+      "anyProfile": "Qualquer perfil",
+      "rule": "Id da regra",
+      "client": "Cliente",
+      "verdict": "Veredito",
+      "profile": "Perfil",
+      "rules": "Regras",
+      "topRules": "Regras mais acionadas",
+      "noRules": "Nenhuma regra acionada nesses eventos",
+      "filterRule": "Mostrar só os eventos desta regra",
+      "anomaly": "pontuação de anomalia",
+      "custom": "própria",
+      "countsHint": "Nos {count} eventos carregados. Carregue mais para ver os anteriores.",
+      "empty": "Nenhum evento do WAF neste período",
+      "notConfiguredHint": "Os eventos do WAF ficam no log engine do ambiente, junto com os logs de acesso. Configure um para vê-los aqui.",
+      "exceptionHint": "Uma requisição legítima foi pega? Adicione uma exceção ao perfil: a regra em Regras removidas, ou uma diretiva SecRuleUpdateTargetById para o campo que ela pegou."
     }
   }
 }
