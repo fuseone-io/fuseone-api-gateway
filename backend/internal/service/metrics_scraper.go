@@ -29,8 +29,9 @@ import (
 type routeAccumulator struct {
 	routeName      string
 	consumerName   string
-	statusCounts   map[int]int       // status_code -> delta count
-	latencyBuckets map[float64]int   // le_boundary -> delta cumulative count
+	byID           bool            // routeName holds the route ID (fuseone-gw)
+	statusCounts   map[int]int     // status_code -> delta count
+	latencyBuckets map[float64]int // le_boundary -> delta cumulative count
 	latencySum     float64
 	latencyCount   int
 	bandwidthIn    int64
@@ -341,6 +342,8 @@ func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
 		}
 	}
 
+	s.processGwMetrics(families, newCounters)
+
 	// Update prevCounters with new values
 	for k, v := range newCounters {
 		s.prevCounters[k] = v
@@ -349,6 +352,73 @@ func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
 	if s.firstScrape {
 		s.firstScrape = false
 	}
+}
+
+// processGwMetrics reads fuseone-gw's own families: requests by route ID and
+// status, and the request duration histogram in seconds (turned into
+// milliseconds, the unit of APISIX's histogram). fuseone-gw has no consumer or
+// bandwidth labels: those stay empty.
+func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily, newCounters map[string]float64) {
+	if fam, ok := families["fuseone_gw_requests_total"]; ok {
+		for _, m := range fam.Metric {
+			route := getLabelValue(m.Label, "route")
+			status := getLabelValue(m.Label, "status")
+			if route == "" || m.Counter == nil {
+				continue
+			}
+			key := fmt.Sprintf("gw_requests|%s|%s", route, status)
+			val := m.Counter.GetValue()
+			newCounters[key] = val
+			if s.firstScrape {
+				continue
+			}
+			if delta := s.computeDelta(key, val); delta > 0 {
+				code, _ := strconv.Atoi(status)
+				s.getOrCreateGwAccumulator(route).statusCounts[code] += int(delta)
+			}
+		}
+	}
+
+	if fam, ok := families["fuseone_gw_request_duration_seconds"]; ok {
+		for _, m := range fam.Metric {
+			route := getLabelValue(m.Label, "route")
+			if route == "" || m.Histogram == nil {
+				continue
+			}
+			for _, b := range m.Histogram.Bucket {
+				le := b.GetUpperBound() * 1000
+				count := float64(b.GetCumulativeCount())
+				key := fmt.Sprintf("gw_latency_bucket|%s|%v", route, le)
+				newCounters[key] = count
+				if s.firstScrape {
+					continue
+				}
+				if delta := s.computeDelta(key, count); delta > 0 {
+					s.getOrCreateGwAccumulator(route).latencyBuckets[le] += int(delta)
+				}
+			}
+			sumKey, countKey := "gw_latency_sum|"+route, "gw_latency_count|"+route
+			sumVal, countVal := m.Histogram.GetSampleSum()*1000, float64(m.Histogram.GetSampleCount())
+			newCounters[sumKey], newCounters[countKey] = sumVal, countVal
+			if s.firstScrape {
+				continue
+			}
+			sumDelta, countDelta := s.computeDelta(sumKey, sumVal), s.computeDelta(countKey, countVal)
+			if sumDelta > 0 && countDelta > 0 {
+				acc := s.getOrCreateGwAccumulator(route)
+				acc.latencySum += sumDelta
+				acc.latencyCount += int(countDelta)
+			}
+		}
+	}
+}
+
+// getOrCreateGwAccumulator keys fuseone-gw's routes by ID: its labels carry
+// the route object ID, not the name.
+func (s *MetricsScraper) getOrCreateGwAccumulator(routeID string) *routeAccumulator {
+	acc := s.getOrCreateAccumulator(routeID, "")
+	acc.byID = true
+	return acc
 }
 
 // computeDelta calculates delta between current value and previous, handling counter resets.
@@ -431,12 +501,15 @@ func (s *MetricsScraper) buildRows() []model.MetricsRow {
 		// Resolve Prometheus route name to APISIX route object ID.
 		// APISIX exports the route *name* in Prometheus labels, but
 		// api_definitions stores the route *object ID* in apisix_route_ids.
-		resolvedID := s.routeResolver.Resolve(acc.routeName)
+		resolvedID, routeName := s.routeResolver.Resolve(acc.routeName), acc.routeName
+		if acc.byID {
+			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookup(acc.routeName)
+		}
 
 		rows = append(rows, model.MetricsRow{
 			Ts:               now,
 			RouteID:          resolvedID,
-			RouteName:        acc.routeName,
+			RouteName:        routeName,
 			ConsumerName:     acc.consumerName,
 			RequestsTotal:    total,
 			Status2xx:        s2xx,

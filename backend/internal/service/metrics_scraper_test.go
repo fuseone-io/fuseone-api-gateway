@@ -4,6 +4,7 @@
 package service
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -60,15 +61,15 @@ func TestComputePercentile_Basic(t *testing.T) {
 	// Histogram buckets: cumulative counts at each boundary
 	// 2 requests <= 5ms, 3 requests <= 10ms, 5 requests <= 50ms, 5 total
 	buckets := map[float64]int{
-		1:          0,
-		5:          2,
-		10:         3,
-		25:         4,
-		50:         5,
-		100:        5,
-		200:        5,
-		500:        5,
-		1000:       5,
+		1:           0,
+		5:           2,
+		10:          3,
+		25:          4,
+		50:          5,
+		100:         5,
+		200:         5,
+		500:         5,
+		1000:        5,
 		math.Inf(1): 5,
 	}
 
@@ -89,9 +90,9 @@ func TestComputePercentile_Basic(t *testing.T) {
 
 func TestComputePercentile_AllInOneBucket(t *testing.T) {
 	buckets := map[float64]int{
-		1:          10,
-		5:          10,
-		10:         10,
+		1:           10,
+		5:           10,
+		10:          10,
 		math.Inf(1): 10,
 	}
 
@@ -106,8 +107,8 @@ func TestComputePercentile_AllInOneBucket(t *testing.T) {
 
 func TestComputePercentile_EmptyBuckets(t *testing.T) {
 	buckets := map[float64]int{
-		1:          0,
-		5:          0,
+		1:           0,
+		5:           0,
 		math.Inf(1): 0,
 	}
 
@@ -468,5 +469,60 @@ apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",s
 	// Total delta: 5 + 3 = 8
 	if acc.statusCounts[200] != 8 {
 		t.Errorf("expected 8 requests across both nodes, got %d", acc.statusCounts[200])
+	}
+}
+
+// fuseone-gw exports its own families, labelled by route ID and in seconds.
+func TestProcessMetrics_FuseoneGw(t *testing.T) {
+	resolver := NewRouteNameResolver(nil, zap.NewNop())
+	resolver.nameMap = map[string]string{"Orders API - List orders": "00000000000000000020"}
+	s := &MetricsScraper{
+		accumulators:  make(map[string]*routeAccumulator),
+		prevCounters:  make(map[string]float64),
+		firstScrape:   true,
+		routeResolver: resolver,
+	}
+	scrape := func(ok, blocked, le5ms, le10ms, inf int, sum float64) {
+		input := fmt.Sprintf(`# TYPE fuseone_gw_requests_total counter
+fuseone_gw_requests_total{route="",status="404"} 50
+fuseone_gw_requests_total{route="00000000000000000020",status="200"} %d
+fuseone_gw_requests_total{route="00000000000000000020",status="403"} %d
+# TYPE fuseone_gw_request_duration_seconds histogram
+fuseone_gw_request_duration_seconds_bucket{route="",le="0.005"} 50
+fuseone_gw_request_duration_seconds_bucket{route="",le="+Inf"} 50
+fuseone_gw_request_duration_seconds_sum{route=""} 0.1
+fuseone_gw_request_duration_seconds_count{route=""} 50
+fuseone_gw_request_duration_seconds_bucket{route="00000000000000000020",le="0.005"} %d
+fuseone_gw_request_duration_seconds_bucket{route="00000000000000000020",le="0.01"} %d
+fuseone_gw_request_duration_seconds_bucket{route="00000000000000000020",le="+Inf"} %d
+fuseone_gw_request_duration_seconds_sum{route="00000000000000000020"} %g
+fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
+`, ok, blocked, le5ms, le10ms, inf, sum, inf)
+		families, err := parseFamilies(strings.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processMetrics(families)
+	}
+	scrape(100, 10, 100, 110, 110, 0.5)
+	scrape(130, 15, 120, 134, 135, 0.6)
+
+	rows := s.buildRows()
+	if len(rows) != 1 {
+		t.Fatalf("rows: want 1 (requests without a route are left out), got %d: %+v", len(rows), rows)
+	}
+	r := rows[0]
+	if r.RouteID != "00000000000000000020" || r.RouteName != "Orders API - List orders" {
+		t.Errorf("route: got id %q name %q", r.RouteID, r.RouteName)
+	}
+	if r.RequestsTotal != 35 || r.Status2xx != 30 || r.Status4xx != 5 {
+		t.Errorf("counts: total %d 2xx %d 4xx %d", r.RequestsTotal, r.Status2xx, r.Status4xx)
+	}
+	// seconds become milliseconds, as APISIX reports them
+	if r.LatencyCount != 25 || math.Abs(r.LatencySum-100) > 1e-6 {
+		t.Errorf("latency sum %v count %d, want 100 ms over 25", r.LatencySum, r.LatencyCount)
+	}
+	if r.LatencyP50 <= 0 || r.LatencyP50 > 5 || r.LatencyP99 <= 5 || r.LatencyP99 > 10 {
+		t.Errorf("percentiles in ms: p50 %v p99 %v", r.LatencyP50, r.LatencyP99)
 	}
 }
