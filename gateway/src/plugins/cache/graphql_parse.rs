@@ -64,7 +64,7 @@ fn strip_comments(src: &[u8]) -> Vec<u8> {
         while let Some(off) = line[index..].iter().position(|b| *b == b'#') {
             let pos = index + off;
             let chunk = &line[..pos];
-            if quotes(chunk) % 2 == 0 {
+            if quotes(chunk).is_multiple_of(2) {
                 cut = Some(pos);
                 break;
             }

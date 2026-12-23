@@ -231,7 +231,7 @@ impl ApiBreaker {
             e.unhealthy += 1;
             e.healthy = 0;
             e.touched = now;
-            if e.unhealthy % self.failures == 0 {
+            if e.unhealthy.is_multiple_of(self.failures) {
                 e.tripped = Some(now);
             }
         } else if self.healthy.contains(&status) {

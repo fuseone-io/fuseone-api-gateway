@@ -3883,3 +3883,88 @@ fn the_shutdown_grace_period_is_a_flag() {
         "{exited:?}"
     );
 }
+
+const WAF_RULES: &str = r#"
+SecRequestBodyAccess On
+SecRule ARGS:q "@contains attack" "id:1001,phase:1,deny,status:403,log,msg:'attack in q'"
+SecRule ARGS:note "@contains evil" "id:1003,phase:2,deny,status:403,log"
+"#;
+
+/// A gateway with the WAF on, in `mode`, and the rules above.
+fn start_waf_gateway(upstream: u16, mode: &str) -> (Gateway, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(&rules, WAF_RULES).unwrap();
+    let gw = start_gateway_with(
+        base_config(upstream),
+        &["--waf-rules", rules.to_str().unwrap(), "--waf-mode", mode],
+    );
+    (gw, dir)
+}
+
+#[test]
+fn the_waf_blocks_an_attack_before_any_plugin() {
+    let (gw, _rules) = start_waf_gateway(start_echo_upstream(), "block");
+    let c = client();
+    let ok = c.get(format!("{}/get?q=hello", gw.base)).send().unwrap();
+    assert_eq!(ok.status(), 200);
+    let res = c
+        .get(format!("{}/get?q=an+attack", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    // before key-auth, which would answer 401
+    let res = c
+        .get(format!("{}/secure/x?q=attack", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    // the body
+    let res = c
+        .post(format!("{}/get", gw.base))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("note=pure+evil")
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let res = c
+        .post(format!("{}/get", gw.base))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("note=kind+words")
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let echo: Value = res.json().unwrap();
+    assert_eq!(echo["body"], "note=kind+words", "the body read is sent on");
+    wait_for_metric(&gw, r#"fuseone_gw_waf_requests_total{verdict="blocked"} 3"#);
+    // the two let through, and the probe that saw the gateway start
+    wait_for_metric(&gw, r#"fuseone_gw_waf_requests_total{verdict="pass"} 3"#);
+}
+
+/// The verdict is counted once the request is logged, after the answer.
+fn wait_for_metric(gw: &Gateway, line: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+        if metrics.contains(line) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {line} in {metrics}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn the_waf_in_detect_mode_lets_an_attack_through() {
+    let (gw, _rules) = start_waf_gateway(start_echo_upstream(), "detect");
+    let c = client();
+    let res = c
+        .get(format!("{}/get?q=an+attack", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{verdict="detected"} 1"#,
+    );
+}

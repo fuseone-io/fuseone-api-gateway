@@ -32,6 +32,7 @@ pub struct Metrics {
     pub logstore_compactions: IntCounterVec,
     pub logstore_compacted_files: IntCounter,
     pub logstore_deleted_files: IntCounter,
+    pub waf_requests: IntCounterVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -163,6 +164,13 @@ pub fn metrics() -> &'static Metrics {
         logstore_deleted_files: register_int_counter!(
             "fuseone_gw_logstore_deleted_files_total",
             "Log files deleted by the compactor after they were replaced"
+        )
+        .unwrap(),
+        waf_requests: register_int_counter_vec!(
+            "fuseone_gw_waf_requests_total",
+            "Requests the WAF inspected, by verdict: pass, detected (rules matched, \
+             let through) or blocked",
+            &["verdict"]
         )
         .unwrap(),
     })

@@ -265,7 +265,7 @@ pub(crate) mod tests {
             id: ((ns as u128) << 16) | i as u128,
             kind: "http".into(),
             route_id: Some(format!("r{}", i % 3)),
-            consumer: (i % 2 == 0).then(|| "alice".into()),
+            consumer: i.is_multiple_of(2).then(|| "alice".into()),
             method: Some("GET".into()),
             host: Some("api.test".into()),
             uri: Some(format!("/items/{i}?q=Find-Me-{i}")),

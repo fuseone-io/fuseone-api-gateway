@@ -556,6 +556,65 @@ taken over by a conditional update once expired): no database, no coordinator. F
 `fuseone_gw_logstore_compactions_total`, `fuseone_gw_logstore_compacted_files_total`,
 `fuseone_gw_logstore_deleted_files_total`.
 
+## Web application firewall (experimental)
+
+`--waf-rules <file>` turns on a web application firewall: SecLang rules, such
+as the [OWASP Core Rule Set](https://coreruleset.org/), run by the Rust Coraza
+engine ([coraza-rs](https://github.com/networking-incubator/coraza-rs)) on
+every request. It is a first cut: one rule file for the whole gateway, no
+per-route exceptions or console screen yet.
+
+```sh
+# crs.conf
+Include /etc/fuseone/waf/coraza.conf-recommended
+SecRuleEngine On
+Include /etc/fuseone/waf/crs/crs-setup.conf
+Include /etc/fuseone/waf/crs/rules/*.conf
+
+fuseone-gw --config config.json --waf-rules crs.conf --waf-mode block
+```
+
+| Setting | Default | Flag |
+|---|---|---|
+| Rule file; off when not given | — | `--waf-rules` (`FUSEONE_GW_WAF_RULES`) |
+| `detect` logs the rules a request matched and lets it through; `block` answers with the interrupting rule's status (403 when it sets none) | `detect` | `--waf-mode` |
+| Most bytes of a request body the WAF reads (the rules' `SecRequestBodyLimit` applies too) | 1 MiB | `--waf-body-limit` |
+| Coraza's error log, one line per logged match after each request's `X-CRS-Test` marker, for the CRS test runner | — | `--waf-error-log` |
+
+Order: the request line and headers are inspected first, as the client sent
+them, before routing and before any plugin; the body after the route is
+found, read once for the WAF and the plugins. The response headers and body
+are inspected too, for detection only: they are on their way to the client
+when their rules run. `fuseone_gw_waf_requests_total{verdict}` counts `pass`,
+`detected` and `blocked`; each match is logged at `warn` with its rule ids.
+
+Measured (CRS v4.31.0, go-ftw, the [coraza-rs](https://github.com/networking-incubator/coraza-rs)
+test configuration): 5269 of 5328 tests pass; Coraza's own server, the
+reference, passes 5312. The differences:
+
+- 29 tests send `"`, `<` or `>` unescaped in the URI and 2 send `HTTP/1.2`:
+  the gateway's HTTP parser answers 400 before any filter, so the request is
+  refused, not logged as an attack.
+- 13 response tests read a `text/html` body that the test configuration does
+  not inspect (Coraza's harness labels every response `text/plain`); with
+  `text/html` inspected all 111 response tests pass.
+- Header names reach the rules lowercased (1 test matches on `Referer`), an
+  absolute URI gains a trailing `/` (1), and `CONNECT` is not proxied (1).
+- 4 tests the reference fails pass here.
+
+Cost, on the bench (2 threads, one physical core; CRS at paranoia level 1, in
+`block` mode, clean traffic): the WAF adds 0.34 ms to a GET, 0.44 ms to a GET
+with a query, 1.4 ms to a 1 KiB form POST and 2.7 ms to a 1.3 KiB JSON POST
+(p50, one request at a time). At 64 connections throughput falls from 32k to
+3.1k requests/s for a GET, and from 27k to 450 for the JSON POST. That is the
+engine's CRS cost (coraza-rs records 0.86 ms for CRS phases 1 and 2 with ten
+arguments), not the gateway's: size WAF-enabled gateways for it.
+
+Known limits: a chunked request body over 64 KiB that the WAF reads cannot be
+sent on (413, as with plugins that read the body); a body declared over
+`--waf-body-limit` is not inspected; compressed responses are inspected
+compressed.
+
 ## Plugins
 
 | Plugin | Status | Notes |

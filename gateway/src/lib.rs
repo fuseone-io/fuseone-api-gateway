@@ -29,3 +29,4 @@ pub mod stream;
 pub mod tls;
 pub mod uri;
 pub mod vars;
+pub mod waf;
