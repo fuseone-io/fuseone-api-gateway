@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! {prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/
-//!     {instance}-{segment}-{offset}.parquet   a log store writer's flush
+//!     {instance}-{first}-{end}.parquet        a log store writer's flush
 //!     c-{id}.parquet                          a compactor's output
 //!     _compacted.json                         what the compactor replaced
 //!     _lease.json                             the compactor working on it
