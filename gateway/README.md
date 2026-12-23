@@ -343,7 +343,11 @@ Stream routes (APISIX's `stream_routes`) proxy TCP connections and UDP datagrams
 databases, message brokers, SMTP, DNS, syslog, anything that is not HTTP. A connection goes to the first route, in
 configuration order, whose `server_port` (the gateway port it arrived on), `server_addr`
 (the gateway address, IP or CIDR) and `remote_addr` (the client's) it meets, as APISIX's
-router. The route's upstream comes from `upstream`, `upstream_id` or its service; its
+router. Configuration order is the routes' id order when the configuration comes from the
+Admin API or the control plane, and the file's order with `--config`. APISIX goes by the
+order it loaded the routes in: id order when it starts, with routes created later added at
+the end, so two routes that take the same connection can be chosen differently until
+APISIX restarts. The route's upstream comes from `upstream`, `upstream_id` or its service; its
 plugins, merged over the service's, run once when the connection is accepted. Then the
 gateway connects to a node, trying the next one when connecting fails (`retries`,
 `retry_timeout`, `timeout.connect`, 60 s by default), and copies bytes both ways until a
