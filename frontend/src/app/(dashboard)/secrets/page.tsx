@@ -68,7 +68,7 @@ import {
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
-import { api } from "@/lib/api-client"
+import { api, isConflict } from "@/lib/api-client"
 import type { Secret, GatewaySecretManager } from "@/types/api"
 import { useSecretManagerStore } from "@/stores/secret-manager-store"
 import {
@@ -631,6 +631,7 @@ function ManagerFormDialog({
   const t = useTranslations("secrets")
   const tc = useTranslations("common")
   const saveManager = useSecretManagerStore((s) => s.saveManager)
+  const createManager = useSecretManagerStore((s) => s.createManager)
   const managers = useSecretManagerStore((s) => s.managers)
   const [form, setForm] = useState<ManagerForm>(() =>
     manager ? formFromManager(manager) : emptyManagerForm(),
@@ -645,18 +646,20 @@ function ManagerFormDialog({
       setInvalid(r.field)
       return
     }
-    // adding never replaces a manager: saving is a PUT of <type>/<name>
+    // adding never replaces a manager: the server refuses it too (409)
     if (!isEdit && managers.some((m) => m.id === `${r.type}/${r.name}`)) {
       setInvalid("nameInUse")
       return
     }
     setSaving(true)
     try {
-      await saveManager(r.type, r.name, r.body)
+      if (isEdit) await saveManager(r.type, r.name, r.body)
+      else await createManager(r.type, r.name, r.body)
       toast.success(t("managerSaved"))
       onClose()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("saveFailed"))
+      if (!isEdit && isConflict(err)) setInvalid("nameInUse")
+      else toast.error(err instanceof Error ? err.message : t("saveFailed"))
     } finally {
       setSaving(false)
     }
@@ -754,6 +757,24 @@ function ManagerFormDialog({
 
           {form.type === "gcp" && (
             <div className="space-y-2">
+              <Label>{t("field.gcpSource")}</Label>
+              <Select
+                value={form.gcpSource}
+                onValueChange={(v) => (v === "account" || v === "file") && setForm({ ...form, gcpSource: v })}
+              >
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="account">{t("gcpSourceAccount")}</SelectItem>
+                  <SelectItem value="file">{t("gcpSourceFile")}</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
+          {form.type === "gcp" && form.gcpSource === "account" && (
+            <div className="space-y-2">
               <Label>{t("field.serviceAccount")}</Label>
               <Textarea
                 value={form.serviceAccount}
@@ -764,6 +785,22 @@ function ManagerFormDialog({
               />
               <p className="text-xs text-muted-foreground">{t("serviceAccountHint")}</p>
               {error("serviceAccount")}
+            </div>
+          )}
+
+          {form.type === "gcp" && form.gcpSource === "file" && (
+            <div className="space-y-2">
+              <Label>{t("field.authFile")}</Label>
+              <Input
+                value={form.authFile}
+                onChange={(e) => setForm({ ...form, authFile: e.target.value })}
+                placeholder="/etc/fuseone/gcp-sa.json"
+                className="font-mono text-xs"
+              />
+              <p className="text-xs text-muted-foreground">
+                {form.editing?.authConfig ? t("authFileReplacesHint") : t("authFileHint")}
+              </p>
+              {error("authFile")}
             </div>
           )}
         </div>

@@ -1679,6 +1679,10 @@
     "managerExists": "A manager of this type with this name exists",
     "invalidField": "Missing or invalid value",
     "serviceAccountHint": "Paste the service account key file (JSON). Only its email, project and private key are stored.",
+    "gcpSourceAccount": "Service account key (stored here)",
+    "gcpSourceFile": "Key file on the gateway",
+    "authFileHint": "Path of the service account key file (JSON) on each data plane. The gateway reads it when it resolves a secret.",
+    "authFileReplacesHint": "Path of the service account key file (JSON) on each data plane. Saving removes the stored key.",
     "field": {
       "uri": "Vault URI",
       "prefix": "Secret path prefix",
@@ -1689,7 +1693,9 @@
       "secret_access_key": "Secret access key",
       "session_token": "Session token",
       "endpoint_url": "Endpoint URL",
-      "serviceAccount": "Service account (JSON)"
+      "serviceAccount": "Service account (JSON)",
+      "gcpSource": "Credentials",
+      "authFile": "Key file path"
     }
   },
   "audit": {

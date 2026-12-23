@@ -38,6 +38,23 @@ function clearTokens() {
 }
 
 
+/** A failed answer of the API, with its HTTP status and error code. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+  ) {
+    super(message)
+    this.name = "ApiError"
+  }
+}
+
+/** Whether the API refused because the resource exists (409). */
+export function isConflict(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 409
+}
+
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const token = getToken()
   const headers: HeadersInit = {
@@ -88,7 +105,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
   if (!res.ok) {
     const msg = data?.error?.message || `Request failed (${res.status})`
-    throw new Error(msg)
+    throw new ApiError(msg, res.status, data?.error?.code)
   }
 
   return data
@@ -459,6 +476,13 @@ export const api = {
     request<{ data: import("@/types/api").GatewaySecretManager }>(
       `/api/secret-managers/${encodeURIComponent(type)}/${encodeURIComponent(name)}`,
       { method: "PUT", body: JSON.stringify(body) },
+    ).then((r) => r.data),
+
+  /** Adds `<type>/<name>`; refused (409) if it exists. */
+  createSecretManager: (type: string, name: string, body: import("@/types/api").SaveSecretManagerRequest) =>
+    request<{ data: import("@/types/api").GatewaySecretManager }>(
+      `/api/secret-managers/${encodeURIComponent(type)}/${encodeURIComponent(name)}`,
+      { method: "POST", body: JSON.stringify(body) },
     ).then((r) => r.data),
 
   deleteSecretManager: (type: string, name: string) =>

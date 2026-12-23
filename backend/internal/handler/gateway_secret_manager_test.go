@@ -69,6 +69,7 @@ func secretManagerRouter(t *testing.T) (*gin.Engine, *fakeSecretsAdmin, *fakeAud
 	r := gin.New()
 	g := r.Group("/secret-managers")
 	g.GET("", h.List)
+	g.POST("/:type/:name", h.Create)
 	g.PUT("/:type/:name", h.Save)
 	g.DELETE("/:type/:name", h.Delete)
 	return r, admin, audit
@@ -230,5 +231,84 @@ func TestAGCPManagerWithAnAuthFileCanBeEdited(t *testing.T) {
 	}
 	if w := call(r, "PUT", "/secret-managers/gcp/new", `{"config":{"auth_file":"/etc/gcp/other.json"}}`); w.Code != http.StatusOK {
 		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+}
+
+// A GCP manager moves between carrying its service account (auth_config) and
+// reading it from a file on the gateway (auth_file): never both, since the
+// gateway would use auth_config and ignore the file.
+func TestAGCPManagerSwitchesBetweenAuthConfigAndAuthFile(t *testing.T) {
+	r, admin, _ := secretManagerRouter(t)
+	sa := `{"client_email":"sa@p.iam.gserviceaccount.com","private_key":"-----BEGIN PRIVATE KEY-----\nX","project_id":"p"}`
+	if w := call(r, "PUT", "/secret-managers/gcp/prod", `{"config":{"auth_config":`+sa+`}}`); w.Code != http.StatusOK {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+
+	// both at once is refused, also with the stored key carried over
+	for _, body := range []string{
+		`{"config":{"auth_config":` + sa + `,"auth_file":"/etc/gcp/sa.json"}}`,
+		`{"config":{"auth_config":{"client_email":"sa@p.iam.gserviceaccount.com","project_id":"p"},"auth_file":"/etc/gcp/sa.json"}}`,
+	} {
+		if w := call(r, "PUT", "/secret-managers/gcp/prod", body); w.Code != http.StatusBadRequest {
+			t.Fatalf("both: %d %s", w.Code, w.Body)
+		}
+	}
+	if _, has := admin.objs["gcp/prod"]["auth_file"]; has {
+		t.Fatalf("a refused edit changed the manager: %v", admin.objs["gcp/prod"])
+	}
+
+	// to the file: the stored key goes away
+	if w := call(r, "PUT", "/secret-managers/gcp/prod", `{"config":{"auth_file":"/etc/gcp/sa.json"}}`); w.Code != http.StatusOK {
+		t.Fatalf("to file: %d %s", w.Code, w.Body)
+	}
+	got := admin.objs["gcp/prod"]
+	if _, has := got["auth_config"]; has || got["auth_file"] != "/etc/gcp/sa.json" {
+		t.Fatalf("to file stored %v", got)
+	}
+
+	// back to a service account: it must bring its key, there is none to keep
+	if w := call(r, "PUT", "/secret-managers/gcp/prod",
+		`{"config":{"auth_config":{"client_email":"sa@p.iam.gserviceaccount.com","project_id":"p"}}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("no key: %d %s", w.Code, w.Body)
+	}
+	if w := call(r, "PUT", "/secret-managers/gcp/prod", `{"config":{"auth_config":`+sa+`}}`); w.Code != http.StatusOK {
+		t.Fatalf("to account: %d %s", w.Code, w.Body)
+	}
+	got = admin.objs["gcp/prod"]
+	if _, has := got["auth_file"]; has || got["auth_config"] == nil {
+		t.Fatalf("to account stored %v", got)
+	}
+}
+
+// Adding a manager (POST) never replaces one: the name is checked on the
+// server, not only against the list the browser has.
+func TestCreatingASecretManagerNeverReplacesOne(t *testing.T) {
+	r, admin, audit := secretManagerRouter(t)
+	vault := `{"config":{"uri":"https://vault.example.com","prefix":"kv","token":"first"}}`
+	w := call(r, "POST", "/secret-managers/vault/prod", vault)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if strings.Contains(w.Body.String(), "first") {
+		t.Fatalf("the token went back to the browser: %s", w.Body)
+	}
+	w = call(r, "POST", "/secret-managers/vault/prod", strings.Replace(vault, "first", "second", 1))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("second create: %d %s", w.Code, w.Body)
+	}
+	if admin.objs["vault/prod"]["token"] != "first" {
+		t.Fatalf("the manager was replaced: %v", admin.objs["vault/prod"])
+	}
+	// the same name with another type is another manager
+	if w := call(r, "POST", "/secret-managers/aws/prod",
+		`{"config":{"region":"us-east-1","access_key_id":"A","secret_access_key":"s"}}`); w.Code != http.StatusCreated {
+		t.Fatalf("aws create: %d %s", w.Code, w.Body)
+	}
+	// a create is validated like an edit, and keeps nothing from elsewhere
+	if w := call(r, "POST", "/secret-managers/vault/other", `{"config":{"uri":"https://v","prefix":"kv"}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("create without token: %d %s", w.Code, w.Body)
+	}
+	if got := strings.Join(audit.actions, ","); got != "CREATE,CREATE" {
+		t.Fatalf("audit %s", got)
 	}
 }
