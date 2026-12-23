@@ -3784,3 +3784,48 @@ fn logs_serve_answers_queries_from_the_bucket() {
     assert_eq!(body["records"][0]["uri"], "/get?n=2");
     assert_eq!(get("status=nope").status(), 400);
 }
+
+/// An upstream that takes the request and never answers.
+fn start_silent_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut s = stream;
+                let mut buf = [0u8; 4096];
+                while matches!(s.read(&mut buf), Ok(n) if n > 0) {}
+            });
+        }
+    });
+    port
+}
+
+// With no `timeout` on the upstream, a silent one is given up on like
+// nginx does (60 s by default, --upstream-timeout-secs), not waited for.
+#[test]
+fn a_silent_upstream_is_given_up_on_by_default() {
+    let silent = start_silent_upstream();
+    let gw = start_gateway_with(base_config(silent), &["--upstream-timeout-secs", "1"]);
+    let started = Instant::now();
+    let res = client().get(format!("{}/get", gw.base)).send().unwrap();
+    assert_eq!(res.status(), 504);
+    let took = started.elapsed();
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_secs(4),
+        "{took:?}"
+    );
+
+    // the upstream's own timeout wins
+    let mut config = base_config(silent);
+    config["routes"][0]["upstream"]["timeout"] = json!({"connect": 1, "send": 1, "read": 2});
+    let gw = start_gateway_with(config, &["--upstream-timeout-secs", "1"]);
+    let started = Instant::now();
+    let res = client().get(format!("{}/get", gw.base)).send().unwrap();
+    assert_eq!(res.status(), 504);
+    assert!(
+        started.elapsed() >= Duration::from_millis(1900),
+        "{:?}",
+        started.elapsed()
+    );
+}
