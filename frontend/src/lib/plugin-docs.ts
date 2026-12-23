@@ -2970,7 +2970,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
       "Pair with ai-rate-limiting to prevent token budget overruns",
     ],
     cautions: [
-      "API keys are stored in APISIX configuration — use the Secrets manager for production deployments",
+      "API keys are stored in the gateway configuration — use a secret manager for production deployments",
       "Streaming responses (SSE) may not work with all observability plugins that buffer the full response",
       "Some providers (Vertex AI, Bedrock) require additional authentication configuration beyond simple API keys",
       "Token counts in response headers are estimates and may differ slightly from provider billing",
@@ -3173,7 +3173,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
     cautions: [
       "Token counting relies on response headers from the LLM provider — if the upstream doesn't report tokens, limiting won't work",
       "Rate limits are approximate — streaming responses may report final token counts after the response is already sent",
-      "Very short time windows (< 1 minute) may not be accurate due to counter synchronization across APISIX workers",
+      "Very short time windows (< 1 minute) may not be accurate due to counter synchronization across gateway workers",
       "The rejected response code and message should be informative so clients can implement retry-after logic",
     ],
     examples: [
@@ -3802,7 +3802,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "serverless-pre-function": {
     overview:
-      "Executes custom Lua code before the request is processed by other plugins in the pipeline. This gives you full programmatic control over request preprocessing — you can inspect and modify headers, rewrite URIs, implement custom authentication logic, make dynamic routing decisions, or inject metadata. The Lua functions run in the APISIX sandbox with access to the Nginx and APISIX APIs, making this one of the most powerful extensibility points available.",
+      "Executes custom Lua code before the request is processed by other plugins in the pipeline. This gives you full programmatic control over request preprocessing — you can inspect and modify headers, rewrite URIs, implement custom authentication logic, make dynamic routing decisions, or inject metadata. The Lua functions run in the gateway's Lua sandbox, with access to the Nginx and gateway Lua APIs, making this one of the most powerful extensibility points available.",
     useCases: [
       "Implement custom authentication schemes that are not covered by built-in auth plugins",
       "Dynamically rewrite request URIs or headers based on business logic before routing",
@@ -3848,7 +3848,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "serverless-post-function": {
     overview:
-      "Executes custom Lua code after the request has been processed by other plugins and/or the upstream response has been received. This plugin is the counterpart to serverless-pre-function and is ideal for response modification, custom logging, cleanup tasks, or injecting response headers. Like its counterpart, the Lua functions run in the APISIX sandbox with full access to the Nginx and APISIX APIs.",
+      "Executes custom Lua code after the request has been processed by other plugins and/or the upstream response has been received. This plugin is the counterpart to serverless-pre-function and is ideal for response modification, custom logging, cleanup tasks, or injecting response headers. Like its counterpart, the Lua functions run in the gateway's Lua sandbox, with full access to the Nginx and gateway Lua APIs.",
     useCases: [
       "Add custom response headers (e.g., cache status, processing time, server version) after upstream processing",
       "Implement custom access logging with business-specific fields that the built-in logging plugins don't support",

@@ -229,7 +229,7 @@ evtSource.onmessage = (e) => {
 | Protocolos | REST Produce, REST Consume, Webhook |
 | Auto Offset | earliest (para reconciliação completa) |
 
-**Plugins APISIX (segurança reforçada):**
+**Plugins do API Gateway (segurança reforçada):**
 
 \`\`\`json
 {
@@ -569,7 +569,7 @@ for msg in resp.json()["data"]:
     send_to_operator(report["operator_code"], fhir_bundle)
 \`\`\`
 
-**Plugins APISIX (compliance laboratorial):**
+**Plugins do API Gateway (compliance laboratorial):**
 
 \`\`\`json
 {
