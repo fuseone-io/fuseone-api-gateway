@@ -61,6 +61,11 @@ backend:
     debugEnabled: "false"
     debugRetentionHours: "48"
     debugMaxRows: "50000"
+    # Prometheus endpoints the analytics read, comma separated: fuseone-gw's
+    # (http://<gw>:9091/metrics) and/or APISIX's
+    # (http://<apisix>:9091/apisix/prometheus/metrics). Empty: the backend's
+    # default, APISIX on localhost.
+    metricsScrapeURL: ""
     # Override when apisix.enabled=false (console-only mode)
     apisixAdminURL: ""
     apisixControlURL: ""

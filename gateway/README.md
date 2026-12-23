@@ -788,8 +788,9 @@ error pages (502, 504) and run the response phases, as in APISIX.
   `logging` is accepted but its summaries do not reach the loggers yet.
   Anthropic `POST .../v1/messages/count_tokens` goes to the provider's token-counting
   endpoint (400 on providers without one); APISIX takes it for a messages request. Token metrics are
-  the gateway's own (`fuseone_gw_llm_prompt_tokens_total`,
-  `fuseone_gw_llm_completion_tokens_total`, `fuseone_gw_llm_latency_seconds`).
+  the gateway's own (`fuseone_gw_llm_prompt_tokens_total` and
+  `fuseone_gw_llm_completion_tokens_total` by `route`, `node` (the instance), `provider` and
+  `model`; `fuseone_gw_llm_latency_seconds`).
 - Health checks: checkers start with the configuration (APISIX: at the first request,
   one per nginx worker); one checker per upstream instead of one per worker. A node named
   by a domain is resolved at each probe (APISIX expands it into one node per address).

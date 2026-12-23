@@ -76,14 +76,14 @@ pub fn metrics() -> &'static Metrics {
         .unwrap(),
         llm_prompt_tokens: register_int_counter_vec!(
             "fuseone_gw_llm_prompt_tokens_total",
-            "Prompt tokens used through the AI plugins, by route, instance and model",
-            &["route", "node", "model"]
+            "Prompt tokens used through the AI plugins, by route, instance, provider and model",
+            &["route", "node", "provider", "model"]
         )
         .unwrap(),
         llm_completion_tokens: register_int_counter_vec!(
             "fuseone_gw_llm_completion_tokens_total",
-            "Completion tokens used through the AI plugins, by route, instance and model",
-            &["route", "node", "model"]
+            "Completion tokens used through the AI plugins, by route, instance, provider and model",
+            &["route", "node", "provider", "model"]
         )
         .unwrap(),
         llm_latency: register_histogram_vec!(

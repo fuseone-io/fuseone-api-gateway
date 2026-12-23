@@ -4,12 +4,16 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/fuseone/api-gateway/internal/model"
+	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
 )
 
@@ -475,7 +479,7 @@ apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",s
 // fuseone-gw exports its own families, labelled by route ID and in seconds.
 func TestProcessMetrics_FuseoneGw(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.nameMap = map[string]string{"Orders API - List orders": "00000000000000000020"}
+	resolver.setRoutes(map[string]string{"Orders API - List orders": "00000000000000000020"})
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
 		prevCounters:  make(map[string]float64),
@@ -524,5 +528,126 @@ fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
 	}
 	if r.LatencyP50 <= 0 || r.LatencyP50 > 5 || r.LatencyP99 <= 5 || r.LatencyP99 > 10 {
 		t.Errorf("percentiles in ms: p50 %v p99 %v", r.LatencyP50, r.LatencyP99)
+	}
+}
+
+// gwScraper is a scraper fed fuseone-gw's exposition for route "r", with
+// buckets at 2.5 s and 5 s.
+func gwScraper(t *testing.T) (*MetricsScraper, func(le2500, le5000, inf int, sum float64)) {
+	t.Helper()
+	s := &MetricsScraper{
+		accumulators:  make(map[string]*routeAccumulator),
+		prevCounters:  make(map[string]float64),
+		firstScrape:   true,
+		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
+	}
+	return s, func(le2500, le5000, inf int, sum float64) {
+		families, err := parseFamilies(strings.NewReader(fmt.Sprintf(`# TYPE fuseone_gw_requests_total counter
+fuseone_gw_requests_total{route="r",status="200"} %d
+# TYPE fuseone_gw_request_duration_seconds histogram
+fuseone_gw_request_duration_seconds_bucket{route="r",le="2.5"} %d
+fuseone_gw_request_duration_seconds_bucket{route="r",le="5"} %d
+fuseone_gw_request_duration_seconds_bucket{route="r",le="+Inf"} %d
+fuseone_gw_request_duration_seconds_sum{route="r"} %g
+fuseone_gw_request_duration_seconds_count{route="r"} %d
+`, inf, le2500, le5000, inf, sum, inf)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processMetrics(families)
+	}
+}
+
+// A bucket that did not grow still bounds the ones above it: ten answers
+// between 2.5 s and 5 s put the median at 3.75 s, not 2.5 s.
+func TestGwHistogram_BucketsThatDidNotGrowStillCount(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(1, 1, 1, 1)
+	scrape(1, 11, 11, 41)
+	r := s.buildRows()[0]
+	if math.Abs(r.LatencyP50-3750) > 1e-6 {
+		t.Errorf("p50: want 3750 ms, got %v", r.LatencyP50)
+	}
+}
+
+// Answers past the last bucket show its bound, not zero.
+func TestGwHistogram_PastTheLastBucketShowsItsBound(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(1, 1, 1, 1)
+	scrape(1, 1, 11, 61)
+	r := s.buildRows()[0]
+	if r.LatencyP50 != 5000 || r.LatencyP99 != 5000 {
+		t.Errorf("p50 %v p99 %v, want the last bound, 5000 ms", r.LatencyP50, r.LatencyP99)
+	}
+}
+
+// A restarted gateway resets the whole histogram: sum and count are taken
+// from the new process together.
+func TestGwHistogram_ResetTakesSumAndCountTogether(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(10, 10, 10, 1)
+	scrape(2, 2, 2, 2)
+	r := s.buildRows()[0]
+	if r.LatencyCount != 2 || math.Abs(r.LatencySum-2000) > 1e-6 {
+		t.Errorf("after a reset: sum %v count %d, want 2000 ms over 2", r.LatencySum, r.LatencyCount)
+	}
+}
+
+// Series a scrape no longer shows are forgotten: when they come back (a
+// restart), all they count is new.
+func TestScraper_ForgetsSeriesThatAreGone(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(10, 10, 10, 1)
+	s.processMetrics(map[string]*dto.MetricFamily{})
+	if len(s.prevCounters) != 0 {
+		t.Errorf("after an empty scrape: %d series kept", len(s.prevCounters))
+	}
+	scrape(12, 12, 12, 1.2)
+	if r := s.buildRows()[0]; r.RequestsTotal != 12 {
+		t.Errorf("requests: want 12, got %d", r.RequestsTotal)
+	}
+}
+
+// Names are found by ID through an index, not by scanning the routes.
+func TestRouteNameResolver_ReverseLookup(t *testing.T) {
+	r := NewRouteNameResolver(nil, zap.NewNop())
+	r.setRoutes(map[string]string{"Orders": "1", "Payments": "2"})
+	if got := r.ReverseLookup("2"); got != "Payments" {
+		t.Errorf("2: got %q", got)
+	}
+	if got := r.ReverseLookup("9"); got != "9" {
+		t.Errorf("unknown id: got %q, want it back", got)
+	}
+	if got := r.Resolve("Orders"); got != "1" {
+		t.Errorf("Orders: got %q", got)
+	}
+}
+
+// METRICS_SCRAPE_URL may list several sources (APISIX and fuseone-gw side
+// by side): one scrape reads them all, or none if one fails, so that the
+// series of the one that failed are not counted again when it is back.
+func TestScrapeAll_ReadsEverySourceOrNone(t *testing.T) {
+	serve := func(status int, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+	apisix := serve(200, "# TYPE apisix_http_status counter\napisix_http_status{route=\"a\",code=\"200\"} 1\n")
+	defer apisix.Close()
+	gw := serve(200, "# TYPE fuseone_gw_requests_total counter\nfuseone_gw_requests_total{route=\"r\",status=\"200\"} 2\n")
+	defer gw.Close()
+	down := serve(503, "")
+	defer down.Close()
+
+	families, err := scrapeAll(context.Background(), http.DefaultClient, apisix.URL+", "+gw.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if families["apisix_http_status"] == nil || families["fuseone_gw_requests_total"] == nil {
+		t.Errorf("families: %v", families)
+	}
+	if _, err := scrapeAll(context.Background(), http.DefaultClient, apisix.URL+","+down.URL); err == nil {
+		t.Error("a source down: want an error")
 	}
 }

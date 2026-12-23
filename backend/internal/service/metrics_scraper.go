@@ -48,6 +48,7 @@ type RouteNameResolver struct {
 
 	mu      sync.RWMutex
 	nameMap map[string]string // route name → route ID
+	idMap   map[string]string // route ID → route name
 }
 
 func NewRouteNameResolver(apisix *APISIXClient, logger *zap.Logger) *RouteNameResolver {
@@ -55,6 +56,7 @@ func NewRouteNameResolver(apisix *APISIXClient, logger *zap.Logger) *RouteNameRe
 		apisix:  apisix,
 		logger:  logger,
 		nameMap: make(map[string]string),
+		idMap:   make(map[string]string),
 	}
 }
 
@@ -83,11 +85,20 @@ func (r *RouteNameResolver) Refresh(ctx context.Context) {
 		}
 	}
 
-	r.mu.Lock()
-	r.nameMap = newMap
-	r.mu.Unlock()
+	r.setRoutes(newMap)
 
 	r.logger.Debug("route name map refreshed", zap.Int("routes", len(newMap)))
+}
+
+// setRoutes publishes the name → ID map and its reverse together.
+func (r *RouteNameResolver) setRoutes(nameToID map[string]string) {
+	ids := make(map[string]string, len(nameToID))
+	for name, id := range nameToID {
+		ids[id] = name
+	}
+	r.mu.Lock()
+	r.nameMap, r.idMap = nameToID, ids
+	r.mu.Unlock()
 }
 
 // Resolve returns the APISIX route object ID for a given route name.
@@ -107,10 +118,8 @@ func (r *RouteNameResolver) Resolve(name string) string {
 func (r *RouteNameResolver) ReverseLookup(id string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	for name, routeID := range r.nameMap {
-		if routeID == id {
-			return name
-		}
+	if name, ok := r.idMap[id]; ok {
+		return name
 	}
 	return id
 }
@@ -180,25 +189,56 @@ func (s *MetricsScraper) Start(ctx context.Context) {
 	}
 }
 
-func (s *MetricsScraper) scrapeOnce(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.ScrapeURL, nil)
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
+// scrapeAll reads every source of a comma-separated list of Prometheus
+// endpoints (APISIX's and fuseone-gw's, side by side) into one set of
+// families: all of them, or an error if one fails, so that a source that
+// failed once does not count its whole series again when it is back.
+func scrapeAll(ctx context.Context, client *http.Client, urls string) (map[string]*dto.MetricFamily, error) {
+	all := map[string]*dto.MetricFamily{}
+	for _, u := range strings.Split(urls, ",") {
+		u = strings.TrimSpace(u)
+		if u == "" {
+			continue
+		}
+		families, err := scrapeOne(ctx, client, u)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", u, err)
+		}
+		for name, f := range families {
+			if prev, ok := all[name]; ok {
+				prev.Metric = append(prev.Metric, f.Metric...)
+			} else {
+				all[name] = f
+			}
+		}
 	}
+	return all, nil
+}
 
-	resp, err := s.httpClient.Do(req)
+func scrapeOne(ctx context.Context, client *http.Client, url string) (map[string]*dto.MetricFamily, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return fmt.Errorf("fetch metrics: %w", err)
+		return nil, fmt.Errorf("create request: %w", err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("fetch metrics: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
+		return nil, fmt.Errorf("unexpected status: %d", resp.StatusCode)
 	}
-
 	families, err := parseFamilies(resp.Body)
 	if err != nil {
-		return fmt.Errorf("parse metrics: %w", err)
+		return nil, fmt.Errorf("parse metrics: %w", err)
+	}
+	return families, nil
+}
+
+func (s *MetricsScraper) scrapeOnce(ctx context.Context) error {
+	families, err := scrapeAll(ctx, s.httpClient, s.cfg.ScrapeURL)
+	if err != nil {
+		return err
 	}
 
 	s.mu.Lock()
@@ -298,56 +338,18 @@ func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
 			node := getLabelValue(m.Label, "node")
 			consumer := getLabelValue(m.Label, "consumer")
 
-			// Process buckets
-			for _, b := range m.Histogram.Bucket {
-				le := b.GetUpperBound()
-				count := float64(b.GetCumulativeCount())
-				key := fmt.Sprintf("latency_bucket|%s|%s|%s|%v", route, node, consumer, le)
-				newCounters[key] = count
-
-				if s.firstScrape {
-					continue
-				}
-
-				delta := s.computeDelta(key, count)
-				if delta <= 0 {
-					continue
-				}
-
-				acc := s.getOrCreateAccumulator(route, consumer)
-				if acc.latencyBuckets == nil {
-					acc.latencyBuckets = make(map[float64]int)
-				}
-				acc.latencyBuckets[le] += int(delta)
-			}
-
-			// Process sum and count
-			sumVal := m.Histogram.GetSampleSum()
-			countVal := float64(m.Histogram.GetSampleCount())
-
-			sumKey := fmt.Sprintf("latency_sum|%s|%s|%s", route, node, consumer)
-			countKey := fmt.Sprintf("latency_count|%s|%s|%s", route, node, consumer)
-			newCounters[sumKey] = sumVal
-			newCounters[countKey] = countVal
-
-			if !s.firstScrape {
-				sumDelta := s.computeDelta(sumKey, sumVal)
-				countDelta := s.computeDelta(countKey, countVal)
-				if sumDelta > 0 && countDelta > 0 {
-					acc := s.getOrCreateAccumulator(route, consumer)
-					acc.latencySum += sumDelta
-					acc.latencyCount += int(countDelta)
-				}
-			}
+			key := fmt.Sprintf("latency|%s|%s|%s", route, node, consumer)
+			s.histogramDelta(key, m.Histogram, 1, newCounters, func() *routeAccumulator {
+				return s.getOrCreateAccumulator(route, consumer)
+			})
 		}
 	}
 
 	s.processGwMetrics(families, newCounters)
 
-	// Update prevCounters with new values
-	for k, v := range newCounters {
-		s.prevCounters[k] = v
-	}
+	// What this scrape showed is the base for the next: series no longer
+	// shown are forgotten, and count from zero if they come back.
+	s.prevCounters = newCounters
 
 	if s.firstScrape {
 		s.firstScrape = false
@@ -385,32 +387,57 @@ func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily,
 			if route == "" || m.Histogram == nil {
 				continue
 			}
-			for _, b := range m.Histogram.Bucket {
-				le := b.GetUpperBound() * 1000
-				count := float64(b.GetCumulativeCount())
-				key := fmt.Sprintf("gw_latency_bucket|%s|%v", route, le)
-				newCounters[key] = count
-				if s.firstScrape {
-					continue
-				}
-				if delta := s.computeDelta(key, count); delta > 0 {
-					s.getOrCreateGwAccumulator(route).latencyBuckets[le] += int(delta)
-				}
-			}
-			sumKey, countKey := "gw_latency_sum|"+route, "gw_latency_count|"+route
-			sumVal, countVal := m.Histogram.GetSampleSum()*1000, float64(m.Histogram.GetSampleCount())
-			newCounters[sumKey], newCounters[countKey] = sumVal, countVal
-			if s.firstScrape {
-				continue
-			}
-			sumDelta, countDelta := s.computeDelta(sumKey, sumVal), s.computeDelta(countKey, countVal)
-			if sumDelta > 0 && countDelta > 0 {
-				acc := s.getOrCreateGwAccumulator(route)
-				acc.latencySum += sumDelta
-				acc.latencyCount += int(countDelta)
-			}
+			// seconds, made milliseconds as APISIX reports them
+			s.histogramDelta("gw_latency|"+route, m.Histogram, 1000, newCounters, func() *routeAccumulator {
+				return s.getOrCreateGwAccumulator(route)
+			})
 		}
 	}
+}
+
+// histogramDelta adds what a histogram grew by since the last scrape to the
+// accumulator acc gives, its bounds scaled by unit. The histogram is one
+// counter: when its count went down (the exporter restarted), its buckets,
+// sum and count are all taken from the new process. Every bucket is kept,
+// those that did not grow too, so that they still bound the ones above.
+func (s *MetricsScraper) histogramDelta(key string, h *dto.Histogram, unit float64,
+	newCounters map[string]float64, acc func() *routeAccumulator) {
+	count := float64(h.GetSampleCount())
+	sum := h.GetSampleSum() * unit
+	countKey, sumKey := key+"|count", key+"|sum"
+	newCounters[countKey], newCounters[sumKey] = count, sum
+	bucketKey := func(le float64) string { return fmt.Sprintf("%s|le|%v", key, le) }
+	for _, b := range h.Bucket {
+		newCounters[bucketKey(b.GetUpperBound()*unit)] = float64(b.GetCumulativeCount())
+	}
+	if s.firstScrape {
+		return
+	}
+	prevCount, seen := s.prevCounters[countKey]
+	reset := !seen || count < prevCount
+	delta := func(k string, v float64) float64 {
+		if reset {
+			return v
+		}
+		return math.Max(0, v-s.prevCounters[k])
+	}
+	countDelta := delta(countKey, count)
+	if countDelta == 0 {
+		return
+	}
+	a := acc()
+	if a.latencyBuckets == nil {
+		a.latencyBuckets = make(map[float64]int)
+	}
+	for _, b := range h.Bucket {
+		le := b.GetUpperBound() * unit
+		a.latencyBuckets[le] += int(delta(bucketKey(le), float64(b.GetCumulativeCount())))
+	}
+	if _, ok := a.latencyBuckets[math.Inf(1)]; !ok {
+		a.latencyBuckets[math.Inf(1)] += int(countDelta)
+	}
+	a.latencySum += delta(sumKey, sum)
+	a.latencyCount += int(countDelta)
 }
 
 // getOrCreateGwAccumulator keys fuseone-gw's routes by ID: its labels carry
