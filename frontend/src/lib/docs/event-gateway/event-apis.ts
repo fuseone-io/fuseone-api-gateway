@@ -97,13 +97,13 @@ curl -N -H "Authorization: Bearer <token>" \\
 
 1. Acesse a página de detalhes da Event API
 2. Clique em **Publicar**
-3. O sistema cria automaticamente rotas no APISIX para cada protocolo habilitado
+3. O sistema cria automaticamente rotas no API Gateway para cada protocolo habilitado
 
 **O que acontece no deploy:**
 
-Para cada protocolo habilitado, uma rota APISIX é criada:
+Para cada protocolo habilitado, uma rota é criada no API Gateway:
 
-| Protocolo | Rota APISIX |
+| Protocolo | Rota no API Gateway |
 |-----------|-------------|
 | REST Produce | \`POST /events/{slug}/produce → event-gateway:8090/topics/{slug}/produce\` |
 | REST Consume | \`POST /events/{slug}/consume → event-gateway:8090/topics/{slug}/consume\` |
@@ -112,17 +112,17 @@ Para cada protocolo habilitado, uma rota APISIX é criada:
 
 Cada rota inclui:
 - **proxy-rewrite** — reescreve a URI pública para a URI interna do Event Gateway
-- **Plugins configurados** — auth, rate-limit, ou qualquer plugin APISIX
+- **Plugins configurados** — auth, rate-limit, ou qualquer plugin do API Gateway
 - **Labels** — \`_fuseone_event_api: <id>\` para rastreabilidade
 
-**Undeploy:** Remove todas as rotas APISIX e volta o status para "Draft".
+**Undeploy:** Remove todas as rotas da Event API no API Gateway e volta o status para "Draft".
 
-> **Nenhum plugin custom é necessário.** O APISIX funciona como proxy reverso normal — a inteligência está no deployer que cria as rotas automaticamente.`,
+> **Nenhum plugin custom é necessário.** O API Gateway funciona como proxy reverso normal — a inteligência está no deployer que cria as rotas automaticamente.`,
     },
     {
       id: "plugins-auth",
       title: "Auth e Rate Limiting",
-      body: `O campo \`apisix_plugins\` permite configurar qualquer plugin APISIX nas rotas da Event API:
+      body: `O campo \`apisix_plugins\` permite configurar qualquer plugin do API Gateway nas rotas da Event API:
 
 **Exemplo — Key Auth + Rate Limit:**
 
@@ -149,7 +149,7 @@ Cada rota inclui:
 }
 \`\`\`
 
-Esses plugins são injetados em **todas as rotas** da Event API junto com o \`proxy-rewrite\`. O APISIX aplica auth e rate-limit **antes** de encaminhar para o Event Gateway.`,
+Esses plugins são injetados em **todas as rotas** da Event API junto com o \`proxy-rewrite\`. O API Gateway aplica auth e rate-limit **antes** de encaminhar para o Event Gateway.`,
     },
   ],
 }

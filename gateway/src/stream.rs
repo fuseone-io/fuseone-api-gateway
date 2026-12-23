@@ -10,9 +10,10 @@
 //! route names it in `server_port`. Ports given with `--stream-listen` are
 //! always open, and also take the routes that name no port.
 //!
-//! A connection goes to the first route, in configuration order, whose
-//! `server_port`, `server_addr` and `remote_addr` it meets (as APISIX's
-//! `ip_port` router). The route's plugins (`ip-restriction`, `limit-conn`,
+//! A connection goes to the first route, in configuration order (id order
+//! from the Admin API or the control plane), whose `server_port`,
+//! `server_addr` and `remote_addr` it meets (as APISIX's `ip_port` router,
+//! which goes by its load order: ids at start, later routes at the end). The route's plugins (`ip-restriction`, `limit-conn`,
 //! `mqtt-proxy`, `traffic-split`) run once, when the connection is
 //! accepted; then the gateway connects to a node of the upstream (or of the
 //! one traffic-split chose), trying further nodes when connecting fails,

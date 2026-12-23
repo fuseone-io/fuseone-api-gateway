@@ -367,6 +367,17 @@ def wave1_routes():
             "plugins": {"mocking": {"response_example": "beta", "response_status": 202,
                                     "content_type": "text/plain", "with_mock_header": False}}},
         "w1-vars-stable": {"uri": "/conf/w1/vars"},
+        # ipmatch: an address or network, or a list of them
+        "w1-ipm-list": {"uri": "/conf/w1/ipm", "priority": 2,
+            "vars": [["http_x_ip", "ipmatch", ["10.0.0.0/8", "192.168.1.1", "2001:db8::/32"]]],
+            "plugins": {"mocking": {"response_example": "list", "response_status": 202,
+                                    "content_type": "text/plain", "with_mock_header": False}}},
+        "w1-ipm-not": {"uri": "/conf/w1/ipm", "priority": 1,
+            "vars": [["http_x_ip", "!", "IPMATCH", "172.16.0.0/12"], ["http_x_ip", "~~", "."]],
+            "plugins": {"mocking": {"response_example": "not", "response_status": 203,
+                                    "content_type": "text/plain", "with_mock_header": False}}},
+        "w1-ipm-any": {"uri": "/conf/w1/ipm-any", "vars": [["remote_addr", "ipmatch", ["0.0.0.0/0", "::/0"]]]},
+        "w1-ipm-stable": {"uri": "/conf/w1/ipm"},
         "w1-remote": {"uri": "/conf/w1/remote", "remote_addrs": ["10.255.255.1"]},
     }
 
@@ -2071,6 +2082,14 @@ def wave1_cases():
         ("fault vars miss", "GET", "/conf/w1/fault-vars?name=rose", {}),
         ("route vars match", "GET", "/conf/w1/vars", {"X-Beta": "1"}),
         ("route vars fallback", "GET", "/conf/w1/vars", {}),
+        ("ipmatch network", "GET", "/conf/w1/ipm", {"X-Ip": "10.20.30.40"}),
+        ("ipmatch address", "GET", "/conf/w1/ipm", {"X-Ip": "192.168.1.1"}),
+        ("ipmatch other address", "GET", "/conf/w1/ipm", {"X-Ip": "192.168.1.2"}),
+        ("ipmatch ipv6", "GET", "/conf/w1/ipm", {"X-Ip": "2001:db8::7"}),
+        ("ipmatch negated", "GET", "/conf/w1/ipm", {"X-Ip": "172.20.0.1"}),
+        ("ipmatch not an address", "GET", "/conf/w1/ipm", {"X-Ip": "nope"}),
+        ("ipmatch missing", "GET", "/conf/w1/ipm", {}),
+        ("ipmatch remote_addr", "GET", "/conf/w1/ipm-any", {}),
         ("route remote_addrs", "GET", "/conf/w1/remote", {}),
     ]
 

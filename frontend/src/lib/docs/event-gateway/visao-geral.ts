@@ -14,7 +14,7 @@ export const visaoGeralArticle: DocArticle = {
     {
       id: "o-que-e",
       title: "O que é o Event Gateway",
-      body: `O Event Gateway do FuseOne transforma **tópicos Kafka** e **subjects NATS** em **APIs gerenciadas** — expostas via REST, SSE (Server-Sent Events), WebSocket e Webhook, com auth, rate limiting e SSL aplicados automaticamente pelo APISIX.
+      body: `O Event Gateway do FuseOne transforma **tópicos Kafka** e **subjects NATS** em **APIs gerenciadas** — expostas via REST, SSE (Server-Sent Events), WebSocket e Webhook, com auth, rate limiting e SSL aplicados automaticamente pelo API Gateway.
 
 **Provedores suportados:**
 
@@ -36,7 +36,7 @@ export const visaoGeralArticle: DocArticle = {
 - **SSE Stream** — GET para streaming contínuo de mensagens em tempo real
 - **WebSocket** — comunicação bidirecional pub/sub em tempo real
 - **Webhook** — entrega push para URLs registradas com retry e HMAC
-- **Deploy com 1 clique** — cria rotas APISIX automaticamente
+- **Deploy com 1 clique** — cria as rotas no API Gateway automaticamente
 - **Slug-based routing** — URL pública desacoplada do nome real do tópico/subject
 
 > **Importante:** Os mesmos protocolos (REST, SSE, WebSocket, Webhook) funcionam de forma idêntica independente do provedor (Kafka ou NATS). A interface \`StreamProvider\` abstrai as diferenças internamente.`,
@@ -47,9 +47,9 @@ export const visaoGeralArticle: DocArticle = {
       body: `O Event Gateway opera com 3 componentes:
 
 \`\`\`
-Client → APISIX (auth, rate limit, SSL) → Event Gateway (Go) → Kafka / NATS
+Client → API Gateway (auth, rate limit, SSL) → Event Gateway (Go) → Kafka / NATS
                                                 ↓
-Dashboard Backend (control plane) → cria rotas APISIX + salva configs no PostgreSQL
+Dashboard Backend (control plane) → cria rotas no API Gateway + salva configs no PostgreSQL
                                                 ↓
 Event Gateway (data plane) → lê configs via LISTEN/NOTIFY
 \`\`\`
@@ -71,7 +71,7 @@ O Event Gateway usa uma interface \`StreamProvider\` que abstrai Kafka e NATS:
 
 \`\`\`
 Client → POST https://api.example.com/events/orders/produce
-       → APISIX: aplica key-auth + limit-count
+       → API Gateway: aplica key-auth + limit-count
        → proxy-rewrite: /events/orders/produce → /topics/orders/produce
        → Event Gateway: produz via StreamProvider (Kafka ou NATS)
        → Retorna { partition, offset, timestamp }
@@ -81,7 +81,7 @@ Client → POST https://api.example.com/events/orders/produce
 
 \`\`\`
 Client → GET https://api.example.com/events/orders/stream
-       → APISIX: auth + timeout 3600s
+       → API Gateway: auth + timeout 3600s
        → Event Gateway: Subscribe() → envia eventos via SSE
        → id: 0-42
          event: message
@@ -93,8 +93,8 @@ Client → GET https://api.example.com/events/orders/stream
 | Componente | Função |
 |-----------|--------|
 | **Event Gateway** | Serviço Go (porta 8090) — tradução de protocolo Stream ↔ HTTP/SSE/WS/Webhook |
-| **APISIX** | Proxy reverso — auth, rate limit, SSL, rewrite de URI |
-| **Backend** | Control plane — CRUD de Event APIs, deploy de rotas APISIX |
+| **API Gateway** | Proxy reverso — auth, rate limit, SSL, rewrite de URI |
+| **Backend** | Control plane — CRUD de Event APIs, deploy de rotas no API Gateway |
 | **PostgreSQL** | Armazena configs de Event APIs + LISTEN/NOTIFY para reload |`,
     },
   ],

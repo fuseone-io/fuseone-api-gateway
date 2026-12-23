@@ -2066,7 +2066,7 @@
     "noPermissions": "No access control configured. All authenticated consumers have full access.",
     "permissionDialogDesc": "Configure per-consumer access for this Event API",
     "consumerName": "Consumer Name",
-    "consumerNamePlaceholder": "APISIX consumer username",
+    "consumerNamePlaceholder": "Gateway consumer username",
     "canProduce": "Can Produce",
     "canConsume": "Can Consume",
     "canStream": "Can Stream",

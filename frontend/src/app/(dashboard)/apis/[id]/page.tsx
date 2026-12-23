@@ -113,7 +113,7 @@ export default function ApiDetailPage() {
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    fetchEnvironments()
+    fetchEnvironments().catch((err) => toast.error(err instanceof Error ? err.message : String(err)))
   }, [fetchEnvironments])
 
   useEffect(() => {

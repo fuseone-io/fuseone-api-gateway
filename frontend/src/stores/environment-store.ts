@@ -4,7 +4,7 @@
 import { create } from "zustand"
 import type { Environment } from "@/types/environment"
 import { api } from "@/lib/api-client"
-import { activeEnvironmentId, setActiveEnvironmentId } from "@/lib/active-environment"
+import { activeEnvironmentId, isEnvironmentChange, setActiveEnvironmentId } from "@/lib/active-environment"
 
 interface EnvironmentState {
   environments: Environment[]
@@ -15,15 +15,21 @@ interface EnvironmentState {
   activeEnvironment: () => Environment | undefined
 }
 
+// The latest read wins. Not reset by a switch, unlike the stores of an
+// environment's resources: the list belongs to no environment.
+let reads = 0
+
 export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
   environments: [],
   activeEnvironmentId: activeEnvironmentId(),
   loading: false,
 
   fetchEnvironments: async () => {
+    const mine = ++reads
     set({ loading: true })
     try {
       const envs = await api.listEnvironments()
+      if (mine !== reads) return
       set({ environments: envs })
 
       // If no active env selected or the selected one no longer exists, use default
@@ -35,8 +41,12 @@ export const useEnvironmentStore = create<EnvironmentState>((set, get) => ({
         set({ activeEnvironmentId: newId })
         setActiveEnvironmentId(newId)
       }
+    } catch (err) {
+      // a read the switch to the default cancelled, or a newer one replaced:
+      // the newer one answers
+      if (mine === reads && !isEnvironmentChange(err)) throw err
     } finally {
-      set({ loading: false })
+      if (mine === reads) set({ loading: false })
     }
   },
 

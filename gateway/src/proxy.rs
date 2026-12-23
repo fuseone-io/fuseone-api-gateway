@@ -136,6 +136,8 @@ pub struct Gateway {
     pub dns: Arc<DnsCache>,
     /// Idle seconds of a kept-alive client connection.
     pub keepalive_secs: u64,
+    /// Connect, send and read timeout of an upstream that sets none.
+    pub upstream_timeout: Duration,
 }
 
 pub struct Ctx {
@@ -862,9 +864,11 @@ impl ProxyHttp for Gateway {
         }
         peer.options.verify_cert = balancer.verify;
         peer.options.verify_hostname = balancer.verify;
-        peer.options.connection_timeout = balancer.timeouts.connect;
-        peer.options.write_timeout = balancer.timeouts.send;
-        peer.options.read_timeout = balancer.timeouts.read;
+        // nginx gives up on a silent upstream after 60 s by default
+        let or_default = |t: Option<Duration>| t.or(Some(self.upstream_timeout));
+        peer.options.connection_timeout = or_default(balancer.timeouts.connect);
+        peer.options.write_timeout = or_default(balancer.timeouts.send);
+        peer.options.read_timeout = or_default(balancer.timeouts.read);
         ctx.node = Some(node);
         ctx.balancer = Some(balancer);
         ctx.upstream_addr = Some(addr.to_string());
@@ -1206,6 +1210,9 @@ impl ProxyHttp for Gateway {
     ) -> Result<Option<Duration>> {
         if let Some(chunk) = body.as_ref() {
             crate::plugins::cache::proxy_cache::capture_upstream(&mut ctx.plugin, chunk);
+        }
+        if end_of_stream {
+            crate::plugins::cache::proxy_cache::upstream_ended(&mut ctx.plugin);
         }
         if let Some((filters, buf)) = ctx.body.as_mut() {
             if let Some(chunk) = body.take() {

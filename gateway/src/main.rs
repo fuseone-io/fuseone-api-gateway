@@ -139,6 +139,13 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_SHUTDOWN_GRACE_SECS", default_value_t = 300)]
     shutdown_grace_secs: u64,
 
+    /// How long the gateway waits on an upstream to connect, to take a write
+    /// and between two reads, when the upstream sets no `timeout` (nginx's
+    /// `proxy_connect_timeout`, `proxy_send_timeout`, `proxy_read_timeout`).
+    #[arg(long, env = "FUSEONE_GW_UPSTREAM_TIMEOUT_SECS", default_value_t = 60,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    upstream_timeout_secs: u64,
+
     /// Requests an HTTP/1.1 client connection serves before it is closed
     /// (nginx's `keepalive_requests`). HTTP/2 connections are not limited.
     #[arg(long, env = "FUSEONE_GW_KEEPALIVE_REQUESTS", default_value_t = 1000)]
@@ -661,6 +668,7 @@ fn main() {
             store: store.clone(),
             dns: dns.clone(),
             keepalive_secs: args.keepalive_timeout_secs,
+            upstream_timeout: Duration::from_secs(args.upstream_timeout_secs),
         },
     );
     let mut options = HttpServerOptions::default();

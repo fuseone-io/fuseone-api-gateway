@@ -41,7 +41,7 @@ export const streamProxyCategory: DocCategory = {
 | **Inspeção** | Headers, body, path | Apenas conexão |
 | **SNI** | Via Host header | Via TLS SNI |
 
-> **Pré-requisito:** O módulo stream deve estar habilitado na configuração do API Gateway. Caso apareça o aviso "Stream Proxy desabilitado", ative-o nas configurações do APISIX.`,
+> **Pré-requisito:** O módulo stream deve estar habilitado na configuração do API Gateway. Caso apareça o aviso "Stream Proxy desabilitado", ative-o nas configurações do gateway.`,
         },
         {
           id: "como-funciona",
