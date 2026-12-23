@@ -470,14 +470,16 @@ write-ahead log (adapted from fusescope-engine's fs-wal: segments with checksumm
 synced in groups), one per environment under `--wal-dir`. Once the flush interval or size is
 reached, one Parquet file per UTC hour is written and uploaded, on a thread of its own so that
 batches keep being answered while the bucket is slow or down, to
-`{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`.
+`{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{first}-{end}.parquet`.
 Only after every file of a flush is uploaded does the log's checkpoint move past its records.
 A failed upload keeps them and is retried (1 s, doubling up to 60 s); a crash loses nothing
 that was answered, and the next start uploads it. File names are the log's instance id and the
-position of the first record they hold, so an upload repeated after a crash replaces the same
-file instead of duplicating its rows. While the bucket cannot be reached, the log fills up to
-`--max-pending-mb` per environment; past it batches are refused (503) and the data planes keep
-them a while. On shutdown (SIGTERM) what is pending is uploaded.
+log positions the upload covers (`{segment}-{offset}` of its first record and of its end): an
+upload repeated with the same records keeps its name, one repeated with more gets a new name
+(the copies are dropped by id when read and compacted), so the compactor, which deletes the
+files it replaced by name, never deletes records it did not merge. While the bucket cannot be
+reached, the log fills up to `--max-pending-mb` per environment; past it batches are refused
+(503) and the data planes keep them a while; a single batch larger than that is refused with 413. On shutdown (SIGTERM) what is pending is uploaded.
 
 | Flag (`logs serve`) | Default | |
 |---|---|---|

@@ -7,10 +7,14 @@
 //! hour, uploaded to the bucket. Only after every file of a flush is uploaded
 //! does the log's checkpoint move past those records.
 //!
-//! File names are deterministic: the log's instance id and the position of
-//! the first record not yet uploaded. A flush that fails, or a crash between
-//! an upload and the checkpoint, uploads the same names again with the same
-//! records (and maybe more), so a record never appears in two files.
+//! File names are deterministic: the log's instance id and the positions of
+//! the first record of the upload and of the end of the log it covers. A
+//! flush that fails, or a crash between an upload and the checkpoint,
+//! uploads its records again: under the same name when they are the same,
+//! under a new one when more came (the copies are dropped by id when read
+//! and when compacted). A name never holds two different sets of records, so
+//! the compactor, which deletes the files it replaced by name, cannot take
+//! records it never merged with them.
 
 use std::time::{Duration, Instant};
 
@@ -58,6 +62,8 @@ impl Config {
 pub enum Rejected {
     /// Too much is pending upload already.
     Full,
+    /// The batch is larger than all the log store may keep pending.
+    TooLarge,
     /// The log could not write it.
     Wal(String),
 }
@@ -132,6 +138,10 @@ impl Writer {
         if self.pending + json.len() as u64 > self.config.max_pending_bytes {
             return Err(Rejected::Full);
         }
+        self.append(record, json)
+    }
+
+    fn append(&mut self, record: &Record, json: Vec<u8>) -> Result<(), Rejected> {
         let at = self
             .wal
             .append(&json)
@@ -141,6 +151,26 @@ impl Writer {
         self.pending += json.len() as u64;
         self.fresh += json.len() as u64;
         self.rows.push(record.clone());
+        Ok(())
+    }
+
+    /// Writes a batch to the log, whole or not at all.
+    pub fn push_all(&mut self, records: &[Record]) -> Result<(), Rejected> {
+        let lines = records
+            .iter()
+            .map(serde_json::to_vec)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| Rejected::Wal(e.to_string()))?;
+        let size: u64 = lines.iter().map(|l| l.len() as u64).sum();
+        if size > self.config.max_pending_bytes {
+            return Err(Rejected::TooLarge);
+        }
+        if self.pending + size > self.config.max_pending_bytes {
+            return Err(Rejected::Full);
+        }
+        for (record, json) in records.iter().zip(lines) {
+            self.append(record, json)?;
+        }
         Ok(())
     }
 
@@ -279,12 +309,16 @@ impl Upload {
         Ok(done)
     }
 
-    /// `{prefix}/logs/{env}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`
+    /// `{prefix}/logs/{env}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}-{end segment}-{end offset}.parquet`
     fn path(&self, hour: i64) -> Path {
         layout::hour(&self.bucket.prefix, &self.environment, hour).join(
             format!(
-                "{}-{:020}-{:016}.parquet",
-                self.instance, self.first.segment, self.first.offset
+                "{}-{:020}-{:016}-{:020}-{:016}.parquet",
+                self.instance,
+                self.first.segment,
+                self.first.offset,
+                self.end.segment,
+                self.end.offset
             )
             .as_str(),
         )
@@ -347,13 +381,13 @@ mod tests {
         assert_eq!(w.pending(), (0, 0));
 
         let got = files(&out).await;
-        assert_eq!(
-            got[0].0,
-            format!(
-                "logs/prod/2026/12/22/10/{}-{:020}-{:016}.parquet",
-                w.instance, first.segment, first.offset
-            )
+        // ...-{first}-{end}.parquet
+        let from = format!(
+            "logs/prod/2026/12/22/10/{}-{:020}-{:016}-",
+            w.instance, first.segment, first.offset
         );
+        assert!(got[0].0.starts_with(&from), "{}", got[0].0);
+        assert_eq!(got[0].0.trim_start_matches(&from).len(), 20 + 1 + 16 + 8);
         assert!(got[1].0.starts_with("logs/prod/2026/12/22/11/"));
         assert_eq!(got[0].1, vec![recs[2].clone(), recs[0].clone()]);
         assert_eq!(got[1].1, vec![recs[1].clone()]);
@@ -396,8 +430,11 @@ mod tests {
         assert_eq!(got.len(), 2);
     }
 
+    // A file sent again with more records gets a name of its own: the
+    // compactor deletes the version it replaced by name, and must not take
+    // the new one with it. The copies are dropped by id when read.
     #[tokio::test]
-    async fn a_crash_after_upload_uploads_the_same_file_again() {
+    async fn a_crash_after_upload_sends_the_records_again_under_a_new_name() {
         let tmp = tempfile::tempdir().unwrap();
         let (wal, out) = (tmp.path().join("wal"), tmp.path().join("bucket"));
         let mut w = writer(&wal, &out);
@@ -412,9 +449,48 @@ mod tests {
         w.push(&at(1, T0 + 1)).unwrap();
         w.flush().await.unwrap();
         let got = files(&out).await;
-        assert_eq!(got.len(), 1, "{got:?}");
-        assert_eq!(got[0].0, path.to_string());
-        assert_eq!(got[0].1.len(), 2);
+        assert_eq!(got.len(), 2, "{got:?}");
+        let first = got.iter().find(|(p, _)| *p == path.to_string()).unwrap();
+        assert_eq!(first.1, vec![at(0, T0)]);
+        let again = got.iter().find(|(p, _)| *p != path.to_string()).unwrap();
+        assert_eq!(again.1, vec![at(0, T0), at(1, T0 + 1)]);
+    }
+
+    // The same records, sent again, keep their name.
+    #[tokio::test]
+    async fn a_failed_upload_sent_again_unchanged_keeps_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wal, out) = (tmp.path().join("wal"), tmp.path().join("bucket"));
+        let mut w = writer(&wal, &out);
+        w.push(&at(0, T0)).unwrap();
+        let up = w.take().unwrap().unwrap();
+        let path = up.path(T0 / HOUR_NS);
+        w.finish(up, &Err("bucket down".into())).unwrap();
+        let up = w.take().unwrap().unwrap();
+        assert_eq!(up.path(T0 / HOUR_NS), path);
+    }
+
+    // A batch is taken whole or not at all, and one that can never fit is
+    // told apart from a log store that is only full for now.
+    #[tokio::test]
+    async fn a_batch_is_taken_whole_or_not_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wal, out) = (tmp.path().join("wal"), tmp.path().join("bucket"));
+        let mut c = Config::new(&wal);
+        c.environment = "prod".into();
+        let size = serde_json::to_vec(&at(0, T0)).unwrap().len() as u64;
+        c.max_pending_bytes = size * 3;
+        let mut w = Writer::open(c, bucket::open(out.to_str().unwrap()).unwrap()).unwrap();
+        let batch = |n: usize, from: usize| {
+            (from..from + n)
+                .map(|i| at(i, T0 + i as i64))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(w.push_all(&batch(4, 0)), Err(Rejected::TooLarge));
+        assert_eq!(w.pending().0, 0, "nothing of it taken");
+        w.push_all(&batch(2, 0)).unwrap();
+        assert_eq!(w.push_all(&batch(2, 2)), Err(Rejected::Full));
+        assert_eq!(w.pending().0, 2, "the second batch left out whole");
     }
 
     #[tokio::test]

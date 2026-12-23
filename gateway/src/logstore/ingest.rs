@@ -73,6 +73,9 @@ pub enum Refused {
     Environment(String),
     /// Too much is waiting for the bucket already.
     Full,
+    /// The batch is larger than all the log store may keep waiting: it
+    /// never fits, the sender has to split it.
+    TooLarge,
     /// The write-ahead log failed.
     Failed(String),
 }
@@ -284,21 +287,18 @@ pub fn run(environment: &str, mut writer: Writer, rx: Receiver<Msg>, tick: Durat
                 while let Some(msg) = next.take() {
                     match msg {
                         Msg::Batch(records, done) => {
-                            let mut result = Ok(());
-                            for r in &records {
-                                match writer.push(r) {
-                                    Ok(()) => written += 1,
-                                    Err(Rejected::Full) => {
-                                        result = Err(Refused::Full);
-                                        break;
-                                    }
-                                    Err(Rejected::Wal(e)) => {
-                                        error!("log store {environment}: write-ahead log: {e}");
-                                        result = Err(Refused::Failed(e));
-                                        break;
-                                    }
+                            let result = match writer.push_all(&records) {
+                                Ok(()) => {
+                                    written += records.len();
+                                    Ok(())
                                 }
-                            }
+                                Err(Rejected::Full) => Err(Refused::Full),
+                                Err(Rejected::TooLarge) => Err(Refused::TooLarge),
+                                Err(Rejected::Wal(e)) => {
+                                    error!("log store {environment}: write-ahead log: {e}");
+                                    Err(Refused::Failed(e))
+                                }
+                            };
                             answers.push((done, result));
                         }
                         Msg::Stop(done) => {
@@ -470,7 +470,15 @@ mod tests {
             Err(Refused::Environment(_))
         ));
         let many: Vec<Record> = (0..100).map(sample).collect();
-        assert_eq!(ingest.accept("prod", many).await, Err(Refused::Full));
+        assert_eq!(ingest.accept("prod", many).await, Err(Refused::TooLarge));
+        let mut full = Ok(());
+        for i in 1..100 {
+            full = ingest.accept("prod", vec![sample(i)]).await;
+            if full.is_err() {
+                break;
+            }
+        }
+        assert_eq!(full, Err(Refused::Full));
         assert_eq!(ingest.accept("prod", vec![]).await, Ok(()));
     }
 

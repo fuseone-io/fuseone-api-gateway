@@ -70,24 +70,44 @@ impl Manifest {
     }
 }
 
+/// Times an hour is listed again while a compactor publishes in it.
+const SETTLE_TRIES: usize = 3;
+
 /// The manifest of an hour (empty when there is none), with what was listed
-/// in it.
+/// in it: a listing that holds every output the manifest names. The
+/// manifest is read after the listing, so a compactor may publish in
+/// between; its new outputs were not listed and the files they replaced
+/// would be left out, so the hour is listed again.
 pub async fn hour(
     store: &dyn ObjectStore,
     dir: &Path,
 ) -> Result<(Manifest, Vec<ObjectMeta>), String> {
     use futures::TryStreamExt;
-    let files: Vec<ObjectMeta> = store
-        .list(Some(dir))
-        .try_collect()
-        .await
-        .map_err(|e| format!("list {dir}: {e}"))?;
-    let manifest = if files.iter().any(|f| layout::name(&f.location) == MANIFEST) {
-        load(store, &dir.clone().join(MANIFEST)).await?
-    } else {
-        Manifest::default()
-    };
-    Ok((manifest, files))
+    let mut missing = String::new();
+    for _ in 0..SETTLE_TRIES {
+        let files: Vec<ObjectMeta> = store
+            .list(Some(dir))
+            .try_collect()
+            .await
+            .map_err(|e| format!("list {dir}: {e}"))?;
+        let manifest = if files.iter().any(|f| layout::name(&f.location) == MANIFEST) {
+            load(store, &dir.clone().join(MANIFEST)).await?
+        } else {
+            Manifest::default()
+        };
+        match manifest.outputs.iter().find(|o| {
+            !files
+                .iter()
+                .any(|f| layout::name(&f.location) == o.as_str())
+        }) {
+            None => return Ok((manifest, files)),
+            Some(o) => missing = o.clone(),
+        }
+    }
+    Err(format!(
+        "{dir}: the manifest names {missing}, which is not there: the hour is being compacted, \
+         try again"
+    ))
 }
 
 async fn load(store: &dyn ObjectStore, path: &Path) -> Result<Manifest, String> {
@@ -178,9 +198,35 @@ mod tests {
             outputs: vec!["c-1.parquet".into()],
             replaced: vec![],
         };
+        b.store
+            .put(
+                &dir.clone().join("c-1.parquet"),
+                PutPayload::from_static(b"x"),
+            )
+            .await
+            .unwrap();
         save(b.store.as_ref(), &dir, &m).await.unwrap();
         let (got, files) = hour(b.store.as_ref(), &dir).await.unwrap();
         assert_eq!(got, m);
-        assert_eq!(files.len(), 1);
+        assert_eq!(files.len(), 2);
+    }
+
+    // A manifest naming an output the listing did not see was written after
+    // the listing: reading the hour with it would leave out what that output
+    // merged. The hour is read again; if it never settles, that is an error,
+    // not an hour with records missing.
+    #[tokio::test]
+    async fn a_manifest_newer_than_its_listing_is_not_read_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let dir = Path::from("logs/p/2026/12/22/10");
+        let m = Manifest {
+            version: 1,
+            outputs: vec!["c-new.parquet".into()],
+            replaced: vec![],
+        };
+        save(b.store.as_ref(), &dir, &m).await.unwrap();
+        let err = hour(b.store.as_ref(), &dir).await.unwrap_err();
+        assert!(err.contains("c-new.parquet"), "{err}");
     }
 }

@@ -163,6 +163,10 @@ impl Api {
                 503,
                 json!({"error": "the log store is full: the bucket is not keeping up"}),
             ),
+            Err(Refused::TooLarge) => (
+                413,
+                json!({"error": "the batch is larger than the log store keeps waiting (--max-pending-mb): split it"}),
+            ),
             Err(Refused::Failed(e)) => {
                 error!("logs: ingest: {e}");
                 (500, json!({ "error": e }))

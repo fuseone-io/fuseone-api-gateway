@@ -22,6 +22,17 @@ struct Body {
 pub struct Lease {
     pub path: Path,
     pub owner: String,
+    /// When it runs out, in Unix nanoseconds.
+    pub expires_ns: i64,
+    /// The version written, to give it back only if it is still this one.
+    version: UpdateVersion,
+}
+
+impl Lease {
+    /// Whether it still holds at `now_ns`.
+    pub fn held_at(&self, now_ns: i64) -> bool {
+        now_ns < self.expires_ns
+    }
 }
 
 /// Takes the lease at `path` for `ttl_ns`, unless someone else holds it.
@@ -47,12 +58,17 @@ pub async fn acquire(
         };
         store.put_opts(path, body(), opts)
     };
-    let held = Lease {
+    let held = |r: object_store::PutResult| Lease {
         path: path.clone(),
         owner: owner.into(),
+        expires_ns: now_ns + ttl_ns,
+        version: UpdateVersion {
+            e_tag: r.e_tag,
+            version: r.version,
+        },
     };
     match put(PutMode::Create).await {
-        Ok(_) => return Ok(Some(held)),
+        Ok(r) => return Ok(Some(held(r))),
         Err(object_store::Error::AlreadyExists { .. }) => {}
         Err(e) => return Err(format!("lease {path}: {e}")),
     }
@@ -76,13 +92,13 @@ pub async fn acquire(
         }
     }
     match put(PutMode::Update(version)).await {
-        Ok(_) => Ok(Some(held)),
+        Ok(r) => Ok(Some(held(r))),
         Err(object_store::Error::Precondition { .. })
         | Err(object_store::Error::AlreadyExists { .. }) => Ok(None),
         Err(object_store::Error::NotImplemented { .. }) => {
             let _ = store.delete(path).await;
             match put(PutMode::Create).await {
-                Ok(_) => Ok(Some(held)),
+                Ok(r) => Ok(Some(held(r))),
                 Err(object_store::Error::AlreadyExists { .. }) => Ok(None),
                 Err(e) => Err(format!("lease {path}: {e}")),
             }
@@ -91,9 +107,36 @@ pub async fn acquire(
     }
 }
 
-/// Gives the lease back.
+/// Gives the lease back, if it is still the one taken: a holder that ran
+/// out of time must not take its successor's.
 pub async fn release(store: &dyn ObjectStore, lease: &Lease) {
-    let _ = store.delete(&lease.path).await;
+    // Where the store has conditional updates: mark it run out, only if
+    // nobody wrote it since.
+    let gone = serde_json::to_vec(&Body {
+        owner: lease.owner.clone(),
+        expires_ns: 0,
+    })
+    .unwrap_or_default();
+    let opts = PutOptions {
+        mode: PutMode::Update(lease.version.clone()),
+        ..Default::default()
+    };
+    match store.put_opts(&lease.path, gone.into(), opts).await {
+        Err(object_store::Error::NotImplemented { .. }) => {}
+        _ => return,
+    }
+    // Elsewhere (a local directory): delete it if it is still ours.
+    let Ok(current) = store.get(&lease.path).await else {
+        return;
+    };
+    let Ok(bytes) = current.bytes().await else {
+        return;
+    };
+    if serde_json::from_slice::<Body>(&bytes)
+        .is_ok_and(|b| b.owner == lease.owner && b.expires_ns == lease.expires_ns)
+    {
+        let _ = store.delete(&lease.path).await;
+    }
 }
 
 #[cfg(test)]
@@ -117,5 +160,22 @@ mod tests {
         assert_eq!(acquire(s, &p, "a", 100, 1250).await.unwrap(), None);
         release(s, &b2.unwrap()).await;
         assert!(acquire(s, &p, "a", 100, 1260).await.unwrap().is_some());
+    }
+
+    // A holder whose lease ran out, and was taken over, gives back nothing:
+    // the new holder keeps it.
+    #[tokio::test]
+    async fn a_lease_taken_over_is_not_given_back_by_its_old_holder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let s = b.store.as_ref();
+        let p = Path::from("logs/p/2026/12/22/10/_lease.json");
+        let old = acquire(s, &p, "a", 100, 1000).await.unwrap().unwrap();
+        assert!(old.held_at(1050) && !old.held_at(1100));
+        let new = acquire(s, &p, "b", 100, 1200).await.unwrap().unwrap();
+        release(s, &old).await;
+        assert_eq!(acquire(s, &p, "c", 100, 1250).await.unwrap(), None);
+        release(s, &new).await;
+        assert!(acquire(s, &p, "c", 100, 1260).await.unwrap().is_some());
     }
 }

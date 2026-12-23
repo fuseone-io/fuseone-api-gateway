@@ -22,7 +22,7 @@
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ::parquet::arrow::async_reader::{ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder};
 use ::parquet::arrow::AsyncArrowWriter;
@@ -112,10 +112,14 @@ pub async fn pass(bucket: &Bucket, cfg: &Config, now_ns: i64) -> Result<Report, 
     let last = (now_ns - ns(cfg.settle)).div_euclid(HOUR_NS) - 1;
     let first = (now_ns - ns(cfg.lookback)).div_euclid(HOUR_NS);
     let mut report = Report::default();
+    // A pass may take long: each hour is leased, merged and cleaned up at
+    // the time it is, not the pass's.
+    let started = Instant::now();
+    let clock = move || now_ns.saturating_add(ns(started.elapsed()));
     for env in &envs {
         for hour in first..=last {
             report.hours += 1;
-            compact_hour(bucket, cfg, env, hour, now_ns, &mut report).await?;
+            compact_hour(bucket, cfg, env, hour, &clock, &mut report).await?;
         }
     }
     Ok(report)
@@ -126,9 +130,10 @@ async fn compact_hour(
     cfg: &Config,
     env: &str,
     hour: i64,
-    now_ns: i64,
+    clock: &(dyn Fn() -> i64 + Sync),
     report: &mut Report,
 ) -> Result<(), String> {
+    let now_ns = clock();
     let store = bucket.store.as_ref();
     let dir = layout::hour(&bucket.prefix, env, hour);
     let (m, files) = manifest::hour(store, &dir).await?;
@@ -142,7 +147,7 @@ async fn compact_hour(
         report.leased_elsewhere += 1;
         return Ok(());
     };
-    let result = compact_leased(bucket, cfg, env, &dir, now_ns, report).await;
+    let result = compact_leased(bucket, cfg, env, &dir, &held, clock, report).await;
     lease::release(store, &held).await;
     result
 }
@@ -160,25 +165,23 @@ fn work(cfg: &Config, m: &Manifest, files: &[ObjectMeta], now_ns: i64) -> bool {
     inputs(cfg, m, files).len() >= 2 || !garbage(cfg, m, files, now_ns).is_empty()
 }
 
-/// Files to delete: replaced long enough ago, or outputs no manifest names
-/// (a compactor that died before writing it).
+/// Files to delete: replaced long enough ago (outputs merged again too),
+/// or outputs no manifest knows (a compactor that died before writing it).
 fn garbage(cfg: &Config, m: &Manifest, files: &[ObjectMeta], now_ns: i64) -> Vec<ObjectMeta> {
     files
         .iter()
         .filter(|f| layout::is_data(&f.location))
         .filter(|f| {
             let name = layout::name(&f.location);
-            if name.starts_with(COMPACTED) {
-                if m.outputs.iter().any(|o| o == name) {
-                    return false;
-                }
+            let v = manifest::version(f);
+            if let Some(r) = m.replaced.iter().find(|r| r.name == name && r.version == v) {
+                return r.at_ns + ns(cfg.delete_after) <= now_ns;
+            }
+            if name.starts_with(COMPACTED) && !m.outputs.iter().any(|o| o == name) {
                 let modified = f.last_modified.timestamp_nanos_opt().unwrap_or(i64::MAX);
                 return modified + ns(cfg.lease_ttl) <= now_ns;
             }
-            let v = manifest::version(f);
-            m.replaced.iter().any(|r| {
-                r.name == name && r.version == v && r.at_ns + ns(cfg.delete_after) <= now_ns
-            })
+            false
         })
         .cloned()
         .collect()
@@ -189,15 +192,25 @@ async fn compact_leased(
     cfg: &Config,
     env: &str,
     dir: &Path,
-    now_ns: i64,
+    held: &lease::Lease,
+    clock: &(dyn Fn() -> i64 + Sync),
     report: &mut Report,
 ) -> Result<(), String> {
     let store = bucket.store.as_ref();
+    let now_ns = clock();
     // Read again: another compactor may have finished before the lease.
     let (mut m, files) = manifest::hour(store, dir).await?;
     let ins: Vec<ObjectMeta> = inputs(cfg, &m, &files).into_iter().cloned().collect();
     if ins.len() >= 2 {
         let (outputs, n) = merge(bucket, cfg, env, dir, &ins).await?;
+        let now_ns = clock();
+        if !held.held_at(now_ns) {
+            log::warn!(
+                "log store: compacting {dir} took past its lease; \
+                 its outputs are left to be deleted"
+            );
+            return Ok(());
+        }
         report.compacted += 1;
         report.inputs += ins.len();
         report.outputs += outputs.len();
@@ -230,7 +243,7 @@ async fn compact_leased(
         let before = m.replaced.len();
         m.replaced
             .retain(|r| !gone.iter().any(|(n, v)| *n == r.name && *v == r.version));
-        if m.replaced.len() != before {
+        if m.replaced.len() != before && held.held_at(clock()) {
             manifest::save(store, dir, &m).await?;
         }
     }
@@ -536,6 +549,59 @@ mod tests {
         let r = pass(&b, &c, now).await.unwrap();
         assert_eq!((r.compacted, r.deleted), (0, 1));
         assert_eq!(names(&b, T0 / HOUR_NS).await.len(), 1);
+    }
+
+    // An output merged again with late records is replaced like any file:
+    // readers on the manifest before keep it for `delete_after`, however
+    // old it is.
+    #[tokio::test]
+    async fn an_output_merged_again_stays_for_its_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..8).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs[..4], 2).await;
+        // Far past the files' wall-clock times, as in production a day on.
+        let now = layout::parse_time("2030-01-01").unwrap();
+        let mut c = cfg();
+        c.settle = Duration::from_nanos((now - T0 - 2 * HOUR_NS) as u64);
+        c.lookback = c.settle + Duration::from_secs(3 * 3600);
+        assert_eq!(pass(&b, &c, now).await.unwrap().compacted, 1);
+        let h = T0 / HOUR_NS;
+        let dir = layout::hour(&b.prefix, "prod", h);
+        let (m, _) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        let first = m.outputs[0].clone();
+        // Late records, then a second merge with the first output.
+        let late = parquet::encode(&recs[4..], vec![]).unwrap();
+        b.store
+            .put(&dir.clone().join("late-0-0.parquet"), late.into())
+            .await
+            .unwrap();
+        let r = pass(&b, &c, now + 11 * MIN).await.unwrap();
+        assert_eq!(r.compacted, 1);
+        assert!(
+            names(&b, h).await.contains(&first),
+            "replaced output deleted at once"
+        );
+        let r = pass(&b, &c, now + 22 * MIN).await.unwrap();
+        assert!(r.deleted >= 2, "{r:?}");
+        assert!(!names(&b, h).await.contains(&first));
+        assert_eq!(run(&b, &all()).await.unwrap().records.len(), 8);
+    }
+
+    // A compactor that ran past its lease publishes nothing: another may
+    // hold the hour by then. Its outputs are left as orphans.
+    #[tokio::test]
+    async fn a_compactor_past_its_lease_publishes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..4).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs, 1).await;
+        let mut c = cfg();
+        c.lease_ttl = Duration::from_nanos(1);
+        let r = pass(&b, &c, T0 + 3 * HOUR_NS).await.unwrap();
+        assert_eq!(r.compacted, 0, "{r:?}");
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        let (m, _) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        assert_eq!(m, Manifest::default());
+        assert_eq!(run(&b, &all()).await.unwrap().records.len(), 4);
     }
 
     #[tokio::test]
