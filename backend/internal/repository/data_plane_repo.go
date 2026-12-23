@@ -47,6 +47,8 @@ type Applied struct {
 
 // Contact is what a data plane told on its last contact.
 type Contact struct {
+	// The stream it came on: one id per Watch.
+	Stream                               string
 	Revision                             int64
 	Addr, Version, Hostname, StreamPorts string
 }
@@ -128,23 +130,26 @@ func (r *DataPlaneRepository) Revoke(ctx context.Context, env uuid.UUID, name st
 	return serials, tx.Commit(ctx)
 }
 
-// Seen records a contact: the revision sent, the peer address and what the
-// data plane reported about itself.
+// Seen records a contact on the data plane's current stream: the revision
+// sent, the peer address and what the data plane reported about itself. A
+// contact on an older stream, not yet gone, is ignored.
 func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, c Contact) error {
 	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
-		last_addr = $3, version = $4, hostname = $5, stream_ports = $6 WHERE id = $1`,
-		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts)
+		last_addr = $3, version = $4, hostname = $5, stream_ports = $6
+		WHERE id = $1 AND stream_id = $7`,
+		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts, c.Stream)
 	return err
 }
 
-// Opened records the start of a stream: a contact, from which the data
-// plane's reports are taken (its address), with nothing confirmed yet.
+// Opened records the start of a stream, which becomes the data plane's
+// current one: its contacts and the reports from its connection count,
+// and nothing is confirmed yet.
 func (r *DataPlaneRepository) Opened(ctx context.Context, id uuid.UUID, c Contact) error {
 	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
-		last_addr = $3, version = $4, hostname = $5, stream_ports = $6, stream_addr = $3,
+		last_addr = $3, version = $4, hostname = $5, stream_ports = $6, stream_addr = $3, stream_id = $7,
 		applied_revision = NULL, applied_at = NULL, refused_revision = 0, apply_error = ''
 		WHERE id = $1`,
-		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts)
+		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts, c.Stream)
 	return err
 }
 

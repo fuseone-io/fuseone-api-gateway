@@ -147,6 +147,30 @@ describe("GatewayTab", () => {
     view.unmount()
   })
 
+  // A slow data plane list does not hold the metrics back, nor the other way round.
+  it("reads the list and the metrics each on its own", async () => {
+    vi.mocked(api.listDataPlanes)
+      .mockResolvedValueOnce({ revision: 77, data_planes: [plane()] })
+      .mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve({ revision: 77, data_planes: [plane()] }), 180_000)),
+      )
+      .mockResolvedValue({ revision: 77, data_planes: [plane()] })
+    const view = show()
+    await tick(185_000)
+    // health every 30 s after each read: 0, 30, 60, ... 180
+    expect(vi.mocked(api.getEnvironmentHealth).mock.calls.length).toBeGreaterThanOrEqual(6)
+    expect(vi.mocked(api.listDataPlanes).mock.calls.length).toBe(2)
+    view.unmount()
+  })
+
+  it("shows no environment revision before one was read", async () => {
+    vi.mocked(api.listDataPlanes).mockRejectedValue(new Error("connection down"))
+    const view = show()
+    await tick(0)
+    expect(view.container.textContent).not.toContain("Environment revision")
+    view.unmount()
+  })
+
   // Figures only where the gateway reports them: no zeros for what is missing.
   it("shows no figures a source did not report", async () => {
     vi.mocked(api.listDataPlanes).mockResolvedValue({ revision: 77, data_planes: [plane()] })

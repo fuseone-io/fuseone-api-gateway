@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"net"
 	"strings"
 	"sync"
@@ -34,6 +35,8 @@ type fakeDataPlanes struct {
 	applied []applied
 	// The connection of each data plane's current stream.
 	stream map[uuid.UUID]string
+	// Opened fails this many times.
+	failOpened int
 }
 
 type applied struct {
@@ -44,6 +47,10 @@ type applied struct {
 func (f *fakeDataPlanes) Opened(_ context.Context, id uuid.UUID, c repository.Contact) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.failOpened > 0 {
+		f.failOpened--
+		return errors.New("registry down")
+	}
 	f.opened = append(f.opened, c)
 	if f.stream == nil {
 		f.stream = map[uuid.UUID]string{}
@@ -392,8 +399,8 @@ func TestReportsCountOnlyFromTheCurrentStream(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if _, err := old.Report(ctx, &pb.ApplyReport{Serving: 3, Refused: 4, Error: "late"}); err != nil {
-		t.Fatal(err)
+	if _, err := old.Report(ctx, &pb.ApplyReport{Serving: 3, Refused: 4, Error: "late"}); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("late report: want FailedPrecondition, got %v", err)
 	}
 	if _, err := current.Report(ctx, &pb.ApplyReport{Serving: 4}); err != nil {
 		t.Fatal(err)
@@ -405,5 +412,43 @@ func TestReportsCountOnlyFromTheCurrentStream(t *testing.T) {
 	}
 	if len(e.dps.applied) != 1 || e.dps.applied[0].a != (repository.Applied{Serving: 4}) {
 		t.Fatalf("recorded %+v", e.dps.applied)
+	}
+}
+
+// Until the stream is recorded, nothing is sent: the data plane goes on
+// with what it serves and comes back, rather than reporting into a
+// registry that still holds the previous stream.
+func TestNoSnapshotUntilTheStreamIsRecorded(t *testing.T) {
+	e := start(t)
+	e.src.set(e.envID, 4)
+	e.dps.mu.Lock()
+	e.dps.failOpened = 1
+	e.dps.mu.Unlock()
+	c, _ := e.dataPlane(t, "edge-1", true)
+	if err := firstErr(c); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first stream: want Unavailable, got %v", err)
+	}
+	e.dps.mu.Lock()
+	if len(e.dps.seen) != 0 {
+		t.Fatalf("contact recorded without a stream: %v", e.dps.seen)
+	}
+	e.dps.mu.Unlock()
+	first, err := watch(t, c).Recv()
+	if err != nil || first.Revision != 4 {
+		t.Fatalf("again: %v %v", first, err)
+	}
+}
+
+// A report from a connection that is not the current stream's is refused,
+// not acknowledged: the data plane does not take it as told.
+func TestAReportNotTakenIsNotAcknowledged(t *testing.T) {
+	e := start(t)
+	e.src.set(e.envID, 4)
+	c, _ := e.dataPlane(t, "edge-1", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := c.Report(ctx, &pb.ApplyReport{Serving: 4})
+	if status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("report without a stream: want FailedPrecondition, got %v", err)
 	}
 }

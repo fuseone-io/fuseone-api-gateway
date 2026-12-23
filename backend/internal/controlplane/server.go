@@ -112,13 +112,17 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		zap.String("environment", dp.EnvironmentSlug), zap.String("addr", addr),
 		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", req.Version))
 
+	streamID := uuid.NewString()
 	contact := func(revision int64) repository.Contact {
-		return repository.Contact{Revision: revision, Addr: addr, Version: req.Version,
+		return repository.Contact{Stream: streamID, Revision: revision, Addr: addr, Version: req.Version,
 			Hostname: req.Hostname, StreamPorts: req.StreamPorts}
 	}
-	// A new stream: what a previous one confirmed is not this one's.
+	// A new stream: what a previous one confirmed is not this one's. Until
+	// it is recorded nothing is sent, or its reports would land on the
+	// previous stream's record: the data plane comes back later.
 	if err := s.dps.Opened(ctx, dp.ID, contact(0)); err != nil {
-		s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
+		s.logger.Warn("recording a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
+		return status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
 	send := func(snap repository.ConfigSnapshot) error {
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
@@ -184,8 +188,10 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
 	if !taken {
-		// From a connection whose stream ended: what it says is past.
-		s.logger.Debug("report of a previous stream ignored", zap.String("name", dp.Name), zap.String("addr", addr))
+		// Not from the current stream's connection: what it says is past,
+		// and it must not take it as told.
+		s.logger.Debug("report off the current stream refused", zap.String("name", dp.Name), zap.String("addr", addr))
+		return nil, status.Error(codes.FailedPrecondition, "not the data plane's current stream")
 	}
 	return &pb.ApplyAck{}, nil
 }

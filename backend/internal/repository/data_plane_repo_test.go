@@ -70,7 +70,8 @@ func TestSeenRecordsTheLastContact(t *testing.T) {
 	env := newEnv(t, pool, "production")
 	dp, _ := repo.Register(ctx, env, "edge-1", "01", time.Now().Add(time.Hour))
 
-	if err := repo.Seen(ctx, dp.ID, Contact{Revision: 7, Addr: "10.0.0.5:4431",
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s1", Addr: "10.0.0.5:4431"})
+	if err := repo.Seen(ctx, dp.ID, Contact{Stream: "s1", Revision: 7, Addr: "10.0.0.5:4431",
 		Version: "0.1.0", Hostname: "host-a", StreamPorts: "9100-9199"}); err != nil {
 		t.Fatal(err)
 	}
@@ -120,7 +121,7 @@ func TestAppliedRecordsWhatADataPlaneServes(t *testing.T) {
 	ctx := context.Background()
 	env := newEnv(t, pool, "production")
 	dp, _ := repo.Register(ctx, env, "edge-1", "01", time.Now().Add(time.Hour))
-	if err := repo.Opened(ctx, dp.ID, Contact{Revision: 9, Addr: "10.0.0.5:4431"}); err != nil {
+	if err := repo.Opened(ctx, dp.ID, Contact{Stream: "s1", Revision: 9, Addr: "10.0.0.5:4431"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -154,10 +155,10 @@ func TestANewStreamStartsUnconfirmed(t *testing.T) {
 	ctx := context.Background()
 	env := newEnv(t, pool, "prod")
 	dp, _ := repo.Register(ctx, env, "plane-1", "01", time.Now().Add(time.Hour))
-	_ = repo.Opened(ctx, dp.ID, Contact{Revision: 78, Addr: "10.0.0.1:1000", Hostname: "first"})
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s1", Revision: 78, Addr: "10.0.0.1:1000", Hostname: "first"})
 	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.1:1000", Applied{Serving: 77, Refused: 78, Error: "bad config"})
 
-	_ = repo.Opened(ctx, dp.ID, Contact{Revision: 79, Addr: "10.0.0.2:2000", Hostname: "replacement"})
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s2", Revision: 79, Addr: "10.0.0.2:2000", Hostname: "replacement"})
 	v, _ := repo.BySerial(ctx, "01")
 	if v.AppliedRevision != nil || v.AppliedAt != nil || v.RefusedRevision != 0 || v.ApplyError != "" ||
 		v.Hostname != "replacement" || v.LastRevision != 79 {
@@ -169,9 +170,34 @@ func TestANewStreamStartsUnconfirmed(t *testing.T) {
 	if ok, _ := repo.Applied(ctx, dp.ID, "10.0.0.2:2000", Applied{Serving: 79}); !ok {
 		t.Fatal("the new stream's report was not taken")
 	}
-	_ = repo.Seen(ctx, dp.ID, Contact{Revision: 79, Addr: "10.0.0.2:2000", Hostname: "replacement"})
+	_ = repo.Seen(ctx, dp.ID, Contact{Stream: "s2", Revision: 79, Addr: "10.0.0.2:2000", Hostname: "replacement"})
 	v, _ = repo.BySerial(ctx, "01")
 	if v.AppliedRevision == nil || *v.AppliedRevision != 79 || v.RefusedRevision != 0 {
 		t.Fatalf("after a heartbeat: %+v", v)
+	}
+}
+
+// Two streams overlap (the previous one not yet gone): the older one's
+// heartbeat does not overwrite the current stream's contact, and the
+// current one's heartbeat keeps its confirmation.
+func TestAnOlderStreamsHeartbeatIsIgnored(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewDataPlaneRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "prod")
+	dp, _ := repo.Register(ctx, env, "plane-1", "01", time.Now().Add(time.Hour))
+	a := Contact{Stream: "a", Revision: 78, Addr: "10.0.0.1:1000", Hostname: "old", Version: "0.1.0"}
+	b := Contact{Stream: "b", Revision: 80, Addr: "10.0.0.2:2000", Hostname: "new", Version: "0.2.0"}
+	_ = repo.Opened(ctx, dp.ID, a)
+	_ = repo.Opened(ctx, dp.ID, b)
+	_, _ = repo.Applied(ctx, dp.ID, b.Addr, Applied{Serving: 80})
+	if err := repo.Seen(ctx, dp.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	_ = repo.Seen(ctx, dp.ID, b)
+	v, _ := repo.BySerial(ctx, "01")
+	if v.Hostname != "new" || v.LastAddr != b.Addr || v.Version != "0.2.0" || v.LastRevision != 80 ||
+		v.AppliedRevision == nil || *v.AppliedRevision != 80 {
+		t.Fatalf("contact: %+v", v)
 	}
 }

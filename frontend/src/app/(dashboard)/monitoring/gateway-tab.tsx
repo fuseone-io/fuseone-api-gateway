@@ -68,21 +68,30 @@ export function GatewayTab() {
     setNow(Date.now())
   }, [activeEnvironmentId, fetchDataPlanes, fetchHealth])
 
-  // The active environment's, now and 30 s after each read ends (a slow
-  // read is never overtaken); again at each switch.
+  // The active environment's list and metrics, each now and 30 s after its
+  // own read ends: a slow read is never overtaken, and a slow list does not
+  // hold the metrics (nor these the list). Again at each switch.
   useEffect(() => {
+    if (!activeEnvironmentId) return
     let stopped = false
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const loop = async () => {
-      await refresh()
-      if (!stopped) timer = setTimeout(loop, REFRESH_MS)
+    const timers: (ReturnType<typeof setTimeout> | undefined)[] = []
+    const every = (read: () => Promise<unknown>) => {
+      const slot = timers.push(undefined) - 1
+      const loop = async () => {
+        await read().catch(() => undefined)
+        if (stopped) return
+        setNow(Date.now())
+        timers[slot] = setTimeout(loop, REFRESH_MS)
+      }
+      loop()
     }
-    loop()
+    every(fetchDataPlanes)
+    every(() => fetchHealth(activeEnvironmentId))
     return () => {
       stopped = true
-      clearTimeout(timer)
+      timers.forEach(clearTimeout)
     }
-  }, [refresh])
+  }, [activeEnvironmentId, fetchDataPlanes, fetchHealth])
 
   useEffect(() => {
     const clock = setInterval(() => setNow(Date.now()), REFRESH_MS / 2)
@@ -197,7 +206,7 @@ function DataPlanesPanel({
           <p className="text-xs text-muted-foreground mt-0.5">{t("dataPlanesHint")}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <Badge variant="outline">{t("desiredRevision", { n: revision })}</Badge>
+          {loadedAt !== null && <Badge variant="outline">{t("desiredRevision", { n: revision })}</Badge>}
           {rows.length > 0 && (
             <Badge variant="outline">{t("summary", { online, total: rows.length, inSync })}</Badge>
           )}
