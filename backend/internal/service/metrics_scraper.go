@@ -135,8 +135,7 @@ type MetricsScraper struct {
 	mu           sync.Mutex
 	currentMin   time.Time
 	accumulators map[string]*routeAccumulator
-	prevCounters map[string]float64
-	firstScrape  bool
+	counters     counters
 }
 
 func NewMetricsScraper(cfg *config.MetricsConfig, repo repository.MetricsQuerier, apisix *APISIXClient, logger *zap.Logger) *MetricsScraper {
@@ -147,8 +146,6 @@ func NewMetricsScraper(cfg *config.MetricsConfig, repo repository.MetricsQuerier
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 		routeResolver: NewRouteNameResolver(apisix, logger),
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		currentMin:    time.Now().Truncate(time.Minute),
 	}
 }
@@ -189,32 +186,6 @@ func (s *MetricsScraper) Start(ctx context.Context) {
 	}
 }
 
-// scrapeAll reads every source of a comma-separated list of Prometheus
-// endpoints (APISIX's and fuseone-gw's, side by side) into one set of
-// families: all of them, or an error if one fails, so that a source that
-// failed once does not count its whole series again when it is back.
-func scrapeAll(ctx context.Context, client *http.Client, urls string) (map[string]*dto.MetricFamily, error) {
-	all := map[string]*dto.MetricFamily{}
-	for _, u := range strings.Split(urls, ",") {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			continue
-		}
-		families, err := scrapeOne(ctx, client, u)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", u, err)
-		}
-		for name, f := range families {
-			if prev, ok := all[name]; ok {
-				prev.Metric = append(prev.Metric, f.Metric...)
-			} else {
-				all[name] = f
-			}
-		}
-	}
-	return all, nil
-}
-
 func scrapeOne(ctx context.Context, client *http.Client, url string) (map[string]*dto.MetricFamily, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -236,16 +207,13 @@ func scrapeOne(ctx context.Context, client *http.Client, url string) (map[string
 }
 
 func (s *MetricsScraper) scrapeOnce(ctx context.Context) error {
-	families, err := scrapeAll(ctx, s.httpClient, s.cfg.ScrapeURL)
-	if err != nil {
-		return err
-	}
+	sources := scrapeSources(ctx, s.httpClient, s.cfg.ScrapeURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.processMetrics(families)
-	return nil
+	s.processSources(sources)
+	return sourceErrors(sources)
 }
 
 // parseFamilies parses Prometheus exposition text into metric families.
@@ -258,9 +226,27 @@ func parseFamilies(r io.Reader) (map[string]*dto.MetricFamily, error) {
 	return families, nil
 }
 
-// processMetrics extracts route-level data from metric families and accumulates deltas.
+// processMetrics reads one source's families: a scraper with one endpoint.
 func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
-	newCounters := make(map[string]float64)
+	s.processSources([]scraped{{families: families}})
+}
+
+// processSources accumulates what each source's counters grew by.
+func (s *MetricsScraper) processSources(sources []scraped) {
+	s.counters.begin()
+	for _, src := range sources {
+		if src.err != nil {
+			s.counters.keep(src.url)
+			continue
+		}
+		s.counters.source(src.url)
+		s.processFamilies(src.families)
+	}
+	s.counters.end(sources)
+}
+
+// processFamilies extracts route-level data from metric families and accumulates deltas.
+func (s *MetricsScraper) processFamilies(families map[string]*dto.MetricFamily) {
 
 	// Process apisix_http_status (counter)
 	if fam, ok := families["apisix_http_status"]; ok {
@@ -274,14 +260,7 @@ func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
 			}
 
 			key := fmt.Sprintf("http_status|%s|%s|%s|%s", route, code, node, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -304,14 +283,7 @@ func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
 			}
 
 			key := fmt.Sprintf("bandwidth|%s|%s|%s|%s", route, bwType, node, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -339,28 +311,20 @@ func (s *MetricsScraper) processMetrics(families map[string]*dto.MetricFamily) {
 			consumer := getLabelValue(m.Label, "consumer")
 
 			key := fmt.Sprintf("latency|%s|%s|%s", route, node, consumer)
-			s.histogramDelta(key, m.Histogram, 1, newCounters, func() *routeAccumulator {
+			s.histogramDelta(key, m.Histogram, 1, func() *routeAccumulator {
 				return s.getOrCreateAccumulator(route, consumer)
 			})
 		}
 	}
 
-	s.processGwMetrics(families, newCounters)
-
-	// What this scrape showed is the base for the next: series no longer
-	// shown are forgotten, and count from zero if they come back.
-	s.prevCounters = newCounters
-
-	if s.firstScrape {
-		s.firstScrape = false
-	}
+	s.processGwMetrics(families)
 }
 
 // processGwMetrics reads fuseone-gw's own families: requests by route ID and
 // status, and the request duration histogram in seconds (turned into
 // milliseconds, the unit of APISIX's histogram). fuseone-gw has no consumer or
 // bandwidth labels: those stay empty.
-func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily, newCounters map[string]float64) {
+func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily) {
 	if fam, ok := families["fuseone_gw_requests_total"]; ok {
 		for _, m := range fam.Metric {
 			route := getLabelValue(m.Label, "route")
@@ -369,12 +333,7 @@ func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily,
 				continue
 			}
 			key := fmt.Sprintf("gw_requests|%s|%s", route, status)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-			if s.firstScrape {
-				continue
-			}
-			if delta := s.computeDelta(key, val); delta > 0 {
+			if delta := s.counters.delta(key, m.Counter.GetValue()); delta > 0 {
 				code, _ := strconv.Atoi(status)
 				s.getOrCreateGwAccumulator(route).statusCounts[code] += int(delta)
 			}
@@ -388,7 +347,7 @@ func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily,
 				continue
 			}
 			// seconds, made milliseconds as APISIX reports them
-			s.histogramDelta("gw_latency|"+route, m.Histogram, 1000, newCounters, func() *routeAccumulator {
+			s.histogramDelta("gw_latency|"+route, m.Histogram, 1000, func() *routeAccumulator {
 				return s.getOrCreateGwAccumulator(route)
 			})
 		}
@@ -401,25 +360,28 @@ func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily,
 // sum and count are all taken from the new process. Every bucket is kept,
 // those that did not grow too, so that they still bound the ones above.
 func (s *MetricsScraper) histogramDelta(key string, h *dto.Histogram, unit float64,
-	newCounters map[string]float64, acc func() *routeAccumulator) {
+	acc func() *routeAccumulator) {
+	c := &s.counters
 	count := float64(h.GetSampleCount())
 	sum := h.GetSampleSum() * unit
 	countKey, sumKey := key+"|count", key+"|sum"
-	newCounters[countKey], newCounters[sumKey] = count, sum
+	c.record(countKey, count)
+	c.record(sumKey, sum)
 	bucketKey := func(le float64) string { return fmt.Sprintf("%s|le|%v", key, le) }
 	for _, b := range h.Bucket {
-		newCounters[bucketKey(b.GetUpperBound()*unit)] = float64(b.GetCumulativeCount())
+		c.record(bucketKey(b.GetUpperBound()*unit), float64(b.GetCumulativeCount()))
 	}
-	if s.firstScrape {
+	if c.skip {
 		return
 	}
-	prevCount, seen := s.prevCounters[countKey]
+	prevCount, seen := c.last(countKey)
 	reset := !seen || count < prevCount
 	delta := func(k string, v float64) float64 {
 		if reset {
 			return v
 		}
-		return math.Max(0, v-s.prevCounters[k])
+		prev, _ := c.last(k)
+		return math.Max(0, v-prev)
 	}
 	countDelta := delta(countKey, count)
 	if countDelta == 0 {
@@ -446,20 +408,6 @@ func (s *MetricsScraper) getOrCreateGwAccumulator(routeID string) *routeAccumula
 	acc := s.getOrCreateAccumulator(routeID, "")
 	acc.byID = true
 	return acc
-}
-
-// computeDelta calculates delta between current value and previous, handling counter resets.
-func (s *MetricsScraper) computeDelta(key string, currentVal float64) float64 {
-	prev, ok := s.prevCounters[key]
-	if !ok {
-		return currentVal
-	}
-	delta := currentVal - prev
-	if delta < 0 {
-		// Counter reset (e.g., APISIX restart)
-		return currentVal
-	}
-	return delta
 }
 
 // accumulatorKey builds the map key for route+consumer combination.

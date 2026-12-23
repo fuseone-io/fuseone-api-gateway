@@ -77,7 +77,7 @@ type AlertConfig struct {
 
 type MetricsConfig struct {
 	Enabled           bool   `mapstructure:"enabled"`
-	ScrapeURL         string `mapstructure:"scrape_url"` // comma-separated Prometheus endpoints (APISIX and/or fuseone-gw)
+	ScrapeURL         string `mapstructure:"scrape_url"` // comma-separated Prometheus endpoints, one per gateway replica; counts are added (see scrapeSources)
 	ScrapeIntervalSec int    `mapstructure:"scrape_interval_sec"`
 	FlushIntervalSec  int    `mapstructure:"flush_interval_sec"`
 	TTL1mDays         int    `mapstructure:"ttl_1m_days"`

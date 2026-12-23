@@ -4,11 +4,8 @@
 package service
 
 import (
-	"context"
 	"fmt"
 	"math"
-	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -135,11 +132,9 @@ apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host=""
 
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
-	// First scrape only records prevCounters, no deltas
+	// First scrape only records the base, no deltas
 	s.processMetrics(families)
 	if len(s.accumulators) != 0 {
 		t.Fatalf("first scrape should not produce accumulators, got %d", len(s.accumulators))
@@ -190,8 +185,6 @@ apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host=""
 func TestProcessMetrics_CounterDelta(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	scrape1 := `# TYPE apisix_http_status counter
@@ -219,8 +212,6 @@ apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",se
 func TestProcessMetrics_CounterReset(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	// First scrape: counter at 100
@@ -257,8 +248,6 @@ apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",se
 func TestFlush_ProducesCorrectRows(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
 	}
 
@@ -333,8 +322,6 @@ apisix_http_latency_count{type="apisix",route="api-v1",service_id="",consumer=""
 func TestProcessMetrics_ConsumerLabel(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	// Scrape 1: two consumers on the same route
@@ -394,8 +381,6 @@ apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host=""
 func TestFlush_ConsumerInRows(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
 	}
 
@@ -446,8 +431,6 @@ apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_hos
 func TestProcessMetrics_MultiNode(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	// Scrape 1: two nodes, each with different counter values
@@ -482,8 +465,6 @@ func TestProcessMetrics_FuseoneGw(t *testing.T) {
 	resolver.setRoutes(map[string]string{"Orders API - List orders": "00000000000000000020"})
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		routeResolver: resolver,
 	}
 	scrape := func(ok, blocked, le5ms, le10ms, inf int, sum float64) {
@@ -537,8 +518,6 @@ func gwScraper(t *testing.T) (*MetricsScraper, func(le2500, le5000, inf int, sum
 	t.Helper()
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
 	}
 	return s, func(le2500, le5000, inf int, sum float64) {
@@ -599,8 +578,8 @@ func TestScraper_ForgetsSeriesThatAreGone(t *testing.T) {
 	s, scrape := gwScraper(t)
 	scrape(10, 10, 10, 1)
 	s.processMetrics(map[string]*dto.MetricFamily{})
-	if len(s.prevCounters) != 0 {
-		t.Errorf("after an empty scrape: %d series kept", len(s.prevCounters))
+	if len(s.counters.prev) != 0 {
+		t.Errorf("after an empty scrape: %d series kept", len(s.counters.prev))
 	}
 	scrape(12, 12, 12, 1.2)
 	if r := s.buildRows()[0]; r.RequestsTotal != 12 {
@@ -620,34 +599,5 @@ func TestRouteNameResolver_ReverseLookup(t *testing.T) {
 	}
 	if got := r.Resolve("Orders"); got != "1" {
 		t.Errorf("Orders: got %q", got)
-	}
-}
-
-// METRICS_SCRAPE_URL may list several sources (APISIX and fuseone-gw side
-// by side): one scrape reads them all, or none if one fails, so that the
-// series of the one that failed are not counted again when it is back.
-func TestScrapeAll_ReadsEverySourceOrNone(t *testing.T) {
-	serve := func(status int, body string) *httptest.Server {
-		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			w.WriteHeader(status)
-			_, _ = w.Write([]byte(body))
-		}))
-	}
-	apisix := serve(200, "# TYPE apisix_http_status counter\napisix_http_status{route=\"a\",code=\"200\"} 1\n")
-	defer apisix.Close()
-	gw := serve(200, "# TYPE fuseone_gw_requests_total counter\nfuseone_gw_requests_total{route=\"r\",status=\"200\"} 2\n")
-	defer gw.Close()
-	down := serve(503, "")
-	defer down.Close()
-
-	families, err := scrapeAll(context.Background(), http.DefaultClient, apisix.URL+", "+gw.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if families["apisix_http_status"] == nil || families["fuseone_gw_requests_total"] == nil {
-		t.Errorf("families: %v", families)
-	}
-	if _, err := scrapeAll(context.Background(), http.DefaultClient, apisix.URL+","+down.URL); err == nil {
-		t.Error("a source down: want an error")
 	}
 }

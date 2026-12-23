@@ -42,8 +42,7 @@ type AIMetricsScraper struct {
 
 	mu           sync.Mutex
 	accumulators map[string]*aiTokenAccumulator
-	prevCounters map[string]float64
-	firstScrape  bool
+	counters     counters
 	costModels   model.CostModels
 }
 
@@ -62,8 +61,6 @@ func NewAIMetricsScraper(
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 		routeResolver: routeResolver,
 		accumulators:  make(map[string]*aiTokenAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 	}
 }
 
@@ -119,20 +116,36 @@ func (s *AIMetricsScraper) refreshCostModels(ctx context.Context) {
 }
 
 func (s *AIMetricsScraper) scrapeOnce(ctx context.Context) error {
-	families, err := scrapeAll(ctx, s.httpClient, s.cfg.ScrapeURL)
-	if err != nil {
-		return err
-	}
+	sources := scrapeSources(ctx, s.httpClient, s.cfg.ScrapeURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.processAIMetrics(families)
-	return nil
+	s.processSources(sources)
+	return sourceErrors(sources)
 }
 
+// processAIMetrics reads one source's families: a scraper with one endpoint.
 func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamily) {
-	newCounters := make(map[string]float64)
+	s.processSources([]scraped{{families: families}})
+}
+
+// processSources accumulates what each source's counters grew by (see
+// counters).
+func (s *AIMetricsScraper) processSources(sources []scraped) {
+	s.counters.begin()
+	for _, src := range sources {
+		if src.err != nil {
+			s.counters.keep(src.url)
+			continue
+		}
+		s.counters.source(src.url)
+		s.processFamilies(src.families)
+	}
+	s.counters.end(sources)
+}
+
+func (s *AIMetricsScraper) processFamilies(families map[string]*dto.MetricFamily) {
 
 	// Process apisix_ai_llm_prompt_tokens_total (counter per route/provider/model)
 	if fam, ok := families["apisix_ai_llm_prompt_tokens_total"]; ok {
@@ -146,14 +159,7 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 			}
 
 			key := fmt.Sprintf("ai_prompt|%s|%s|%s|%s", route, provider, modelName, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -175,14 +181,7 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 			}
 
 			key := fmt.Sprintf("ai_completion|%s|%s|%s|%s", route, provider, modelName, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -204,14 +203,7 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 			}
 
 			key := fmt.Sprintf("ai_requests|%s|%s|%s|%s", route, provider, modelName, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -221,20 +213,13 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 		}
 	}
 
-	s.processGwAIMetrics(families, newCounters)
-
-	// Series no longer shown are forgotten (see MetricsScraper).
-	s.prevCounters = newCounters
-
-	if s.firstScrape {
-		s.firstScrape = false
-	}
+	s.processGwAIMetrics(families)
 }
 
 // processGwAIMetrics reads fuseone-gw's token counters, labelled by route
 // ID, instance (node), provider and model. The gateway counts no requests
 // per model: those stay zero, rather than guessed from the tokens.
-func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFamily, newCounters map[string]float64) {
+func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFamily) {
 	for _, family := range []struct {
 		name string
 		add  func(*aiTokenAccumulator, int)
@@ -255,30 +240,13 @@ func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFam
 				continue
 			}
 			key := fmt.Sprintf("gw|%s|%s|%s|%s|%s", family.name, route, node, provider, modelName)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-			if s.firstScrape {
-				continue
-			}
-			if delta := s.computeDelta(key, val); delta > 0 {
+			if delta := s.counters.delta(key, m.Counter.GetValue()); delta > 0 {
 				acc := s.getOrCreateAccumulator(route, "", provider, modelName)
 				acc.byID = true
 				family.add(acc, int(delta))
 			}
 		}
 	}
-}
-
-func (s *AIMetricsScraper) computeDelta(key string, currentVal float64) float64 {
-	prev, ok := s.prevCounters[key]
-	if !ok {
-		return currentVal
-	}
-	delta := currentVal - prev
-	if delta < 0 {
-		return currentVal
-	}
-	return delta
 }
 
 func (s *AIMetricsScraper) getOrCreateAccumulator(route, consumer, provider, modelName string) *aiTokenAccumulator {
