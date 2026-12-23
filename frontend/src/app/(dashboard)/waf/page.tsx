@@ -70,7 +70,9 @@ import {
   bindingConflict,
   emptyWafForm,
   formFromProfile,
+  pickerTargets,
   profileFromForm,
+  targetOwners,
   type WafField,
   type WafForm,
 } from "@/lib/waf-profiles"
@@ -149,7 +151,13 @@ export default function WafPage() {
     }
   }
 
-  const label = (list: WafTarget[], id: string) => list.find((x) => x.id === id)?.label ?? id
+  // labels by id: a profile row names many, the catalog may hold thousands
+  const labels = useMemo(() => {
+    const m = new Map<string, string>()
+    for (const x of [...routes, ...services]) m.set(x.id, x.label)
+    return m
+  }, [routes, services])
+  const label = (_list: WafTarget[], id: string) => labels.get(id) ?? id
 
   const row = (p: WafProfile) => {
     const left = p.exclude ?? []
@@ -225,6 +233,14 @@ export default function WafPage() {
   }
 
   const form = editing?.form
+  const editingId = form?.id ?? ""
+  const owners = useMemo(
+    () => ({
+      routes: targetOwners(profiles, "routes", editingId),
+      services: targetOwners(profiles, "services", editingId),
+    }),
+    [profiles, editingId],
+  )
   const fieldError = (field: WafField) =>
     invalid === field ? <p className="text-xs text-destructive">{t(`invalid.${field}`)}</p> : null
 
@@ -232,15 +248,16 @@ export default function WafPage() {
   const picker = (kind: "routes" | "services", list: WafTarget[], empty: string) => {
     if (!form) return null
     const chosen = form[kind]
-    const owner = (id: string) =>
-      profiles.find((p) => p.id !== form.id && (p[kind] ?? []).includes(id))?.id
+    const picked = new Set(chosen)
+    const owner = (id: string) => owners[kind].get(id)
+    const shown = pickerTargets(list, chosen)
     return (
       <div className="grid gap-1.5">
         <Label>{t(kind)}</Label>
         <ScrollArea className="h-40 rounded-md border">
           <div className="grid gap-1 p-2">
-            {list.length === 0 && <p className="p-2 text-sm text-muted-foreground">{empty}</p>}
-            {list.map((x) => {
+            {shown.length === 0 && <p className="p-2 text-sm text-muted-foreground">{empty}</p>}
+            {shown.map((x) => {
               const other = owner(x.id)
               return (
                 <label
@@ -248,7 +265,7 @@ export default function WafPage() {
                   className={`flex items-center gap-2 rounded px-1 py-0.5 text-sm ${other ? "opacity-50" : ""}`}
                 >
                   <Checkbox
-                    checked={chosen.includes(x.id)}
+                    checked={picked.has(x.id)}
                     disabled={!!other}
                     onCheckedChange={(v) =>
                       set({ [kind]: v ? [...chosen, x.id] : chosen.filter((c) => c !== x.id) })
@@ -260,6 +277,9 @@ export default function WafPage() {
                     <span className="ml-auto shrink-0 text-xs text-muted-foreground">
                       {t("inProfile", { profile: other })}
                     </span>
+                  )}
+                  {x.missing && (
+                    <span className="ml-auto shrink-0 text-xs text-destructive">{t("targetGone")}</span>
                   )}
                 </label>
               )

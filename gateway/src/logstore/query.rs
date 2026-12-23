@@ -120,10 +120,22 @@ impl Query {
         self.waf.is_some() || self.waf_profile.is_some() || self.waf_rule.is_some()
     }
 
-    /// Whether only requests where the WAF matched rules can match.
+    /// Whether only requests where the WAF matched rules can match (a
+    /// block by a rule that logs nothing has none: verdicts are looked up
+    /// by `waf_verdict`).
     fn needs_waf_rules(&self) -> bool {
         self.waf_rule.is_some()
-            || matches!(self.waf.as_deref(), Some("events" | "detected" | "blocked"))
+    }
+
+    /// Whether a row group whose verdicts lie between `lo` and `hi` may hold
+    /// the verdict asked for.
+    fn verdicts_may_match(&self, lo: &[u8], hi: &[u8]) -> bool {
+        let wanted: &[&[u8]] = match self.waf.as_deref() {
+            Some("events") => &[b"blocked", b"detected"],
+            Some(w) => &[w.as_bytes()],
+            None => return true,
+        };
+        wanted.iter().any(|w| lo <= *w && *w <= hi)
     }
 
     /// Values a row group must hold, by bloom-filtered column.
@@ -220,6 +232,7 @@ async fn read_file(
     let columns = meta.file_metadata().schema_descr().columns().to_vec();
     let index = |name: &str| columns.iter().position(|c| c.name() == name);
     let (time, status) = (index("timestamp"), index("status"));
+    let verdict = index("waf_verdict").filter(|_| q.waf.is_some());
     // a column all null in a row group: no verdict there (or no matches)
     let waf_column = if q.needs_waf_rules() {
         index("waf_rules")
@@ -276,6 +289,14 @@ async fn read_file(
             if empty {
                 scanned.row_groups_skipped += 1;
                 continue;
+            }
+        }
+        if let Some(Statistics::ByteArray(s)) = verdict.and_then(|c| rg.column(c).statistics()) {
+            if let (Some(lo), Some(hi)) = (s.min_opt(), s.max_opt()) {
+                if !q.verdicts_may_match(lo.data(), hi.data()) {
+                    scanned.row_groups_skipped += 1;
+                    continue;
+                }
             }
         }
         for (c, v) in &blooms {
@@ -558,6 +579,40 @@ pub(crate) mod tests {
             "{:?}",
             p.scanned
         );
+    }
+
+    // A request blocked by a rule that logs nothing has a verdict and no
+    // rules: the verdict filters find it, and groups where every request
+    // passed are still skipped.
+    #[tokio::test]
+    async fn a_block_without_messages_is_an_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = three_hours()
+            .into_iter()
+            .zip(0u32..)
+            .map(|(r, i)| Record {
+                waf_profile: Some("p".into()),
+                waf_verdict: Some(if i == 75 { "blocked" } else { "pass" }.into()),
+                waf_rules: None,
+                ..r
+            })
+            .collect();
+        let b = store(tmp.path(), &recs, 60).await;
+        for verdict in ["blocked", "events"] {
+            let mut q = query();
+            q.waf = Some(verdict.into());
+            let p = run(&b, &q).await.unwrap();
+            assert_eq!(p.records.len(), 1, "{verdict}");
+            assert_eq!(
+                p.scanned.row_groups_skipped,
+                p.scanned.row_groups - 1,
+                "{verdict}: {:?}",
+                p.scanned
+            );
+        }
+        let mut q = query();
+        q.waf = Some("detected".into());
+        assert!(run(&b, &q).await.unwrap().records.is_empty());
     }
 
     #[tokio::test]

@@ -38,4 +38,6 @@ export interface WafTarget {
   id: string
   label: string
   detail: string
+  /** A profile names it, but it is no longer there (deleted). */
+  missing?: boolean
 }

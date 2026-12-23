@@ -8,6 +8,8 @@ import {
   formFromProfile,
   profileFromForm,
   bindingConflict,
+  pickerTargets,
+  targetOwners,
 } from "@/lib/waf-profiles"
 import type { WafProfile } from "@/types/waf-profile"
 
@@ -83,6 +85,27 @@ describe("profileFromForm", () => {
     })
   })
 
+  it("refuses a rule removed twice and a limit below one byte", () => {
+    const base = { ...emptyWafForm(), id: "p" }
+    expect(profileFromForm({ ...base, removeRules: "920350\n920350" })).toEqual({
+      ok: false,
+      field: "removeRules",
+    })
+    expect(profileFromForm({ ...base, removeRules: "920350, 920350" })).toEqual({
+      ok: false,
+      field: "removeRules",
+    })
+    expect(profileFromForm({ ...base, bodyLimitKiB: "0.0001" })).toEqual({ ok: false, field: "bodyLimit" })
+    // one byte, and the most there is
+    const one = profileFromForm({ ...base, bodyLimitKiB: String(1 / 1024) })
+    expect(one.ok && one.profile.body_limit).toBe(1)
+    const most = profileFromForm({ ...base, bodyLimitKiB: String(64 * 1024) })
+    expect(most.ok && most.profile.body_limit).toBe(64 * 1024 * 1024)
+    // 1025 bytes come back as they were
+    const odd = profileFromForm({ ...base, bodyLimitKiB: String(1025 / 1024) })
+    expect(odd.ok && odd.profile.body_limit).toBe(1025)
+  })
+
   it("round-trips a stored profile", () => {
     const p: WafProfile = {
       id: "p",
@@ -119,6 +142,34 @@ describe("bindingConflict", () => {
   })
   it("lets a profile keep its own", () => {
     expect(bindingConflict(profiles, "a", ["r1"], ["s1"])).toBeNull()
+  })
+})
+
+describe("pickerTargets", () => {
+  const catalog = [
+    { id: "r1", label: "Orders", detail: "/orders" },
+    { id: "r2", label: "Payments", detail: "/payments" },
+  ]
+  it("lists the catalog, then the ids chosen that are gone from it", () => {
+    expect(pickerTargets(catalog, ["r2", "gone"])).toEqual([
+      ...catalog,
+      { id: "gone", label: "gone", detail: "", missing: true },
+    ])
+  })
+  it("adds nothing when every choice is there", () => {
+    expect(pickerTargets(catalog, ["r1"])).toEqual(catalog)
+  })
+})
+
+describe("targetOwners", () => {
+  it("finds who names each target, leaving out the profile edited", () => {
+    const profiles: WafProfile[] = [
+      { id: "a", routes: ["r1"] },
+      { id: "b", routes: ["r2"] },
+    ]
+    const owners = targetOwners(profiles, "routes", "a")
+    expect(owners.get("r2")).toBe("b")
+    expect(owners.has("r1")).toBe(false)
   })
 })
 

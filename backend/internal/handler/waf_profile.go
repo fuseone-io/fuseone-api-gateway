@@ -13,6 +13,8 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+
+	"github.com/fuseone/api-gateway/internal/repository"
 )
 
 // wafProfileKind is the gateway resource kind of WAF profiles.
@@ -24,8 +26,8 @@ const wafProfileKind = "waf_profiles"
 func NewWafProfileHandler(store FlowStore, envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *GatewayOnlyHandler {
 	h := &GatewayOnlyHandler{store: store, envOf: envOf, audit: audit,
 		kind: wafProfileKind, noun: "WAF profile", validate: validateWafProfile}
-	h.conflict = h.wafProfileConflict
-	h.inUse = h.wafProfileInUse
+	h.conflict = wafProfileConflict
+	h.inUse = wafProfileInUse
 	return h
 }
 
@@ -141,10 +143,10 @@ type wafNames struct {
 
 // wafProfileConflict refuses a profile naming a route or service another
 // one names: fuseone-gw would not serve such a route.
-func (h *GatewayOnlyHandler) wafProfileConflict(ctx context.Context, env uuid.UUID, id string, value json.RawMessage) error {
+func wafProfileConflict(list repository.Lister, id string, value json.RawMessage) error {
 	var mine wafNames
 	_ = json.Unmarshal(value, &mine)
-	others, err := h.store.List(ctx, env, wafProfileKind)
+	others, err := list(wafProfileKind)
 	if err != nil {
 		return err
 	}
@@ -155,12 +157,12 @@ func (h *GatewayOnlyHandler) wafProfileConflict(ctx context.Context, env uuid.UU
 		}
 		for _, r := range mine.Routes {
 			if slices.Contains(other.Routes, r) {
-				return fmt.Errorf("route %s is already in WAF profile %s", r, other.ID)
+				return invalid("route %s is already in WAF profile %s", r, other.ID)
 			}
 		}
 		for _, s := range mine.Services {
 			if slices.Contains(other.Services, s) {
-				return fmt.Errorf("service %s is already in WAF profile %s", s, other.ID)
+				return invalid("service %s is already in WAF profile %s", s, other.ID)
 			}
 		}
 	}
@@ -168,8 +170,8 @@ func (h *GatewayOnlyHandler) wafProfileConflict(ctx context.Context, env uuid.UU
 }
 
 // wafProfileInUse names the platform flow binding the profile, if any.
-func (h *GatewayOnlyHandler) wafProfileInUse(ctx context.Context, env uuid.UUID, id string) (string, error) {
-	flows, err := h.store.List(ctx, env, platformFlowKind)
+func wafProfileInUse(list repository.Lister, id string) (string, error) {
+	flows, err := list(platformFlowKind)
 	if err != nil {
 		return "", err
 	}

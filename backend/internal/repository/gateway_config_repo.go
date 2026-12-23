@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -136,6 +137,55 @@ func (r *GatewayConfigRepository) Insert(ctx context.Context, env uuid.UUID, kin
 	})
 }
 
+// Lister lists the resources of a kind, inside a Write's transaction.
+type Lister func(kind string) ([]json.RawMessage, error)
+
+// Write is a change checked against the other resources: Check runs under
+// the environment's revision lock, with the change, so two writes that
+// each check the other is absent cannot both pass. Its error is returned
+// as is, and nothing changes.
+type Write struct {
+	Kind, ID string
+	Value    json.RawMessage
+	// Create: ErrExists if the id is in use. Delete: Value is not used.
+	Create, Delete bool
+	Check          func(list Lister) error
+}
+
+// Write applies w; the revision moves only if something changed.
+func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Write) (int64, error) {
+	if err := checkKind(w.Kind); err != nil {
+		return 0, err
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		if w.Check != nil {
+			list := func(kind string) ([]json.RawMessage, error) { return listIn(ctx, tx, env, kind) }
+			if err := w.Check(list); err != nil {
+				return false, err
+			}
+		}
+		var (
+			tag pgconn.CommandTag
+			err error
+		)
+		switch {
+		case w.Delete:
+			tag, err = tx.Exec(ctx, `DELETE FROM gateway_resources
+				WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, w.Kind, w.ID)
+		case w.Create:
+			tag, err = tx.Exec(ctx, `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+				VALUES ($1, $2, $3, $4, $5) ON CONFLICT (environment_id, kind, resource_id) DO NOTHING`,
+				env, w.Kind, w.ID, w.Value, next)
+			if err == nil && tag.RowsAffected() == 0 {
+				err = ErrExists
+			}
+		default:
+			tag, err = tx.Exec(ctx, upsertResource, env, w.Kind, w.ID, w.Value, next)
+		}
+		return err == nil && tag.RowsAffected() > 0, err
+	})
+}
+
 // Delete removes a resource; the revision moves only if it existed.
 func (r *GatewayConfigRepository) Delete(ctx context.Context, env uuid.UUID, kind, id string) (int64, error) {
 	if err := checkKind(kind); err != nil {
@@ -245,7 +295,16 @@ func (r *GatewayConfigRepository) List(ctx context.Context, env uuid.UUID, kind 
 	if err := checkKind(kind); err != nil {
 		return nil, err
 	}
-	rows, err := r.pool.Query(ctx, `SELECT value FROM gateway_resources
+	return listIn(ctx, r.pool, env, kind)
+}
+
+// querier is a pool or a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func listIn(ctx context.Context, q querier, env uuid.UUID, kind string) ([]json.RawMessage, error) {
+	rows, err := q.Query(ctx, `SELECT value FROM gateway_resources
 		WHERE environment_id = $1 AND kind = $2 ORDER BY resource_id`, env, kind)
 	if err != nil {
 		return nil, err

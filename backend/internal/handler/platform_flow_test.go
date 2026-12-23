@@ -24,6 +24,48 @@ type fakeFlowStore struct {
 	items map[string]json.RawMessage
 	// resources of other kinds, by kind then id
 	others map[string]map[string]json.RawMessage
+	// mu is the environment's lock: Write holds it while it checks
+	mu sync.Mutex
+	// duringCheck, when set, runs inside a Write's check
+	duringCheck func()
+	// fail, when set, fails every read and write
+	fail error
+}
+
+func (f *fakeFlowStore) Write(_ context.Context, env uuid.UUID, w repository.Write) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		return 0, f.fail
+	}
+	if w.Check != nil {
+		list := func(kind string) ([]json.RawMessage, error) {
+			out := []json.RawMessage{}
+			for _, v := range f.bucket(env, kind) {
+				out = append(out, v)
+			}
+			if f.duringCheck != nil {
+				f.duringCheck()
+			}
+			return out, nil
+		}
+		if err := w.Check(list); err != nil {
+			return 0, err
+		}
+	}
+	b := f.bucket(env, w.Kind)
+	switch {
+	case w.Delete:
+		delete(b, w.ID)
+	case w.Create:
+		if _, ok := b[w.ID]; ok {
+			return 0, repository.ErrExists
+		}
+		b[w.ID] = w.Value
+	default:
+		b[w.ID] = w.Value
+	}
+	return 1, nil
 }
 
 // bucket is where the store keeps `kind`: items for platform flows.
@@ -44,6 +86,9 @@ func (f *fakeFlowStore) bucket(env uuid.UUID, kind string) map[string]json.RawMe
 }
 
 func (f *fakeFlowStore) List(_ context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error) {
+	if f.fail != nil {
+		return nil, f.fail
+	}
 	out := []json.RawMessage{}
 	for _, v := range f.bucket(env, kind) {
 		out = append(out, v)
@@ -263,5 +308,19 @@ func TestCreatingAFlowWithAnIDInUse(t *testing.T) {
 	// an update still replaces
 	if w := call(r, "PUT", "/platform-flows/auth", `{"name":"Edited"}`); w.Code != http.StatusOK {
 		t.Fatalf("update: %d", w.Code)
+	}
+}
+
+// A flow binds a WAF profile that exists: fuseone-gw answers 503 on its
+// routes otherwise.
+func TestAFlowBindsAnExistingWafProfile(t *testing.T) {
+	r, store, _ := flowRouter(t)
+	body := `{"stage":"pre","uris":["/*"],"plugins":{"waf":{"profile":"edge"}}}`
+	if w := call(r, "PUT", "/platform-flows/f", body); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing profile: %d %s", w.Code, w.Body)
+	}
+	store.bucket(store.env, "waf_profiles")["edge"] = json.RawMessage(`{"id":"edge"}`)
+	if w := call(r, "PUT", "/platform-flows/f", body); w.Code != http.StatusOK {
+		t.Fatalf("existing profile: %d %s", w.Code, w.Body)
 	}
 }

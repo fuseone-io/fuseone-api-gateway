@@ -34,6 +34,23 @@ type FlowStore interface {
 	// Insert stores a new resource, repository.ErrExists if the id is in use.
 	Insert(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error)
 	Delete(ctx context.Context, env uuid.UUID, kind, id string) (int64, error)
+	// Write makes a change checked against the other resources under the
+	// environment's lock (repository.Write).
+	Write(ctx context.Context, env uuid.UUID, w repository.Write) (int64, error)
+}
+
+// refusal is a change the other resources do not allow: the request's
+// fault (status), not the store's.
+type refusal struct {
+	status int
+	code   string
+	msg    string
+}
+
+func (r *refusal) Error() string { return r.msg }
+
+func invalid(format string, args ...any) error {
+	return &refusal{http.StatusBadRequest, "VALIDATION_ERROR", fmt.Sprintf(format, args...)}
 }
 
 // Auditor records who changed what (middleware.AuditLogger).
@@ -54,10 +71,12 @@ type GatewayOnlyHandler struct {
 	kind, noun string
 	// validate checks a resource's fields; it returns it with its id set.
 	validate func(id string, body []byte) (json.RawMessage, error)
-	// conflict, when set, checks a resource against the others stored.
-	conflict func(ctx context.Context, env uuid.UUID, id string, value json.RawMessage) error
-	// inUse, when set, tells why a resource cannot be deleted.
-	inUse func(ctx context.Context, env uuid.UUID, id string) (string, error)
+	// conflict, when set, checks a resource against the others stored,
+	// with the write: a *refusal, or the store's error.
+	conflict func(list repository.Lister, id string, value json.RawMessage) error
+	// inUse, when set, tells why a resource cannot be deleted (with the
+	// delete, as conflict).
+	inUse func(list repository.Lister, id string) (string, error)
 }
 
 // PlatformFlowHandler manages platform flows: policies fuseone-gw runs on
@@ -66,7 +85,36 @@ type PlatformFlowHandler = GatewayOnlyHandler
 
 func NewPlatformFlowHandler(store FlowStore, envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *PlatformFlowHandler {
 	return &GatewayOnlyHandler{store: store, envOf: envOf, audit: audit,
-		kind: platformFlowKind, noun: "platform flow", validate: validateFlow}
+		kind: platformFlowKind, noun: "platform flow", validate: validateFlow,
+		conflict: flowProfileExists}
+}
+
+// flowProfileExists refuses a flow binding a WAF profile that is not there:
+// fuseone-gw would answer its routes 503.
+func flowProfileExists(list repository.Lister, _ string, value json.RawMessage) error {
+	var flow struct {
+		Plugins struct {
+			Waf *struct {
+				Profile string `json:"profile"`
+			} `json:"waf"`
+		} `json:"plugins"`
+	}
+	if json.Unmarshal(value, &flow) != nil || flow.Plugins.Waf == nil || flow.Plugins.Waf.Profile == "" {
+		return nil
+	}
+	profiles, err := list(wafProfileKind)
+	if err != nil {
+		return err
+	}
+	for _, raw := range profiles {
+		var p struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &p) == nil && p.ID == flow.Plugins.Waf.Profile {
+			return nil
+		}
+	}
+	return invalid("WAF profile %s does not exist", flow.Plugins.Waf.Profile)
 }
 
 // maxExactInt is the largest integer a JSON number keeps exactly (2^53 - 1).
@@ -187,10 +235,6 @@ func (h *GatewayOnlyHandler) Get(c *gin.Context) {
 }
 
 func (h *GatewayOnlyHandler) save(c *gin.Context, id, action string, status int) {
-	write := h.store.Put
-	if action == "CREATE" {
-		write = h.store.Insert
-	}
 	env, ok := h.env(c)
 	if !ok {
 		return
@@ -205,14 +249,16 @@ func (h *GatewayOnlyHandler) save(c *gin.Context, id, action string, status int)
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", err.Error()))
 		return
 	}
+	w := repository.Write{Kind: h.kind, ID: id, Value: value, Create: action == "CREATE"}
 	if h.conflict != nil {
-		if err := h.conflict(c.Request.Context(), env, id, value); err != nil {
-			c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", err.Error()))
-			return
-		}
+		w.Check = func(list repository.Lister) error { return h.conflict(list, id, value) }
 	}
-	if _, err := write(c.Request.Context(), env, h.kind, id, value); errors.Is(err, repository.ErrExists) {
+	var refused *refusal
+	if _, err := h.store.Write(c.Request.Context(), env, w); errors.Is(err, repository.ErrExists) {
 		c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", "a "+h.noun+" with this id exists"))
+		return
+	} else if errors.As(err, &refused) {
+		c.JSON(refused.status, model.NewErrorResponse(refused.code, refused.msg))
 		return
 	} else if err != nil {
 		h.audit.LogError(c, action, h.kind, &id, auditSummary(value), auditError(err))
@@ -253,18 +299,21 @@ func (h *GatewayOnlyHandler) Delete(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
+	w := repository.Write{Kind: h.kind, ID: id, Delete: true}
 	if h.inUse != nil {
-		why, err := h.inUse(c.Request.Context(), env, id)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
-			return
-		}
-		if why != "" {
-			c.JSON(http.StatusConflict, model.NewErrorResponse("IN_USE", why))
-			return
+		w.Check = func(list repository.Lister) error {
+			why, err := h.inUse(list, id)
+			if err == nil && why != "" {
+				err = &refusal{http.StatusConflict, "IN_USE", why}
+			}
+			return err
 		}
 	}
-	if _, err := h.store.Delete(c.Request.Context(), env, h.kind, id); err != nil {
+	var refused *refusal
+	if _, err := h.store.Write(c.Request.Context(), env, w); errors.As(err, &refused) {
+		c.JSON(refused.status, model.NewErrorResponse(refused.code, refused.msg))
+		return
+	} else if err != nil {
 		h.audit.LogError(c, "DELETE", h.kind, &id, "", auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return

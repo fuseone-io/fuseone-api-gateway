@@ -6,9 +6,11 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -136,5 +138,37 @@ func TestWafProfilesFollowTheGatewayContract(t *testing.T) {
 		if w := call(r, "PUT", "/waf-profiles/p", string(p)); w.Code != http.StatusOK {
 			t.Errorf("refused %s: %d %s", p, w.Code, w.Body)
 		}
+	}
+}
+
+// Two edits that name the same route cannot both pass: the check is made
+// with the write, under the store's lock (repository.Write). The second
+// edit comes while the first is being checked.
+func TestTwoProfilesCannotTakeTheSameRouteAtOnce(t *testing.T) {
+	r, store, _ := wafRouter(t)
+	second := make(chan int)
+	store.duringCheck = func() {
+		store.duringCheck = nil
+		go func() { second <- call(r, "PUT", "/waf-profiles/b", `{"routes":["orders"]}`).Code }()
+		time.Sleep(20 * time.Millisecond)
+	}
+	first := call(r, "PUT", "/waf-profiles/a", `{"routes":["orders"]}`).Code
+	if s := <-second; first != http.StatusOK || s != http.StatusBadRequest {
+		t.Fatalf("first edit %d, second %d: want 200 then 400", first, s)
+	}
+	if n := len(store.bucket(store.env, "waf_profiles")); n != 1 {
+		t.Fatalf("profiles: %d", n)
+	}
+}
+
+// A store that fails is the service's fault, not the form's.
+func TestAStoreFailureIsNotAValidationError(t *testing.T) {
+	r, store, _ := wafRouter(t)
+	store.fail = errors.New("connection refused")
+	if w := call(r, "PUT", "/waf-profiles/a", `{"routes":["orders"]}`); w.Code != http.StatusInternalServerError {
+		t.Fatalf("put: %d %s", w.Code, w.Body)
+	}
+	if w := call(r, "DELETE", "/waf-profiles/a", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("delete: %d %s", w.Code, w.Body)
 	}
 }

@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import type { WafProfile } from "@/types/waf-profile"
+import type { WafProfile, WafTarget } from "@/types/waf-profile"
 
 /** Core Rule Set groups a profile may leave out (the gateway refuses the
  * others: they set up, score and report). `stack` ones only apply to some
@@ -100,12 +100,17 @@ export function profileFromForm(
 ): { ok: true; profile: WafProfile } | { ok: false; field: WafField } {
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(form.id)) return { ok: false, field: "id" }
   const removeRules = lines(form.removeRules)
-  if (removeRules.some((r) => !/^\d+(-\d+)?$/.test(r))) return { ok: false, field: "removeRules" }
+  if (removeRules.some((r) => !/^\d+(-\d+)?$/.test(r)) || new Set(removeRules).size !== removeRules.length) {
+    return { ok: false, field: "removeRules" }
+  }
   let bodyLimit: number | undefined
   if (form.bodyLimitKiB.trim()) {
-    const kib = Number(form.bodyLimitKiB.trim())
-    if (!Number.isFinite(kib) || kib <= 0 || kib > MAX_BODY_LIMIT_KIB) return { ok: false, field: "bodyLimit" }
-    bodyLimit = Math.round(kib * 1024)
+    // what the gateway takes: a whole number of bytes, 1 to 64 MiB
+    const bytes = Math.round(Number(form.bodyLimitKiB.trim()) * 1024)
+    if (!Number.isFinite(bytes) || bytes < 1 || bytes > MAX_BODY_LIMIT_KIB * 1024) {
+      return { ok: false, field: "bodyLimit" }
+    }
+    bodyLimit = bytes
   }
   const directives = form.directives.trim()
   if (directives.split("\n").some((l) => /^include/i.test(l.trimStart()))) {
@@ -144,4 +149,28 @@ export function bindingConflict(
     if (s) return { kind: "service", id: s, profile: p.id }
   }
   return null
+}
+
+/** The targets a picker offers: the catalog, then the ids the profile names
+ * that are no longer in it (deleted), so that they can be taken out. */
+export function pickerTargets(catalog: WafTarget[], chosen: string[]): WafTarget[] {
+  const known = new Set(catalog.map((t) => t.id))
+  const gone = chosen
+    .filter((id) => !known.has(id))
+    .map((id) => ({ id, label: id, detail: "", missing: true }))
+  return gone.length ? [...catalog, ...gone] : catalog
+}
+
+/** Who names each route (or service), other than the profile `editing`. */
+export function targetOwners(
+  profiles: WafProfile[],
+  kind: "routes" | "services",
+  editing: string,
+): Map<string, string> {
+  const owners = new Map<string, string>()
+  for (const p of profiles) {
+    if (p.id === editing) continue
+    for (const id of p[kind] ?? []) if (!owners.has(id)) owners.set(id, p.id)
+  }
+  return owners
 }

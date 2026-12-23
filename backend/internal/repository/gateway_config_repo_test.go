@@ -265,3 +265,64 @@ func TestGatewayConfigInsertNeverReplaces(t *testing.T) {
 		t.Fatalf("same id in another environment: %v", err)
 	}
 }
+
+// A check runs under the environment's lock, with the change: two writes
+// that each check the other is absent cannot both pass.
+func TestGatewayConfigWriteChecksUnderTheLock(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "w")
+	other := newEnv(t, pool, "w2")
+	errTaken := errors.New("taken")
+	claim := func(env uuid.UUID, id string) error {
+		_, err := repo.Write(ctx, env, Write{Kind: "waf_profiles", ID: id,
+			Value: raw(`{"id":"` + id + `","routes":["orders"]}`),
+			Check: func(list Lister) error {
+				rows, err := list("waf_profiles")
+				if err != nil {
+					return err
+				}
+				time.Sleep(50 * time.Millisecond) // the other write's window
+				for _, r := range rows {
+					if !strings.Contains(string(r), `"id":"`+id+`"`) {
+						return errTaken
+					}
+				}
+				return nil
+			}})
+		return err
+	}
+	results := make(chan error, 2)
+	for _, id := range []string{"a", "b"} {
+		go func(id string) { results <- claim(env, id) }(id)
+	}
+	errs := []error{<-results, <-results}
+	failed := 0
+	for _, err := range errs {
+		if errors.Is(err, errTaken) {
+			failed++
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("one of the two must fail: %v", errs)
+	}
+	rows, _ := repo.List(ctx, env, "waf_profiles")
+	if len(rows) != 1 {
+		t.Fatalf("profiles: %d", len(rows))
+	}
+	// another environment is not in the way
+	if err := claim(other, "a"); err != nil {
+		t.Fatalf("other environment: %v", err)
+	}
+	// a delete is checked the same way, and a check that fails keeps it
+	if _, err := repo.Write(ctx, env, Write{Kind: "waf_profiles", ID: "a", Delete: true,
+		Check: func(Lister) error { return errTaken }}); !errors.Is(err, errTaken) {
+		t.Fatalf("delete refused: %v", err)
+	}
+	if rows, _ := repo.List(ctx, env, "waf_profiles"); len(rows) != 1 {
+		t.Fatalf("after a refused delete: %d", len(rows))
+	}
+}
