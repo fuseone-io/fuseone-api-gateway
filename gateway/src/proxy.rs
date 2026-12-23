@@ -127,26 +127,30 @@ async fn waf_stopped(session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
     Ok(true)
 }
 
+/// The forwarding headers the gateway sets in place of the client's.
+const FORWARDED: [&str; 3] = ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"];
+
 /// Counts and logs what the WAF found, and ends its transaction.
 fn waf_done(inspection: crate::waf::Inspection, route: &str) {
+    let profile = inspection.profile().to_string();
     let matched = inspection.matched();
     let verdict = match (inspection.blocked(), matched.is_empty()) {
         (Some(b), _) => {
             warn!(
-                "waf: route {route:?}: blocked by rule {}, matched {matched:?}",
+                "waf: route {route:?}, profile {profile:?}: blocked by rule {}, matched {matched:?}",
                 b.rule_id
             );
             "blocked"
         }
         (None, false) => {
-            warn!("waf: route {route:?}: matched {matched:?}");
+            warn!("waf: route {route:?}, profile {profile:?}: matched {matched:?}");
             "detected"
         }
         (None, true) => "pass",
     };
     crate::metrics::metrics()
         .waf_requests
-        .with_label_values(&[verdict])
+        .with_label_values(&[profile.as_str(), verdict])
         .inc();
     inspection.finish();
 }
@@ -186,10 +190,6 @@ pub struct Gateway {
     pub keepalive_secs: u64,
     /// Connect, send and read timeout of an upstream that sets none.
     pub upstream_timeout: Duration,
-    /// The web application firewall, when `--waf-rules` is given.
-    pub waf: Option<Arc<crate::waf::Waf>>,
-    /// Most bytes of a request body the WAF reads.
-    pub waf_body_limit: usize,
 }
 
 pub struct Ctx {
@@ -709,26 +709,6 @@ impl ProxyHttp for Gateway {
             send_reply(session, Reply::status_page(501), ctx).await?;
             return Ok(true);
         }
-        // The WAF sees the request as the client sent it, before routing
-        if let Some(waf) = &self.waf {
-            let inet = |a: Option<&pingora::protocols::l4::socket::SocketAddr>| {
-                a.and_then(|a| a.as_inet().copied())
-            };
-            let req = session.req_header();
-            let inspection = waf.begin(&crate::waf::Request {
-                method: req.method.as_str(),
-                // as sent: an absolute URI keeps its scheme and host
-                uri: &req.uri.to_string(),
-                version: req.version,
-                headers: &req.headers,
-                client: inet(session.client_addr()),
-                server: inet(session.server_addr()),
-            });
-            ctx.waf = Some(inspection);
-            if waf_stopped(session, ctx).await? {
-                return Ok(true);
-            }
-        }
         let req = session.req_header();
         let host_header = req
             .headers
@@ -750,6 +730,11 @@ impl ProxyHttp for Gateway {
         ctx.https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         let host = normalize_host(host_header);
         ctx.norm_host = host.to_string();
+        // the client's, for the WAF, before the gateway sets its own
+        let replaced = ctx
+            .cfg
+            .has_waf
+            .then(|| FORWARDED.map(|name| (name, session.req_header().headers.get(name).cloned())));
         set_forwarded_headers(session.req_header_mut(), ctx.https, ctx.plugin.server_addr)?;
         let req = session.req_header();
         let Some(normalized) = crate::uri::normalize(req.uri.path()) else {
@@ -797,13 +782,34 @@ impl ProxyHttp for Gateway {
             },
             &ctx.plugin,
         );
+        // The WAF profile bound to the request, if any, inspects it before
+        // any plugin, as the client sent it
+        if let Some(waf) = cfg.waf(route, &flows) {
+            let inet = |a: Option<&pingora::protocols::l4::socket::SocketAddr>| {
+                a.and_then(|a| a.as_inet().copied())
+            };
+            let req = session.req_header();
+            let inspection = waf.begin(&crate::waf::Request {
+                method: req.method.as_str(),
+                // as sent: an absolute URI keeps its scheme and host
+                uri: &req.uri.to_string(),
+                version: req.version,
+                headers: &req.headers,
+                replaced: replaced.as_ref().map_or(&[], |r| &r[..]),
+                client: inet(session.client_addr()),
+                server: inet(session.server_addr()),
+            });
+            ctx.waf = Some(inspection);
+            if waf_stopped(session, ctx).await? {
+                return Ok(true);
+            }
+        }
         // The WAF reads the body when there is one, the plugins when they
         // need it: once, as much as the larger limit
         let waf_limit = ctx
             .waf
             .as_ref()
             .and_then(|i| i.body_limit())
-            .map(|l| l.min(self.waf_body_limit))
             .filter(|_| has_body(session.req_header()));
         let limit = match (cfg.body_limit(route, &flows), waf_limit) {
             (Some(a), Some(b)) => Some(a.max(b)),

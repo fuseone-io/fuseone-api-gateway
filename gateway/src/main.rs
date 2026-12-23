@@ -147,21 +147,11 @@ struct Args {
     upstream_timeout_secs: u64,
 
     /// SecLang rule file of the web application firewall, such as one that
-    /// includes the OWASP Core Rule Set. Every request is inspected, before
-    /// routing and before any plugin. Off when not given.
+    /// includes the OWASP Core Rule Set: what the WAF profiles of the
+    /// configuration tune and run, on the routes bound to them. Without it,
+    /// routes bound to a profile are not served.
     #[arg(long, env = "FUSEONE_GW_WAF_RULES")]
     waf_rules: Option<PathBuf>,
-
-    /// What the WAF does with a request its rules interrupt: `detect` logs
-    /// the rules it matched and lets it through, `block` answers with the
-    /// rule's status.
-    #[arg(long, env = "FUSEONE_GW_WAF_MODE", value_enum, default_value_t = fuseone_gw::waf::Mode::Detect)]
-    waf_mode: fuseone_gw::waf::Mode,
-
-    /// Most bytes of a request body the WAF reads (the rules' own
-    /// SecRequestBodyLimit applies too).
-    #[arg(long, env = "FUSEONE_GW_WAF_BODY_LIMIT", default_value_t = 1024 * 1024)]
-    waf_body_limit: usize,
 
     /// File the WAF writes its error log to: one line per logged rule match,
     /// after the request's X-CRS-Test marker (for the CRS test runner).
@@ -630,6 +620,21 @@ fn main() {
             fail(&format!("--proxy-cache: {e}"));
         }
     }
+    if let Some(rules) = &args.waf_rules {
+        use fuseone_gw::waf;
+        let options = waf::Options {
+            rules: rules.clone(),
+            error_log: args.waf_error_log.clone(),
+        };
+        // checked now, with a default profile, rather than on first use
+        let set =
+            waf::RuleSet::new(&options).unwrap_or_else(|e| fail(&format!("--waf-rules: {e}")));
+        match waf::Waf::load(&set, &Default::default()) {
+            Ok(w) => log::info!("waf: {} rules", w.rule_count()),
+            Err(e) => fail(&format!("--waf-rules: {e}")),
+        }
+        waf::install(set);
+    }
     let store = match provider::start(
         source,
         args.tls_cert_dir.clone(),
@@ -684,23 +689,6 @@ fn main() {
     server.bootstrap();
 
     let dns = Arc::new(DnsCache::new(Duration::from_secs(args.dns_ttl_secs)));
-    let waf = args.waf_rules.as_ref().map(|rules| {
-        let options = fuseone_gw::waf::Options {
-            rules: rules.clone(),
-            mode: args.waf_mode,
-            error_log: args.waf_error_log.clone(),
-        };
-        match fuseone_gw::waf::Waf::load(&options) {
-            Ok(waf) => {
-                log::info!("waf: {} rules, {:?} mode", waf.rule_count(), waf.mode());
-                Arc::new(waf)
-            }
-            Err(e) => {
-                eprintln!("waf: {e}");
-                std::process::exit(1);
-            }
-        }
-    });
     let mut app = pingora::proxy::http_proxy(
         &server.configuration,
         Gateway {
@@ -708,8 +696,6 @@ fn main() {
             dns: dns.clone(),
             keepalive_secs: args.keepalive_timeout_secs,
             upstream_timeout: Duration::from_secs(args.upstream_timeout_secs),
-            waf: waf.clone(),
-            waf_body_limit: args.waf_body_limit,
         },
     );
     let mut options = HttpServerOptions::default();

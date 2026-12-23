@@ -35,6 +35,36 @@ pub struct Snapshot {
     /// Layer 4 routes: TCP connections proxied by the port they arrive on
     /// (see `stream`).
     pub stream_routes: Vec<StreamRoute>,
+    /// Web application firewall profiles, bound to routes, services and
+    /// platform flows by their `waf` entry (see `waf`).
+    pub waf_profiles: Vec<WafProfile>,
+}
+
+/// How the web application firewall inspects the requests bound to it: the
+/// gateway's rule set (`--waf-rules`), tuned. Not an APISIX resource.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WafProfile {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub name: Option<String>,
+    pub desc: Option<String>,
+    /// `detect` (default): log what the rules matched and let the request
+    /// through. `block`: answer with the interrupting rule's status.
+    pub mode: Option<String>,
+    /// The OWASP Core Rule Set paranoia level, 1 (default) to 4.
+    pub paranoia_level: Option<u8>,
+    /// Core Rule Set groups left out, by number: 933 (PHP), 944 (Java)...
+    pub exclude: Vec<u16>,
+    /// Rules left out, by id or range (`942100`, `942100-942199`).
+    pub remove_rules: Vec<String>,
+    /// Whether responses are inspected too (for detection only).
+    pub response: bool,
+    /// Most request body bytes inspected; 1 MiB by default.
+    pub body_limit: Option<usize>,
+    /// SecLang directives run after the rule set: exceptions
+    /// (`SecRuleUpdateTargetById`...), custom rules. No `Include`.
+    pub directives: Option<String>,
 }
 
 /// A stream route (the APISIX `stream_routes` resource): which TCP

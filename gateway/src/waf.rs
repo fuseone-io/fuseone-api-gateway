@@ -2,28 +2,35 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Web application firewall (spike): SecLang rules, such as the OWASP Core
-//! Rule Set, run by the Rust Coraza engine on every request, after the route
-//! is found and before any plugin.
+//! Rule Set, run by the Rust Coraza engine on the requests bound to a
+//! profile, after the route is found and before any plugin.
 //!
-//! One rule file for the whole gateway (`--waf-rules`), in one of two modes:
-//! `detect` logs the rules a request matched and lets it through, `block`
-//! answers with the status of the rule that interrupted it. The request line
-//! and headers are inspected first; the body, up to the rules' request body
-//! limit, after them. Responses are inspected too, for detection only: their
-//! headers have reached the client by the time their rules run.
+//! The gateway has one rule set (`--waf-rules`). A profile
+//! ([`WafProfile`]) tunes it: mode, paranoia level, groups and rules left
+//! out, exceptions. Routes, services and platform flows bind a profile with
+//! a `waf` entry among their plugins, `{"profile": "<id>"}`; a platform
+//! flow's binding wins and cannot be turned off, a route's (or its plugin
+//! config's or service's) applies otherwise. Requests bound to none are not
+//! inspected, at no cost.
+//!
+//! The request line and headers are inspected first; the body, up to the
+//! profile's limit, after them. Responses are inspected when the profile
+//! says so, for detection only: their headers have reached the client by
+//! the time their rules run.
 
+use crate::config::WafProfile;
 use coraza::config::WafConfig;
 use coraza::seclang::Parser;
 use coraza::transaction::Transaction;
-use coraza::RuleEngineStatus;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// What the gateway does with a request the rules interrupt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Log the rules it matched and let it through.
     Detect,
@@ -31,23 +38,211 @@ pub enum Mode {
     Block,
 }
 
-/// How the WAF is loaded.
+/// The rule set's settings.
 #[derive(Debug, Clone)]
 pub struct Options {
     /// SecLang file; its `Include`s are read relative to the working directory.
     pub rules: PathBuf,
-    pub mode: Mode,
     /// Where to write Coraza's error log lines (one per logged rule match),
     /// with the `X-CRS-Test` marker of each request before its lines, as the
     /// CRS test runner (go-ftw) reads them.
     pub error_log: Option<PathBuf>,
 }
 
-/// The rules, compiled once, shared by every request.
+/// The gateway's rule set, which profiles compile.
+pub struct RuleSet {
+    rules: PathBuf,
+    error_log: Option<Arc<Mutex<File>>>,
+}
+
+impl RuleSet {
+    pub fn new(options: &Options) -> Result<Self, String> {
+        let error_log = match &options.error_log {
+            Some(path) => Some(Arc::new(Mutex::new(open_log(path)?))),
+            None => None,
+        };
+        Ok(RuleSet {
+            rules: options.rules.clone(),
+            error_log,
+        })
+    }
+}
+
+/// The rule set in use, set at start-up.
+static RULE_SET: RwLock<Option<Arc<RuleSet>>> = RwLock::new(None);
+
+/// Profiles compiled from the rule set in use, by what they are made of,
+/// while a snapshot uses them: a profile a reload leaves unchanged is not
+/// compiled again.
+static COMPILED: Mutex<Option<HashMap<String, Weak<Waf>>>> = Mutex::new(None);
+
+/// Makes `rules` the rule set profiles compile.
+pub fn install(rules: RuleSet) {
+    *RULE_SET.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(rules));
+    *COMPILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+/// Compiles the profiles of a snapshot, by id. Those unchanged since the
+/// last snapshot are reused.
+pub fn compile_profiles(profiles: &[WafProfile]) -> HashMap<String, Result<Arc<Waf>, String>> {
+    let rules = RULE_SET
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let mut out = HashMap::new();
+    let mut guard = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
+    let compiled = guard.get_or_insert_with(HashMap::new);
+    compiled.retain(|_, w| w.strong_count() > 0);
+    for p in profiles {
+        let result = match &rules {
+            None => Err("the gateway has no WAF rule set (--waf-rules)".to_string()),
+            Some(rules) => {
+                let key = format!("{p:?}");
+                match compiled.get(&key).and_then(Weak::upgrade) {
+                    Some(waf) => Ok(waf),
+                    None => Waf::load(rules, p).map(Arc::new).inspect(|waf| {
+                        compiled.insert(key, Arc::downgrade(waf));
+                    }),
+                }
+            }
+        };
+        out.insert(p.id.clone(), result);
+    }
+    out
+}
+
+/// A profile, compiled once, shared by every request bound to it.
 pub struct Waf {
+    profile: Arc<str>,
     engine: coraza::Waf,
     mode: Mode,
     error_log: Option<Arc<Mutex<File>>>,
+}
+
+/// The Core Rule Set groups a profile may leave out: the attack ones, not
+/// those that set up, score and report.
+const GROUPS: &[u16] = &[
+    911, 913, 920, 921, 922, 930, 931, 932, 933, 934, 941, 942, 943, 944, 950, 951, 952, 953, 954,
+    955, 956,
+];
+
+/// The rules a profile adds to the rule set: before it, the paranoia
+/// level; after it, the mode, limits, removals and the profile's own
+/// directives.
+fn directives(p: &WafProfile) -> Result<(Mode, String, String), String> {
+    let mode = match p.mode.as_deref() {
+        None | Some("detect") => Mode::Detect,
+        Some("block") => Mode::Block,
+        Some(other) => return Err(format!("mode {other:?}: detect or block")),
+    };
+    let level = p.paranoia_level.unwrap_or(1);
+    if !(1..=4).contains(&level) {
+        return Err(format!("paranoia_level {level}: 1 to 4"));
+    }
+    let before = format!(
+        "SecAction \"id:9990001,phase:1,pass,nolog,t:none,\
+         setvar:tx.blocking_paranoia_level={level}\"\n"
+    );
+    let mut after = String::new();
+    let engine = match mode {
+        Mode::Detect => "DetectionOnly",
+        Mode::Block => "On",
+    };
+    after.push_str(&format!("SecRuleEngine {engine}\n"));
+    let response = if p.response { "On" } else { "Off" };
+    after.push_str(&format!("SecResponseBodyAccess {response}\n"));
+    let limit = p.body_limit.unwrap_or(1024 * 1024);
+    after.push_str(&format!("SecRequestBodyLimit {limit}\n"));
+    for g in &p.exclude {
+        if !GROUPS.contains(g) {
+            return Err(format!(
+                "exclude {g}: not a rule group that can be left out"
+            ));
+        }
+        after.push_str(&format!("SecRuleRemoveById {g}000-{g}999\n"));
+    }
+    for r in &p.remove_rules {
+        let valid = r
+            .split_once('-')
+            .map_or_else(|| vec![r.as_str()], |(a, b)| vec![a, b])
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if !valid {
+            return Err(format!("remove_rules {r:?}: an id or a range of ids"));
+        }
+        after.push_str(&format!("SecRuleRemoveById {r}\n"));
+    }
+    if let Some(d) = &p.directives {
+        let includes = d.lines().any(|l| {
+            l.trim_start()
+                .get(..7)
+                .is_some_and(|w| w.eq_ignore_ascii_case("include"))
+        });
+        if includes {
+            return Err("directives: Include is not allowed".into());
+        }
+        after.push_str(d);
+        after.push('\n');
+    }
+    Ok((mode, before, after))
+}
+
+impl Waf {
+    /// Compiles `profile` over the rule set. Directives the engine does not
+    /// support are skipped and logged, as with Coraza's own servers.
+    pub fn load(rules: &RuleSet, profile: &WafProfile) -> Result<Self, String> {
+        let (mode, before, after) = directives(profile)?;
+        let mut parser = Parser::new();
+        *parser.config_mut() = WafConfig {
+            request_body_access: true,
+            web_app_id: "fuseone-gw".to_owned(),
+            ..WafConfig::default()
+        };
+        parser.skip_failed_directives();
+        if let Some(file) = &rules.error_log {
+            let file = file.clone();
+            parser.on_error_log(move |matched| {
+                let mut f = file.lock().unwrap_or_else(PoisonError::into_inner);
+                let _ = writeln!(f, "{}", matched.error_log());
+            });
+        }
+        parser
+            .from_string(&before)
+            .map_err(|e| format!("profile: {e}"))?;
+        parser
+            .from_file(&rules.rules)
+            .map_err(|e| format!("{}: {e}", rules.rules.display()))?;
+        let skipped = parser.skipped().len();
+        parser
+            .from_string(&after)
+            .map_err(|e| format!("profile: {e}"))?;
+        for (i, s) in parser.skipped().iter().enumerate() {
+            if i < skipped {
+                log::warn!("waf: skipped {s}");
+            } else {
+                return Err(format!("profile: {s}"));
+            }
+        }
+        let engine = parser.into_waf().map_err(|e| e.to_string())?;
+        Ok(Waf {
+            profile: profile.id.as_str().into(),
+            engine,
+            mode,
+            error_log: rules.error_log.clone(),
+        })
+    }
+
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.engine.rule_count()
+    }
 }
 
 /// The request as it reached the gateway.
@@ -57,6 +252,9 @@ pub struct Request<'a> {
     pub uri: &'a str,
     pub version: http::Version,
     pub headers: &'a http::HeaderMap,
+    /// Headers the gateway set in place of the client's, with what the
+    /// client sent: the rules see the latter.
+    pub replaced: &'a [(&'static str, Option<http::HeaderValue>)],
     pub client: Option<SocketAddr>,
     pub server: Option<SocketAddr>,
 }
@@ -73,6 +271,7 @@ pub struct Block {
 
 /// One request under inspection.
 pub struct Inspection {
+    profile: Arc<str>,
     tx: Transaction,
     mode: Mode,
     blocked: Option<Block>,
@@ -82,55 +281,6 @@ pub struct Inspection {
 }
 
 impl Waf {
-    /// Compiles the rule file. Directives the engine does not support are
-    /// skipped and logged, as with Coraza's own servers.
-    pub fn load(options: &Options) -> Result<Self, String> {
-        let mut parser = Parser::new();
-        *parser.config_mut() = WafConfig {
-            // the mode decides; a SecRuleEngine in the rules may still turn
-            // them off
-            rule_engine: match options.mode {
-                Mode::Detect => RuleEngineStatus::DetectionOnly,
-                Mode::Block => RuleEngineStatus::On,
-            },
-            request_body_access: true,
-            web_app_id: "fuseone-gw".to_owned(),
-            ..WafConfig::default()
-        };
-        parser.skip_failed_directives();
-        let error_log = match &options.error_log {
-            Some(path) => Some(Arc::new(Mutex::new(open_log(path)?))),
-            None => None,
-        };
-        if let Some(file) = &error_log {
-            let file = file.clone();
-            parser.on_error_log(move |matched| {
-                let mut f = file.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = writeln!(f, "{}", matched.error_log());
-            });
-        }
-        parser
-            .from_file(&options.rules)
-            .map_err(|e| format!("{}: {e}", options.rules.display()))?;
-        for skipped in parser.skipped() {
-            log::warn!("waf: skipped {skipped}");
-        }
-        let engine = parser.into_waf().map_err(|e| e.to_string())?;
-        Ok(Waf {
-            engine,
-            mode: options.mode,
-            error_log,
-        })
-    }
-
-    pub fn mode(&self) -> Mode {
-        self.mode
-    }
-
-    pub fn rule_count(&self) -> usize {
-        self.engine.rule_count()
-    }
-
     /// Inspects the request line and headers (phase 1).
     pub fn begin(&self, req: &Request<'_>) -> Inspection {
         if let Some(file) = &self.error_log {
@@ -154,10 +304,18 @@ impl Waf {
             tx.set_server_name(host.as_bytes());
         }
         for (name, value) in req.headers {
-            tx.add_request_header(name.as_str(), value.as_bytes());
+            if !req.replaced.iter().any(|(n, _)| *n == name.as_str()) {
+                tx.add_request_header(name.as_str(), value.as_bytes());
+            }
+        }
+        for (name, value) in req.replaced {
+            if let Some(value) = value {
+                tx.add_request_header(name, value.as_bytes());
+            }
         }
         let interruption = tx.process_request_headers();
         let mut inspection = Inspection {
+            profile: self.profile.clone(),
             tx,
             mode: self.mode,
             blocked: None,
@@ -170,6 +328,11 @@ impl Waf {
 }
 
 impl Inspection {
+    /// The profile inspecting the request.
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+
     /// How much of the body the rules read, if they read it and nothing
     /// stopped the request yet.
     pub fn body_limit(&self) -> Option<usize> {
@@ -306,11 +469,30 @@ fn escape(value: &str) -> String {
     out
 }
 
+/// A rule set for the tests of other modules, installed once.
+#[cfg(test)]
+pub(crate) fn install_test_rules() {
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules.conf");
+        std::fs::write(&rules, tests::RULES).unwrap();
+        install(
+            RuleSet::new(&Options {
+                rules,
+                error_log: None,
+            })
+            .unwrap(),
+        );
+        dir
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const RULES: &str = r#"
+    pub(super) const RULES: &str = r#"
 SecRequestBodyAccess On
 SecRule ARGS:q "@contains attack" "id:1001,phase:1,deny,status:403,log,msg:'attack in q'"
 SecRule REQUEST_HEADERS:User-Agent "@contains scanner" "id:1002,phase:1,deny,status:418,log"
@@ -321,19 +503,29 @@ SecResponseBodyAccess On
 SecResponseBodyMimeType text/plain
 SecRule RESPONSE_STATUS "@streq 500" "id:1006,phase:3,pass,log"
 SecRule RESPONSE_BODY "@contains secret" "id:1007,phase:4,deny,log"
+SecRule TX:BLOCKING_PARANOIA_LEVEL "@ge 2" "id:1008,phase:1,pass,log"
+SecRule REQUEST_HEADERS:X-Forwarded-Host "@contains evil" "id:1009,phase:1,deny,log"
+SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
 "#;
 
-    fn load(mode: Mode, error_log: Option<PathBuf>) -> (Waf, tempfile::TempDir) {
+    fn rule_set(error_log: Option<PathBuf>) -> (RuleSet, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let rules = dir.path().join("rules.conf");
         std::fs::write(&rules, RULES).unwrap();
-        let waf = Waf::load(&Options {
-            rules,
-            mode,
-            error_log,
-        })
-        .unwrap();
-        (waf, dir)
+        (RuleSet::new(&Options { rules, error_log }).unwrap(), dir)
+    }
+
+    fn profile(conf: serde_json::Value) -> WafProfile {
+        serde_json::from_value(conf).unwrap()
+    }
+
+    fn load(conf: serde_json::Value) -> Waf {
+        let (rules, _dir) = rule_set(None);
+        Waf::load(&rules, &profile(conf)).unwrap()
+    }
+
+    fn block() -> Waf {
+        load(serde_json::json!({"id": "p", "mode": "block"}))
     }
 
     fn headers(pairs: &[(&'static str, &str)]) -> http::HeaderMap {
@@ -351,36 +543,74 @@ SecRule RESPONSE_BODY "@contains secret" "id:1007,phase:4,deny,log"
             uri,
             version: http::Version::HTTP_11,
             headers,
+            replaced: &[],
             client: Some("10.0.0.1:5000".parse().unwrap()),
             server: Some("10.0.0.2:80".parse().unwrap()),
         }
     }
 
+    fn matched(waf: &Waf, uri: &str) -> Vec<i32> {
+        let h = headers(&[]);
+        waf.begin(&get(uri, &h)).matched()
+    }
+
     #[test]
-    fn loads_the_rules() {
-        let (waf, _dir) = load(Mode::Detect, None);
-        assert_eq!(waf.rule_count(), 7);
-        assert!(Waf::load(&Options {
+    fn a_profile_compiles_the_rule_set_and_its_own_directives() {
+        let waf = load(serde_json::json!({"id": "p"}));
+        assert_eq!(waf.profile(), "p");
+        assert_eq!(waf.mode(), Mode::Detect, "detect by default");
+        // the rule set's 10, and the profile's paranoia level
+        assert_eq!(waf.rule_count(), 11);
+        let (rules, _dir) = rule_set(None);
+        let missing = RuleSet::new(&Options {
             rules: "/nonexistent/rules.conf".into(),
-            mode: Mode::Detect,
             error_log: None,
         })
-        .is_err());
+        .unwrap();
+        assert!(Waf::load(&missing, &profile(serde_json::json!({"id": "p"}))).is_err());
+        for bad in [
+            serde_json::json!({"id": "p", "mode": "drop"}),
+            serde_json::json!({"id": "p", "paranoia_level": 5}),
+            serde_json::json!({"id": "p", "exclude": [949]}),
+            serde_json::json!({"id": "p", "remove_rules": ["1001; SecRuleEngine Off"]}),
+            serde_json::json!({"id": "p", "directives": "  include /etc/passwd"}),
+            serde_json::json!({"id": "p", "directives": "SecRule ARGS \"@bogus\" \"id:1\""}),
+        ] {
+            assert!(Waf::load(&rules, &profile(bad.clone())).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_profile_sets_the_paranoia_level() {
+        assert_eq!(matched(&block(), "/"), Vec::<i32>::new());
+        let waf = load(serde_json::json!({"id": "p", "paranoia_level": 2}));
+        assert_eq!(matched(&waf, "/"), vec![1008]);
+    }
+
+    #[test]
+    fn the_profile_leaves_groups_and_rules_out_and_adds_its_own() {
+        assert_eq!(matched(&block(), "/?lang=php&q=attack"), vec![1001]);
+        let waf = load(serde_json::json!({
+            "id": "p", "mode": "detect", "exclude": [933], "remove_rules": ["1000-1001"],
+            "directives": "SecRule ARGS:x \"@streq y\" \"id:2001,phase:1,pass,log\""
+        }));
+        assert_eq!(matched(&waf, "/?lang=php&q=attack&x=y"), vec![2001]);
     }
 
     #[test]
     fn detect_records_the_rules_and_lets_the_request_through() {
-        let (waf, _dir) = load(Mode::Detect, None);
+        let waf = load(serde_json::json!({"id": "p"}));
         let h = headers(&[("user-agent", "scanner/1.0")]);
         let i = waf.begin(&get("/search?q=an+attack", &h));
         assert_eq!(i.blocked(), None);
         assert_eq!(i.matched(), vec![1001, 1002]);
+        assert_eq!(i.profile(), "p");
         i.finish();
     }
 
     #[test]
     fn block_answers_with_the_rules_status() {
-        let (waf, _dir) = load(Mode::Block, None);
+        let waf = block();
         let h = headers(&[("user-agent", "scanner/1.0")]);
         let i = waf.begin(&get("/search", &h));
         assert_eq!(
@@ -398,33 +628,42 @@ SecRule RESPONSE_BODY "@contains secret" "id:1007,phase:4,deny,log"
 
     #[test]
     fn a_clean_request_matches_nothing() {
-        let (waf, _dir) = load(Mode::Block, None);
         let h = headers(&[]);
-        let mut i = waf.begin(&get("/search?q=quiet+please", &h));
-        assert!(i.body_limit().is_some());
+        let mut i = block().begin(&get("/search?q=quiet+please", &h));
+        assert_eq!(i.body_limit(), Some(1024 * 1024), "the profile's limit");
         i.body(b"hello");
         assert_eq!(i.blocked(), None);
         assert!(i.matched().is_empty(), "nolog rules are left out");
     }
 
     #[test]
+    fn the_rules_see_the_headers_the_client_sent() {
+        let h = headers(&[("x-forwarded-host", "api.example.com")]);
+        let replaced = [("x-forwarded-host", Some("evil.example".parse().unwrap()))];
+        let req = Request {
+            replaced: &replaced,
+            ..get("/", &h)
+        };
+        assert_eq!(block().begin(&req).blocked().map(|b| b.rule_id), Some(1009));
+    }
+
+    #[test]
     fn the_body_is_inspected() {
-        let (waf, _dir) = load(Mode::Block, None);
         // as in ModSecurity, REQUEST_BODY needs a body processor: a form
         let h = headers(&[("content-type", "application/x-www-form-urlencoded")]);
         let req = Request {
             method: "POST",
             ..get("/upload", &h)
         };
-        let mut i = waf.begin(&req);
+        let mut i = block().begin(&req);
         assert_eq!(i.blocked(), None);
         i.body(b"note=some+evil+payload");
         assert_eq!(i.blocked().map(|b| b.rule_id), Some(1003));
     }
 
     #[test]
-    fn the_response_is_inspected_and_only_logged() {
-        let (waf, _dir) = load(Mode::Block, None);
+    fn the_response_is_inspected_when_the_profile_says_so_and_only_logged() {
+        let waf = load(serde_json::json!({"id": "p", "mode": "block", "response": true}));
         let h = headers(&[]);
         let mut i = waf.begin(&get("/", &h));
         i.body(b"");
@@ -442,13 +681,41 @@ SecRule RESPONSE_BODY "@contains secret" "id:1007,phase:4,deny,log"
         i.body(b"");
         rh.insert("content-type", "image/png".parse().unwrap());
         assert!(!i.response_headers(200, http::Version::HTTP_11, &rh));
+
+        // nor any body, by default
+        let mut i = block().begin(&get("/", &h));
+        i.body(b"");
+        rh.insert("content-type", "text/plain".parse().unwrap());
+        assert!(!i.response_headers(200, http::Version::HTTP_11, &rh));
+    }
+
+    #[test]
+    fn unchanged_profiles_are_not_compiled_again() {
+        install_test_rules();
+        let p = profile(serde_json::json!({"id": "cached", "paranoia_level": 3}));
+        let first = compile_profiles(std::slice::from_ref(&p));
+        let again = compile_profiles(std::slice::from_ref(&p));
+        let (a, b) = (&first["cached"], &again["cached"]);
+        assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        let changed = WafProfile {
+            mode: Some("block".into()),
+            ..p
+        };
+        let c = compile_profiles(&[changed]);
+        assert!(!Arc::ptr_eq(
+            a.as_ref().unwrap(),
+            c["cached"].as_ref().unwrap()
+        ));
+        let bad = profile(serde_json::json!({"id": "bad", "mode": "x"}));
+        assert!(compile_profiles(&[bad])["bad"].is_err());
     }
 
     #[test]
     fn the_error_log_has_each_requests_marker_then_its_matches() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("error.log");
-        let (waf, _rules) = load(Mode::Detect, Some(log.clone()));
+        let (rules, _rules) = rule_set(Some(log.clone()));
+        let waf = Waf::load(&rules, &profile(serde_json::json!({"id": "p"}))).unwrap();
         let h = headers(&[("x-crs-test", "test-1 \"quoted\"")]);
         waf.begin(&get("/search?q=attack", &h)).finish();
         let text = std::fs::read_to_string(&log).unwrap();

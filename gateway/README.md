@@ -558,39 +558,77 @@ taken over by a conditional update once expired): no database, no coordinator. F
 
 ## Web application firewall (experimental)
 
-`--waf-rules <file>` turns on a web application firewall: SecLang rules, such
-as the [OWASP Core Rule Set](https://coreruleset.org/), run by the Rust Coraza
-engine ([coraza-rs](https://github.com/networking-incubator/coraza-rs)) on
-every request. It is a first cut: one rule file for the whole gateway, no
-per-route exceptions or console screen yet.
+A web application firewall runs SecLang rules, such as the
+[OWASP Core Rule Set](https://coreruleset.org/), with the Rust Coraza engine
+([coraza-rs](https://github.com/networking-incubator/coraza-rs)), on the
+requests bound to a **WAF profile**. Requests bound to none are not
+inspected and cost nothing more. It is a first cut: profiles come from the
+configuration (a snapshot file or the control plane); there is no console
+screen yet.
+
+The gateway has one rule set, `--waf-rules <file>`; a profile tunes it.
 
 ```sh
-# crs.conf
+# crs.conf: the rule set. The profiles set the engine mode, the paranoia
+# level and the body limits: leave them out of it.
 Include /etc/fuseone/waf/coraza.conf-recommended
-SecRuleEngine On
 Include /etc/fuseone/waf/crs/crs-setup.conf
 Include /etc/fuseone/waf/crs/rules/*.conf
 
-fuseone-gw --config config.json --waf-rules crs.conf --waf-mode block
+fuseone-gw --config config.json --waf-rules crs.conf
 ```
 
-| Setting | Default | Flag |
+```json
+{
+  "waf_profiles": [
+    {"id": "public", "mode": "block", "paranoia_level": 1, "exclude": [933, 944],
+     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\""},
+    {"id": "watch"}
+  ],
+  "platform_flows": [
+    {"id": "edge", "hosts": ["shop.example.com"], "plugins": {"waf": {"profile": "public"}}}
+  ],
+  "routes": [
+    {"id": "orders", "uri": "/orders/*", "upstream_id": "u1",
+     "plugins": {"waf": {"profile": "watch"}}},
+    {"id": "health", "uri": "/health", "upstream_id": "u1",
+     "plugins": {"waf": {"_meta": {"disable": true}}}}
+  ]
+}
+```
+
+| Profile field | Default | |
 |---|---|---|
-| Rule file; off when not given | — | `--waf-rules` (`FUSEONE_GW_WAF_RULES`) |
-| `detect` logs the rules a request matched and lets it through; `block` answers with the interrupting rule's status (403 when it sets none) | `detect` | `--waf-mode` |
-| Most bytes of a request body the WAF reads (the rules' `SecRequestBodyLimit` applies too) | 1 MiB | `--waf-body-limit` |
-| Coraza's error log, one line per logged match after each request's `X-CRS-Test` marker, for the CRS test runner | — | `--waf-error-log` |
+| `mode` | `detect` | `detect` logs the rules a request matched and lets it through; `block` answers with the interrupting rule's status (403 when it sets none) |
+| `paranoia_level` | 1 | Core Rule Set paranoia level, 1 to 4 |
+| `exclude` | — | Core Rule Set groups left out, by number: 933 (PHP), 944 (Java), 954 (IIS)... Only attack groups, not those that score and report |
+| `remove_rules` | — | Rules left out, by id or range: `"942100"`, `"942100-942199"` |
+| `directives` | — | SecLang run after the rule set: exceptions, custom rules. `Include` is refused |
+| `response` | `false` | Inspect responses too, for detection only |
+| `body_limit` | 1 MiB | Most request body bytes inspected |
 
-Order: the request line and headers are inspected first, as the client sent
-them, before routing and before any plugin; the body after the route is
-found, read once for the WAF and the plugins. The response headers and body
-are inspected too, for detection only: they are on their way to the client
-when their rules run. `fuseone_gw_waf_requests_total{verdict}` counts `pass`,
-`detected` and `blocked`; each match is logged at `warn` with its rule ids.
+**Binding.** A `waf` entry among the plugins of a route, plugin config or
+service binds a profile: `{"profile": "<id>"}`. The route's entry wins over
+its plugin config's, which wins over its service's; `{"_meta": {"disable":
+true}}` turns the WAF off for that route. A platform flow's entry wins over
+all of them and cannot be turned off: platform teams use it to cover a whole
+host. A route bound to a profile that does not exist or does not compile is
+not served (503), so a typo never leaves it unprotected. Profiles a reload
+leaves unchanged are not compiled again.
 
-Measured (CRS v4.31.0, go-ftw, the [coraza-rs](https://github.com/networking-incubator/coraza-rs)
-test configuration): 5269 of 5328 tests pass; Coraza's own server, the
-reference, passes 5312. The differences:
+**Order.** The WAF runs once the route is found, before any plugin
+(authentication included), on the request as the client sent it (the
+client's `X-Forwarded-*`, not the gateway's); the body is read once for the
+WAF and the plugins. Requests that match no route answer 404 without
+inspection. `fuseone_gw_waf_requests_total{profile,verdict}` counts `pass`,
+`detected` and `blocked`; each match is logged at `warn` with the route,
+profile and rule ids. `--waf-error-log <file>` writes Coraza's error log, one
+line per logged match after each request's `X-CRS-Test` marker, for the CRS
+test runner.
+
+**Measured** (CRS v4.31.0, go-ftw, the coraza-rs test configuration, every
+request through one profile): 5269 of 5328 tests pass; Coraza's own server,
+the reference, passes 5312. The differences:
 
 - 29 tests send `"`, `<` or `>` unescaped in the URI and 2 send `HTTP/1.2`:
   the gateway's HTTP parser answers 400 before any filter, so the request is
@@ -602,18 +640,25 @@ reference, passes 5312. The differences:
   absolute URI gains a trailing `/` (1), and `CONNECT` is not proxied (1).
 - 4 tests the reference fails pass here.
 
-Cost, on the bench (2 threads, one physical core; CRS at paranoia level 1, in
-`block` mode, clean traffic): the WAF adds 0.34 ms to a GET, 0.44 ms to a GET
-with a query, 1.4 ms to a 1 KiB form POST and 2.7 ms to a 1.3 KiB JSON POST
-(p50, one request at a time). At 64 connections throughput falls from 32k to
-3.1k requests/s for a GET, and from 27k to 450 for the JSON POST. That is the
-engine's CRS cost (coraza-rs records 0.86 ms for CRS phases 1 and 2 with ten
-arguments), not the gateway's: size WAF-enabled gateways for it.
+**Cost**, on the bench (2 threads, one physical core, 64 connections, clean
+traffic, `block` mode):
+
+| Route | GET, requests/s | 1.3 KiB JSON POST, requests/s |
+|---|---|---|
+| No profile | 33k | 27k |
+| CRS, paranoia level 1 | 2.9k | 450 |
+| Same, without the groups for PHP, Java, IIS, file and remote inclusion, web shells and data leaks | 4.0k | 630 |
+
+One request at a time, the full profile adds 0.34 ms to a GET and 2.7 ms to
+the JSON POST (p50). That is the engine's CRS cost (coraza-rs records
+0.86 ms for CRS phases 1 and 2 with ten arguments), not the gateway's: bind
+profiles where the risk is, and leave out the groups that do not apply.
 
 Known limits: a chunked request body over 64 KiB that the WAF reads cannot be
-sent on (413, as with plugins that read the body); a body declared over
-`--waf-body-limit` is not inspected; compressed responses are inspected
-compressed.
+sent on (413, as with plugins that read the body); a body declared over the
+profile's `body_limit` is not inspected; compressed responses are inspected
+compressed; the paranoia level is the profile's only if the rule set does
+not set it.
 
 ## Plugins
 

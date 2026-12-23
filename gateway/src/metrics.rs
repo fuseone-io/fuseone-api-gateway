@@ -168,9 +168,9 @@ pub fn metrics() -> &'static Metrics {
         .unwrap(),
         waf_requests: register_int_counter_vec!(
             "fuseone_gw_waf_requests_total",
-            "Requests the WAF inspected, by verdict: pass, detected (rules matched, \
-             let through) or blocked",
-            &["verdict"]
+            "Requests the WAF inspected, by profile and verdict: pass, detected \
+             (rules matched, let through) or blocked",
+            &["profile", "verdict"]
         )
         .unwrap(),
     })
