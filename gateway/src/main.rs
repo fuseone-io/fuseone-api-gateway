@@ -130,6 +130,15 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_KEEPALIVE_TIMEOUT_SECS", default_value_t = 60)]
     keepalive_timeout_secs: u64,
 
+    /// Seconds the gateway waits on SIGTERM before it exits: it stops
+    /// accepting connections at once, and the requests under way have this
+    /// long to finish. Pingora waits the whole period, even with nothing
+    /// left to finish, so keep it under the orchestrator's kill timeout
+    /// (Kubernetes' terminationGracePeriodSeconds, 30 s by default), and
+    /// over 10 s with --log-store (records waiting are sent then).
+    #[arg(long, env = "FUSEONE_GW_SHUTDOWN_GRACE_SECS", default_value_t = 300)]
+    shutdown_grace_secs: u64,
+
     /// How long the gateway waits on an upstream to connect, to take a write
     /// and between two reads, when the upstream sets no `timeout` (nginx's
     /// `proxy_connect_timeout`, `proxy_send_timeout`, `proxy_read_timeout`).
@@ -646,6 +655,7 @@ fn main() {
         work_stealing: args.work_stealing,
         pid_file: format!("/tmp/fuseone-gw-{pid}.pid"),
         upgrade_sock: format!("/tmp/fuseone-gw-{pid}-upgrade.sock"),
+        grace_period_seconds: Some(args.shutdown_grace_secs),
         ..Default::default()
     };
     let mut server = Server::new_with_opt_and_conf(None, conf);
