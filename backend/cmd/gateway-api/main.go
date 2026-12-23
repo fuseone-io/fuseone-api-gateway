@@ -707,6 +707,7 @@ func main() {
 		managers := api.Group("/secret-managers")
 		{
 			managers.GET("", middleware.RequirePermission("secrets:read"), gatewaySecretManagers.List)
+			managers.POST("/:type/:name", middleware.RequirePermission("secrets:write"), gatewaySecretManagers.Create)
 			managers.PUT("/:type/:name", middleware.RequirePermission("secrets:write"), gatewaySecretManagers.Save)
 			managers.DELETE("/:type/:name", middleware.RequirePermission("secrets:write"), gatewaySecretManagers.Delete)
 		}

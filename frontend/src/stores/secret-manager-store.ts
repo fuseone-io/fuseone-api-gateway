@@ -13,12 +13,17 @@ interface SecretManagerState {
   loaded: boolean
 
   fetchManagers: () => Promise<void>
+  /** Adds `<type>/<name>`; fails (409) if it exists. */
+  createManager: (type: string, name: string, body: SaveSecretManagerRequest) => Promise<GatewaySecretManager>
   /** Creates or replaces `<type>/<name>`. */
   saveManager: (type: string, name: string, body: SaveSecretManagerRequest) => Promise<GatewaySecretManager>
   deleteManager: (type: string, name: string) => Promise<void>
 }
 
 const byId = (a: GatewaySecretManager, b: GatewaySecretManager) => a.id.localeCompare(b.id)
+
+const withManager = (list: GatewaySecretManager[], saved: GatewaySecretManager) =>
+  [...list.filter((m) => m.id !== saved.id), saved].sort(byId)
 
 const managersRead = latestOnly()
 
@@ -40,11 +45,15 @@ export const useSecretManagerStore = create<SecretManagerState>((set) => ({
     }
   },
 
+  createManager: async (type, name, body) => {
+    const saved = await api.createSecretManager(type, name, body)
+    set((s) => ({ managers: withManager(s.managers, saved) }))
+    return saved
+  },
+
   saveManager: async (type, name, body) => {
     const saved = await api.saveSecretManager(type, name, body)
-    set((s) => ({
-      managers: [...s.managers.filter((m) => m.id !== saved.id), saved].sort(byId),
-    }))
+    set((s) => ({ managers: withManager(s.managers, saved) }))
     return saved
   },
 

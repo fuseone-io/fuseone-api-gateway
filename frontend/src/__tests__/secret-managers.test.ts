@@ -9,6 +9,7 @@ vi.mock("@/lib/api-client", () => ({
   api: {
     listSecretManagers: vi.fn(),
     saveSecretManager: vi.fn(),
+    createSecretManager: vi.fn(),
     deleteSecretManager: vi.fn(),
   },
 }))
@@ -107,6 +108,52 @@ describe("managerRequest", () => {
   })
 })
 
+describe("a GCP manager's credential source", () => {
+  const sa = JSON.stringify({ client_email: "sa@p", private_key: "-----BEGIN PRIVATE KEY-----\nX", project_id: "p" })
+  const carried: GatewaySecretManager = {
+    id: "gcp/main",
+    type: "gcp",
+    name: "main",
+    config: { auth_config: { client_email: "sa@p", project_id: "p" }, ssl_verify: false },
+    secrets_set: ["auth_config.private_key"],
+  }
+  const fromFile: GatewaySecretManager = {
+    id: "gcp/file",
+    type: "gcp",
+    name: "file",
+    config: { auth_file: "/etc/gcp.json", ssl_verify: false },
+    secrets_set: [],
+  }
+
+  it("is read from the stored manager", () => {
+    expect(formFromManager(carried)).toMatchObject({ gcpSource: "account", authFile: "" })
+    const form = formFromManager(fromFile)
+    expect(form).toMatchObject({ gcpSource: "file", authFile: "/etc/gcp.json" })
+    expect(form.extra).not.toHaveProperty("auth_file")
+    expect(emptyManagerForm()).toMatchObject({ gcpSource: "account", authFile: "" })
+  })
+
+  it("moves a manager to a key file on the gateway", () => {
+    const form = { ...formFromManager(carried), gcpSource: "file" as const, authFile: " /etc/sa.json " }
+    expect(managerRequest(form)).toEqual({
+      ok: true,
+      type: "gcp",
+      name: "main",
+      body: { desc: "", config: { auth_file: "/etc/sa.json", ssl_verify: false } },
+    })
+    expect(managerRequest({ ...form, authFile: " " })).toEqual({ ok: false, field: "authFile" })
+  })
+
+  it("moves a manager from a key file to a service account", () => {
+    const form = { ...formFromManager(fromFile), gcpSource: "account" as const }
+    // there is no stored key to keep: the service account is needed
+    expect(managerRequest(form)).toEqual({ ok: false, field: "serviceAccount" })
+    const r = managerRequest({ ...form, serviceAccount: sa })
+    expect(r).toMatchObject({ ok: true, body: { config: { ssl_verify: false, auth_config: { client_email: "sa@p" } } } })
+    expect(r.ok && r.body.config).not.toHaveProperty("auth_file")
+  })
+})
+
 describe("referenceExample", () => {
   it("shows how plugins reference a secret", () => {
     expect(referenceExample("vault", "prod")).toBe("$secret://vault/prod/<path>/<field>")
@@ -119,7 +166,17 @@ describe("useSecretManagerStore", () => {
     useSecretManagerStore.setState({ managers: [], loading: false })
     vi.mocked(api.listSecretManagers).mockReset()
     vi.mocked(api.saveSecretManager).mockReset()
+    vi.mocked(api.createSecretManager).mockReset()
     vi.mocked(api.deleteSecretManager).mockReset()
+  })
+
+  it("creates a manager with a request that never replaces one", async () => {
+    const dev: GatewaySecretManager = { id: "vault/dev", type: "vault", name: "dev", config: {}, secrets_set: [] }
+    vi.mocked(api.createSecretManager).mockResolvedValue(dev)
+    await useSecretManagerStore.getState().createManager("vault", "dev", { desc: "", config: {} })
+    expect(api.createSecretManager).toHaveBeenCalledWith("vault", "dev", { desc: "", config: {} })
+    expect(api.saveSecretManager).not.toHaveBeenCalled()
+    expect(useSecretManagerStore.getState().managers).toEqual([dev])
   })
 
   it("fetches, saves and deletes managers", async () => {

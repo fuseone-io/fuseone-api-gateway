@@ -41,14 +41,21 @@ export const MANAGER_FIELDS: Record<ManagerType, ManagerField[]> = {
   gcp: [],
 }
 
+/** A GCP manager carries its service account, or the gateway reads it from a file. */
+export type GcpSource = "account" | "file"
+
 export interface ManagerForm {
   type: ManagerType
   name: string
   desc: string
   /** Vault and AWS settings, by key. */
   fields: Record<string, string>
+  /** GCP: where the gateway gets the service account from. */
+  gcpSource: GcpSource
   /** GCP: the service account JSON file. */
   serviceAccount: string
+  /** GCP: the path of the service account file on the gateway. */
+  authFile: string
   /** Editing a stored manager: credentials left empty are kept. */
   editing?: { secretsSet: string[]; authConfig?: Record<string, unknown> }
   /** Settings the form does not show (timeout, ssl_verify, auth_file...): kept as they are. */
@@ -58,7 +65,17 @@ export interface ManagerForm {
 }
 
 export function emptyManagerForm(): ManagerForm {
-  return { type: "vault", name: "", desc: "", fields: {}, serviceAccount: "", extra: {}, clear: [] }
+  return {
+    type: "vault",
+    name: "",
+    desc: "",
+    fields: {},
+    gcpSource: "account",
+    serviceAccount: "",
+    authFile: "",
+    extra: {},
+    clear: [],
+  }
 }
 
 export function formFromManager(m: GatewaySecretManager): ManagerForm {
@@ -67,15 +84,20 @@ export function formFromManager(m: GatewaySecretManager): ManagerForm {
   const shown = new Set(MANAGER_FIELDS[m.type].map((f) => f.key))
   for (const [k, v] of Object.entries(m.config)) {
     if (k === "id" || k === "auth_config") continue
+    if (k === "auth_file" && m.type === "gcp") continue
     if (shown.has(k) && typeof v === "string") fields[k] = v
     else extra[k] = v
   }
+  const authFile = m.type === "gcp" ? m.config.auth_file : undefined
   return {
     type: m.type,
     name: m.name,
     desc: m.desc ?? "",
     fields,
+    // the gateway uses auth_config when a manager has both
+    gcpSource: !m.config.auth_config && typeof authFile === "string" ? "file" : "account",
     serviceAccount: "",
+    authFile: !m.config.auth_config && typeof authFile === "string" ? authFile : "",
     extra,
     clear: [],
     editing: {
@@ -100,10 +122,14 @@ export function managerRequest(
   const config: Record<string, unknown> = { ...form.extra }
   if (form.type === "gcp") {
     const text = form.serviceAccount.trim()
-    if (!text && form.editing?.authConfig) {
+    delete config.auth_file
+    if (form.gcpSource === "file") {
+      // the gateway reads the key from a file: the stored one goes away
+      const path = form.authFile.trim()
+      if (!path) return { ok: false, field: "authFile" }
+      config.auth_file = path
+    } else if (!text && form.editing?.authConfig) {
       config.auth_config = form.editing.authConfig
-    } else if (!text && typeof form.extra.auth_file === "string") {
-      // the gateway reads the key from a file: nothing to send
     } else {
       let sa: Record<string, unknown>
       try {

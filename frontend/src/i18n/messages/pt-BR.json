@@ -1679,6 +1679,10 @@
     "managerExists": "Já existe um gerenciador deste tipo com este nome",
     "invalidField": "Valor ausente ou inválido",
     "serviceAccountHint": "Cole o arquivo de chave da service account (JSON). Só o e-mail, o projeto e a chave privada são armazenados.",
+    "gcpSourceAccount": "Chave da service account (armazenada aqui)",
+    "gcpSourceFile": "Arquivo de chave no gateway",
+    "authFileHint": "Caminho do arquivo de chave da service account (JSON) em cada data plane. O gateway lê o arquivo ao resolver um segredo.",
+    "authFileReplacesHint": "Caminho do arquivo de chave da service account (JSON) em cada data plane. Ao salvar, a chave armazenada é removida.",
     "field": {
       "uri": "URI do Vault",
       "prefix": "Prefixo do caminho dos segredos",
@@ -1689,7 +1693,9 @@
       "secret_access_key": "Secret access key",
       "session_token": "Session token",
       "endpoint_url": "URL do endpoint",
-      "serviceAccount": "Service account (JSON)"
+      "serviceAccount": "Service account (JSON)",
+      "gcpSource": "Credenciais",
+      "authFile": "Caminho do arquivo de chave"
     }
   },
   "audit": {

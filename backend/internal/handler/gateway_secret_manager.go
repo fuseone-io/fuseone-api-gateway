@@ -148,8 +148,13 @@ func validateManager(typ string, conf map[string]any) error {
 	case "aws":
 		return need(conf, "region", "access_key_id", "secret_access_key")
 	case "gcp":
-		// the service account is either carried or read by the gateway from a file
-		if _, carried := conf["auth_config"]; !carried && str(conf, "auth_file") != "" {
+		// the service account is either carried or read by the gateway from a
+		// file; with both, the gateway would use auth_config and ignore the file
+		_, carried := conf["auth_config"]
+		if str(conf, "auth_file") != "" {
+			if carried {
+				return fmt.Errorf("use either auth_config (the service account) or auth_file, not both")
+			}
 			return nil
 		}
 		auth, ok := conf["auth_config"].(map[string]any)
@@ -205,9 +210,14 @@ func (h *GatewaySecretManagerHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, model.NewDataResponse(out))
 }
 
+// Create adds secrets/<type>/<name>; 409 if it exists.
+func (h *GatewaySecretManagerHandler) Create(c *gin.Context) { h.save(c, true) }
+
 // Save creates or replaces secrets/<type>/<name>. Credentials left out (or
 // empty) keep their stored values; those named in "clear" are removed.
-func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
+func (h *GatewaySecretManagerHandler) Save(c *gin.Context) { h.save(c, false) }
+
+func (h *GatewaySecretManagerHandler) save(c *gin.Context, create bool) {
 	typ, name := c.Param("type"), c.Param("name")
 	id := typ + "/" + name
 	if _, known := managerSecrets[typ]; !known {
@@ -252,8 +262,24 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 			remove(conf, path)
 		}
 	}
+	if typ == "gcp" {
+		if f, has := conf["auth_file"]; has && (f == nil || f == "") {
+			delete(conf, "auth_file")
+		}
+	}
+	if create {
+		all, err := stored(c, client)
+		if err != nil {
+			c.JSON(http.StatusBadGateway, model.NewErrorResponse("GATEWAY_ERROR", err.Error()))
+			return
+		}
+		if _, found := all[id]; found {
+			c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", "a "+typ+" secret manager named "+name+" exists"))
+			return
+		}
+	}
 	// keep the stored credentials the request left out
-	if missing := func() bool {
+	if missing := !create && func() bool {
 		for _, path := range managerSecrets[typ] {
 			if _, has := lookup(conf, path); !has && kept(path) {
 				return true
@@ -286,18 +312,22 @@ func (h *GatewaySecretManagerHandler) Save(c *gin.Context) {
 	body, _ := json.Marshal(conf)
 	result, err := client.CreateWithID(c.Request.Context(), "secrets/"+typ, name, body)
 	details := fmt.Sprintf(`{"type":%q,"name":%q}`, typ, name)
+	action, status := "UPDATE", http.StatusOK
+	if create {
+		action, status = "CREATE", http.StatusCreated
+	}
 	if err != nil {
-		h.audit.LogError(c, "UPDATE", "secret_manager", &id, details, auditError(err))
+		h.audit.LogError(c, action, "secret_manager", &id, details, auditError(err))
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("GATEWAY_ERROR", err.Error()))
 		return
 	}
-	h.audit.LogSuccess(c, "UPDATE", "secret_manager", &id, details)
+	h.audit.LogSuccess(c, action, "secret_manager", &id, details)
 	var node service.APISIXSingleResponse
 	var saved map[string]any
 	if json.Unmarshal(result, &node) != nil || json.Unmarshal(node.Value, &saved) != nil {
 		saved = conf
 	}
-	c.JSON(http.StatusOK, model.NewDataResponse(redacted(id, saved)))
+	c.JSON(status, model.NewDataResponse(redacted(id, saved)))
 }
 
 func (h *GatewaySecretManagerHandler) Delete(c *gin.Context) {
