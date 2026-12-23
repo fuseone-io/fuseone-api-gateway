@@ -21,7 +21,7 @@ use tokio::sync::oneshot;
 use crate::logstore::bucket::Bucket;
 use crate::logstore::layout;
 use crate::logstore::record::Record;
-use crate::logstore::writer::{self, Rejected, Writer};
+use crate::logstore::writer::{self, Flushed, Rejected, Upload, Writer};
 use crate::metrics::metrics;
 
 /// Batches waiting for an environment's thread.
@@ -200,15 +200,32 @@ impl Ingest {
     }
 }
 
-/// An environment's thread.
+/// An environment's thread. Uploads run on a thread of their own, one at
+/// a time, so batches keep being answered while the bucket is slow or down.
 pub fn run(environment: &str, mut writer: Writer, rx: Receiver<Msg>, tick: Duration) {
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(e) => return error!("log store {environment}: runtime: {e}"),
-    };
+    let (up_tx, up_rx) = mpsc::channel::<Upload>();
+    let (done_tx, done_rx) = mpsc::channel::<(Upload, Result<Flushed, String>)>();
+    let env = environment.to_string();
+    let uploader = std::thread::Builder::new()
+        .name(format!("logstore-up-{env}"))
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => return error!("log store {env}: runtime: {e}"),
+            };
+            for up in up_rx {
+                let result = rt.block_on(up.run());
+                if done_tx.send((up, result)).is_err() {
+                    return;
+                }
+            }
+        });
+    if let Err(e) = uploader {
+        return error!("log store {environment}: upload thread: {e}");
+    }
     let m = metrics();
     let (pending, _) = writer.pending();
     m.logstore_pending.add(pending as i64);
@@ -224,25 +241,34 @@ pub fn run(environment: &str, mut writer: Writer, rx: Receiver<Msg>, tick: Durat
     let mut shown = pending as i64;
     let mut backoff = Duration::ZERO;
     let mut retry_at: Option<Instant> = None;
-    let flush = |writer: &mut Writer, backoff: &mut Duration, retry: &mut Option<Instant>| match rt
-        .block_on(writer.flush())
-    {
-        Ok(done) => {
-            if done.files > 0 {
-                m.logstore_uploads.with_label_values(&["ok"]).inc();
-                m.logstore_upload_bytes.inc_by(done.bytes as u64);
+    let mut uploading = false;
+    // Takes an upload's result.
+    let finished = |writer: &mut Writer,
+                    up: Upload,
+                    result: Result<Flushed, String>,
+                    backoff: &mut Duration,
+                    retry: &mut Option<Instant>| {
+        match &result {
+            Ok(done) => {
+                if done.files > 0 {
+                    m.logstore_uploads.with_label_values(&["ok"]).inc();
+                    m.logstore_upload_bytes.inc_by(done.bytes as u64);
+                }
+                *backoff = Duration::ZERO;
+                *retry = None;
             }
-            *backoff = Duration::ZERO;
-            *retry = None;
+            Err(e) => {
+                m.logstore_uploads.with_label_values(&["error"]).inc();
+                *backoff = (*backoff * 2).clamp(Duration::from_secs(1), MAX_BACKOFF);
+                *retry = Some(Instant::now() + *backoff);
+                error!(
+                    "log store {environment}: {e}; retrying in {}s",
+                    backoff.as_secs()
+                );
+            }
         }
-        Err(e) => {
-            m.logstore_uploads.with_label_values(&["error"]).inc();
-            *backoff = (*backoff * 2).clamp(Duration::from_secs(1), MAX_BACKOFF);
-            *retry = Some(Instant::now() + *backoff);
-            error!(
-                "log store {environment}: {e}; retrying in {}s",
-                backoff.as_secs()
-            );
+        if let Err(e) = writer.finish(up, &result) {
+            error!("log store {environment}: write-ahead log checkpoint: {e}");
         }
     };
     loop {
@@ -298,15 +324,35 @@ pub fn run(environment: &str, mut writer: Writer, rx: Receiver<Msg>, tick: Durat
         for (done, result) in answers {
             let _ = done.send(result);
         }
+        while let Ok((up, result)) = done_rx.try_recv() {
+            uploading = false;
+            finished(&mut writer, up, result, &mut backoff, &mut retry_at);
+        }
         if let Some(done) = stop {
-            flush(&mut writer, &mut backoff, &mut retry_at);
+            // What is under way, then what is left: one more try each.
+            if uploading {
+                if let Ok((up, result)) = done_rx.recv() {
+                    finished(&mut writer, up, result, &mut backoff, &mut retry_at);
+                }
+            }
+            if let Ok(Some(up)) = writer.take() {
+                if up_tx.send(up).is_ok() {
+                    if let Ok((up, result)) = done_rx.recv() {
+                        finished(&mut writer, up, result, &mut backoff, &mut retry_at);
+                    }
+                }
+            }
             let now = writer.pending().0 as i64;
             m.logstore_pending.add(now - shown);
             let _ = done.send(());
             return;
         }
-        if writer.due() && retry_at.is_none_or(|t| Instant::now() >= t) {
-            flush(&mut writer, &mut backoff, &mut retry_at);
+        if !uploading && writer.due() && retry_at.is_none_or(|t| Instant::now() >= t) {
+            match writer.take() {
+                Ok(Some(up)) => uploading = up_tx.send(up).is_ok(),
+                Ok(None) => {}
+                Err(e) => error!("log store {environment}: write-ahead log sync: {e}"),
+            }
         }
         let now = writer.pending().0 as i64;
         m.logstore_pending.add(now - shown);
@@ -423,5 +469,40 @@ mod tests {
         let many: Vec<Record> = (0..100).map(sample).collect();
         assert_eq!(ingest.accept("prod", many).await, Err(Refused::Full));
         assert_eq!(ingest.accept("prod", vec![]).await, Ok(()));
+    }
+
+    #[tokio::test]
+    async fn batches_are_answered_while_an_upload_hangs() {
+        use object_store::throttle::{ThrottleConfig, ThrottledStore};
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bucket");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = object_store::local::LocalFileSystem::new_with_prefix(&dir).unwrap();
+        let slow = ThrottledStore::new(
+            local,
+            ThrottleConfig {
+                wait_put_per_call: Duration::from_secs(3),
+                ..Default::default()
+            },
+        );
+        let bucket = Bucket {
+            store: std::sync::Arc::new(slow),
+            prefix: object_store::path::Path::from(""),
+            url: "slow".into(),
+        };
+        let mut c = config(tmp.path());
+        c.flush_interval = Duration::from_millis(50);
+        let ingest = Ingest::open(c, bucket).unwrap();
+        ingest.accept("prod", vec![sample(0)]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(400)).await; // its upload hangs
+        let t = Instant::now();
+        ingest.accept("prod", vec![sample(1)]).await.unwrap();
+        assert!(
+            t.elapsed() < Duration::from_secs(1),
+            "answered after {:?}: the upload held the batch",
+            t.elapsed()
+        );
+        ingest.stop(Duration::from_secs(20));
+        assert_eq!(uploaded(&dir, "prod").await, 2);
     }
 }

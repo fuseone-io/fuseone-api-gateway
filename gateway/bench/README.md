@@ -1,5 +1,7 @@
 # fuseone-gw vs APISIX: side-by-side bench
 
+The log store has a bench of its own: [logstore/](logstore/README.md).
+
 Runs APISIX 3.21 and fuseone-gw on the same routes. fuseone-gw reads its configuration
 from APISIX's Admin API, so a single setup drives both gateways.
 
