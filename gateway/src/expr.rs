@@ -6,8 +6,10 @@
 //! (all must hold), or `["AND" | "OR" | "!AND" | "!OR", expr, expr, ...]`.
 //! A condition can be negated as `[var, "!", op, value]`; `[var, value]`
 //! means `==`. Operators: `==`, `~=`, `>`, `>=`, `<`, `<=`, `~~` (regex),
-//! `~*` (case-insensitive regex), `in`, `has`.
+//! `~*` (case-insensitive regex), `in`, `has`, `ipmatch` (an address or
+//! network, or a list of them).
 
+use crate::ipmatch::IpMatcher;
 use regex::Regex;
 use serde_json::Value;
 
@@ -21,6 +23,8 @@ enum Op {
     Le(Value),
     Regex(Regex),
     In(Vec<Value>),
+    /// The variable is an address in one of the networks.
+    IpMatch(IpMatcher),
     /// The variable is a list containing the value. Variables are single
     /// strings here, so this never holds (as in APISIX for single values).
     Has,
@@ -147,6 +151,18 @@ fn cond(c: &[Value]) -> Result<Cond, String> {
         "~*" => pattern(true)?,
         "in" => Op::In(value.as_array().cloned().unwrap_or_default()),
         "has" => Op::Has,
+        "ipmatch" => {
+            // one address or network, or a list of them; none is an error
+            let entries: Vec<&str> = match &value {
+                Value::String(s) if !s.is_empty() => vec![s.as_str()],
+                Value::Array(l) if !l.is_empty() => l
+                    .iter()
+                    .map(|v| v.as_str().ok_or_else(|| "invalid ip address".to_string()))
+                    .collect::<Result<_, _>>()?,
+                _ => return Err("invalid ip address".into()),
+            };
+            Op::IpMatch(IpMatcher::new(&entries)?)
+        }
         other => return Err(format!("invalid operator '{other}'")),
     };
     Ok(Cond { var, op, negate })
@@ -191,6 +207,7 @@ fn holds(c: &Cond, var: &dyn Fn(&str) -> Option<String>) -> bool {
         Op::Le(r) => ord(r, |a, b| a <= b),
         Op::Regex(re) => l.is_some_and(|l| re.is_match(l)),
         Op::In(list) => l.is_some_and(|l| list.iter().any(|v| v.as_str() == Some(l))),
+        Op::IpMatch(m) => l.is_some_and(|l| m.matches(l)),
         Op::Has => false,
     };
     result != c.negate
@@ -337,6 +354,55 @@ mod tests {
             json!("arg_a"),
         ] {
             assert!(Expr::compile(&bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn ipmatch_takes_an_address_a_network_or_a_list() {
+        let ip = |rule: Value, addr: &str| eval(rule, &[("remote_addr", addr)]);
+        assert!(ip(
+            json!([["remote_addr", "ipmatch", "10.0.0.0/8"]]),
+            "10.1.2.3"
+        ));
+        assert!(!ip(
+            json!([["remote_addr", "ipmatch", "10.0.0.0/8"]]),
+            "11.1.2.3"
+        ));
+        assert!(ip(
+            json!([["remote_addr", "ipmatch", "127.0.0.1"]]),
+            "127.0.0.1"
+        ));
+        let list = json!([[
+            "remote_addr",
+            "ipmatch",
+            ["192.168.0.0/16", "::1", "2001:db8::/32"]
+        ]]);
+        assert!(ip(list.clone(), "192.168.7.9"));
+        assert!(ip(list.clone(), "::1"));
+        assert!(ip(list.clone(), "2001:db8::5"));
+        assert!(!ip(list.clone(), "10.0.0.1"));
+        // not an address, or missing: no match
+        assert!(!ip(list.clone(), "localhost"));
+        assert!(!eval(list, &[]));
+        // negated, and the operator in any case (as the others)
+        assert!(ip(
+            json!([["remote_addr", "!", "ipmatch", "10.0.0.0/8"]]),
+            "11.0.0.1"
+        ));
+        assert!(ip(
+            json!([["remote_addr", "IPMATCH", "10.0.0.0/8"]]),
+            "10.0.0.1"
+        ));
+        // a bad address or value is refused when the route is loaded
+        for bad in [
+            json!("10.0.0.0/33"),
+            json!("nope"),
+            json!(["10.0.0.1", "x"]),
+            json!(7),
+            json!([]),
+        ] {
+            let rule = json!([["remote_addr", "ipmatch", bad]]);
+            assert!(Expr::compile(&rule).is_err(), "{rule}");
         }
     }
 }
