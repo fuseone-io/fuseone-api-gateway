@@ -3784,3 +3784,57 @@ fn logs_serve_answers_queries_from_the_bucket() {
     assert_eq!(body["records"][0]["uri"], "/get?n=2");
     assert_eq!(get("status=nope").status(), 400);
 }
+
+/// An upstream that answers 200 after `delay`.
+fn start_slow_upstream(delay: Duration) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 2 {
+                    line.clear();
+                }
+                thread::sleep(delay);
+                let mut out = stream;
+                let _ = out.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nslow",
+                );
+            });
+        }
+    });
+    port
+}
+
+// SIGTERM: requests under way finish, and the process exits once the grace
+// period (--shutdown-grace-secs, Pingora's 300 s by default) is over.
+#[test]
+fn the_shutdown_grace_period_is_a_flag() {
+    let up = start_slow_upstream(Duration::from_millis(1500));
+    let gw = start_gateway_with(base_config(up), &["--shutdown-grace-secs", "2"]);
+    let base = gw.base.clone();
+    let inflight = thread::spawn(move || {
+        client()
+            .get(format!("{base}/get"))
+            .send()
+            .map(|r| r.status().as_u16())
+    });
+    thread::sleep(Duration::from_millis(300));
+    let started = Instant::now();
+    unsafe { libc::kill(gw.child.id() as i32, libc::SIGTERM) };
+    assert_eq!(inflight.join().unwrap().unwrap(), 200);
+    let mut gw = gw;
+    let exited = loop {
+        if let Ok(Some(_)) = gw.child.try_wait() {
+            break started.elapsed();
+        }
+        assert!(started.elapsed() < Duration::from_secs(20), "still running");
+        thread::sleep(Duration::from_millis(100));
+    };
+    assert!(
+        exited >= Duration::from_millis(1900) && exited < Duration::from_secs(12),
+        "{exited:?}"
+    );
+}
