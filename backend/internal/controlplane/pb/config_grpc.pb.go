@@ -27,7 +27,8 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ConfigDiscovery_Watch_FullMethodName = "/fuseone.controlplane.v1.ConfigDiscovery/Watch"
+	ConfigDiscovery_Watch_FullMethodName  = "/fuseone.controlplane.v1.ConfigDiscovery/Watch"
+	ConfigDiscovery_Report_FullMethodName = "/fuseone.controlplane.v1.ConfigDiscovery/Report"
 )
 
 // ConfigDiscoveryClient is the client API for ConfigDiscovery service.
@@ -38,6 +39,11 @@ type ConfigDiscoveryClient interface {
 	// stream ends (data plane gone, control plane restarting, certificate
 	// revoked).
 	Watch(ctx context.Context, in *WatchRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[ConfigSnapshot], error)
+	// What the data plane serves, told after each snapshot it takes or
+	// refuses: the console shows each data plane's applied revision by it,
+	// not only the revision sent. A control plane without it answers
+	// UNIMPLEMENTED, which the data plane ignores.
+	Report(ctx context.Context, in *ApplyReport, opts ...grpc.CallOption) (*ApplyAck, error)
 }
 
 type configDiscoveryClient struct {
@@ -67,6 +73,16 @@ func (c *configDiscoveryClient) Watch(ctx context.Context, in *WatchRequest, opt
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ConfigDiscovery_WatchClient = grpc.ServerStreamingClient[ConfigSnapshot]
 
+func (c *configDiscoveryClient) Report(ctx context.Context, in *ApplyReport, opts ...grpc.CallOption) (*ApplyAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ApplyAck)
+	err := c.cc.Invoke(ctx, ConfigDiscovery_Report_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ConfigDiscoveryServer is the server API for ConfigDiscovery service.
 // All implementations must embed UnimplementedConfigDiscoveryServer
 // for forward compatibility.
@@ -75,6 +91,11 @@ type ConfigDiscoveryServer interface {
 	// stream ends (data plane gone, control plane restarting, certificate
 	// revoked).
 	Watch(*WatchRequest, grpc.ServerStreamingServer[ConfigSnapshot]) error
+	// What the data plane serves, told after each snapshot it takes or
+	// refuses: the console shows each data plane's applied revision by it,
+	// not only the revision sent. A control plane without it answers
+	// UNIMPLEMENTED, which the data plane ignores.
+	Report(context.Context, *ApplyReport) (*ApplyAck, error)
 	mustEmbedUnimplementedConfigDiscoveryServer()
 }
 
@@ -87,6 +108,9 @@ type UnimplementedConfigDiscoveryServer struct{}
 
 func (UnimplementedConfigDiscoveryServer) Watch(*WatchRequest, grpc.ServerStreamingServer[ConfigSnapshot]) error {
 	return status.Errorf(codes.Unimplemented, "method Watch not implemented")
+}
+func (UnimplementedConfigDiscoveryServer) Report(context.Context, *ApplyReport) (*ApplyAck, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method Report not implemented")
 }
 func (UnimplementedConfigDiscoveryServer) mustEmbedUnimplementedConfigDiscoveryServer() {}
 func (UnimplementedConfigDiscoveryServer) testEmbeddedByValue()                         {}
@@ -120,13 +144,36 @@ func _ConfigDiscovery_Watch_Handler(srv interface{}, stream grpc.ServerStream) e
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ConfigDiscovery_WatchServer = grpc.ServerStreamingServer[ConfigSnapshot]
 
+func _ConfigDiscovery_Report_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ApplyReport)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConfigDiscoveryServer).Report(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConfigDiscovery_Report_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConfigDiscoveryServer).Report(ctx, req.(*ApplyReport))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ConfigDiscovery_ServiceDesc is the grpc.ServiceDesc for ConfigDiscovery service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
 var ConfigDiscovery_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "fuseone.controlplane.v1.ConfigDiscovery",
 	HandlerType: (*ConfigDiscoveryServer)(nil),
-	Methods:     []grpc.MethodDesc{},
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "Report",
+			Handler:    _ConfigDiscovery_Report_Handler,
+		},
+	},
 	Streams: []grpc.StreamDesc{
 		{
 			StreamName:    "Watch",

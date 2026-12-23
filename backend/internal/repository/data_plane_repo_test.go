@@ -70,7 +70,8 @@ func TestSeenRecordsTheLastContact(t *testing.T) {
 	env := newEnv(t, pool, "production")
 	dp, _ := repo.Register(ctx, env, "edge-1", "01", time.Now().Add(time.Hour))
 
-	if err := repo.Seen(ctx, dp.ID, Contact{Revision: 7, Addr: "10.0.0.5:4431",
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s1", Addr: "10.0.0.5:4431"})
+	if err := repo.Seen(ctx, dp.ID, Contact{Stream: "s1", Revision: 7, Addr: "10.0.0.5:4431",
 		Version: "0.1.0", Hostname: "host-a", StreamPorts: "9100-9199"}); err != nil {
 		t.Fatal(err)
 	}
@@ -109,4 +110,114 @@ func TestRevokingIsAnnounced(t *testing.T) {
 	if err != nil || n.Payload != "0a" {
 		t.Fatalf("notification %v %v", n, err)
 	}
+}
+
+// What a data plane reports it serves is kept apart from what was sent:
+// none until it reports on its stream, then the revision applied and the
+// last refused.
+func TestAppliedRecordsWhatADataPlaneServes(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewDataPlaneRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "production")
+	dp, _ := repo.Register(ctx, env, "edge-1", "01", time.Now().Add(time.Hour))
+	if err := repo.Opened(ctx, dp.ID, Contact{Stream: "s1", Revision: 9, Addr: "10.0.0.5:4431"}); err != nil {
+		t.Fatal(err)
+	}
+
+	list, _ := repo.List(ctx, env)
+	if list[0].AppliedRevision != nil || list[0].AppliedAt != nil || list[0].LastRevision != 9 {
+		t.Fatalf("before any report: %+v", list[0])
+	}
+	ok, err := repo.Applied(ctx, dp.ID, "10.0.0.5:4431", Applied{Serving: 8, Refused: 9, Error: "bad route"})
+	if err != nil || !ok {
+		t.Fatalf("applied: %v %v", ok, err)
+	}
+	list, _ = repo.List(ctx, env)
+	got := list[0]
+	if got.AppliedRevision == nil || *got.AppliedRevision != 8 || got.AppliedAt == nil ||
+		got.RefusedRevision != 9 || got.ApplyError != "bad route" || got.LastRevision != 9 {
+		t.Fatalf("after a refusal: %+v", got)
+	}
+	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.5:4431", Applied{Serving: 10})
+	again, _ := repo.BySerial(ctx, "01")
+	if *again.AppliedRevision != 10 || again.RefusedRevision != 0 || again.ApplyError != "" {
+		t.Fatalf("after serving: %+v", again)
+	}
+}
+
+// A new stream starts unconfirmed: what the previous process served and
+// refused is not shown as the new one's, heartbeats keep what the new
+// one reports, and a late report of the previous stream is ignored.
+func TestANewStreamStartsUnconfirmed(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewDataPlaneRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "prod")
+	dp, _ := repo.Register(ctx, env, "plane-1", "01", time.Now().Add(time.Hour))
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s1", Revision: 78, Addr: "10.0.0.1:1000", Hostname: "first"})
+	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.1:1000", Applied{Serving: 77, Refused: 78, Error: "bad config"})
+
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s2", Revision: 79, Addr: "10.0.0.2:2000", Hostname: "replacement"})
+	v, _ := repo.BySerial(ctx, "01")
+	if v.AppliedRevision != nil || v.AppliedAt != nil || v.RefusedRevision != 0 || v.ApplyError != "" ||
+		v.Hostname != "replacement" || v.LastRevision != 79 {
+		t.Fatalf("new stream: %+v", v)
+	}
+	if ok, _ := repo.Applied(ctx, dp.ID, "10.0.0.1:1000", Applied{Serving: 77, Refused: 78, Error: "bad config"}); ok {
+		t.Fatal("a report of the previous stream was taken")
+	}
+	if ok, _ := repo.Applied(ctx, dp.ID, "10.0.0.2:2000", Applied{Serving: 79}); !ok {
+		t.Fatal("the new stream's report was not taken")
+	}
+	_ = repo.Seen(ctx, dp.ID, Contact{Stream: "s2", Revision: 79, Addr: "10.0.0.2:2000", Hostname: "replacement"})
+	v, _ = repo.BySerial(ctx, "01")
+	if v.AppliedRevision == nil || *v.AppliedRevision != 79 || v.RefusedRevision != 0 {
+		t.Fatalf("after a heartbeat: %+v", v)
+	}
+}
+
+// Two streams overlap (the previous one not yet gone): the older one's
+// heartbeat does not overwrite the current stream's contact, and the
+// current one's heartbeat keeps its confirmation.
+func TestAnOlderStreamsHeartbeatIsIgnored(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewDataPlaneRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "prod")
+	dp, _ := repo.Register(ctx, env, "plane-1", "01", time.Now().Add(time.Hour))
+	a := Contact{Stream: "a", Revision: 78, Addr: "10.0.0.1:1000", Hostname: "old", Version: "0.1.0"}
+	b := Contact{Stream: "b", Revision: 80, Addr: "10.0.0.2:2000", Hostname: "new", Version: "0.2.0"}
+	if err := repo.Opened(ctx, dp.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Opened(ctx, dp.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := repo.Applied(ctx, dp.ID, b.Addr, Applied{Serving: 80}); err != nil || !ok {
+		t.Fatalf("current report: accepted=%v err=%v", ok, err)
+	}
+	checkCurrent := func(phase string) time.Time {
+		t.Helper()
+		v, err := repo.BySerial(ctx, "01")
+		if err != nil || v == nil || v.LastSeenAt == nil {
+			t.Fatalf("%s: contact=%+v err=%v", phase, v, err)
+		}
+		if v.Hostname != b.Hostname || v.LastAddr != b.Addr || v.Version != b.Version ||
+			v.LastRevision != b.Revision || v.AppliedRevision == nil || *v.AppliedRevision != 80 {
+			t.Fatalf("%s: got host %s sent %d", phase, v.Hostname, v.LastRevision)
+		}
+		return *v.LastSeenAt
+	}
+	before := checkCurrent("before stale heartbeat")
+	if err := repo.Seen(ctx, dp.ID, a); err != nil {
+		t.Fatal(err)
+	}
+	if after := checkCurrent("after stale heartbeat"); !after.Equal(before) {
+		t.Fatalf("stale heartbeat changed last_seen_at from %s to %s", before, after)
+	}
+	if err := repo.Seen(ctx, dp.ID, b); err != nil {
+		t.Fatal(err)
+	}
+	checkCurrent("after current heartbeat")
 }

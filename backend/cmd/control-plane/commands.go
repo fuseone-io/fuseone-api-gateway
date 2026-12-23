@@ -25,6 +25,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/controlplane"
 	"github.com/fuseone/api-gateway/internal/controlplane/pb"
+	"github.com/fuseone/api-gateway/internal/database"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
@@ -59,6 +60,18 @@ func openDB(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	if !migrated {
 		pool.Close()
 		return nil, errors.New("the database is not migrated: start the gateway-api once, it applies the migrations")
+	}
+	// The control plane reads what the gateway-api of the same version
+	// migrated: upgrade the gateway-api first.
+	pending, err := database.Pending(ctx, pool)
+	if err != nil {
+		pool.Close()
+		return nil, fmt.Errorf("reading the applied migrations: %w", err)
+	}
+	if len(pending) > 0 {
+		pool.Close()
+		return nil, fmt.Errorf("the database is %d migration(s) behind this control plane (%s): "+
+			"start the gateway-api of the same version first, it applies them", len(pending), strings.Join(pending, ", "))
 	}
 	return pool, nil
 }

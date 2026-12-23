@@ -273,3 +273,20 @@ func TestServeRefusesADatabaseWithoutTheSchema(t *testing.T) {
 		t.Fatalf("err = %v, want a hint about migrations", err)
 	}
 }
+
+// A database a migration behind this control plane is refused, naming it:
+// the gateway-api of the same version applies it first.
+func TestServeRefusesADatabaseAMigrationBehind(t *testing.T) {
+	pool, dsn := testdb.Pool(t)
+	if _, err := pool.Exec(context.Background(),
+		`DELETE FROM schema_migrations WHERE version = '000044_data_plane_applied.up.sql'`); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	must(t, "ca", "init", "--dir", dir)
+	must(t, "server-cert", "--dir", dir, "--hosts", "127.0.0.1")
+	_, err := cli(t, "serve", "--database-url", dsn, "--dir", dir, "--listen", freeAddr(t))
+	if err == nil || !strings.Contains(err.Error(), "000044_data_plane_applied") {
+		t.Fatalf("err = %v, want the pending migration named", err)
+	}
+}

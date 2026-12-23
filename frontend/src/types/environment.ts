@@ -45,10 +45,37 @@ export interface TestConnectionResult {
   latency_ms?: number
 }
 
+/** One metrics URL of an environment and how reading it went. */
+export interface GatewayHealthSource {
+  url: string
+  available: boolean
+  engine?: "fuseone-gw" | "apisix"
+  message?: string
+  latency_ms: number
+}
+
+/** fuseone-gw's own figures, added over its metrics URLs. */
+export interface GwHealth {
+  total_requests: number
+  server_errors: number
+  /** The highest control plane revision a source serves; null when none
+   * reports it (an older fuseone-gw). */
+  control_plane_revision: number | null
+  reload_errors: number
+  stream_connections: number
+  logstore_pending: number
+}
+
 export interface GatewayHealth {
   available: boolean
   message?: string
   latency_ms?: number
+  /** Some metrics URLs answered, others did not. */
+  partial?: boolean
+  /** fuseone-gw when any metrics URL is one, else apisix. */
+  engine?: "fuseone-gw" | "apisix"
+  sources?: GatewayHealthSource[]
+  gw?: GwHealth
   connections?: {
     active?: number
     reading?: number

@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -25,7 +26,13 @@ import (
 // DataPlanes is what the server needs of the data plane registry.
 type DataPlanes interface {
 	BySerial(ctx context.Context, serial string) (*repository.DataPlane, error)
+	// Opened records a stream's start: nothing confirmed yet, and reports
+	// taken from that connection only.
+	Opened(ctx context.Context, id uuid.UUID, c repository.Contact) error
 	Seen(ctx context.Context, id uuid.UUID, c repository.Contact) error
+	// Applied records a report from addr; false when addr is not the
+	// current stream's (a late report of a previous one).
+	Applied(ctx context.Context, id uuid.UUID, addr string, a repository.Applied) (bool, error)
 }
 
 // ServerTLS is the control plane's TLS: 1.3 only, the client certificate
@@ -105,9 +112,17 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		zap.String("environment", dp.EnvironmentSlug), zap.String("addr", addr),
 		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", req.Version))
 
+	streamID := uuid.NewString()
 	contact := func(revision int64) repository.Contact {
-		return repository.Contact{Revision: revision, Addr: addr, Version: req.Version,
+		return repository.Contact{Stream: streamID, Revision: revision, Addr: addr, Version: req.Version,
 			Hostname: req.Hostname, StreamPorts: req.StreamPorts}
+	}
+	// A new stream: what a previous one confirmed is not this one's. Until
+	// it is recorded nothing is sent, or its reports would land on the
+	// previous stream's record: the data plane comes back later.
+	if err := s.dps.Opened(ctx, dp.ID, contact(0)); err != nil {
+		s.logger.Warn("recording a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
+		return status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
 	send := func(snap repository.ConfigSnapshot) error {
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
@@ -149,4 +164,34 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			sent = snap.Revision
 		}
 	}
+}
+
+// maxApplyError is the most of a refusal's reason kept: the console shows
+// it, and a data plane's error must not fill the registry.
+const maxApplyError = 2048
+
+// Report records what the data plane serves: the console tells the
+// revision applied from the revision sent by it.
+func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck, error) {
+	dp, addr, err := s.dataPlane(ctx)
+	if err != nil {
+		return nil, err
+	}
+	why := req.Error
+	if len(why) > maxApplyError {
+		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
+	}
+	a := repository.Applied{Serving: int64(req.Serving), Refused: int64(req.Refused), Error: why}
+	taken, err := s.dps.Applied(ctx, dp.ID, addr, a)
+	if err != nil {
+		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
+		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
+	}
+	if !taken {
+		// Not from the current stream's connection: what it says is past,
+		// and it must not take it as told.
+		s.logger.Debug("report off the current stream refused", zap.String("name", dp.Name), zap.String("addr", addr))
+		return nil, status.Error(codes.FailedPrecondition, "not the data plane's current stream")
+	}
+	return &pb.ApplyAck{}, nil
 }
