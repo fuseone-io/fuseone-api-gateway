@@ -913,7 +913,7 @@ const ZIPKIN: PluginFormDef = {
       fields: [
         { key: "endpoint", label: "Collector Endpoint", type: "string", required: true, placeholder: "http://zipkin:9411/api/v2/spans", description: "Zipkin collector HTTP endpoint" },
         { key: "sample_ratio", label: "Sample Ratio", type: "number", required: true, defaultValue: 1, min: 0, max: 1, step: 0.01, description: "Sampling rate (0-1, 1 = 100%)" },
-        { key: "service_name", label: "Service Name", type: "string", defaultValue: "APISIX", placeholder: "APISIX" },
+        { key: "service_name", label: "Service Name", type: "string", defaultValue: "fuseone-gateway", placeholder: "fuseone-gateway" },
         { key: "server_addr", label: "Server Address", type: "string", placeholder: "192.168.1.100", description: "Gateway node IP for span tags" },
       ],
     },
@@ -1648,8 +1648,8 @@ const SKYWALKING_LOGGER: PluginFormDef = {
       title: "SkyWalking OAP",
       fields: [
         { key: "endpoint_addr", label: "OAP Endpoint", type: "string", required: true, placeholder: "http://skywalking-oap:12800/v3/logs", description: "SkyWalking OAP server log endpoint" },
-        { key: "service_name", label: "Service Name", type: "string", defaultValue: "APISIX", placeholder: "APISIX" },
-        { key: "service_instance_name", label: "Instance Name", type: "string", defaultValue: "APISIX Instance Name" },
+        { key: "service_name", label: "Service Name", type: "string", defaultValue: "fuseone-gateway", placeholder: "fuseone-gateway" },
+        { key: "service_instance_name", label: "Instance Name", type: "string", defaultValue: "fuseone-gateway-instance" },
       ],
     },
     {

@@ -35,20 +35,20 @@ export const serviceMeshCategory: DocCategory = {
         {
           id: "como-funciona",
           title: "Como Funciona",
-          body: `O Service Mesh do API Gateway opera sobre dados já existentes no APISIX:
+          body: `O Service Mesh do API Gateway opera sobre dados já existentes no gateway:
 
 1. **Upstreams** — cada upstream representa um serviço com seus nós (endpoints)
 2. **Routes** — rotas conectam entrypoints a upstreams, definindo dependências
 3. **Health Checks** — active e passive health checks monitoram a saúde dos nós
 4. **Service Discovery** — upstreams com \`discovery_type\` descobrem nós automaticamente
 
-O backend do API Gateway agrega essas informações via APISIX Admin API e Control API para construir:
+O backend do API Gateway agrega essas informações via Admin API e Control API do gateway para construir:
 - Uma lista de serviços com seus nós e status de saúde
 - Um grafo de dependências baseado em rotas → upstreams
 - Métricas agregadas (total serviços, nós saudáveis/não-saudáveis)
 - Status de cada tipo de service discovery em uso
 
-Nenhuma tabela adicional no banco de dados é necessária — tudo opera em tempo real sobre o estado do APISIX.`,
+Nenhuma tabela adicional no banco de dados é necessária — tudo opera em tempo real sobre o estado do gateway.`,
         },
       ],
     },
@@ -83,7 +83,7 @@ Para usar discovery, configure o upstream com \`discovery_type\` e \`service_nam
 }
 \`\`\`
 
-O APISIX resolve automaticamente os nós do serviço e atualiza o upstream. No dashboard do Service Mesh você verá os nós descobertos com seu status de saúde.`,
+O gateway resolve automaticamente os nós do serviço e atualiza o upstream. No dashboard do Service Mesh você verá os nós descobertos com seu status de saúde.`,
         },
         {
           id: "configuracao-dns",
@@ -100,7 +100,7 @@ O APISIX resolve automaticamente os nós do serviço e atualiza o upstream. No d
 }
 \`\`\`
 
-O APISIX resolve o nome DNS periodicamente e atualiza os nós do upstream. SRV records são usados quando disponíveis para descobrir porta e peso.
+O gateway resolve o nome DNS periodicamente e atualiza os nós do upstream. SRV records são usados quando disponíveis para descobrir porta e peso.
 
 **Vantagens:**
 - Sem infraestrutura adicional
@@ -115,7 +115,7 @@ O APISIX resolve o nome DNS periodicamente e atualiza os nós do upstream. SRV r
         {
           id: "configuracao-consul",
           title: "Consul Discovery",
-          body: `Para usar Consul como service registry, configure no APISIX (config.yaml):
+          body: `Para usar Consul como service registry, configure no gateway (config.yaml):
 
 \`\`\`yaml
 discovery:

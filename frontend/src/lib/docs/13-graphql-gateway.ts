@@ -133,12 +133,12 @@ Operation Name: InternalReport
 Políticas: ip-restriction (somente IPs internos)
 \`\`\`
 
-Cada flow gera uma rota APISIX separada com \`vars\` contendo as condicoes GraphQL. O gateway avalia as rotas em ordem de prioridade e encaminha a requisicao para o primeiro flow que corresponde.`,
+Cada flow gera uma rota separada no gateway com \`vars\` contendo as condicoes GraphQL. O gateway avalia as rotas em ordem de prioridade e encaminha a requisicao para o primeiro flow que corresponde.`,
         },
         {
           id: "como-funciona-vars",
           title: "Como Funciona Internamente",
-          body: `Quando você configura GraphQL Matching no flow editor, o sistema converte automaticamente para o formato \`vars\` do APISIX:
+          body: `Quando você configura GraphQL Matching no flow editor, o sistema converte automaticamente para o formato \`vars\` das rotas do gateway:
 
 \`\`\`json
 {
@@ -151,7 +151,7 @@ Cada flow gera uma rota APISIX separada com \`vars\` contendo as condicoes Graph
 }
 \`\`\`
 
-O APISIX extrai essas informações do body da requisição GraphQL automaticamente. Variáveis suportadas:
+O gateway extrai essas informações do body da requisição GraphQL automaticamente. Variáveis suportadas:
 
 - \`graphql_operation\` — tipo: query, mutation ou subscription
 - \`graphql_name\` — nome da operação (string após query/mutation/subscription)
