@@ -2620,7 +2620,7 @@
     "conditionsHint": "Vazio significa qualquer. Paths aceitam * no final e segmentos :param, como nas rotas.",
     "vars": "Expressões (vars, JSON)",
     "policiesJson": "Políticas (JSON: nome do plugin para configuração)",
-    "policiesHint": "Mesma configuração de uma rota, ex.: {\"ip-restriction\": {\"blacklist\": [\"10.0.0.0/8\"]}}.",
+    "policiesHint": "Mesma configuração de uma rota, ex.: '{\"ip-restriction\": {\"blacklist\": [\"10.0.0.0/8\"]}}'.",
     "empty": "Nenhum platform flow ainda",
     "createFirst": "Criar o primeiro flow",
     "saving": "Salvando...",
@@ -2771,7 +2771,7 @@
   "waf": {
     "title": "Web Application Firewall",
     "description": "Bloqueie ataques web comuns antes que cheguem às suas APIs",
-    "explanation": "Um perfil roda o OWASP Core Rule Set nas rotas e serviços que ele lista, antes de qualquer outra política. Rotas que nenhum perfil lista não são inspecionadas e não têm custo. Para cobrir um host inteiro, crie um platform flow com a política waf: {\"profile\": \"<id>\"}; o perfil dele prevalece sobre o das rotas.",
+    "explanation": "Um perfil roda o OWASP Core Rule Set nas rotas e serviços que ele lista, antes de qualquer outra política. Rotas que nenhum perfil lista não são inspecionadas e não têm custo. Para cobrir um host inteiro, crie um platform flow com a política waf apontando um perfil: ele prevalece sobre o perfil das rotas.",
     "newProfile": "Novo perfil",
     "editProfile": "Editar perfil",
     "editorDescription": "Como as requisições são inspecionadas e quais rotas e serviços este perfil protege.",

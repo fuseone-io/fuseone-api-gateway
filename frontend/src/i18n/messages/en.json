@@ -2620,7 +2620,7 @@
     "conditionsHint": "Empty means any. Paths accept a trailing * and :param segments, as in routes.",
     "vars": "Expressions (vars, JSON)",
     "policiesJson": "Policies (JSON: plugin name to settings)",
-    "policiesHint": "Same settings as on a route, e.g. {\"ip-restriction\": {\"blacklist\": [\"10.0.0.0/8\"]}}.",
+    "policiesHint": "Same settings as on a route, e.g. '{\"ip-restriction\": {\"blacklist\": [\"10.0.0.0/8\"]}}'.",
     "empty": "No platform flows yet",
     "createFirst": "Create the first flow",
     "saving": "Saving...",
@@ -2771,7 +2771,7 @@
   "waf": {
     "title": "Web Application Firewall",
     "description": "Block common web attacks before they reach your APIs",
-    "explanation": "A profile runs the OWASP Core Rule Set on the routes and services it names, before any other policy. Routes no profile names are not inspected and cost nothing. To cover a whole host, add a platform flow with the waf policy: {\"profile\": \"<id>\"}; its profile wins over the routes' own.",
+    "explanation": "A profile runs the OWASP Core Rule Set on the routes and services it names, before any other policy. Routes no profile names are not inspected and cost nothing. To cover a whole host, add a platform flow with the waf policy naming a profile: that profile wins over the one of its routes.",
     "newProfile": "New profile",
     "editProfile": "Edit profile",
     "editorDescription": "How requests are inspected, and which routes and services this profile protects.",

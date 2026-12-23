@@ -367,11 +367,11 @@ export default function WafPage() {
                   <Label htmlFor="waf-desc">{t("descriptionField")}</Label>
                   <Input id="waf-desc" value={form.desc} onChange={(e) => set({ desc: e.target.value })} />
                 </div>
-                <div className="grid gap-1.5">
+                <div className="grid min-w-0 gap-1.5">
                   <Label>{t("mode")}</Label>
                   <Select value={form.mode} onValueChange={(v) => set({ mode: v as "detect" | "block" })}>
-                    <SelectTrigger>
-                      <SelectValue />
+                    <SelectTrigger className="w-full">
+                      <SelectValue>{form.mode === "block" ? t("modeBlock") : t("modeDetect")}</SelectValue>
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="detect">{t("modeDetectLong")}</SelectItem>
@@ -380,10 +380,10 @@ export default function WafPage() {
                   </Select>
                   <p className="text-xs text-muted-foreground">{t("modeHint")}</p>
                 </div>
-                <div className="grid gap-1.5">
+                <div className="grid min-w-0 gap-1.5">
                   <Label>{t("paranoia")}</Label>
                   <Select value={form.paranoiaLevel} onValueChange={(v) => set({ paranoiaLevel: v })}>
-                    <SelectTrigger>
+                    <SelectTrigger className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
