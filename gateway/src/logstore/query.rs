@@ -275,7 +275,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Records written by a data plane, flushed every `per_flush`.
+    /// Records written by a log store writer, flushed every `per_flush`.
     pub(crate) async fn store(dir: &std::path::Path, recs: &[Record], per_flush: usize) -> Bucket {
         let b = bucket::open(dir.join("bucket").to_str().unwrap()).unwrap();
         let mut c = Config::new(dir.join("wal"));

@@ -3383,7 +3383,7 @@ fn syslog_sends_http_entries() {
     assert_eq!(e["response"]["status"], 200);
 }
 
-/// The records in the Parquet files under `dir`, oldest first.
+/// The records in the Parquet files under `dir`, oldest first, each once.
 fn log_store_records(dir: &Path) -> Vec<fuseone_gw::logstore::Record> {
     fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -3404,29 +3404,89 @@ fn log_store_records(dir: &Path) -> Vec<fuseone_gw::logstore::Record> {
         })
         .collect();
     all.sort_by_key(|r| (r.time_ns, r.id));
+    // A batch sent again (its answer lost) is read once, as queries do.
+    all.dedup_by_key(|r| r.id);
     // Leave out start_gateway's probes.
     all.retain(|r| r.route_id.is_some() || r.status != 404);
     all
 }
 
+/// A `fuseone-gw logs serve` taking records into `dir/wal` and keeping
+/// them in `dir/bucket`.
+struct LogStore {
+    child: std::process::Child,
+    url: String,
+    bucket: PathBuf,
+}
+
+impl Drop for LogStore {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const INGEST_TOKEN: &str = "in-t0ken";
+
+fn start_log_store(dir: &Path, port: u16, extra: &[&str]) -> LogStore {
+    let mport = free_port();
+    let bucket = dir.join("bucket");
+    let child = Command::new(env!("CARGO_BIN_EXE_fuseone-gw"))
+        .args([
+            "logs",
+            "serve",
+            "--store",
+            bucket.to_str().unwrap(),
+            "--wal-dir",
+            dir.join("wal").to_str().unwrap(),
+            "--ingest-token",
+            INGEST_TOKEN,
+            "--listen",
+            &format!("127.0.0.1:{port}"),
+            "--metrics-listen",
+            &format!("127.0.0.1:{mport}"),
+            "--no-compact",
+        ])
+        .args(extra)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{port}");
+    let c = client();
+    eventually("logs serve starts", || {
+        c.get(format!("{url}/healthz")).send().is_ok()
+    });
+    LogStore { child, url, bucket }
+}
+
+/// The data plane's flags sending its records to `url`.
+fn sending_to(url: &str, extra: &[&str]) -> Vec<String> {
+    [
+        "--log-store",
+        url,
+        "--log-store-token",
+        INGEST_TOKEN,
+        "--log-store-batch-ms",
+        "100",
+    ]
+    .iter()
+    .chain(extra)
+    .map(|s| s.to_string())
+    .collect()
+}
+
+fn strs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
 #[test]
 fn the_log_store_keeps_requests_in_parquet_files() {
     let upstream = start_echo_upstream();
-    let store = tempfile::tempdir().unwrap();
-    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
-    let gw = start_gateway_with(
-        base_config(upstream),
-        &[
-            "--log-store",
-            bucket.to_str().unwrap(),
-            "--log-store-wal-dir",
-            wal.to_str().unwrap(),
-            "--log-store-environment",
-            "prod",
-            "--log-store-flush-secs",
-            "1",
-        ],
-    );
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(&store.url, &["--log-store-environment", "prod"]);
+    let gw = start_gateway_with(base_config(upstream), &strs(&flags));
     let c = client();
     let r = c
         .get(format!("{}/get?x=1", gw.base))
@@ -3453,9 +3513,9 @@ fn the_log_store_keeps_requests_in_parquet_files() {
         401
     );
     eventually("the requests uploaded", || {
-        log_store_records(&bucket).len() == 3
+        log_store_records(&store.bucket).len() == 3
     });
-    let recs = log_store_records(&bucket);
+    let recs = log_store_records(&store.bucket);
     let get = &recs[0];
     assert_eq!(get.kind, "http");
     assert_eq!(get.route_id.as_deref(), Some("open"));
@@ -3476,11 +3536,15 @@ fn the_log_store_keeps_requests_in_parquet_files() {
     assert_eq!(recs[2].status, 401);
     assert_eq!(recs[2].consumer, None);
     // Filed by environment and hour.
-    let path = walkdir_first(&bucket);
-    assert!(path.starts_with(bucket.join("logs/prod")), "{path:?}");
+    let path = walkdir_first(&store.bucket);
+    assert!(path.starts_with(store.bucket.join("logs/prod")), "{path:?}");
     let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
     assert!(
         metrics.contains("fuseone_gw_logstore_records_total{result=\"accepted\"}"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("fuseone_gw_logstore_batches_total{result=\"ok\"}"),
         "{metrics}"
     );
 }
@@ -3499,33 +3563,44 @@ fn walkdir_first(dir: &Path) -> PathBuf {
 }
 
 #[test]
-fn the_log_store_uploads_what_is_pending_on_shutdown() {
-    let upstream = start_echo_upstream();
-    let store = tempfile::tempdir().unwrap();
-    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
-    let gw = start_gateway_with(
-        base_config(upstream),
-        &[
+fn a_data_plane_takes_a_log_store_address_not_a_bucket() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.json");
+    write_config(&path, &json!({}));
+    let out = Command::new(env!("CARGO_BIN_EXE_fuseone-gw"))
+        .args([
+            "--config",
+            path.to_str().unwrap(),
             "--log-store",
-            &format!("file://{}", bucket.display()),
-            "--log-store-wal-dir",
-            wal.to_str().unwrap(),
-            "--log-store-flush-secs",
-            "3600",
-        ],
-    );
+            "s3://bucket/x",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("http(s)://host:port"), "{err}");
+}
+
+#[test]
+fn the_data_plane_sends_what_is_waiting_on_shutdown() {
+    let upstream = start_echo_upstream();
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let mut flags = sending_to(&store.url, &[]);
+    *flags.last_mut().unwrap() = "3600000".into(); // --log-store-batch-ms
+    let gw = start_gateway_with(base_config(upstream), &strs(&flags));
     let c = client();
     assert_eq!(
         c.get(format!("{}/get", gw.base)).send().unwrap().status(),
         200
     );
-    thread::sleep(Duration::from_millis(500));
-    assert!(log_store_records(&bucket).is_empty());
+    thread::sleep(Duration::from_millis(1500));
+    assert!(log_store_records(&store.bucket).is_empty());
     // Pingora's graceful shutdown waits out its grace period before the
-    // process exits; the upload happens when it starts.
+    // process exits; the batch goes when it starts.
     unsafe { libc::kill(gw.child.id() as i32, libc::SIGTERM) };
-    eventually("the pending record uploaded", || {
-        log_store_records(&bucket).len() == 1
+    eventually("the waiting record sent and uploaded", || {
+        log_store_records(&store.bucket).len() == 1
     });
     drop(gw);
 }
@@ -3533,22 +3608,11 @@ fn the_log_store_uploads_what_is_pending_on_shutdown() {
 #[test]
 fn the_log_store_uploads_after_a_crash_what_its_log_kept() {
     let upstream = start_echo_upstream();
-    let store = tempfile::tempdir().unwrap();
-    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
-    let args = [
-        "--log-store".to_string(),
-        bucket.to_str().unwrap().to_string(),
-        "--log-store-wal-dir".to_string(),
-        wal.to_str().unwrap().to_string(),
-        "--log-store-flush-secs".to_string(),
-        "1".to_string(),
-    ];
-    let slow: Vec<&str> = args[..5]
-        .iter()
-        .map(String::as_str)
-        .chain(["3600"])
-        .collect();
-    let mut gw = start_gateway_with(base_config(upstream), &slow);
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let mut store = start_log_store(dir.path(), port, &["--flush-secs", "3600"]);
+    let flags = sending_to(&store.url, &[]);
+    let gw = start_gateway_with(base_config(upstream), &strs(&flags));
     let c = client();
     for _ in 0..2 {
         assert_eq!(
@@ -3556,52 +3620,85 @@ fn the_log_store_uploads_after_a_crash_what_its_log_kept() {
             200
         );
     }
+    // Kept: the log store answered the batch, nothing waits in the data plane.
     thread::sleep(Duration::from_millis(500));
-    gw.child.kill().unwrap(); // SIGKILL: no shutdown flush
-    gw.child.wait().unwrap();
-    assert!(log_store_records(&bucket).is_empty());
-
-    let fast: Vec<&str> = args.iter().map(String::as_str).collect();
-    let _gw = start_gateway_with(base_config(upstream), &fast);
-    eventually("the kept records uploaded", || {
-        log_store_records(&bucket).len() == 2
+    eventually("the batch kept", || {
+        let m = c.get(&gw.metrics).send().unwrap().text().unwrap();
+        m.contains("fuseone_gw_logstore_pending_records 0")
+            && m.contains("fuseone_gw_logstore_batches_total{result=\"ok\"}")
     });
+    store.child.kill().unwrap(); // SIGKILL: no shutdown flush
+    store.child.wait().unwrap();
+    assert!(log_store_records(&store.bucket).is_empty());
+    drop(store);
+
+    let store = start_log_store(dir.path(), port, &["--flush-secs", "1"]);
+    eventually("the kept records uploaded", || {
+        log_store_records(&store.bucket).len() == 2
+    });
+}
+
+#[test]
+fn the_data_plane_holds_its_records_while_the_log_store_is_down() {
+    let upstream = start_echo_upstream();
+    let dir = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let url = format!("http://127.0.0.1:{port}");
+    let flags = sending_to(&url, &[]);
+    let gw = start_gateway_with(base_config(upstream), &strs(&flags));
+    let c = client();
+    for i in 0..3 {
+        let r = c.get(format!("{}/get?n={i}", gw.base)).send().unwrap();
+        assert_eq!(r.status(), 200);
+    }
+    eventually("a send failed", || {
+        let m = c.get(&gw.metrics).send().unwrap().text().unwrap();
+        m.contains("fuseone_gw_logstore_batches_total{result=\"error\"}")
+    });
+    let store = start_log_store(dir.path(), port, &["--flush-secs", "1"]);
+    eventually("the held records sent once it is up", || {
+        log_store_records(&store.bucket).len() == 3
+    });
+    let uris: Vec<_> = log_store_records(&store.bucket)
+        .into_iter()
+        .map(|r| r.uri.unwrap())
+        .collect();
+    assert_eq!(uris, ["/get?n=0", "/get?n=1", "/get?n=2"]);
 }
 
 #[test]
 fn the_log_store_keeps_stream_connections() {
     let a = start_tcp_echo("a");
     let (p1, p2) = (free_port(), free_port());
-    let store = tempfile::tempdir().unwrap();
-    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
     let up = json!({"nodes": {format!("127.0.0.1:{a}"): 1}});
+    let mut flags: Vec<String> = [
+        "--stream-ports",
+        &format!("{p1},{p2}"),
+        "--stream-bind",
+        "127.0.0.1",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    flags.extend(sending_to(&store.url, &[]));
     let _gw = start_gateway_with(
         json!({"stream_routes": [
             {"id": "s1", "server_port": p1, "upstream": up},
             {"id": "deny", "server_port": p2, "upstream": up,
              "plugins": {"ip-restriction": {"blacklist": ["127.0.0.0/8"]}}}
         ]}),
-        &[
-            "--stream-ports",
-            &format!("{p1},{p2}"),
-            "--stream-bind",
-            "127.0.0.1",
-            "--log-store",
-            bucket.to_str().unwrap(),
-            "--log-store-wal-dir",
-            wal.to_str().unwrap(),
-            "--log-store-flush-secs",
-            "1",
-        ],
+        &strs(&flags),
     );
     eventually("port of s1 opens", || {
         stream_call(p1, "hi").as_deref() == Ok("a:hi")
     });
     assert_eq!(stream_call(p2, "x"), Err("closed".into()));
     eventually("the connections uploaded", || {
-        log_store_records(&bucket).len() == 2
+        log_store_records(&store.bucket).len() == 2
     });
-    let recs = log_store_records(&bucket);
+    let recs = log_store_records(&store.bucket);
     let ok = recs
         .iter()
         .find(|r| r.route_id.as_deref() == Some("s1"))
@@ -3620,21 +3717,21 @@ fn the_log_store_keeps_stream_connections() {
 #[test]
 fn logs_serve_answers_queries_from_the_bucket() {
     let upstream = start_echo_upstream();
-    let store = tempfile::tempdir().unwrap();
-    let (bucket, wal) = (store.path().join("bucket"), store.path().join("wal"));
-    let gw = start_gateway_with(
-        base_config(upstream),
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(
+        dir.path(),
+        free_port(),
         &[
-            "--log-store",
-            bucket.to_str().unwrap(),
-            "--log-store-wal-dir",
-            wal.to_str().unwrap(),
-            "--log-store-environment",
-            "prod",
-            "--log-store-flush-secs",
+            "--flush-secs",
             "1",
+            "--token",
+            "t0ken",
+            "--environment",
+            "prod",
         ],
     );
+    let flags = sending_to(&store.url, &["--log-store-environment", "prod"]);
+    let gw = start_gateway_with(base_config(upstream), &strs(&flags));
     let c = client();
     for i in 0..3 {
         let r = c.get(format!("{}/get?n={i}", gw.base)).send().unwrap();
@@ -3647,33 +3744,10 @@ fn logs_serve_answers_queries_from_the_bucket() {
         .unwrap();
     assert_eq!(r.status(), 200);
     eventually("the requests uploaded", || {
-        log_store_records(&bucket).len() == 4
+        log_store_records(&store.bucket).len() == 4
     });
 
-    let (port, mport) = (free_port(), free_port());
-    let mut logs = Command::new(env!("CARGO_BIN_EXE_fuseone-gw"))
-        .args([
-            "logs",
-            "serve",
-            "--store",
-            bucket.to_str().unwrap(),
-            "--listen",
-            &format!("127.0.0.1:{port}"),
-            "--metrics-listen",
-            &format!("127.0.0.1:{mport}"),
-            "--token",
-            "t0ken",
-            "--environment",
-            "prod",
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .unwrap();
-    let api = format!("http://127.0.0.1:{port}");
-    eventually("logs serve starts", || {
-        c.get(format!("{api}/healthz")).send().is_ok()
-    });
+    let api = &store.url;
     let get = |q: &str| {
         c.get(format!("{api}/v1/logs?{q}"))
             .bearer_auth("t0ken")
@@ -3682,6 +3756,15 @@ fn logs_serve_answers_queries_from_the_bucket() {
     };
     assert_eq!(
         c.get(format!("{api}/v1/logs")).send().unwrap().status(),
+        401
+    );
+    // The data planes' token reads nothing.
+    assert_eq!(
+        c.get(format!("{api}/v1/logs"))
+            .bearer_auth(INGEST_TOKEN)
+            .send()
+            .unwrap()
+            .status(),
         401
     );
     let r = get("limit=10");
@@ -3697,6 +3780,4 @@ fn logs_serve_answers_queries_from_the_bucket() {
     let body: Value = get("route_id=open&q=n%3D2").json().unwrap();
     assert_eq!(body["records"][0]["uri"], "/get?n=2");
     assert_eq!(get("status=nope").status(), 400);
-    let _ = logs.kill();
-    let _ = logs.wait();
 }

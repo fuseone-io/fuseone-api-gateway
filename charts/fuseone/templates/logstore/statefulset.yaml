@@ -1,0 +1,150 @@
+{{- if .Values.logstore.enabled }}
+{{- $secret := include "fuseone.logstore.secretName" . }}
+# The log store: takes the data planes' records into its write-ahead log
+# (one volume per pod), keeps them as Parquet in the bucket, answers the
+# console's queries and compacts the bucket. The data planes keep nothing.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "fuseone.fullname" . }}-logstore
+  labels:
+    {{- include "fuseone.logstore.labels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "fuseone.fullname" . }}-logstore-headless
+  replicas: {{ .Values.logstore.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "fuseone.logstore.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fuseone.logstore.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/secret: {{ include (print $.Template.BasePath "/logstore/secret.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.logstore.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 45
+      containers:
+        - name: logstore
+          image: "{{ .Values.logstore.image.repository }}:{{ .Values.logstore.image.tag }}"
+          imagePullPolicy: {{ .Values.logstore.image.pullPolicy }}
+          args:
+            - logs
+            - serve
+            {{- if not .Values.logstore.compact }}
+            - --no-compact
+            {{- end }}
+          env:
+            - name: FUSEONE_GW_LOGS_STORE
+              value: {{ required "logstore.store is required: the bucket, e.g. s3://my-logs/gateway" .Values.logstore.store | quote }}
+            - name: FUSEONE_GW_LOGS_WAL_DIR
+              value: /data/wal
+            - name: FUSEONE_GW_LOGS_INSTANCE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: FUSEONE_GW_LOGS_LISTEN
+              value: "0.0.0.0:{{ .Values.logstore.service.port }}"
+            - name: FUSEONE_GW_METRICS_LISTEN
+              value: "0.0.0.0:{{ .Values.logstore.service.metricsPort }}"
+            - name: FUSEONE_GW_LOGS_ENVIRONMENT
+              value: {{ .Values.logstore.environment | quote }}
+            - name: FUSEONE_GW_LOGS_FLUSH_SECS
+              value: {{ .Values.logstore.flushSecs | quote }}
+            - name: FUSEONE_GW_LOGS_MAX_PENDING_MB
+              value: {{ .Values.logstore.maxPendingMb | quote }}
+            - name: FUSEONE_GW_LOGS_MAX_RANGE_HOURS
+              value: {{ .Values.logstore.maxRangeHours | quote }}
+            - name: FUSEONE_GW_LOGS_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ $secret }}, key: query-token}
+            - name: FUSEONE_GW_LOGS_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ $secret }}, key: ingest-token}
+            {{- if or .Values.logstore.secrets.awsAccessKeyId .Values.logstore.secrets.existingSecret }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: {name: {{ $secret }}, key: aws-access-key-id, optional: true}
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ $secret }}, key: aws-secret-access-key, optional: true}
+            {{- end }}
+            {{- with .Values.logstore.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: api
+              containerPort: {{ .Values.logstore.service.port }}
+              protocol: TCP
+            - name: metrics
+              containerPort: {{ .Values.logstore.service.metricsPort }}
+              protocol: TCP
+          readinessProbe:
+            httpGet: {path: /healthz, port: api}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: api}
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          {{- with .Values.logstore.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.logstore.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if not .Values.logstore.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+      {{- with .Values.logstore.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.logstore.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        {{- if .Values.logstore.affinity }}
+        {{- toYaml .Values.logstore.affinity | nindent 8 }}
+        {{- else }}
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "fuseone.logstore.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+        {{- end }}
+  {{- if .Values.logstore.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        {{- if .Values.logstore.persistence.storageClass }}
+        storageClassName: {{ .Values.logstore.persistence.storageClass }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.logstore.persistence.size }}
+  {{- end }}
+{{- end }}

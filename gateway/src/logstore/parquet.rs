@@ -338,7 +338,7 @@ pub(crate) mod tests {
     #[test]
     fn files_are_compressed_with_blooms_and_metadata() {
         let records: Vec<Record> = (0..1000).map(sample).collect();
-        let bytes = encode(&records, vec![("fuseone.data_plane".into(), "dp1".into())]).unwrap();
+        let bytes = encode(&records, vec![("fuseone.writer".into(), "logs-0".into())]).unwrap();
         let json: usize = records
             .iter()
             .map(|r| serde_json::to_vec(r).unwrap().len())
@@ -347,7 +347,7 @@ pub(crate) mod tests {
         let reader = SerializedFileReader::new(bytes::Bytes::from(bytes)).unwrap();
         let meta = reader.metadata().file_metadata();
         let kv = meta.key_value_metadata().unwrap();
-        assert!(kv.iter().any(|k| k.key == "fuseone.data_plane"));
+        assert!(kv.iter().any(|k| k.key == "fuseone.writer"));
         let version = kv.iter().find(|k| k.key == "fuseone.schema_version");
         assert_eq!(version.and_then(|k| k.value.as_deref()), Some("1"));
         assert!(kv

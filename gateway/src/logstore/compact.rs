@@ -1,5 +1,5 @@
 //! The compactor: once an hour is over (and has settled), its small files
-//! (one per data plane per flush) are merged into a few large ones, sorted
+//! (one per writer per flush) are merged into a few large ones, sorted
 //! by time, with fresh statistics and bloom filters; reads of that hour then
 //! open a handful of files instead of hundreds.
 //!
@@ -13,7 +13,7 @@
 //! 3. on a later pass, replaced files older than `delete_after` are deleted,
 //!    and so are outputs of a compactor that died before its manifest.
 //!
-//! Records that arrive late (a data plane that was cut from the bucket, or
+//! Records that arrive late (a log store that was cut from the bucket, or
 //! restarted) land in an hour already compacted: the next pass merges them
 //! with the outputs still below the target.
 
@@ -479,7 +479,7 @@ mod tests {
         let b = store(tmp.path(), &recs[..10], 5).await;
         let now = T0 + 3 * HOUR_NS;
         pass(&b, &cfg(), now).await.unwrap();
-        // A late flush, and a data plane's file sent again (same name, more
+        // A late flush, and a writer's file sent again (same name, more
         // records) after its first version was compacted.
         let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
         let late = parquet::encode(&recs[10..15], vec![]).unwrap();

@@ -24,6 +24,8 @@ pub struct Metrics {
     pub logstore_uploads: IntCounterVec,
     pub logstore_upload_bytes: IntCounter,
     pub logstore_pending: IntGauge,
+    pub logstore_batches: IntCounterVec,
+    pub logstore_ingested: IntCounterVec,
     pub logstore_compactions: IntCounterVec,
     pub logstore_compacted_files: IntCounter,
     pub logstore_deleted_files: IntCounter,
@@ -107,15 +109,15 @@ pub fn metrics() -> &'static Metrics {
         .unwrap(),
         logstore_records: register_int_counter_vec!(
             "fuseone_gw_logstore_records_total",
-            "Access log records given to the log store, by result (accepted, \
-             dropped: the queue or the pending cap was full, error: the write-ahead \
-             log failed)",
+            "Access log records this data plane gave the log store, by result \
+             (accepted: the log store kept them, dropped: the queue or the pending \
+             cap was full, error: the log store refused them as malformed)",
             &["result"]
         )
         .unwrap(),
         logstore_uploads: register_int_counter_vec!(
             "fuseone_gw_logstore_uploads_total",
-            "Flushes of the log store to its bucket, by result (ok, error)",
+            "Uploads to the bucket (fuseone-gw logs), by result (ok, error)",
             &["result"]
         )
         .unwrap(),
@@ -126,7 +128,22 @@ pub fn metrics() -> &'static Metrics {
         .unwrap(),
         logstore_pending: register_int_gauge!(
             "fuseone_gw_logstore_pending_records",
-            "Access log records in the write-ahead log, waiting for upload"
+            "Access log records waiting: in a data plane, to be sent to the log store; \
+             in the log store, in its write-ahead logs to be uploaded"
+        )
+        .unwrap(),
+        logstore_batches: register_int_counter_vec!(
+            "fuseone_gw_logstore_batches_total",
+            "Batches of access log records this data plane sent to the log store, \
+             by result (ok, error: to be sent again, refused: malformed, dropped)",
+            &["result"]
+        )
+        .unwrap(),
+        logstore_ingested: register_int_counter_vec!(
+            "fuseone_gw_logstore_ingested_records_total",
+            "Records the log store (fuseone-gw logs) received from data planes, by \
+             result (accepted: synced to its write-ahead log, refused)",
+            &["result"]
         )
         .unwrap(),
         logstore_compactions: register_int_counter_vec!(

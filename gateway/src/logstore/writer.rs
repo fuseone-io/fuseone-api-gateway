@@ -1,4 +1,5 @@
-//! The writer: records go to the write-ahead log first, then, every flush
+//! The writer, one per environment in the log store (`ingest`): records go
+//! to the write-ahead log first, then, every flush
 //! interval (or once enough bytes are pending), into one Parquet file per UTC
 //! hour, uploaded to the bucket. Only after every file of a flush is uploaded
 //! does the log's checkpoint move past those records.
@@ -26,8 +27,8 @@ pub struct Config {
     pub wal_dir: std::path::PathBuf,
     /// The environment the files are filed under.
     pub environment: String,
-    /// This data plane's name, kept in each file's metadata.
-    pub data_plane: String,
+    /// The log store process's name, kept in each file's metadata.
+    pub writer: String,
     /// Longest a record waits before its file is uploaded.
     pub flush_interval: Duration,
     /// Pending bytes (as JSON) that trigger a flush before the interval.
@@ -41,7 +42,7 @@ impl Config {
         Config {
             wal_dir: wal_dir.into(),
             environment: "default".into(),
-            data_plane: String::new(),
+            writer: String::new(),
             flush_interval: Duration::from_secs(60),
             flush_bytes: 64 << 20,
             max_pending_bytes: 1 << 30,
@@ -171,7 +172,7 @@ impl Writer {
                     "fuseone.environment".into(),
                     self.config.environment.clone(),
                 ),
-                ("fuseone.data_plane".into(), self.config.data_plane.clone()),
+                ("fuseone.writer".into(), self.config.writer.clone()),
                 ("fuseone.instance".into(), self.instance.clone()),
                 (
                     "fuseone.wal_range".into(),

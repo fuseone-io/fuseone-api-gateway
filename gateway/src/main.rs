@@ -214,19 +214,17 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_STREAM_UDP_LISTEN", value_delimiter = ',')]
     stream_udp_listen: Vec<String>,
 
-    /// Keep every request's access log in this bucket, as Parquet files under
-    /// `logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/`: `s3://bucket/prefix`
-    /// (S3 and compatibles; endpoint and keys from the AWS_* variables),
-    /// `gs://...`, `az://...`, or a local directory.
-    #[arg(long, env = "FUSEONE_GW_LOG_STORE", requires = "log_store_wal_dir")]
+    /// Send a record of each request and stream connection to this log
+    /// store (`fuseone-gw logs serve --wal-dir ...`), `http(s)://host:port`.
+    /// The data plane keeps nothing on disk and holds no bucket credentials.
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE")]
     log_store: Option<String>,
 
-    /// Directory of the log store's write-ahead log: records wait there,
-    /// safe from a crash, until their file is uploaded.
-    #[arg(long, env = "FUSEONE_GW_LOG_STORE_WAL_DIR")]
-    log_store_wal_dir: Option<PathBuf>,
+    /// Bearer token the log store expects (its --ingest-token).
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE_TOKEN")]
+    log_store_token: Option<String>,
 
-    /// Environment the log files are filed under.
+    /// Environment the records are filed under.
     #[arg(
         long,
         env = "FUSEONE_GW_LOG_STORE_ENVIRONMENT",
@@ -234,32 +232,25 @@ struct Args {
     )]
     log_store_environment: String,
 
-    /// This data plane's name in the files' metadata (default: the host name).
-    #[arg(long, env = "FUSEONE_GW_LOG_STORE_DATA_PLANE")]
-    log_store_data_plane: Option<String>,
+    /// Longest a record waits before its batch is sent, in milliseconds.
+    #[arg(long, env = "FUSEONE_GW_LOG_STORE_BATCH_MS", default_value_t = 1000)]
+    log_store_batch_ms: u64,
 
-    /// Longest a record waits before its file is uploaded, in seconds.
-    #[arg(long, env = "FUSEONE_GW_LOG_STORE_FLUSH_SECS", default_value_t = 60)]
-    log_store_flush_secs: u64,
-
-    /// Pending megabytes that trigger an upload before the interval.
-    #[arg(long, env = "FUSEONE_GW_LOG_STORE_FLUSH_MB", default_value_t = 64)]
-    log_store_flush_mb: u64,
-
-    /// Pending megabytes past which new records are dropped (while the
-    /// bucket cannot be reached).
+    /// Megabytes of records waiting (while the log store cannot be reached)
+    /// past which new records are dropped.
     #[arg(
         long,
         env = "FUSEONE_GW_LOG_STORE_MAX_PENDING_MB",
-        default_value_t = 1024
+        default_value_t = 64
     )]
     log_store_max_pending_mb: u64,
 }
 
 #[derive(clap::Subcommand, Debug)]
 enum Command {
-    /// The log store's own process: queries over HTTP and compaction of the
-    /// bucket the data planes write to with --log-store.
+    /// The log store's own process: it takes the data planes' records
+    /// (--wal-dir), keeps them in a bucket, answers queries over HTTP and
+    /// compacts the bucket.
     Logs {
         #[command(subcommand)]
         role: LogsRole,
@@ -268,7 +259,8 @@ enum Command {
 
 #[derive(clap::Subcommand, Debug)]
 enum LogsRole {
-    /// Answer queries over HTTP (and compact, unless --no-compact).
+    /// Take the data planes' records (with --wal-dir), answer queries over
+    /// HTTP, and compact (unless --no-compact).
     Serve(LogsServe),
     /// Only compact.
     Compact(LogsCommon),
@@ -295,6 +287,35 @@ struct LogsServe {
     #[arg(long, env = "FUSEONE_GW_LOGS_MAX_RANGE_HOURS", default_value_t = 168)]
     max_range_hours: u64,
 
+    /// Directory of the write-ahead logs (one per environment): with it, the
+    /// data planes' records are taken on POST /v1/ingest and wait there,
+    /// safe from a crash, until their file is uploaded. Keep it on a
+    /// persistent volume (a StatefulSet's).
+    #[arg(long, env = "FUSEONE_GW_LOGS_WAL_DIR")]
+    wal_dir: Option<PathBuf>,
+
+    /// Bearer token the data planes must send (their --log-store-token).
+    #[arg(long, env = "FUSEONE_GW_LOGS_INGEST_TOKEN")]
+    ingest_token: Option<String>,
+
+    /// This process's name in the files' metadata (default: the host name).
+    #[arg(long, env = "FUSEONE_GW_LOGS_INSTANCE")]
+    instance: Option<String>,
+
+    /// Longest a record waits before its file is uploaded, in seconds.
+    #[arg(long, env = "FUSEONE_GW_LOGS_FLUSH_SECS", default_value_t = 60)]
+    flush_secs: u64,
+
+    /// Pending megabytes (per environment) that trigger an upload before
+    /// the interval.
+    #[arg(long, env = "FUSEONE_GW_LOGS_FLUSH_MB", default_value_t = 64)]
+    flush_mb: u64,
+
+    /// Pending megabytes (per environment) past which batches are refused
+    /// (while the bucket cannot be reached); the data planes send them again.
+    #[arg(long, env = "FUSEONE_GW_LOGS_MAX_PENDING_MB", default_value_t = 1024)]
+    max_pending_mb: u64,
+
     /// Do not compact: another process does.
     #[arg(long, env = "FUSEONE_GW_LOGS_NO_COMPACT", default_value_t = false, action = clap::ArgAction::Set, num_args = 0..=1, default_missing_value = "true")]
     no_compact: bool,
@@ -302,8 +323,10 @@ struct LogsServe {
 
 #[derive(clap::Args, Debug)]
 struct LogsCommon {
-    /// The bucket the data planes write to (as their --log-store).
-    #[arg(long, env = "FUSEONE_GW_LOG_STORE")]
+    /// The bucket: `s3://bucket/prefix` (S3 and compatibles; endpoint and
+    /// keys from the AWS_* variables), `gs://...`, `az://...`, or a local
+    /// directory.
+    #[arg(long, env = "FUSEONE_GW_LOGS_STORE")]
     store: String,
 
     /// Metrics listener.
@@ -411,6 +434,39 @@ fn logs(role: LogsRole) -> ! {
         ));
     }
     if let LogsRole::Serve(s) = &role {
+        let ingest = s.wal_dir.as_ref().map(|dir| {
+            use fuseone_gw::logstore::ingest;
+            let mut c = ingest::Config::new(dir);
+            c.instance = s
+                .instance
+                .clone()
+                .unwrap_or_else(|| fuseone_gw::plugins::observability::hostname().to_string());
+            c.flush_interval = Duration::from_secs(s.flush_secs.max(1));
+            c.flush_bytes = s.flush_mb.max(1) << 20;
+            c.max_pending_bytes = s.max_pending_mb.max(1) << 20;
+            let i = ingest::Ingest::open(c, bucket.clone()).unwrap_or_else(|e| fail(&e));
+            Arc::new(i)
+        });
+        if let Some(i) = &ingest {
+            if s.ingest_token.is_none() {
+                log::warn!(
+                    "logs: no --ingest-token: anyone reaching {} can send records",
+                    s.listen
+                );
+            }
+            server.add_service(pingora::services::background::background_service(
+                "logs ingest",
+                fuseone_gw::logstore::ingest::Shutdown(i.clone()),
+            ));
+            log::info!(
+                "logs: taking records on {}/v1/ingest, write-ahead logs in {}",
+                s.listen,
+                s.wal_dir
+                    .as_ref()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default()
+            );
+        }
         if s.token.is_none() {
             log::warn!(
                 "logs: no --token: the query API is open to whoever reaches {}",
@@ -424,6 +480,8 @@ fn logs(role: LogsRole) -> ! {
                 token: s.token.clone(),
                 environment: s.environment.clone(),
                 max_range: Duration::from_secs(s.max_range_hours.max(1) * 3600),
+                ingest,
+                ingest_token: s.ingest_token.clone(),
             },
         );
         api.add_tcp(&s.listen);
@@ -554,19 +612,19 @@ fn main() {
     }
 
     if let Some(url) = &args.log_store {
-        use fuseone_gw::logstore::{bucket, sink, writer};
-        let bucket = bucket::open(url).unwrap_or_else(|e| fail(&format!("--log-store: {e}")));
-        let mut c = writer::Config::new(args.log_store_wal_dir.clone().unwrap_or_default());
+        use fuseone_gw::logstore::{layout, sink};
+        if !layout::valid_environment(&args.log_store_environment) {
+            fail(&format!(
+                "--log-store-environment {:?}: 1 to 64 letters, digits, - or _",
+                args.log_store_environment
+            ));
+        }
+        let mut c = sink::Config::new(url);
+        c.token = args.log_store_token.clone();
         c.environment = args.log_store_environment.clone();
-        c.data_plane = args
-            .log_store_data_plane
-            .clone()
-            .unwrap_or_else(|| fuseone_gw::plugins::observability::hostname().to_string());
-        c.flush_interval = Duration::from_secs(args.log_store_flush_secs.max(1));
-        c.flush_bytes = args.log_store_flush_mb.max(1) << 20;
+        c.batch_interval = Duration::from_millis(args.log_store_batch_ms.max(10));
         c.max_pending_bytes = args.log_store_max_pending_mb.max(1) << 20;
-        let w = writer::Writer::open(c, bucket).unwrap_or_else(|e| fail(&e));
-        sink::start(w).unwrap_or_else(|e| fail(&e));
+        sink::start(c).unwrap_or_else(|e| fail(&format!("--log-store: {e}")));
         log::info!("log store: access logs to {url}");
     }
 

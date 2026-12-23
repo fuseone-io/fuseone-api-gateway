@@ -2748,7 +2748,7 @@
     "none": "Nenhum",
     "logstore": "Log store do API Gateway",
     "noneHint": "A página Logs fica vazia para este ambiente.",
-    "logstoreHint": "Os data planes gravam arquivos Parquet num bucket (--log-store); o `fuseone-gw logs serve` busca e compacta. Sem banco de dados.",
+    "logstoreHint": "Um serviço próprio (`fuseone-gw logs serve`): os data planes enviam os registros, ele guarda como Parquet num bucket, busca e compacta. Sem banco de dados.",
     "url": "URL do log store",
     "urlHint": "O endereço do `fuseone-gw logs serve` (o --listen dele), como o backend do console o alcança.",
     "token": "Token",
