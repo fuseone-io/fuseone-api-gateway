@@ -13,6 +13,7 @@ FROM alpine:3.20
 RUN apk --no-cache add ca-certificates
 
 COPY --from=builder /event-gateway /usr/local/bin/event-gateway
+COPY LICENSE NOTICE /licenses/
 
 EXPOSE 8090
 

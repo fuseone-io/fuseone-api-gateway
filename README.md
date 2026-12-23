@@ -409,6 +409,6 @@ Required GitHub secrets:
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+This project is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attributions and [gateway/THIRD-PARTY-NOTICES.txt](gateway/THIRD-PARTY-NOTICES.txt) for third-party code ported into fuseone-gw.
 
-Copyright © 2025 FuseOne.
+Copyright © 2025-2026 FuseOne. FuseOne API Gateway is an independent project, not affiliated with The Apache Software Foundation.

@@ -1,3 +1,11 @@
+// SPDX-License-Identifier: Apache-2.0 AND MIT
+// Copyright FuseOne. Ported to Rust from Apache APISIX 3.21's grpc-transcode
+// (apisix/plugins/grpc-transcode/), licensed to the Apache Software Foundation
+// (ASF) under one or more contributor license agreements, Apache License 2.0
+// (see NOTICE), and from the behavior of lua-protobuf (Copyright (c) 2018
+// Xavier Wang, MIT) and lua-cjson (Copyright (c) 2010-2012 Mark Pulford, MIT);
+// see THIRD-PARTY-NOTICES.txt. Changes: rewritten in Rust.
+
 //! What APISIX's grpc-transcode does with lua-protobuf and cjson, ported:
 //! request arguments become a Lua table, `util.map_message` picks the
 //! input message's fields from it, `pb.encode` writes them; the answer is

@@ -13,6 +13,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /control-pla
 # fuseone-gw data planes. Mount the PKI directory at /pki.
 FROM gcr.io/distroless/static-debian12:nonroot AS control-plane
 COPY --from=builder /control-plane /control-plane
+COPY LICENSE NOTICE /licenses/
 ENV CONTROL_PLANE_PKI_DIR=/pki
 EXPOSE 9443
 ENTRYPOINT ["/control-plane"]
@@ -23,6 +24,7 @@ FROM alpine:3.20
 RUN apk --no-cache add ca-certificates
 
 COPY --from=builder /gateway-api /gateway-api
+COPY LICENSE NOTICE /licenses/
 
 EXPOSE 8080
 
