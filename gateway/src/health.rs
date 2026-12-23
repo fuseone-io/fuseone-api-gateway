@@ -742,38 +742,52 @@ pub fn checker(
     Ok(c)
 }
 
-/// Starts the active checks, once, when a runtime is there to run them.
+/// Starts the active checks, once, on a thread and runtime of their own:
+/// the configuration is compiled where no runtime runs, or on one that
+/// only runs while it fetches (a file or Admin API poll), so they cannot
+/// wait for the first request to find one.
 fn ensure_loop() {
     static STARTED: AtomicBool = AtomicBool::new(false);
-    if STARTED.load(Ordering::Relaxed) {
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    if STARTED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    handle.spawn(async {
-        // lua-resty-healthcheck looks for due checks every 0.1 s
-        let mut tick = tokio::time::interval(Duration::from_millis(100));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            tick.tick().await;
-            let live: Vec<Arc<Checker>> = {
-                let mut r = registry();
-                r.by_owner.retain(|_, w| w.strong_count() > 0);
-                r.by_owner.values().filter_map(Weak::upgrade).collect()
+    let started = std::thread::Builder::new()
+        .name("health-checks".into())
+        .spawn(|| {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => return log::error!("health checks: runtime: {e}"),
             };
-            let now = Instant::now();
-            for c in live {
-                let due = c.due(now);
-                if !due.is_empty() {
-                    tokio::spawn(c.check(due));
-                }
+            rt.block_on(checks_loop());
+        });
+    if let Err(e) = started {
+        log::error!("health checks: thread: {e}");
+        STARTED.store(false, Ordering::Release);
+    }
+}
+
+async fn checks_loop() {
+    // lua-resty-healthcheck looks for due checks every 0.1 s
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        let live: Vec<Arc<Checker>> = {
+            let mut r = registry();
+            r.by_owner.retain(|_, w| w.strong_count() > 0);
+            r.by_owner.values().filter_map(Weak::upgrade).collect()
+        };
+        let now = Instant::now();
+        for c in live {
+            let due = c.due(now);
+            if !due.is_empty() {
+                tokio::spawn(c.check(due));
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
