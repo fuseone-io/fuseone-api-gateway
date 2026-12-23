@@ -47,7 +47,11 @@ console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
   OpenSSL here too and trusts only the control plane's CA, not the system's.
 - **Changes.** Each environment has a revision that grows with every change; a change
   reaches the data planes in milliseconds (Postgres `NOTIFY`), with a periodic resync behind it.
-  A slow data plane gets only the latest revision.
+  A slow data plane gets only the latest revision. After each snapshot it tells the control
+  plane what it serves (`Report`): the revision applied, or one it refused and why, while it
+  goes on serving the previous one. The console shows the revision applied, not the one
+  sent (Monitoring > Gateway, Data Planes); `fuseone_gw_control_plane_revision` says the
+  same in the metrics.
 - **Outages.** Data planes keep serving their last revision while the control plane is
   away, and reconnect by themselves. With `--control-plane-cache`, a data plane restarted
   during an outage serves the cached revision (after `--control-plane-startup-timeout-secs`).
