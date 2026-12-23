@@ -462,7 +462,8 @@ queries and compaction drop the copies by id.
 How the log store keeps them: a batch is answered once its records are synced to a
 write-ahead log (adapted from fusescope-engine's fs-wal: segments with checksummed records,
 synced in groups), one per environment under `--wal-dir`. Once the flush interval or size is
-reached, one Parquet file per UTC hour is written and uploaded to
+reached, one Parquet file per UTC hour is written and uploaded, on a thread of its own so that
+batches keep being answered while the bucket is slow or down, to
 `{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`.
 Only after every file of a flush is uploaded does the log's checkpoint move past its records.
 A failed upload keeps them and is retried (1 s, doubling up to 60 s); a crash loses nothing
@@ -501,7 +502,9 @@ error), `fuseone_gw_logstore_batches_total` (ok, error, refused),
 `fuseone_gw_logstore_pending_records`.
 
 On Kubernetes or OpenShift the Helm chart runs it as a StatefulSet (`logstore.enabled`), one
-volume per pod for its write-ahead logs; see `charts/fuseone/values.yaml`.
+volume per pod for its write-ahead logs; see `charts/fuseone/values.yaml`. Measurements
+(cost per request, records a second per pod, query times, failures) are in
+[bench/logstore](bench/logstore/README.md).
 
 ### Reading and compacting: `fuseone-gw logs`
 

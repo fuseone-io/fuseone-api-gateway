@@ -75,8 +75,14 @@ pub struct Writer {
     wal: Wal,
     bucket: Bucket,
     instance: String,
+    /// Records not yet handed to an upload.
     rows: Vec<Record>,
+    /// Their size as JSON.
+    fresh: u64,
+    /// The size of every record not yet uploaded, in an upload or not.
     pending: u64,
+    /// Records in the upload under way, if any.
+    in_flight: Option<usize>,
     first: Option<Position>,
     since: Option<Instant>,
     /// Damaged log regions found at open (crash leftovers).
@@ -111,7 +117,9 @@ impl Writer {
             wal,
             bucket,
             rows,
+            fresh: pending,
             pending,
+            in_flight: None,
             first,
             since,
             damaged,
@@ -131,6 +139,7 @@ impl Writer {
         self.first.get_or_insert(at);
         self.since.get_or_insert_with(Instant::now);
         self.pending += json.len() as u64;
+        self.fresh += json.len() as u64;
         self.rows.push(record.clone());
         Ok(())
     }
@@ -140,14 +149,19 @@ impl Writer {
         self.wal.sync().map_err(|e| e.to_string())
     }
 
-    /// Records waiting for upload, and their size as JSON.
+    /// Records waiting for upload (an upload under way included), and
+    /// their size as JSON.
     pub fn pending(&self) -> (usize, u64) {
-        (self.rows.len(), self.pending)
+        (self.rows.len() + self.in_flight.unwrap_or(0), self.pending)
     }
 
-    /// Whether a flush is due.
+    /// Whether a flush is due (never while an upload is under way).
     pub fn due(&self) -> bool {
-        self.pending >= self.config.flush_bytes
+        self.in_flight.is_none() && self.due_fresh()
+    }
+
+    fn due_fresh(&self) -> bool {
+        self.fresh >= self.config.flush_bytes
             || self
                 .since
                 .is_some_and(|t| t.elapsed() >= self.config.flush_interval)
@@ -156,11 +170,80 @@ impl Writer {
     /// Uploads every pending record, one file per hour, then moves the
     /// checkpoint. On error nothing is forgotten: the next flush tries again.
     pub async fn flush(&mut self) -> Result<Flushed, String> {
-        let Some(first) = self.first else {
+        let Some(up) = self.take()? else {
             return Ok(Flushed::default());
         };
+        let result = up.run().await;
+        self.finish(up, &result)?;
+        result
+    }
+
+    /// Hands every pending record to an upload, which can run elsewhere
+    /// while new records keep coming: `None` if there is nothing to upload
+    /// or an upload is under way. Its result goes back to `finish`.
+    pub fn take(&mut self) -> Result<Option<Upload>, String> {
+        if self.in_flight.is_some() {
+            return Ok(None);
+        }
+        let Some(first) = self.first else {
+            return Ok(None);
+        };
         self.sync()?;
-        let end = self.wal.position();
+        let up = Upload {
+            rows: std::mem::take(&mut self.rows),
+            first,
+            end: self.wal.position(),
+            bytes: std::mem::take(&mut self.fresh),
+            bucket: self.bucket.clone(),
+            environment: self.config.environment.clone(),
+            writer: self.config.writer.clone(),
+            instance: self.instance.clone(),
+        };
+        self.in_flight = Some(up.rows.len());
+        self.first = None;
+        self.since = None;
+        Ok(Some(up))
+    }
+
+    /// Takes an upload's result: on success the checkpoint moves past its
+    /// records; on failure they are pending again, ahead of what came since,
+    /// and the next upload uses the same file names.
+    pub fn finish(&mut self, up: Upload, result: &Result<Flushed, String>) -> Result<(), String> {
+        self.in_flight = None;
+        match result {
+            Ok(_) => {
+                self.pending -= up.bytes;
+                self.wal.checkpoint(up.end).map_err(|e| e.to_string())
+            }
+            Err(_) => {
+                let mut rows = up.rows;
+                rows.append(&mut self.rows);
+                self.rows = rows;
+                self.fresh += up.bytes;
+                self.first = Some(up.first);
+                self.since.get_or_insert_with(Instant::now);
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Records handed to an upload: one Parquet file per hour.
+pub struct Upload {
+    rows: Vec<Record>,
+    first: Position,
+    end: Position,
+    bytes: u64,
+    bucket: Bucket,
+    environment: String,
+    writer: String,
+    instance: String,
+}
+
+impl Upload {
+    /// Writes and uploads the files.
+    pub async fn run(&self) -> Result<Flushed, String> {
+        let (first, end) = (self.first, self.end);
         let mut hours: std::collections::BTreeMap<i64, Vec<Record>> = Default::default();
         for r in &self.rows {
             hours
@@ -171,11 +254,8 @@ impl Writer {
         let mut done = Flushed::default();
         for (hour, rows) in hours {
             let metadata = vec![
-                (
-                    "fuseone.environment".into(),
-                    self.config.environment.clone(),
-                ),
-                ("fuseone.writer".into(), self.config.writer.clone()),
+                ("fuseone.environment".into(), self.environment.clone()),
+                ("fuseone.writer".into(), self.writer.clone()),
                 ("fuseone.instance".into(), self.instance.clone()),
                 (
                     "fuseone.wal_range".into(),
@@ -186,7 +266,7 @@ impl Writer {
                 ),
             ];
             let bytes = parquet::encode(&rows, metadata)?;
-            let path = self.path(hour, first);
+            let path = self.path(hour);
             done.bytes += bytes.len();
             self.bucket
                 .store
@@ -196,20 +276,15 @@ impl Writer {
             done.files += 1;
             done.records += rows.len();
         }
-        self.wal.checkpoint(end).map_err(|e| e.to_string())?;
-        self.rows.clear();
-        self.pending = 0;
-        self.first = None;
-        self.since = None;
         Ok(done)
     }
 
     /// `{prefix}/logs/{env}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`
-    fn path(&self, hour: i64, first: Position) -> Path {
-        layout::hour(&self.bucket.prefix, &self.config.environment, hour).join(
+    fn path(&self, hour: i64) -> Path {
+        layout::hour(&self.bucket.prefix, &self.environment, hour).join(
             format!(
                 "{}-{:020}-{:016}.parquet",
-                self.instance, first.segment, first.offset
+                self.instance, self.first.segment, self.first.offset
             )
             .as_str(),
         )
@@ -327,12 +402,10 @@ mod tests {
         let (wal, out) = (tmp.path().join("wal"), tmp.path().join("bucket"));
         let mut w = writer(&wal, &out);
         w.push(&at(0, T0)).unwrap();
-        w.sync().unwrap();
         // Uploaded, but the process dies before the checkpoint.
-        let first = w.first.unwrap();
-        let path = w.path(T0 / HOUR_NS, first);
-        let bytes = parquet::encode(&w.rows, vec![]).unwrap();
-        w.bucket.store.put(&path, bytes.into()).await.unwrap();
+        let up = w.take().unwrap().unwrap();
+        let path = up.path(T0 / HOUR_NS);
+        up.run().await.unwrap();
         drop(w);
 
         let mut w = writer(&wal, &out);
@@ -361,6 +434,36 @@ mod tests {
         w.push(&at(1, T0 + 1)).unwrap();
         assert_eq!(w.flush().await.unwrap().records, 2);
         assert_eq!(files(&out).await[0].1.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn records_keep_coming_while_an_upload_is_under_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wal, out) = (tmp.path().join("wal"), tmp.path().join("bucket"));
+        let mut w = writer(&wal, &out);
+        w.push(&at(0, T0)).unwrap();
+        let up = w.take().unwrap().unwrap();
+        assert!(w.take().unwrap().is_none(), "one upload at a time");
+        w.push(&at(1, T0 + 1)).unwrap();
+        assert_eq!(w.pending().0, 2);
+        assert!(!w.due(), "nothing more is due while it runs");
+        // It fails: its records are pending again, ahead of the new one.
+        w.finish(up, &Err("bucket down".into())).unwrap();
+        assert_eq!(w.pending().0, 2);
+        let up = w.take().unwrap().unwrap();
+        w.push(&at(2, T0 + 2)).unwrap();
+        let done = up.run().await;
+        assert_eq!(done.as_ref().unwrap().records, 2);
+        w.finish(up, &done).unwrap();
+        assert_eq!(w.pending().0, 1);
+        assert_eq!(w.flush().await.unwrap().records, 1);
+        let f = files(&out).await;
+        assert_eq!(f.len(), 2);
+        assert_eq!(f.iter().map(|(_, r)| r.len()).sum::<usize>(), 3);
+        // Every record was uploaded: a restart has nothing to take back.
+        drop(w);
+        let w = writer(&wal, &out);
+        assert_eq!(w.pending().0, 0);
     }
 
     #[tokio::test]
