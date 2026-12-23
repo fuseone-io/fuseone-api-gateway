@@ -499,6 +499,9 @@ and status statistics, and by the bloom filters of `route_id`, `consumer`, `clie
 `trace_id`; the answer's `scanned` says how much was read. With `--token`, callers send
 `Authorization: Bearer`.
 
+The console's Logs page uses it: set its URL and token per environment in Settings →
+Environments (log engine), and grant `logs:read`.
+
 Compaction (in `serve` unless `--no-compact`, or alone with `compact`): every 5 minutes, the
 hours of the last 48 that ended more than an hour ago have their small files merged into
 `c-*.parquet` files of up to 128 MB, sorted by time, duplicates dropped. Then a

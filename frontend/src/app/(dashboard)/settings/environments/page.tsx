@@ -12,6 +12,7 @@ import {
   CheckCircle2,
   XCircle,
   Server,
+  Logs,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -37,6 +38,7 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog"
 import { api } from "@/lib/api-client"
+import { LogEngineSheet } from "@/components/log-engine-sheet"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import type { Environment, CreateEnvironmentRequest, UpdateEnvironmentRequest } from "@/types/environment"
 
@@ -69,6 +71,7 @@ export default function EnvironmentsContent() {
   const [testing, setTesting] = useState<string | null>(null)
   const [testResult, setTestResult] = useState<{ id: string; success: boolean; message: string } | null>(null)
   const [saving, setSaving] = useState(false)
+  const [logEngineEnv, setLogEngineEnv] = useState<Environment | null>(null)
 
   // Form state
   const [name, setName] = useState("")
@@ -285,6 +288,15 @@ export default function EnvironmentsContent() {
                   variant="ghost"
                   size="icon"
                   className="h-8 w-8"
+                  onClick={() => setLogEngineEnv(env)}
+                  title={t("logEngine")}
+                >
+                  <Logs className="h-4 w-4" />
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  className="h-8 w-8"
                   onClick={() => openEdit(env)}
                   title={tc("edit")}
                 >
@@ -306,6 +318,8 @@ export default function EnvironmentsContent() {
           ))}
         </div>
       )}
+
+      <LogEngineSheet env={logEngineEnv} onClose={() => setLogEngineEnv(null)} />
 
       {/* Create / Edit Sheet */}
       <Sheet open={dialogOpen} onOpenChange={setDialogOpen}>

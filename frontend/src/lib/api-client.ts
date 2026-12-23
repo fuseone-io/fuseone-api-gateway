@@ -197,6 +197,28 @@ export const api = {
       method: "POST",
     }).then(() => undefined),
 
+  // Access logs, read from the environment's log engine
+  getCurrentLogEngine: () =>
+    request<{ data: import("@/types/logs").CurrentLogEngine }>("/api/logs/engine").then((r) => r.data),
+
+  searchLogs: (query: URLSearchParams) =>
+    request<{ data: import("@/types/logs").LogsPage }>(`/api/logs?${query.toString()}`).then((r) => r.data),
+
+  getLogEngine: (envId: string) =>
+    request<{ data: import("@/types/logs").LogEngine }>(`/api/environments/${envId}/log-engine`).then((r) => r.data),
+
+  putLogEngine: (envId: string, data: import("@/types/logs").LogEngineInput) =>
+    request<{ data: import("@/types/logs").LogEngine }>(`/api/environments/${envId}/log-engine`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    }).then((r) => r.data),
+
+  testLogEngine: (envId: string, data: { url: string; token?: string }) =>
+    request<{ data: import("@/types/logs").LogEngineTestResult }>(`/api/environments/${envId}/log-engine/test`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    }).then((r) => r.data),
+
   // Platform flows (kept by the control plane, not in the gateway's admin API)
   listPlatformFlows: () =>
     request<{ data: import("@/types/platform-flow").PlatformFlowList }>("/api/platform-flows").then(

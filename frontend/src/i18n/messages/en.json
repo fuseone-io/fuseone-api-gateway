@@ -101,7 +101,8 @@
     "auditLog": "Audit Log",
     "settings": "Settings",
     "documentation": "Documentation",
-    "grpcProtos": "gRPC Protos"
+    "grpcProtos": "gRPC Protos",
+    "logs": "Logs"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
@@ -132,7 +133,8 @@
     "traces": "Traces",
     "design": "Design Studio",
     "tracing": "Tracing",
-    "protos": "gRPC Protos"
+    "protos": "gRPC Protos",
+    "logs": "Logs"
   },
   "navUser": {
     "profile": "Profile",
@@ -1134,7 +1136,8 @@
       "newEnvironmentDescription": "Add a new gateway environment",
       "optionalDescription": "Optional description",
       "leaveEmptyToKeep": "Leave empty to keep current",
-      "deleteConfirmMessage": "Are you sure you want to delete {name}? This action cannot be undone."
+      "deleteConfirmMessage": "Are you sure you want to delete {name}? This action cannot be undone.",
+      "logEngine": "Log engine"
     },
     "connection": {
       "title": "Gateway Connection",
@@ -2694,5 +2697,67 @@
       "content": "The content is empty",
       "tooLarge": "The content exceeds 1 MiB"
     }
+  },
+  "logs": {
+    "title": "Logs",
+    "description": "Every request and stream connection of this environment, read from its log engine",
+    "refresh": "Refresh",
+    "search": "Search",
+    "clear": "Clear",
+    "notConfigured": "This environment has no log engine",
+    "notConfiguredHint": "Choose where its access logs are kept in Settings > Environments. The API Gateway's own log store keeps them as Parquet files in your bucket (S3, MinIO, GCS, Azure) and needs no database.",
+    "configure": "Set up a log engine",
+    "range": {
+      "15m": "Last 15 min",
+      "1h": "Last hour",
+      "6h": "Last 6 hours",
+      "24h": "Last 24 hours",
+      "7d": "Last 7 days"
+    },
+    "anyStatus": "Any status",
+    "time": "Time",
+    "status": "Status",
+    "method": "Method",
+    "request": "Request",
+    "route": "Route",
+    "service": "Service",
+    "consumer": "Consumer",
+    "latency": "Latency",
+    "clientIp": "Client IP",
+    "traceId": "Trace ID",
+    "spanId": "Span ID",
+    "text": "Text in URI, host, agent…",
+    "kind": "Kind",
+    "host": "Host",
+    "uri": "URI",
+    "protocol": "Protocol",
+    "userAgent": "User agent",
+    "upstream": "Upstream",
+    "upstreamStatus": "Upstream status",
+    "upstreamLatency": "Upstream latency",
+    "requestBytes": "Request size",
+    "responseBytes": "Response size",
+    "empty": "No requests match these filters in this period.",
+    "loadMore": "Load more",
+    "scanned": "{records} records · {files} files read · {skipped} of {groups} row groups skipped"
+  },
+  "logEngine": {
+    "title": "Log engine: {name}",
+    "description": "Where the console reads this environment's access logs.",
+    "engine": "Engine",
+    "none": "None",
+    "logstore": "API Gateway log store",
+    "noneHint": "The Logs page stays empty for this environment.",
+    "logstoreHint": "Data planes write Parquet files to a bucket (--log-store); `fuseone-gw logs serve` searches and compacts them. No database.",
+    "url": "Log store URL",
+    "urlHint": "The address of `fuseone-gw logs serve` (its --listen), as the console's backend reaches it.",
+    "token": "Token",
+    "tokenKept": "Saved: leave empty to keep it",
+    "clearToken": "Remove the saved token",
+    "storeEnvironment": "Log store environment",
+    "storeEnvironmentHint": "The data planes' --log-store-environment. Empty: {slug}.",
+    "test": "Test connection",
+    "testOk": "Connected in {ms} ms. Environments in the bucket: {environments}",
+    "saved": "Log engine of {name} saved"
   }
 }

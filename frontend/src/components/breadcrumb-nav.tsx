@@ -24,6 +24,7 @@ const SEGMENT_KEY_MAP: Record<string, string> = {
   "global-rules": "globalRules",
   "platform-flows": "platformFlows",
   "data-planes": "dataPlanes",
+  logs: "logs",
   ssl: "ssl",
   "stream-routes": "streamRoutes",
   protos: "protos",

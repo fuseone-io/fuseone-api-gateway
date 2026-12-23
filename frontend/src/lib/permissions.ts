@@ -35,6 +35,7 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   { group: "AI Gateway", permissions: ["ai_metrics:read"] },
   { group: "Dashboard", permissions: ["dashboard:read"] },
   { group: "Monitoring & Reports", permissions: ["monitoring:read", "monitoring:write"] },
+  { group: "Access Logs", permissions: ["logs:read"] },
   { group: "Testing", permissions: ["testing:read", "testing:write"] },
   { group: "Audit Log", permissions: ["audit:read"] },
   { group: "Environments", permissions: ["environments:write"] },

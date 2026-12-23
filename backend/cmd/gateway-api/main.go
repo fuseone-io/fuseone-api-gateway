@@ -224,6 +224,20 @@ func main() {
 	dataPlaneHandler := handler.NewDataPlaneHandler(repository.NewDataPlaneRepository(pool),
 		gatewayConfigRepo, envOf, auditLogger)
 
+	// Access logs: each environment's log engine (fuseone-gw's log store,
+	// read through `fuseone-gw logs serve`).
+	logsHandler := handler.NewLogsHandler(repository.NewLogEngineRepository(pool), cryptoService, envOf,
+		func(ctx context.Context, id uuid.UUID) (string, error) {
+			env, err := envRepo.GetByID(ctx, id)
+			if err != nil {
+				return "", err
+			}
+			if env == nil {
+				return "", fmt.Errorf("environment %s not found", id)
+			}
+			return env.Slug, nil
+		}, auditLogger)
+
 	// Environment handler
 	envHandler := handler.NewEnvironmentHandler(envRepo, auditLogger, logger)
 	envHandler.SetRegistry(registry)
@@ -327,7 +341,14 @@ func main() {
 			envs.POST("/:id/set-default", middleware.RequirePermission("environments:write"), envHandler.SetDefault)
 			envs.POST("/:id/test-connection", middleware.RequirePermission("environments:write"), envHandler.TestConnection)
 			envs.GET("/:id/health", envHandler.GatewayHealth)
+			envs.GET("/:id/log-engine", logsHandler.GetEngine)
+			envs.PUT("/:id/log-engine", middleware.RequirePermission("environments:write"), logsHandler.PutEngine)
+			envs.POST("/:id/log-engine/test", middleware.RequirePermission("environments:write"), logsHandler.TestEngine)
 		}
+
+		// Access logs
+		api.GET("/logs", middleware.RequirePermission("logs:read"), logsHandler.Search)
+		api.GET("/logs/engine", middleware.RequirePermission("logs:read"), logsHandler.CurrentEngine)
 
 		// Dashboard
 		api.GET("/dashboard/summary", middleware.RequirePermission("dashboard:read"), dashboardHandler.Summary)
