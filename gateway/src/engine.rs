@@ -59,7 +59,7 @@ pub struct CompiledRoute {
     /// Request body bytes to read before the plugins run, when a plugin that
     /// may run for this route reads the body.
     pub body_limit: Option<usize>,
-    /// The WAF profile bound to the route, its plugin config or service.
+    /// The WAF profile naming the route, else its service.
     pub waf: Option<Arc<crate::waf::Waf>>,
     /// Set when the route cannot be served safely. The route stays in the
     /// router and answers 503, so its traffic never falls through to a
@@ -196,8 +196,8 @@ pub struct Compiled {
 /// Profiles by id, compiled or not.
 type Profiles = HashMap<String, Result<Arc<crate::waf::Waf>, String>>;
 
-/// The profile a `waf` entry binds, if it is not disabled.
-fn waf_binding(
+/// The profile a platform flow's `waf` entry binds, if it is not disabled.
+fn waf_entry(
     conf: Option<Value>,
     profiles: &Profiles,
     errors: &mut Vec<String>,
@@ -207,6 +207,14 @@ fn waf_binding(
         errors.push("waf: profile is required".into());
         return None;
     };
+    waf_profile(id, profiles, errors)
+}
+
+fn waf_profile(
+    id: &str,
+    profiles: &Profiles,
+    errors: &mut Vec<String>,
+) -> Option<Arc<crate::waf::Waf>> {
     match profiles.get(id) {
         Some(Ok(waf)) => Some(waf.clone()),
         Some(Err(e)) => {
@@ -217,6 +225,51 @@ fn waf_binding(
             errors.push(format!("waf profile {id} not found"));
             None
         }
+    }
+}
+
+/// The ids of the profiles naming each route, and each service.
+struct WafBindings<'a> {
+    routes: HashMap<&'a str, Vec<&'a str>>,
+    services: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> WafBindings<'a> {
+    fn new(s: &'a Snapshot) -> Self {
+        let mut b = WafBindings {
+            routes: HashMap::new(),
+            services: HashMap::new(),
+        };
+        for p in &s.waf_profiles {
+            for r in &p.routes {
+                b.routes.entry(r).or_default().push(&p.id);
+            }
+            for svc in &p.services {
+                b.services.entry(svc).or_default().push(&p.id);
+            }
+        }
+        b
+    }
+
+    /// The profile of a route: the one naming it, else its service's.
+    fn of(
+        &self,
+        route: &str,
+        service: Option<&str>,
+        profiles: &Profiles,
+        errors: &mut Vec<String>,
+    ) -> Option<Arc<crate::waf::Waf>> {
+        let ids = self
+            .routes
+            .get(route)
+            .or_else(|| service.and_then(|s| self.services.get(s)))?;
+        if let [id] = ids[..] {
+            return waf_profile(id, profiles, errors);
+        }
+        let mut ids = ids.clone();
+        ids.sort_unstable();
+        errors.push(format!("bound to WAF profiles {}", ids.join(" and ")));
+        None
     }
 }
 
@@ -294,6 +347,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .collect();
     let plugin_configs = by_id(&s.plugin_configs);
     let profiles = crate::waf::compile_profiles(&s.waf_profiles);
+    let bindings = WafBindings::new(s);
     for (id, p) in &profiles {
         if let Err(e) = p {
             warnings.push(format!("waf profile {id}: {e}"));
@@ -345,7 +399,14 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 format!("service:{}", r.service_id.as_deref().unwrap_or_default())
             }
         };
-        let waf = waf_binding(merged.remove("waf"), &profiles, &mut errors);
+        if merged.remove("waf").is_some() {
+            errors.push(
+                "the waf entry belongs to platform flows: name routes and services in \
+                 their WAF profile"
+                    .into(),
+            );
+        }
+        let waf = bindings.of(&r.id, r.service_id.as_deref(), &profiles, &mut errors);
         let chain = build_chain(&merged, owner, |_| false, &upstreams, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
@@ -546,7 +607,7 @@ fn compile_flows(
             };
             let owner = |_: &str| format!("platform_flow:{}", f.id);
             let mut set = f.plugins.clone();
-            let waf = waf_binding(set.remove("waf"), profiles, &mut errors);
+            let waf = waf_entry(set.remove("waf"), profiles, &mut errors);
             let plugins = build_chain(&set, owner, |_| false, upstreams, &mut errors);
             let conditional = !(f.uris.is_empty() && f.hosts.is_empty() && f.methods.is_empty());
             let router = conditional.then(|| {
@@ -995,32 +1056,29 @@ mod tests {
     }
 
     #[test]
-    fn waf_profiles_bind_by_flow_then_route_plugin_config_or_service() {
+    fn waf_profiles_bind_by_flow_then_route_then_service() {
         use crate::plugins::testutil::Req;
         crate::waf::install_test_rules();
         let c = compile(
             &snapshot(json!({
-                "waf_profiles": [{"id": "strict", "mode": "block"}, {"id": "watch"},
-                                 {"id": "broken", "paranoia_level": 9}],
-                "services": [{"id": "s", "upstream_id": "u",
-                              "plugins": {"waf": {"profile": "watch"}}}],
-                "plugin_configs": [{"id": "pc", "plugins": {"waf": {"profile": "strict"}}}],
+                "waf_profiles": [
+                    {"id": "strict", "mode": "block", "routes": ["r1", "both"]},
+                    {"id": "watch", "services": ["s"], "routes": ["both"]},
+                    {"id": "broken", "paranoia_level": 9, "routes": ["bad"]},
+                    {"id": "idle"}
+                ],
+                "services": [{"id": "s", "upstream_id": "u"}],
                 "platform_flows": [{"id": "edge", "uris": ["/edge/*"],
                                     "plugins": {"waf": {"profile": "strict"}}}],
                 "routes": [
                     {"id": "svc", "uri": "/svc", "service_id": "s"},
-                    {"id": "pc", "uri": "/pc", "service_id": "s", "plugin_config_id": "pc"},
-                    {"id": "off", "uri": "/off", "service_id": "s",
-                     "plugins": {"waf": {"_meta": {"disable": true}}}},
-                    {"id": "edge", "uri": "/edge/*", "upstream_id": "u",
-                     "plugins": {"waf": {"_meta": {"disable": true}}}},
+                    {"id": "r1", "uri": "/r1", "service_id": "s"},
+                    {"id": "edge", "uri": "/edge/*", "service_id": "s"},
                     {"id": "none", "uri": "/none", "upstream_id": "u"},
-                    {"id": "missing", "uri": "/missing", "upstream_id": "u",
-                     "plugins": {"waf": {"profile": "nope"}}},
-                    {"id": "bad", "uri": "/bad", "upstream_id": "u",
-                     "plugins": {"waf": {"profile": "broken"}}},
-                    {"id": "empty", "uri": "/empty", "upstream_id": "u",
-                     "plugins": {"waf": {}}}
+                    {"id": "both", "uri": "/both", "upstream_id": "u"},
+                    {"id": "bad", "uri": "/bad", "upstream_id": "u"},
+                    {"id": "entry", "uri": "/entry", "upstream_id": "u",
+                     "plugins": {"waf": {"profile": "strict"}}}
                 ],
                 "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
             })),
@@ -1035,28 +1093,43 @@ mod tests {
             let flows = c.flows_for(&req.info(), &ctx);
             c.waf(r, &flows).map(|w| w.profile().to_string())
         };
-        assert_eq!(profile("/svc").as_deref(), Some("watch"));
-        assert_eq!(profile("/pc").as_deref(), Some("strict"));
-        assert_eq!(profile("/off"), None);
+        assert_eq!(profile("/svc").as_deref(), Some("watch"), "the service's");
+        assert_eq!(
+            profile("/r1").as_deref(),
+            Some("strict"),
+            "the route's wins"
+        );
         assert_eq!(
             profile("/edge/x").as_deref(),
             Some("strict"),
-            "a flow's cannot be turned off"
+            "a flow's wins"
         );
         assert_eq!(profile("/none"), None);
         // a binding that cannot be honored fails closed
         for (path, why) in [
-            ("/missing", "waf profile nope not found"),
+            ("/both", "bound to WAF profiles strict and watch"),
             ("/bad", "waf profile broken: paranoia_level 9"),
-            ("/empty", "waf: profile is required"),
+            ("/entry", "the waf entry belongs to platform flows"),
         ] {
             let e = route(&c, path).error.clone().unwrap_or_default();
             assert!(e.contains(why), "{path}: {e}");
         }
-        assert!(
-            route(&c, "/svc").error.is_none(),
-            "the waf entry is not a plugin"
-        );
+        assert!(route(&c, "/svc").error.is_none());
         assert!(c.warnings.iter().any(|w| w.contains("waf profile broken")));
+
+        // a flow naming a profile that does not exist is not served
+        let c = compile(
+            &snapshot(json!({
+                "platform_flows": [{"id": "f", "plugins": {"waf": {"profile": "nope"}}}],
+                "routes": [{"id": "r", "uri": "/r", "upstream_id": "u"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        assert!(c.flows[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("waf profile nope not found"));
     }
 }

@@ -7,11 +7,12 @@
 //!
 //! The gateway has one rule set (`--waf-rules`). A profile
 //! ([`WafProfile`]) tunes it: mode, paranoia level, groups and rules left
-//! out, exceptions. Routes, services and platform flows bind a profile with
-//! a `waf` entry among their plugins, `{"profile": "<id>"}`; a platform
-//! flow's binding wins and cannot be turned off, a route's (or its plugin
-//! config's or service's) applies otherwise. Requests bound to none are not
-//! inspected, at no cost.
+//! out, exceptions. A profile names the routes and services it inspects;
+//! platform flows bind one with a `waf` entry among their plugins,
+//! `{"profile": "<id>"}`. A flow's binding wins and cannot be turned off; a
+//! route's applies otherwise, then its service's. Requests bound to none are
+//! not inspected, at no cost. Bindings live in the profiles, a resource
+//! only fuseone-gw has, so routes and services stay as APISIX writes them.
 //!
 //! The request line and headers are inspected first; the body, up to the
 //! profile's limit, after them. Responses are inspected when the profile
@@ -97,7 +98,17 @@ pub fn compile_profiles(profiles: &[WafProfile]) -> HashMap<String, Result<Arc<W
         let result = match &rules {
             None => Err("the gateway has no WAF rule set (--waf-rules)".to_string()),
             Some(rules) => {
-                let key = format!("{p:?}");
+                // what it binds and its labels do not change the rules
+                let key = format!(
+                    "{:?}",
+                    WafProfile {
+                        name: None,
+                        desc: None,
+                        routes: Vec::new(),
+                        services: Vec::new(),
+                        ..p.clone()
+                    }
+                );
                 match compiled.get(&key).and_then(Weak::upgrade) {
                     Some(waf) => Ok(waf),
                     None => Waf::load(rules, p).map(Arc::new).inspect(|waf| {
@@ -118,6 +129,9 @@ pub struct Waf {
     mode: Mode,
     error_log: Option<Arc<Mutex<File>>>,
 }
+
+/// The most request body a profile inspects: 64 MiB.
+const MAX_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The Core Rule Set groups a profile may leave out: the attack ones, not
 /// those that set up, score and report.
@@ -152,6 +166,9 @@ fn directives(p: &WafProfile) -> Result<(Mode, String, String), String> {
     let response = if p.response { "On" } else { "Off" };
     after.push_str(&format!("SecResponseBodyAccess {response}\n"));
     let limit = p.body_limit.unwrap_or(1024 * 1024);
+    if !(1..=MAX_BODY_LIMIT).contains(&limit) {
+        return Err(format!("body_limit {limit}: 1 to {MAX_BODY_LIMIT} bytes"));
+    }
     after.push_str(&format!("SecRequestBodyLimit {limit}\n"));
     for g in &p.exclude {
         if !GROUPS.contains(g) {
@@ -697,6 +714,16 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         let again = compile_profiles(std::slice::from_ref(&p));
         let (a, b) = (&first["cached"], &again["cached"]);
         assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        let rebound = WafProfile {
+            routes: vec!["r".into()],
+            name: Some("renamed".into()),
+            ..p.clone()
+        };
+        let c = compile_profiles(&[rebound]);
+        assert!(
+            Arc::ptr_eq(a.as_ref().unwrap(), c["cached"].as_ref().unwrap()),
+            "binding other routes does not compile it again"
+        );
         let changed = WafProfile {
             mode: Some("block".into()),
             ..p

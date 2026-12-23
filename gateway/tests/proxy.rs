@@ -3899,20 +3899,15 @@ fn start_waf_gateway(config: Value) -> (Gateway, tempfile::TempDir) {
     (gw, dir)
 }
 
-/// `base_config` with a block and a detect profile, the routes `open` and
-/// `secure` bound to the block one, and `free`, with no WAF.
+/// `base_config` with a block profile naming the routes `open` and
+/// `secure`, a detect one naming none, and `free`, with no WAF.
 fn waf_config(upstream: u16) -> Value {
     let mut config = base_config(upstream);
     config["waf_profiles"] = json!([
-        {"id": "strict", "mode": "block"},
+        {"id": "strict", "mode": "block", "routes": ["open", "secure"]},
         {"id": "watch", "mode": "detect"}
     ]);
     let routes = config["routes"].as_array_mut().unwrap();
-    for r in routes.iter_mut() {
-        if r["id"] == "open" || r["id"] == "secure" {
-            r["plugins"]["waf"] = json!({"profile": "strict"});
-        }
-    }
     routes.push(json!({"id": "free", "uri": "/free", "upstream_id": "u1"}));
     config
 }
@@ -3922,14 +3917,14 @@ fn status(c: &reqwest::blocking::Client, url: String) -> u16 {
 }
 
 #[test]
-fn the_waf_runs_on_the_routes_bound_to_a_profile_before_any_plugin() {
+fn the_waf_runs_on_the_routes_its_profiles_name_before_any_plugin() {
     let (gw, _rules) = start_waf_gateway(waf_config(start_echo_upstream()));
     let c = client();
     assert_eq!(status(&c, format!("{}/get?q=hello", gw.base)), 200);
     assert_eq!(status(&c, format!("{}/get?q=an+attack", gw.base)), 403);
     // before key-auth, which would answer 401
     assert_eq!(status(&c, format!("{}/secure/x?q=attack", gw.base)), 403);
-    // a route bound to no profile is not inspected
+    // a route no profile names is not inspected
     assert_eq!(status(&c, format!("{}/free?q=an+attack", gw.base)), 200);
     // the body
     let res = c
@@ -3959,34 +3954,41 @@ fn the_waf_runs_on_the_routes_bound_to_a_profile_before_any_plugin() {
 }
 
 #[test]
-fn a_service_binds_its_routes_and_a_route_can_opt_out() {
+fn a_service_binds_its_routes_and_a_route_a_profile_names_wins() {
     let mut config = waf_config(start_echo_upstream());
-    config["services"] = json!([
-        {"id": "s1", "upstream_id": "u1", "plugins": {"waf": {"profile": "strict"}}}
+    config["services"] = json!([{"id": "s1", "upstream_id": "u1"}]);
+    config["waf_profiles"] = json!([
+        {"id": "strict", "mode": "block", "services": ["s1"]},
+        {"id": "watch", "mode": "detect", "routes": ["b"]}
     ]);
     config["routes"] = json!([
         {"id": "a", "uri": "/a", "service_id": "s1"},
-        {"id": "b", "uri": "/b", "service_id": "s1",
-         "plugins": {"waf": {"_meta": {"disable": true}}}}
+        {"id": "b", "uri": "/b", "service_id": "s1"}
     ]);
     let (gw, _rules) = start_waf_gateway(config);
     let c = client();
     assert_eq!(status(&c, format!("{}/a?q=attack", gw.base)), 403);
     assert_eq!(status(&c, format!("{}/b?q=attack", gw.base)), 200);
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{profile="watch",verdict="detected"} 1"#,
+    );
 }
 
 #[test]
-fn a_platform_flow_binds_a_host_and_its_routes_cannot_opt_out() {
+fn a_platform_flow_binds_a_host_over_the_routes_profiles() {
     let mut config = waf_config(start_echo_upstream());
+    config["waf_profiles"] = json!([
+        {"id": "strict", "mode": "block"},
+        {"id": "watch", "mode": "detect", "routes": ["free"]}
+    ]);
     config["platform_flows"] = json!([
         {"id": "edge", "hosts": ["api.example.com"],
          "plugins": {"waf": {"profile": "strict"}}}
     ]);
     config["routes"] = json!([
-        {"id": "free", "uri": "/free", "upstream_id": "u1",
-         "plugins": {"waf": {"profile": "watch"}}},
-        {"id": "off", "uri": "/off", "upstream_id": "u1",
-         "plugins": {"waf": {"_meta": {"disable": true}}}}
+        {"id": "free", "uri": "/free", "upstream_id": "u1"},
+        {"id": "other", "uri": "/other", "upstream_id": "u1"}
     ]);
     let (gw, _rules) = start_waf_gateway(config);
     let c = client();
@@ -3997,11 +3999,11 @@ fn a_platform_flow_binds_a_host_and_its_routes_cannot_opt_out() {
             .unwrap()
             .status()
     };
-    // the flow's profile wins over the route's, and cannot be turned off
-    assert_eq!(on_host("/free"), 403);
-    assert_eq!(on_host("/off"), 403);
-    // other hosts: the route's own binding
+    assert_eq!(on_host("/free"), 403, "the flow's profile wins");
+    assert_eq!(on_host("/other"), 403);
+    // other hosts: the route's own profile, or none
     assert_eq!(status(&c, format!("{}/free?q=attack", gw.base)), 200);
+    assert_eq!(status(&c, format!("{}/other?q=attack", gw.base)), 200);
     wait_for_metric(
         &gw,
         r#"fuseone_gw_waf_requests_total{profile="watch",verdict="detected"} 1"#,
@@ -4009,14 +4011,14 @@ fn a_platform_flow_binds_a_host_and_its_routes_cannot_opt_out() {
 }
 
 #[test]
-fn a_profile_change_is_picked_up_on_reload_and_a_missing_one_fails_closed() {
+fn a_profile_change_is_picked_up_on_reload_and_a_conflict_fails_closed() {
     let mut config = waf_config(start_echo_upstream());
     config["waf_profiles"][0]["mode"] = json!("detect");
-    config["routes"][1]["plugins"]["waf"] = json!({"profile": "nonexistent"});
+    config["waf_profiles"][1]["routes"] = json!(["secure"]);
     let (gw, _rules) = start_waf_gateway(config.clone());
     let c = client();
     assert_eq!(status(&c, format!("{}/get?q=attack", gw.base)), 200);
-    // a route bound to a profile that does not exist is not served
+    // a route two profiles name is not served
     assert_eq!(status(&c, format!("{}/secure/x", gw.base)), 503);
 
     config["waf_profiles"][0]["mode"] = json!("block");

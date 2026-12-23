@@ -263,6 +263,29 @@ export const api = {
       method: "DELETE",
     }).then(() => undefined),
 
+  // WAF profiles (kept by the control plane, not in the gateway's admin API)
+  listWafProfiles: () =>
+    request<{ data: import("@/types/waf-profile").WafProfileList }>("/api/waf-profiles").then((r) => r.data),
+
+  saveWafProfile: (profile: import("@/types/waf-profile").WafProfile) =>
+    request<{ data: import("@/types/waf-profile").WafProfile }>(
+      `/api/waf-profiles/${encodeURIComponent(profile.id)}`,
+      { method: "PUT", body: JSON.stringify(profile) },
+    ).then((r) => r.data),
+
+  /** Creates a profile; refused (409) if its id is in use. */
+  createWafProfile: (profile: import("@/types/waf-profile").WafProfile) =>
+    request<{ data: import("@/types/waf-profile").WafProfile }>("/api/waf-profiles", {
+      method: "POST",
+      body: JSON.stringify(profile),
+    }).then((r) => r.data),
+
+  /** Refused (409) while a platform flow binds the profile. */
+  deleteWafProfile: (id: string) =>
+    request<{ data: unknown }>(`/api/waf-profiles/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }).then(() => undefined),
+
   // Plugins
   listPlugins: () =>
     request<{ data: unknown }>("/api/apisix/plugins").then((r) => r.data),

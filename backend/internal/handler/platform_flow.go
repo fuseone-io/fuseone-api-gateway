@@ -42,19 +42,31 @@ type Auditor interface {
 	LogError(c *gin.Context, action, resourceType string, resourceID *string, details string, errMsg string)
 }
 
-// PlatformFlowHandler manages platform flows: policies fuseone-gw runs on
-// every matching route, before or after the route's own plugins. They exist
-// only in fuseone-gw, so they are kept in the control plane's store, never
-// written to APISIX.
-type PlatformFlowHandler struct {
+// GatewayOnlyHandler manages a resource only fuseone-gw has (platform
+// flows, WAF profiles): kept in the control plane's store, never written to
+// APISIX.
+type GatewayOnlyHandler struct {
 	store FlowStore
 	// envOf resolves the request's environment (uuid.Nil: the default one).
 	envOf func(context.Context, uuid.UUID) (uuid.UUID, error)
 	audit Auditor
+	// kind is the resource kind; noun names one resource in messages.
+	kind, noun string
+	// validate checks a resource's fields; it returns it with its id set.
+	validate func(id string, body []byte) (json.RawMessage, error)
+	// conflict, when set, checks a resource against the others stored.
+	conflict func(ctx context.Context, env uuid.UUID, id string, value json.RawMessage) error
+	// inUse, when set, tells why a resource cannot be deleted.
+	inUse func(ctx context.Context, env uuid.UUID, id string) (string, error)
 }
 
+// PlatformFlowHandler manages platform flows: policies fuseone-gw runs on
+// every matching route, before or after the route's own plugins.
+type PlatformFlowHandler = GatewayOnlyHandler
+
 func NewPlatformFlowHandler(store FlowStore, envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *PlatformFlowHandler {
-	return &PlatformFlowHandler{store: store, envOf: envOf, audit: audit}
+	return &GatewayOnlyHandler{store: store, envOf: envOf, audit: audit,
+		kind: platformFlowKind, noun: "platform flow", validate: validateFlow}
 }
 
 // maxExactInt is the largest integer a JSON number keeps exactly (2^53 - 1).
@@ -136,7 +148,7 @@ func validateFlow(id string, body []byte) (json.RawMessage, error) {
 	return json.Marshal(flow)
 }
 
-func (h *PlatformFlowHandler) env(c *gin.Context) (uuid.UUID, bool) {
+func (h *GatewayOnlyHandler) env(c *gin.Context) (uuid.UUID, bool) {
 	env, err := h.envOf(c.Request.Context(), middleware.GetEnvironmentID(c))
 	if err != nil {
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
@@ -145,12 +157,12 @@ func (h *PlatformFlowHandler) env(c *gin.Context) (uuid.UUID, bool) {
 	return env, true
 }
 
-func (h *PlatformFlowHandler) List(c *gin.Context) {
+func (h *GatewayOnlyHandler) List(c *gin.Context) {
 	env, ok := h.env(c)
 	if !ok {
 		return
 	}
-	list, err := h.store.List(c.Request.Context(), env, platformFlowKind)
+	list, err := h.store.List(c.Request.Context(), env, h.kind)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
@@ -158,23 +170,23 @@ func (h *PlatformFlowHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{"list": list, "total": len(list)}))
 }
 
-func (h *PlatformFlowHandler) Get(c *gin.Context) {
+func (h *GatewayOnlyHandler) Get(c *gin.Context) {
 	env, ok := h.env(c)
 	if !ok {
 		return
 	}
-	flow, found, err := h.store.Get(c.Request.Context(), env, platformFlowKind, c.Param("id"))
+	value, found, err := h.store.Get(c.Request.Context(), env, h.kind, c.Param("id"))
 	switch {
 	case err != nil:
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 	case !found:
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "platform flow not found"))
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", h.noun+" not found"))
 	default:
-		c.JSON(http.StatusOK, model.NewDataResponse(flow))
+		c.JSON(http.StatusOK, model.NewDataResponse(value))
 	}
 }
 
-func (h *PlatformFlowHandler) save(c *gin.Context, id, action string, status int) {
+func (h *GatewayOnlyHandler) save(c *gin.Context, id, action string, status int) {
 	write := h.store.Put
 	if action == "CREATE" {
 		write = h.store.Insert
@@ -188,25 +200,31 @@ func (h *PlatformFlowHandler) save(c *gin.Context, id, action string, status int
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "Invalid request body"))
 		return
 	}
-	flow, err := validateFlow(id, body)
+	value, err := h.validate(id, body)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", err.Error()))
 		return
 	}
-	if _, err := write(c.Request.Context(), env, platformFlowKind, id, flow); errors.Is(err, repository.ErrExists) {
-		c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", "a platform flow with this id exists"))
+	if h.conflict != nil {
+		if err := h.conflict(c.Request.Context(), env, id, value); err != nil {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("VALIDATION_ERROR", err.Error()))
+			return
+		}
+	}
+	if _, err := write(c.Request.Context(), env, h.kind, id, value); errors.Is(err, repository.ErrExists) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", "a "+h.noun+" with this id exists"))
 		return
 	} else if err != nil {
-		h.audit.LogError(c, action, platformFlowKind, &id, auditSummary(flow), auditError(err))
+		h.audit.LogError(c, action, h.kind, &id, auditSummary(value), auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
 	}
-	h.audit.LogSuccess(c, action, platformFlowKind, &id, auditSummary(flow))
-	c.JSON(status, model.NewDataResponse(flow))
+	h.audit.LogSuccess(c, action, h.kind, &id, auditSummary(value))
+	c.JSON(status, model.NewDataResponse(value))
 }
 
-// Create stores a new flow under its "id", or a generated one.
-func (h *PlatformFlowHandler) Create(c *gin.Context) {
+// Create stores a new resource under its "id", or a generated one.
+func (h *GatewayOnlyHandler) Create(c *gin.Context) {
 	body, err := io.ReadAll(c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "Invalid request body"))
@@ -224,22 +242,33 @@ func (h *PlatformFlowHandler) Create(c *gin.Context) {
 	h.save(c, id, "CREATE", http.StatusCreated)
 }
 
-// Update stores the flow under the path's id.
-func (h *PlatformFlowHandler) Update(c *gin.Context) {
+// Update stores the resource under the path's id.
+func (h *GatewayOnlyHandler) Update(c *gin.Context) {
 	h.save(c, c.Param("id"), "UPDATE", http.StatusOK)
 }
 
-func (h *PlatformFlowHandler) Delete(c *gin.Context) {
+func (h *GatewayOnlyHandler) Delete(c *gin.Context) {
 	env, ok := h.env(c)
 	if !ok {
 		return
 	}
 	id := c.Param("id")
-	if _, err := h.store.Delete(c.Request.Context(), env, platformFlowKind, id); err != nil {
-		h.audit.LogError(c, "DELETE", platformFlowKind, &id, "", auditError(err))
+	if h.inUse != nil {
+		why, err := h.inUse(c.Request.Context(), env, id)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
+			return
+		}
+		if why != "" {
+			c.JSON(http.StatusConflict, model.NewErrorResponse("IN_USE", why))
+			return
+		}
+	}
+	if _, err := h.store.Delete(c.Request.Context(), env, h.kind, id); err != nil {
+		h.audit.LogError(c, "DELETE", h.kind, &id, "", auditError(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("STORE_ERROR", err.Error()))
 		return
 	}
-	h.audit.LogSuccess(c, "DELETE", platformFlowKind, &id, "")
+	h.audit.LogSuccess(c, "DELETE", h.kind, &id, "")
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{"deleted": id}))
 }

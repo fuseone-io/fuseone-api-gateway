@@ -582,17 +582,12 @@ fuseone-gw --config config.json --waf-rules crs.conf
 {
   "waf_profiles": [
     {"id": "public", "mode": "block", "paranoia_level": 1, "exclude": [933, 944],
-     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\""},
-    {"id": "watch"}
+     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\"",
+     "routes": ["checkout"], "services": ["shop"]},
+    {"id": "watch", "routes": ["orders"]}
   ],
   "platform_flows": [
-    {"id": "edge", "hosts": ["shop.example.com"], "plugins": {"waf": {"profile": "public"}}}
-  ],
-  "routes": [
-    {"id": "orders", "uri": "/orders/*", "upstream_id": "u1",
-     "plugins": {"waf": {"profile": "watch"}}},
-    {"id": "health", "uri": "/health", "upstream_id": "u1",
-     "plugins": {"waf": {"_meta": {"disable": true}}}}
+    {"id": "edge", "hosts": ["admin.example.com"], "plugins": {"waf": {"profile": "public"}}}
   ]
 }
 ```
@@ -605,16 +600,22 @@ fuseone-gw --config config.json --waf-rules crs.conf
 | `remove_rules` | — | Rules left out, by id or range: `"942100"`, `"942100-942199"` |
 | `directives` | — | SecLang run after the rule set: exceptions, custom rules. `Include` is refused |
 | `response` | `false` | Inspect responses too, for detection only |
-| `body_limit` | 1 MiB | Most request body bytes inspected |
+| `body_limit` | 1 MiB | Most request body bytes inspected, up to 64 MiB |
+| `routes` | — | Routes inspected, by id |
+| `services` | — | Services whose routes are inspected, by id |
 
-**Binding.** A `waf` entry among the plugins of a route, plugin config or
-service binds a profile: `{"profile": "<id>"}`. The route's entry wins over
-its plugin config's, which wins over its service's; `{"_meta": {"disable":
-true}}` turns the WAF off for that route. A platform flow's entry wins over
-all of them and cannot be turned off: platform teams use it to cover a whole
-host. A route bound to a profile that does not exist or does not compile is
-not served (503), so a typo never leaves it unprotected. Profiles a reload
-leaves unchanged are not compiled again.
+**Binding.** A profile names the routes and services it inspects: a route
+named by a profile uses it, the other routes of a service use the service's.
+The bindings live in the profiles, a resource only fuseone-gw has, so routes
+and services stay as the Admin API writes them; the console's WAF page edits
+both, and refuses a route or service two profiles name (the gateway does not
+serve such a route: 503). A platform flow binds a profile with a `waf` entry
+among its plugins, `{"profile": "<id>"}`: it wins over the routes' own and
+cannot be turned off, so platform teams use it to cover a whole host. A flow
+naming a profile that does not exist or does not compile is not served
+(503), so a typo never leaves its routes unprotected; the console refuses to
+delete a profile a flow binds. Profiles a reload leaves unchanged, or whose
+bindings alone changed, are not compiled again.
 
 **Order.** The WAF runs once the route is found, before any plugin
 (authentication included), on the request as the client sent it (the

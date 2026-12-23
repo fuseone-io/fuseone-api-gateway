@@ -22,47 +22,56 @@ import (
 type fakeFlowStore struct {
 	env   uuid.UUID
 	items map[string]json.RawMessage
+	// resources of other kinds, by kind then id
+	others map[string]map[string]json.RawMessage
 }
 
-func (f *fakeFlowStore) check(env uuid.UUID, kind string) {
-	if env != f.env || kind != "platform_flows" {
-		panic("wrong environment or kind")
+// bucket is where the store keeps `kind`: items for platform flows.
+func (f *fakeFlowStore) bucket(env uuid.UUID, kind string) map[string]json.RawMessage {
+	if env != f.env {
+		panic("wrong environment")
 	}
+	if kind == "platform_flows" {
+		return f.items
+	}
+	if f.others == nil {
+		f.others = map[string]map[string]json.RawMessage{}
+	}
+	if f.others[kind] == nil {
+		f.others[kind] = map[string]json.RawMessage{}
+	}
+	return f.others[kind]
 }
 
 func (f *fakeFlowStore) List(_ context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error) {
-	f.check(env, kind)
 	out := []json.RawMessage{}
-	for _, v := range f.items {
+	for _, v := range f.bucket(env, kind) {
 		out = append(out, v)
 	}
 	return out, nil
 }
 
 func (f *fakeFlowStore) Get(_ context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
-	f.check(env, kind)
-	v, ok := f.items[id]
+	v, ok := f.bucket(env, kind)[id]
 	return v, ok, nil
 }
 
 func (f *fakeFlowStore) Put(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
-	f.check(env, kind)
-	f.items[id] = value
+	f.bucket(env, kind)[id] = value
 	return 1, nil
 }
 
 func (f *fakeFlowStore) Insert(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
-	f.check(env, kind)
-	if _, ok := f.items[id]; ok {
+	b := f.bucket(env, kind)
+	if _, ok := b[id]; ok {
 		return 0, repository.ErrExists
 	}
-	f.items[id] = value
+	b[id] = value
 	return 1, nil
 }
 
 func (f *fakeFlowStore) Delete(_ context.Context, env uuid.UUID, kind, id string) (int64, error) {
-	f.check(env, kind)
-	delete(f.items, id)
+	delete(f.bucket(env, kind), id)
 	return 1, nil
 }
 

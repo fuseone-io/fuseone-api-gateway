@@ -25,7 +25,7 @@ var ConfigKinds = []string{
 
 // GatewayOnlyKinds are resources only fuseone-gw has: kept in Postgres
 // alone, never in APISIX, and left alone by an import from APISIX.
-var GatewayOnlyKinds = []string{"platform_flows"}
+var GatewayOnlyKinds = []string{"platform_flows", "waf_profiles"}
 
 // allKinds are the kinds a snapshot carries.
 func allKinds() []string { return append(slices.Clone(ConfigKinds), GatewayOnlyKinds...) }
