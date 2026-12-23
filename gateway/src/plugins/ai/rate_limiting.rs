@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ai-rate-limiting`: token budgets per AI instance, as APISIX 3.21's.
 //!
 //! Before the call (access phase) the budget is checked without spending

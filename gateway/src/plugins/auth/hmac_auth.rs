@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `hmac-auth`: authenticates a consumer by an HMAC signature of the request
 //! (`Authorization: Signature keyId=...,algorithm=...,headers=...,signature=...`).
 //! Compatible with the APISIX 3.21 plugin.

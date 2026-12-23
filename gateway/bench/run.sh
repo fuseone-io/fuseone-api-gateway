@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Load test both gateways with oha. Usage: ./run.sh [duration] [concurrency]
 set -euo pipefail
 DUR=${1:-20s}; CONC=${2:-64}

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `kafka-logger`: sends log entries in batches to a Kafka topic, as APISIX
 //! 3.21's kafka-logger does: one message per batch (an object for batches of
 //! one, else an array), the configured key, partitions picked as

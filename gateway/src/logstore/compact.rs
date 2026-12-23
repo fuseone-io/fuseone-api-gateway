@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The compactor: once an hour is over (and has settled), its small files
 //! (one per writer per flush) are merged into a few large ones, sorted
 //! by time, with fresh statistics and bloom filters; reads of that hour then

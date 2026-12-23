@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The log entry of a request, as APISIX's log-util builds it: the full
 //! log (request, response, upstream, latencies, consumer) or a custom
 //! `log_format` of variables, and the request and response bodies when

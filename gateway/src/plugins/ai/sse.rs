@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Server-sent events as APISIX's AI proxy reads a provider's stream: the
 //! bytes of complete events are forwarded as they are (an event is complete
 //! at a blank line), and each event is parsed for the text, the tool calls

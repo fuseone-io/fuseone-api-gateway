@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `cors`: answers preflight (OPTIONS) requests and adds the CORS headers to
 //! every response, as the APISIX plugin. Origins come from `allow_origins`
 //! (`*`, `**`, `null` or a comma-separated list) or `allow_origins_by_regex`.

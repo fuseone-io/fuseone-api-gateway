@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `http-logger`: POSTs log entries in batches to an HTTP(S) server, as
 //! APISIX 3.21's http-logger does.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `request-validation`: checks request headers and body against JSON
 //! schemas, answering with the validator's message as APISIX does.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `vars` expressions, as lua-resty-expr v1 (used by route `vars`,
 //! fault-injection and others): a list of `[var, op, value]` conditions
 //! (all must hold), or `["AND" | "OR" | "!AND" | "!OR", expr, expr, ...]`.

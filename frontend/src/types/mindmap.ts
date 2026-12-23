@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Types for the API Mindmap — visual entity/relationship canvas that generates ApiDefinitions
 
 export type FieldType =

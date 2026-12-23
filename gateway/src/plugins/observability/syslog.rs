@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `syslog`: sends log entries to a syslog server as RFC 5424 lines, over
 //! TCP or UDP, as APISIX 3.21's syslog plugins (HTTP and stream) do.
 //!

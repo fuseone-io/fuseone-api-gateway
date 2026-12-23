@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The AI gateway: plugins that put LLM providers behind a route, as
 //! APISIX 3.21's ai-proxy, ai-proxy-multi, ai-rate-limiting and the prompt
 //! plugins (guard, decorator, template).

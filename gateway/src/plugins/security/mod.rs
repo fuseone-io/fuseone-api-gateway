@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Plugins that refuse requests: CORS, CSRF, allow/deny lists, validation.
 
 pub mod consumer_restriction;

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `fuseone-timing` (FuseOne's own, wave 2), ported from `custom-plugins/`:
 //! times the request's phases and each plugin, for the span opentelemetry
 //! sends (`fuseone.*` attributes, read by the backend's trace view).

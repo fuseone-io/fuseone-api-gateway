@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Response compression as nginx's gzip filter does it once the `gzip`
 //! plugin turned it on for a response: which responses are compressed, what
 //! happens to their headers, and a streaming encoder.

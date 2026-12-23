@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! OTLP/HTTP trace export: spans encoded as an `ExportTraceServiceRequest`
 //! (protobuf) and posted to the collector's `/v1/traces`, in batches.
 

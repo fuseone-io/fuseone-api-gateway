@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `openid-connect`: validates OAuth 2.0 bearer tokens issued by an OpenID
 //! Connect provider, as APISIX 3.21's openid-connect does with
 //! `bearer_only: true` (lua-resty-openidc's bearer_jwt_verify and introspect).

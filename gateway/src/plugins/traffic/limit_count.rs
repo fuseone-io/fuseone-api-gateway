@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 FuseOne. The Redis scripts (COMMIT_SCRIPT, CHECK_INCR_SCRIPT) are
+// taken from Apache APISIX 3.21 (apisix/plugins/limit-count/util.lua and
+// sliding-window/store/redis.lua), licensed to the Apache Software Foundation
+// (ASF) under one or more contributor license agreements, Apache License 2.0;
+// see NOTICE. Changes: embedded in this Rust implementation.
+
 //! `limit-count`: requests counted per key in a fixed or sliding window, in
 //! this gateway's memory (`policy: local`) or in Redis (`redis`,
 //! `redis-cluster`, `redis-sentinel`), as APISIX 3.21's limit-count.

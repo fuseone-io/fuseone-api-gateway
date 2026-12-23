@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """Steady demo traffic through APISIX (and, by the mirror, fuseone-gw).
 
 A storefront-like mix over the sample APIs, a few attack-shaped requests for

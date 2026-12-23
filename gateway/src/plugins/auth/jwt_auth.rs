@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `jwt-auth`: authenticates a consumer from a signed JWT. The token's key
 //! claim names the consumer, whose credential holds the secret or public key.
 //! Compatible with the APISIX 3.21 plugin.

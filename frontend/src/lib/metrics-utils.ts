@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import type { TimeRange, DateRangeValue } from "@/types/metrics"
 
 export function formatBytes(bytes: number): string {

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Response caching: the cache zones (APISIX's `apisix.proxy_cache` block)
 //! and the plugins that keep upstream answers in them.
 //!

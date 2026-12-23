@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! proxy-cache: keeps upstream answers and serves them again, as APISIX's
 //! plugin of the same name, with both its strategies:
 //!

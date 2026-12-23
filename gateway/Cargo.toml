@@ -3,7 +3,7 @@ name = "fuseone-gw"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-license = "MIT"
+license = "Apache-2.0"
 description = "FuseOne API Gateway data plane (proof of concept) built on Pingora"
 publish = false
 

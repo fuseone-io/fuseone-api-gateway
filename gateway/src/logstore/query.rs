@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Searching the bucket: newest first, a page at a time.
 //!
 //! A query names an environment and a time range. Only the hours of the

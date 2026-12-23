@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // The environment this tab works on. Each tab keeps its own: the cookie only
 // remembers the last choice for the next visit, so switching in one tab
 // never sends another tab's edits to the wrong environment.

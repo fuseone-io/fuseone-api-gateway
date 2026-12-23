@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `file-logger`: appends one JSON line per request to a file, as APISIX
 //! 3.21's file-logger does. Writes go through one thread per file, never on
 //! the request path; a file moved away (log rotation) is opened again.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, expect, it } from "vitest"
 import { STREAM_PLUGINS, defaultStreamPluginConfig } from "@/lib/stream-plugins"
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Package sealing encrypts the secrets of the gateway configuration kept in
 // Postgres (today: TLS private keys), which the control plane opens before it
 // streams a snapshot to the data planes. Backend and control plane share the

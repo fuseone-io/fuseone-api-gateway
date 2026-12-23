@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import yaml from "js-yaml"
 import type { ApiDefinition, ApiFlow, PolicyInstance, FlowContract, ContractParameter, JsonSchemaDefinition, ContractResponse } from "@/types/api"
 import { getPluginDef } from "@/lib/constants"

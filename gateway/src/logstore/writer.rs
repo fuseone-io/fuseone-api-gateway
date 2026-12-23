@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The writer, one per environment in the log store (`ingest`): records go
 //! to the write-ahead log first, then, every flush
 //! interval (or once enough bytes are pending), into one Parquet file per UTC

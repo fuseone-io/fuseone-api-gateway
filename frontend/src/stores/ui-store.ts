@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { create } from "zustand"
 
 const SIDEBAR_COOKIE_NAME = "sidebar_state"

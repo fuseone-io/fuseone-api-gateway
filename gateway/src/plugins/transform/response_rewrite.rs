@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `response-rewrite`: changes the status, headers and body of responses,
 //! proxied or answered by a plugin, optionally only those matching `vars`.
 

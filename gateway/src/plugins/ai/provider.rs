@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! LLM providers and the request sent to them, as APISIX 3.21's
 //! ai-providers build it: the endpoint, the body (shaped by the instance's
 //! `options` and `override`), the query and the headers.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `gzip`: turns on response compression for the content types listed, as
 //! APISIX's gzip plugin does (the compression itself: [`crate::gzip`]).
 

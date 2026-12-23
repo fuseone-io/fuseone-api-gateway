@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Allocator x work-stealing matrix for fuseone-gw, with APISIX as a drift control.
 # Needs .bin/fuseone-gw-{glibc,jemalloc,mimalloc}. Usage: ./matrix.sh [rounds] [duration] [conns]
 set -euo pipefail

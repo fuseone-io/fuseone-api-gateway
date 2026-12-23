@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `graphql-complexity`: refuses queries whose estimated cost exceeds
 //! `max_complexity`. Each field costs `default_field_cost` or its
 //! `field_costs` entry, times a list size.

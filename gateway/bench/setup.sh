@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Create the benchmark routes in APISIX (fuseone-gw picks them up from the Admin API).
 set -euo pipefail
 ADMIN=${ADMIN:-http://127.0.0.1:19180}

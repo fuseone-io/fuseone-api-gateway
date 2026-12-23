@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! nginx/APISIX variables (`ctx.var`) and `$var` templates
 //! (`core.utils.resolve_var`), for the plugins that take variable names or
 //! templates in their configuration.

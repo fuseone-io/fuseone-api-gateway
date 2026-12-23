@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # FuseOne API Gateway demo firewall, in its own nftables table
 # (inet fuseone_gw_demo), so Docker's rules and every other table on the host
 # (the other demos' included) stay untouched.

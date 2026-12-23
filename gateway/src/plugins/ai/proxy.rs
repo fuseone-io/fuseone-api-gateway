@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ai-proxy` and `ai-proxy-multi`: the route's upstream is an LLM
 //! provider. The request is read and checked in the access phase; the
 //! provider is called once every plugin has run (APISIX's `before_proxy`)

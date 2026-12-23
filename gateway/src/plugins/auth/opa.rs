@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `opa`: asks an Open Policy Agent server whether to let the request
 //! through, as APISIX 3.21's opa plugin does.
 //!

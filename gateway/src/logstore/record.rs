@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the log store keeps of a request or a stream connection.
 
 use serde::{Deserialize, Serialize};

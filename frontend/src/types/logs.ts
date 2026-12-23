@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 /** An access log record, as the log store keeps it. */
 export interface LogRecord {
   id: string

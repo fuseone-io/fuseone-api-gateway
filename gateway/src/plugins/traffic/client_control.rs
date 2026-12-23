@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `client-control`: caps the request body size (nginx's
 //! client_max_body_size, per route).
 

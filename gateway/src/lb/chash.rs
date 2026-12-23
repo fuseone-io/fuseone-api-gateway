@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Consistent hashing, point for point as APISIX's `chash` balancer
 //! (`resty.chash` from lua-resty-balancer): the same key reaches the same
 //! node on both gateways, given the same nodes.

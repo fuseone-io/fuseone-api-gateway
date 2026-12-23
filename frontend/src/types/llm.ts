@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 export type LLMProvider = "openai" | "anthropic" | "google" | "groq"
 
 export interface LLMConfig {

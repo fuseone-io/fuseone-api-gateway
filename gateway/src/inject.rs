@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! A body for the upstream when the client sent none.
 //!
 //! Pingora sends a request upstream without a body when the client's had

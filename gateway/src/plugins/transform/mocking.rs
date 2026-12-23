@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `mocking`: answers with a fixed or generated response instead of proxying.
 //! `response_example` may reference variables (`$arg_id`); `response_schema`
 //! generates random JSON (XML generation is not supported yet).

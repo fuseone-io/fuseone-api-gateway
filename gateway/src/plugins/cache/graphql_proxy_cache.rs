@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! graphql-proxy-cache: caches GraphQL queries by their text, as APISIX's
 //! plugin of the same name. The query comes from a GET's `query` argument
 //! or a POST body (JSON `{"query": ...}` or `application/graphql`); it must

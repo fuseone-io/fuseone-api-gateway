@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `data-masking` (FuseOne's own, wave 2), ported from `custom-plugins/`:
 //! masks fields of JSON response bodies, chosen by simple JSONPaths
 //! (`$.a.b`, `$.list[*].c`), before they reach the client.

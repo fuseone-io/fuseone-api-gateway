@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import type { LogFilters, LogRange } from "@/types/logs"
 
 export const RANGES: Record<LogRange, number> = {

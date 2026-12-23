@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Contract utilities — convert API contracts to mock configs, request validation, and test steps
 
 import type {

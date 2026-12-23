@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `threat-protection` (FuseOne's own, wave 2), ported from
 //! `custom-plugins/`: refuses requests whose body is too large, whose
 //! query arguments, headers or body match SQL injection or XSS patterns,

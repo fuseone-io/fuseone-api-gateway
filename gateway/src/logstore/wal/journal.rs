@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Adapted from fusescope-engine's fs-wal (https://github.com/fuseone-io/fusescope-engine),
 // Copyright FuseOne, licensed under the Apache License, Version 2.0; see
 // src/logstore/LICENSE-APACHE. Changes: moved into fuseone-gw's log store, wal.rs renamed journal.rs.

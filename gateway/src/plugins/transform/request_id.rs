@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `request-id`: gives every request an ID header (kept when the client
 //! sent one), passed upstream and, by default, returned in the response.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import { managerRequest, referenceExample, emptyManagerForm, formFromManager } from "@/lib/secret-managers"
 import type { GatewaySecretManager } from "@/types/api"
