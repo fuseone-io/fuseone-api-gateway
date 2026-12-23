@@ -11,7 +11,7 @@
 use super::{now, Entry};
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -63,27 +63,74 @@ pub fn md5_hex(s: &str) -> String {
 
 struct Meta {
     size: u64,
-    last_access: f64,
+    /// Its place in the age order.
+    age: Age,
 }
 
+/// When a file was last used, and the order of that use among others of
+/// the same second: the least recently used first, the earlier among
+/// equals.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Age {
+    at: Secs,
+    seq: u64,
+}
+
+/// Seconds ordered as `f64::total_cmp`.
+#[derive(Clone, Copy, PartialEq)]
+struct Secs(f64);
+
+impl Eq for Secs {}
+
+impl PartialOrd for Secs {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Secs {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// The files of the zone, kept in age order as they are used: freeing room
+/// takes the oldest off the front, never looking at the rest.
 #[derive(Default)]
 struct Index {
     files: HashMap<PathBuf, Meta>,
+    by_age: BTreeMap<Age, PathBuf>,
+    seq: u64,
     total: u64,
     loaded: bool,
 }
 
 impl Index {
     fn put(&mut self, path: PathBuf, size: u64, last_access: f64) {
-        if let Some(old) = self.files.insert(path, Meta { size, last_access }) {
-            self.total -= old.size;
+        self.seq += 1;
+        let age = Age {
+            at: Secs(last_access),
+            seq: self.seq,
+        };
+        match self.files.get_mut(&path) {
+            Some(m) => {
+                self.by_age.remove(&m.age);
+                self.total = self.total - m.size + size;
+                *m = Meta { size, age };
+                self.by_age.insert(age, path);
+            }
+            None => {
+                self.total += size;
+                self.by_age.insert(age, path.clone());
+                self.files.insert(path, Meta { size, age });
+            }
         }
-        self.total += size;
     }
 
     fn drop_file(&mut self, path: &Path) -> bool {
         match self.files.remove(path) {
             Some(m) => {
+                self.by_age.remove(&m.age);
                 self.total -= m.size;
                 true
             }
@@ -91,36 +138,57 @@ impl Index {
         }
     }
 
+    /// Takes the least recently used file off the index.
+    fn pop_oldest(&mut self) -> Option<PathBuf> {
+        let (_, path) = self.by_age.pop_first()?;
+        if let Some(m) = self.files.remove(&path) {
+            self.total -= m.size;
+        }
+        Some(path)
+    }
+
+    /// Up to `limit` files unused for a day, the oldest first.
+    fn expired(&mut self, at: f64, limit: usize) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        while out.len() < limit {
+            match self.by_age.first_key_value() {
+                Some((age, _)) if at - age.at.0 > INACTIVE_SECS => {
+                    out.extend(self.pop_oldest());
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
     /// Files to delete: unused for a day, then the least recently used
     /// while over the limits.
     fn evictions(&mut self, max_size: u64, max_keys: usize, at: f64) -> Vec<PathBuf> {
-        let mut out: Vec<PathBuf> = self
-            .files
-            .iter()
-            .filter(|(_, m)| at - m.last_access > INACTIVE_SECS)
-            .map(|(p, _)| p.clone())
-            .collect();
-        for p in &out {
-            self.drop_file(p);
-        }
-        if self.total > max_size || self.files.len() > max_keys {
-            let mut by_age: Vec<(f64, PathBuf)> = self
-                .files
-                .iter()
-                .map(|(p, m)| (m.last_access, p.clone()))
-                .collect();
-            by_age.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (_, p) in by_age {
-                if self.total <= max_size && self.files.len() <= max_keys {
-                    break;
-                }
-                self.drop_file(&p);
-                out.push(p);
+        self.evict_some(max_size, max_keys, at, usize::MAX)
+    }
+
+    /// As `evictions`, at most `limit` of them.
+    fn evict_some(
+        &mut self,
+        max_size: u64,
+        max_keys: usize,
+        at: f64,
+        limit: usize,
+    ) -> Vec<PathBuf> {
+        let mut out = self.expired(at, limit);
+        while out.len() < limit && (self.total > max_size || self.files.len() > max_keys) {
+            match self.pop_oldest() {
+                Some(p) => out.push(p),
+                None => break,
             }
         }
         out
     }
 }
+
+/// Files the hourly sweep takes off the index at a time, so a hit or a
+/// write waits for a batch, not for the whole sweep.
+const SWEEP_BATCH: usize = 1024;
 
 pub struct Store {
     root: PathBuf,
@@ -195,14 +263,22 @@ impl Store {
                 tick.tick().await;
                 loop {
                     tick.tick().await;
-                    let Some(index) = index.upgrade() else { return };
-                    let gone = index.lock().unwrap_or_else(|e| e.into_inner()).evictions(
-                        max_size,
-                        max_keys,
-                        now(),
-                    );
-                    for p in gone {
-                        let _ = tokio::fs::remove_file(p).await;
+                    loop {
+                        let Some(index) = index.upgrade() else { return };
+                        let gone = index.lock().unwrap_or_else(|e| e.into_inner()).evict_some(
+                            max_size,
+                            max_keys,
+                            now(),
+                            SWEEP_BATCH,
+                        );
+                        drop(index);
+                        let done = gone.len() < SWEEP_BATCH;
+                        for p in gone {
+                            let _ = tokio::fs::remove_file(p).await;
+                        }
+                        if done {
+                            break;
+                        }
                     }
                 }
             });
@@ -213,7 +289,17 @@ impl Store {
     pub async fn read(&self, key: &str) -> Option<Cached> {
         self.start();
         let path = self.path(key);
-        let raw = tokio::fs::read(&path).await.ok()?;
+        let raw = match tokio::fs::read(&path).await {
+            Ok(raw) => raw,
+            Err(e) => {
+                // gone under the index (a delete racing a rewrite, or by
+                // hand): its bytes no longer count
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    self.lock().drop_file(&path);
+                }
+                return None;
+            }
+        };
         let cached = decode(&raw).filter(|c| c.key == key);
         if cached.is_some() {
             let size = raw.len() as u64;
@@ -556,6 +642,233 @@ mod tests {
             i.evictions(1 << 20, 1, INACTIVE_SECS + 1.0),
             vec![PathBuf::from("/b")]
         );
+    }
+
+    #[test]
+    fn ties_go_in_the_order_they_were_used() {
+        let mut i = Index::default();
+        for p in ["/a", "/b", "/c"] {
+            i.put(p.into(), 10, 5.0);
+        }
+        // /a used again at the same second: now the most recent of the three
+        i.put("/a".into(), 10, 5.0);
+        assert_eq!(
+            i.evictions(1 << 20, 1, 5.0),
+            vec![PathBuf::from("/b"), PathBuf::from("/c")]
+        );
+        assert_eq!((i.files.len(), i.total), (1, 10));
+    }
+
+    #[test]
+    fn a_used_file_moves_to_the_back() {
+        let mut i = Index::default();
+        i.put("/a".into(), 10, 1.0);
+        i.put("/b".into(), 10, 2.0);
+        i.put("/a".into(), 30, 3.0);
+        assert_eq!(i.total, 40);
+        assert_eq!(i.evictions(30, 100, 3.0), vec![PathBuf::from("/b")]);
+        assert!(i.drop_file(Path::new("/a")));
+        assert_eq!((i.files.len(), i.total), (0, 0));
+        assert!(i.evictions(0, 0, 3.0).is_empty());
+    }
+
+    #[test]
+    fn the_sweep_takes_unused_files_in_batches() {
+        let mut i = Index::default();
+        for n in 0..10 {
+            i.put(format!("/old{n}").into(), 1, n as f64);
+        }
+        i.put("/new".into(), 1, INACTIVE_SECS + 50.0);
+        let at = INACTIVE_SECS + 100.0;
+        let first = i.expired(at, 4);
+        assert_eq!(
+            first,
+            (0..4)
+                .map(|n| PathBuf::from(format!("/old{n}")))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(i.expired(at, 4).len(), 4);
+        assert_eq!(i.expired(at, 4).len(), 2);
+        assert!(i.expired(at, 4).is_empty());
+        assert_eq!((i.files.len(), i.total), (1, 1));
+    }
+
+    /// The order files went in before the index kept it: all of them
+    /// sorted by last use, the earlier used first among equals.
+    #[test]
+    fn evicts_what_a_full_sort_would() {
+        let mut i = Index::default();
+        // the model: path -> (last use, order of use, size)
+        let mut model: HashMap<PathBuf, (f64, u64, u64)> = HashMap::new();
+        let mut seq = 0;
+        let mut rng = 7u64;
+        let mut next = |m: u64| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng % m
+        };
+        for step in 0..20_000u64 {
+            let p = PathBuf::from(format!("/k{}", next(300)));
+            match next(10) {
+                0 => {
+                    assert_eq!(i.drop_file(&p), model.remove(&p).is_some());
+                }
+                _ => {
+                    let (size, at) = (1 + next(100), (step / 7) as f64 + next(3) as f64);
+                    seq += 1;
+                    model.insert(p.clone(), (at, seq, size));
+                    i.put(p, size, at);
+                }
+            }
+            if step % 50 == 0 {
+                let (max_size, max_keys, at) = (
+                    2_000 + next(4_000),
+                    20 + next(60) as usize,
+                    (step / 7) as f64 + INACTIVE_SECS * (next(20) == 0) as u8 as f64,
+                );
+                let mut by_age: Vec<_> = model
+                    .iter()
+                    .map(|(p, m)| (m.0, m.1, m.2, p.clone()))
+                    .collect();
+                by_age.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                let mut want = Vec::new();
+                let mut total: u64 = by_age.iter().map(|m| m.2).sum();
+                let mut keys = by_age.len();
+                for (last, _, size, p) in by_age {
+                    let unused = at - last > INACTIVE_SECS;
+                    if !unused && total <= max_size && keys <= max_keys {
+                        break;
+                    }
+                    total -= size;
+                    keys -= 1;
+                    model.remove(&p);
+                    want.push(p);
+                }
+                assert_eq!(i.evictions(max_size, max_keys, at), want, "step {step}");
+                assert_eq!((i.files.len(), i.total), (keys, total));
+            }
+        }
+    }
+
+    #[test]
+    fn writes_of_one_key_at_once_leave_one_entry() {
+        let root = dir("same");
+        block_on(async {
+            let s = Arc::new(Store::new(root.clone(), vec![1], 1 << 20, 1 << 20));
+            let writes: Vec<_> = (0..32)
+                .map(|n| {
+                    let s = s.clone();
+                    tokio::spawn(async move { s.write(&cached("k", &"x".repeat(n * 10))).await })
+                })
+                .collect();
+            for w in writes {
+                w.await.unwrap().unwrap();
+            }
+            let on_disk = std::fs::metadata(s.path("k")).unwrap().len();
+            let i = s.lock();
+            assert_eq!(i.files.len(), 1);
+            assert_eq!(i.total, on_disk);
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_file_gone_from_disk_leaves_the_index() {
+        let root = dir("gone");
+        block_on(async {
+            let s = Store::new(root.clone(), vec![1], 1 << 20, 1 << 20);
+            s.write(&cached("k", "body")).await.unwrap();
+            std::fs::remove_file(s.path("k")).unwrap();
+            assert!(s.read("k").await.is_none());
+            let keys = s.lock().files.len();
+            assert_eq!((keys, s.total()), (0, 0));
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The zone full at `FUSEONE_GW_BENCH_KEYS` keys (100k by default): one
+    /// writer stores new answers, each pushing the oldest out, while three
+    /// readers hit one answer. Prints writes a second and the hits' p50/p99.
+    /// `cargo test --release --lib cache::disk -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn measure_hits_while_the_zone_is_full() {
+        let keys: usize = std::env::var("FUSEONE_GW_BENCH_KEYS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(100_000);
+        let root = dir("bench");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let s = Arc::new(Store::new(
+                root.clone(),
+                vec![1, 2],
+                u64::MAX,
+                keys as u64 * KEY_BYTES,
+            ));
+            s.write(&cached("hot", "hello")).await.unwrap();
+            {
+                // used in the last minute, the oldest first out
+                let (mut i, t0) = (s.lock(), now() - 60.0);
+                for n in 0..keys {
+                    i.put(
+                        root.join(format!("gone/{n:032}")),
+                        1024,
+                        t0 + n as f64 / keys as f64,
+                    );
+                }
+            }
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let writer = {
+                let (s, stop) = (s.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let mut n = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        s.write(&cached(&format!("new{n}"), "x")).await.unwrap();
+                        n += 1;
+                    }
+                    n
+                })
+            };
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    let (s, stop) = (s.clone(), stop.clone());
+                    tokio::spawn(async move {
+                        let mut took = Vec::new();
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            let t = std::time::Instant::now();
+                            assert!(s.read("hot").await.is_some());
+                            took.push(t.elapsed().as_micros() as u64);
+                        }
+                        took
+                    })
+                })
+                .collect();
+            let secs = 3.0;
+            tokio::time::sleep(Duration::from_secs_f64(secs)).await;
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let writes = writer.await.unwrap();
+            let mut took = Vec::new();
+            for r in readers {
+                took.extend(r.await.unwrap());
+            }
+            took.sort_unstable();
+            let q = |f: f64| took[((took.len() - 1) as f64 * f) as usize];
+            println!(
+                "keys {keys}: {:.0} writes/s, {} hits, p50 {} us, p99 {} us, max {} us",
+                writes as f64 / secs,
+                took.len(),
+                q(0.5),
+                q(0.99),
+                took[took.len() - 1]
+            );
+        });
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
