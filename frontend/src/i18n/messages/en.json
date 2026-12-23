@@ -831,7 +831,10 @@
       "logStorePending": "Logs waiting to be sent",
       "sources": "Metrics sources",
       "sourceDown": "unreachable",
-      "served": "served"
+      "served": "served",
+      "listFailed": "Could not update the data planes: {error}",
+      "listFrom": "Showing what was read {when}.",
+      "partial": "Partial: {ok} of {total} metrics sources answered"
     }
   },
   "testing": {
@@ -2696,8 +2699,10 @@
     "traffic": {
       "serving": "Serving",
       "none": "No configuration",
-      "unknown": "Not reported"
-    }
+      "unknown": "Not reported",
+      "stale": "Not confirmed now"
+    },
+    "confirmed": "confirmed {when}"
   },
   "protos": {
     "title": "gRPC Protos",

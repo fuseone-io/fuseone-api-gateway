@@ -3,9 +3,8 @@
 
 "use client"
 
-import { useCallback, useEffect, useMemo } from "react"
+import { useCallback, useEffect, useMemo, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
-import { toast } from "sonner"
 import {
   Activity,
   CheckCircle2,
@@ -50,8 +49,11 @@ export function GatewayTab() {
   const t = useTranslations("monitoring.gateway")
   const tc = useTranslations("common")
   const { environments, activeEnvironmentId, fetchEnvironments, loading: envLoading } = useEnvironmentStore()
-  const { dataPlanes, revision, loading: dpLoading, fetchDataPlanes } = useDataPlaneStore()
+  const { dataPlanes, revision, loading: dpLoading, error: dpError, loadedAt, fetchDataPlanes } = useDataPlaneStore()
   const { byEnvironment, fetchHealth } = useGatewayHealthStore()
+  // The clock the data planes' contact is judged by: it moves on even when
+  // reads fail, so a list that stopped updating does not stay green.
+  const [now, setNow] = useState(() => Date.now())
 
   useEffect(() => {
     if (environments.length === 0) fetchEnvironments()
@@ -59,18 +61,33 @@ export function GatewayTab() {
 
   const activeEnv = environments.find((e) => e.id === activeEnvironmentId)
 
-  const refresh = useCallback(() => {
+  const refresh = useCallback(async () => {
     if (!activeEnvironmentId) return
-    fetchDataPlanes().catch((err) => toast.error(err.message))
-    fetchHealth(activeEnvironmentId)
+    // A failure is shown in the panel (the store keeps why).
+    await Promise.allSettled([fetchDataPlanes(), fetchHealth(activeEnvironmentId)])
+    setNow(Date.now())
   }, [activeEnvironmentId, fetchDataPlanes, fetchHealth])
 
-  // The active environment's, now and every 30 s; again at each switch.
+  // The active environment's, now and 30 s after each read ends (a slow
+  // read is never overtaken); again at each switch.
   useEffect(() => {
-    refresh()
-    const timer = setInterval(refresh, REFRESH_MS)
-    return () => clearInterval(timer)
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const loop = async () => {
+      await refresh()
+      if (!stopped) timer = setTimeout(loop, REFRESH_MS)
+    }
+    loop()
+    return () => {
+      stopped = true
+      clearTimeout(timer)
+    }
   }, [refresh])
+
+  useEffect(() => {
+    const clock = setInterval(() => setNow(Date.now()), REFRESH_MS / 2)
+    return () => clearInterval(clock)
+  }, [])
 
   // The other environments' health, once.
   useEffect(() => {
@@ -112,13 +129,20 @@ export function GatewayTab() {
             <p className="text-xs text-muted-foreground">{t("activeEnvironment")}</p>
           </div>
         </div>
-        <Button variant="outline" size="sm" onClick={refresh} disabled={!!loading}>
+        <Button variant="outline" size="sm" onClick={() => void refresh()} disabled={!!loading}>
           {loading ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5 mr-1.5" />}
           {tc("refresh")}
         </Button>
       </div>
 
-      <DataPlanesPanel dataPlanes={dataPlanes} revision={revision} loading={dpLoading} />
+      <DataPlanesPanel
+        dataPlanes={dataPlanes}
+        revision={revision}
+        loading={dpLoading}
+        error={dpError}
+        loadedAt={loadedAt}
+        now={now}
+      />
 
       <div className="rounded-lg border bg-card p-6">
         <h4 className="text-sm font-semibold mb-4">{t("metrics")}</h4>
@@ -140,10 +164,16 @@ function DataPlanesPanel({
   dataPlanes,
   revision,
   loading,
+  error,
+  loadedAt,
+  now,
 }: {
   dataPlanes: ReturnType<typeof useDataPlaneStore.getState>["dataPlanes"]
   revision: number
   loading: boolean
+  error: string | null
+  loadedAt: number | null
+  now: number
 }) {
   const t = useTranslations("monitoring.gateway")
   const td = useTranslations("dataPlanes")
@@ -151,9 +181,9 @@ function DataPlanesPanel({
   const rows = useMemo(
     () =>
       dataPlanes
-        .map((dp) => ({ dp, s: dataPlaneStatus(dp, revision) }))
+        .map((dp) => ({ dp, s: dataPlaneStatus(dp, revision, now) }))
         .filter(({ s }) => s.state !== "revoked"),
-    [dataPlanes, revision],
+    [dataPlanes, revision, now],
   )
   const online = rows.filter(({ s }) => s.state === "online").length
   const inSync = rows.filter(({ s }) => s.state === "online" && s.inSync).length
@@ -179,7 +209,22 @@ function DataPlanesPanel({
           )}
         </div>
       </div>
-      {loading && rows.length === 0 ? (
+      {error && (
+        <div className="mb-4 flex items-start gap-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs">
+          <TriangleAlert className="h-3.5 w-3.5 mt-0.5 shrink-0 text-amber-600" />
+          <div>
+            <p>{t("listFailed", { error })}</p>
+            {loadedAt !== null && (
+              <p className="text-muted-foreground">
+                {t("listFrom", { when: relativeTime(new Date(loadedAt).toISOString(), locale, "") })}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+      {loadedAt === null && (loading || error) ? (
+        loading && !error ? <Skeleton className="h-[96px] rounded-md" /> : null
+      ) : loading && rows.length === 0 ? (
         <Skeleton className="h-[96px] rounded-md" />
       ) : rows.length === 0 ? (
         <div className="py-8 text-center rounded-md border border-dashed bg-muted/30">
@@ -239,8 +284,15 @@ function MetricsPanel({ health }: { health: GatewayHealth }) {
       </div>
     )
   }
+  const sources = health.sources ?? []
   return (
     <div className="space-y-4">
+      {health.partial && (
+        <div className="flex items-center gap-2 text-xs text-amber-700 dark:text-amber-400">
+          <TriangleAlert className="h-3.5 w-3.5 shrink-0" />
+          {t("partial", { ok: sources.filter((s) => s.available).length, total: sources.length })}
+        </div>
+      )}
       {health.gw ? <GwMetrics health={health} /> : <LegacyMetrics health={health} />}
       <Sources health={health} />
     </div>
@@ -278,7 +330,7 @@ function GwMetrics({ health }: { health: GatewayHealth }) {
     <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
       <Stat icon={Activity} color="text-emerald-500" label={t("totalRequests")} value={formatNumber(g.total_requests)} />
       <Stat icon={TriangleAlert} color="text-red-500" label={t("serverErrors")} value={formatNumber(g.server_errors)} />
-      <Stat icon={GitCommitHorizontal} color="text-blue-500" label={t("controlPlaneRevision")} value={g.control_plane_revision || "–"} />
+      <Stat icon={GitCommitHorizontal} color="text-blue-500" label={t("controlPlaneRevision")} value={g.control_plane_revision ?? "–"} />
       <Stat icon={XCircle} color="text-amber-500" label={t("reloadErrors")} value={g.reload_errors} warn={g.reload_errors > 0} />
       <Stat icon={Waypoints} color="text-purple-500" label={t("streamConnections")} value={g.stream_connections} />
       <Stat icon={Database} color="text-slate-500" label={t("logStorePending")} value={formatNumber(g.logstore_pending)} />
@@ -292,29 +344,33 @@ function LegacyMetrics({ health }: { health: GatewayHealth }) {
   const memPct = health.shared_memory?.used_pct ?? 0
   return (
     <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-      <div className="rounded-md border p-3">
-        <div className="flex items-center gap-1.5 mb-2">
-          <Network className="h-3.5 w-3.5 text-blue-500" />
-          <span className="text-xs text-muted-foreground">{t("connections")}</span>
+      {health.connections && (
+        <div className="rounded-md border p-3">
+          <div className="flex items-center gap-1.5 mb-2">
+            <Network className="h-3.5 w-3.5 text-blue-500" />
+            <span className="text-xs text-muted-foreground">{t("connections")}</span>
+          </div>
+          <div className="text-2xl font-bold tabular-nums">{health.connections?.active ?? 0}</div>
+          <div className="flex gap-3 mt-1 text-[10px] text-muted-foreground">
+            <span>R:{health.connections?.reading ?? 0}</span>
+            <span>W:{health.connections?.writing ?? 0}</span>
+            <span>I:{health.connections?.waiting ?? 0}</span>
+          </div>
         </div>
-        <div className="text-2xl font-bold tabular-nums">{health.connections?.active ?? 0}</div>
-        <div className="flex gap-3 mt-1 text-[10px] text-muted-foreground">
-          <span>R:{health.connections?.reading ?? 0}</span>
-          <span>W:{health.connections?.writing ?? 0}</span>
-          <span>I:{health.connections?.waiting ?? 0}</span>
+      )}
+      {health.shared_memory && (
+        <div className="rounded-md border p-3">
+          <div className="flex items-center gap-1.5 mb-2">
+            <HardDrive className="h-3.5 w-3.5 text-purple-500" />
+            <span className="text-xs text-muted-foreground">{t("sharedMemory")}</span>
+          </div>
+          <div className="text-2xl font-bold tabular-nums">
+            {memPct}
+            <span className="text-sm font-normal text-muted-foreground">%</span>
+          </div>
+          <Progress value={memPct} className="h-1.5 mt-1.5" />
         </div>
-      </div>
-      <div className="rounded-md border p-3">
-        <div className="flex items-center gap-1.5 mb-2">
-          <HardDrive className="h-3.5 w-3.5 text-purple-500" />
-          <span className="text-xs text-muted-foreground">{t("sharedMemory")}</span>
-        </div>
-        <div className="text-2xl font-bold tabular-nums">
-          {memPct}
-          <span className="text-sm font-normal text-muted-foreground">%</span>
-        </div>
-        <Progress value={memPct} className="h-1.5 mt-1.5" />
-      </div>
+      )}
       {health.etcd_reachable !== undefined && (
         <div className="rounded-md border p-3">
           <div className="flex items-center gap-1.5 mb-2">
@@ -419,15 +475,17 @@ function EnvironmentsSummary({ activeId, onRefresh }: { activeId: string; onRefr
                       </div>
                       <div>
                         <p className="text-[10px] text-muted-foreground mb-0.5">{t("controlPlaneRevision")}</p>
-                        <p className="text-sm font-bold tabular-nums">{h.gw.control_plane_revision || "–"}</p>
+                        <p className="text-sm font-bold tabular-nums">{h.gw.control_plane_revision ?? "–"}</p>
                       </div>
                     </>
                   ) : (
                     <>
-                      <div>
-                        <p className="text-[10px] text-muted-foreground mb-0.5">{t("connections")}</p>
-                        <p className="text-sm font-bold tabular-nums">{h.connections?.active ?? 0}</p>
-                      </div>
+                      {h.connections && (
+                        <div>
+                          <p className="text-[10px] text-muted-foreground mb-0.5">{t("connections")}</p>
+                          <p className="text-sm font-bold tabular-nums">{h.connections.active ?? 0}</p>
+                        </div>
+                      )}
                       {h.etcd_reachable !== undefined && (
                         <div>
                           <p className="text-[10px] text-muted-foreground mb-0.5">{t("etcd")}</p>

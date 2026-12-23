@@ -23,16 +23,24 @@ const (
 	engineAPISIX = "apisix"
 	// maxHealthScrapes is how many metrics endpoints are read at once.
 	maxHealthScrapes = 4
+	// noGatewayMetrics is said of an endpoint that answers without them.
+	noGatewayMetrics = "no gateway metrics at this URL (neither fuseone-gw's nor the older gateway's)"
 	// apisixMetricsPath is where APISIX serves its metrics, for a metrics
 	// URL given without a path.
 	apisixMetricsPath = "/apisix/prometheus/metrics"
 )
 
+// healthDeadline bounds a whole health read, whatever the number of
+// sources: those not read by then are reported as not answering.
+var healthDeadline = 10 * time.Second
+
 // GatewayHealthReport is an environment's gateways as their metrics show
 // them: one source per metrics URL, then what they add up to.
 type GatewayHealthReport struct {
-	// Some source answered.
-	Available bool   `json:"available"`
+	// Some source answered with a gateway's metrics.
+	Available bool `json:"available"`
+	// Some did, others did not: the figures are those of the first.
+	Partial   bool   `json:"partial,omitempty"`
 	Message   string `json:"message,omitempty"`
 	LatencyMs int64  `json:"latency_ms,omitempty"`
 	// fuseone-gw when any source is one, else apisix.
@@ -62,11 +70,12 @@ type HealthSource struct {
 type GwHealth struct {
 	TotalRequests int64 `json:"total_requests"`
 	ServerErrors  int64 `json:"server_errors"`
-	// The highest control plane revision a source serves.
-	ControlPlaneRevision int64 `json:"control_plane_revision"`
-	ReloadErrors         int64 `json:"reload_errors"`
-	StreamConnections    int64 `json:"stream_connections"`
-	LogStorePending      int64 `json:"logstore_pending"`
+	// The highest control plane revision a source serves; nil when none
+	// reports it (an older fuseone-gw).
+	ControlPlaneRevision *int64 `json:"control_plane_revision"`
+	ReloadErrors         int64  `json:"reload_errors"`
+	StreamConnections    int64  `json:"stream_connections"`
+	LogStorePending      int64  `json:"logstore_pending"`
 }
 
 type SharedMemory struct {
@@ -98,6 +107,8 @@ type scrapedHealth struct {
 // gatewayHealth reads each metrics URL of a comma-separated list, a few at
 // a time, each within the client's timeout, and adds up what they show.
 func gatewayHealth(ctx context.Context, client *http.Client, urls string) GatewayHealthReport {
+	ctx, cancel := context.WithTimeout(ctx, healthDeadline)
+	defer cancel()
 	var list []string
 	for _, u := range strings.Split(urls, ",") {
 		if u = strings.TrimSpace(u); u != "" {
@@ -105,15 +116,25 @@ func gatewayHealth(ctx context.Context, client *http.Client, urls string) Gatewa
 		}
 	}
 	got := make([]scrapedHealth, len(list))
-	slots := make(chan struct{}, maxHealthScrapes)
+	// A few workers take the sources in the list's order.
+	next := make(chan int, len(list))
+	for i := range list {
+		next <- i
+	}
+	close(next)
 	var wg sync.WaitGroup
-	for i, u := range list {
+	for w := 0; w < min(maxHealthScrapes, len(list)); w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			got[i] = scrapeHealth(ctx, client, u)
+			for i := range next {
+				if ctx.Err() != nil {
+					got[i] = scrapedHealth{source: HealthSource{URL: list[i],
+						Message: "not read within " + healthDeadline.String()}}
+					continue
+				}
+				got[i] = scrapeHealth(ctx, client, list[i])
+			}
 		}()
 	}
 	wg.Wait()
@@ -141,6 +162,7 @@ func gatewayHealth(ctx context.Context, client *http.Client, urls string) Gatewa
 			addAPISIX(&h, s.families)
 		}
 	}
+	h.Partial = h.Available && len(reasons) > 0
 	if !h.Available {
 		h.Message = strings.Join(reasons, "; ")
 		if h.Message == "" {
@@ -176,8 +198,6 @@ func scrapeHealth(ctx context.Context, client *http.Client, u string) scrapedHea
 	if err != nil {
 		return fail("Failed to parse metrics: %s", err)
 	}
-	s.families = families
-	s.source.Available = true
 	for name := range families {
 		if strings.HasPrefix(name, "fuseone_gw_") {
 			s.source.Engine = engineGw
@@ -187,6 +207,11 @@ func scrapeHealth(ctx context.Context, client *http.Client, u string) scrapedHea
 			s.source.Engine = engineAPISIX
 		}
 	}
+	if s.source.Engine == "" {
+		return fail(noGatewayMetrics)
+	}
+	s.families = families
+	s.source.Available = true
 	return s
 }
 
@@ -227,8 +252,11 @@ func addGw(h *GatewayHealthReport, families map[string]*dto.MetricFamily) {
 			}
 		}
 	}
-	if _, rev := gauge(families, "fuseone_gw_control_plane_revision"); int64(rev) > g.ControlPlaneRevision {
-		g.ControlPlaneRevision = int64(rev)
+	if _, ok := families["fuseone_gw_control_plane_revision"]; ok {
+		_, highest := gauge(families, "fuseone_gw_control_plane_revision")
+		if rev := int64(highest); g.ControlPlaneRevision == nil || rev > *g.ControlPlaneRevision {
+			g.ControlPlaneRevision = &rev
+		}
 	}
 	if fam, ok := families["fuseone_gw_config_reloads_total"]; ok {
 		for _, m := range fam.Metric {

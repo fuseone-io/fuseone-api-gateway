@@ -26,8 +26,13 @@ import (
 // DataPlanes is what the server needs of the data plane registry.
 type DataPlanes interface {
 	BySerial(ctx context.Context, serial string) (*repository.DataPlane, error)
+	// Opened records a stream's start: nothing confirmed yet, and reports
+	// taken from that connection only.
+	Opened(ctx context.Context, id uuid.UUID, c repository.Contact) error
 	Seen(ctx context.Context, id uuid.UUID, c repository.Contact) error
-	Applied(ctx context.Context, id uuid.UUID, a repository.Applied) error
+	// Applied records a report from addr; false when addr is not the
+	// current stream's (a late report of a previous one).
+	Applied(ctx context.Context, id uuid.UUID, addr string, a repository.Applied) (bool, error)
 }
 
 // ServerTLS is the control plane's TLS: 1.3 only, the client certificate
@@ -111,6 +116,10 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		return repository.Contact{Revision: revision, Addr: addr, Version: req.Version,
 			Hostname: req.Hostname, StreamPorts: req.StreamPorts}
 	}
+	// A new stream: what a previous one confirmed is not this one's.
+	if err := s.dps.Opened(ctx, dp.ID, contact(0)); err != nil {
+		s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
+	}
 	send := func(snap repository.ConfigSnapshot) error {
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
 			Environment: dp.EnvironmentSlug, Config: snap.JSON}); err != nil {
@@ -160,7 +169,7 @@ const maxApplyError = 2048
 // Report records what the data plane serves: the console tells the
 // revision applied from the revision sent by it.
 func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck, error) {
-	dp, _, err := s.dataPlane(ctx)
+	dp, addr, err := s.dataPlane(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -169,9 +178,14 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
 	}
 	a := repository.Applied{Serving: int64(req.Serving), Refused: int64(req.Refused), Error: why}
-	if err := s.dps.Applied(ctx, dp.ID, a); err != nil {
+	taken, err := s.dps.Applied(ctx, dp.ID, addr, a)
+	if err != nil {
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
 		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
+	}
+	if !taken {
+		// From a connection whose stream ended: what it says is past.
+		s.logger.Debug("report of a previous stream ignored", zap.String("name", dp.Name), zap.String("addr", addr))
 	}
 	return &pb.ApplyAck{}, nil
 }

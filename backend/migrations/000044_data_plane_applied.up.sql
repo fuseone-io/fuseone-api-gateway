@@ -1,6 +1,9 @@
--- What each data plane reports it serves: the revision it applied (NULL
--- until it reports, as data planes from before the report do not), and the
--- last revision it refused, with why.
+-- What each data plane reports it serves, on its current stream: the
+-- revision it applied (NULL until it reports, as data planes from before
+-- the report never do), and the last revision it refused, with why. A new
+-- stream starts unconfirmed; reports are taken only from the connection
+-- of the current stream (stream_addr).
+ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS stream_addr TEXT NOT NULL DEFAULT '';
 ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS applied_revision BIGINT;
 ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;
 ALTER TABLE data_planes ADD COLUMN IF NOT EXISTS refused_revision BIGINT NOT NULL DEFAULT 0;

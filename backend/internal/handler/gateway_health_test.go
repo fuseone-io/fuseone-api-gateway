@@ -58,7 +58,7 @@ func TestGatewayHealth_ReadsFuseoneGw(t *testing.T) {
 		t.Fatalf("health: %+v", h)
 	}
 	g := h.Gw
-	if g == nil || g.TotalRequests != 100 || g.ServerErrors != 10 || g.ControlPlaneRevision != 12 ||
+	if g == nil || g.TotalRequests != 100 || g.ServerErrors != 10 || g.ControlPlaneRevision == nil || *g.ControlPlaneRevision != 12 ||
 		g.ReloadErrors != 1 || g.StreamConnections != 3 || g.LogStorePending != 40 {
 		t.Fatalf("gw: %+v", g)
 	}
@@ -156,5 +156,79 @@ func TestGatewayHealth_BoundedParallelism(t *testing.T) {
 	}
 	if most.Load() > maxHealthScrapes {
 		t.Fatalf("%d at once, at most %d", most.Load(), maxHealthScrapes)
+	}
+}
+
+// An answer without a gateway's metrics is not a gateway at rest: it is
+// unusable, and says so. Only usable sources count, and a mix is partial.
+func TestGatewayHealth_OnlyGatewayMetricsCount(t *testing.T) {
+	empty := metricsServer(t, "/metrics", "")
+	other := metricsServer(t, "/metrics", "# TYPE process_uptime_seconds gauge\nprocess_uptime_seconds 140\n")
+	gw := metricsServer(t, "/metrics", gwMetrics)
+	for _, u := range []string{empty.URL + "/metrics", other.URL + "/metrics"} {
+		h := gatewayHealth(context.Background(), http.DefaultClient, u)
+		if h.Available || h.Engine != "" || !strings.Contains(h.Message, "no gateway metrics") {
+			t.Errorf("%s: %+v", u, h)
+		}
+	}
+	h := gatewayHealth(context.Background(), http.DefaultClient, other.URL+"/metrics,"+gw.URL+"/metrics")
+	if !h.Available || !h.Partial || h.TotalRequests != 100 {
+		t.Fatalf("one usable of two: %+v", h)
+	}
+	if h.Sources[0].Available || h.Sources[0].Message == "" {
+		t.Errorf("unusable source: %+v", h.Sources[0])
+	}
+}
+
+// fuseone-gw at rest: its gauges are there, its counters not yet; that
+// is a real zero. One from before the control plane revision gauge does
+// not report it (nil), rather than 0.
+func TestGatewayHealth_AnIdleGwIsZeroNotUnknown(t *testing.T) {
+	idle := metricsServer(t, "/metrics", "# TYPE fuseone_gw_config_revision gauge\nfuseone_gw_config_revision 1\n")
+	h := gatewayHealth(context.Background(), http.DefaultClient, idle.URL+"/metrics")
+	if !h.Available || h.Engine != engineGw || h.Gw == nil || h.Gw.TotalRequests != 0 {
+		t.Fatalf("idle gw: %+v", h)
+	}
+	if h.Gw.ControlPlaneRevision != nil {
+		t.Errorf("control plane revision not reported, got %v", *h.Gw.ControlPlaneRevision)
+	}
+	full := gatewayHealth(context.Background(), http.DefaultClient, metricsServer(t, "/metrics", gwMetrics).URL+"/metrics")
+	if full.Gw.ControlPlaneRevision == nil || *full.Gw.ControlPlaneRevision != 12 {
+		t.Errorf("control plane revision: %+v", full.Gw)
+	}
+}
+
+// However many sources, the answer comes within one deadline: those not
+// read by then are reported as such, the others are used.
+func TestGatewayHealth_OneDeadlineForAll(t *testing.T) {
+	old := healthDeadline
+	healthDeadline = 300 * time.Millisecond
+	defer func() { healthDeadline = old }()
+	gw := metricsServer(t, "/metrics", gwMetrics)
+	release := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+	defer close(release)
+	urls := []string{gw.URL + "/metrics"}
+	for i := 0; i < 8; i++ {
+		urls = append(urls, slow.URL+"/metrics")
+	}
+	start := time.Now()
+	h := gatewayHealth(context.Background(), &http.Client{Timeout: 5 * time.Second}, strings.Join(urls, ","))
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("took %v", took)
+	}
+	if !h.Available || !h.Partial || h.Gw == nil || h.Gw.TotalRequests != 100 || len(h.Sources) != 9 {
+		t.Fatalf("health: %+v", h)
+	}
+	for _, s := range h.Sources[1:] {
+		if s.Available || s.Message == "" {
+			t.Errorf("slow source: %+v", s)
+		}
 	}
 }

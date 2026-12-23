@@ -30,7 +30,10 @@ type fakeDataPlanes struct {
 	mu      sync.Mutex
 	dps     map[string]*repository.DataPlane
 	seen    []repository.Contact
+	opened  []repository.Contact
 	applied []applied
+	// The connection of each data plane's current stream.
+	stream map[uuid.UUID]string
 }
 
 type applied struct {
@@ -38,11 +41,25 @@ type applied struct {
 	a  repository.Applied
 }
 
-func (f *fakeDataPlanes) Applied(_ context.Context, id uuid.UUID, a repository.Applied) error {
+func (f *fakeDataPlanes) Opened(_ context.Context, id uuid.UUID, c repository.Contact) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.applied = append(f.applied, applied{id, a})
+	f.opened = append(f.opened, c)
+	if f.stream == nil {
+		f.stream = map[uuid.UUID]string{}
+	}
+	f.stream[id] = c.Addr
 	return nil
+}
+
+func (f *fakeDataPlanes) Applied(_ context.Context, id uuid.UUID, addr string, a repository.Applied) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.stream[id] != addr {
+		return false, nil
+	}
+	f.applied = append(f.applied, applied{id, a})
+	return true, nil
 }
 
 func (f *fakeDataPlanes) BySerial(_ context.Context, serial string) (*repository.DataPlane, error) {
@@ -288,7 +305,11 @@ func TestALiveStreamIsRecordedAsSeen(t *testing.T) {
 // applied, or one it refused and why. It is recorded for that data plane.
 func TestADataPlaneReportsWhatItServes(t *testing.T) {
 	e := start(t)
+	e.src.set(e.envID, 4)
 	c, serial := e.dataPlane(t, "edge-1", true)
+	if _, err := watch(t, c).Recv(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := c.Report(ctx, &pb.ApplyReport{Serving: 4}); err != nil {
@@ -329,7 +350,11 @@ func TestUnknownDataPlanesCannotReport(t *testing.T) {
 // An error longer than the console shows is cut, not refused.
 func TestALongApplyErrorIsCut(t *testing.T) {
 	e := start(t)
+	e.src.set(e.envID, 1)
 	c, _ := e.dataPlane(t, "edge-1", true)
+	if _, err := watch(t, c).Recv(); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	long := strings.Repeat("x", 10_000)
@@ -340,5 +365,45 @@ func TestALongApplyErrorIsCut(t *testing.T) {
 	defer e.dps.mu.Unlock()
 	if got := len(e.dps.applied[0].a.Error); got > maxApplyError+len("…") {
 		t.Fatalf("error kept at %d bytes", got)
+	}
+}
+
+// A stream starts unconfirmed, and only its own connection's reports
+// count: another connection with the same certificate (a previous process,
+// late) is not taken.
+func TestReportsCountOnlyFromTheCurrentStream(t *testing.T) {
+	e := start(t)
+	e.src.set(e.envID, 4)
+	certPEM, keyPEM, serial, err := e.ca.IssueDataPlane("edge-1", "production", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.dps.mu.Lock()
+	e.dps.dps[serial] = &repository.DataPlane{ID: uuid.New(), EnvironmentID: e.envID,
+		EnvironmentSlug: "production", Name: "edge-1", CertSerial: serial}
+	e.dps.mu.Unlock()
+	pair, _ := tls.X509KeyPair(certPEM, keyPEM)
+	conf := func() *tls.Config {
+		return &tls.Config{Certificates: []tls.Certificate{pair}, RootCAs: e.caPool, ServerName: "127.0.0.1"}
+	}
+	old, current := e.client(t, conf()), e.client(t, conf())
+	if _, err := watch(t, current).Recv(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := old.Report(ctx, &pb.ApplyReport{Serving: 3, Refused: 4, Error: "late"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := current.Report(ctx, &pb.ApplyReport{Serving: 4}); err != nil {
+		t.Fatal(err)
+	}
+	e.dps.mu.Lock()
+	defer e.dps.mu.Unlock()
+	if len(e.dps.opened) != 1 {
+		t.Fatalf("streams opened: %v", e.dps.opened)
+	}
+	if len(e.dps.applied) != 1 || e.dps.applied[0].a != (repository.Applied{Serving: 4}) {
+		t.Fatalf("recorded %+v", e.dps.applied)
 	}
 }

@@ -17,8 +17,9 @@ interface GatewayHealthState {
   fetchHealth: (environmentId: string) => Promise<void>
 }
 
-// The latest read of each environment: an older answer arriving later is dropped.
-const reads = new Map<string, number>()
+// The read under way of each environment: a second asks join it, so a
+// read slower than the refresh is never thrown away by the next.
+const reads = new Map<string, Promise<void>>()
 
 export const useGatewayHealthStore = create<GatewayHealthState>((set) => {
   const update = (id: string, patch: Partial<EnvironmentHealth>) =>
@@ -28,22 +29,28 @@ export const useGatewayHealthStore = create<GatewayHealthState>((set) => {
         [id]: { ...(s.byEnvironment[id] ?? { loading: false, data: null }), ...patch },
       },
     }))
+  const read = async (id: string) => {
+    update(id, { loading: true })
+    try {
+      const data = await api.getEnvironmentHealth(id)
+      update(id, { loading: false, data })
+    } catch (err) {
+      if (isEnvironmentChange(err)) update(id, { loading: false })
+      else update(id, { loading: false, data: { available: false, message: err instanceof Error ? err.message : String(err) } })
+    } finally {
+      reads.delete(id)
+    }
+  }
   return {
     byEnvironment: {},
 
-    fetchHealth: async (id) => {
-      const read = (reads.get(id) ?? 0) + 1
-      reads.set(id, read)
-      const current = () => reads.get(id) === read
-      update(id, { loading: true })
-      try {
-        const data = await api.getEnvironmentHealth(id)
-        if (current()) update(id, { loading: false, data })
-      } catch (err) {
-        if (!current()) return
-        if (isEnvironmentChange(err)) update(id, { loading: false })
-        else update(id, { loading: false, data: { available: false, message: err instanceof Error ? err.message : String(err) } })
+    fetchHealth: (id) => {
+      let r = reads.get(id)
+      if (!r) {
+        r = read(id)
+        reads.set(id, r)
       }
+      return r
     },
   }
 })

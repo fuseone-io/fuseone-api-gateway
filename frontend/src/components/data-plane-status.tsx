@@ -3,7 +3,7 @@
 
 "use client"
 
-import { useTranslations } from "next-intl"
+import { useLocale, useTranslations } from "next-intl"
 import { TriangleAlert } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import type { DataPlaneState, DataPlaneStatus, DataPlaneTraffic } from "@/lib/data-planes"
@@ -20,6 +20,7 @@ const STATE_STYLE: Record<DataPlaneState, string> = {
 const TRAFFIC_STYLE: Record<DataPlaneTraffic, string> = {
   serving: "bg-emerald-600/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-600/15",
   none: "bg-destructive/15 text-destructive hover:bg-destructive/15",
+  stale: "bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/15",
   unknown: "bg-muted text-muted-foreground hover:bg-muted",
 }
 
@@ -50,6 +51,7 @@ export function DataPlaneTrafficBadge({ traffic }: { traffic: DataPlaneTraffic }
 /** The revision it serves against the environment's, and a revision it refused. */
 export function DataPlaneRevision({ dp, status, revision }: { dp: DataPlane; status: DataPlaneStatus; revision: number }) {
   const t = useTranslations("dataPlanes")
+  const locale = useLocale()
   if (status.applied === null) {
     return (
       <span className="text-muted-foreground" title={t("notReportedHint")}>
@@ -64,6 +66,11 @@ export function DataPlaneRevision({ dp, status, revision }: { dp: DataPlane; sta
         {status.applied}
         {behind && ` · ${t("behind", { n: revision - status.applied })}`}
       </span>
+      {dp.applied_at && (
+        <div className="text-xs text-muted-foreground">
+          {t("confirmed", { when: relativeTime(dp.applied_at, locale, "") })}
+        </div>
+      )}
       {status.refused && (
         <div
           className="flex items-center gap-1 text-xs text-destructive"

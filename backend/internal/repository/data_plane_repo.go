@@ -29,9 +29,9 @@ type DataPlane struct {
 	Hostname        string     `json:"hostname"`
 	// The ports it may open for stream routes (its --stream-ports).
 	StreamPorts string `json:"stream_ports"`
-	// The revision it reports it serves: nil until it reports (a data
-	// plane from before the report never does). LastRevision is only what
-	// was sent.
+	// The revision it reports it serves on its current stream: nil until
+	// it reports (a data plane from before the report never does).
+	// LastRevision is only what was sent.
 	AppliedRevision *int64     `json:"applied_revision"`
 	AppliedAt       *time.Time `json:"applied_at"`
 	// The last revision it refused (0: none since it last served one), and why.
@@ -137,11 +137,27 @@ func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, c Contact)
 	return err
 }
 
-// Applied records what a data plane reports it serves.
-func (r *DataPlaneRepository) Applied(ctx context.Context, id uuid.UUID, a Applied) error {
-	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET applied_revision = $2, applied_at = NOW(),
-		refused_revision = $3, apply_error = $4 WHERE id = $1`, id, a.Serving, a.Refused, a.Error)
+// Opened records the start of a stream: a contact, from which the data
+// plane's reports are taken (its address), with nothing confirmed yet.
+func (r *DataPlaneRepository) Opened(ctx context.Context, id uuid.UUID, c Contact) error {
+	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
+		last_addr = $3, version = $4, hostname = $5, stream_ports = $6, stream_addr = $3,
+		applied_revision = NULL, applied_at = NULL, refused_revision = 0, apply_error = ''
+		WHERE id = $1`,
+		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts)
 	return err
+}
+
+// Applied records what a data plane reports it serves, if the report came
+// from the connection of its current stream (addr); returns whether it did.
+func (r *DataPlaneRepository) Applied(ctx context.Context, id uuid.UUID, addr string, a Applied) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE data_planes SET applied_revision = $3, applied_at = NOW(),
+		refused_revision = $4, apply_error = $5 WHERE id = $1 AND stream_addr = $2`,
+		id, addr, a.Serving, a.Refused, a.Error)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // List lists an environment's data planes, newest first.

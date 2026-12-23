@@ -52,20 +52,6 @@ describe("useGatewayHealthStore", () => {
     expect(by.a.loading).toBe(false)
   })
 
-  it("does not let an older answer replace a newer one", async () => {
-    const first = deferred<GatewayHealth>()
-    const second = deferred<GatewayHealth>()
-    vi.mocked(api.getEnvironmentHealth).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
-    const { fetchHealth } = useGatewayHealthStore.getState()
-    const a = fetchHealth("a")
-    const b = fetchHealth("a")
-    second.resolve(gw(2))
-    await b
-    first.resolve(gw(1))
-    await a
-    expect(useGatewayHealthStore.getState().byEnvironment.a.data?.total_requests).toBe(2)
-  })
-
   it("says why when the health cannot be read", async () => {
     vi.mocked(api.getEnvironmentHealth).mockRejectedValue(new Error("boom"))
     await useGatewayHealthStore.getState().fetchHealth("a")
@@ -82,5 +68,24 @@ describe("useGatewayHealthStore", () => {
     const s = useGatewayHealthStore.getState().byEnvironment.a
     expect(s.loading).toBe(false)
     expect(s.data?.total_requests).toBe(5)
+  })
+})
+
+describe("useGatewayHealthStore: one read at a time", () => {
+  beforeEach(() => {
+    useGatewayHealthStore.setState({ byEnvironment: {} })
+    vi.mocked(api.getEnvironmentHealth).mockReset()
+  })
+
+  it("joins a read under way instead of starting another", async () => {
+    const pending = deferred<GatewayHealth>()
+    vi.mocked(api.getEnvironmentHealth).mockReturnValue(pending.promise)
+    const { fetchHealth } = useGatewayHealthStore.getState()
+    const a = fetchHealth("a")
+    const b = fetchHealth("a")
+    pending.resolve(gw(9))
+    await Promise.all([a, b])
+    expect(api.getEnvironmentHealth).toHaveBeenCalledTimes(1)
+    expect(useGatewayHealthStore.getState().byEnvironment.a.data?.total_requests).toBe(9)
   })
 })

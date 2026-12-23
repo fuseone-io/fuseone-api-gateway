@@ -15,9 +15,11 @@ export type DataPlaneState = "online" | "offline" | "never" | "revoked" | "expir
  * that does not report. */
 export type DataPlaneSync = "in-sync" | "behind" | "unknown"
 
-/** Whether it can serve traffic: a configuration served ("serving"), none
- * yet ("none"), or not reported ("unknown"). */
-export type DataPlaneTraffic = "serving" | "none" | "unknown"
+/** Whether it serves traffic, as far as is known now: connected with a
+ * configuration ("serving") or without one ("none"); out of contact, so
+ * what it last confirmed is past ("stale"); or it does not report
+ * ("unknown"). */
+export type DataPlaneTraffic = "serving" | "none" | "stale" | "unknown"
 
 export interface DataPlaneStatus {
   state: DataPlaneState
@@ -40,7 +42,8 @@ export function dataPlaneStatus(dp: DataPlane, revision: number, now: number = D
   else state = now - new Date(dp.last_seen_at).getTime() <= ONLINE_WITHIN_MS ? "online" : "offline"
   const applied = dp.applied_revision ?? null
   const sync: DataPlaneSync = applied === null ? "unknown" : applied >= revision ? "in-sync" : "behind"
-  const traffic: DataPlaneTraffic = applied === null ? "unknown" : applied > 0 ? "serving" : "none"
+  const traffic: DataPlaneTraffic =
+    applied === null ? "unknown" : state !== "online" ? "stale" : applied > 0 ? "serving" : "none"
   return {
     state,
     inSync: sync === "in-sync",

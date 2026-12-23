@@ -95,6 +95,13 @@ describe("dataPlaneStatus", () => {
     expect(s).toMatchObject({ inSync: false, sync: "unknown", applied: null, traffic: "unknown" })
   })
 
+  // Serving is only known while connected: what a disconnected data plane
+  // last confirmed is past.
+  it("claims no traffic for a data plane out of contact", () => {
+    const s = dataPlaneStatus(dp({ last_seen_at: ago(ONLINE_WITHIN_MS + 1) }), 42, now)
+    expect(s).toMatchObject({ state: "offline", traffic: "stale", applied: 42 })
+  })
+
   it("tells a data plane that serves no configuration yet", () => {
     expect(dataPlaneStatus(dp({ applied_revision: 0 }), 42, now).traffic).toBe("none")
   })

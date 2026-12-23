@@ -354,11 +354,10 @@ async fn watch(
         hostname: hostname(),
         stream_ports: crate::stream::allowed().to_string(),
     };
-    let mut reporter = Reporter {
-        client: client.clone(),
-        told: None,
-        unsupported: false,
-    };
+    // Reports go on their own task: a slow control plane never holds the
+    // next snapshot back. Ended with this stream.
+    let (reports, latest) = tokio::sync::watch::channel(None);
+    let _reporter = AbortOnDrop(tokio::spawn(report_loop(client.clone(), latest)));
     let mut stream = tokio::select! {
         r = client.watch(request) => match r {
             Ok(r) => r.into_inner(),
@@ -384,7 +383,7 @@ async fn watch(
                             f.refused = Some((snap.revision, e));
                         }
                     }
-                    reporter.tell(f.report()).await;
+                    reports.send_replace(Some(f.report()));
                 }
                 Ok(None) => return (got, "the control plane ended the stream".into()),
                 Err(e) => return (got, describe(&e)),
@@ -395,7 +394,12 @@ async fn watch(
                     metrics().config_reloads.with_label_values(&["error"]).inc();
                 }
                 if got {
-                    reporter.tell(f.report()).await;
+                    reports.send_if_modified(|r| {
+                        let now = Some(f.report());
+                        let changed = *r != now;
+                        *r = now;
+                        changed
+                    });
                 }
             }
             _ = &mut until_deadline, if startup.is_some() => return (got, TIMED_OUT.into()),
@@ -403,34 +407,58 @@ async fn watch(
     }
 }
 
-/// Tells the control plane what is served, once per change, on one stream.
-struct Reporter {
-    client: ConfigDiscoveryClient<Channel>,
-    told: Option<Report>,
-    /// The control plane predates reports.
-    unsupported: bool,
+/// Aborts a task when dropped: the reports of a stream end with it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
-/// How long a report may take: the stream waits meanwhile.
+/// How long a report may take.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
-impl Reporter {
-    async fn tell(&mut self, now: Report) {
-        if self.unsupported || self.told.as_ref() == Some(&now) {
-            return;
-        }
+/// Tells the control plane what is served, one report at a time, always the
+/// latest state: states that changed meanwhile are skipped. A failed report
+/// is tried again, later each time; a control plane that predates reports
+/// (UNIMPLEMENTED) is told nothing more.
+async fn report_loop(
+    mut client: ConfigDiscoveryClient<Channel>,
+    mut latest: tokio::sync::watch::Receiver<Option<Report>>,
+) {
+    let mut told: Option<Report> = None;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let now = latest.borrow_and_update().clone();
+        let Some(now) = now.filter(|n| told.as_ref() != Some(n)) else {
+            if latest.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
         let (refused, error) = now.refused.clone().unwrap_or_default();
         let req = pb::ApplyReport {
             serving: now.serving,
             refused,
             error,
         };
-        match tokio::time::timeout(REPORT_TIMEOUT, self.client.report(req)).await {
-            Ok(Ok(_)) => self.told = Some(now),
-            Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => self.unsupported = true,
-            // Told again on the next tick.
-            Ok(Err(e)) => warn!("telling the control plane what is served: {}", describe(&e)),
-            Err(_) => warn!("telling the control plane what is served: timed out"),
+        match tokio::time::timeout(REPORT_TIMEOUT, client.report(req)).await {
+            Ok(Ok(_)) => {
+                told = Some(now);
+                backoff = Duration::from_secs(1);
+            }
+            Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => return,
+            failed => {
+                let why = match failed {
+                    Ok(Err(e)) => describe(&e),
+                    _ => "timed out".into(),
+                };
+                warn!("telling the control plane what is served: {why}; again in {backoff:?}");
+                // A newer state is tried at once, the same one after the wait.
+                let _ = tokio::time::timeout(backoff, latest.changed()).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
         }
     }
 }
@@ -783,6 +811,10 @@ mod tests {
         reports: mpsc::UnboundedSender<ApplyReport>,
         /// A control plane from before reports: Report is unimplemented.
         no_reports: bool,
+        /// A report of this revision is answered only once `release` is
+        /// notified: a slow control plane.
+        hold: Arc<Mutex<Option<u64>>>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     #[tonic::async_trait]
@@ -817,7 +849,12 @@ mod tests {
             if self.no_reports {
                 return Err(Status::unimplemented("Report"));
             }
+            let serving = req.get_ref().serving;
             let _ = self.reports.send(req.into_inner());
+            let held = *self.hold.lock().unwrap() == Some(serving);
+            if held {
+                self.release.notified().await;
+            }
             Ok(Response::new(ApplyAck {}))
         }
     }
@@ -828,6 +865,8 @@ mod tests {
         current: Arc<Mutex<Option<ConfigSnapshot>>>,
         calls: mpsc::UnboundedReceiver<Call>,
         reports: mpsc::UnboundedReceiver<ApplyReport>,
+        hold: Arc<Mutex<Option<u64>>>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     impl Server {
@@ -893,11 +932,15 @@ mod tests {
             let current = Arc::new(Mutex::new(first));
             let (calls_tx, calls) = mpsc::unbounded_channel();
             let (reports_tx, reports) = mpsc::unbounded_channel();
+            let hold = Arc::new(Mutex::new(None));
+            let release = Arc::new(tokio::sync::Notify::new());
             let fake = Fake {
                 current: current.clone(),
                 calls: calls_tx,
                 reports: reports_tx,
                 no_reports,
+                hold: hold.clone(),
+                release: release.clone(),
             };
             rt.spawn(
                 tonic::transport::Server::builder()
@@ -910,6 +953,8 @@ mod tests {
                 current,
                 calls,
                 reports,
+                hold,
+                release,
             }
         }
 
@@ -1019,6 +1064,42 @@ mod tests {
         cp.push(&call, routes(9, &["c"]));
         let r = cp.next_report();
         assert_eq!((r.serving, r.refused, r.error.as_str()), (9, 0, ""));
+    }
+
+    // A control plane slow to answer a report does not hold the next
+    // revision back: reports go on their own, the latest state first.
+    #[test]
+    fn a_slow_report_does_not_hold_the_next_revision() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, None);
+        *cp.hold.lock().unwrap() = Some(7);
+        *cp.current.lock().unwrap() = Some(routes(7, &["a"]));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(cp.next_report().serving, 7, "the report of 7 is held");
+        let before = Instant::now();
+        cp.push(&call, routes(8, &["b"]));
+        eventually(&store, &["b"]);
+        assert!(
+            before.elapsed() < Duration::from_secs(2),
+            "revision 8 waited {:?} for the report of 7",
+            before.elapsed()
+        );
+        let mut bad = routes(9, &["c"]);
+        bad.config = b"{not json".to_vec();
+        cp.push(&call, bad);
+        cp.push(&call, routes(10, &["d"]));
+        eventually(&store, &["d"]);
+        cp.release.notify_waiters();
+        // What it serves now is told last, whatever was skipped meanwhile.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = cp.next_report();
+            if (r.serving, r.refused) == (10, 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "last report {r:?}");
+        }
     }
 
     #[test]
