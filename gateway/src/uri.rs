@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Request path normalization, as nginx parses a "complex" URI (with
 //! `merge_slashes on`) and APISIX 3.21 then uses it:
 //!

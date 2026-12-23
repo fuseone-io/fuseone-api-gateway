@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Stream proxy (layer 4): TCP connections proxied to an upstream, chosen
 //! by stream routes (the APISIX `stream_routes` resource).
 //!

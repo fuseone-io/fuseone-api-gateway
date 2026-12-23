@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
-// Copyright FuseOne. The grammar is ported from graphql-lua 0.0.2
+// Copyright 2026 FuseOne. The grammar is ported from graphql-lua 0.0.2
 // (https://github.com/bjornbytes/graphql-lua), Copyright (c) 2015 Bjorn
 // Swenson, MIT; see THIRD-PARTY-NOTICES.txt. Changes: rewritten in Rust,
 // keeping only what graphql-proxy-cache reads.

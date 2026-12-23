@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Downstream TLS: certificates chosen per handshake from the SNI, with the
 //! same matching rules as APISIX, and the post-quantum hybrid key exchange
 //! X25519MLKEM768 preferred over classical groups.

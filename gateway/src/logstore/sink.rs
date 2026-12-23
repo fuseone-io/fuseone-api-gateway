@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! A data plane's side of the log store: a queue the proxy hands records to
 //! without waiting, and a thread of its own that gathers them into batches
 //! and sends them to the log store (`fuseone-gw logs serve --wal-dir`),

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, it, expect } from "vitest"
 import { PLUGIN_FORM_REGISTRY, credentialForm, addArrayItem, type PluginFieldDef } from "@/lib/plugin-forms"
 

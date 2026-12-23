@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! FuseOne's GraphQL plugins (wave 2), ported from `custom-plugins/`:
 //! lightweight scans of the `query` of a JSON GraphQL request body, run in
 //! the access phase. They behave as their Lua versions do, heuristics

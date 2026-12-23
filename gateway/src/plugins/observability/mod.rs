@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Loggers: what a request did, sent out in batches (APISIX's log-util and
 //! batch processor), and the variables of the log phase.
 

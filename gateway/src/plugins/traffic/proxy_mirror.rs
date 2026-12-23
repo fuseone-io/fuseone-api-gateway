@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `proxy-mirror`: copies a share of the requests to another host and
 //! ignores its answers (shadow traffic), as APISIX 3.21 does with nginx's
 //! `mirror`. The plugin picks the requests and the mirror URL; the proxy

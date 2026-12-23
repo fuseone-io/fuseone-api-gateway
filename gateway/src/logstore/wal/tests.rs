@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Adapted from fusescope-engine's fs-wal tests (Apache-2.0; see src/logstore/LICENSE-APACHE).
 
 #![allow(

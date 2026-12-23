@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 export function statusColor(status: number): string {
   if (status < 300) return "text-emerald-600"
   if (status < 400) return "text-blue-600"

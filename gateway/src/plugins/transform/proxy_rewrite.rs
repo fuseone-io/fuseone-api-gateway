@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `proxy-rewrite`: rewrites the URI, host, method and headers of the request
 //! sent upstream. Compatible with the APISIX plugin configuration (`uri`,
 //! `regex_uri`, `host`, `method`, `headers` with `set`/`add`/`remove`, or the

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `grpc-web`: browsers call gRPC services. A gRPC-Web request (a POST of
 //! `application/grpc-web[-text][+proto]`, its body base64 in the text
 //! forms) is sent upstream as gRPC; the answer's messages come back in the

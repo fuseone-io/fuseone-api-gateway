@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `graphql-introspection-guard`: refuses queries that mention `__schema`
 //! or `__type`, unless their operation name is allowed.
 

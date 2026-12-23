@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Health checks of upstream nodes, as APISIX's (lua-resty-healthcheck
 //! driven by `apisix/healthcheck_manager.lua`).
 //!

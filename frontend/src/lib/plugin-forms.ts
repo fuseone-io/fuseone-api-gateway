@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Plugin form definitions for typed configuration forms
 // Each plugin gets a declarative form definition that the PluginFormRenderer
 // uses to render proper typed fields instead of a raw JSON textarea.

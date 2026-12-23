@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Allow/deny plugins: `ip-restriction` (client address), `ua-restriction`
 //! (User-Agent regexes), `referer-restriction` (Referer host) and
 //! `uri-blocker` (request URI regexes).

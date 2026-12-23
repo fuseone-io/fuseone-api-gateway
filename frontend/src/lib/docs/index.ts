@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import type { DocCategory, DocArticle } from "./types"
 import { primeirosPassosCategory } from "./01-primeiros-passos"
 import { gerenciamentoApisCategory } from "./02-gerenciamento-apis"

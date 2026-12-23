@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Installs or updates the demo in place; safe to run again.
 #   ./install.sh <image tag>     (the tag ship.sh loaded, e.g. a git short sha)
 #

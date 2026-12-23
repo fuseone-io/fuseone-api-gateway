@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, it, expect, beforeEach, vi } from "vitest"
 import { useEffect, useState } from "react"
 import { act, render, screen } from "@testing-library/react"

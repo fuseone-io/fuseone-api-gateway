@@ -1,4 +1,4 @@
-.PHONY: licenses licenses-check dev stop backend frontend portal infra build clean test-plugins sync-plugins
+.PHONY: dev stop backend frontend portal infra build clean test-plugins sync-plugins
 
 # Start infrastructure (APISIX + etcd + PostgreSQL)
 infra:
@@ -76,11 +76,3 @@ clean:
 	rm -rf backend/tmp
 	rm -rf frontend/.next
 	rm -rf developer-portal/.next
-
-# LICENSE and NOTICE of each image (copies of the root's) and the gateway's crate licenses
-licenses:
-	scripts/licenses.sh
-	cd gateway && cargo about generate --locked about.hbs -o THIRD-PARTY-CRATES.txt
-
-licenses-check:
-	scripts/licenses.sh --check

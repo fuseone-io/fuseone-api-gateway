@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! APISIX's batch processor: log entries are gathered and sent together
 //! once `batch_max_size` of them are waiting, the logger has been idle for
 //! `inactive_timeout`, or the oldest has waited `buffer_duration`. Failed

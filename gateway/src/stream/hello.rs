@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Reading a TLS ClientHello before deciding what to do with a connection
 //! (nginx's `ssl_preread`): the server name it asks for, and the bytes read,
 //! replayed to whoever handles the connection next.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `redirect`: answers with a redirect: to a `uri` template (`$host`,
 //! `${request_uri}`...), to `regex_uri` applied to the path, or from HTTP to
 //! HTTPS.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `limit-conn`: concurrent requests per key (local policy), as
 //! resty.limit.conn. Up to `conn` run at once; the next `burst` wait
 //! `default_conn_delay` per `conn` already running; the rest are rejected.

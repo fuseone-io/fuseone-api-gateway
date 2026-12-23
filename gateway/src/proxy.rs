@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Pingora proxy: maps each request phase onto routing, the plugin chain
 //! and the selected upstream.
 

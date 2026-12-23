@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Upstream selection over the upstream nodes that are healthy (all of them
 //! when none is): weighted round robin, or consistent hashing on a key
 //! (`chash`, see [`chash`]); retries on other nodes.

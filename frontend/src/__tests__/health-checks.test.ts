@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { describe, expect, it } from "vitest"
 import { DEFAULT_ACTIVE_CHECK, DEFAULT_PASSIVE_CHECK, withActiveCheck, withPassiveCheck } from "@/lib/health-checks"
 

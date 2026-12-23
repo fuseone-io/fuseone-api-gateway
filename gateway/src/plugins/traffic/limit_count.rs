@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright FuseOne. The Redis scripts (COMMIT_SCRIPT, CHECK_INCR_SCRIPT) are
+// Copyright 2026 FuseOne. The Redis scripts (COMMIT_SCRIPT, CHECK_INCR_SCRIPT) are
 // taken from Apache APISIX 3.21 (apisix/plugins/limit-count/util.lua and
 // sliding-window/store/redis.lua), licensed to the Apache Software Foundation
 // (ASF) under one or more contributor license agreements, Apache License 2.0;

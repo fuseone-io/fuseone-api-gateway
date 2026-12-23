@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `fault-injection`: delays and/or aborts a share of requests, optionally
 //! only those matching `vars` expressions.
 

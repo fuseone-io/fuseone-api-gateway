@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! What the guard plugins share (ai-lakera-guard, ai-aws-content-moderation,
 //! ai-aliyun-content-moderation): APISIX's protocol helpers for moderation
 //! (the text of each role, refusals shaped as each protocol's answer, SSE

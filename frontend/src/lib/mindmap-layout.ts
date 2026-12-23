@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Auto-layout algorithm for mindmap entities
 // When positions exist: snaps to a clean grid preserving the user's relative arrangement
 // When no positions: relationship-aware grid from scratch

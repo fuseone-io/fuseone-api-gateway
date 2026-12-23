@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Run from a workstation at the repo root: builds the demo images, loads them
 # on the demo host over ssh and copies this kit to /opt/fuseone-api-gateway.
 # Nothing is built on the server and nothing goes through a registry.

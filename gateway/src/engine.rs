@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Compiles a configuration snapshot into what the request path uses: the
 //! router, each route's plugin chain and balancer, and the consumer index.
 

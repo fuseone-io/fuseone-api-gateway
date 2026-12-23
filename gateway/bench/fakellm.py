@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """A stand-in LLM provider for the AI gateway conformance cases.
 
 Speaks OpenAI chat completions (any path ending in /chat/completions, Azure's

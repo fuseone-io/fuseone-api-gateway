@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The log store's receiving end: batches of records the data planes send
 //! (`POST /v1/ingest`), kept per environment by a writer on a thread of its
 //! own. A batch is answered only once its records are synced to the

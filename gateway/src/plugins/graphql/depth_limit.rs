@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `graphql-depth-limit`: refuses queries whose braces nest deeper than
 //! `max_depth` (braces in double-quoted strings do not count).
 

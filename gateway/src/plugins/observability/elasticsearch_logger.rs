@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `elasticsearch-logger`: indexes log entries in Elasticsearch through the
 //! bulk API, as APISIX 3.21's elasticsearch-logger does. The index name may
 //! hold a date (`{%Y.%m.%d}`) and variables (`$host`).

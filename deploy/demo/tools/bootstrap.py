@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """One-shot setup of the demo, safe to run again (install.sh and update.sh do).
 
 1. The admin user: replaces the seeded password (changeme) with ADMIN_PASSWORD.

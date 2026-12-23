@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ai-request-rewrite`: an LLM rewrites the request body before it goes on
 //! (to mask personal data, translate, reshape...). The model gets the
 //! configured `prompt` as its system prompt and the body as the user's

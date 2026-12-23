@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 /** A fuseone-gw data plane registered with the control plane. */
 export interface DataPlane {
   id: string

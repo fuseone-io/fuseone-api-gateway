@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! A deadline for request headers, as nginx's `client_header_timeout`:
 //! a client has that long to send a request's headers, counted from the
 //! connection (first request) or from the first byte of the request

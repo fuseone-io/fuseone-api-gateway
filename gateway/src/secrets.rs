@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Secret references in the configuration, as APISIX 3.21 resolves them:
 //! `$env://NAME` (or `$ENV://NAME/field` for a field of a JSON value) and
 //! `$secret://<manager>/<id>/<key>`, the manager's settings being the

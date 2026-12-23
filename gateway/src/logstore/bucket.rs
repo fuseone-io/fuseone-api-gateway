@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Where the log files go: a bucket given by URL.
 
 use object_store::path::Path;

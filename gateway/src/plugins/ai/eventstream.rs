@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! AWS event stream framing, as Bedrock's ConverseStream sends it
 //! (APISIX's `ai-transport/aws-eventstream.lua`): binary frames of
 //! `total length, headers length, prelude CRC, headers, payload, CRC`,

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `key-auth`: authenticates a consumer by API key, from a header or a query
 //! parameter. Compatible with the APISIX 3.21 plugin.
 

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Command control-plane streams each environment's gateway configuration,
 // kept in Postgres, to its fuseone-gw data planes over mutually
 // authenticated gRPC, and manages the certificates those data planes use.

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `oidc-jwt`: FuseOne's own. Access tokens of an OpenID Connect provider
 //! as credentials, after Gravitee's JWT plan, with presets for Keycloak,
 //! Okta, Auth0 and Microsoft Entra ID (`provider`).

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ai-rag`, as APISIX 3.21's: before the model is called, the client's
 //! `ai_rag.embeddings` go to Azure OpenAI for a vector, the vector goes to
 //! Azure AI Search with `ai_rag.vector_search`, and what the search answers

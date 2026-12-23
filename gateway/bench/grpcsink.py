@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """A gRPC server that records what it gets, for proxy-mirror's gRPC copies.
 
 h2c on :9500 answers every call with an empty message and grpc-status 0 and

@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `graphql-allowlist`: lets through only queries whose MD5, after
 //! whitespace is collapsed, is listed (`hash_algorithm` is accepted but MD5
 //! is always used, as in the Lua plugin).

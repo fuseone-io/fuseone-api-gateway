@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `rocketmq-logger`: sends log entries in batches to a RocketMQ topic, as
 //! APISIX 3.21's rocketmq-logger does through lua-resty-rocketmq: RocketMQ's
 //! remoting protocol (JSON headers), the topic's route from a nameserver,

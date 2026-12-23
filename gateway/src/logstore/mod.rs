@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The log store: the gateway's own log engine, a service of its own
 //! (`fuseone-gw logs serve`). The data planes send it a record of each
 //! request and stream connection, in batches (`sink`), and keep nothing on

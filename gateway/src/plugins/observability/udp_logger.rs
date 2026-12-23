@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `udp-logger`: sends each log batch as one UDP datagram, as APISIX 3.21's
 //! udp-logger does.
 

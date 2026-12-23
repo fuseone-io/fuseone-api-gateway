@@ -4,7 +4,6 @@ Third-party code in fuseone-gw
 Parts of the gateway's source are ports of graphql-lua, lua-protobuf and
 lua-cjson; the binary also links the C library mimalloc and, statically,
 OpenSSL (https://www.openssl.org, Apache License 2.0, the text in LICENSE).
-The licenses of the Rust crates in the binary are in THIRD-PARTY-CRATES.txt.
 Code derived from Apache APISIX (Apache-2.0) is covered by LICENSE and NOTICE.
 
 ------------------------------------------------------------------------------

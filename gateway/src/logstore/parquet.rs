@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! The Parquet file of the log store: its schema (version 1) and encoding.
 //!
 //! Rows are sorted by time. Files are zstd-compressed, with statistics per

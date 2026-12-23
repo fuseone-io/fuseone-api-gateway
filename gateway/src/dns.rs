@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Upstream name resolution with a TTL cache.
 //!
 //! `HttpPeer::new` resolves names with blocking `getaddrinfo`, which would stall

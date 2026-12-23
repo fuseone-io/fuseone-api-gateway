@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! On-disk cache zone, as nginx's `proxy_cache_path` that APISIX's disk
 //! strategy uses: one file per key, named by the md5 of the key under
 //! `levels` directories (`1:2`: `<path>/c/ab/<md5>`), at most `disk_size`

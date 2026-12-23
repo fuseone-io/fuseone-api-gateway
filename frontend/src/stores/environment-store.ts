@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 import { create } from "zustand"
 import type { Environment } from "@/types/environment"
 import { api } from "@/lib/api-client"

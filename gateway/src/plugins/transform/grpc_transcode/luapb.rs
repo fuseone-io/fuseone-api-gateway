@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 AND MIT
-// Copyright FuseOne. Ported to Rust from Apache APISIX 3.21's grpc-transcode
+// Copyright 2026 FuseOne. Ported to Rust from Apache APISIX 3.21's grpc-transcode
 // (apisix/plugins/grpc-transcode/), licensed to the Apache Software Foundation
 // (ASF) under one or more contributor license agreements, Apache License 2.0
 // (see NOTICE), and from the behavior of lua-protobuf (Copyright (c) 2018

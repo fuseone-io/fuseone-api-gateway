@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Behaviour shared by the auth plugins, as in APISIX 3.21: the realm in
 //! `WWW-Authenticate`, and the fallback to an `anonymous_consumer`. The auth plugins live here too.
 

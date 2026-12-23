@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `sls-logger`: sends log entries to Alibaba Cloud Log Service as RFC 5424
 //! syslog messages over TLS, as APISIX 3.21's sls-logger does. The project,
 //! logstore and access key travel in each message's structured data.

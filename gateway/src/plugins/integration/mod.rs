@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! FuseOne's plugins that call other services while serving a request
 //! (wave 2), ported from `custom-plugins/`.
 

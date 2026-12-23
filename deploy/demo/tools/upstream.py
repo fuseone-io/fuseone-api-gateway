@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 """The API behind the demo's sample APIs (orders, customers, payments).
 
 Deterministic on purpose: APISIX and the fuseone-gw mirror each send their

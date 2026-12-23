@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! ai-rate-limiting's `cost_expr`: a Lua expression over the provider's
 //! usage fields, evaluated as APISIX does in a sandbox with `math`, `abs`,
 //! `ceil`, `floor`, `max` and `min` (names it does not know are 0).

@@ -21,6 +21,5 @@ RUN cargo build --release --locked && cp target/release/fuseone-gw /fuseone-gw
 # an ephemeral container (kubectl debug).
 FROM gcr.io/distroless/cc-debian13:nonroot
 COPY --from=build /fuseone-gw /usr/local/bin/fuseone-gw
-COPY LICENSE NOTICE THIRD-PARTY-NOTICES.txt THIRD-PARTY-CRATES.txt /licenses/
 EXPOSE 9080 9443 9091
 ENTRYPOINT ["/usr/local/bin/fuseone-gw"]

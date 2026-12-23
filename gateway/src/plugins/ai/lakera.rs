@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ai-lakera-guard`: Lakera Guard scans prompts (and, if asked, answers)
 //! for prompt injection, jailbreaks, personal data and the like, with the
 //! detectors of a Lakera project. A flagged message is refused with an

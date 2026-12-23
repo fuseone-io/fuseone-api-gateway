@@ -1,4 +1,7 @@
 #!/bin/sh
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Regenerates the Go code of the control plane contract from
 # gateway/proto (fuseone-gw compiles the same file in gateway/build.rs, and
 # its image builds from gateway/ alone, so the contract lives there).

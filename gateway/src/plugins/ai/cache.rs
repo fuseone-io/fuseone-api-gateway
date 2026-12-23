@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ai-cache`, as APISIX 3.21's: answers a request that was answered
 //! before from Redis, without calling the model.
 //!

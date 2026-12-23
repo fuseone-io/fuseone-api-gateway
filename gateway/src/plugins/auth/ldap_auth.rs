@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `ldap-auth`: HTTP Basic credentials checked with an LDAP simple bind, as
 //! APISIX 3.21's ldap-auth does.
 //!

@@ -1,4 +1,7 @@
 #!/bin/bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # =============================================================================
 # Install Altinity ClickHouse Operator
 # This script installs the operator cluster-wide (run once per cluster)

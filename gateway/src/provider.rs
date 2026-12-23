@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Configuration sources. Each source produces a full snapshot; the watcher
 //! compiles a new revision only when the snapshot changed and swaps it in
 //! atomically, so requests in flight keep the revision they started with.

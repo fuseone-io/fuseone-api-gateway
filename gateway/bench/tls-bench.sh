@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # TLS load test: new connection per request (handshake-bound) and keep-alive,
 # APISIX vs fuseone-gw (post-quantum X25519MLKEM768 on both), plus fuseone-gw
 # limited to classical X25519 to show what ML-KEM costs.

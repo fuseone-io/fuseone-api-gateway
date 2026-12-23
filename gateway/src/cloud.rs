@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! Signing and tokens for cloud APIs, shared by the secret managers and the
 //! AI providers: AWS Signature Version 4 and Google service account tokens.
 

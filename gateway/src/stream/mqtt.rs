@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `mqtt-proxy`, as APISIX's stream plugin: reads the client's first MQTT
 //! packet (CONNECT) before proxying, closes the connection when it is not
 //! one or speaks another protocol name or level than the route's, and

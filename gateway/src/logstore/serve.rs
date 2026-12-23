@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `fuseone-gw logs`: the log store's own process, apart from the data
 //! planes. `serve` answers queries over HTTP (and compacts, unless told
 //! not to); `compact` only compacts. Both read the bucket and keep nothing

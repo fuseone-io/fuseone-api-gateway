@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 //! `api-breaker`: stops proxying to a host and URI whose upstream keeps
 //! failing, for a time that doubles with each run of failures.
 //!
