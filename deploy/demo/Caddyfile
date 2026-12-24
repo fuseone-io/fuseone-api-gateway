@@ -74,19 +74,19 @@ https://gateway-developers.fuseone.io:2087 {
 	}
 }
 
-# Demo traffic through APISIX, which mirrors it to fuseone-gw.
+# Demo traffic, served by fuseone-gw.
 https://gateway-demo.fuseone.io:2087 {
 	tls /certs/origin.pem /certs/origin.key
 	request_body {
 		max_size 1MB
 	}
-	reverse_proxy apisix:9080 {
+	reverse_proxy fuseone-gw:9080 {
 		header_up X-Forwarded-For {client_ip}
 		header_up X-Forwarded-Proto https
 	}
 }
 
-# The same routes served directly by fuseone-gw (experimental).
+# The same, under the name it had while APISIX served the demo.
 https://gateway-next.fuseone.io:2087 {
 	tls /certs/origin.pem /certs/origin.key
 	request_body {

@@ -1,28 +1,28 @@
-# Demo: APISIX and fuseone-gw side by side
+# Demo: fuseone-gw
 
-The public demo of FuseOne API Gateway, and the field test of fuseone-gw.
-APISIX serves the demo traffic and mirrors every request to fuseone-gw. Both
-log each request to `logsink`, which pairs the two logs by `X-Correlation-Id` and
-counts the requests where the two gateways answered differently.
+The public demo of FuseOne API Gateway. fuseone-gw serves the traffic,
+follows the control plane, runs the WAF (OWASP Core Rule Set) on the
+profiles the console binds, and sends a record of each request to its log
+store, which the console reads (Logs, and the WAF page's Events).
 
 ```
 Cloudflare ──► :2087 Caddy ─┬─ gateway-console.fuseone.io    ► frontend, backend /api   (Cloudflare Access)
  (only CF IPs)              ├─ gateway-developers.fuseone.io ► developer-portal, backend portal API
-                            ├─ gateway-demo.fuseone.io       ► APISIX ──mirror──► fuseone-gw
-                            └─ gateway-next.fuseone.io       ► fuseone-gw
-                                   APISIX, fuseone-gw ──http-logger──► logsink
+                            └─ gateway-demo.fuseone.io       ► fuseone-gw   (gateway-next.fuseone.io too)
+     backend ──writes──► APISIX Admin API + Postgres ──► control-plane ──mTLS──► fuseone-gw ──records──► logstore
 ```
 
 | Service | Role |
 |---|---|
-| `apisix`, `etcd` | The current gateway and its config store. |
-| `fuseone-gw` | The Rust gateway, reading APISIX's config, with `proxy-mirror` dropped (`FUSEONE_GW_SKIP_PLUGINS`). |
+| `fuseone-gw` | The gateway. Configuration from `control-plane`; WAF rules in `waf/`. |
+| `control-plane` | Streams the configuration in Postgres to the data plane (gRPC, mTLS). |
+| `logstore` | `fuseone-gw logs serve`: write-ahead log and Parquet files in `logs/` (a local directory in place of a bucket). |
+| `apisix`, `etcd` | No traffic. The console's write path: the backend still writes routes and services through APISIX's Admin API, and through to Postgres, until the product drops it. |
 | `backend`, `postgres`, `frontend`, `developer-portal` | Console, portal and their API. |
 | `caddy` | TLS (Cloudflare Origin CA) and the only published port, 2087. |
 | `upstream` | Deterministic sample API (orders, customers, payments). |
-| `logsink` | Pairs the gateways' logs; `/summary`, `/mismatches`. |
-| `loadgen` | Steady traffic, `LOADGEN_RPS` requests a second (default 5). |
-| `bootstrap` | One-shot: admin password, environment, sample APIs, comparison rule. |
+| `loadgen` | Steady traffic, `LOADGEN_RPS` requests a second (default 5), some of it attack-shaped. |
+| `bootstrap` | One-shot: admin password, environment, sample APIs, log engine, WAF profile `demo`. |
 
 ## Isolation
 
@@ -65,24 +65,22 @@ the stack and runs `bootstrap`. Credentials end up in `credentials.txt` (mode 60
 Cloudflare side: proxied DNS records for the four hosts, an Origin Rule sending
 them to port 2087, and an Access application on `gateway-console.fuseone.io`.
 
-## Comparing the gateways
+## WAF
+
+`waf/rules.conf` is the rule set: Coraza's recommended configuration
+(`waf/coraza.conf-recommended`), then the Core Rule Set release pinned in
+`waf/crs.pin`, which `install.sh` fetches on the host and checks against its
+SHA-256 (`waf/fetch-crs.sh`, into `waf/crs/`). The bootstrap makes one
+profile, `demo`, in detect mode over the sample APIs' services, once: change
+its mode, paranoia level or bindings in the console (WAF), and the gateway
+follows. Its events are on the WAF page, and in the
+`fuseone_gw_waf_requests_total{profile,verdict}` metric.
 
 ```sh
 cd /opt/fuseone-api-gateway
-docker compose exec logsink wget -qO- 127.0.0.1:8080/summary
-docker compose exec logsink wget -qO- 127.0.0.1:8080/mismatches
+docker compose exec control-plane /control-plane dp list --env default
+docker compose logs --tail 50 fuseone-gw logstore
 ```
 
-`agree`/`disagree` count requests both gateways answered, compared by status
-code and the route that served them (`compared`); `paired_share` is the share
-of logged requests that were paired. The URI sent upstream, route parameters
-and bodies are not compared here: the conformance suite in `gateway/bench`
-checks them case by case.
-`apisix_only` is a request the mirror did not deliver (or fuseone-gw did not
-log) within 120 s; `fuseone_gw_only` includes traffic sent straight to
-`gateway-next`. Every disagreement is also appended to `mismatches.jsonl` in
-the `logsink_data` volume.
-
 The sample APIs run threat-protection, limit-count, limit-req, cors and
-data-masking. Rate limits are counted by each gateway on its own, so a pair
-can legitimately disagree at the edge of a limit.
+data-masking, besides the WAF.

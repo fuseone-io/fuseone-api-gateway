@@ -6,3 +6,5 @@ __pycache__/
 pki/
 dp/
 cache/
+waf/crs/
+logs/

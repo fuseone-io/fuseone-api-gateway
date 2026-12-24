@@ -33,6 +33,9 @@ elif [ -n "$tag" ]; then
 fi
 # added after the first installs: certificate keys sealed for the control plane
 grep -q '^GATEWAY_CONFIG_KEY=' .env || echo "GATEWAY_CONFIG_KEY=$(secret 32)" >>.env
+# added with the log store: the console's and the data plane's tokens
+grep -q '^LOGSTORE_QUERY_TOKEN=' .env || echo "LOGSTORE_QUERY_TOKEN=$(secret 24)" >>.env
+grep -q '^LOGSTORE_INGEST_TOKEN=' .env || echo "LOGSTORE_INGEST_TOKEN=$(secret 24)" >>.env
 chmod 600 .env
 
 # The Cloudflare Origin CA certificate (*.fuseone.io) the other demos use.
@@ -45,6 +48,9 @@ if [ ! -f certs/origin.pem ]; then
 fi
 
 ./firewall/apply.sh
+
+# The WAF's Core Rule Set, from the host (the containers have no internet).
+./waf/fetch-crs.sh
 
 # Control plane PKI. The CA key never leaves this directory (root, 0600) and
 # is mounted in no long-running container. Containers run as uid 65532.
@@ -60,6 +66,8 @@ chown 65532 pki/server.key
 # bind-mount sources as root.
 install -d -m 700 dp
 install -d -m 700 -o 65532 cache
+# The log store's write-ahead log and files.
+install -d -m 700 -o 65532 logs
 
 # Everything but the data plane first: it needs its certificate, which needs
 # the database migrated (by the backend). (caddy still pulls fuseone-gw in;
@@ -89,9 +97,7 @@ cat >credentials.txt <<CRED
 Console    https://gateway-console.fuseone.io   (Cloudflare Access, then)
            user: admin   password: $ADMIN_PASSWORD
 Portal     https://gateway-developers.fuseone.io
-APISIX     https://gateway-demo.fuseone.io
-fuseone-gw https://gateway-next.fuseone.io
-Comparison docker compose exec logsink wget -qO- 127.0.0.1:8080/summary
+Gateway    https://gateway-demo.fuseone.io   (fuseone-gw; gateway-next.fuseone.io too)
 Data planes docker compose exec control-plane /control-plane dp list --env default
 CRED
 echo "done: see credentials.txt"

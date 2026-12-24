@@ -1,7 +1,7 @@
 # Copyright 2026 FuseOne
 # SPDX-License-Identifier: Apache-2.0
 
-"""Steady demo traffic through APISIX (and, by the mirror, fuseone-gw).
+"""Steady demo traffic through fuseone-gw.
 
 A storefront-like mix over the sample APIs, a few attack-shaped requests for
 threat-protection, and a burst every few minutes to trip the rate limits.
@@ -13,7 +13,7 @@ import time
 import urllib.error
 import urllib.request
 
-TARGET = os.environ.get("TARGET", "http://apisix:9080")
+TARGET = os.environ.get("TARGET", "http://fuseone-gw:9080")
 RPS = float(os.environ.get("RPS", "5"))
 
 
