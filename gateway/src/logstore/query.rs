@@ -67,6 +67,9 @@ pub struct Query {
     pub waf_profile: Option<String>,
     /// A rule the WAF matched.
     pub waf_rule: Option<i32>,
+    /// An http-callout outcome some call of the request had, or `events`:
+    /// `rejected`, `failed` or `failed_ignored`.
+    pub callout: Option<String>,
     pub limit: usize,
     /// Records strictly before this place (time, id, digest): the previous
     /// page's end.
@@ -126,6 +129,10 @@ impl Query {
                     .as_deref()
                     .is_some_and(|rules| rules.contains(&format!("\"id\":{id},")))
             })
+            && self
+                .callout
+                .as_deref()
+                .is_none_or(|c| callout_matches(c, r.callouts.as_deref()))
     }
 
     /// Whether only requests the WAF inspected match.
@@ -299,6 +306,25 @@ impl<'q> Filter<'q> {
                 r.text(Text::WafRules, i)
                     .is_some_and(|rules| rules.contains(needle))
             })
+            && q.callout
+                .as_deref()
+                .is_none_or(|c| callout_matches(c, r.text(Text::Callouts, i)))
+    }
+}
+
+/// Whether a request whose http-callout events are `events` (JSON) had a
+/// call of outcome `want`, or of any of `rejected`, `failed` and
+/// `failed_ignored` for `events`.
+fn callout_matches(want: &str, events: Option<&str>) -> bool {
+    let Some(events) = events else {
+        return false;
+    };
+    let had = |o: &str| events.contains(&format!("\"event\":\"{o}\""));
+    match want {
+        "events" => ["rejected", "failed", "failed_ignored"]
+            .into_iter()
+            .any(had),
+        o => had(o),
     }
 }
 
@@ -490,6 +516,7 @@ async fn groups(
     let index = |name: &str| columns.iter().position(|c| c.name() == name);
     let (time, status) = (index("timestamp"), index("status"));
     let verdict = index("waf_verdict").filter(|_| q.waf.is_some());
+    let callouts = index("callouts");
     // a column all null in a row group: no verdict there (or no matches)
     let waf_column = if q.needs_waf_rules() {
         index("waf_rules")
@@ -538,6 +565,18 @@ async fn groups(
                     continue;
                 }
             }
+        }
+        // a row group without callout events holds none of an outcome
+        let no_callouts = q.callout.is_some()
+            && callouts.is_none_or(|c| {
+                let col = rg.column(c);
+                col.statistics()
+                    .and_then(|s| s.null_count_opt())
+                    .is_some_and(|n| n == rg.num_rows() as u64)
+            });
+        if no_callouts {
+            scanned.row_groups_skipped += 1;
+            continue;
         }
         if let Some(c) = waf_column {
             let col = rg.column(c);
@@ -989,6 +1028,35 @@ pub(crate) mod tests {
         let mut q = query();
         q.waf_rule = Some(94110);
         assert_eq!(ids(q).await, Vec::<u32>::new(), "a whole id");
+    }
+
+    #[test]
+    fn callout_events_are_looked_up_by_outcome() {
+        let with = |events: &str| Record {
+            time_ns: 10,
+            callouts: Some(events.to_string()),
+            ..Default::default()
+        };
+        let q = |c: &str| Query {
+            from_ns: 0,
+            to_ns: 100,
+            callout: Some(c.to_string()),
+            ..Default::default()
+        };
+        let ok = with(r#"[{"event":"ok","url":"http://a"}]"#);
+        let denied =
+            with(r#"[{"event":"ok","url":"http://a"},{"event":"rejected","url":"http://b"}]"#);
+        let swallowed = with(r#"[{"event":"failed_ignored","url":"http://a"}]"#);
+        let none = Record {
+            time_ns: 10,
+            ..Default::default()
+        };
+        assert!(q("ok").matches(&ok) && q("ok").matches(&denied));
+        assert!(!q("rejected").matches(&ok) && q("rejected").matches(&denied));
+        assert!(q("failed_ignored").matches(&swallowed) && !q("failed").matches(&swallowed));
+        assert!(!q("events").matches(&ok) && q("events").matches(&denied));
+        assert!(q("events").matches(&swallowed) && !q("events").matches(&none));
+        assert!(!q("ok").matches(&none));
     }
 
     #[tokio::test]

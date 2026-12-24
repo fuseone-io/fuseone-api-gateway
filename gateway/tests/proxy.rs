@@ -3552,6 +3552,64 @@ fn the_log_store_keeps_requests_in_parquet_files() {
     );
 }
 
+#[test]
+fn callout_events_reach_the_log_store_and_the_metrics() {
+    let upstream = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    // the echo answers with the path it was called on: ids holding "deny"
+    // are refused
+    let co = json!({"uri": format!("http://localhost:{upstream}/risk/$arg_id?key=s3cret"),
+        "exit_on_error": true, "error_status": 403, "error_message": "denied",
+        "error_condition": [["$.path", "~~", "deny"]],
+        "variables": [{"name": "looked", "source": "$.path"}]});
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(&store.url, &[]);
+    let gw = start_gateway_with(
+        json!({"routes": [{"id": "pay", "uri": "/pay", "upstream": up, "plugins": {
+            "http-callout": co,
+            "response-rewrite": {"headers": {"set": {"X-Looked": "$ctx_looked"}}}}}]}),
+        &strs(&flags),
+    );
+    let c = client();
+    let r = c.get(format!("{}/pay?id=ok-1", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-looked"], "/risk/ok-1?key=s3cret");
+    let r = c.get(format!("{}/pay?id=deny-2", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 403);
+    eventually("the requests uploaded", || {
+        log_store_records(&store.bucket).len() == 2
+    });
+    let recs = log_store_records(&store.bucket);
+    let events = |i: usize| -> Value {
+        serde_json::from_str(recs[i].callouts.as_deref().expect("callout events")).unwrap()
+    };
+    let ok = &events(0)[0];
+    assert_eq!(ok["event"], "ok");
+    assert_eq!(ok["status"], 200);
+    // the configured URL, its query left out
+    assert_eq!(
+        ok["url"],
+        format!("http://localhost:{upstream}/risk/$arg_id?<omitted>")
+    );
+    let denied = &events(1)[0];
+    assert_eq!(denied["event"], "rejected");
+    assert_eq!(denied["rejected_with"], 403);
+    assert!(
+        denied["body"].as_str().unwrap().contains("/risk/deny-2"),
+        "{denied}"
+    );
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    for outcome in ["ok", "rejected"] {
+        assert!(
+            metrics.contains(&format!(
+                "fuseone_gw_callout_total{{outcome=\"{outcome}\",route=\"pay\"}} 1"
+            )),
+            "{metrics}"
+        );
+    }
+}
+
 fn walkdir_first(dir: &Path) -> PathBuf {
     let mut p = dir.to_path_buf();
     while p.is_dir() {

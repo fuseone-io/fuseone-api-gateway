@@ -521,6 +521,9 @@ fn access_record(
         waf_profile: ctx.waf_outcome.as_ref().map(|w| w.profile.clone()),
         waf_verdict: ctx.waf_outcome.as_ref().map(|w| w.verdict.to_string()),
         waf_rules: ctx.waf_outcome.as_ref().and_then(|w| w.rules.clone()),
+        callouts: (!ctx.plugin.callouts.is_empty())
+            .then(|| serde_json::to_string(&ctx.plugin.callouts).ok())
+            .flatten(),
     }
 }
 

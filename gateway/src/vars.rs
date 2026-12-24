@@ -21,6 +21,13 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
     if let Some(c) = name.strip_prefix("cookie_") {
         return cookie(req, c).map(b);
     }
+    if let Some(v) = name.strip_prefix("ctx_") {
+        return ctx
+            .vars
+            .iter()
+            .find(|(k, _)| k == v)
+            .map(|(_, v)| b(v.as_str()));
+    }
     if let Some(p) = name.strip_prefix("uri_param_") {
         return ctx
             .uri_params

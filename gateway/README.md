@@ -506,8 +506,10 @@ it), `client_ip`, `protocol`, `upstream_addr`, `upstream_status`, `latency_ms`,
 `span_id` (from the opentelemetry plugin's span, or the request's `traceparent`), and, on a
 route a WAF profile covers, `waf_profile`, `waf_verdict` (`pass`, `detected` or `blocked`)
 and `waf_rules` (the matched rules as JSON, `[{"id":942100,"msg":"..."}]`; schema version
-2, files of version 1 read with these empty). Bodies are
-not kept.
+2, files of version 1 read with these empty), and `callouts` (what the request's
+http-callout calls did, as JSON; schema version 3, older files read with it empty).
+Bodies are not kept, but for the first 256 characters of an answer that made http-callout
+refuse the request.
 
 Metrics of a data plane: `fuseone_gw_logstore_records_total` (by result: accepted, dropped,
 error), `fuseone_gw_logstore_batches_total` (ok, error, refused),
@@ -543,13 +545,14 @@ fuseone-gw logs compact --store s3://my-logs/gw
 | `min_latency_ms` | |
 | `waf` | `events` (detected or blocked), `pass`, `detected` or `blocked` |
 | `waf_profile`, `waf_rule` | the profile's id; a rule id among the matched ones |
+| `callout` | an http-callout outcome some call of the request had (`ok`, `rejected`, `failed`, `failed_ignored`, `dispatched`), or `events` (any of `rejected`, `failed` and `failed_ignored`) |
 | `q` | case-insensitive text in the URI, host, user agent, upstream, route, consumer or client |
 | `limit`, `cursor` | page size (100, at most 1000) and the previous page's `next_cursor` |
 
 Only the hours of the range are listed. In each file, row groups are skipped by their time
 and status statistics, by the bloom filters of `route_id`, `consumer`, `client_ip` and
 `trace_id`, and, for a `waf` query, by the null count of `waf_verdict` (files and row groups
-without WAF events are not read); the answer's `scanned` says how much was read. With `--token`, callers send
+without WAF events are not read; likewise `callouts` for a `callout` query); the answer's `scanned` says how much was read. With `--token`, callers send
 `Authorization: Bearer`.
 
 The console's Logs page uses it: set its URL and token per environment in Settings →
@@ -748,7 +751,7 @@ not set it.
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
-| http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers; ignore errors, exit_on_error or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check |
+| http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
 | opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
 | fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
@@ -779,6 +782,47 @@ Plugins that read the request body (request-validation with a `body_schema`, hma
 up to the plugin's own limit (a body declared larger is not read: the plugin decides, and
 what it lets through is proxied as it arrives). Upstream failures answer nginx's
 error pages (502, 504) and run the response phases, as in APISIX.
+
+### http-callout
+
+Beyond the Lua plugin's settings (ported from FuseOne's Gravitee callout policy):
+
+| Setting | |
+|---|---|
+| `error_condition` | with `exit_on_error`: a `vars` expression on the answer, true to refuse the request (else any status ≥ 400 refuses it). It reads `callout_status`, `callout_body`, `callout_http_<header>`, a JSONPath of the JSON answer (`$.decision`), and the request's variables. Not with `exit_on_status` |
+| `ignore_timeouts` | with `exit_on_error`: a connect or read timeout lets the request through; other failures still refuse it |
+| `variables` | `[{"name": "risk", "source": "$.score"}]`: fields of the JSON answer kept for the plugins after it, as `$ctx_risk` (response-rewrite's headers, for one) |
+
+```json
+"http-callout": {
+  "uri": "https://risk.internal/check?client=$consumer_name",
+  "exit_on_error": true, "ignore_timeouts": true,
+  "error_status": 403, "error_message": "denied",
+  "error_condition": ["OR", ["$.decision", "==", "deny"], ["callout_status", ">=", 500]],
+  "variables": [{"name": "risk_code", "source": "$.code"}]
+}
+```
+
+Each call leaves an event, so a request let through by a failed call, or refused by an
+answer, can be explained later:
+
+- `ok`: an answer the rules let through (its `status`, `cached` when from the cache);
+- `rejected`: the request was answered `rejected_with`, and `body` keeps the first 256
+  characters of the answer, its spaces collapsed (why the client was denied);
+- `failed`: no answer (`error`, `timeout`), and the request was answered;
+- `failed_ignored`: no answer, and `swallowed_by` (`exit_on_error`, `exit_on_status`,
+  `ignore_timeouts`, `fire_and_forget`) let the request through as if approved;
+- `dispatched`: sent in the background by `fire_and_forget`.
+
+Every event carries `url` (the configured one, without its query, fragment and
+credentials, which may hold secrets) and `duration_ms`. They go to the request's log store
+record (`callouts`, and the `callout` query), to one JSON line each on the
+`fuseone_gw::callout` log target (with the route, service, method, path and consumer;
+`ok` and `dispatched` at debug, `rejected` at info, failures at warn: set
+`RUST_LOG=info,fuseone_gw::callout=debug` to see every call), and to
+`fuseone_gw_callout_total{route,outcome}` and
+`fuseone_gw_callout_duration_seconds{route}`. A call in the background is counted and
+logged when it ends.
 
 ## Deliberate differences from APISIX
 

@@ -28,6 +28,10 @@ use crate::logstore::query::{self, Query};
 use crate::logstore::record::Record;
 use crate::metrics::metrics;
 
+/// The outcomes of http-callout events (`CalloutEvent::event`).
+pub const CALLOUT_OUTCOMES: [&str; 5] =
+    ["ok", "rejected", "failed", "failed_ignored", "dispatched"];
+
 pub const DEFAULT_LIMIT: usize = 100;
 pub const MAX_LIMIT: usize = 1000;
 /// Largest batch body taken, as sent (gzipped or not).
@@ -292,6 +296,15 @@ pub fn parse_query(
                 q.waf = Some(v.to_string());
             }
             "waf_profile" => q.waf_profile = text(v),
+            "callout" => {
+                if !CALLOUT_OUTCOMES.contains(&v) && v != "events" {
+                    return Err(format!(
+                        "bad callout {v:?}: events, {}",
+                        CALLOUT_OUTCOMES.join(", ")
+                    ));
+                }
+                q.callout = Some(v.to_string());
+            }
             "waf_rule" => q.waf_rule = Some(v.parse().map_err(|_| format!("bad waf_rule {v:?}"))?),
             "limit" => {
                 let n: usize = v.parse().map_err(|_| format!("bad limit {v:?}"))?;
@@ -348,6 +361,8 @@ pub fn to_json(r: &Record) -> Value {
                 .and_then(|j| serde_json::from_str::<Value>(j).ok())
                 .unwrap_or_else(|| json!([])),
         })),
+        "callouts": r.callouts.as_deref()
+            .and_then(|j| serde_json::from_str::<Value>(j).ok()),
     })
 }
 
@@ -486,6 +501,26 @@ mod tests {
             json!([{"id": 942100, "msg": "SQL injection"}])
         );
         assert_eq!(to_json(&Record::default())["waf"], Value::Null);
+    }
+
+    #[test]
+    fn records_show_their_callouts() {
+        let r = Record {
+            callouts: Some(r#"[{"event":"rejected","status":200,"rejected_with":403}]"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_json(&r)["callouts"],
+            json!([{"event": "rejected", "status": 200, "rejected_with": 403}])
+        );
+        assert_eq!(to_json(&Record::default())["callouts"], Value::Null);
+        let q = parse_query("callout=events", "prod", T0, DAY).unwrap();
+        assert_eq!(q.callout.as_deref(), Some("events"));
+        for v in ["ok", "rejected", "failed", "failed_ignored", "dispatched"] {
+            let q = parse_query(&format!("callout={v}"), "prod", T0, DAY).unwrap();
+            assert_eq!(q.callout.as_deref(), Some(v));
+        }
+        assert!(parse_query("callout=nope", "prod", T0, DAY).is_err());
     }
 
     #[test]

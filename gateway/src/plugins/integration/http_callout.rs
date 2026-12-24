@@ -3,21 +3,30 @@
 
 //! `http-callout` (FuseOne's own, wave 2), ported from `custom-plugins/`:
 //! calls an external service before proxying and copies fields of its
-//! JSON answer into request headers (`extract`).
+//! JSON answer into request headers (`extract`) or context variables
+//! (`variables`, read by later plugins as `$ctx_<name>`).
 //!
-//! Errors are ignored by default; `exit_on_error` answers on any failure,
-//! `exit_on_status` only on the listed statuses (then network failures are
-//! ignored). `fire_and_forget` sends the call in the background. As in the
-//! Lua plugin, a URL whose host holds a private IPv4 address is refused
-//! (a network error); host names are not resolved for that check.
+//! Errors are ignored by default; `exit_on_error` answers on any failure
+//! (or, with `error_condition`, on the answers the condition holds for;
+//! `ignore_timeouts` then lets timeouts through), `exit_on_status` only on
+//! the listed statuses (then network failures are ignored).
+//! `fire_and_forget` sends the call in the background. As in the Lua
+//! plugin, a URL whose host holds a private IPv4 address is refused (a
+//! network error); host names are not resolved for that check.
+//!
+//! Each call leaves an event (see [`CalloutEvent`]): in the request's log
+//! store record, as a JSON line on the `fuseone_gw::callout` log target,
+//! and in `fuseone_gw_callout_total{route,outcome}`.
 
 use super::{jsonpath, lua_tostring, substitute};
+use crate::expr::Expr;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -26,6 +35,15 @@ const NAME: &str = "http-callout";
 
 /// Answers kept (Lua: a 512-entry LRU per nginx worker).
 const CACHE_SIZE: usize = 512;
+
+/// Characters of a rejecting answer's body kept in its event.
+const EVENT_BODY: usize = 256;
+
+/// Events kept for one request: a route calling out in a loop of flows
+/// does not grow its record without end.
+const EVENTS_KEPT: usize = 16;
+
+static VARIABLE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z0-9_]{1,64}$").unwrap());
 
 static HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://([^/:]+)").unwrap());
 static IPV4: LazyLock<Regex> =
@@ -46,6 +64,12 @@ fn yes() -> bool {
 struct Extract {
     source: String,
     target_header: String,
+}
+
+#[derive(Deserialize)]
+struct Variable {
+    name: String,
+    source: String,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +102,11 @@ struct Conf {
     fire_and_forget: bool,
     #[serde(default)]
     cache_ttl: i64,
+    error_condition: Option<Value>,
+    #[serde(default)]
+    ignore_timeouts: bool,
+    #[serde(default)]
+    variables: Vec<Variable>,
 }
 
 pub struct HttpCallout {
@@ -93,12 +122,149 @@ pub struct HttpCallout {
     fire_and_forget: bool,
     cache_ttl: Duration,
     client: reqwest::Client,
+    error_condition: Option<Expr>,
+    ignore_timeouts: bool,
+    variables: Vec<Variable>,
+    /// The configured URL as events show it.
+    event_url: String,
 }
 
 /// What the service answered.
 struct Answer {
     status: u16,
+    /// Header names lowercased.
+    headers: Vec<(String, String)>,
     body: String,
+}
+
+/// Why a call got no answer.
+struct Failure {
+    error: String,
+    timeout: bool,
+}
+
+impl From<String> for Failure {
+    fn from(error: String) -> Self {
+        Failure {
+            error,
+            timeout: false,
+        }
+    }
+}
+
+impl From<reqwest::Error> for Failure {
+    /// The error and its causes, without the URL called (its query may hold
+    /// secrets).
+    fn from(e: reqwest::Error) -> Self {
+        let timeout = e.is_timeout();
+        let e = e.without_url();
+        let mut error = e.to_string();
+        let mut cause = std::error::Error::source(&e);
+        while let Some(c) = cause {
+            error.push_str(": ");
+            error.push_str(&c.to_string());
+            cause = c.source();
+        }
+        Failure { error, timeout }
+    }
+}
+
+/// What one call did, as the log store record, the log line and the metric
+/// show it. `event` is `ok` (an answer the rules let through), `rejected`
+/// (the request was answered with `rejected_with`), `failed` (no answer,
+/// and the request was answered), `failed_ignored` (no answer, and
+/// `swallowed_by` let the request through) or `dispatched` (sent in the
+/// background).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CalloutEvent {
+    pub event: &'static str,
+    /// The configured URL, without its query, fragment and credentials.
+    pub url: String,
+    pub duration_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rejected_with: Option<u16>,
+    /// The rejecting answer's body, spaces collapsed, cut at 256 characters.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub timeout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swallowed_by: Option<&'static str>,
+}
+
+impl CalloutEvent {
+    fn new(event: &'static str, url: &str, started: Instant) -> Self {
+        CalloutEvent {
+            event,
+            url: url.to_string(),
+            duration_ms: (started.elapsed().as_secs_f64() * 1e6).round() / 1e3,
+            status: None,
+            cached: false,
+            rejected_with: None,
+            body: None,
+            error: None,
+            timeout: false,
+            swallowed_by: None,
+        }
+    }
+
+    fn failure(event: &'static str, url: &str, started: Instant, f: &Failure) -> Self {
+        CalloutEvent {
+            error: Some(event_body(&f.error)),
+            timeout: f.timeout,
+            ..Self::new(event, url, started)
+        }
+    }
+}
+
+/// A text as events keep it: spaces collapsed, at most 256 characters
+/// (then `...[truncated]`). It stops reading there, whatever the length.
+pub(crate) fn event_body(s: &str) -> String {
+    let mut out = String::new();
+    let mut kept = 0;
+    let mut space = false;
+    for c in s.chars() {
+        if c.is_whitespace() {
+            space = kept > 0;
+            continue;
+        }
+        let cost = if space { 2 } else { 1 };
+        if kept + cost > EVENT_BODY {
+            out.push_str("...[truncated]");
+            break;
+        }
+        if space {
+            out.push(' ');
+            space = false;
+        }
+        out.push(c);
+        kept += cost;
+    }
+    out
+}
+
+/// A URL (or template) without its fragment, query and credentials, which
+/// may hold secrets: scheme, host and path are what tells calls apart.
+pub(crate) fn safe_url(url: &str) -> String {
+    let mut u = url.split('#').next().unwrap_or_default().to_string();
+    if let Some(q) = u.find('?') {
+        u.truncate(q);
+        u.push_str("?<omitted>");
+    }
+    if let Some(scheme) = u.find("//") {
+        let start = scheme + 2;
+        let end = u[start..].find('/').map_or(u.len(), |i| start + i);
+        if let Some(at) = u[start..end].rfind('@') {
+            u.replace_range(start..start + at, "<omitted>");
+        }
+    }
+    u
 }
 
 fn ranged(name: &str, v: i64, min: i64, max: i64) -> Result<i64, BuildError> {
@@ -135,6 +301,27 @@ impl HttpCallout {
         if c.cache_ttl < 0 {
             return Err(invalid(NAME, "cache_ttl must not be negative"));
         }
+        let error_condition = match &c.error_condition {
+            Some(_) if !exit_on_status.is_empty() => {
+                return Err(invalid(
+                    NAME,
+                    "error_condition and exit_on_status cannot be used together",
+                ))
+            }
+            Some(rule) => Some(
+                Expr::compile(rule).map_err(|e| invalid(NAME, format!("error_condition: {e}")))?,
+            ),
+            None => None,
+        };
+        if let Some(v) = c.variables.iter().find(|v| !VARIABLE.is_match(&v.name)) {
+            return Err(invalid(
+                NAME,
+                format!(
+                    "variable name {:?}: 1 to 64 letters, digits or underscores",
+                    v.name
+                ),
+            ));
+        }
         let headers = c
             .headers
             .iter()
@@ -152,7 +339,6 @@ impl HttpCallout {
             .build()
             .map_err(|e| invalid(NAME, e))?;
         Ok(HttpCallout {
-            uri: c.uri,
             method,
             headers,
             body: c.body,
@@ -166,6 +352,11 @@ impl HttpCallout {
             fire_and_forget: c.fire_and_forget,
             cache_ttl: Duration::from_secs(c.cache_ttl as u64),
             client,
+            error_condition,
+            ignore_timeouts: c.ignore_timeouts,
+            variables: c.variables,
+            event_url: safe_url(&c.uri),
+            uri: c.uri,
         })
     }
 }
@@ -235,12 +426,19 @@ impl HttpCallout {
         call
     }
 
-    /// The service's answer, or the network error.
-    async fn call(&self, req: &RequestInfo<'_>, ctx: &PluginCtx) -> Result<Arc<Answer>, String> {
+    /// The service's answer (and whether it came from the cache), or why
+    /// there is none.
+    async fn call(
+        &self,
+        req: &RequestInfo<'_>,
+        ctx: &PluginCtx,
+    ) -> Result<(Arc<Answer>, bool), Failure> {
         let uri = substitute(&self.uri, req, ctx);
         if private_target(&uri) {
             log::error!("{NAME}: SSRF blocked - callout to a private IP: {uri}");
-            return Err("Callout to private IP addresses is not allowed".into());
+            return Err("Callout to private IP addresses is not allowed"
+                .to_string()
+                .into());
         }
         let key = format!("{}:{uri}", self.method);
         let caching = !self.cache_ttl.is_zero();
@@ -248,7 +446,7 @@ impl HttpCallout {
             let cache = CACHE.lock().unwrap();
             if let Some((answer, until)) = cache.get(&key) {
                 if *until > Instant::now() {
-                    return Ok(answer.clone());
+                    return Ok((answer.clone(), true));
                 }
             }
         }
@@ -258,17 +456,22 @@ impl HttpCallout {
             .map(|(k, v)| (k.clone(), substitute(v, req, ctx)))
             .collect();
         let body = self.body.as_deref().map(|b| substitute(b, req, ctx));
-        let res = self
-            .request(&uri, &headers, body)
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
+        let res = self.request(&uri, &headers, body).send().await?;
         let status = res.status().as_u16();
-        let body = res.text().await.map_err(|e| e.to_string())?;
+        let headers = res
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_string(), v.to_str().ok()?.to_string())))
+            .collect();
+        let body = res.text().await?;
         if status >= 400 {
             log::warn!("{NAME}: external call to {uri} returned {status}");
         }
-        let answer = Arc::new(Answer { status, body });
+        let answer = Arc::new(Answer {
+            status,
+            headers,
+            body,
+        });
         if caching && (200..300).contains(&status) {
             let mut cache = CACHE.lock().unwrap();
             if cache.len() >= CACHE_SIZE {
@@ -287,7 +490,18 @@ impl HttpCallout {
             }
             cache.insert(key, (answer.clone(), Instant::now() + self.cache_ttl));
         }
-        Ok(answer)
+        Ok((answer, false))
+    }
+
+    /// Counts, logs and keeps an event of this request.
+    fn emit(&self, req: &RequestInfo, ctx: &mut PluginCtx, ev: CalloutEvent) {
+        if ev.event != "dispatched" {
+            count(req.route_id, &ev);
+        }
+        log_event(req, ctx.consumer_name(), &ev);
+        if ctx.callouts.len() < EVENTS_KEPT {
+            ctx.callouts.push(ev);
+        }
     }
 
     fn exit(&self) -> Outcome {
@@ -295,10 +509,15 @@ impl HttpCallout {
     }
 
     async fn run(&self, req: &RequestInfo<'_>, ctx: &mut PluginCtx) -> Outcome {
+        let started = Instant::now();
         if self.fire_and_forget {
             let uri = substitute(&self.uri, req, ctx);
             if private_target(&uri) {
                 log::error!("{NAME}: SSRF blocked (fire-and-forget) - {uri}");
+                let f = Failure::from("Callout to private IP addresses is not allowed".to_string());
+                let mut ev = CalloutEvent::failure("failed_ignored", &self.event_url, started, &f);
+                ev.swallowed_by = Some("fire_and_forget");
+                self.emit(req, ctx, ev);
                 return Outcome::Continue;
             }
             // the Lua plugin sends these headers without substitution
@@ -307,57 +526,204 @@ impl HttpCallout {
                 &self.headers,
                 self.body.as_deref().map(|b| substitute(b, req, ctx)),
             );
+            let line = EventLine::of(req, ctx.consumer_name());
+            let url = self.event_url.clone();
             tokio::spawn(async move {
-                match call.send().await {
-                    Ok(res) => {
-                        log::info!("{NAME} (fire-and-forget): {uri} returned {}", res.status())
+                let ev = match call.send().await {
+                    Ok(res) => CalloutEvent {
+                        status: Some(res.status().as_u16()),
+                        ..CalloutEvent::new("ok", &url, started)
+                    },
+                    Err(e) => {
+                        let mut ev = CalloutEvent::failure("failed", &url, started, &e.into());
+                        ev.swallowed_by = Some("fire_and_forget");
+                        ev
                     }
-                    Err(e) => log::error!("{NAME} (fire-and-forget): request to {uri} failed: {e}"),
-                }
+                };
+                count(&line.route_id, &ev);
+                line.log(&ev);
             });
+            self.emit(
+                req,
+                ctx,
+                CalloutEvent::new("dispatched", &self.event_url, started),
+            );
             return Outcome::Continue;
         }
         let status_mode = !self.exit_on_status.is_empty();
-        let answer = match self.call(req, ctx).await {
+        let (answer, cached) = match self.call(req, ctx).await {
             Ok(a) => a,
-            Err(e) => {
-                if status_mode {
-                    log::warn!("{NAME}: connection error ignored (exit_on_status mode): {e}");
+            Err(f) => {
+                let swallowed_by = if status_mode {
+                    Some("exit_on_status")
+                } else if !self.exit_on_error {
+                    Some("exit_on_error")
+                } else if self.ignore_timeouts && f.timeout {
+                    Some("ignore_timeouts")
+                } else {
+                    None
+                };
+                let event = if swallowed_by.is_some() {
+                    "failed_ignored"
+                } else {
+                    "failed"
+                };
+                let mut ev = CalloutEvent::failure(event, &self.event_url, started, &f);
+                ev.swallowed_by = swallowed_by;
+                self.emit(req, ctx, ev);
+                if swallowed_by.is_some() {
+                    log::warn!("{NAME}: continuing despite error: {}", f.error);
                     return Outcome::Continue;
                 }
-                if self.exit_on_error {
-                    return self.exit();
-                }
-                log::warn!("{NAME}: continuing despite error: {e}");
-                return Outcome::Continue;
-            }
-        };
-        if answer.status >= 400 {
-            if status_mode {
-                if self.exit_on_status.contains(&answer.status) {
-                    return self.exit();
-                }
-            } else if self.exit_on_error {
                 return self.exit();
             }
+        };
+        let json: OnceCell<Option<Value>> = OnceCell::new();
+        let decoded = || {
+            json.get_or_init(|| serde_json::from_str::<Value>(&answer.body).ok())
+                .as_ref()
+        };
+        let reject = if status_mode {
+            self.exit_on_status.contains(&answer.status)
+        } else if !self.exit_on_error {
+            false
+        } else if let Some(cond) = &self.error_condition {
+            cond.eval(&|name| answer_var(name, &answer, decoded(), req, ctx))
+        } else {
+            answer.status >= 400
+        };
+        let mut ev = CalloutEvent::new(
+            if reject { "rejected" } else { "ok" },
+            &self.event_url,
+            started,
+        );
+        ev.status = Some(answer.status);
+        ev.cached = cached;
+        if reject {
+            ev.rejected_with = Some(self.error_status);
+            ev.body = Some(event_body(&answer.body));
+            self.emit(req, ctx, ev);
+            return self.exit();
         }
-        if self.extract.is_empty() {
+        self.emit(req, ctx, ev);
+        if self.extract.is_empty() && self.variables.is_empty() {
             return Outcome::Continue;
         }
-        let Ok(decoded) = serde_json::from_str::<Value>(&answer.body) else {
+        let Some(decoded) = decoded() else {
             log::warn!("{NAME}: failed to decode callout response as JSON");
             return Outcome::Continue;
         };
-        if decoded == Value::Bool(false) {
+        if *decoded == Value::Bool(false) {
             // cjson's false is not a decoded document for the Lua plugin
             return Outcome::Continue;
         }
         for rule in &self.extract {
-            if let Some(v) = jsonpath(&decoded, &rule.source) {
+            if let Some(v) = jsonpath(decoded, &rule.source) {
                 ctx.set_request_header(&rule.target_header, &[lua_tostring(v)]);
             }
         }
+        for var in &self.variables {
+            ctx.vars.retain(|(k, _)| *k != var.name);
+            if let Some(v) = jsonpath(decoded, &var.source).filter(|v| !v.is_null()) {
+                ctx.vars.push((var.name.clone(), lua_tostring(v)));
+            }
+        }
         Outcome::Continue
+    }
+}
+
+/// The variables an `error_condition` reads: `callout_status`,
+/// `callout_body`, `callout_http_<header>`, a JSONPath (`$.a.b`) of the
+/// JSON answer, else the request's variables.
+fn answer_var(
+    name: &str,
+    answer: &Answer,
+    json: Option<&Value>,
+    req: &RequestInfo,
+    ctx: &PluginCtx,
+) -> Option<String> {
+    if name.starts_with('$') {
+        return jsonpath(json?, name)
+            .filter(|v| !v.is_null())
+            .map(lua_tostring);
+    }
+    if let Some(h) = name.strip_prefix("callout_http_") {
+        let h = h.replace('_', "-");
+        return answer
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&h))
+            .map(|(_, v)| v.clone());
+    }
+    match name {
+        "callout_status" => Some(answer.status.to_string()),
+        "callout_body" => Some(answer.body.clone()),
+        _ => crate::vars::get(name, req, ctx).map(|v| v.into_owned()),
+    }
+}
+
+fn count(route: &str, ev: &CalloutEvent) {
+    let m = crate::metrics::metrics();
+    m.callouts.with_label_values(&[route, ev.event]).inc();
+    m.callout_seconds
+        .with_label_values(&[route])
+        .observe(ev.duration_ms / 1e3);
+}
+
+/// What a log line says of the request, kept for calls that end after it.
+struct EventLine {
+    route_id: String,
+    service_id: Option<String>,
+    method: String,
+    path: String,
+    consumer: Option<String>,
+}
+
+impl EventLine {
+    fn of(req: &RequestInfo, consumer: Option<&str>) -> Self {
+        EventLine {
+            route_id: req.route_id.to_string(),
+            service_id: req.service_id.map(str::to_string),
+            method: req.method.to_string(),
+            path: req.path.to_string(),
+            consumer: consumer.map(str::to_string),
+        }
+    }
+
+    /// One JSON line on the `fuseone_gw::callout` target: `ok` and
+    /// `dispatched` at debug, `rejected` at info (why a client was denied
+    /// is asked of the gateway), failures at warn (a failure let through
+    /// most of all: the request passed as if approved).
+    fn log(&self, ev: &CalloutEvent) {
+        let level = level(ev);
+        if !log::log_enabled!(target: "fuseone_gw::callout", level) {
+            return;
+        }
+        let mut line = serde_json::json!({
+            "route_id": self.route_id,
+            "service_id": self.service_id,
+            "method": self.method,
+            "path": self.path,
+            "consumer": self.consumer,
+        });
+        if let (Some(m), Ok(Value::Object(e))) = (line.as_object_mut(), serde_json::to_value(ev)) {
+            m.extend(e);
+        }
+        log::log!(target: "fuseone_gw::callout", level, "{line}");
+    }
+}
+
+fn log_event(req: &RequestInfo, consumer: Option<&str>, ev: &CalloutEvent) {
+    if log::log_enabled!(target: "fuseone_gw::callout", level(ev)) {
+        EventLine::of(req, consumer).log(ev);
+    }
+}
+
+fn level(ev: &CalloutEvent) -> log::Level {
+    match ev.event {
+        "ok" | "dispatched" => log::Level::Debug,
+        "rejected" => log::Level::Info,
+        _ => log::Level::Warn,
     }
 }
 
@@ -401,6 +767,17 @@ mod tests {
             }
             if path == "/notjson" {
                 return http_response(200, &[], "hello");
+            }
+            if path == "/slow" {
+                std::thread::sleep(Duration::from_millis(400));
+                return http_response(200, &[], "{}");
+            }
+            if path.starts_with("/decision") {
+                return http_response(
+                    200,
+                    &[("x-risk", "high")],
+                    "  {\"decision\":   \"deny\",\n  \"code\": \"0014\", \"score\": 0.93}",
+                );
             }
             http_response(
                 200,
@@ -536,6 +913,222 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
+    fn base(addr: &str) -> String {
+        format!("http://localhost:{}", addr.rsplit(':').next().unwrap())
+    }
+
+    fn events(ctx: &PluginCtx) -> Vec<Value> {
+        ctx.callouts
+            .iter()
+            .map(|e| serde_json::to_value(e).unwrap())
+            .collect()
+    }
+
+    fn replied(out: &Outcome) -> Option<u16> {
+        match out {
+            Outcome::Reply(r) => Some(r.status),
+            Outcome::Continue => None,
+        }
+    }
+
+    #[test]
+    fn an_error_condition_decides_on_the_answer() {
+        let (addr, _) = service();
+        let conf = |cond: Value| {
+            json!({"uri": format!("{}/decision", base(&addr)), "exit_on_error": true,
+                "error_status": 403, "error_condition": cond})
+        };
+        // the JSON document, the answer's headers and status, and the request
+        for cond in [
+            json!([["$.decision", "==", "deny"]]),
+            json!([["$.score", ">", 0.9]]),
+            json!([["callout_http_x_risk", "==", "high"]]),
+            json!([["callout_status", "==", 200], ["http_x_t", "==", "acme"]]),
+            json!([["callout_body", "~~", "0014"]]),
+        ] {
+            let (out, _) = run(conf(cond.clone()), Req::get("/").header("x-t", "acme"));
+            assert_eq!(replied(&out), Some(403), "{cond}");
+        }
+        for cond in [
+            json!([["$.decision", "==", "allow"]]),
+            json!([["$.nope", "==", "x"]]),
+            json!([["callout_status", ">=", 400]]),
+        ] {
+            let (out, _) = run(conf(cond.clone()), Req::get("/"));
+            assert_eq!(replied(&out), None, "{cond}");
+        }
+        // without exit_on_error the condition is not looked at
+        let mut c = conf(json!([["$.decision", "==", "deny"]]));
+        c["exit_on_error"] = json!(false);
+        assert_eq!(replied(&run(c, Req::get("/")).0), None);
+    }
+
+    #[test]
+    fn a_rejection_keeps_why() {
+        let (addr, _) = service();
+        let (out, ctx) = run(
+            json!({"uri": format!("{}/decision?secret=s3", base(&addr)), "exit_on_error": true,
+                "error_status": 403, "error_condition": [["$.decision", "==", "deny"]]}),
+            Req::get("/"),
+        );
+        assert_eq!(replied(&out), Some(403));
+        let ev = events(&ctx);
+        assert_eq!(ev.len(), 1);
+        let e = &ev[0];
+        assert_eq!(e["event"], "rejected");
+        assert_eq!(e["status"], 200);
+        assert_eq!(e["rejected_with"], 403);
+        // the body, its spaces collapsed; the URL without its query
+        assert_eq!(
+            e["body"],
+            r#"{"decision": "deny", "code": "0014", "score": 0.93}"#
+        );
+        assert_eq!(e["url"], format!("{}/decision?<omitted>", base(&addr)));
+        assert!(e["duration_ms"].as_f64().unwrap() >= 0.0);
+    }
+
+    #[test]
+    fn variables_are_kept_for_the_plugins_after() {
+        let (addr, _) = service();
+        let (out, ctx) = run(
+            json!({"uri": format!("{}/decision", base(&addr)),
+                "variables": [{"name": "risk_code", "source": "$.code"},
+                    {"name": "risk_score", "source": "$.score"},
+                    {"name": "none", "source": "$.nope"}]}),
+            Req::get("/"),
+        );
+        assert_eq!(out, Outcome::Continue);
+        let req = Req::get("/");
+        let get = |n: &str| crate::vars::get(n, &req.info(), &ctx).map(|v| v.into_owned());
+        assert_eq!(get("ctx_risk_code").as_deref(), Some("0014"));
+        assert_eq!(get("ctx_risk_score").as_deref(), Some("0.93"));
+        assert_eq!(get("ctx_none"), None);
+        assert_eq!(events(&ctx)[0]["event"], "ok");
+    }
+
+    #[test]
+    fn timeouts_can_be_let_through() {
+        let (addr, _) = service();
+        let slow = |ignore: bool| {
+            json!({"uri": format!("{}/slow", base(&addr)), "exit_on_error": true,
+                "read_timeout": 100, "ignore_timeouts": ignore})
+        };
+        let (out, ctx) = run(slow(true), Req::get("/"));
+        assert_eq!(replied(&out), None);
+        let e = &events(&ctx)[0];
+        assert_eq!(e["event"], "failed_ignored");
+        assert_eq!(e["timeout"], true);
+        assert_eq!(e["swallowed_by"], "ignore_timeouts");
+
+        let (out, ctx) = run(slow(false), Req::get("/"));
+        assert_eq!(replied(&out), Some(503));
+        let e = &events(&ctx)[0];
+        assert_eq!(e["event"], "failed");
+        assert_eq!(e["timeout"], true);
+
+        // a refused connection is not a timeout
+        let (out, ctx) = run(
+            json!({"uri": "http://localhost:1/x", "exit_on_error": true, "ignore_timeouts": true}),
+            Req::get("/"),
+        );
+        assert_eq!(replied(&out), Some(503));
+        let e = &events(&ctx)[0];
+        assert_eq!(e["event"], "failed");
+        assert!(e.get("timeout").is_none(), "{e}");
+        assert!(e["error"].as_str().is_some_and(|m| !m.is_empty()));
+    }
+
+    #[test]
+    fn failures_let_through_say_which_rule_did() {
+        let (addr, _) = service();
+        let down = "http://localhost:1/x";
+        let (_, ctx) = run(json!({"uri": down}), Req::get("/"));
+        assert_eq!(events(&ctx)[0]["event"], "failed_ignored");
+        // the error does not repeat the URL called, which may hold secrets
+        let (_, ctx) = run(
+            json!({"uri": "http://localhost:1/x?key=$arg_k"}),
+            Req::get("/?k=s3cret"),
+        );
+        let error = events(&ctx)[0]["error"].as_str().unwrap().to_string();
+        assert!(!error.contains("s3cret") && !error.is_empty(), "{error}");
+        assert_eq!(events(&ctx)[0]["swallowed_by"], "exit_on_error");
+        let (_, ctx) = run(json!({"uri": down, "exit_on_status": [401]}), Req::get("/"));
+        assert_eq!(events(&ctx)[0]["swallowed_by"], "exit_on_status");
+        // an answer the rules let through is an ok, with its status
+        let (_, ctx) = run(
+            json!({"uri": format!("{}/status/500", base(&addr))}),
+            Req::get("/"),
+        );
+        assert_eq!(events(&ctx)[0]["event"], "ok");
+        assert_eq!(events(&ctx)[0]["status"], 500);
+        // the SSRF check
+        let (_, ctx) = run(
+            json!({"uri": "http://10.0.0.1/x", "exit_on_error": true}),
+            Req::get("/"),
+        );
+        assert_eq!(events(&ctx)[0]["event"], "failed");
+    }
+
+    #[test]
+    fn cached_and_background_calls_leave_events_too() {
+        let (addr, _) = service();
+        let conf = json!({"uri": format!("{}/cached-ev", base(&addr)), "cache_ttl": 60});
+        run(conf.clone(), Req::get("/"));
+        let (_, ctx) = run(conf, Req::get("/"));
+        assert_eq!(events(&ctx)[0]["cached"], true);
+        let (_, ctx) = run(
+            json!({"uri": format!("{}/ff", base(&addr)), "fire_and_forget": true}),
+            Req::get("/"),
+        );
+        assert_eq!(events(&ctx)[0]["event"], "dispatched");
+        assert!(events(&ctx)[0].get("status").is_none());
+    }
+
+    #[test]
+    fn calls_are_counted_by_route_and_outcome() {
+        let (addr, _) = service();
+        let count = |outcome: &str| {
+            crate::metrics::metrics()
+                .callouts
+                .with_label_values(&["callout-metrics", outcome])
+                .get()
+        };
+        let before = (count("ok"), count("rejected"));
+        let mut req = Req::get("/");
+        req.route_id = "callout-metrics".into();
+        let p = |c: Value| HttpCallout::from_conf(&c).unwrap();
+        let go = |plugin: HttpCallout| {
+            let mut ctx = PluginCtx::default();
+            block_on(plugin.access_io(&req.info(), &mut ctx, &Consumers::default()));
+        };
+        go(p(json!({"uri": format!("{}/decision", base(&addr))})));
+        go(p(
+            json!({"uri": format!("{}/decision", base(&addr)), "exit_on_error": true,
+            "error_condition": [["$.decision", "==", "deny"]]}),
+        ));
+        assert_eq!(
+            (count("ok"), count("rejected")),
+            (before.0 + 1, before.1 + 1)
+        );
+    }
+
+    #[test]
+    fn bodies_and_urls_as_events_keep_them() {
+        assert_eq!(event_body("   "), "");
+        assert_eq!(event_body("  a \n\t b  "), "a b");
+        let long = format!("{}{}", " ".repeat(2000), "x".repeat(300));
+        let cut = event_body(&long);
+        assert_eq!(cut, format!("{}...[truncated]", "x".repeat(256)));
+        // multibyte characters are counted, not split
+        assert_eq!(event_body(&"é".repeat(300)).chars().count(), 256 + 14);
+        assert_eq!(
+            safe_url("https://u:p@h:1/a/b?k=v#f"),
+            "https://<omitted>@h:1/a/b?<omitted>"
+        );
+        assert_eq!(safe_url("http://h/$uri"), "http://h/$uri");
+        assert_eq!(safe_url("http://h#x"), "http://h");
+    }
+
     #[test]
     fn configurations_are_checked() {
         let bad = |c: Value| HttpCallout::from_conf(&c).is_err();
@@ -545,5 +1138,23 @@ mod tests {
         assert!(bad(json!({"uri": "http://x", "error_status": 302})));
         assert!(bad(json!({"uri": "http://x", "exit_on_status": [99]})));
         assert!(!bad(json!({"uri": "http://x", "timeout": 1000})));
+        assert!(bad(
+            json!({"uri": "http://x", "error_condition": [["a", "bogus", 1]]})
+        ));
+        assert!(bad(
+            json!({"uri": "http://x", "error_condition": [["a", "==", 1]],
+            "exit_on_status": [401]})
+        ));
+        assert!(bad(
+            json!({"uri": "http://x", "variables": [{"name": "a-b", "source": "$.a"}]})
+        ));
+        assert!(bad(
+            json!({"uri": "http://x", "variables": [{"name": "", "source": "$.a"}]})
+        ));
+        assert!(!bad(
+            json!({"uri": "http://x", "exit_on_error": true, "ignore_timeouts": true,
+            "error_condition": [["callout_status", ">=", 500]],
+            "variables": [{"name": "a_1", "source": "$.a"}]})
+        ));
     }
 }

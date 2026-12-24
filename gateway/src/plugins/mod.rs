@@ -253,6 +253,11 @@ pub struct PluginCtx {
     pub span: Option<Box<observability::opentelemetry::ActiveSpan>>,
     /// `_meta.filter` decisions made for this request, by plugin instance.
     pub meta_filter: Vec<(usize, bool)>,
+    /// Variables plugins set for the plugins after them (http-callout's
+    /// `variables`), read as `$ctx_<name>`.
+    pub vars: Vec<(String, String)>,
+    /// What this request's http-callout calls did, for its log record.
+    pub callouts: Vec<integration::http_callout::CalloutEvent>,
 }
 
 impl fmt::Debug for PluginCtx {

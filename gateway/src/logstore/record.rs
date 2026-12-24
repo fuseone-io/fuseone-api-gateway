@@ -47,6 +47,9 @@ pub struct Record {
     pub waf_verdict: Option<String>,
     /// The logged rules matched, as JSON: `[{"id": 942100, "msg": "..."}]`.
     pub waf_rules: Option<String>,
+    /// What the request's http-callout calls did, as JSON: `[{"event":
+    /// "rejected", "url": "...", "status": 200, ...}]`.
+    pub callouts: Option<String>,
 }
 
 impl Record {
@@ -96,6 +99,11 @@ impl Record {
             for v in waf {
                 h.opt(v.as_deref());
             }
+        }
+        // likewise for a record without callouts
+        if let Some(c) = &self.callouts {
+            h.bytes(&[2]);
+            h.str(c);
         }
         h.0
     }
@@ -242,6 +250,10 @@ mod tests {
             Record {
                 waf_profile: Some("p".into()),
                 waf_verdict: Some("blocked".into()),
+                ..r.clone()
+            },
+            Record {
+                callouts: Some("[]".into()),
                 ..r.clone()
             },
         ] {
