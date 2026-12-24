@@ -940,6 +940,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "log",
+ "lru",
  "mimalloc",
  "object_store",
  "openssl",

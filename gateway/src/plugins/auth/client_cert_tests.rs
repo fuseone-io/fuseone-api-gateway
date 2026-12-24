@@ -738,3 +738,89 @@ fn envoy_forwarded_client_cert_is_read() {
     let req = rq("envoy_forwarded_client_cert_is_read").header("x-forwarded-client-cert", &only);
     assert_eq!(run(&p, &req, PluginCtx::default()).0, 0);
 }
+
+// ---- revocation cache ----------------------------------------------------
+
+fn cost(key: &str, size: usize) -> usize {
+    size + key.len() + SLOT_BYTES
+}
+
+fn ocsp(c: &mut Cache, key: &str, now: Instant) -> Option<bool> {
+    match c.get(key, now) {
+        Some(Entry::Ocsp(r)) => Some(r),
+        _ => None,
+    }
+}
+
+#[test]
+fn revocation_cache_counts_what_it_holds_as_it_changes() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(60);
+    let mut c = Cache::new(1 << 20);
+    c.put("a".into(), Entry::Ocsp(false), 10, later);
+    c.put("bb".into(), Entry::Ocsp(true), 20, later);
+    assert_eq!(c.bytes, cost("a", 10) + cost("bb", 20));
+    // the same key again replaces it, counted once
+    c.put("a".into(), Entry::Ocsp(true), 30, later);
+    assert_eq!(c.bytes, cost("a", 30) + cost("bb", 20));
+    assert_eq!(ocsp(&mut c, "a", now), Some(true));
+    // an expired entry is not served, and no longer counted
+    assert_eq!(ocsp(&mut c, "bb", later), None);
+    assert_eq!(c.bytes, cost("a", 30));
+    assert_eq!(c.map.len(), 1);
+}
+
+#[test]
+fn revocation_cache_puts_out_the_least_recently_used() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(60);
+    let mut c = Cache::new(3 * cost("k0", 0));
+    for k in ["k0", "k1", "k2"] {
+        c.put(k.into(), Entry::Ocsp(false), 0, later);
+    }
+    // k0 used since: k1 is the one put out for k3
+    assert!(ocsp(&mut c, "k0", now).is_some());
+    c.put("k3".into(), Entry::Ocsp(false), 0, later);
+    assert!(ocsp(&mut c, "k1", now).is_none());
+    for k in ["k0", "k2", "k3"] {
+        assert!(ocsp(&mut c, k, now).is_some(), "{k}");
+    }
+    assert_eq!(c.bytes, 3 * cost("k0", 0));
+    // one that needs room for two puts out two
+    c.put("bg".into(), Entry::Ocsp(true), cost("k0", 0), later);
+    assert_eq!(c.map.len(), 2);
+    assert!(ocsp(&mut c, "bg", now).is_some());
+    assert!(c.bytes <= c.budget);
+    // larger than the whole budget: not kept, and nothing put out for it
+    c.put("huge".into(), Entry::Ocsp(true), c.budget, later);
+    assert!(ocsp(&mut c, "huge", now).is_none());
+    assert_eq!(c.map.len(), 2);
+}
+
+#[test]
+fn revocation_cache_counts_its_own_bookkeeping() {
+    // key String + slot, the LRU node's two links, the map's key and node pointers
+    let node = std::mem::size_of::<(String, Slot)>() + 4 * std::mem::size_of::<usize>();
+    assert!(SLOT_BYTES >= node, "{SLOT_BYTES} < {node}");
+}
+
+#[test]
+fn revocation_cache_stores_in_constant_time() {
+    let now = Instant::now();
+    let later = now + Duration::from_secs(60);
+    let mut c = Cache::new(usize::MAX);
+    for i in 0..100_000 {
+        c.put(format!("issuer-{i:090}"), Entry::Ocsp(false), 0, later);
+    }
+    // the previous store swept the map on every put: ~3 s for these 20k
+    let start = Instant::now();
+    for i in 0..20_000 {
+        c.put(format!("more-{i:092}"), Entry::Ocsp(false), 0, later);
+    }
+    assert!(
+        start.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(c.map.len(), 120_000);
+}

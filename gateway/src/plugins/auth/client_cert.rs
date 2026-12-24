@@ -866,7 +866,7 @@ impl Revocation {
             store(
                 key,
                 Entry::Ocsp(revoked),
-                64,
+                0, // held in the slot itself
                 until_secs(self.cache_ttl, next),
             );
         }
@@ -975,14 +975,69 @@ enum Entry {
 
 struct Slot {
     entry: Entry,
-    size: usize,
+    /// What the slot counts against the budget: the entry, its key and the
+    /// cache's own bookkeeping.
+    cost: usize,
     until: Instant,
-    used: Instant,
 }
 
-fn slots() -> &'static Mutex<HashMap<String, Slot>> {
-    static S: OnceLock<Mutex<HashMap<String, Slot>>> = OnceLock::new();
-    S.get_or_init(Default::default)
+/// The map node, its links and the slot's fields, over the key and entry.
+const SLOT_BYTES: usize = 160;
+
+/// Least recently used first out, with the bytes it holds kept as it
+/// changes: storing and finding are O(1), whatever the number of entries.
+struct Cache {
+    map: lru::LruCache<String, Slot>,
+    bytes: usize,
+    budget: usize,
+}
+
+impl Cache {
+    fn new(budget: usize) -> Self {
+        Cache {
+            map: lru::LruCache::unbounded(),
+            bytes: 0,
+            budget,
+        }
+    }
+
+    fn get(&mut self, key: &str, now: Instant) -> Option<Entry> {
+        let slot = self.map.get(key)?;
+        if slot.until > now {
+            return Some(slot.entry.clone());
+        }
+        self.remove(key);
+        None
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Some(old) = self.map.pop(key) {
+            self.bytes -= old.cost;
+        }
+    }
+
+    /// Keeps `entry`, putting out the least recently used ones it does not
+    /// fit beside; one larger than the whole budget is not kept.
+    fn put(&mut self, key: String, entry: Entry, size: usize, until: Instant) {
+        self.remove(&key);
+        let cost = size + key.len() + SLOT_BYTES;
+        if cost > self.budget {
+            return;
+        }
+        while self.bytes + cost > self.budget {
+            let Some((_, old)) = self.map.pop_lru() else {
+                break;
+            };
+            self.bytes -= old.cost;
+        }
+        self.bytes += cost;
+        self.map.put(key, Slot { entry, cost, until });
+    }
+}
+
+fn slots() -> &'static Mutex<Cache> {
+    static S: OnceLock<Mutex<Cache>> = OnceLock::new();
+    S.get_or_init(|| Mutex::new(Cache::new(CACHE_BYTES)))
 }
 
 /// One fetch at a time per key: concurrent misses wait for the first.
@@ -996,15 +1051,7 @@ fn flight(key: &str) -> Arc<tokio::sync::Mutex<()>> {
 }
 
 fn cached(key: &str) -> Option<Entry> {
-    let mut s = slots().lock().unwrap();
-    let now = Instant::now();
-    let slot = s.get_mut(key)?;
-    if slot.until <= now {
-        s.remove(key);
-        return None;
-    }
-    slot.used = now;
-    Some(slot.entry.clone())
+    slots().lock().unwrap().get(key, Instant::now())
 }
 
 fn store(key: String, entry: Entry, size: usize, until: Option<Instant>) {
@@ -1012,25 +1059,7 @@ fn store(key: String, entry: Entry, size: usize, until: Option<Instant>) {
     if size > ENTRY_BYTES {
         return;
     }
-    let mut s = slots().lock().unwrap();
-    let now = Instant::now();
-    s.retain(|_, v| v.until > now);
-    let mut total: usize = s.values().map(|v| v.size).sum::<usize>() + size;
-    while total > CACHE_BYTES {
-        let Some(oldest) = s.iter().min_by_key(|(_, v)| v.used).map(|(k, _)| k.clone()) else {
-            break;
-        };
-        total -= s.remove(&oldest).map_or(0, |v| v.size);
-    }
-    s.insert(
-        key,
-        Slot {
-            entry,
-            size,
-            until,
-            used: now,
-        },
-    );
+    slots().lock().unwrap().put(key, entry, size, until);
 }
 
 /// Kept until the earlier of `ttl` and the CRL's nextUpdate; `None`: not kept.
