@@ -1028,4 +1028,62 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         assert!(line.contains(r#"[id "1001"]"#), "{line}");
         assert!(line.contains("attack in q"), "{line}");
     }
+
+    /// Two reloads without the rule file, then ten with it: only what it
+    /// failed is compiled again, and a profile's own error stays.
+    #[test]
+    fn reloads_without_the_rule_file_compile_again_only_what_it_failed() {
+        let (rules, tmp) = test_rules_on_this_thread();
+        let saved = tmp.path().join("saved");
+        let profile = |id: &str| WafProfile {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        let broken = WafProfile {
+            paranoia_level: Some(9),
+            ..profile("broken")
+        };
+        let first = [profile("live"), profile("idle"), broken.clone()];
+        let live = {
+            let p = compile_profiles(&first);
+            let live = p.get("live").unwrap().unwrap();
+            assert_eq!(p.errors().len(), 1);
+            live
+        };
+        assert_eq!((rules.compiles(), rules.known()), (3, 3));
+        let defs = [profile("live"), profile("idle"), broken, profile("new")];
+        std::fs::rename(&rules.rules, &saved).unwrap();
+        for i in 1..=2 {
+            let p = compile_profiles(&defs);
+            assert!(Arc::ptr_eq(&live, &p.get("live").unwrap().unwrap()));
+            // taken now, the idle one was checked before but has no engine
+            for _ in 0..10 {
+                assert!(p.get("idle").unwrap().is_err());
+            }
+            let errors = p.errors();
+            assert_eq!(
+                errors.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+                ["broken", "idle", "new"]
+            );
+            assert!(errors[0].1.contains("paranoia_level"));
+            assert_eq!((rules.compiles(), rules.known()), (3 + 2 * i, 2));
+        }
+        std::fs::rename(&saved, &rules.rules).unwrap();
+        let active = {
+            let p = compile_profiles(&defs);
+            let idle = p.get("idle").unwrap().unwrap();
+            let errors = p.errors();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].0, "broken");
+            assert_eq!((rules.compiles(), rules.known()), (9, 4));
+            idle
+        };
+        for _ in 0..10 {
+            let p = compile_profiles(&defs);
+            assert!(Arc::ptr_eq(&live, &p.get("live").unwrap().unwrap()));
+            assert!(Arc::ptr_eq(&active, &p.get("idle").unwrap().unwrap()));
+            assert_eq!(p.errors().len(), 1);
+        }
+        assert_eq!((rules.compiles(), rules.known()), (9, 4));
+    }
 }
