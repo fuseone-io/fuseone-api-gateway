@@ -50,13 +50,37 @@ func (f *fakeSource) counts() (reads, builds int) {
 	return f.reads, f.builds
 }
 
+// Hold the new revision between its read and publication, so the extra
+// subscriber always joins during Changed.
+type heldUpdate struct {
+	*fakeSource
+	read, release chan struct{}
+}
+
+func (h *heldUpdate) SnapshotSince(ctx context.Context, env uuid.UUID, known int64) (repository.ConfigSnapshot, bool, error) {
+	snap, changed, err := h.fakeSource.SnapshotSince(ctx, env, known)
+	if changed && known == 7 {
+		close(h.read)
+		select {
+		case <-h.release:
+		case <-ctx.Done():
+			return repository.ConfigSnapshot{}, false, ctx.Err()
+		}
+	}
+	return snap, changed, err
+}
+
 // With a hundred data planes on an environment, checks that find nothing
 // new build no snapshot; a change made while one more subscribes reaches
 // every one of them.
 func TestUnchangedRevisionsBuildNoSnapshot(t *testing.T) {
-	src := &fakeSource{revs: map[uuid.UUID]int64{}}
+	src := &heldUpdate{
+		fakeSource: &fakeSource{revs: map[uuid.UUID]int64{}},
+		read:       make(chan struct{}), release: make(chan struct{}),
+	}
 	hub := NewHub(src)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	env := uuid.New()
 	src.set(env, 7)
 	subs := make([]*Sub, 100)
@@ -71,7 +95,9 @@ func TestUnchangedRevisionsBuildNoSnapshot(t *testing.T) {
 	reads, builds := src.counts()
 	for range 20 {
 		hub.RefreshAll(ctx)
-		_ = hub.Changed(ctx, env)
+		if err := hub.Changed(ctx, env); err != nil {
+			t.Fatal(err)
+		}
 	}
 	r, b := src.counts()
 	if b != builds {
@@ -80,27 +106,48 @@ func TestUnchangedRevisionsBuildNoSnapshot(t *testing.T) {
 	if r-reads != 40 {
 		t.Fatalf("%d revision reads for 40 checks", r-reads)
 	}
-	for _, s := range subs {
-		none(t, s)
+	// Both calls are synchronous. All sends to the buffered channels have
+	// completed, so there is no need for a timeout per subscriber.
+	for i, s := range subs {
+		select {
+		case snap := <-s.Updates():
+			t.Fatalf("subscriber %d unexpectedly received %d", i, snap.Revision)
+		default:
+		}
 	}
 
-	late := make(chan *Sub)
-	go func() {
-		sub, _, err := hub.Subscribe(ctx, env, "dp-late")
-		if err != nil {
-			t.Error(err)
-		}
-		late <- sub
-	}()
 	src.set(env, 8)
-	_ = hub.Changed(ctx, env)
-	for i, s := range subs {
+	done := make(chan error, 1)
+	go func() { done <- hub.Changed(ctx, env) }()
+	select {
+	case <-src.read:
+	case err := <-done:
+		t.Fatalf("change finished before the read barrier: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	sub, first, err := hub.Subscribe(ctx, env, "dp-late")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hub.Unsubscribe(sub)
+	if first.Revision != 7 || string(first.JSON) != `{"rev":7}` {
+		t.Fatalf("late subscriber started at %d %s", first.Revision, first.JSON)
+	}
+	close(src.release)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for i, s := range append(subs, sub) {
 		if got := next(t, s); got.Revision != 8 || string(got.JSON) != `{"rev":8}` {
 			t.Fatalf("subscriber %d got %d %s", i, got.Revision, got.JSON)
 		}
 	}
-	sub := <-late
-	defer hub.Unsubscribe(sub)
 	if _, b2 := src.counts(); b2-b != 1 {
 		t.Fatalf("%d snapshots built for one change", b2-b)
 	}

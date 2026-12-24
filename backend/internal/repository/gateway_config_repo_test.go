@@ -310,16 +310,27 @@ func BenchmarkSnapshotSince(b *testing.B) {
 	ctx := context.Background()
 	env := testdb.Env(b, pool, "bench")
 	var rev int64
+	put := func(kind, id string, value json.RawMessage) {
+		b.Helper()
+		n, err := repo.Put(ctx, env, kind, id, value)
+		if err != nil || n != rev+1 {
+			b.Fatalf("put %s/%s: want revision %d, got %d, err %v", kind, id, rev+1, n, err)
+		}
+		rev = n
+	}
 	for i := range 50 {
-		rev, _ = repo.Put(ctx, env, "upstreams", fmt.Sprint("u", i),
+		put("upstreams", fmt.Sprint("u", i),
 			raw(fmt.Sprintf(`{"id":"u%d","type":"roundrobin","nodes":{"10.0.0.%d:8080":1}}`, i, i)))
 	}
 	for i := range 500 {
-		rev, _ = repo.Put(ctx, env, "routes", fmt.Sprint("r", i), raw(fmt.Sprintf(
+		put("routes", fmt.Sprint("r", i), raw(fmt.Sprintf(
 			`{"id":"r%d","uri":"/api/v1/items/%d/*","methods":["GET","POST"],"upstream_id":"u%d",`+
 				`"plugins":{"limit-count":{"count":100,"time_window":60},"cors":{}}}`, i, i, i%50)))
 	}
-	full, _ := repo.Snapshot(ctx, env)
+	full, err := repo.Snapshot(ctx, env)
+	if err != nil || full.Revision != rev || rev != 550 || !json.Valid(full.JSON) {
+		b.Fatalf("benchmark setup: last write %d, snapshot revision %d, %d bytes, err %v", rev, full.Revision, len(full.JSON), err)
+	}
 	b.Logf("revision %d, %d bytes", rev, len(full.JSON))
 	for _, c := range []struct {
 		name  string
