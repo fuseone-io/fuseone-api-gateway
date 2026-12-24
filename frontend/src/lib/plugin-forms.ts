@@ -2564,6 +2564,200 @@ const THREAT_PROTECTION: PluginFormDef = {
 
 // --- Registry ---
 
+
+// --- FuseOne Gateway only ---
+
+const SCRIPT: PluginFormDef = {
+  pluginName: "script",
+  groups: [
+    {
+      title: "Script",
+      description: "Declare the phases you need as functions: request(r), response(r), body(r, text), log(r).",
+      fields: [
+        { key: "source", label: "Source (JavaScript)", type: "text", required: true, placeholder: "function request(r) {\n  r.setHeader(\"x-route\", r.routeId)\n}" },
+        { key: "on_error", label: "On Error", type: "enum", defaultValue: "fail", description: "fail answers 500 when the script throws, times out or runs out of memory; continue goes on as if it had not run", options: [
+          { value: "fail", label: "Fail (500)" },
+          { value: "continue", label: "Continue" },
+        ]},
+      ],
+    },
+    {
+      title: "Limits",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "timeout_ms", label: "Timeout", type: "integer", defaultValue: 10, min: 1, max: 1000, suffix: "ms", description: "Time of one call" },
+        { key: "memory_limit_mb", label: "Memory", type: "integer", defaultValue: 16, min: 1, max: 256, suffix: "MiB" },
+        { key: "max_body_size", label: "Max Body Size", type: "integer", defaultValue: 1048576, min: 1, max: 10485760, suffix: "bytes", description: "Bytes of the answer the body phase holds" },
+        { key: "read_request_body", label: "Read Request Body", type: "boolean", defaultValue: false, description: "r.body in the request phase" },
+      ],
+    },
+  ],
+}
+
+const CLIENT_CERT: PluginFormDef = {
+  pluginName: "client-cert",
+  groups: [
+    {
+      title: "Certificate",
+      fields: [
+        { key: "source", label: "Source", type: "enum", defaultValue: "tls", description: "Where the certificate comes from", options: [
+          { value: "tls", label: "TLS handshake (mTLS on the certificate)" },
+          { value: "header", label: "Header of a proxy in front" },
+          { value: "body", label: "JSON body field" },
+        ]},
+        { key: "header", label: "Header", type: "string", placeholder: "ssl-client-cert", description: "ingress-nginx: ssl-client-cert; Cloudflare: cf-client-cert-der-base64; Envoy: x-forwarded-client-cert", visibleWhen: { field: "source", value: "header" } },
+        { key: "trusted_addresses", label: "Trusted Proxies", type: "string-array", placeholder: "10.0.0.0/8", description: "Only these peers' header is believed: set it", visibleWhen: { field: "source", value: "header" } },
+        { key: "body_field", label: "Body Field", type: "string", placeholder: "certificate", visibleWhen: { field: "source", value: "body" } },
+        { key: "ca", label: "Certificate Authorities (PEM)", type: "text", description: "Required for a header or body; with TLS, the certificate entry's check is relied on when empty" },
+        { key: "required", label: "Required", type: "boolean", defaultValue: true, description: "Off: requests without a certificate go on, those with one are checked" },
+        { key: "check_validity", label: "Check Validity Dates", type: "boolean", defaultValue: true },
+      ],
+    },
+    {
+      title: "Names",
+      collapsible: true,
+      defaultOpen: false,
+      description: "To match the CN with a variable or a body field, set cn_match in the JSON editor: {\"var\": \"consumer_name\"}.",
+      fields: [
+        { key: "allowed_cn", label: "Allowed CNs", type: "string-array" },
+        { key: "blocked_cn", label: "Blocked CNs", type: "string-array" },
+        { key: "cn_first_label", label: "Compare First Label Only", type: "boolean", defaultValue: false, description: "acme of acme.devices.example" },
+      ],
+    },
+    {
+      title: "Revocation",
+      collapsible: true,
+      defaultOpen: false,
+      description: "Leave the mode empty to skip revocation checks.",
+      fields: [
+        { key: "revocation.mode", label: "Mode", type: "enum", options: [
+          { value: "crl", label: "CRL" },
+          { value: "ocsp", label: "OCSP" },
+        ]},
+        { key: "revocation.endpoints", label: "Endpoints", type: "string-array", placeholder: "https://pki.example.com/ca.crl", description: "Tried before the certificate's own" },
+        { key: "revocation.allowed_hosts", label: "Allowed Hosts", type: "string-array", placeholder: "pki.example.com", description: "Bounds what may be called" },
+        { key: "revocation.on_unavailable", label: "When Unavailable", type: "enum", options: [
+          { value: "fail", label: "Refuse" },
+          { value: "pass", label: "Let through" },
+        ]},
+        { key: "revocation.cache_ttl", label: "Cache TTL", type: "integer", min: 0, suffix: "s", placeholder: "3600" },
+        { key: "revocation.timeout_ms", label: "Timeout", type: "integer", min: 1, suffix: "ms", placeholder: "5000" },
+      ],
+    },
+    {
+      title: "Token Binding & Response",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "token_binding.header", label: "Bound Token Header", type: "string", placeholder: "authorization", description: "The token must carry the certificate's thumbprint (RFC 8705 cnf.x5t#S256); empty: not checked" },
+        { key: "rejected_code", label: "Rejected Status", type: "integer", defaultValue: 401, min: 400, max: 599 },
+        { key: "rejected_msg", label: "Rejected Message", type: "string", defaultValue: "Client certificate refused" },
+      ],
+    },
+  ],
+}
+
+const HMAC_SIGNATURE: PluginFormDef = {
+  pluginName: "hmac-signature",
+  groups: [
+    {
+      title: "Signature",
+      fields: [
+        { key: "scheme", label: "Sender", type: "enum", defaultValue: "plain", options: [
+          { value: "plain", label: "Custom (plain HMAC of the body)" },
+          { value: "github", label: "GitHub" },
+          { value: "stripe", label: "Stripe" },
+          { value: "slack", label: "Slack" },
+          { value: "shopify", label: "Shopify" },
+        ]},
+        { key: "secret", label: "Secret", type: "password", description: "Or a $secret:// or $env:// reference" },
+        { key: "secrets", label: "Secrets (rotation)", type: "string-array", description: "Several secrets while one is rotated: any of them signs" },
+        { key: "header", label: "Header", type: "string", placeholder: "the sender's", description: "Defaults to the sender's header" },
+        { key: "algorithm", label: "Algorithm", type: "enum", defaultValue: "sha256", visibleWhen: { field: "scheme", value: "plain" }, options: [
+          { value: "sha1", label: "SHA-1" },
+          { value: "sha256", label: "SHA-256" },
+          { value: "sha384", label: "SHA-384" },
+          { value: "sha512", label: "SHA-512" },
+        ]},
+        { key: "encoding", label: "Encoding", type: "enum", defaultValue: "hex", visibleWhen: { field: "scheme", value: "plain" }, options: [
+          { value: "hex", label: "Hex" },
+          { value: "base64", label: "Base64" },
+          { value: "base64url", label: "Base64url" },
+        ]},
+        { key: "prefix", label: "Prefix", type: "string", placeholder: "sha256=", visibleWhen: { field: "scheme", value: "plain" } },
+      ],
+    },
+    {
+      title: "Limits & Response",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "tolerance", label: "Timestamp Tolerance", type: "integer", defaultValue: 300, min: 0, suffix: "s", description: "Stripe and Slack; 0: not checked" },
+        { key: "max_body_size", label: "Max Body Size", type: "integer", defaultValue: 1048576, min: 1, suffix: "bytes" },
+        { key: "rejected_code", label: "Rejected Status", type: "integer", defaultValue: 401, min: 400, max: 599 },
+        { key: "rejected_msg", label: "Rejected Message", type: "string", defaultValue: "Invalid signature" },
+      ],
+    },
+  ],
+}
+
+const CLIENT_IP_ALLOWLIST: PluginFormDef = {
+  pluginName: "client-ip-allowlist",
+  groups: [
+    {
+      title: "Clients",
+      fields: [
+        { key: "client_id_source", label: "Client From", type: "enum", defaultValue: "oauth", options: [
+          { value: "oauth", label: "OIDC JWT token (the validated token's client)" },
+          { value: "consumer", label: "Application (consumer)" },
+          { value: "var", label: "Variable" },
+          { value: "token_request", label: "Token request (/token route)" },
+        ]},
+        { key: "client_id_var", label: "Variable", type: "string", placeholder: "http_x_client_id", visibleWhen: { field: "client_id_source", value: "var" } },
+        { key: "rules", label: "Rules", type: "json", required: true, description: "[{\"client_id\": \"app-a\", \"ips\": \"10.0.0.1, 200.10.0.0/24\"}]: IPs and CIDRs per client" },
+        { key: "unknown_client_action", label: "Unknown Clients", type: "enum", defaultValue: "deny", options: [
+          { value: "deny", label: "Deny" },
+          { value: "allow", label: "Allow (rules bind only the registered)" },
+        ]},
+      ],
+    },
+    {
+      title: "Response",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "rejected_code", label: "Rejected Status", type: "integer", defaultValue: 403, min: 400, max: 599 },
+        { key: "max_body_size", label: "Max Body Size", type: "integer", defaultValue: 16384, min: 1, max: 1048576, suffix: "bytes", visibleWhen: { field: "client_id_source", value: "token_request" } },
+      ],
+    },
+  ],
+}
+
+const GEOIP_RESTRICTION: PluginFormDef = {
+  pluginName: "geoip-restriction",
+  groups: [
+    {
+      title: "Rules",
+      description: "A rule is {\"country\": \"BR\"}, {\"continent\": \"EU\"} or {\"latitude\": -23.55, \"longitude\": -46.63, \"distance\": 50000} (meters). Deny wins; with allow rules, clients in none are refused.",
+      fields: [
+        { key: "allow", label: "Allow", type: "json", placeholder: "[{\"country\": \"BR\"}]" },
+        { key: "deny", label: "Deny", type: "json", placeholder: "[{\"country\": \"PT\"}]" },
+        { key: "fail_on_unknown", label: "Refuse Unknown Addresses", type: "boolean", defaultValue: true, description: "Addresses the GeoIP database does not know, private ones among them" },
+      ],
+    },
+    {
+      title: "Response",
+      collapsible: true,
+      defaultOpen: false,
+      fields: [
+        { key: "rejected_code", label: "Rejected Status", type: "integer", defaultValue: 403, min: 400, max: 599 },
+        { key: "rejected_msg", label: "Rejected Message", type: "string", defaultValue: "You're not allowed to access this resource" },
+      ],
+    },
+  ],
+}
+
 export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   // Authentication
   "key-auth": KEY_AUTH,
@@ -2657,6 +2851,12 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   "http-callout": HTTP_CALLOUT,
   "data-masking": DATA_MASKING,
   "threat-protection": THREAT_PROTECTION,
+  // FuseOne Gateway only
+  script: SCRIPT,
+  "client-cert": CLIENT_CERT,
+  "hmac-signature": HMAC_SIGNATURE,
+  "client-ip-allowlist": CLIENT_IP_ALLOWLIST,
+  "geoip-restriction": GEOIP_RESTRICTION,
 }
 
 // --- Application (consumer) credentials ---
