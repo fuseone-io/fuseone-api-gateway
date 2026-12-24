@@ -11,6 +11,14 @@ Version 2.0, whose NOTICE file reads:
     This product includes software developed at
     The Apache Software Foundation (http://www.apache.org/).
 
+fuseone-gw includes coraza-rs (https://github.com/networking-incubator/coraza-rs),
+Copyright Coraza Kubernetes Operator contributors, licensed under the Apache
+License, Version 2.0: a Rust implementation based on OWASP Coraza
+(https://github.com/corazawaf/coraza), created by Juan Pablo Tosso and the
+OWASP Coraza contributors, also licensed under the Apache License, Version 2.0.
+Its SQL injection and XSS detection derives from libinjection, under the
+BSD 3-Clause license; see gateway/THIRD-PARTY-NOTICES.txt.
+
 FuseOne API Gateway is an independent project, not affiliated with or endorsed
 by The Apache Software Foundation. Apache, Apache APISIX and APISIX are
 trademarks of The Apache Software Foundation.
