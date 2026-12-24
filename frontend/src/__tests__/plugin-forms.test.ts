@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, it, expect } from "vitest"
-import { PLUGIN_FORM_REGISTRY, credentialForm, addArrayItem, type PluginFieldDef } from "@/lib/plugin-forms"
+import { PLUGIN_FORM_REGISTRY, credentialForm, addArrayItem, jsonFieldText, parseJsonField, type PluginFieldDef } from "@/lib/plugin-forms"
+import { jsonSchemaToFormDef } from "@/components/flow/schema-to-form"
 
 function fieldsOf(plugin: string): PluginFieldDef[] {
   const def = PLUGIN_FORM_REGISTRY[plugin]
@@ -265,5 +266,65 @@ describe("grpc-web form", () => {
     expect(size?.type).toBe("integer")
     expect(size?.defaultValue).toBe(67108864)
     expect(fields.find((f) => f.key === "cors_allow_headers")?.defaultValue).toBe("content-type,x-grpc-web,x-user-agent")
+  })
+})
+
+describe("JSON fields", () => {
+  it("are kept as JSON values, not as their text", () => {
+    for (const [plugin, def] of Object.entries(PLUGIN_FORM_REGISTRY)) {
+      for (const f of def.groups.flatMap((g) => g.fields)) {
+        if (/\(JSON/.test(f.label)) expect(f.type, `${plugin}.${f.key}`).toBe("json")
+      }
+    }
+  })
+
+  it("parse what is typed: empty is unset, invalid JSON an error", () => {
+    expect(parseJsonField("")).toEqual({ value: undefined })
+    expect(parseJsonField("  ")).toEqual({ value: undefined })
+    expect(parseJsonField('[{"name": "a", "source": "$.a"}]')).toEqual({ value: [{ name: "a", source: "$.a" }] })
+    expect(parseJsonField("[1,")).toHaveProperty("error")
+  })
+
+  it("show a stored value as its JSON", () => {
+    expect(jsonFieldText(undefined)).toBe("")
+    expect(jsonFieldText([{ id: 1 }])).toBe('[\n  {\n    "id": 1\n  }\n]')
+    // a value saved as text by older forms is shown as it is
+    expect(jsonFieldText('[{"id": 1}]')).toBe('[{"id": 1}]')
+  })
+
+  it("come from object and complex array schemas", () => {
+    const def = jsonSchemaToFormDef("x", {
+      type: "object",
+      properties: {
+        headers: { type: "object" },
+        rules: { type: "array", items: { type: "object" } },
+        tags: { type: "array", items: { type: "string" } },
+      },
+    })
+    const types = Object.fromEntries((def?.groups ?? []).flatMap((g) => g.fields).map((f) => [f.key, f.type]))
+    expect(types).toMatchObject({ headers: "json", rules: "json", tags: "string-array" })
+  })
+})
+
+describe("http-callout form", () => {
+  it("has the callout's new settings, typed as the gateway reads them", () => {
+    expect(field("http-callout", "exit_on_status")?.type).toBe("integer-array")
+    expect(field("http-callout", "extract")?.type).toBe("json")
+    expect(field("http-callout", "variables")?.type).toBe("json")
+    expect(field("http-callout", "error_condition")?.type).toBe("json")
+    expect(field("http-callout", "ignore_timeouts")?.type).toBe("boolean")
+    expect(field("http-callout", "body")?.type).toBe("text")
+  })
+
+  it("runs on the request, the response or after it", () => {
+    const phase = field("http-callout", "phase")
+    expect(phase?.type).toBe("enum")
+    expect(phase?.options?.map((o) => o.value)).toEqual(["request", "response", "log"])
+    expect(field("http-callout", "max_body_size")?.type).toBe("integer")
+    // after the response there is nothing to refuse nor to set
+    const groups = PLUGIN_FORM_REGISTRY["http-callout"].groups
+    for (const title of ["Response Extraction", "Error Handling"]) {
+      expect(groups.find((g) => g.title === title)?.visibleWhen, title).toEqual({ field: "phase", notValue: "log" })
+    }
   })
 })

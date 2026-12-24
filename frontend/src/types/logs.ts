@@ -26,6 +26,28 @@ export interface LogRecord {
   span_id: string | null
   /** What the WAF found, when a profile inspected the request. */
   waf?: WafVerdict | null
+  /** What the request's http-callout calls did. */
+  callouts?: CalloutEvent[] | null
+}
+
+export type CalloutOutcome = "ok" | "rejected" | "failed" | "failed_ignored" | "dispatched"
+
+/** One http-callout call, as the gateway records it. */
+export interface CalloutEvent {
+  event: CalloutOutcome
+  /** The configured URL, without its query, fragment and credentials. */
+  url: string
+  duration_ms: number
+  status?: number
+  cached?: boolean
+  /** The status the request was answered with. */
+  rejected_with?: number
+  /** The start of the answer that refused the request. */
+  body?: string
+  error?: string
+  timeout?: boolean
+  /** The setting that let a failed call's request through. */
+  swallowed_by?: string
 }
 
 /** The WAF's verdict on a request. */
@@ -62,6 +84,8 @@ export interface LogFilters {
   client_ip: string
   trace_id: string
   q: string
+  /** An outcome some callout of the request had, or "events". */
+  callout: string
 }
 
 export type LogEngineType = "none" | "logstore"

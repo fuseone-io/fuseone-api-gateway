@@ -29,6 +29,11 @@ describe("logsQuery", () => {
     expect(q.get("q")).toBe("/pay")
     expect(q.get("cursor")).toBe("123.01X")
   })
+
+  it("asks for the requests whose callouts had an outcome", () => {
+    expect(logsQuery({ ...DEFAULT_FILTERS, callout: "rejected" }, NOW).get("callout")).toBe("rejected")
+    expect(logsQuery(DEFAULT_FILTERS, NOW).has("callout")).toBe(false)
+  })
 })
 
 describe("statusTone", () => {

@@ -177,7 +177,7 @@ function propertyToFieldDef(
         key,
         label,
         description: prop.description,
-        type: "text",
+        type: "json",
         required: isRequired,
         placeholder: "Enter as JSON array",
       }
@@ -188,7 +188,7 @@ function propertyToFieldDef(
         key,
         label,
         description: prop.description,
-        type: "text",
+        type: "json",
         required: isRequired,
         placeholder: "Enter as JSON object",
       }

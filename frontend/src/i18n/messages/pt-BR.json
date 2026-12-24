@@ -2782,7 +2782,32 @@
     "responseBytes": "Tamanho da resposta",
     "empty": "Nenhuma requisição com esses filtros neste período.",
     "loadMore": "Carregar mais",
-    "scanned": "{records} registros · {files} arquivos lidos · {skipped} de {groups} row groups pulados"
+    "scanned": "{records} registros · {files} arquivos lidos · {skipped} de {groups} row groups pulados",
+    "callouts": {
+      "title": "Callouts",
+      "filter": "Resultado do callout",
+      "any": "Qualquer callout",
+      "only": {
+        "events": "Callout recusou ou falhou",
+        "rejected": "Callout recusou",
+        "failed": "Callout falhou",
+        "failed_ignored": "Callout falhou, seguiu",
+        "ok": "Callout aprovou",
+        "dispatched": "Callout em segundo plano"
+      },
+      "outcome": {
+        "ok": "Aprovou",
+        "rejected": "Recusou",
+        "failed": "Falhou",
+        "failed_ignored": "Falhou, seguiu",
+        "dispatched": "Enviado em segundo plano"
+      },
+      "status": "respondeu",
+      "rejectedWith": "cliente recebeu",
+      "cached": "do cache",
+      "timeout": "timeout",
+      "swallowedBy": "Liberado por"
+    }
   },
   "logEngine": {
     "title": "Motor de logs: {name}",
