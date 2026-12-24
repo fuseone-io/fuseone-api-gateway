@@ -309,7 +309,12 @@ impl Upload {
             };
             if let Err(e) = written {
                 // a file past the buffer was going up in parts: drop them
-                let _ = w.into_inner().abort().await;
+                if let Err(cleanup) = w.into_inner().abort().await {
+                    return Err(format!(
+                        "upload {path}: {e}; aborting its parts failed too, they may \
+                         remain in the bucket: {cleanup}"
+                    ));
+                }
                 return Err(fail(&e));
             }
             done.bytes += w.bytes_written();
