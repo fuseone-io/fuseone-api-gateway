@@ -140,6 +140,7 @@ struct WafOutcome {
 
 /// Counts and logs what the WAF found, and ends its transaction.
 fn waf_done(inspection: crate::waf::Inspection, route: &str) -> WafOutcome {
+    let inspection = inspection.finish();
     let profile = inspection.profile().to_string();
     let matched = inspection.matched();
     let verdict = match (inspection.blocked(), matched.is_empty()) {
@@ -160,12 +161,10 @@ fn waf_done(inspection: crate::waf::Inspection, route: &str) -> WafOutcome {
         .waf_requests
         .with_label_values(&[profile.as_str(), verdict])
         .inc();
-    let rules = inspection.matches_json();
-    inspection.finish();
     WafOutcome {
         profile,
         verdict,
-        rules,
+        rules: inspection.matches_json(),
     }
 }
 
@@ -1484,6 +1483,49 @@ fn client_went_away(e: &pingora::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_logging_phase_runs_before_the_verdict() {
+        use crate::waf::{Options, Request, RuleSet, Waf};
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules.conf");
+        std::fs::write(
+            &rules,
+            "SecAction \"id:81001,phase:5,pass,log,msg:'completion'\"\n",
+        )
+        .unwrap();
+        let set = RuleSet::new(&Options {
+            rules,
+            error_log: None,
+        })
+        .unwrap();
+        let profile = crate::config::WafProfile {
+            id: "logging-phase".into(),
+            ..Default::default()
+        };
+        let waf = Waf::load(&set, &profile).unwrap();
+        let mut i = waf.begin(&Request {
+            method: "GET",
+            uri: "/",
+            version: http::Version::HTTP_11,
+            headers: &http::HeaderMap::new(),
+            replaced: &[],
+            client: None,
+            server: None,
+        });
+        i.body(b"");
+        i.response_headers(200, http::Version::HTTP_11, &http::HeaderMap::new());
+        i.response_end();
+        assert!(i.matched().is_empty());
+        let detected = crate::metrics::metrics()
+            .waf_requests
+            .with_label_values(&["logging-phase", "detected"]);
+        let before = detected.get();
+        let outcome = super::waf_done(i, "orders");
+        assert_eq!(outcome.verdict, "detected", "what the log store keeps");
+        assert!(outcome.rules.unwrap().contains("81001"));
+        assert_eq!(detected.get(), before + 1);
+    }
 
     #[test]
     fn logged_status_is_499_when_the_client_left_before_any_response() {

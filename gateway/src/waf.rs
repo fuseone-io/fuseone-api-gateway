@@ -300,6 +300,7 @@ pub struct Waf {
     profile: Arc<str>,
     engine: coraza::Waf,
     mode: Mode,
+    inspect_response: bool,
     error_log: Option<Arc<Mutex<File>>>,
 }
 
@@ -426,6 +427,7 @@ impl Waf {
             profile: profile.id.as_str().into(),
             engine,
             mode,
+            inspect_response: profile.response,
             error_log: rules.error_log.clone(),
         })
     }
@@ -472,6 +474,7 @@ pub struct Inspection {
     profile: Arc<str>,
     tx: Transaction,
     mode: Mode,
+    inspect_response: bool,
     blocked: Option<Block>,
     /// The response body kept for the rules, up to their limit.
     response: Option<Vec<u8>>,
@@ -516,6 +519,7 @@ impl Waf {
             profile: self.profile.clone(),
             tx,
             mode: self.mode,
+            inspect_response: self.inspect_response,
             blocked: None,
             response: None,
             response_limit: 0,
@@ -560,7 +564,7 @@ impl Inspection {
         version: http::Version,
         headers: &http::HeaderMap,
     ) -> bool {
-        if self.blocked.is_some() {
+        if !self.inspect_response || self.blocked.is_some() {
             return false;
         }
         for (name, value) in headers {
@@ -628,11 +632,12 @@ impl Inspection {
         (!matches.is_empty()).then(|| serde_json::to_string(&matches).unwrap_or_default())
     }
 
-    /// Runs the logging phase (phase 5).
-    pub fn finish(mut self) {
+    /// Runs phase 5 before the gateway reads the final list of matches.
+    pub fn finish(mut self) -> Self {
         if let Err(e) = self.tx.process_logging() {
             log::warn!("waf: audit log: {e}");
         }
+        self
     }
 
     fn note(&mut self, interruption: Option<coraza::transaction::Interruption>) {
@@ -901,6 +906,21 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         assert_eq!(i.blocked(), None);
         i.body(b"note=some+evil+payload");
         assert_eq!(i.blocked().map(|b| b.rule_id), Some(1003));
+    }
+
+    #[test]
+    fn without_response_inspection_no_response_rule_runs() {
+        for enabled in [true, false] {
+            let waf = load(serde_json::json!({"id":"p", "response": enabled}));
+            let h = headers(&[]);
+            let mut inspection = waf.begin(&get("/", &h));
+            inspection.body(b"");
+            assert!(inspection.matched().is_empty());
+            inspection.response_headers(500, http::Version::HTTP_11, &http::HeaderMap::new());
+            inspection.response_end();
+            let expected = if enabled { vec![1006] } else { vec![] };
+            assert_eq!(inspection.matched(), expected, "response = {enabled}");
+        }
     }
 
     #[test]

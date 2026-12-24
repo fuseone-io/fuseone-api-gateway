@@ -614,7 +614,7 @@ fuseone-gw --config config.json --waf-rules crs.conf
 | `exclude` | — | Core Rule Set groups left out, by number: 933 (PHP), 944 (Java), 954 (IIS)... Only attack groups, not those that score and report |
 | `remove_rules` | — | Rules left out, by id or range: `"942100"`, `"942100-942199"` |
 | `directives` | — | SecLang run after the rule set: exceptions, custom rules. `Include` is refused |
-| `response` | `false` | Inspect responses too, for detection only |
+| `response` | `false` | Inspect responses too (status, headers and body), for detection only; off, no response rule runs |
 | `body_limit` | 1 MiB | Most request body bytes inspected, up to 64 MiB |
 | `routes` | — | Routes inspected, by id |
 | `services` | — | Services whose routes are inspected, by id |
