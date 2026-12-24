@@ -8,9 +8,9 @@
 
 use crate::ipmatch::IpMatcher;
 use crate::plugins::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
+use crate::realip::parse_ip;
 use serde::Deserialize;
 use serde_json::Value;
-use std::net::IpAddr;
 
 const NAME: &str = "real-ip";
 
@@ -78,33 +78,6 @@ impl RealIp {
         }
         Some(xff[idx + 1..].trim_start_matches(' ').to_string())
     }
-}
-
-/// `ip`, `ip:port`, `[v6]` or `[v6]:port` to the IP, if valid.
-fn parse_ip(addr: &str) -> Option<IpAddr> {
-    let (host, port) = if addr.starts_with('[') {
-        match addr.rfind("]:") {
-            _ if addr.ends_with(']') => (addr, None),
-            Some(i) => (&addr[..=i], Some(&addr[i + 2..])),
-            None => return None,
-        }
-    } else if addr.matches(':').count() == 1 {
-        let (h, p) = addr.split_once(':')?;
-        (h, Some(p))
-    } else {
-        (addr, None)
-    };
-    // As APISIX: a port that is not a number is ignored, a numeric one checked.
-    if let Some(port) = port.and_then(|p| p.parse::<i64>().ok()) {
-        if !(1..=65535).contains(&port) {
-            return None;
-        }
-    }
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    host.parse().ok()
 }
 
 impl Plugin for RealIp {

@@ -4334,3 +4334,58 @@ fn active_checks_run_before_the_first_request() {
         probes.load(Ordering::SeqCst) > 0
     });
 }
+
+/// With --real-ip-header, the client a trusted proxy names is the client of
+/// everything: route matching, the WAF, the upstream's X-Real-IP; the hop
+/// is what X-Forwarded-For gets.
+#[test]
+fn the_listener_takes_the_client_from_trusted_proxies_before_the_route() {
+    let up = start_echo_upstream();
+    let mut config = base_config(up);
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "partners", "uri": "/partners", "upstream_id": "u1",
+        "remote_addrs": ["203.0.113.0/24"]
+    }));
+    config["waf_profiles"] = json!([{"id": "strict", "mode": "block", "routes": ["open"]}]);
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(
+        &rules,
+        r#"SecRule REMOTE_ADDR "@ipMatch 203.0.113.66" "id:2001,phase:1,deny,status:403""#,
+    )
+    .unwrap();
+    let gw = start_gateway_with(
+        config,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+            "--waf-rules",
+            rules.to_str().unwrap(),
+        ],
+    );
+    let c = client();
+    let get = |path: &str, xff: Option<&str>| {
+        let mut r = c.get(format!("{}{path}", gw.base));
+        if let Some(v) = xff {
+            r = r.header("x-forwarded-for", v);
+        }
+        r.send().unwrap()
+    };
+    // the route's remote_addrs see the client
+    let r = get("/partners", Some("203.0.113.9"));
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(echo["headers"]["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+    assert_eq!(get("/partners", None).status(), 404);
+    // read right to left: a client cannot pass for another on the left
+    assert_eq!(
+        get("/partners", Some("203.0.113.9, 198.51.100.7")).status(),
+        404
+    );
+    // the WAF sees the client too
+    assert_eq!(get("/get", Some("203.0.113.66")).status(), 403);
+    assert_eq!(get("/get", Some("203.0.113.67")).status(), 200);
+}

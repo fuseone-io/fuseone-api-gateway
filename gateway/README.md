@@ -117,6 +117,35 @@ and fuseone-gw refuses (400): header names with characters outside the
 token set (nginx drops those headers), the absolute form
 (`GET http://host/path`), HTTP/0.9.
 
+### The client's address behind proxies
+
+Behind an ingress, a load balancer or a CDN, the connection comes from the last proxy.
+With `--real-ip-header` the gateway takes the client from the header those proxies set,
+as nginx's `set_real_ip_from` / `real_ip_header` or Envoy's trusted hops, but only on
+connections from `--trusted-addresses`:
+
+```sh
+fuseone-gw --trusted-addresses 10.0.0.0/8 --real-ip-header X-Forwarded-For       # ingress
+fuseone-gw --trusted-addresses 173.245.48.0/20,... --real-ip-header CF-Connecting-IP  # Cloudflare
+```
+
+(`FUSEONE_GW_TRUSTED_ADDRESSES`, `FUSEONE_GW_REAL_IP_HEADER`.) It is a setting of the
+deployment, not of an API: the address is taken as the request comes in, before the route
+is chosen, so routes' `remote_addrs` and `vars`, platform flows, the WAF (`REMOTE_ADDR`),
+every plugin (`remote_addr`), the logs and the upstream's `X-Real-IP` see the client.
+
+- `X-Forwarded-For`, all its headers in order, is read right to left: the first address
+  that is not a trusted proxy is the client, so what a client writes on the left is not
+  believed. An address that cannot be read ends the search (the request keeps the
+  connection's address); when every address is trusted, the leftmost.
+- Another header (`X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`...) is one address,
+  sent once: sent twice, or not an address, the connection's address stays.
+- The upstream's `X-Forwarded-For` gets the proxy the request came through, after what
+  it was sent; `$realip_remote_addr` is that proxy's address.
+- The `real-ip` plugin still works (APISIX's) and runs later, in the rewrite phase: route
+  matching, flows and the WAF do not see what it sets. Prefer the flags.
+- Stream routes (TCP, UDP) keep the connection's address.
+
 ## Secrets
 
 Plugin settings and certificates can name a secret instead of holding it, as in
@@ -715,7 +744,7 @@ not set it.
 | limit-req | ✅ | local policy; leaky bucket, delay or reject, `var` and `var_combination` keys |
 | limit-conn | ✅ | local policy; single form and rules, delay or reject, allow_degradation |
 | proxy-rewrite | ✅ | uri, regex_uri, host, method, headers |
-| real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin |
+| real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin (behind proxies, prefer `--real-ip-header`) |
 | request-id | ✅ | uuid, uuidv7, nanoid, ksuid, range_id; header to upstream and client |
 | cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
 | ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist, CIDR, IPv6, rejected_code/msg |
