@@ -751,6 +751,7 @@ not set it.
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
+| hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
 | script | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's Groovy/JavaScript policies: JavaScript (QuickJS) run on the request, the answer's headers, its body and after it; reads the gateway's variables, sets headers, path, status and `$ctx_` variables, or answers; time, memory and stack limits, no I/O; fails closed (see below) |
 | client-ip-allowlist | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's client IP allowlist: the source IPs and networks each OAuth2 client may call from; the client from oidc-jwt's token, the consumer, a variable, or the token request itself on an authorization server's `/token` route (Basic, form `client_id` and `client_assertion` must agree; ambiguous requests refused); unknown clients denied or allowed (see below) |
@@ -900,6 +901,36 @@ The client is left in `$ctx_client_ip_allowlist_client_id` and its address in
 `fuseone_gw::client_ip_allowlist`) and counted in `fuseone_gw_client_ip_allowlist_total`
 by route and outcome. The rules are compiled once per configuration: a request costs a
 map lookup and a few comparisons, and nothing is ever resolved by DNS.
+### hmac-signature
+
+Checks a webhook's signature: the HMAC its sender computed over the body with a secret
+both share. Ported from FuseOne's Gravitee policy, with the common senders' schemes:
+
+| `scheme` | Header (default) | Signed | Signature |
+|---|---|---|---|
+| `plain` | `x-signature` | the body | `prefix` + `encoding` of the `algorithm` HMAC |
+| `github` | `x-hub-signature-256` | the body | `sha256=<hex>`, SHA-256 |
+| `stripe` | `stripe-signature` | `<t>.<body>` | `t=<unix>,v1=<hex>` (several `v1` while Stripe rolls a secret), SHA-256 |
+| `slack` | `x-slack-signature` | `v0:<timestamp>:<body>` | `v0=<hex>`, SHA-256; the timestamp in `x-slack-request-timestamp` |
+| `shopify` | `x-shopify-hmac-sha256` | the body | base64, SHA-256 |
+
+| Setting | |
+|---|---|
+| `secret`, `secrets` | the shared secret, or several (a new and an old one while it is rotated): any of them signs. `$secret://` and `$env://` references work as elsewhere; one that could not be resolved makes the route fail to load (never a key) |
+| `header` | the scheme's |
+| `algorithm` | `plain` only: `sha1`, `sha256` (default), `sha384`, `sha512` |
+| `encoding` | `plain` only: `hex` (default, any case), `base64`, `base64url` |
+| `prefix` | `plain` only: text before the signature (`sha1=`) |
+| `tolerance` | 300: seconds a Stripe or Slack timestamp may be from now (0: not checked) |
+| `max_body_size` | 1 MiB: a larger body is answered 413, not signed in part |
+| `rejected_code`, `rejected_msg` | 401, `Invalid signature` |
+
+Gravitee's defaults were `X-Front-Signature`, SHA-1 and base64:
+`{"secret": "...", "header": "X-Front-Signature", "algorithm": "sha1", "encoding": "base64"}`.
+Signatures are compared in constant time, every secret against every signature given.
+Priority 2540, with the auth plugins. Refusals log a JSON line at warn on
+`fuseone_gw::hmac_signature`; `fuseone_gw_hmac_signature_total{route,outcome}` counts
+`ok`, `missing`, `malformed`, `invalid`, `stale` and `too_large`.
 
 ### script
 

@@ -39,6 +39,7 @@ pub struct Metrics {
     pub scripts: IntCounterVec,
     pub script_seconds: HistogramVec,
     pub client_ip_allowlist: IntCounterVec,
+    pub hmac_signatures: IntCounterVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -188,6 +189,13 @@ pub fn metrics() -> &'static Metrics {
             "fuseone_gw_callout_total",
             "http-callout calls, by route and outcome: ok, rejected, failed \
              (the request was answered) or failed_ignored (it went on)",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        hmac_signatures: register_int_counter_vec!(
+            "fuseone_gw_hmac_signature_total",
+            "hmac-signature checks, by route and outcome: ok, missing, \
+             malformed, invalid, stale or too_large",
             &["route", "outcome"]
         )
         .unwrap(),
