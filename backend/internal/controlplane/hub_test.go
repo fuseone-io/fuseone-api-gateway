@@ -16,11 +16,14 @@ import (
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
-// fakeSource serves a settable revision per environment.
+// fakeSource serves a settable revision per environment. `reads` counts
+// the reads, `builds` those that made a snapshot (the revision was newer
+// than the one known).
 type fakeSource struct {
-	mu    sync.Mutex
-	revs  map[uuid.UUID]int64
-	reads int
+	mu     sync.Mutex
+	revs   map[uuid.UUID]int64
+	reads  int
+	builds int
 }
 
 func (f *fakeSource) set(env uuid.UUID, rev int64) {
@@ -29,12 +32,78 @@ func (f *fakeSource) set(env uuid.UUID, rev int64) {
 	f.revs[env] = rev
 }
 
-func (f *fakeSource) Snapshot(_ context.Context, env uuid.UUID) (repository.ConfigSnapshot, error) {
+func (f *fakeSource) SnapshotSince(_ context.Context, env uuid.UUID, known int64) (repository.ConfigSnapshot, bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
 	rev := f.revs[env]
-	return repository.ConfigSnapshot{Revision: rev, JSON: json.RawMessage(fmt.Sprintf(`{"rev":%d}`, rev))}, nil
+	if rev <= known {
+		return repository.ConfigSnapshot{Revision: rev}, false, nil
+	}
+	f.builds++
+	return repository.ConfigSnapshot{Revision: rev, JSON: json.RawMessage(fmt.Sprintf(`{"rev":%d}`, rev))}, true, nil
+}
+
+func (f *fakeSource) counts() (reads, builds int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads, f.builds
+}
+
+// With a hundred data planes on an environment, checks that find nothing
+// new build no snapshot; a change made while one more subscribes reaches
+// every one of them.
+func TestUnchangedRevisionsBuildNoSnapshot(t *testing.T) {
+	src := &fakeSource{revs: map[uuid.UUID]int64{}}
+	hub := NewHub(src)
+	ctx := context.Background()
+	env := uuid.New()
+	src.set(env, 7)
+	subs := make([]*Sub, 100)
+	for i := range subs {
+		sub, snap, err := hub.Subscribe(ctx, env, fmt.Sprint("dp-", i))
+		if err != nil || snap.Revision != 7 {
+			t.Fatalf("subscribe %d: %d %v", i, snap.Revision, err)
+		}
+		defer hub.Unsubscribe(sub)
+		subs[i] = sub
+	}
+	reads, builds := src.counts()
+	for range 20 {
+		hub.RefreshAll(ctx)
+		_ = hub.Changed(ctx, env)
+	}
+	r, b := src.counts()
+	if b != builds {
+		t.Fatalf("%d snapshots built in 20 cycles without a change", b-builds)
+	}
+	if r-reads != 40 {
+		t.Fatalf("%d revision reads for 40 checks", r-reads)
+	}
+	for _, s := range subs {
+		none(t, s)
+	}
+
+	late := make(chan *Sub)
+	go func() {
+		sub, _, err := hub.Subscribe(ctx, env, "dp-late")
+		if err != nil {
+			t.Error(err)
+		}
+		late <- sub
+	}()
+	src.set(env, 8)
+	_ = hub.Changed(ctx, env)
+	for i, s := range subs {
+		if got := next(t, s); got.Revision != 8 || string(got.JSON) != `{"rev":8}` {
+			t.Fatalf("subscriber %d got %d %s", i, got.Revision, got.JSON)
+		}
+	}
+	sub := <-late
+	defer hub.Unsubscribe(sub)
+	if _, b2 := src.counts(); b2-b != 1 {
+		t.Fatalf("%d snapshots built for one change", b2-b)
+	}
 }
 
 func next(t *testing.T, s *Sub) repository.ConfigSnapshot {
@@ -217,16 +286,16 @@ type pausedSource struct {
 	resume  chan struct{}
 }
 
-func (p *pausedSource) Snapshot(ctx context.Context, env uuid.UUID) (repository.ConfigSnapshot, error) {
+func (p *pausedSource) SnapshotSince(ctx context.Context, env uuid.UUID, known int64) (repository.ConfigSnapshot, bool, error) {
 	first := false
 	p.once.Do(func() { first = true })
 	if !first {
-		return p.fakeSource.Snapshot(ctx, env)
+		return p.fakeSource.SnapshotSince(ctx, env, known)
 	}
-	snap, err := p.fakeSource.Snapshot(ctx, env)
+	snap, changed, err := p.fakeSource.SnapshotSince(ctx, env, known)
 	close(p.reading)
 	<-p.resume
-	return snap, err
+	return snap, changed, err
 }
 
 func TestAChangeDuringTheFirstSubscriptionIsNotMissed(t *testing.T) {
