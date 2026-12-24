@@ -2442,6 +2442,11 @@ const HTTP_CALLOUT: PluginFormDef = {
     {
       title: "External Service",
       fields: [
+        { key: "phase", label: "Phase", type: "enum", defaultValue: "request", options: [
+          { value: "request", label: "Request (before proxying)" },
+          { value: "response", label: "Response (before it is sent)" },
+          { value: "log", label: "After the response" },
+        ], description: "Request: before proxying. Response: once the upstream answered; templates read $status and $upstream_http_<header>, a refusal replaces the answer and extracted fields become response headers. After the response: in the background, with $response_body; it cannot refuse nor set anything." },
         { key: "uri", label: "Service URL", type: "string", required: true, placeholder: "http://auth-service:8080/validate", description: "URL of the external service to call. Supports $var substitution (e.g., $http_authorization, $request_uri)." },
         { key: "method", label: "HTTP Method", type: "enum", defaultValue: "GET", options: [
           { value: "GET", label: "GET" },
@@ -2459,6 +2464,7 @@ const HTTP_CALLOUT: PluginFormDef = {
     },
     {
       title: "Response Extraction",
+      visibleWhen: { field: "phase", notValue: "log" },
       description: "Extract fields from the callout response and inject them as request headers sent to the upstream.",
       collapsible: true,
       defaultOpen: true,
@@ -2469,6 +2475,7 @@ const HTTP_CALLOUT: PluginFormDef = {
     },
     {
       title: "Error Handling",
+      visibleWhen: { field: "phase", notValue: "log" },
       description: "3 modes: (1) Default — ignore all errors. (2) Exit on Error — stop on ANY failure. (3) Exit on Status — stop only on specific HTTP codes, connection/timeout errors are ignored.",
       collapsible: true,
       defaultOpen: false,
@@ -2487,6 +2494,7 @@ const HTTP_CALLOUT: PluginFormDef = {
       defaultOpen: false,
       fields: [
         { key: "fire_and_forget", label: "Fire-and-Forget", type: "boolean", defaultValue: false, description: "Execute callout asynchronously without waiting for response." },
+        { key: "max_body_size", label: "Max Body Size", type: "integer", defaultValue: 65536, suffix: "bytes", min: 1, max: 10485760, description: "Bytes of the request or response body that $request_body and $response_body send." },
         { key: "cache_ttl", label: "Cache TTL", type: "integer", defaultValue: 0, suffix: "s", min: 0, description: "Cache callout response for N seconds (0 = no cache)." },
         { key: "ssl_verify", label: "Verify SSL", type: "boolean", defaultValue: true },
         { key: "keepalive", label: "Connection Keepalive", type: "boolean", defaultValue: true },

@@ -315,4 +315,16 @@ describe("http-callout form", () => {
     expect(field("http-callout", "ignore_timeouts")?.type).toBe("boolean")
     expect(field("http-callout", "body")?.type).toBe("text")
   })
+
+  it("runs on the request, the response or after it", () => {
+    const phase = field("http-callout", "phase")
+    expect(phase?.type).toBe("enum")
+    expect(phase?.options?.map((o) => o.value)).toEqual(["request", "response", "log"])
+    expect(field("http-callout", "max_body_size")?.type).toBe("integer")
+    // after the response there is nothing to refuse nor to set
+    const groups = PLUGIN_FORM_REGISTRY["http-callout"].groups
+    for (const title of ["Response Extraction", "Error Handling"]) {
+      expect(groups.find((g) => g.title === title)?.visibleWhen, title).toEqual({ field: "phase", notValue: "log" })
+    }
+  })
 })
