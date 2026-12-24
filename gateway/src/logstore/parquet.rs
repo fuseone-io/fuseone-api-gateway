@@ -206,92 +206,169 @@ pub fn decode(bytes: bytes::Bytes) -> Result<Vec<Record>, String> {
 
 /// The records of a batch read from a log store file.
 pub fn records(b: &RecordBatch) -> Result<Vec<Record>, String> {
-    use arrow_array::cast::AsArray;
-    use arrow_array::types::{Float64Type, TimestampNanosecondType, UInt16Type, UInt64Type};
-    let mut out = Vec::with_capacity(b.num_rows());
-    {
-        let col = |name: &str| b.column_by_name(name).cloned().ok_or(format!("no {name}"));
-        let text = |name: &str| -> Result<Vec<Option<String>>, String> {
-            let c = col(name)?;
-            let a = c.as_string::<i32>();
-            Ok((0..a.len())
-                .map(|i| a.is_valid(i).then(|| a.value(i).to_string()))
-                .collect())
+    let rows = Rows::new(b)?;
+    Ok((0..rows.len()).map(|i| rows.record(i)).collect())
+}
+
+/// A batch read from a log store file, looked at in place: a row's time,
+/// id and fields without copying them, and the [`Record`] of only the rows
+/// wanted.
+pub struct Rows<'a> {
+    len: usize,
+    time: &'a arrow_array::TimestampNanosecondArray,
+    id: &'a arrow_array::FixedSizeBinaryArray,
+    status: &'a arrow_array::UInt16Array,
+    upstream_status: &'a arrow_array::UInt16Array,
+    latency: &'a arrow_array::Float64Array,
+    upstream_latency: &'a arrow_array::Float64Array,
+    request_bytes: &'a arrow_array::UInt64Array,
+    response_bytes: &'a arrow_array::UInt64Array,
+    kind: &'a arrow_array::StringArray,
+    route_id: &'a arrow_array::StringArray,
+    service_id: &'a arrow_array::StringArray,
+    consumer: &'a arrow_array::StringArray,
+    method: &'a arrow_array::StringArray,
+    host: &'a arrow_array::StringArray,
+    uri: &'a arrow_array::StringArray,
+    client_ip: &'a arrow_array::StringArray,
+    protocol: &'a arrow_array::StringArray,
+    upstream_addr: &'a arrow_array::StringArray,
+    user_agent: &'a arrow_array::StringArray,
+    trace_id: &'a arrow_array::FixedSizeBinaryArray,
+    span_id: &'a arrow_array::FixedSizeBinaryArray,
+}
+
+/// The text columns of a row, by name.
+#[derive(Clone, Copy)]
+pub enum Text {
+    Kind,
+    RouteId,
+    ServiceId,
+    Consumer,
+    Method,
+    Host,
+    Uri,
+    ClientIp,
+    UpstreamAddr,
+    UserAgent,
+}
+
+impl<'a> Rows<'a> {
+    pub fn new(b: &'a RecordBatch) -> Result<Rows<'a>, String> {
+        use arrow_array::cast::AsArray;
+        use arrow_array::types::{Float64Type, TimestampNanosecondType, UInt16Type, UInt64Type};
+        let col = |name: &str| b.column_by_name(name).ok_or(format!("no {name}"));
+        let text = |name: &str| col(name).map(|c| c.as_string::<i32>());
+        let binary = |name: &str| col(name).map(|c| c.as_fixed_size_binary());
+        Ok(Rows {
+            len: b.num_rows(),
+            time: col("timestamp")?.as_primitive::<TimestampNanosecondType>(),
+            id: binary("id")?,
+            status: col("status")?.as_primitive::<UInt16Type>(),
+            upstream_status: col("upstream_status")?.as_primitive::<UInt16Type>(),
+            latency: col("latency_ms")?.as_primitive::<Float64Type>(),
+            upstream_latency: col("upstream_latency_ms")?.as_primitive::<Float64Type>(),
+            request_bytes: col("request_bytes")?.as_primitive::<UInt64Type>(),
+            response_bytes: col("response_bytes")?.as_primitive::<UInt64Type>(),
+            kind: text("kind")?,
+            route_id: text("route_id")?,
+            service_id: text("service_id")?,
+            consumer: text("consumer")?,
+            method: text("method")?,
+            host: text("host")?,
+            uri: text("uri")?,
+            client_ip: text("client_ip")?,
+            protocol: text("protocol")?,
+            upstream_addr: text("upstream_addr")?,
+            user_agent: text("user_agent")?,
+            trace_id: binary("trace_id")?,
+            span_id: binary("span_id")?,
+        })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Time and id: a record's place, newest first when reversed.
+    pub fn key(&self, i: usize) -> (i64, u128) {
+        let mut id = [0u8; 16];
+        id.copy_from_slice(self.id.value(i));
+        (self.time.value(i), u128::from_be_bytes(id))
+    }
+
+    pub fn status(&self, i: usize) -> u16 {
+        self.status.value(i)
+    }
+
+    pub fn latency_ms(&self, i: usize) -> f64 {
+        self.latency.value(i)
+    }
+
+    /// A text column's value; `None` when null.
+    pub fn text(&self, c: Text, i: usize) -> Option<&'a str> {
+        let a = match c {
+            Text::Kind => self.kind,
+            Text::RouteId => self.route_id,
+            Text::ServiceId => self.service_id,
+            Text::Consumer => self.consumer,
+            Text::Method => self.method,
+            Text::Host => self.host,
+            Text::Uri => self.uri,
+            Text::ClientIp => self.client_ip,
+            Text::UpstreamAddr => self.upstream_addr,
+            Text::UserAgent => self.user_agent,
         };
-        let hex = |name: &str| -> Result<Vec<Option<String>>, String> {
-            let c = col(name)?;
-            let a = c.as_fixed_size_binary();
-            Ok((0..a.len())
-                .map(|i| {
-                    a.is_valid(i)
-                        .then(|| a.value(i).iter().map(|x| format!("{x:02x}")).collect())
-                })
-                .collect())
+        a.is_valid(i).then(|| a.value(i))
+    }
+
+    /// The trace id's bytes; `None` when null.
+    pub fn trace_id(&self, i: usize) -> Option<&'a [u8]> {
+        self.trace_id.is_valid(i).then(|| self.trace_id.value(i))
+    }
+
+    /// The record of a row.
+    pub fn record(&self, i: usize) -> Record {
+        let text = |a: &arrow_array::StringArray| a.is_valid(i).then(|| a.value(i).to_string());
+        let hex = |a: &arrow_array::FixedSizeBinaryArray| {
+            a.is_valid(i)
+                .then(|| a.value(i).iter().map(|x| format!("{x:02x}")).collect())
         };
-        let time = col("timestamp")?;
-        let time = time.as_primitive::<TimestampNanosecondType>();
-        let id = col("id")?;
-        let id = id.as_fixed_size_binary();
-        let status = col("status")?;
-        let status = status.as_primitive::<UInt16Type>();
-        let upstream_status = col("upstream_status")?;
-        let upstream_status = upstream_status.as_primitive::<UInt16Type>();
-        let latency = col("latency_ms")?;
-        let latency = latency.as_primitive::<Float64Type>();
-        let upstream_latency = col("upstream_latency_ms")?;
-        let upstream_latency = upstream_latency.as_primitive::<Float64Type>();
-        let request_bytes = col("request_bytes")?;
-        let request_bytes = request_bytes.as_primitive::<UInt64Type>();
-        let response_bytes = col("response_bytes")?;
-        let response_bytes = response_bytes.as_primitive::<UInt64Type>();
-        let (kind, route_id, service_id, consumer) = (
-            text("kind")?,
-            text("route_id")?,
-            text("service_id")?,
-            text("consumer")?,
-        );
-        let (method, host, uri, client_ip, protocol) = (
-            text("method")?,
-            text("host")?,
-            text("uri")?,
-            text("client_ip")?,
-            text("protocol")?,
-        );
-        let (upstream_addr, user_agent) = (text("upstream_addr")?, text("user_agent")?);
-        let (trace_id, span_id) = (hex("trace_id")?, hex("span_id")?);
-        for i in 0..b.num_rows() {
-            let mut idb = [0u8; 16];
-            idb.copy_from_slice(id.value(i));
-            out.push(Record {
-                time_ns: time.value(i),
-                id: u128::from_be_bytes(idb),
-                kind: kind[i].clone().unwrap_or_default(),
-                route_id: route_id[i].clone(),
-                service_id: service_id[i].clone(),
-                consumer: consumer[i].clone(),
-                method: method[i].clone(),
-                host: host[i].clone(),
-                uri: uri[i].clone(),
-                status: status.value(i),
-                client_ip: client_ip[i].clone().unwrap_or_default(),
-                protocol: protocol[i].clone().unwrap_or_default(),
-                upstream_addr: upstream_addr[i].clone(),
-                upstream_status: upstream_status
-                    .is_valid(i)
-                    .then(|| upstream_status.value(i)),
-                latency_ms: latency.value(i),
-                upstream_latency_ms: upstream_latency
-                    .is_valid(i)
-                    .then(|| upstream_latency.value(i)),
-                request_bytes: request_bytes.value(i),
-                response_bytes: response_bytes.value(i),
-                user_agent: user_agent[i].clone(),
-                trace_id: trace_id[i].clone(),
-                span_id: span_id[i].clone(),
-            });
+        let (time_ns, id) = self.key(i);
+        Record {
+            time_ns,
+            id,
+            kind: text(self.kind).unwrap_or_default(),
+            route_id: text(self.route_id),
+            service_id: text(self.service_id),
+            consumer: text(self.consumer),
+            method: text(self.method),
+            host: text(self.host),
+            uri: text(self.uri),
+            status: self.status.value(i),
+            client_ip: text(self.client_ip).unwrap_or_default(),
+            protocol: text(self.protocol).unwrap_or_default(),
+            upstream_addr: text(self.upstream_addr),
+            upstream_status: self
+                .upstream_status
+                .is_valid(i)
+                .then(|| self.upstream_status.value(i)),
+            latency_ms: self.latency.value(i),
+            upstream_latency_ms: self
+                .upstream_latency
+                .is_valid(i)
+                .then(|| self.upstream_latency.value(i)),
+            request_bytes: self.request_bytes.value(i),
+            response_bytes: self.response_bytes.value(i),
+            user_agent: text(self.user_agent),
+            trace_id: hex(self.trace_id),
+            span_id: hex(self.span_id),
         }
     }
-    Ok(out)
 }
 
 #[cfg(test)]

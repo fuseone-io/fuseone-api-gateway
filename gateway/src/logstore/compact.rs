@@ -315,12 +315,20 @@ async fn merge(
         heads.push(r);
     }
     let mut out = Output::new(bucket.store.clone(), cfg, env, dir, inputs.len());
-    let mut last_id = None;
+    // a record is its place, as for the query: of copies of a time and id,
+    // each that differs is written once, whatever input it is in
+    let mut last = None;
+    let mut seen: Vec<u64> = vec![];
     let mut written = 0;
     while let Some(std::cmp::Reverse((_, _, i))) = heap.pop() {
         let Some(r) = heads[i].take() else { continue };
-        if last_id != Some(r.id) {
-            last_id = Some(r.id);
+        if last != Some((r.time_ns, r.id)) {
+            last = Some((r.time_ns, r.id));
+            seen.clear();
+        }
+        let digest = r.digest();
+        if !seen.contains(&digest) {
+            seen.push(digest);
             out.push(r).await?;
             written += 1;
         }
@@ -539,6 +547,51 @@ mod tests {
         let page = run(&b, &all()).await.unwrap();
         assert_eq!(ids(page.records), want);
         assert_eq!(page.scanned.files, 1);
+    }
+
+    /// A record is its place (time, id, digest), as the query's cursor:
+    /// the same id at another time is another record, copies that are the
+    /// same are one, and copies that differ are each a record, whatever
+    /// file holds them, before and after the compactor.
+    #[tokio::test]
+    async fn conflicting_copies_read_the_same_before_and_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x = Record {
+            id: Record::new_id(T0 + 10),
+            ..rec(1, T0 + 10)
+        };
+        let resent = Record {
+            status: 503,
+            ..x.clone()
+        };
+        let later = Record {
+            time_ns: T0 + 12,
+            ..x.clone()
+        };
+        let b = store(tmp.path(), &[x.clone(), rec(2, T0 + 1)], 10).await;
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        // x sent again as it was (one record) and as it was not (another)
+        let other = parquet::encode(&[x.clone(), resent.clone(), later.clone()], vec![]).unwrap();
+        b.store
+            // before any writer's name ('-' sorts before letters and digits)
+            .put(&dir.clone().join("0-0-0.parquet"), other.into())
+            .await
+            .unwrap();
+        let read = |limit| {
+            let b = b.clone();
+            async move { run(&b, &Query { limit, ..all() }).await.unwrap().records }
+        };
+        let before = read(1000).await;
+        // the two of T0 + 10 by their digest, whichever file holds them
+        let mut want = vec![later, x, resent, rec(2, T0 + 1)];
+        want.sort_by_key(|r| std::cmp::Reverse(r.place()));
+        assert_eq!(before, want);
+        for limit in [1, 2, 3] {
+            assert_eq!(read(limit).await, before[..limit]);
+        }
+        let r = pass(&b, &cfg(), T0 + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((r.compacted, r.records), (1, 4));
+        assert_eq!(read(1000).await, before);
     }
 
     #[tokio::test]
@@ -886,5 +939,254 @@ mod s3 {
         for f in all {
             b.store.delete(&f.location).await.unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod review_0491608 {
+    use super::*;
+    use crate::logstore::query::tests::rec;
+    use crate::logstore::query::{run, Query};
+    const T: i64 = 1_797_933_600_000_000_000;
+    fn base(limit: usize) -> Query {
+        Query {
+            environment: "prod".into(),
+            from_ns: T,
+            to_ns: T + HOUR_NS,
+            limit,
+            ..Default::default()
+        }
+    }
+    fn cfg() -> Config {
+        Config {
+            environments: vec!["prod".into()],
+            ..Default::default()
+        }
+    }
+    fn record(n: u32, offset: i64, status: u16) -> Record {
+        let mut r = rec(n, T + offset);
+        r.id = Record::new_id(T + offset);
+        r.status = status;
+        r.route_id = Some(format!("r{status}"));
+        r.uri = Some(format!("/status/{status}"));
+        r
+    }
+    async fn write(b: &Bucket, name: &str, items: &[Record]) -> u64 {
+        let path = layout::hour(&b.prefix, "prod", T / HOUR_NS).join(name);
+        let bytes = parquet::encode(items, vec![]).unwrap();
+        let size = bytes.len() as u64;
+        b.store.put(&path, bytes.into()).await.unwrap();
+        size
+    }
+    fn pair() -> (Record, Record) {
+        let x = record(11, 10000, 200);
+        let mut loser = record(22, 10000, 503);
+        loser.id = x.id;
+        (x, loser)
+    }
+
+    async fn conflicting_filter(which: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let y = record(33, 1, 503);
+        write(&b, "2-1-2.parquet", &[other.clone(), y.clone()]).await;
+        write(&b, "1-1-2.parquet", std::slice::from_ref(&x)).await;
+        let unfiltered = run(&b, &base(1)).await.unwrap();
+        // no copy wins: the two of a time and id are two records, in the
+        // order of their digests
+        let newest = std::cmp::max_by_key(x.clone(), other.clone(), Record::place);
+        assert_eq!(unfiltered.records, vec![newest]);
+        let mut q = base(1);
+        match which {
+            "status" => q.status = Some((503, 503)),
+            "route" => q.route_id = Some("r503".into()),
+            "text" => q.text = Some("/status/503".into()),
+            _ => unreachable!(),
+        }
+        let before = run(&b, &q).await.unwrap();
+        let rep = pass(&b, &cfg(), T + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((rep.compacted, rep.records), (1, 3));
+        let after = run(&b, &q).await.unwrap();
+        let read = |p: &crate::logstore::query::Page| {
+            p.records
+                .iter()
+                .map(|r| (r.time_ns - T, r.status))
+                .collect::<Vec<_>>()
+        };
+        eprintln!(
+            "{which} unfiltered={:?} before={:?} after={:?} skipped_before={} cursor_changed={}",
+            read(&unfiltered),
+            read(&before),
+            read(&after),
+            before.scanned.row_groups_skipped,
+            before.next != after.next
+        );
+        // the 503 copy is a record of its own: the filter finds it, before
+        // and after the compactor, whatever the other copy holds
+        assert_eq!(after.records, vec![other]);
+        assert_eq!(before.records, after.records);
+        assert_eq!(read(&before), read(&after));
+        assert_eq!(before.next, after.next);
+    }
+
+    #[tokio::test]
+    async fn status_before_and_after() {
+        conflicting_filter("status").await;
+    }
+    #[tokio::test]
+    async fn route_before_and_after() {
+        conflicting_filter("route").await;
+    }
+    #[tokio::test]
+    async fn text_before_and_after() {
+        conflicting_filter("text").await;
+    }
+
+    #[tokio::test]
+    async fn partial_compaction_must_preserve_unfiltered_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let a = write(&b, "1-1-2.parquet", std::slice::from_ref(&x)).await;
+        let mut large: Vec<_> = (0..128)
+            .map(|i| record(i, i64::from(i) + 20, 204))
+            .collect();
+        large.push(other.clone());
+        let big = write(&b, "2-1-2.parquet", &large).await;
+        let z = write(&b, "3-1-2.parquet", &[record(40, 1, 201)]).await;
+        assert!(a.max(z) < big);
+        let config = Config {
+            target_bytes: big,
+            ..cfg()
+        };
+        let before = run(&b, &base(1)).await.unwrap();
+        assert_eq!(
+            before.records,
+            vec![std::cmp::max_by_key(x, other, Record::place)]
+        );
+        let rep = pass(&b, &config, T + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((rep.compacted, rep.inputs, rep.outputs), (1, 2, 1));
+        let after = run(&b, &base(1)).await.unwrap();
+        let (m, files) = manifest::hour(
+            b.store.as_ref(),
+            &layout::hour(&b.prefix, "prod", T / HOUR_NS),
+        )
+        .await
+        .unwrap();
+        let names: Vec<_> = m
+            .live(&files)
+            .iter()
+            .map(|f| layout::name(&f.location).to_owned())
+            .collect();
+        eprintln!("input sizes {a}/{big}/{z}, target={big}, live={names:?}, status {} -> {}, same cursor={}",before.records[0].status,after.records[0].status,before.next==after.next);
+        assert_eq!(before.next, after.next);
+        assert_eq!(before.records[0].status, after.records[0].status);
+        assert_eq!(before.records, after.records);
+    }
+
+    async fn walk(b: &Bucket, limit: usize) -> Vec<Record> {
+        let mut q = base(limit);
+        let mut out = vec![];
+        loop {
+            let page = run(b, &q).await.unwrap();
+            out.extend(page.records);
+            if let Some(next) = page.next {
+                assert!(q.before.is_none_or(|p| next < p));
+                q.before = Some(next);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn same_id_two_instants_and_identical_resends_on_all_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let later = Record {
+            time_ns: x.time_ns + 2,
+            ..x.clone()
+        };
+        let y = record(3, 1, 302);
+        write(
+            &b,
+            "2-1-2.parquet",
+            &[other.clone(), later.clone(), y.clone()],
+        )
+        .await;
+        write(&b, "1-1-2.parquet", &[x.clone(), later.clone(), y.clone()]).await;
+        // identical resends are one record, differing copies two
+        let mut expect = vec![later, x, other, y];
+        expect.sort_by_key(|r| std::cmp::Reverse(r.place()));
+        for n in [1, 2, 1000] {
+            assert_eq!(walk(&b, n).await, expect);
+        }
+        let rep = pass(&b, &cfg(), T + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((rep.compacted, rep.records), (1, 4));
+        for n in [1, 2, 1000] {
+            assert_eq!(walk(&b, n).await, expect);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_read_after_the_page_is_full_still_takes_its_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let (low, high) = if x.place() < other.place() {
+            (x, other)
+        } else {
+            (other, x)
+        };
+        let z = record(5, 20000, 200);
+        // read first (its newest is z): the page of two is full with low
+        write(&b, "1-1-2.parquet", &[low.clone(), z.clone()]).await;
+        // then high, of the same time and id as the page's oldest
+        write(&b, "2-1-2.parquet", std::slice::from_ref(&high)).await;
+        let p = run(&b, &base(2)).await.unwrap();
+        assert_eq!(p.records, vec![z.clone(), high.clone()]);
+        assert_eq!(walk(&b, 1).await, vec![z, high.clone(), low.clone()]);
+
+        // in one row group, low the last row of a batch read, high the
+        // first of the next: the page of one is full with low by then
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let mut rows: Vec<Record> = (0..8191).map(|i| record(i, i64::from(i), 200)).collect();
+        rows.extend([low.clone(), high.clone()]);
+        write(&b, "1-1-2.parquet", &rows).await;
+        let p = run(&b, &base(1)).await.unwrap();
+        assert_eq!(p.records, vec![high]);
+        assert_eq!(p.scanned.rows, 8193);
+    }
+
+    #[tokio::test]
+    async fn oldest_match_beyond_metadata_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let oldest = record(0, 1, 505);
+        write(&b, "000-1-2.parquet", std::slice::from_ref(&oldest)).await;
+        for i in 1..70u32 {
+            write(
+                &b,
+                &format!("{i:03}-1-2.parquet"),
+                &[record(i, i64::from(i) + 1, 200)],
+            )
+            .await;
+        }
+        let mut q = base(1);
+        q.text = Some("/STATUS/505".into());
+        let p = run(&b, &q).await.unwrap();
+        assert_eq!(p.records, vec![oldest]);
+        assert_eq!(
+            (
+                p.scanned.files,
+                p.scanned.rows,
+                p.scanned.row_groups_skipped
+            ),
+            (70, 70, 0)
+        );
     }
 }
