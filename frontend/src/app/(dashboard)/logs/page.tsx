@@ -204,8 +204,8 @@ export default function LogsPage() {
                         </TableCell>
                       </TableRow>
                     ))
-                  : records.map((r) => (
-                      <TableRow key={r.id} className="cursor-pointer" onClick={() => setOpen(r)}>
+                  : records.map((r, index) => (
+                      <TableRow key={`${r.id}:${index}`} className="cursor-pointer" onClick={() => setOpen(r)}>
                         <TableCell className="whitespace-nowrap font-mono text-xs">{time(r.time, locale)}</TableCell>
                         <TableCell>
                           <Badge className={TONE[statusTone(r.status)]}>{r.status}</Badge>

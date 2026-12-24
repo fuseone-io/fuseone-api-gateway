@@ -163,6 +163,10 @@ impl Api {
                 503,
                 json!({"error": "the log store is full: the bucket is not keeping up"}),
             ),
+            Err(Refused::TooLarge) => (
+                413,
+                json!({"error": "the batch is larger than the log store keeps waiting (--max-pending-mb): split it"}),
+            ),
             Err(Refused::Failed(e)) => {
                 error!("logs: ingest: {e}");
                 (500, json!({ "error": e }))
@@ -180,7 +184,7 @@ impl Api {
                 200,
                 json!({
                     "records": page.records.iter().map(to_json).collect::<Vec<_>>(),
-                    "next_cursor": page.next.map(|(t, id)| cursor(t, id)),
+                    "next_cursor": page.next.map(cursor),
                     "scanned": page.scanned,
                 }),
             ),
@@ -202,14 +206,24 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-/// `{time_ns}.{ulid}`: where the next page starts.
-pub fn cursor(time_ns: i64, id: u128) -> String {
-    format!("{time_ns}.{}", layout::ulid(id))
+/// `{time_ns}.{ulid}.{digest}`: where the next page starts, the last
+/// record's place ([`Record::place`]).
+pub fn cursor((time_ns, id, digest): (i64, u128, u64)) -> String {
+    format!("{time_ns}.{}.{digest:016x}", layout::ulid(id))
 }
 
-fn parse_cursor(s: &str) -> Option<(i64, u128)> {
-    let (t, id) = s.split_once('.')?;
-    Some((t.parse().ok()?, layout::parse_ulid(id)?))
+/// A cursor; one without a digest (`{time_ns}.{ulid}`, of a version before
+/// it) is before every record of its time and id, as it was then.
+fn parse_cursor(s: &str) -> Option<(i64, u128, u64)> {
+    let mut parts = s.split('.');
+    let t = parts.next()?.parse().ok()?;
+    let id = layout::parse_ulid(parts.next()?)?;
+    let digest = match parts.next() {
+        None => 0,
+        Some(d) if d.len() == 16 => u64::from_str_radix(d, 16).ok()?,
+        Some(_) => return None,
+    };
+    parts.next().is_none().then_some((t, id, digest))
 }
 
 /// `503`, `5xx` or `500-599`, as an inclusive range.
@@ -532,13 +546,32 @@ mod tests {
             parse_query("status=400-403", "p", T0, DAY).unwrap().status,
             Some((400, 403))
         );
-        let c = cursor(T0, 77);
+        let place = (T0, 77, 0xfedc_ba98_7654_3210);
+        let c = cursor(place);
         assert_eq!(
             parse_query(&format!("cursor={c}"), "p", T0, DAY)
                 .unwrap()
                 .before,
-            Some((T0, 77))
+            Some(place)
         );
+        // a cursor of a version before the digest: before all of (T0, 77)
+        let old = format!("{T0}.{}", layout::ulid(77));
+        assert_eq!(
+            parse_query(&format!("cursor={old}"), "p", T0, DAY)
+                .unwrap()
+                .before,
+            Some((T0, 77, 0))
+        );
+        for bad in [
+            format!("{c}.0"),
+            format!("{old}.12"),
+            format!("{old}.zzzzzzzzzzzzzzzz"),
+        ] {
+            assert!(
+                parse_query(&format!("cursor={bad}"), "p", T0, DAY).is_err(),
+                "{bad}"
+            );
+        }
         for bad in [
             "status=6xx",
             "status=x",

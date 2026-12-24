@@ -29,10 +29,26 @@ type DataPlane struct {
 	Hostname        string     `json:"hostname"`
 	// The ports it may open for stream routes (its --stream-ports).
 	StreamPorts string `json:"stream_ports"`
+	// The revision it reports it serves on its current stream: nil until
+	// it reports (a data plane from before the report never does).
+	// LastRevision is only what was sent.
+	AppliedRevision *int64     `json:"applied_revision"`
+	AppliedAt       *time.Time `json:"applied_at"`
+	// The last revision it refused (0: none since it last served one), and why.
+	RefusedRevision int64  `json:"refused_revision"`
+	ApplyError      string `json:"apply_error"`
+}
+
+// Applied is what a data plane reports it serves.
+type Applied struct {
+	Serving, Refused int64
+	Error            string
 }
 
 // Contact is what a data plane told on its last contact.
 type Contact struct {
+	// The stream it came on: one id per Watch.
+	Stream                               string
 	Revision                             int64
 	Addr, Version, Hostname, StreamPorts string
 }
@@ -50,13 +66,15 @@ func NewDataPlaneRepository(pool *pgxpool.Pool) *DataPlaneRepository {
 }
 
 const dataPlaneColumns = `d.id, d.environment_id, e.slug, d.name, d.cert_serial, d.cert_expires_at,
-	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports`
+	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports,
+	d.applied_revision, d.applied_at, d.refused_revision, d.apply_error`
 
 func scanDataPlane(row pgx.Row) (*DataPlane, error) {
 	var d DataPlane
 	err := row.Scan(&d.ID, &d.EnvironmentID, &d.EnvironmentSlug, &d.Name, &d.CertSerial,
 		&d.CertExpiresAt, &d.CreatedAt, &d.RevokedAt, &d.LastSeenAt, &d.LastRevision,
-		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts)
+		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts,
+		&d.AppliedRevision, &d.AppliedAt, &d.RefusedRevision, &d.ApplyError)
 	if err != nil {
 		return nil, err
 	}
@@ -112,13 +130,39 @@ func (r *DataPlaneRepository) Revoke(ctx context.Context, env uuid.UUID, name st
 	return serials, tx.Commit(ctx)
 }
 
-// Seen records a contact: the revision sent, the peer address and what the
-// data plane reported about itself.
+// Seen records a contact on the data plane's current stream: the revision
+// sent, the peer address and what the data plane reported about itself. A
+// contact on an older stream, not yet gone, is ignored.
 func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, c Contact) error {
 	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
-		last_addr = $3, version = $4, hostname = $5, stream_ports = $6 WHERE id = $1`,
-		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts)
+		last_addr = $3, version = $4, hostname = $5, stream_ports = $6
+		WHERE id = $1 AND stream_id = $7`,
+		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts, c.Stream)
 	return err
+}
+
+// Opened records the start of a stream, which becomes the data plane's
+// current one: its contacts and the reports from its connection count,
+// and nothing is confirmed yet.
+func (r *DataPlaneRepository) Opened(ctx context.Context, id uuid.UUID, c Contact) error {
+	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
+		last_addr = $3, version = $4, hostname = $5, stream_ports = $6, stream_addr = $3, stream_id = $7,
+		applied_revision = NULL, applied_at = NULL, refused_revision = 0, apply_error = ''
+		WHERE id = $1`,
+		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts, c.Stream)
+	return err
+}
+
+// Applied records what a data plane reports it serves, if the report came
+// from the connection of its current stream (addr); returns whether it did.
+func (r *DataPlaneRepository) Applied(ctx context.Context, id uuid.UUID, addr string, a Applied) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE data_planes SET applied_revision = $3, applied_at = NOW(),
+		refused_revision = $4, apply_error = $5 WHERE id = $1 AND stream_addr = $2`,
+		id, addr, a.Serving, a.Refused, a.Error)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // List lists an environment's data planes, newest first.

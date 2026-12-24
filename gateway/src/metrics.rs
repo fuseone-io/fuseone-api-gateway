@@ -14,6 +14,7 @@ pub struct Metrics {
     pub requests: IntCounterVec,
     pub latency: HistogramVec,
     pub config_revision: IntGauge,
+    pub control_plane_revision: IntGauge,
     pub config_reloads: IntCounterVec,
     pub tls_handshakes: IntCounterVec,
     pub tls_sni_misses: IntCounterVec,
@@ -56,6 +57,11 @@ pub fn metrics() -> &'static Metrics {
             "Revision of the configuration being served"
         )
         .unwrap(),
+        control_plane_revision: register_int_gauge!(
+            "fuseone_gw_control_plane_revision",
+            "Control plane revision served (0: none, or not following a control plane)"
+        )
+        .unwrap(),
         config_reloads: register_int_counter_vec!(
             "fuseone_gw_config_reloads_total",
             "Configuration reload attempts, by result",
@@ -77,14 +83,14 @@ pub fn metrics() -> &'static Metrics {
         .unwrap(),
         llm_prompt_tokens: register_int_counter_vec!(
             "fuseone_gw_llm_prompt_tokens_total",
-            "Prompt tokens used through the AI plugins, by route, instance and model",
-            &["route", "node", "model"]
+            "Prompt tokens used through the AI plugins, by route, instance, provider and model",
+            &["route", "node", "provider", "model"]
         )
         .unwrap(),
         llm_completion_tokens: register_int_counter_vec!(
             "fuseone_gw_llm_completion_tokens_total",
-            "Completion tokens used through the AI plugins, by route, instance and model",
-            &["route", "node", "model"]
+            "Completion tokens used through the AI plugins, by route, instance, provider and model",
+            &["route", "node", "provider", "model"]
         )
         .unwrap(),
         llm_latency: register_histogram_vec!(

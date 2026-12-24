@@ -253,17 +253,30 @@ func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID,
 // Snapshot reads the environment's whole configuration and its revision,
 // consistently.
 func (r *GatewayConfigRepository) Snapshot(ctx context.Context, env uuid.UUID) (ConfigSnapshot, error) {
+	snap, _, err := r.SnapshotSince(ctx, env, -1)
+	return snap, err
+}
+
+// SnapshotSince is Snapshot when the environment's revision is past
+// `known`. When it is not, it reads nothing more: changed is false and the
+// snapshot holds the revision only. -1 always reads (a new environment is
+// at revision 0).
+func (r *GatewayConfigRepository) SnapshotSince(ctx context.Context, env uuid.UUID, known int64) (snap ConfigSnapshot, changed bool, err error) {
 	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
-		return ConfigSnapshot{}, err
+		return ConfigSnapshot{}, false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only
 
-	var snap ConfigSnapshot
+	// The revision is the transaction's first read: what follows is of
+	// that revision.
 	err = tx.QueryRow(ctx, `SELECT revision FROM gateway_config_revisions WHERE environment_id = $1`, env).
 		Scan(&snap.Revision)
 	if err != nil && err != pgx.ErrNoRows {
-		return ConfigSnapshot{}, err
+		return ConfigSnapshot{}, false, err
+	}
+	if snap.Revision <= known {
+		return snap, false, nil
 	}
 	out := make(map[string][]json.RawMessage, len(allKinds()))
 	for _, kind := range allKinds() {
@@ -272,22 +285,22 @@ func (r *GatewayConfigRepository) Snapshot(ctx context.Context, env uuid.UUID) (
 	rows, err := tx.Query(ctx, `SELECT kind, value FROM gateway_resources
 		WHERE environment_id = $1 ORDER BY kind, resource_id`, env)
 	if err != nil {
-		return ConfigSnapshot{}, err
+		return ConfigSnapshot{}, false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var kind string
 		var value json.RawMessage
 		if err := rows.Scan(&kind, &value); err != nil {
-			return ConfigSnapshot{}, err
+			return ConfigSnapshot{}, false, err
 		}
 		out[kind] = append(out[kind], value)
 	}
 	if err := rows.Err(); err != nil {
-		return ConfigSnapshot{}, err
+		return ConfigSnapshot{}, false, err
 	}
 	snap.JSON, err = json.Marshal(out)
-	return snap, err
+	return snap, err == nil, err
 }
 
 // List reads the environment's resources of one kind, by id.

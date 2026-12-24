@@ -4,11 +4,13 @@
 package service
 
 import (
+	"fmt"
 	"math"
 	"strings"
 	"testing"
 
 	"github.com/fuseone/api-gateway/internal/model"
+	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
 )
 
@@ -60,15 +62,15 @@ func TestComputePercentile_Basic(t *testing.T) {
 	// Histogram buckets: cumulative counts at each boundary
 	// 2 requests <= 5ms, 3 requests <= 10ms, 5 requests <= 50ms, 5 total
 	buckets := map[float64]int{
-		1:          0,
-		5:          2,
-		10:         3,
-		25:         4,
-		50:         5,
-		100:        5,
-		200:        5,
-		500:        5,
-		1000:       5,
+		1:           0,
+		5:           2,
+		10:          3,
+		25:          4,
+		50:          5,
+		100:         5,
+		200:         5,
+		500:         5,
+		1000:        5,
 		math.Inf(1): 5,
 	}
 
@@ -89,9 +91,9 @@ func TestComputePercentile_Basic(t *testing.T) {
 
 func TestComputePercentile_AllInOneBucket(t *testing.T) {
 	buckets := map[float64]int{
-		1:          10,
-		5:          10,
-		10:         10,
+		1:           10,
+		5:           10,
+		10:          10,
 		math.Inf(1): 10,
 	}
 
@@ -106,8 +108,8 @@ func TestComputePercentile_AllInOneBucket(t *testing.T) {
 
 func TestComputePercentile_EmptyBuckets(t *testing.T) {
 	buckets := map[float64]int{
-		1:          0,
-		5:          0,
+		1:           0,
+		5:           0,
 		math.Inf(1): 0,
 	}
 
@@ -130,11 +132,9 @@ apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host=""
 
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
-	// First scrape only records prevCounters, no deltas
+	// First scrape only records the base, no deltas
 	s.processMetrics(families)
 	if len(s.accumulators) != 0 {
 		t.Fatalf("first scrape should not produce accumulators, got %d", len(s.accumulators))
@@ -185,8 +185,6 @@ apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host=""
 func TestProcessMetrics_CounterDelta(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	scrape1 := `# TYPE apisix_http_status counter
@@ -214,8 +212,6 @@ apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",se
 func TestProcessMetrics_CounterReset(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	// First scrape: counter at 100
@@ -252,8 +248,6 @@ apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",se
 func TestFlush_ProducesCorrectRows(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
 	}
 
@@ -328,8 +322,6 @@ apisix_http_latency_count{type="apisix",route="api-v1",service_id="",consumer=""
 func TestProcessMetrics_ConsumerLabel(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	// Scrape 1: two consumers on the same route
@@ -389,8 +381,6 @@ apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host=""
 func TestFlush_ConsumerInRows(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
 	}
 
@@ -441,8 +431,6 @@ apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_hos
 func TestProcessMetrics_MultiNode(t *testing.T) {
 	s := &MetricsScraper{
 		accumulators: make(map[string]*routeAccumulator),
-		prevCounters: make(map[string]float64),
-		firstScrape:  true,
 	}
 
 	// Scrape 1: two nodes, each with different counter values
@@ -468,5 +456,148 @@ apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",s
 	// Total delta: 5 + 3 = 8
 	if acc.statusCounts[200] != 8 {
 		t.Errorf("expected 8 requests across both nodes, got %d", acc.statusCounts[200])
+	}
+}
+
+// fuseone-gw exports its own families, labelled by route ID and in seconds.
+func TestProcessMetrics_FuseoneGw(t *testing.T) {
+	resolver := NewRouteNameResolver(nil, zap.NewNop())
+	resolver.setRoutes(map[string]string{"Orders API - List orders": "00000000000000000020"})
+	s := &MetricsScraper{
+		accumulators:  make(map[string]*routeAccumulator),
+		routeResolver: resolver,
+	}
+	scrape := func(ok, blocked, le5ms, le10ms, inf int, sum float64) {
+		input := fmt.Sprintf(`# TYPE fuseone_gw_requests_total counter
+fuseone_gw_requests_total{route="",status="404"} 50
+fuseone_gw_requests_total{route="00000000000000000020",status="200"} %d
+fuseone_gw_requests_total{route="00000000000000000020",status="403"} %d
+# TYPE fuseone_gw_request_duration_seconds histogram
+fuseone_gw_request_duration_seconds_bucket{route="",le="0.005"} 50
+fuseone_gw_request_duration_seconds_bucket{route="",le="+Inf"} 50
+fuseone_gw_request_duration_seconds_sum{route=""} 0.1
+fuseone_gw_request_duration_seconds_count{route=""} 50
+fuseone_gw_request_duration_seconds_bucket{route="00000000000000000020",le="0.005"} %d
+fuseone_gw_request_duration_seconds_bucket{route="00000000000000000020",le="0.01"} %d
+fuseone_gw_request_duration_seconds_bucket{route="00000000000000000020",le="+Inf"} %d
+fuseone_gw_request_duration_seconds_sum{route="00000000000000000020"} %g
+fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
+`, ok, blocked, le5ms, le10ms, inf, sum, inf)
+		families, err := parseFamilies(strings.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processMetrics(families)
+	}
+	scrape(100, 10, 100, 110, 110, 0.5)
+	scrape(130, 15, 120, 134, 135, 0.6)
+
+	rows := s.buildRows()
+	if len(rows) != 1 {
+		t.Fatalf("rows: want 1 (requests without a route are left out), got %d: %+v", len(rows), rows)
+	}
+	r := rows[0]
+	if r.RouteID != "00000000000000000020" || r.RouteName != "Orders API - List orders" {
+		t.Errorf("route: got id %q name %q", r.RouteID, r.RouteName)
+	}
+	if r.RequestsTotal != 35 || r.Status2xx != 30 || r.Status4xx != 5 {
+		t.Errorf("counts: total %d 2xx %d 4xx %d", r.RequestsTotal, r.Status2xx, r.Status4xx)
+	}
+	// seconds become milliseconds, as APISIX reports them
+	if r.LatencyCount != 25 || math.Abs(r.LatencySum-100) > 1e-6 {
+		t.Errorf("latency sum %v count %d, want 100 ms over 25", r.LatencySum, r.LatencyCount)
+	}
+	if r.LatencyP50 <= 0 || r.LatencyP50 > 5 || r.LatencyP99 <= 5 || r.LatencyP99 > 10 {
+		t.Errorf("percentiles in ms: p50 %v p99 %v", r.LatencyP50, r.LatencyP99)
+	}
+}
+
+// gwScraper is a scraper fed fuseone-gw's exposition for route "r", with
+// buckets at 2.5 s and 5 s.
+func gwScraper(t *testing.T) (*MetricsScraper, func(le2500, le5000, inf int, sum float64)) {
+	t.Helper()
+	s := &MetricsScraper{
+		accumulators:  make(map[string]*routeAccumulator),
+		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
+	}
+	return s, func(le2500, le5000, inf int, sum float64) {
+		families, err := parseFamilies(strings.NewReader(fmt.Sprintf(`# TYPE fuseone_gw_requests_total counter
+fuseone_gw_requests_total{route="r",status="200"} %d
+# TYPE fuseone_gw_request_duration_seconds histogram
+fuseone_gw_request_duration_seconds_bucket{route="r",le="2.5"} %d
+fuseone_gw_request_duration_seconds_bucket{route="r",le="5"} %d
+fuseone_gw_request_duration_seconds_bucket{route="r",le="+Inf"} %d
+fuseone_gw_request_duration_seconds_sum{route="r"} %g
+fuseone_gw_request_duration_seconds_count{route="r"} %d
+`, inf, le2500, le5000, inf, sum, inf)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processMetrics(families)
+	}
+}
+
+// A bucket that did not grow still bounds the ones above it: ten answers
+// between 2.5 s and 5 s put the median at 3.75 s, not 2.5 s.
+func TestGwHistogram_BucketsThatDidNotGrowStillCount(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(1, 1, 1, 1)
+	scrape(1, 11, 11, 41)
+	r := s.buildRows()[0]
+	if math.Abs(r.LatencyP50-3750) > 1e-6 {
+		t.Errorf("p50: want 3750 ms, got %v", r.LatencyP50)
+	}
+}
+
+// Answers past the last bucket show its bound, not zero.
+func TestGwHistogram_PastTheLastBucketShowsItsBound(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(1, 1, 1, 1)
+	scrape(1, 1, 11, 61)
+	r := s.buildRows()[0]
+	if r.LatencyP50 != 5000 || r.LatencyP99 != 5000 {
+		t.Errorf("p50 %v p99 %v, want the last bound, 5000 ms", r.LatencyP50, r.LatencyP99)
+	}
+}
+
+// A restarted gateway resets the whole histogram: sum and count are taken
+// from the new process together.
+func TestGwHistogram_ResetTakesSumAndCountTogether(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(10, 10, 10, 1)
+	scrape(2, 2, 2, 2)
+	r := s.buildRows()[0]
+	if r.LatencyCount != 2 || math.Abs(r.LatencySum-2000) > 1e-6 {
+		t.Errorf("after a reset: sum %v count %d, want 2000 ms over 2", r.LatencySum, r.LatencyCount)
+	}
+}
+
+// Series a scrape no longer shows are forgotten: when they come back (a
+// restart), all they count is new.
+func TestScraper_ForgetsSeriesThatAreGone(t *testing.T) {
+	s, scrape := gwScraper(t)
+	scrape(10, 10, 10, 1)
+	s.processMetrics(map[string]*dto.MetricFamily{})
+	if len(s.counters.prev) != 0 {
+		t.Errorf("after an empty scrape: %d series kept", len(s.counters.prev))
+	}
+	scrape(12, 12, 12, 1.2)
+	if r := s.buildRows()[0]; r.RequestsTotal != 12 {
+		t.Errorf("requests: want 12, got %d", r.RequestsTotal)
+	}
+}
+
+// Names are found by ID through an index, not by scanning the routes.
+func TestRouteNameResolver_ReverseLookup(t *testing.T) {
+	r := NewRouteNameResolver(nil, zap.NewNop())
+	r.setRoutes(map[string]string{"Orders": "1", "Payments": "2"})
+	if got := r.ReverseLookup("2"); got != "Payments" {
+		t.Errorf("2: got %q", got)
+	}
+	if got := r.ReverseLookup("9"); got != "9" {
+		t.Errorf("unknown id: got %q, want it back", got)
+	}
+	if got := r.Resolve("Orders"); got != "1" {
+		t.Errorf("Orders: got %q", got)
 	}
 }

@@ -19,6 +19,9 @@ data:
   DEBUG_ENABLED: {{ .Values.backend.config.debugEnabled | quote }}
   DEBUG_RETENTION_HOURS: {{ .Values.backend.config.debugRetentionHours | quote }}
   DEBUG_MAX_ROWS: {{ .Values.backend.config.debugMaxRows | quote }}
+  {{- with .Values.backend.config.metricsScrapeURL }}
+  METRICS_SCRAPE_URL: {{ . | quote }}
+  {{- end }}
   {{- if .Values.eventGateway.enabled }}
   KAFKA_EVENT_GATEWAY_URL: {{ include "fuseone.eventGateway.url" . | quote }}
   {{- end }}

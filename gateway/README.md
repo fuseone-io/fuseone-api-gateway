@@ -47,7 +47,11 @@ console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
   OpenSSL here too and trusts only the control plane's CA, not the system's.
 - **Changes.** Each environment has a revision that grows with every change; a change
   reaches the data planes in milliseconds (Postgres `NOTIFY`), with a periodic resync behind it.
-  A slow data plane gets only the latest revision.
+  A slow data plane gets only the latest revision. After each snapshot it tells the control
+  plane what it serves (`Report`): the revision applied, or one it refused and why, while it
+  goes on serving the previous one. The console shows the revision applied, not the one
+  sent (Monitoring > Gateway, Data Planes); `fuseone_gw_control_plane_revision` says the
+  same in the metrics.
 - **Outages.** Data planes keep serving their last revision while the control plane is
   away, and reconnect by themselves. With `--control-plane-cache`, a data plane restarted
   during an outage serves the cached revision (after `--control-plane-startup-timeout-secs`).
@@ -100,7 +104,7 @@ requests and slow clients):
 |---|---|---|
 | Request headers sent within | 60s, from the connection or the request's first byte (`client_header_timeout`; a byte now and then does not keep a connection) | `--client-header-timeout-secs` |
 | Idle kept-alive connection | 60s, HTTP/2 included (`keepalive_timeout`) | `--keepalive-timeout-secs` |
-| Wait on SIGTERM before exiting | 300s, Pingora's default: no new connections from the start, requests under way finish meanwhile. Pingora waits the whole period, so set it under your orchestrator's kill timeout (Kubernetes: `terminationGracePeriodSeconds`, 30s by default), and over 10s with `--log-store` | `--shutdown-grace-secs` |
+| Wait on SIGTERM before exiting | 300s, Pingora's default: no new connections from the start, requests under way finish meanwhile. Pingora waits the whole period, so set it under your orchestrator's kill timeout (Kubernetes: `terminationGracePeriodSeconds`, 30s by default), leaving 10s after it with `--log-store`: the records waiting are sent once the requests are over | `--shutdown-grace-secs` |
 | Upstream connect, send and between two reads, when the upstream sets no `timeout` | 60s each, then 504 (`proxy_connect_timeout`, `proxy_send_timeout`, `proxy_read_timeout`); gRPC streams too | `--upstream-timeout-secs` |
 | Requests per HTTP/1.1 connection | 1000 (`keepalive_requests`); HTTP/2 connections are limited by idle time only | `--keepalive-requests` |
 | Request line, a header line, all headers | 8 KiB / 8 KiB / 32 KiB: 414 or 400 | |
@@ -470,14 +474,16 @@ write-ahead log (adapted from fusescope-engine's fs-wal: segments with checksumm
 synced in groups), one per environment under `--wal-dir`. Once the flush interval or size is
 reached, one Parquet file per UTC hour is written and uploaded, on a thread of its own so that
 batches keep being answered while the bucket is slow or down, to
-`{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{segment}-{offset}.parquet`.
+`{prefix}/logs/{environment}/{yyyy}/{mm}/{dd}/{hh}/{instance}-{first}-{end}.parquet`.
 Only after every file of a flush is uploaded does the log's checkpoint move past its records.
 A failed upload keeps them and is retried (1 s, doubling up to 60 s); a crash loses nothing
 that was answered, and the next start uploads it. File names are the log's instance id and the
-position of the first record they hold, so an upload repeated after a crash replaces the same
-file instead of duplicating its rows. While the bucket cannot be reached, the log fills up to
-`--max-pending-mb` per environment; past it batches are refused (503) and the data planes keep
-them a while. On shutdown (SIGTERM) what is pending is uploaded.
+log positions the upload covers (`{segment}-{offset}` of its first record and of its end): an
+upload repeated with the same records keeps its name, one repeated with more gets a new name
+(the copies are dropped by id when read and compacted), so the compactor, which deletes the
+files it replaced by name, never deletes records it did not merge. While the bucket cannot be
+reached, the log fills up to `--max-pending-mb` per environment; past it batches are refused
+(503) and the data planes keep them a while; a single batch larger than that is refused with 413. On shutdown (SIGTERM) what is pending is uploaded.
 
 | Flag (`logs serve`) | Default | |
 |---|---|---|
@@ -556,7 +562,10 @@ hours of the last 48 that ended more than an hour ago have their small files mer
 that moment), and 10 minutes later the replaced files are deleted. Late records (a log
 store that was cut off from the bucket) are merged by a later pass. Several compactors share the hours
 through a lease per hour kept in the bucket (`_lease.json`, written only if absent,
-taken over by a conditional update once expired): no database, no coordinator. Flags:
+taken over by a conditional update once expired): no database, no coordinator. The manifest
+is also written conditionally, over the version the compactor read, so one that ran past its
+lease cannot replace its successor's. A local directory has no conditional updates: run one
+compactor there. Flags:
 `--compact-interval-secs`, `--compact-lookback-hours`, `--compact-settle-mins`,
 `--compact-target-mb`, `--compact-delete-after-mins`, `--compact-environments`. Metrics:
 `fuseone_gw_logstore_compactions_total`, `fuseone_gw_logstore_compacted_files_total`,
@@ -921,8 +930,9 @@ error pages (502, 504) and run the response phases, as in APISIX.
   `logging` is accepted but its summaries do not reach the loggers yet.
   Anthropic `POST .../v1/messages/count_tokens` goes to the provider's token-counting
   endpoint (400 on providers without one); APISIX takes it for a messages request. Token metrics are
-  the gateway's own (`fuseone_gw_llm_prompt_tokens_total`,
-  `fuseone_gw_llm_completion_tokens_total`, `fuseone_gw_llm_latency_seconds`).
+  the gateway's own (`fuseone_gw_llm_prompt_tokens_total` and
+  `fuseone_gw_llm_completion_tokens_total` by `route`, `node` (the instance), `provider` and
+  `model`; `fuseone_gw_llm_latency_seconds`).
 - Health checks: checkers start with the configuration (APISIX: at the first request,
   one per nginx worker); one checker per upstream instead of one per worker. A node named
   by a domain is resolved at each probe (APISIX expands it into one node per address).

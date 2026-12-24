@@ -17,7 +17,9 @@ import (
 
 // Snapshots reads an environment's configuration.
 type Snapshots interface {
-	Snapshot(ctx context.Context, env uuid.UUID) (repository.ConfigSnapshot, error)
+	// SnapshotSince reads it when its revision is past `known` (-1:
+	// always); otherwise changed is false and nothing is built.
+	SnapshotSince(ctx context.Context, env uuid.UUID, known int64) (snap repository.ConfigSnapshot, changed bool, err error)
 }
 
 // Hub keeps the latest snapshot of each environment that has subscribers and
@@ -80,7 +82,7 @@ func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub
 	h.mu.Unlock()
 
 	// A new environment: its snapshot is read without the lock.
-	snap, err := h.src.Snapshot(ctx, env)
+	snap, _, err := h.src.SnapshotSince(ctx, env, -1)
 	if err != nil {
 		return nil, repository.ConfigSnapshot{}, err
 	}
@@ -116,21 +118,26 @@ func (h *Hub) Unsubscribe(s *Sub) {
 }
 
 // Changed reloads env's snapshot and hands it to the subscribers if it is
-// newer than the one they have.
+// newer than the one they have. When it is not, only its revision is read.
 func (h *Hub) Changed(ctx context.Context, env uuid.UUID) error {
 	h.mu.Lock()
-	_, watched := h.envs[env]
+	st, watched := h.envs[env]
+	var known int64
+	if watched {
+		known = st.snap.Revision
+	}
 	h.mu.Unlock()
 	if !watched {
 		return nil
 	}
-	snap, err := h.src.Snapshot(ctx, env)
-	if err != nil {
+	snap, changed, err := h.src.SnapshotSince(ctx, env, known)
+	if err != nil || !changed {
 		return err
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st, ok := h.envs[env]
+	// another Changed may have handed a newer one meanwhile
 	if !ok || snap.Revision <= st.snap.Revision {
 		return nil
 	}

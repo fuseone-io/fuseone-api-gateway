@@ -30,15 +30,15 @@ type opened struct {
 	warn   func(string)
 }
 
-func (o opened) Snapshot(ctx context.Context, env uuid.UUID) (repository.ConfigSnapshot, error) {
-	snap, err := o.src.Snapshot(ctx, env)
-	if err != nil {
-		return snap, err
+func (o opened) SnapshotSince(ctx context.Context, env uuid.UUID, known int64) (repository.ConfigSnapshot, bool, error) {
+	snap, changed, err := o.src.SnapshotSince(ctx, env, known)
+	if err != nil || !changed {
+		return snap, changed, err
 	}
 	var problems []string
 	snap.JSON, problems = o.sealer.OpenSnapshot(snap.JSON)
 	for _, p := range problems {
 		o.warn("environment " + env.String() + ": " + p)
 	}
-	return snap, nil
+	return snap, true, nil
 }

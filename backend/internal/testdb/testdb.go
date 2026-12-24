@@ -23,7 +23,7 @@ import (
 // Pool creates a database on the server of TEST_DATABASE_URL, migrates it
 // and drops it when the test ends; returns a pool and the database's DSN.
 // Without TEST_DATABASE_URL the test is skipped.
-func Pool(t *testing.T) (*pgxpool.Pool, string) {
+func Pool(t testing.TB) (*pgxpool.Pool, string) {
 	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
@@ -60,7 +60,7 @@ func Pool(t *testing.T) (*pgxpool.Pool, string) {
 }
 
 // Env creates an environment named and slugged `slug`.
-func Env(t *testing.T, pool *pgxpool.Pool, slug string) uuid.UUID {
+func Env(t testing.TB, pool *pgxpool.Pool, slug string) uuid.UUID {
 	t.Helper()
 	var id uuid.UUID
 	err := pool.QueryRow(context.Background(),

@@ -843,7 +843,8 @@ fn record_metrics(req: &RequestInfo, ctx: &PluginCtx) {
     }
     let m = crate::metrics::metrics();
     let model: String = a.model.chars().take(128).collect();
-    let labels = [req.route_id, a.instance.as_str(), model.as_str()];
+    let provider = a.picked.as_ref().map_or("", |i| i.provider.name);
+    let labels = [req.route_id, a.instance.as_str(), provider, model.as_str()];
     let usage = a.usage.unwrap_or_default();
     m.llm_prompt_tokens
         .with_label_values(&labels)

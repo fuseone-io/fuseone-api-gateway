@@ -771,8 +771,7 @@ impl ProxyCache {
             ctx.proxy_cache = Some(Box::new(state));
             return Outcome::Continue;
         };
-        // nginx counts whole seconds: stale once valid_sec < now
-        if now().floor() > c.entry.timestamp.floor() + c.entry.ttl {
+        if !disk_fresh(c.entry.timestamp, c.entry.ttl, now()) {
             state.status = Some("EXPIRED");
             ctx.proxy_cache = Some(Box::new(state));
             return Outcome::Continue;
@@ -1079,6 +1078,12 @@ impl Plugin for ProxyCache {
     }
 }
 
+/// Whether a disk entry stored at `timestamp` for `ttl` seconds is fresh
+/// at `at`: nginx counts whole seconds, stale once `valid_sec < now`.
+fn disk_fresh(timestamp: f64, ttl: f64, at: f64) -> bool {
+    at.floor() <= timestamp.floor() + ttl
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1153,8 +1158,14 @@ mod tests {
                 .access_io(&req.info(), &mut ctx, &Consumers::default())
                 .await;
             let r = respond(p, req, answer, out, ctx);
-            // disk writes are spawned: let them finish
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            // disk writes are spawned: let them finish before the runtime
+            // goes (a fixed wait lost writes on a loaded machine)
+            if let Zone::Disk(d) = &p.zone {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while d.writing() && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            }
             r
         })
     }
@@ -1472,29 +1483,39 @@ mod tests {
 
     #[test]
     fn disk_freshness_counts_whole_seconds_as_nginx() {
+        // stored late in second 1000: valid_sec = 1000 + ttl
+        assert!(disk_fresh(1000.9, 1.0, 1001.999));
+        assert!(!disk_fresh(1000.9, 1.0, 1002.0));
+        assert!(disk_fresh(1000.9, 0.0, 1000.999));
+        assert!(!disk_fresh(1000.9, 0.0, 1001.0));
+    }
+
+    /// Through the plugin, with margins no turn of the second can cross:
+    /// fresh for this second and the next, stale since a second ago.
+    #[test]
+    fn disk_entries_are_served_while_fresh() {
         let p = disk_plugin(json!({}));
         let Zone::Disk(d) = &p.zone else {
             unreachable!()
         };
-        let at = now().floor() - 1.0;
-        let c = |key: &str, ttl: f64| Cached {
+        let c = |key: &str, ttl: f64, timestamp: f64| Cached {
             key: key.into(),
             entry: Entry {
                 status: 200,
                 headers: vec![],
                 body: Bytes::from_static(b"x"),
                 ttl,
-                // stored late in the previous second
-                timestamp: at + 0.9,
+                timestamp,
             },
             vary: vec![],
             variant: String::new(),
         };
         block_on(async {
-            d.write(&c("example.com/one", 1.0)).await.unwrap();
-            d.write(&c("example.com/zero", 0.0)).await.unwrap();
+            d.write(&c("example.com/one", 1.0, now())).await.unwrap();
+            d.write(&c("example.com/zero", 0.0, now() - 1.0))
+                .await
+                .unwrap();
         });
-        // valid_sec = second + 1: still fresh in the next second
         assert_eq!(
             exchange(&p, &get("/one"), (200, &[], "y")).0.as_deref(),
             Some("HIT")

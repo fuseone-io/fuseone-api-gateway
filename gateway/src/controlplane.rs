@@ -173,9 +173,27 @@ struct Follower {
     served: Option<Snapshot>,
     /// The gateway's own revision, counting what it served.
     revision: u64,
+    /// The control plane revision served (0: none yet).
+    serving: u64,
+    /// The last revision refused since one was served, and why.
+    refused: Option<(u64, String)>,
+}
+
+/// What a data plane tells the control plane it serves.
+#[derive(Debug, Clone, PartialEq)]
+struct Report {
+    serving: u64,
+    refused: Option<(u64, String)>,
 }
 
 impl Follower {
+    fn report(&self) -> Report {
+        Report {
+            serving: self.serving,
+            refused: self.refused.clone(),
+        }
+    }
+
     /// Takes a snapshot from the control plane (or the cache) and serves it.
     async fn accept(
         &mut self,
@@ -230,6 +248,11 @@ impl Follower {
             return Ok(());
         };
         let snapshot = self.compose.apply(received.clone()).await?;
+        self.serving = self.known;
+        metrics().control_plane_revision.set(self.known as i64);
+        if self.refused.as_ref().is_some_and(|(r, _)| *r <= self.known) {
+            self.refused = None;
+        }
         if self.served.as_ref() != Some(&snapshot) {
             self.revision += 1;
             publish(&self.store, &snapshot, self.revision);
@@ -331,6 +354,10 @@ async fn watch(
         hostname: hostname(),
         stream_ports: crate::stream::allowed().to_string(),
     };
+    // Reports go on their own task: a slow control plane never holds the
+    // next snapshot back. Ended with this stream.
+    let (reports, latest) = tokio::sync::watch::channel(None);
+    let _reporter = AbortOnDrop(tokio::spawn(report_loop(client.clone(), latest)));
     let mut stream = tokio::select! {
         r = client.watch(request) => match r {
             Ok(r) => r.into_inner(),
@@ -353,8 +380,10 @@ async fn watch(
                         Err(e) => {
                             error!("control plane revision {} not served, keeping the last one: {e}", snap.revision);
                             metrics().config_reloads.with_label_values(&["error"]).inc();
+                            f.refused = Some((snap.revision, e));
                         }
                     }
+                    reports.send_replace(Some(f.report()));
                 }
                 Ok(None) => return (got, "the control plane ended the stream".into()),
                 Err(e) => return (got, describe(&e)),
@@ -364,8 +393,72 @@ async fn watch(
                     error!("config refresh failed, keeping revision {}: {e}", f.revision);
                     metrics().config_reloads.with_label_values(&["error"]).inc();
                 }
+                if got {
+                    reports.send_if_modified(|r| {
+                        let now = Some(f.report());
+                        let changed = *r != now;
+                        *r = now;
+                        changed
+                    });
+                }
             }
             _ = &mut until_deadline, if startup.is_some() => return (got, TIMED_OUT.into()),
+        }
+    }
+}
+
+/// Aborts a task when dropped: the reports of a stream end with it.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// How long a report may take.
+const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Tells the control plane what is served, one report at a time, always the
+/// latest state: states that changed meanwhile are skipped. A failed report
+/// is tried again, later each time; a control plane that predates reports
+/// (UNIMPLEMENTED) is told nothing more.
+async fn report_loop(
+    mut client: ConfigDiscoveryClient<Channel>,
+    mut latest: tokio::sync::watch::Receiver<Option<Report>>,
+) {
+    let mut told: Option<Report> = None;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let now = latest.borrow_and_update().clone();
+        let Some(now) = now.filter(|n| told.as_ref() != Some(n)) else {
+            if latest.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        let (refused, error) = now.refused.clone().unwrap_or_default();
+        let req = pb::ApplyReport {
+            serving: now.serving,
+            refused,
+            error,
+        };
+        match tokio::time::timeout(REPORT_TIMEOUT, client.report(req)).await {
+            Ok(Ok(_)) => {
+                told = Some(now);
+                backoff = Duration::from_secs(1);
+            }
+            Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => return,
+            failed => {
+                let why = match failed {
+                    Ok(Err(e)) => describe(&e),
+                    _ => "timed out".into(),
+                };
+                warn!("telling the control plane what is served: {why}; again in {backoff:?}");
+                // A newer state is tried at once, the same one after the wait.
+                let _ = tokio::time::timeout(backoff, latest.changed()).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
         }
     }
 }
@@ -468,6 +561,8 @@ pub(crate) fn start(
         received: None,
         served: None,
         revision: 0,
+        serving: 0,
+        refused: None,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -513,7 +608,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     use super::pb::config_discovery_server::{ConfigDiscovery, ConfigDiscoveryServer};
-    use super::pb::{ConfigSnapshot, WatchRequest};
+    use super::pb::{ApplyAck, ApplyReport, ConfigSnapshot, WatchRequest};
     use super::*;
     use crate::provider::{self, Source};
     use openssl::asn1::Asn1Time;
@@ -713,6 +808,13 @@ mod tests {
     struct Fake {
         current: Arc<Mutex<Option<ConfigSnapshot>>>,
         calls: mpsc::UnboundedSender<Call>,
+        reports: mpsc::UnboundedSender<ApplyReport>,
+        /// A control plane from before reports: Report is unimplemented.
+        no_reports: bool,
+        /// A report of this revision is answered only once `release` is
+        /// notified: a slow control plane.
+        hold: Arc<Mutex<Option<u64>>>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     #[tonic::async_trait]
@@ -742,6 +844,19 @@ mod tests {
             });
             Ok(Response::new(ReceiverStream::new(rx)))
         }
+
+        async fn report(&self, req: Request<ApplyReport>) -> Result<Response<ApplyAck>, Status> {
+            if self.no_reports {
+                return Err(Status::unimplemented("Report"));
+            }
+            let serving = req.get_ref().serving;
+            let _ = self.reports.send(req.into_inner());
+            let held = *self.hold.lock().unwrap() == Some(serving);
+            if held {
+                self.release.notified().await;
+            }
+            Ok(Response::new(ApplyAck {}))
+        }
     }
 
     struct Server {
@@ -749,10 +864,17 @@ mod tests {
         addr: String,
         current: Arc<Mutex<Option<ConfigSnapshot>>>,
         calls: mpsc::UnboundedReceiver<Call>,
+        reports: mpsc::UnboundedReceiver<ApplyReport>,
+        hold: Arc<Mutex<Option<u64>>>,
+        release: Arc<tokio::sync::Notify>,
     }
 
     impl Server {
         fn start(pki: &Pki, first: Option<ConfigSnapshot>) -> Server {
+            Server::start_with(pki, first, false)
+        }
+
+        fn start_with(pki: &Pki, first: Option<ConfigSnapshot>, no_reports: bool) -> Server {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
                 .enable_all()
@@ -809,9 +931,16 @@ mod tests {
             });
             let current = Arc::new(Mutex::new(first));
             let (calls_tx, calls) = mpsc::unbounded_channel();
+            let (reports_tx, reports) = mpsc::unbounded_channel();
+            let hold = Arc::new(Mutex::new(None));
+            let release = Arc::new(tokio::sync::Notify::new());
             let fake = Fake {
                 current: current.clone(),
                 calls: calls_tx,
+                reports: reports_tx,
+                no_reports,
+                hold: hold.clone(),
+                release: release.clone(),
             };
             rt.spawn(
                 tonic::transport::Server::builder()
@@ -823,7 +952,19 @@ mod tests {
                 addr,
                 current,
                 calls,
+                reports,
+                hold,
+                release,
             }
+        }
+
+        fn next_report(&mut self) -> ApplyReport {
+            self.rt
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(10), self.reports.recv()).await
+                })
+                .expect("no report")
+                .unwrap()
         }
 
         fn next_call(&mut self) -> Call {
@@ -890,6 +1031,85 @@ mod tests {
     fn closed_port() -> String {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().to_string()
+    }
+
+    #[test]
+    fn reports_the_revision_it_serves() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused, r.error.as_str()), (7, 0, ""));
+        cp.push(&call, routes(8, &["a", "b"]));
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused), (8, 0));
+    }
+
+    #[test]
+    fn reports_a_revision_it_refuses_and_goes_on_serving_the_last() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(cp.next_report().serving, 7);
+        let mut bad = routes(8, &["b"]);
+        bad.config = b"{not json".to_vec();
+        cp.push(&call, bad);
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused), (7, 8));
+        assert!(!r.error.is_empty());
+        assert_eq!(served(&store), ["a"]);
+        // The next good revision clears the refusal.
+        cp.push(&call, routes(9, &["c"]));
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused, r.error.as_str()), (9, 0, ""));
+    }
+
+    // A control plane slow to answer a report does not hold the next
+    // revision back: reports go on their own, the latest state first.
+    #[test]
+    fn a_slow_report_does_not_hold_the_next_revision() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, None);
+        *cp.hold.lock().unwrap() = Some(7);
+        *cp.current.lock().unwrap() = Some(routes(7, &["a"]));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(cp.next_report().serving, 7, "the report of 7 is held");
+        let before = Instant::now();
+        cp.push(&call, routes(8, &["b"]));
+        eventually(&store, &["b"]);
+        assert!(
+            before.elapsed() < Duration::from_secs(2),
+            "revision 8 waited {:?} for the report of 7",
+            before.elapsed()
+        );
+        let mut bad = routes(9, &["c"]);
+        bad.config = b"{not json".to_vec();
+        cp.push(&call, bad);
+        cp.push(&call, routes(10, &["d"]));
+        eventually(&store, &["d"]);
+        cp.release.notify_waiters();
+        // What it serves now is told last, whatever was skipped meanwhile.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let r = cp.next_report();
+            if (r.serving, r.refused) == (10, 0) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "last report {r:?}");
+        }
+    }
+
+    #[test]
+    fn a_control_plane_without_reports_is_still_followed() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start_with(&pki, Some(routes(7, &["a"])), true);
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        cp.push(&call, routes(8, &["a", "b"]));
+        eventually(&store, &["a", "b"]);
     }
 
     #[test]

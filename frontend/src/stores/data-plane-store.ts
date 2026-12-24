@@ -11,6 +11,10 @@ interface DataPlaneState {
   /** The environment's current configuration revision. */
   revision: number
   loading: boolean
+  /** Why the last read failed; null once a read succeeds. */
+  error: string | null
+  /** When the list was last read (ms), null before the first read. */
+  loadedAt: number | null
 
   fetchDataPlanes: () => Promise<void>
   revoke: (name: string) => Promise<void>
@@ -22,15 +26,20 @@ export const useDataPlaneStore = create<DataPlaneState>((set, get) => ({
   dataPlanes: [],
   revision: 0,
   loading: false,
+  error: null,
+  loadedAt: null,
 
   fetchDataPlanes: async () => {
     const current = dataPlanesRead()
     set({ loading: true })
     try {
       const res = await api.listDataPlanes()
-      if (current()) set({ dataPlanes: res.data_planes || [], revision: res.revision })
+      if (current()) set({ dataPlanes: res.data_planes || [], revision: res.revision, error: null, loadedAt: Date.now() })
     } catch (err) {
-      if (current() && !isEnvironmentChange(err)) throw err
+      if (current() && !isEnvironmentChange(err)) {
+        set({ error: err instanceof Error ? err.message : String(err) })
+        throw err
+      }
     } finally {
       if (current()) set({ loading: false })
     }
@@ -43,4 +52,6 @@ export const useDataPlaneStore = create<DataPlaneState>((set, get) => ({
 }))
 
 // The data planes belong to the environment left
-onEnvironmentChange(() => useDataPlaneStore.setState({ dataPlanes: [], revision: 0, loading: false }))
+onEnvironmentChange(() =>
+  useDataPlaneStore.setState({ dataPlanes: [], revision: 0, loading: false, error: null, loadedAt: null }),
+)
