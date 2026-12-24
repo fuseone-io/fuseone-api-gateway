@@ -44,7 +44,7 @@ const (
 var logsParams = []string{
 	"from", "to", "route_id", "service_id", "consumer", "client_ip", "trace_id",
 	"method", "host", "kind", "status", "min_latency_ms", "q", "limit", "cursor",
-	"waf", "waf_profile", "waf_rule",
+	"waf", "waf_profile", "waf_rule", "callout",
 }
 
 var storeEnvironment = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)

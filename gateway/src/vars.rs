@@ -21,6 +21,13 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
     if let Some(c) = name.strip_prefix("cookie_") {
         return cookie(req, c).map(b);
     }
+    if let Some(v) = name.strip_prefix("ctx_") {
+        return ctx
+            .vars
+            .iter()
+            .find(|(k, _)| k == v)
+            .map(|(_, v)| b(v.as_str()));
+    }
     if let Some(p) = name.strip_prefix("uri_param_") {
         return ctx
             .uri_params
@@ -46,6 +53,11 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
         "route_id" => Some(b(req.route_id)),
         "service_id" => req.service_id.map(b),
         "consumer_name" => ctx.consumer_name().map(b),
+        // when a plugin of the route read it (as nginx, only a body read)
+        "request_body" => ctx
+            .request_body
+            .as_ref()
+            .map(|r| String::from_utf8_lossy(&r.data)),
         "mqtt_client_id" => ctx.mqtt_client_id.as_deref().map(b),
         "remote_user" => remote_user(req).map(Cow::Owned),
         "consumer_group_id" => ctx.consumer.as_deref()?.group_id.as_deref().map(b),

@@ -201,6 +201,11 @@ func TestLogsAreSearchedThroughTheEnvironmentsEngine(t *testing.T) {
 	if q.Get("waf") != "events" || q.Get("waf_profile") != "public" || q.Get("waf_rule") != "942100" {
 		t.Fatalf("forwarded %v", q)
 	}
+	// The http-callout calls
+	do(r, "GET", "/api/logs?callout=rejected", "")
+	if got := serve.asked[len(serve.asked)-1].URL.Query().Get("callout"); got != "rejected" {
+		t.Fatalf("callout %q", got)
+	}
 	// The engine's own environment name wins over the slug.
 	e := store.rows[env]
 	e.StoreEnvironment = "prod"

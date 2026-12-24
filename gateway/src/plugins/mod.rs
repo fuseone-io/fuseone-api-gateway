@@ -253,6 +253,14 @@ pub struct PluginCtx {
     pub span: Option<Box<observability::opentelemetry::ActiveSpan>>,
     /// `_meta.filter` decisions made for this request, by plugin instance.
     pub meta_filter: Vec<(usize, bool)>,
+    /// Variables plugins set for the plugins after them (http-callout's
+    /// `variables`), read as `$ctx_<name>`.
+    pub vars: Vec<(String, String)>,
+    /// What this request's http-callout calls did, for its log record.
+    pub callouts: Vec<integration::http_callout::CalloutEvent>,
+    /// The body an http-callout of the response phase answers with in
+    /// place of the upstream's, once it refused the response.
+    pub callout_reply: Option<String>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -428,6 +436,10 @@ pub type PluginRef = Arc<dyn Plugin>;
 /// The future of [`Plugin::access_io`].
 pub type IoFuture<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Outcome> + Send + 'a>>;
 
+/// What [`Plugin::header_filter_io`] returns: the body bytes it wants.
+pub type ResponseFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<usize>> + Send + 'a>>;
+
 /// Answers in place of the upstream once every plugin's access phase has run
 /// (APISIX's `before_proxy`, which ai-proxy uses to call the model itself).
 /// A plugin sets it in [`PluginCtx::origin`] during its access phase.
@@ -513,6 +525,21 @@ pub trait Plugin: Send + Sync {
         _ctx: &mut PluginCtx,
     ) -> Option<usize> {
         None
+    }
+    /// Plugins that wait on the network in the response header phase
+    /// (http-callout's `response` phase) run through
+    /// [`Self::header_filter_io`], awaited by the proxy, instead of
+    /// `header_filter`.
+    fn is_response_io(&self) -> bool {
+        false
+    }
+    fn header_filter_io<'a>(
+        &'a self,
+        req: &'a RequestInfo<'a>,
+        resp: &'a mut ResponseHeader,
+        ctx: &'a mut PluginCtx,
+    ) -> ResponseFuture<'a> {
+        Box::pin(async move { self.header_filter(req, resp, ctx) })
     }
     /// APISIX's body_filter, called once with the whole body (truncated to
     /// the size asked by [`Self::header_filter`]).

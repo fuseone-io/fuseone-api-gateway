@@ -211,21 +211,7 @@ impl Logger {
     /// The response body kept for the log, decoded when the upstream sent
     /// it gzip-compressed.
     fn response_body(&self, ctx: &PluginCtx) -> Option<Value> {
-        let body = &ctx.captured_response_body;
-        if ctx.capture_response_body == 0 {
-            return None;
-        }
-        if ctx.captured_response_encoding.as_deref() == Some("gzip") {
-            use std::io::Read;
-            let mut out = Vec::new();
-            if flate2::read::MultiGzDecoder::new(&body[..])
-                .read_to_end(&mut out)
-                .is_ok()
-            {
-                return Some(Value::from(String::from_utf8_lossy(&out).into_owned()));
-            }
-        }
-        Some(Value::from(String::from_utf8_lossy(body).into_owned()))
+        captured_response(ctx).map(Value::from)
     }
 
     fn custom(
@@ -395,6 +381,26 @@ impl Logger {
         }
         Some(Value::Object(entry))
     }
+}
+
+/// The response body the proxy kept, decoded when the upstream sent it
+/// gzip-compressed; `None` when no plugin asked for it.
+pub(crate) fn captured_response(ctx: &PluginCtx) -> Option<String> {
+    let body = &ctx.captured_response_body;
+    if ctx.capture_response_body == 0 {
+        return None;
+    }
+    if ctx.captured_response_encoding.as_deref() == Some("gzip") {
+        use std::io::Read;
+        let mut out = Vec::new();
+        if flate2::read::MultiGzDecoder::new(&body[..])
+            .read_to_end(&mut out)
+            .is_ok()
+        {
+            return Some(String::from_utf8_lossy(&out).into_owned());
+        }
+    }
+    Some(String::from_utf8_lossy(body).into_owned())
 }
 
 #[cfg(test)]

@@ -34,6 +34,8 @@ pub struct Metrics {
     pub logstore_compacted_files: IntCounter,
     pub logstore_deleted_files: IntCounter,
     pub waf_requests: IntCounterVec,
+    pub callouts: IntCounterVec,
+    pub callout_seconds: HistogramVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -177,6 +179,20 @@ pub fn metrics() -> &'static Metrics {
             "Requests the WAF inspected, by profile and verdict: pass, detected \
              (rules matched, let through) or blocked",
             &["profile", "verdict"]
+        )
+        .unwrap(),
+        callouts: register_int_counter_vec!(
+            "fuseone_gw_callout_total",
+            "http-callout calls, by route and outcome: ok, rejected, failed \
+             (the request was answered) or failed_ignored (it went on)",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        callout_seconds: register_histogram_vec!(
+            "fuseone_gw_callout_duration_seconds",
+            "Time http-callout calls took, by route",
+            &["route"],
+            vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
         )
         .unwrap(),
     })

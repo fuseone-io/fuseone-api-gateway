@@ -1730,6 +1730,57 @@ fn http_callout_enriches_the_request_with_the_answer() {
 }
 
 #[test]
+fn http_callout_runs_on_the_response_and_after_it() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    let (audit, seen) = start_recorder();
+    // a host name: private IPv4 literals are refused as SSRF
+    let check = |refuse: &str| {
+        json!({"phase": "response",
+            "uri": format!("http://localhost:{port}/check?status=$status&type=$upstream_http_content_type"),
+            "exit_on_error": true, "error_status": 502, "error_message": "refused",
+            "error_condition": [["$.path", "~~", refuse]],
+            "extract": [{"source": "$.path", "target_header": "X-Checked"}]})
+    };
+    let gw = start_gateway(json!({"routes": [
+        {"id": "passes", "uri": "/passes", "upstream": up,
+         "plugins": {"http-callout": check("nothing-matches")}},
+        {"id": "refused", "uri": "/refused", "upstream": up,
+         "plugins": {"http-callout": check("status=200")}},
+        {"id": "audited", "uri": "/audited", "upstream": up,
+         "plugins": {"http-callout": {"phase": "log", "method": "POST",
+            "uri": format!("http://localhost:{audit}/audit$uri"),
+            "body": "{\"status\": $status, \"response\": $response_body}"}}}
+    ]}));
+    let c = client();
+    let r = c.get(format!("{}/passes", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["x-checked"],
+        "/check?status=200&type=application/json"
+    );
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["path"], "/passes");
+
+    let r = c.get(format!("{}/refused", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.text().unwrap(), "{\"message\":\"refused\"}\n");
+
+    let r = c.get(format!("{}/audited?x=1", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let sent: Value = r.json().unwrap();
+    let audit = &recorded_json(&seen, 1)[0];
+    assert_eq!(audit["status"], 200);
+    assert_eq!(audit["response"], sent);
+    assert!(
+        wait_for(&seen, 1)[0].starts_with("post /audit/audited ")
+            || wait_for(&seen, 1)[0].starts_with("POST /audit/audited "),
+        "{}",
+        wait_for(&seen, 1)[0]
+    );
+}
+
+#[test]
 fn api_composition_answers_from_the_steps() {
     let port = start_echo_upstream();
     let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
@@ -3550,6 +3601,64 @@ fn the_log_store_keeps_requests_in_parquet_files() {
         metrics.contains("fuseone_gw_logstore_batches_total{result=\"ok\"}"),
         "{metrics}"
     );
+}
+
+#[test]
+fn callout_events_reach_the_log_store_and_the_metrics() {
+    let upstream = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    // the echo answers with the path it was called on: ids holding "deny"
+    // are refused
+    let co = json!({"uri": format!("http://localhost:{upstream}/risk/$arg_id?key=s3cret"),
+        "exit_on_error": true, "error_status": 403, "error_message": "denied",
+        "error_condition": [["$.path", "~~", "deny"]],
+        "variables": [{"name": "looked", "source": "$.path"}]});
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(&store.url, &[]);
+    let gw = start_gateway_with(
+        json!({"routes": [{"id": "pay", "uri": "/pay", "upstream": up, "plugins": {
+            "http-callout": co,
+            "response-rewrite": {"headers": {"set": {"X-Looked": "$ctx_looked"}}}}}]}),
+        &strs(&flags),
+    );
+    let c = client();
+    let r = c.get(format!("{}/pay?id=ok-1", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-looked"], "/risk/ok-1?key=s3cret");
+    let r = c.get(format!("{}/pay?id=deny-2", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 403);
+    eventually("the requests uploaded", || {
+        log_store_records(&store.bucket).len() == 2
+    });
+    let recs = log_store_records(&store.bucket);
+    let events = |i: usize| -> Value {
+        serde_json::from_str(recs[i].callouts.as_deref().expect("callout events")).unwrap()
+    };
+    let ok = &events(0)[0];
+    assert_eq!(ok["event"], "ok");
+    assert_eq!(ok["status"], 200);
+    // the configured URL, its query left out
+    assert_eq!(
+        ok["url"],
+        format!("http://localhost:{upstream}/risk/$arg_id?<omitted>")
+    );
+    let denied = &events(1)[0];
+    assert_eq!(denied["event"], "rejected");
+    assert_eq!(denied["rejected_with"], 403);
+    assert!(
+        denied["body"].as_str().unwrap().contains("/risk/deny-2"),
+        "{denied}"
+    );
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    for outcome in ["ok", "rejected"] {
+        assert!(
+            metrics.contains(&format!(
+                "fuseone_gw_callout_total{{outcome=\"{outcome}\",route=\"pay\"}} 1"
+            )),
+            "{metrics}"
+        );
+    }
 }
 
 fn walkdir_first(dir: &Path) -> PathBuf {

@@ -521,6 +521,9 @@ fn access_record(
         waf_profile: ctx.waf_outcome.as_ref().map(|w| w.profile.clone()),
         waf_verdict: ctx.waf_outcome.as_ref().map(|w| w.verdict.to_string()),
         waf_rules: ctx.waf_outcome.as_ref().and_then(|w| w.rules.clone()),
+        callouts: (!ctx.plugin.callouts.is_empty())
+            .then(|| serde_json::to_string(&ctx.plugin.callouts).ok())
+            .flatten(),
     }
 }
 
@@ -547,7 +550,7 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             &ctx.client_ip,
             ctx.https,
         );
-        if let Some(filters) = pipeline::header_filters(&info, &mut h, &mut ctx.plugin) {
+        if let Some(filters) = pipeline::header_filters(&info, &mut h, &mut ctx.plugin).await {
             body.truncate(filters.limit());
             filters.run(&mut body, &mut ctx.plugin);
         }
@@ -605,7 +608,7 @@ async fn send_streamed(
             &ctx.client_ip,
             ctx.https,
         );
-        pipeline::header_filters(&info, &mut h, &mut ctx.plugin)
+        pipeline::header_filters(&info, &mut h, &mut ctx.plugin).await
     };
     note_response_encoding(&mut ctx.plugin, &h);
     if let Some(filters) = filters {
@@ -1300,7 +1303,7 @@ impl ProxyHttp for Gateway {
             &ctx.client_ip,
             ctx.https,
         );
-        if let Some(filters) = pipeline::header_filters(&info, resp, &mut ctx.plugin) {
+        if let Some(filters) = pipeline::header_filters(&info, resp, &mut ctx.plugin).await {
             // The body changes: its length is known only once filtered.
             resp.remove_header("content-length");
             resp.insert_header("transfer-encoding", "chunked")?;
@@ -1435,9 +1438,6 @@ impl ProxyHttp for Gateway {
             ctx.plugin.response_failed = e.is_some();
             let mut served = served(session, ctx);
             served.status = status;
-            if store {
-                crate::logstore::record(access_record(session, ctx, &served));
-            }
             ctx.plugin.served = Some(Box::new(served));
             let info = request_info(
                 session.req_header(),
@@ -1449,6 +1449,12 @@ impl ProxyHttp for Gateway {
                 ctx.https,
             );
             pipeline::log(&info, &mut ctx.plugin);
+            // after the log phase: what its callouts sent is in the record
+            if store {
+                let served = ctx.plugin.served.take().expect("set above");
+                crate::logstore::record(access_record(session, ctx, &served));
+                ctx.plugin.served = Some(served);
+            }
         }
         let route = ctx.route_label();
         let m = metrics();
