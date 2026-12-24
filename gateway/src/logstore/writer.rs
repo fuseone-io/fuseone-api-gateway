@@ -11,15 +11,15 @@
 //! the first record of the upload and of the end of the log it covers. A
 //! flush that fails, or a crash between an upload and the checkpoint,
 //! uploads its records again: under the same name when they are the same,
-//! under a new one when more came (the copies are dropped by id when read
-//! and when compacted). A name never holds two different sets of records, so
+//! under a new one when more came (copies that are the same are one record
+//! when read and when compacted). A name never holds two different sets of records, so
 //! the compactor, which deletes the files it replaced by name, cannot take
 //! records it never merged with them.
 
 use std::time::{Duration, Instant};
 
+use object_store::buffered::BufWriter;
 use object_store::path::Path;
-use object_store::{ObjectStoreExt, PutPayload};
 
 use crate::logstore::bucket::Bucket;
 use crate::logstore::layout::{self, HOUR_NS};
@@ -138,10 +138,10 @@ impl Writer {
         if self.pending + json.len() as u64 > self.config.max_pending_bytes {
             return Err(Rejected::Full);
         }
-        self.append(record, json)
+        self.append(record.clone(), json)
     }
 
-    fn append(&mut self, record: &Record, json: Vec<u8>) -> Result<(), Rejected> {
+    fn append(&mut self, record: Record, json: Vec<u8>) -> Result<(), Rejected> {
         let at = self
             .wal
             .append(&json)
@@ -150,12 +150,13 @@ impl Writer {
         self.since.get_or_insert_with(Instant::now);
         self.pending += json.len() as u64;
         self.fresh += json.len() as u64;
-        self.rows.push(record.clone());
+        self.rows.push(record);
         Ok(())
     }
 
-    /// Writes a batch to the log, whole or not at all.
-    pub fn push_all(&mut self, records: &[Record]) -> Result<(), Rejected> {
+    /// Writes a batch to the log, whole or not at all. The records are kept
+    /// as they come, not copied.
+    pub fn push_all(&mut self, records: Vec<Record>) -> Result<(), Rejected> {
         let lines = records
             .iter()
             .map(serde_json::to_vec)
@@ -168,7 +169,7 @@ impl Writer {
         if self.pending + size > self.config.max_pending_bytes {
             return Err(Rejected::Full);
         }
-        for (record, json) in records.iter().zip(lines) {
+        for (record, json) in records.into_iter().zip(lines) {
             self.append(record, json)?;
         }
         Ok(())
@@ -271,18 +272,17 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// Writes and uploads the files.
+    /// Writes and uploads the files. The records are not copied: they are
+    /// sorted by reference, and each hour's file is encoded a block at a
+    /// time and sent to the bucket as it is written.
     pub async fn run(&self) -> Result<Flushed, String> {
         let (first, end) = (self.first, self.end);
-        let mut hours: std::collections::BTreeMap<i64, Vec<Record>> = Default::default();
-        for r in &self.rows {
-            hours
-                .entry(r.time_ns.div_euclid(HOUR_NS))
-                .or_default()
-                .push(r.clone());
-        }
+        let mut sorted: Vec<&Record> = self.rows.iter().collect();
+        sorted.sort_by_key(|r| (r.time_ns, r.id));
+        let hour_of = |r: &Record| r.time_ns.div_euclid(HOUR_NS);
         let mut done = Flushed::default();
-        for (hour, rows) in hours {
+        for rows in sorted.chunk_by(|a, b| hour_of(a) == hour_of(b)) {
+            let hour = hour_of(rows[0]);
             let metadata = vec![
                 ("fuseone.environment".into(), self.environment.clone()),
                 ("fuseone.writer".into(), self.writer.clone()),
@@ -295,14 +295,24 @@ impl Upload {
                     ),
                 ),
             ];
-            let bytes = parquet::encode(&rows, metadata)?;
             let path = self.path(hour);
-            done.bytes += bytes.len();
-            self.bucket
-                .store
-                .put(&path, PutPayload::from(bytes))
-                .await
-                .map_err(|e| format!("upload {path}: {e}"))?;
+            let fail = |e: &dyn std::fmt::Display| format!("upload {path}: {e}");
+            let mut w = ::parquet::arrow::AsyncArrowWriter::try_new(
+                BufWriter::new(self.bucket.store.clone(), path.clone()),
+                parquet::schema(),
+                Some(parquet::properties(metadata)),
+            )
+            .map_err(|e| fail(&e))?;
+            let written = match parquet::write_sorted(&mut w, rows).await {
+                Ok(()) => w.finish().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e),
+            };
+            if let Err(e) = written {
+                // a file past the buffer was going up in parts: drop them
+                let _ = w.into_inner().abort().await;
+                return Err(fail(&e));
+            }
+            done.bytes += w.bytes_written();
             done.files += 1;
             done.records += rows.len();
         }
@@ -331,6 +341,7 @@ mod tests {
     use crate::logstore::bucket;
     use crate::logstore::parquet::tests::sample;
     use futures::TryStreamExt;
+    use object_store::ObjectStoreExt;
 
     // 2026-12-22T10:00:00Z
     const T0: i64 = 1_797_933_600 * 1_000_000_000;
@@ -346,6 +357,7 @@ mod tests {
     async fn files(dir: &std::path::Path) -> Vec<(String, Vec<Record>)> {
         let b = bucket::open(dir.to_str().unwrap()).unwrap();
         let mut list: Vec<_> = b.store.list(None).try_collect().await.unwrap();
+        list.retain(|m| m.location.extension() == Some("parquet"));
         list.sort_by(|a, b| a.location.cmp(&b.location));
         let mut out = vec![];
         for meta in list {
@@ -486,10 +498,10 @@ mod tests {
                 .map(|i| at(i, T0 + i as i64))
                 .collect::<Vec<_>>()
         };
-        assert_eq!(w.push_all(&batch(4, 0)), Err(Rejected::TooLarge));
+        assert_eq!(w.push_all(batch(4, 0)), Err(Rejected::TooLarge));
         assert_eq!(w.pending().0, 0, "nothing of it taken");
-        w.push_all(&batch(2, 0)).unwrap();
-        assert_eq!(w.push_all(&batch(2, 2)), Err(Rejected::Full));
+        w.push_all(batch(2, 0)).unwrap();
+        assert_eq!(w.push_all(batch(2, 2)), Err(Rejected::Full));
         assert_eq!(w.pending().0, 2, "the second batch left out whole");
     }
 
@@ -558,6 +570,88 @@ mod tests {
         w.push(&at(0, T0)).unwrap();
         assert_eq!(w.push(&at(0, T0)), Err(Rejected::Full));
         assert_eq!(w.pending().0, 3);
+    }
+
+    /// After the bucket was down: two hours wait in the log, the log store
+    /// starts again, the second hour's upload fails, then both go. Each file
+    /// holds its hour's records once, sorted, in one row group, with its
+    /// metadata; the first keeps its name and its bytes' records.
+    #[tokio::test]
+    async fn a_recovery_interrupted_at_its_second_file_uploads_both_whole() {
+        use ::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        let tmp = tempfile::tempdir().unwrap();
+        let (wal, out) = (tmp.path().join("wal"), tmp.path().join("bucket"));
+        // more rows an hour than the encoder takes at once
+        let per_hour = 9_000;
+        let mut recs: Vec<Record> = (0..2 * per_hour)
+            .map(|i| at(i, T0 + (i % 2) as i64 * HOUR_NS + (i / 2) as i64 * 1_000))
+            .collect();
+        // pushed out of order: later first, hours interleaved
+        recs.reverse();
+        {
+            let mut w = writer(&wal, &out);
+            for r in &recs {
+                w.push(r).unwrap();
+            }
+            w.sync().unwrap();
+        }
+        let mut w = writer(&wal, &out);
+        assert_eq!(w.pending().0, recs.len());
+        let first = w.first.unwrap();
+        // the second hour's directory cannot be made
+        let eleven = out.join("logs/prod/2026/12/22/11");
+        std::fs::create_dir_all(eleven.parent().unwrap()).unwrap();
+        std::fs::write(&eleven, b"x").unwrap();
+        let e = w.flush().await.unwrap_err();
+        assert!(e.starts_with("upload logs/prod/2026/12/22/11/"), "{e}");
+        assert_eq!(w.pending().0, recs.len());
+        let before = files(&out).await;
+        assert_eq!(before.len(), 1);
+        std::fs::remove_file(&eleven).unwrap();
+        let done = w.flush().await.unwrap();
+        assert_eq!((done.files, done.records), (2, recs.len()));
+        let got = files(&out).await;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], before[0], "the first file sent again as it was");
+        for (h, (path, rows)) in got.iter().enumerate() {
+            let mut want: Vec<Record> = recs
+                .iter()
+                .filter(|r| r.time_ns.div_euclid(HOUR_NS) == T0 / HOUR_NS + h as i64)
+                .cloned()
+                .collect();
+            want.sort_by_key(|r| (r.time_ns, r.id));
+            assert_eq!(rows.len(), per_hour);
+            assert_eq!(*rows, want, "{path}");
+            let b = bucket::open(out.to_str().unwrap()).unwrap();
+            let bytes = b
+                .store
+                .get(&Path::from(path.as_str()))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            let r = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap();
+            let md = r.metadata();
+            assert_eq!(md.num_row_groups(), 1, "{path}");
+            let kv: std::collections::HashMap<_, _> = md
+                .file_metadata()
+                .key_value_metadata()
+                .unwrap()
+                .iter()
+                .map(|k| (k.key.as_str(), k.value.clone().unwrap_or_default()))
+                .collect();
+            assert_eq!(kv["fuseone.environment"], "prod");
+            assert_eq!(kv["fuseone.instance"], w.instance);
+            assert_eq!(kv["fuseone.signal"], "access_logs");
+            assert!(
+                kv["fuseone.wal_range"]
+                    .starts_with(&format!("{}:{}-", first.segment, first.offset)),
+                "{kv:?}"
+            );
+        }
+        drop(w);
+        assert_eq!(writer(&wal, &out).pending().0, 0);
     }
 
     #[tokio::test]
