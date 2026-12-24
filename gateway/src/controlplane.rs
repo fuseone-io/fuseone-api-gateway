@@ -282,17 +282,20 @@ impl Follower {
         }
         if self.served.as_ref() != Some(&snapshot) {
             self.revision += 1;
-            let built = publish(&self.store, &snapshot, self.revision);
+            publish(&self.store, &snapshot, self.revision);
             metrics().config_reloads.with_label_values(&["ok"]).inc();
             self.served = Some(snapshot);
-            self.errors = self
-                .skipped
-                .iter()
-                .chain(&built)
-                .take(REPORT_ERRORS)
-                .map(|e| clip(e, REPORT_ERROR_LEN))
-                .collect();
         }
+        // The certificates left out change on their own, without a new
+        // build: what is reported is made again each time
+        let built = self.store.load();
+        self.errors = self
+            .skipped
+            .iter()
+            .chain(&built.warnings)
+            .take(REPORT_ERRORS)
+            .map(|e| clip(e, REPORT_ERROR_LEN))
+            .collect();
         Ok(())
     }
 
@@ -1132,6 +1135,46 @@ mod tests {
         cp.push(&call, routes(9, &["a", "b"]));
         let r = cp.next_report();
         assert_eq!((r.serving, r.errors.len()), (9, 0));
+    }
+
+    // Certificates without a usable key are left out before the snapshot
+    // is compared: when only they change, nothing is built again, and the
+    // report still follows them.
+    #[test]
+    fn reports_certificates_left_out_when_nothing_else_changed() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert!(cp.next_report().errors.is_empty());
+        let built = store.load().revision;
+        let mut found = Vec::new();
+        for (rev, left_out) in [(2, Some("alpha")), (3, Some("beta")), (4, None)] {
+            let mut snap = routes(rev, &["a"]);
+            let mut value: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+            if let Some(id) = left_out {
+                value["ssls"] = serde_json::json!([{"id": id, "sni": "api.test"}]);
+            }
+            snap.config = serde_json::to_vec(&value).unwrap();
+            cp.push(&call, snap);
+            let r = cp.next_report();
+            assert_eq!(r.serving, rev);
+            found.push(r.errors);
+        }
+        assert_eq!(store.load().revision, built, "built again");
+        assert!(
+            found[0].iter().any(|s| s.starts_with("ssl alpha:")),
+            "{found:?}"
+        );
+        assert!(
+            found[1].iter().any(|s| s.starts_with("ssl beta:")),
+            "{found:?}"
+        );
+        assert!(
+            found[1].iter().all(|s| !s.starts_with("ssl alpha:")),
+            "{found:?}"
+        );
+        assert!(found[2].is_empty(), "{found:?}");
     }
 
     #[test]

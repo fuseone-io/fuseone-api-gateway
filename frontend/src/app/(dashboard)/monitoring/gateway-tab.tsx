@@ -197,7 +197,7 @@ function DataPlanesPanel({
   const online = rows.filter(({ s }) => s.state === "online").length
   const inSync = rows.filter(({ s }) => s.state === "online" && s.inSync).length
   const refusing = rows.filter(({ s }) => s.refused).length
-  const withErrors = rows.filter(({ s }) => s.errors.length > 0).length
+  const withErrors = rows.filter(({ s }) => s.traffic === "serving" && s.errors.length > 0).length
 
   return (
     <div className="rounded-lg border bg-card p-6">
