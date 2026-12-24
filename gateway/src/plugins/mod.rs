@@ -261,6 +261,11 @@ pub struct PluginCtx {
     /// The body an http-callout of the response phase answers with in
     /// place of the upstream's, once it refused the response.
     pub callout_reply: Option<String>,
+    /// What script plugins' body phases need, by script.
+    pub script: Vec<(u64, Box<transform::script::Pending>)>,
+    /// Scripts that answered in the request phase: their response phases
+    /// do not run on their own answer.
+    pub script_answered: Vec<u64>,
 }
 
 impl fmt::Debug for PluginCtx {
@@ -794,6 +799,7 @@ pub fn build(
         "http-callout" => Ok(Some(Box::new(
             integration::http_callout::HttpCallout::from_conf(conf)?,
         ))),
+        "script" => Ok(Some(Box::new(transform::script::Script::from_conf(conf)?))),
         "data-masking" => Ok(Some(Box::new(
             transform::data_masking::DataMasking::from_conf(conf)?,
         ))),
@@ -863,6 +869,56 @@ pub fn build(
             conf,
         )))),
         other => Err(BuildError::Unsupported(other.to_string())),
+    }
+}
+
+/// Runs script plugins the way the proxy does, for its benchmark.
+#[doc(hidden)]
+pub mod testutil_bench {
+    use super::*;
+
+    fn info(headers: &HeaderMap) -> RequestInfo<'_> {
+        RequestInfo {
+            method: "GET",
+            path: "/orders",
+            query: Some("id=7"),
+            host: "api.example.com",
+            headers,
+            client_ip: "10.0.0.1",
+            https: false,
+            http10: false,
+            route_id: "bench",
+            service_id: None,
+        }
+    }
+
+    /// A call of a script's request function, on a request with
+    /// `x-tenant: acme`.
+    pub fn request_once(source: &str) -> impl FnMut() {
+        let p = transform::script::Script::from_conf(&serde_json::json!({"source": source}))
+            .expect("a valid script");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", "acme".parse().unwrap());
+        move || {
+            let mut ctx = PluginCtx::default();
+            std::hint::black_box(p.access(&info(&headers), &mut ctx, &Consumers::default()));
+        }
+    }
+
+    /// A call of a script's body function on `body`.
+    pub fn body_once(source: &str, body: &str) -> impl FnMut() {
+        let p = transform::script::Script::from_conf(&serde_json::json!({"source": source}))
+            .expect("a valid script");
+        let headers = HeaderMap::new();
+        let body = body.as_bytes().to_vec();
+        move || {
+            let mut ctx = PluginCtx::default();
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            p.header_filter(&info(&headers), &mut resp, &mut ctx);
+            let mut b = body.clone();
+            p.body_filter(&mut b, &mut ctx);
+            std::hint::black_box(b);
+        }
     }
 }
 

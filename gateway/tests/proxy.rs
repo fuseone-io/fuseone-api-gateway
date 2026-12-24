@@ -1781,6 +1781,75 @@ fn http_callout_runs_on_the_response_and_after_it() {
 }
 
 #[test]
+fn script_changes_the_request_the_answer_and_its_body() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    let source = r#"
+        function request(r) {
+            if (r.header("x-tenant") === undefined)
+                return r.respond(400, {message: "tenant required"});
+            r.setHeader("x-tier", r.header("x-tenant") === "acme" ? "gold" : "free");
+            r.setVar("tier", r.header("x-tenant") === "acme" ? "gold" : "free");
+            r.setPath("/v2" + r.path);
+        }
+        function response(r) {
+            r.setHeader("x-tier", r.var("ctx_tier"));
+            if (r.arg("deny")) r.respond(451, {message: "unavailable"});
+        }
+        function body(r, text) {
+            const doc = JSON.parse(text);
+            return JSON.stringify({path: doc.path, tier: doc.headers["x-tier"], status: r.status});
+        }"#;
+    let gw = start_gateway(json!({"routes": [
+        {"id": "js", "uris": ["/js", "/gzip/js"], "upstream": up,
+         "plugins": {"script": {"source": source}}}
+    ]}));
+    let c = client();
+    let r = c.get(format!("{}/js", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.text().unwrap(), r#"{"message":"tenant required"}"#);
+
+    for path in ["/js", "/gzip/js"] {
+        let r = c
+            .get(format!("{}{path}?a=1", gw.base))
+            .header("x-tenant", "acme")
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200, "{path}");
+        assert_eq!(r.headers()["x-tier"], "gold");
+        let body: Value = r.json().unwrap();
+        assert_eq!(
+            body,
+            json!({"path": format!("/v2{path}?a=1"), "tier": "gold", "status": 200}),
+            "{path}"
+        );
+    }
+
+    let r = c
+        .get(format!("{}/js?deny=1", gw.base))
+        .header("x-tenant", "acme")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 451);
+    assert_eq!(r.text().unwrap(), r#"{"message":"unavailable"}"#);
+
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    for (phase, outcome) in [
+        ("request", "responded"),
+        ("request", "ok"),
+        ("response", "responded"),
+        ("body", "ok"),
+    ] {
+        assert!(
+            metrics.contains(&format!(
+                "fuseone_gw_script_total{{outcome=\"{outcome}\",phase=\"{phase}\",route=\"js\"}}"
+            )),
+            "{phase} {outcome}: {metrics}"
+        );
+    }
+}
+
+#[test]
 fn api_composition_answers_from_the_steps() {
     let port = start_echo_upstream();
     let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});

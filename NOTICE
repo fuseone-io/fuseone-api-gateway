@@ -21,6 +21,13 @@ injection and XSS detection, and from the Go standard library for HTML and
 XML decoding. See gateway/THIRD-PARTY-NOTICES.txt for the BSD 3-Clause
 notices.
 
+fuseone-gw includes rquickjs (https://github.com/DelSkayn/rquickjs), Copyright
+(c) 2020 Mees Delzenne and (c) 2025 Rquickjs Contributors, and QuickJS-ng
+(https://github.com/quickjs-ng/quickjs), Copyright (c) 2017-2026 Fabrice
+Bellard, (c) 2017-2024 Charlie Gordon, (c) 2023-2026 Ben Noordhuis and
+(c) 2023-2026 Saúl Ibarra Corretgé, both licensed under the MIT License. See
+gateway/THIRD-PARTY-NOTICES.txt for their license texts.
+
 FuseOne API Gateway is an independent project, not affiliated with or endorsed
 by The Apache Software Foundation. Apache, Apache APISIX and APISIX are
 trademarks of The Apache Software Foundation.
