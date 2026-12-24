@@ -549,10 +549,10 @@ mod tests {
         assert_eq!(page.scanned.files, 1);
     }
 
-    /// A record is its (time, id), as the query's cursor: the same id at
-    /// another time is another record, and of two copies of one record that
-    /// differ, the one in the first file by name is kept, here as by the
-    /// query.
+    /// A record is its place (time, id, digest), as the query's cursor:
+    /// the same id at another time is another record, copies that are the
+    /// same are one, and copies that differ are each a record, whatever
+    /// file holds them, before and after the compactor.
     #[tokio::test]
     async fn conflicting_copies_read_the_same_before_and_after() {
         let tmp = tempfile::tempdir().unwrap();
