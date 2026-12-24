@@ -1781,6 +1781,60 @@ fn http_callout_runs_on_the_response_and_after_it() {
 }
 
 #[test]
+fn geoip_restriction_filters_clients_by_where_they_are() {
+    let mut config = base_config(start_echo_upstream());
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "geo", "uri": "/geo/*", "upstream_id": "u1",
+        "plugins": {
+            "real-ip": {"source": "http_x_real_ip", "trusted_addresses": ["127.0.0.0/8"]},
+            "geoip-restriction": {"allow": [{"country": "BR"}, {"continent": "AS"}]},
+            "response-rewrite": {"headers": {"set": {
+                "x-country": "$geoip_country_code", "x-city": "$geoip_city_name"}}}
+        }
+    }));
+    // without a database the route is not served
+    let bare = start_gateway(config.clone());
+    assert_eq!(
+        client()
+            .get(format!("{}/geo/x", bare.base))
+            .send()
+            .unwrap()
+            .status(),
+        503
+    );
+    drop(bare);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("geo.mmdb");
+    std::fs::write(&db, fuseone_gw::geoip::testdb::sample()).unwrap();
+    let gw = start_gateway_with(config, &["--geoip-database", db.to_str().unwrap()]);
+    let get = |ip: &str| {
+        client()
+            .get(format!("{}/geo/x", gw.base))
+            .header("x-real-ip", ip)
+            .send()
+            .unwrap()
+    };
+    let br = get("200.1.2.3");
+    assert_eq!(br.status(), 200);
+    assert_eq!(br.headers()["x-country"], "BR");
+    assert_eq!(br.headers()["x-city"], "Sao Paulo");
+    assert_eq!(get("2001:db8::1").status(), 200, "Asia");
+    let pt = get("85.1.2.3");
+    assert_eq!(pt.status(), 403);
+    let v: Value = pt.json().unwrap();
+    assert_eq!(v["error_key"], "GEOIP_FILTERING_INVALID");
+    assert_eq!(get("8.8.8.8").status(), 403, "unknown");
+    let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+    for (outcome, n) in [("ok", 2), ("denied", 1), ("unknown", 1)] {
+        let line = format!(
+            "fuseone_gw_geoip_restriction_total{{outcome=\"{outcome}\",route=\"geo\"}} {n}"
+        );
+        assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+#[test]
 fn script_changes_the_request_the_answer_and_its_body() {
     let port = start_echo_upstream();
     let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
