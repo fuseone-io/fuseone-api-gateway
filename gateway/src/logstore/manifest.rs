@@ -107,11 +107,14 @@ pub async fn hour_for_update(
     use futures::TryStreamExt;
     let mut missing = String::new();
     for _ in 0..SETTLE_TRIES {
-        let files: Vec<ObjectMeta> = store
+        let mut files: Vec<ObjectMeta> = store
             .list(Some(dir))
             .try_collect()
             .await
             .map_err(|e| format!("list {dir}: {e}"))?;
+        // by name, as S3 lists them, on every store: readers and the
+        // compactor keep the copy of a record in the first file
+        files.sort_by(|a, b| a.location.cmp(&b.location));
         let (manifest, base) = if files.iter().any(|f| layout::name(&f.location) == MANIFEST) {
             load(store, &dir.clone().join(MANIFEST)).await?
         } else {

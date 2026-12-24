@@ -545,7 +545,8 @@ mod tests {
 
     /// A record is its (time, id), as the query's cursor: the same id at
     /// another time is another record, and of two copies of one record that
-    /// differ, the one in the first file is kept, here as by the query.
+    /// differ, the one in the first file by name is kept, here as by the
+    /// query.
     #[tokio::test]
     async fn conflicting_copies_read_the_same_before_and_after() {
         let tmp = tempfile::tempdir().unwrap();
@@ -565,7 +566,8 @@ mod tests {
         let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
         let other = parquet::encode(&[resent, later.clone()], vec![]).unwrap();
         b.store
-            .put(&dir.clone().join("z-0-0.parquet"), other.into())
+            // before any writer's name ('-' sorts before letters and digits)
+            .put(&dir.clone().join("0-0-0.parquet"), other.into())
             .await
             .unwrap();
         let read = |limit| {
@@ -580,7 +582,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![
                 (T0 + 12, later.status),
-                (T0 + 10, x.status),
+                (T0 + 10, 503),
                 (T0 + 1, rec(2, T0 + 1).status)
             ]
         );
