@@ -157,21 +157,23 @@ impl Index {
     /// the limits hold. Files not yet found at start the scan brings in,
     /// with the time of their last hit.
     fn touch(&mut self, path: &Path, at: f64) {
-        if !self.files.contains_key(path) {
-            if self.scanning() {
-                // its place among the other uses, kept for the scan
-                let age = self.next_age(at);
+        self.seq += 1;
+        let age = Age {
+            at: Secs(at),
+            seq: self.seq,
+        };
+        match self.files.get_mut(path) {
+            Some(m) => {
+                let path = self.by_age.remove(&m.age).expect("indexed by age");
+                m.age = age;
+                self.by_age.insert(age, path);
+            }
+            // its place among the other uses, kept for the scan
+            None if self.loading && !self.loaded => {
                 self.hit_while_loading.insert(path.into(), age);
             }
-            return;
+            None => {}
         }
-        let age = self.next_age(at);
-        let Some(m) = self.files.get_mut(path) else {
-            return;
-        };
-        let path = self.by_age.remove(&m.age).expect("indexed by age");
-        m.age = age;
-        self.by_age.insert(age, path);
     }
 
     /// Which use of `path` the index holds, if any.
@@ -1246,7 +1248,19 @@ mod tests {
             .build()
             .unwrap();
         let observed = rt.block_on(async {
-            let s = Store::new(root.clone(), vec![1], 320, 2 * KEY_BYTES);
+            // The paused writer still holds A's publish lock. Rewriting B
+            // also evicts C, so both must be able to publish independently of A.
+            let s = std::iter::once(root.clone())
+                .chain((0..PUBLISH_SHARDS).map(|n| root.join(n.to_string())))
+                .map(|p| Store::new(p, vec![1], 320, 2 * KEY_BYTES))
+                .find(|s| {
+                    let a = s.publish.of(&s.path("a"));
+                    case != "rewrite"
+                        || ["b", "c"]
+                            .iter()
+                            .all(|k| !std::ptr::eq(a, s.publish.of(&s.path(k))))
+                })
+                .expect("independent publish lock for A");
             s.start();
             while !s.lock().loaded {
                 tokio::task::yield_now().await;
@@ -1281,7 +1295,10 @@ mod tests {
                     let _ = hit.await;
                 }
                 "rewrite" => {
-                    s.write(&cached("b", "new")).await.unwrap();
+                    tokio::time::timeout(Duration::from_secs(5), s.write(&cached("b", "new")))
+                        .await
+                        .expect("rewrite blocked behind the paused eviction")
+                        .unwrap();
                     writer.await.unwrap();
                 }
                 _ => unreachable!(),
@@ -1689,5 +1706,179 @@ mod gw64_review_order {
             vec![Arc::<Path>::from(Path::new("/b"))]
         );
         assert_eq!(i.total, 50);
+    }
+}
+
+#[cfg(test)]
+mod gw64_batch_review {
+    use super::*;
+    use std::time::SystemTime;
+
+    fn key(n: usize) -> String {
+        format!("k{n:04}")
+    }
+
+    fn value(n: usize, body: &'static [u8]) -> Cached {
+        Cached {
+            key: key(n),
+            entry: Entry {
+                status: 200,
+                headers: vec![],
+                body: Bytes::from_static(body),
+                timestamp: now().floor() - 10.0,
+                ttl: 3600.0,
+            },
+            vary: vec![],
+            variant: String::new(),
+        }
+    }
+
+    fn seed(s: &Store, n: usize) {
+        let time = SystemTime::now() - Duration::from_secs((n + 10) as u64);
+        for a in 0..n {
+            let path = s.path(&key(a));
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, encode(&value(a, b"x"))).unwrap();
+            std::fs::File::open(path)
+                .unwrap()
+                .set_modified(time + Duration::from_secs(a as u64))
+                .unwrap();
+        }
+    }
+
+    async fn wait_loaded(s: &Store) {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !s.lock().loaded {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("initial scan timed out");
+    }
+
+    fn verify(s: &Store, count: usize) {
+        let files = scan(&s.root);
+        let disk: u64 = files.iter().map(|v| v.1).sum();
+        let i = s.lock();
+        eprintln!(
+            "loaded={} keys={} tracked={} files={} disk={} pending_hits={} pending_removals={}",
+            i.loaded,
+            i.files.len(),
+            i.total,
+            files.len(),
+            disk,
+            i.hit_while_loading.len(),
+            i.left_while_loading.len()
+        );
+        assert!(i.loaded);
+        assert!(i.left_while_loading.is_empty() && i.hit_while_loading.is_empty());
+        assert_eq!(
+            (files.len(), i.by_age.len(), i.files.len(), i.total),
+            (count, count, count, disk)
+        );
+        assert!(i.files.len() <= s.max_keys && i.total <= s.max_size);
+        for (p, size, _) in files {
+            let m = &i.files[p.as_path()];
+            assert_eq!(m.size, size);
+            assert_eq!(i.by_age[&m.age].as_ref(), p.as_path());
+        }
+    }
+
+    #[test]
+    fn bytes_reconciled_over_three_batches_with_a_hot_old_file() {
+        let root = tempfile::tempdir().unwrap();
+        let n = 2 * SWEEP_BATCH + 5;
+        let size = encode(&value(0, b"x")).len() as u64;
+        let s = Store::new(
+            root.path().to_owned(),
+            vec![1],
+            3 * size,
+            (n as u64) * KEY_BYTES,
+        );
+        seed(&s, n);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            let _entered = rt.enter();
+            assert!(futures::executor::block_on(s.read(&key(0))).is_some());
+            assert_eq!(s.lock().hit_while_loading.len(), 1);
+        }
+        rt.block_on(wait_loaded(&s));
+        verify(&s, 3);
+        for k in [0, n - 2, n - 1] {
+            assert!(s.path(&key(k)).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn full_batch_with_a_delayed_delete_read_purge_and_real_rewrite() {
+        let root = tempfile::tempdir().unwrap();
+        let n = SWEEP_BATCH + 8;
+        let s = Store::new(root.path().to_owned(), vec![1], u64::MAX, 8 * KEY_BYTES);
+        seed(&s, n);
+        let blocked = s.publish.of(&s.path(&key(0)));
+        let other = |k: &usize| !std::ptr::eq(s.publish.of(&s.path(&key(*k))), blocked);
+        let rewrite = (1..SWEEP_BATCH).find(other).unwrap();
+        let purge = (SWEEP_BATCH..n).find(other).unwrap();
+        let delay = blocked.lock().await;
+        s.start();
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while s.lock().left_while_loading.len() != SWEEP_BATCH {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(!s.lock().loaded);
+        assert_eq!(s.lock().files.len(), 8);
+        assert!(s.read(&key(0)).await.is_some());
+        assert!(s.read(&key(rewrite)).await.is_some());
+        assert!(s.remove(&key(purge)).await);
+        let replacement = value(rewrite, b"rewritten while its old delete waits");
+        s.write(&replacement).await.unwrap();
+        assert!(!s.lock().loaded);
+        drop(delay);
+        wait_loaded(&s).await;
+        verify(&s, 8);
+        assert!(!s.path(&key(0)).exists());
+        assert!(!s.path(&key(purge)).exists());
+        assert_eq!(s.read(&key(rewrite)).await, Some(replacement));
+    }
+
+    #[test]
+    fn equal_times_keep_order_across_indexed_and_unindexed_hits() {
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
+        i.put("/indexed".into(), 1, 2.0);
+        i.touch(Path::new("/a"), 10.0);
+        i.touch(Path::new("/b"), 10.0);
+        i.touch(Path::new("/indexed"), 10.0);
+        i.touch(Path::new("/a"), 10.0);
+        i.found(std::iter::once(("/a".into(), 1, 10.0)));
+        i.found(std::iter::once(("/b".into(), 1, 8.0)));
+        let got = i.evictions(100, 0, 12.0);
+        assert_eq!(
+            got,
+            ["/b", "/indexed", "/a"].map(|p| Arc::<Path>::from(Path::new(p)))
+        );
+    }
+
+    #[test]
+    fn newer_file_time_wins_over_an_old_hit() {
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
+        i.touch(Path::new("/a"), 10.0);
+        i.put("/b".into(), 1, 11.0);
+        i.found(std::iter::once(("/a".into(), 1, 12.0)));
+        assert_eq!(
+            i.evictions(100, 1, 13.0),
+            vec![Arc::<Path>::from(Path::new("/b"))]
+        );
     }
 }
