@@ -712,6 +712,9 @@ pub fn build(
         )?))),
         "real-ip" => Ok(Some(Box::new(real_ip::RealIp::from_conf(conf)?))),
         "request-id" => Ok(Some(Box::new(request_id::RequestId::from_conf(conf)?))),
+        "client-ip-allowlist" => Ok(Some(Box::new(
+            security::client_ip_allowlist::ClientIpAllowlist::from_conf(conf)?,
+        ))),
         "ip-restriction" => Ok(Some(Box::new(restrictions::IpRestriction::from_conf(
             conf,
         )?))),
