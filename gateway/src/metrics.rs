@@ -38,6 +38,8 @@ pub struct Metrics {
     pub callout_seconds: HistogramVec,
     pub scripts: IntCounterVec,
     pub script_seconds: HistogramVec,
+    pub client_certs: IntCounterVec,
+    pub revocation_fetches: IntCounterVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -188,6 +190,21 @@ pub fn metrics() -> &'static Metrics {
             "http-callout calls, by route and outcome: ok, rejected, failed \
              (the request was answered) or failed_ignored (it went on)",
             &["route", "outcome"]
+        )
+        .unwrap(),
+        client_certs: register_int_counter_vec!(
+            "fuseone_gw_client_cert_total",
+            "client-cert checks, by route and outcome: ok, missing, invalid, \
+             untrusted_source, untrusted, expired, blocked, mismatch, revoked, \
+             revocation_unavailable or unbound",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        revocation_fetches: register_int_counter_vec!(
+            "fuseone_gw_revocation_fetch_total",
+            "CRL and OCSP answers client-cert used, by mode and source: \
+             fetched, cached or failed",
+            &["mode", "source"]
         )
         .unwrap(),
         scripts: register_int_counter_vec!(

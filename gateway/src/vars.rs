@@ -35,6 +35,9 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
             .find(|(k, _)| k == p)
             .map(|(_, v)| b(v.as_str()));
     }
+    if name.starts_with("ssl_") {
+        return ctx.tls.as_ref()?.var(name).map(Cow::Owned);
+    }
     match name {
         "remote_addr" => Some(b(ctx.client_ip(req))),
         "remote_port" => ctx.remote_port.map(|p| Cow::Owned(p.to_string())),
