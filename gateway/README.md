@@ -629,8 +629,10 @@ among its plugins, `{"profile": "<id>"}`: it wins over the routes' own and
 cannot be turned off, so platform teams use it to cover a whole host. A flow
 naming a profile that does not exist or does not compile is not served
 (503), so a typo never leaves its routes unprotected; the console refuses to
-delete a profile a flow binds. Profiles a reload leaves unchanged, or whose
-bindings alone changed, are not compiled again.
+delete a profile a flow binds. Reloads reuse a live engine when only
+labels or bindings change. Unbound profiles are checked when their definitions
+change. If no live engine remains, binding a profile builds one again.
+A failure to load the rule file is retried on the next snapshot build.
 
 **Order.** The WAF runs once the route is found, before any plugin
 (authentication included), on the request as the client sent it (the

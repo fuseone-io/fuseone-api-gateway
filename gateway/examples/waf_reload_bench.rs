@@ -53,15 +53,15 @@ fn main() {
         ));
     }
     std::fs::write(&rules, text).unwrap();
-    install(
-        RuleSet::new(&Options {
-            rules,
-            error_log: None,
-        })
-        .unwrap(),
-    );
-
     for bound in [true, false] {
+        // Each scenario starts with no previously checked definitions.
+        install(
+            RuleSet::new(&Options {
+                rules: rules.clone(),
+                error_log: None,
+            })
+            .unwrap(),
+        );
         let started = Instant::now();
         let mut live = compile(&snapshot(bound, "/v0"), 1);
         let first = started.elapsed();
@@ -74,6 +74,7 @@ fn main() {
         }
         assert!(live.warnings.is_empty(), "{:?}", live.warnings);
         times.sort();
+        let mid = times.len() / 2;
         let label = if bound {
             "bound to ten routes"
         } else {
@@ -82,7 +83,7 @@ fn main() {
         println!(
             "profiles {label:20} first {:>8.2?}  reload median {:>8.2?}  (min {:.2?}, max {:.2?})",
             first,
-            times[times.len() / 2],
+            (times[mid - 1] + times[mid]) / 2,
             times[0],
             times[times.len() - 1]
         );

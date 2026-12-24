@@ -90,9 +90,30 @@ impl RuleSet {
             .len()
     }
 
-    fn compile(&self, p: &WafProfile) -> Result<Arc<Waf>, String> {
+    fn compile(
+        &self,
+        p: &WafProfile,
+        key: Key,
+        known: &mut HashMap<Key, Known>,
+    ) -> Result<Arc<Waf>, String> {
         self.compiles.fetch_add(1, Ordering::Relaxed);
-        Waf::load(self, p).map(Arc::new)
+        match Waf::try_load(self, p) {
+            Ok(waf) => {
+                let waf = Arc::new(waf);
+                known.insert(key, Known::Compiled(Arc::downgrade(&waf)));
+                Ok(waf)
+            }
+            Err(LoadError::Profile(e)) => {
+                known.insert(key, Known::Failed(e.clone()));
+                Err(e)
+            }
+            Err(LoadError::RuleFile(e)) => {
+                // A failed read says nothing about the profile. Retry on
+                // the next snapshot, even if its definition is unchanged.
+                known.remove(&key);
+                Err(e)
+            }
+        }
     }
 
     /// The engine of `p`: the one compiled from the same rules if a
@@ -109,9 +130,7 @@ impl RuleSet {
             Some(Known::Failed(e)) => return Err(e.clone()),
             None => {}
         }
-        let result = self.compile(p);
-        known.insert(key, Known::of(&result));
-        result
+        self.compile(p, key, &mut known)
     }
 
     /// Whether `p` compiles, compiling it only if its rules are new. Its
@@ -122,11 +141,7 @@ impl RuleSet {
         match known.get(&key) {
             Some(Known::Compiled(_)) => Ok(()),
             Some(Known::Failed(e)) => Err(e.clone()),
-            None => {
-                let result = self.compile(p);
-                known.insert(key, Known::of(&result));
-                result.map(drop)
-            }
+            None => self.compile(p, key, &mut known).map(drop),
         }
     }
 
@@ -191,13 +206,9 @@ enum Known {
     Failed(String),
 }
 
-impl Known {
-    fn of(result: &Result<Arc<Waf>, String>) -> Known {
-        match result {
-            Ok(waf) => Known::Compiled(Arc::downgrade(waf)),
-            Err(e) => Known::Failed(e.clone()),
-        }
-    }
+enum LoadError {
+    Profile(String),
+    RuleFile(String),
 }
 
 /// The rule set in use, set at start-up.
@@ -370,7 +381,13 @@ impl Waf {
     /// Compiles `profile` over the rule set. Directives the engine does not
     /// support are skipped and logged, as with Coraza's own servers.
     pub fn load(rules: &RuleSet, profile: &WafProfile) -> Result<Self, String> {
-        let (mode, before, after) = directives(profile)?;
+        Self::try_load(rules, profile).map_err(|e| match e {
+            LoadError::Profile(e) | LoadError::RuleFile(e) => e,
+        })
+    }
+
+    fn try_load(rules: &RuleSet, profile: &WafProfile) -> Result<Self, LoadError> {
+        let (mode, before, after) = directives(profile).map_err(LoadError::Profile)?;
         let mut parser = Parser::new();
         *parser.config_mut() = WafConfig {
             request_body_access: true,
@@ -387,22 +404,24 @@ impl Waf {
         }
         parser
             .from_string(&before)
-            .map_err(|e| format!("profile: {e}"))?;
+            .map_err(|e| LoadError::Profile(format!("profile: {e}")))?;
         parser
             .from_file(&rules.rules)
-            .map_err(|e| format!("{}: {e}", rules.rules.display()))?;
+            .map_err(|e| LoadError::RuleFile(format!("{}: {e}", rules.rules.display())))?;
         let skipped = parser.skipped().len();
         parser
             .from_string(&after)
-            .map_err(|e| format!("profile: {e}"))?;
+            .map_err(|e| LoadError::Profile(format!("profile: {e}")))?;
         for (i, s) in parser.skipped().iter().enumerate() {
             if i < skipped {
                 log::warn!("waf: skipped {s}");
             } else {
-                return Err(format!("profile: {s}"));
+                return Err(LoadError::Profile(format!("profile: {s}")));
             }
         }
-        let engine = parser.into_waf().map_err(|e| e.to_string())?;
+        let engine = parser
+            .into_waf()
+            .map_err(|e| LoadError::Profile(e.to_string()))?;
         Ok(Waf {
             profile: profile.id.as_str().into(),
             engine,
