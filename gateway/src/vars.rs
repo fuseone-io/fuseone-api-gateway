@@ -53,6 +53,11 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
         "route_id" => Some(b(req.route_id)),
         "service_id" => req.service_id.map(b),
         "consumer_name" => ctx.consumer_name().map(b),
+        // when a plugin of the route read it (as nginx, only a body read)
+        "request_body" => ctx
+            .request_body
+            .as_ref()
+            .map(|r| String::from_utf8_lossy(&r.data)),
         "mqtt_client_id" => ctx.mqtt_client_id.as_deref().map(b),
         "remote_user" => remote_user(req).map(Cow::Owned),
         "consumer_group_id" => ctx.consumer.as_deref()?.group_id.as_deref().map(b),

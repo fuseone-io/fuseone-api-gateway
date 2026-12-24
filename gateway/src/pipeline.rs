@@ -221,8 +221,8 @@ impl BodyFilters {
 
 /// Runs the header phase of the request's response plugins. Returns the body
 /// filters to run, if any plugin wants the body.
-pub fn header_filters(
-    req: &RequestInfo,
+pub async fn header_filters(
+    req: &RequestInfo<'_>,
     resp: &mut ResponseHeader,
     ctx: &mut PluginCtx,
 ) -> Option<BodyFilters> {
@@ -230,7 +230,11 @@ pub fn header_filters(
     let mut wanted = Vec::new();
     for (i, p) in plugins.iter().enumerate() {
         let started = ctx.timing.is_some().then(Instant::now);
-        let limit = p.header_filter(req, resp, ctx);
+        let limit = if p.is_response_io() {
+            p.header_filter_io(req, resp, ctx).await
+        } else {
+            p.header_filter(req, resp, ctx)
+        };
         timed(ctx, p.name(), started);
         if let Some(limit) = limit {
             wanted.push((i, limit));
@@ -554,7 +558,12 @@ mod tests {
         let filter = |ctx: &mut PluginCtx| {
             let mut resp = ResponseHeader::build(200, None).unwrap();
             let req = Req::get("/x");
-            assert!(header_filters(&req.info(), &mut resp, ctx).is_none());
+            assert!(crate::plugins::testutil::block_on(header_filters(
+                &req.info(),
+                &mut resp,
+                ctx
+            ))
+            .is_none());
             resp_order(&resp)
                 .iter()
                 .map(|s| s.to_string())
@@ -590,7 +599,12 @@ mod tests {
             Req::get("/x"),
         );
         let mut resp = ResponseHeader::build(200, None).unwrap();
-        let wanted = header_filters(&Req::get("/x").info(), &mut resp, &mut ctx).unwrap();
+        let wanted = crate::plugins::testutil::block_on(header_filters(
+            &Req::get("/x").info(),
+            &mut resp,
+            &mut ctx,
+        ))
+        .unwrap();
         assert_eq!(wanted.limit(), 100);
         let mut body = b"hello world".to_vec();
         wanted.run(&mut body, &mut ctx);
@@ -735,7 +749,12 @@ mod tests {
         });
         let (_, mut ctx) = exec(snap, Req::get("/x"));
         let mut resp = ResponseHeader::build(200, None).unwrap();
-        assert!(header_filters(&Req::get("/x").info(), &mut resp, &mut ctx).is_none());
+        assert!(crate::plugins::testutil::block_on(header_filters(
+            &Req::get("/x").info(),
+            &mut resp,
+            &mut ctx
+        ))
+        .is_none());
         assert_eq!(resp_order(&resp), ["global", "pre", "route", "post"]);
     }
 

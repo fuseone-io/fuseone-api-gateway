@@ -1730,6 +1730,57 @@ fn http_callout_enriches_the_request_with_the_answer() {
 }
 
 #[test]
+fn http_callout_runs_on_the_response_and_after_it() {
+    let port = start_echo_upstream();
+    let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
+    let (audit, seen) = start_recorder();
+    // a host name: private IPv4 literals are refused as SSRF
+    let check = |refuse: &str| {
+        json!({"phase": "response",
+            "uri": format!("http://localhost:{port}/check?status=$status&type=$upstream_http_content_type"),
+            "exit_on_error": true, "error_status": 502, "error_message": "refused",
+            "error_condition": [["$.path", "~~", refuse]],
+            "extract": [{"source": "$.path", "target_header": "X-Checked"}]})
+    };
+    let gw = start_gateway(json!({"routes": [
+        {"id": "passes", "uri": "/passes", "upstream": up,
+         "plugins": {"http-callout": check("nothing-matches")}},
+        {"id": "refused", "uri": "/refused", "upstream": up,
+         "plugins": {"http-callout": check("status=200")}},
+        {"id": "audited", "uri": "/audited", "upstream": up,
+         "plugins": {"http-callout": {"phase": "log", "method": "POST",
+            "uri": format!("http://localhost:{audit}/audit$uri"),
+            "body": "{\"status\": $status, \"response\": $response_body}"}}}
+    ]}));
+    let c = client();
+    let r = c.get(format!("{}/passes", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()["x-checked"],
+        "/check?status=200&type=application/json"
+    );
+    let echoed: Value = r.json().unwrap();
+    assert_eq!(echoed["path"], "/passes");
+
+    let r = c.get(format!("{}/refused", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(r.text().unwrap(), "{\"message\":\"refused\"}\n");
+
+    let r = c.get(format!("{}/audited?x=1", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let sent: Value = r.json().unwrap();
+    let audit = &recorded_json(&seen, 1)[0];
+    assert_eq!(audit["status"], 200);
+    assert_eq!(audit["response"], sent);
+    assert!(
+        wait_for(&seen, 1)[0].starts_with("post /audit/audited ")
+            || wait_for(&seen, 1)[0].starts_with("POST /audit/audited "),
+        "{}",
+        wait_for(&seen, 1)[0]
+    );
+}
+
+#[test]
 fn api_composition_answers_from_the_steps() {
     let port = start_echo_upstream();
     let up = json!({"nodes": {format!("127.0.0.1:{port}"): 1}});
