@@ -792,6 +792,8 @@ Beyond the Lua plugin's settings (ported from FuseOne's Gravitee callout policy)
 | `error_condition` | with `exit_on_error`: a `vars` expression on the answer, true to refuse the request (else any status ≥ 400 refuses it). It reads `callout_status`, `callout_body`, `callout_http_<header>`, a JSONPath of the JSON answer (`$.decision`), and the request's variables. Not with `exit_on_status` |
 | `ignore_timeouts` | with `exit_on_error`: a connect or read timeout lets the request through; other failures still refuse it |
 | `variables` | `[{"name": "risk", "source": "$.score"}]`: fields of the JSON answer kept for the plugins after it, as `$ctx_risk` (response-rewrite's headers, for one) |
+| `phase` | `request` (the default): before proxying. `response`: once the upstream (or a plugin) answered, before the answer goes out; the templates and the condition read the answer's `$status`, `$upstream_http_<h>` and `$sent_http_<h>`, a refusal replaces the answer (its status, `error_message` as the body), and `extract` sets response headers. `log`: after the answer was sent, in the background, with the log phase's variables and `$response_body`; it cannot refuse nor set anything (`exit_on_*`, `error_condition`, `extract` and `variables` are refused) |
+| `max_body_size` | 65536: bytes of the bodies a template sends. `$request_body` in the request phase reads the body before the plugins run (up to this size); in the log phase it and `$response_body` are copies the proxy keeps as they stream (a gzip answer decoded) |
 
 ```json
 "http-callout": {
@@ -802,6 +804,10 @@ Beyond the Lua plugin's settings (ported from FuseOne's Gravitee callout policy)
   "variables": [{"name": "risk_code", "source": "$.code"}]
 }
 ```
+
+The response body goes out as it streams, after the answer's headers: a callout cannot
+read it and still refuse the answer (FuseOne's Gravitee policy could, holding the whole
+answer back), so the body is sent in the `log` phase, after the answer.
 
 Each call leaves an event, so a request let through by a failed call, or refused by an
 answer, can be explained later:

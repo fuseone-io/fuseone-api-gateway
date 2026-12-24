@@ -8,25 +8,25 @@ pub mod api_composition;
 pub mod http_callout;
 pub mod public_api;
 
-use crate::plugins::{PluginCtx, RequestInfo};
 use regex::Regex;
 use serde_json::Value;
 use std::sync::LazyLock;
 
 static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u)\$(\w+)").unwrap());
 
-/// `$name` replaced by the nginx variable (empty when unset), as the Lua
+/// `$name` replaced by `lookup`'s value (empty when unset), as the Lua
 /// plugins' `ngx.re.gsub(s, [[\$(\w+)]], ngx.var[...])` does.
-pub(crate) fn substitute(s: &str, req: &RequestInfo, ctx: &PluginCtx) -> String {
+pub(crate) fn substitute_with(s: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
     if !s.contains('$') {
         return s.to_string();
     }
-    VAR.replace_all(s, |c: &regex::Captures| {
-        crate::vars::get(&c[1], req, ctx)
-            .map(|v| v.into_owned())
-            .unwrap_or_default()
-    })
-    .into_owned()
+    VAR.replace_all(s, |c: &regex::Captures| lookup(&c[1]).unwrap_or_default())
+        .into_owned()
+}
+
+/// Whether a template refers to the variable `$name`.
+pub(crate) fn references(template: &str, name: &str) -> bool {
+    VAR.captures_iter(template).any(|c| &c[1] == name)
 }
 
 /// Lua's `tostring` of a value decoded by cjson.
@@ -65,6 +65,7 @@ pub(crate) fn jsonpath<'a>(data: &'a Value, path: &str) -> Option<&'a Value> {
 mod tests {
     use super::*;
     use crate::plugins::testutil::Req;
+    use crate::plugins::PluginCtx;
     use serde_json::json;
 
     #[test]
@@ -72,7 +73,9 @@ mod tests {
         let req = Req::get("/a?id=7").header("x-t", "acme");
         let ctx = PluginCtx::default();
         assert_eq!(
-            substitute("u=$uri&id=$arg_id&t=$http_x_t&n=$nope$", &req.info(), &ctx),
+            substitute_with("u=$uri&id=$arg_id&t=$http_x_t&n=$nope$", &|n| {
+                crate::vars::get(n, &req.info(), &ctx).map(|v| v.into_owned())
+            }),
             "u=/a&id=7&t=acme&n=$"
         );
         let doc = json!({"user": {"id": "u1"}, "items": [{"id": 7}], "empty": [], "s": "x",

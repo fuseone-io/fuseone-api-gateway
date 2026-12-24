@@ -18,10 +18,11 @@
 //! store record, as a JSON line on the `fuseone_gw::callout` log target,
 //! and in `fuseone_gw_callout_total{route,outcome}`.
 
-use super::{jsonpath, lua_tostring, substitute};
+use super::{jsonpath, lua_tostring};
 use crate::expr::Expr;
 use crate::plugins::{
-    invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
+    invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply,
+    RequestInfo, ResponseFuture, ResponseHeader,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -107,6 +108,24 @@ struct Conf {
     ignore_timeouts: bool,
     #[serde(default)]
     variables: Vec<Variable>,
+    phase: Option<String>,
+    #[serde(default = "body_size")]
+    max_body_size: i64,
+}
+
+fn body_size() -> i64 {
+    65_536
+}
+
+/// When the callout runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Before proxying (the default).
+    Request,
+    /// Once the upstream answered, before the answer is sent.
+    Response,
+    /// After the answer was sent, in the background.
+    Log,
 }
 
 pub struct HttpCallout {
@@ -127,6 +146,11 @@ pub struct HttpCallout {
     variables: Vec<Variable>,
     /// The configured URL as events show it.
     event_url: String,
+    phase: Phase,
+    max_body_size: usize,
+    /// The templates send the request's or the response's body.
+    reads_request_body: bool,
+    reads_response_body: bool,
 }
 
 /// What the service answered.
@@ -313,6 +337,39 @@ impl HttpCallout {
             ),
             None => None,
         };
+        let phase = match c.phase.as_deref().unwrap_or("request") {
+            "request" => Phase::Request,
+            "response" => Phase::Response,
+            "log" => Phase::Log,
+            other => {
+                return Err(invalid(
+                    NAME,
+                    format!("phase {other:?}: request, response or log"),
+                ))
+            }
+        };
+        if phase == Phase::Log
+            && (c.exit_on_error
+                || !exit_on_status.is_empty()
+                || c.error_condition.is_some()
+                || !c.extract.is_empty()
+                || !c.variables.is_empty())
+        {
+            return Err(invalid(
+                NAME,
+                "the log phase runs after the response: exit_on_error, exit_on_status, \
+                 error_condition, extract and variables do not apply",
+            ));
+        }
+        let max_body_size = ranged("max_body_size", c.max_body_size, 1, 10 << 20)? as usize;
+        let templates = || {
+            std::iter::once(c.uri.as_str())
+                .chain(c.body.as_deref())
+                .chain(c.headers.values().filter_map(|v| v.as_str()))
+        };
+        let reads = |var: &str| templates().any(|t| super::references(t, var));
+        let reads_request_body = reads("request_body");
+        let reads_response_body = phase == Phase::Log && reads("response_body");
         if let Some(v) = c.variables.iter().find(|v| !VARIABLE.is_match(&v.name)) {
             return Err(invalid(
                 NAME,
@@ -356,6 +413,10 @@ impl HttpCallout {
             ignore_timeouts: c.ignore_timeouts,
             variables: c.variables,
             event_url: safe_url(&c.uri),
+            phase,
+            max_body_size,
+            reads_request_body,
+            reads_response_body,
             uri: c.uri,
         })
     }
@@ -432,8 +493,9 @@ impl HttpCallout {
         &self,
         req: &RequestInfo<'_>,
         ctx: &PluginCtx,
+        scope: Scope<'_>,
     ) -> Result<(Arc<Answer>, bool), Failure> {
-        let uri = substitute(&self.uri, req, ctx);
+        let uri = fill(&self.uri, req, ctx, scope);
         if private_target(&uri) {
             log::error!("{NAME}: SSRF blocked - callout to a private IP: {uri}");
             return Err("Callout to private IP addresses is not allowed"
@@ -453,9 +515,9 @@ impl HttpCallout {
         let headers: Vec<(String, String)> = self
             .headers
             .iter()
-            .map(|(k, v)| (k.clone(), substitute(v, req, ctx)))
+            .map(|(k, v)| (k.clone(), fill(v, req, ctx, scope)))
             .collect();
-        let body = self.body.as_deref().map(|b| substitute(b, req, ctx));
+        let body = self.body.as_deref().map(|b| fill(b, req, ctx, scope));
         let res = self.request(&uri, &headers, body).send().await?;
         let status = res.status().as_u16();
         let headers = res
@@ -508,50 +570,68 @@ impl HttpCallout {
         Outcome::Reply(Reply::message(self.error_status, &self.error_message))
     }
 
-    async fn run(&self, req: &RequestInfo<'_>, ctx: &mut PluginCtx) -> Outcome {
+    /// Sends the call in the background; the request goes on.
+    fn dispatch(&self, req: &RequestInfo, ctx: &mut PluginCtx, scope: Scope<'_>, started: Instant) {
+        let uri = fill(&self.uri, req, ctx, scope);
+        if private_target(&uri) {
+            log::error!("{NAME}: SSRF blocked (fire-and-forget) - {uri}");
+            let f = Failure::from("Callout to private IP addresses is not allowed".to_string());
+            let mut ev = CalloutEvent::failure("failed_ignored", &self.event_url, started, &f);
+            ev.swallowed_by = Some("fire_and_forget");
+            self.emit(req, ctx, ev);
+            return;
+        }
+        let headers: Vec<(String, String)> = match scope {
+            // the Lua plugin sends these headers without substitution
+            Scope::Request => self.headers.clone(),
+            _ => self
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), fill(v, req, ctx, scope)))
+                .collect(),
+        };
+        let body = self.body.as_deref().map(|b| fill(b, req, ctx, scope));
+        let call = self.request(&uri, &headers, body);
+        let line = EventLine::of(req, ctx.consumer_name());
+        let url = self.event_url.clone();
+        tokio::spawn(async move {
+            let ev = match call.send().await {
+                Ok(res) => CalloutEvent {
+                    status: Some(res.status().as_u16()),
+                    ..CalloutEvent::new("ok", &url, started)
+                },
+                Err(e) => {
+                    let mut ev = CalloutEvent::failure("failed", &url, started, &e.into());
+                    ev.swallowed_by = Some("fire_and_forget");
+                    ev
+                }
+            };
+            count(&line.route_id, &ev);
+            line.log(&ev);
+        });
+        self.emit(
+            req,
+            ctx,
+            CalloutEvent::new("dispatched", &self.event_url, started),
+        );
+    }
+
+    /// Calls the service and judges its answer: `None` when the request is
+    /// to be refused, else the answer it goes on with (none when there was
+    /// no answer, or the call went to the background).
+    async fn exchange(
+        &self,
+        req: &RequestInfo<'_>,
+        ctx: &mut PluginCtx,
+        scope: Scope<'_>,
+    ) -> Option<Option<Arc<Answer>>> {
         let started = Instant::now();
         if self.fire_and_forget {
-            let uri = substitute(&self.uri, req, ctx);
-            if private_target(&uri) {
-                log::error!("{NAME}: SSRF blocked (fire-and-forget) - {uri}");
-                let f = Failure::from("Callout to private IP addresses is not allowed".to_string());
-                let mut ev = CalloutEvent::failure("failed_ignored", &self.event_url, started, &f);
-                ev.swallowed_by = Some("fire_and_forget");
-                self.emit(req, ctx, ev);
-                return Outcome::Continue;
-            }
-            // the Lua plugin sends these headers without substitution
-            let call = self.request(
-                &uri,
-                &self.headers,
-                self.body.as_deref().map(|b| substitute(b, req, ctx)),
-            );
-            let line = EventLine::of(req, ctx.consumer_name());
-            let url = self.event_url.clone();
-            tokio::spawn(async move {
-                let ev = match call.send().await {
-                    Ok(res) => CalloutEvent {
-                        status: Some(res.status().as_u16()),
-                        ..CalloutEvent::new("ok", &url, started)
-                    },
-                    Err(e) => {
-                        let mut ev = CalloutEvent::failure("failed", &url, started, &e.into());
-                        ev.swallowed_by = Some("fire_and_forget");
-                        ev
-                    }
-                };
-                count(&line.route_id, &ev);
-                line.log(&ev);
-            });
-            self.emit(
-                req,
-                ctx,
-                CalloutEvent::new("dispatched", &self.event_url, started),
-            );
-            return Outcome::Continue;
+            self.dispatch(req, ctx, scope, started);
+            return Some(None);
         }
         let status_mode = !self.exit_on_status.is_empty();
-        let (answer, cached) = match self.call(req, ctx).await {
+        let (answer, cached) = match self.call(req, ctx, scope).await {
             Ok(a) => a,
             Err(f) => {
                 let swallowed_by = if status_mode {
@@ -573,22 +653,22 @@ impl HttpCallout {
                 self.emit(req, ctx, ev);
                 if swallowed_by.is_some() {
                     log::warn!("{NAME}: continuing despite error: {}", f.error);
-                    return Outcome::Continue;
+                    return Some(None);
                 }
-                return self.exit();
+                return None;
             }
-        };
-        let json: OnceCell<Option<Value>> = OnceCell::new();
-        let decoded = || {
-            json.get_or_init(|| serde_json::from_str::<Value>(&answer.body).ok())
-                .as_ref()
         };
         let reject = if status_mode {
             self.exit_on_status.contains(&answer.status)
         } else if !self.exit_on_error {
             false
         } else if let Some(cond) = &self.error_condition {
-            cond.eval(&|name| answer_var(name, &answer, decoded(), req, ctx))
+            let json: OnceCell<Option<Value>> = OnceCell::new();
+            let decoded = || {
+                json.get_or_init(|| serde_json::from_str::<Value>(&answer.body).ok())
+                    .as_ref()
+            };
+            cond.eval(&|name| answer_var(name, &answer, decoded(), req, ctx, scope))
         } else {
             answer.status >= 400
         };
@@ -602,45 +682,157 @@ impl HttpCallout {
         if reject {
             ev.rejected_with = Some(self.error_status);
             ev.body = Some(event_body(&answer.body));
-            self.emit(req, ctx, ev);
-            return self.exit();
         }
         self.emit(req, ctx, ev);
+        (!reject).then_some(Some(answer))
+    }
+
+    /// Keeps the answer's `variables` in `ctx` and returns the `extract`
+    /// headers to set.
+    fn take_fields(&self, answer: &Answer, ctx: &mut PluginCtx) -> Vec<(String, String)> {
         if self.extract.is_empty() && self.variables.is_empty() {
-            return Outcome::Continue;
+            return vec![];
         }
-        let Some(decoded) = decoded() else {
+        let Ok(decoded) = serde_json::from_str::<Value>(&answer.body) else {
             log::warn!("{NAME}: failed to decode callout response as JSON");
-            return Outcome::Continue;
+            return vec![];
         };
-        if *decoded == Value::Bool(false) {
+        if decoded == Value::Bool(false) {
             // cjson's false is not a decoded document for the Lua plugin
-            return Outcome::Continue;
-        }
-        for rule in &self.extract {
-            if let Some(v) = jsonpath(decoded, &rule.source) {
-                ctx.set_request_header(&rule.target_header, &[lua_tostring(v)]);
-            }
+            return vec![];
         }
         for var in &self.variables {
             ctx.vars.retain(|(k, _)| *k != var.name);
-            if let Some(v) = jsonpath(decoded, &var.source).filter(|v| !v.is_null()) {
+            if let Some(v) = jsonpath(&decoded, &var.source).filter(|v| !v.is_null()) {
                 ctx.vars.push((var.name.clone(), lua_tostring(v)));
             }
         }
-        Outcome::Continue
+        self.extract
+            .iter()
+            .filter_map(|rule| {
+                jsonpath(&decoded, &rule.source)
+                    .map(|v| (rule.target_header.clone(), lua_tostring(v)))
+            })
+            .collect()
     }
+
+    /// The request phase.
+    async fn run(&self, req: &RequestInfo<'_>, ctx: &mut PluginCtx) -> Outcome {
+        match self.phase {
+            Phase::Request => {}
+            Phase::Response => return Outcome::Continue,
+            Phase::Log => {
+                // the copies of the bodies the call sends
+                if self.reads_request_body {
+                    ctx.capture_request_body = ctx.capture_request_body.max(self.max_body_size);
+                }
+                if self.reads_response_body {
+                    ctx.capture_response_body = ctx.capture_response_body.max(self.max_body_size);
+                }
+                return Outcome::Continue;
+            }
+        }
+        match self.exchange(req, ctx, Scope::Request).await {
+            None => self.exit(),
+            Some(None) => Outcome::Continue,
+            Some(Some(answer)) => {
+                for (k, v) in self.take_fields(&answer, ctx) {
+                    ctx.set_request_header(&k, &[v]);
+                }
+                Outcome::Continue
+            }
+        }
+    }
+
+    /// The response header phase: once the upstream (or a plugin) answered.
+    async fn respond(
+        &self,
+        req: &RequestInfo<'_>,
+        resp: &mut ResponseHeader,
+        ctx: &mut PluginCtx,
+    ) -> Option<usize> {
+        if self.phase != Phase::Response || ctx.callout_reply.is_some() {
+            // a callout before this one already refused the answer
+            return None;
+        }
+        match self.exchange(req, ctx, Scope::Response(resp)).await {
+            None => {
+                let reply = Reply::message(self.error_status, &self.error_message);
+                let _ = resp.set_status(reply.status);
+                for h in [
+                    "content-length",
+                    "content-encoding",
+                    "content-range",
+                    "etag",
+                    "last-modified",
+                ] {
+                    resp.remove_header(h);
+                }
+                for (k, v) in reply.headers {
+                    let _ = resp.insert_header(k, v);
+                }
+                ctx.callout_reply = Some(reply.body);
+                // the body filter puts the refusal in the answer's place
+                Some(0)
+            }
+            Some(None) => None,
+            Some(Some(answer)) => {
+                for (k, v) in self.take_fields(&answer, ctx) {
+                    if resp.insert_header(k.clone(), v.as_str()).is_err() {
+                        log::warn!("{NAME}: header {k} is not valid: not set");
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+/// Where the variables of a callout's templates and condition come from.
+#[derive(Clone, Copy)]
+enum Scope<'r> {
+    Request,
+    /// The answer sent downstream, its status and headers (`$status`,
+    /// `$upstream_http_<h>`, `$sent_http_<h>`).
+    Response(&'r ResponseHeader),
+    /// After the response: the log phase's variables, and the bodies
+    /// (`$request_body`, `$response_body`) the proxy kept.
+    Log,
+}
+
+fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx, scope: Scope) -> Option<String> {
+    match scope {
+        Scope::Request => crate::vars::get(name, req, ctx).map(|v| v.into_owned()),
+        Scope::Response(resp) => crate::vars::get_response(name, req, ctx, resp),
+        Scope::Log => match name {
+            "response_body" => crate::plugins::observability::logger::captured_response(ctx),
+            "request_body" => Some(
+                String::from_utf8_lossy(match &ctx.request_body {
+                    Some(b) => &b.data[..],
+                    None => &ctx.captured_request_body[..],
+                })
+                .into_owned(),
+            ),
+            _ => crate::plugins::observability::var_text(name, req, ctx),
+        },
+    }
+}
+
+/// `$name` replaced by the variable of `scope` (empty when unset).
+fn fill(s: &str, req: &RequestInfo, ctx: &PluginCtx, scope: Scope) -> String {
+    super::substitute_with(s, &|name| var(name, req, ctx, scope))
 }
 
 /// The variables an `error_condition` reads: `callout_status`,
 /// `callout_body`, `callout_http_<header>`, a JSONPath (`$.a.b`) of the
-/// JSON answer, else the request's variables.
+/// JSON answer, else the variables of the phase.
 fn answer_var(
     name: &str,
     answer: &Answer,
     json: Option<&Value>,
     req: &RequestInfo,
     ctx: &PluginCtx,
+    scope: Scope,
 ) -> Option<String> {
     if name.starts_with('$') {
         return jsonpath(json?, name)
@@ -658,7 +850,7 @@ fn answer_var(
     match name {
         "callout_status" => Some(answer.status.to_string()),
         "callout_body" => Some(answer.body.clone()),
-        _ => crate::vars::get(name, req, ctx).map(|v| v.into_owned()),
+        _ => var(name, req, ctx, scope),
     }
 }
 
@@ -748,6 +940,33 @@ impl Plugin for HttpCallout {
         _: &'a Consumers,
     ) -> IoFuture<'a> {
         Box::pin(self.run(req, ctx))
+    }
+    fn request_body_limit(&self) -> Option<usize> {
+        (self.phase == Phase::Request && self.reads_request_body).then_some(self.max_body_size)
+    }
+    fn on_response(&self) -> bool {
+        self.phase != Phase::Request
+    }
+    fn is_response_io(&self) -> bool {
+        self.phase == Phase::Response
+    }
+    fn header_filter_io<'a>(
+        &'a self,
+        req: &'a RequestInfo<'a>,
+        resp: &'a mut ResponseHeader,
+        ctx: &'a mut PluginCtx,
+    ) -> ResponseFuture<'a> {
+        Box::pin(self.respond(req, resp, ctx))
+    }
+    fn body_filter(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
+        if let Some(refusal) = ctx.callout_reply.take() {
+            *body = refusal.into_bytes();
+        }
+    }
+    fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
+        if self.phase == Phase::Log {
+            self.dispatch(req, ctx, Scope::Log, Instant::now());
+        }
     }
 }
 
@@ -1129,6 +1348,150 @@ mod tests {
         assert_eq!(safe_url("http://h#x"), "http://h");
     }
 
+    /// Runs a callout's request phase, then its response header phase on a
+    /// 200 the upstream answered with an `x-order` header.
+    fn respond(conf: Value) -> (HttpCallout, Option<usize>, ResponseHeader, PluginCtx) {
+        let p = HttpCallout::from_conf(&conf).unwrap();
+        let mut ctx = PluginCtx {
+            upstream_status: Some(200),
+            ..Default::default()
+        };
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        for (k, v) in [
+            ("x-order", "o-7"),
+            ("content-length", "8"),
+            ("content-encoding", "gzip"),
+        ] {
+            resp.insert_header(k, v).unwrap();
+        }
+        let req = Req::get("/pay");
+        let out = block_on(p.access_io(&req.info(), &mut ctx, &Consumers::default()));
+        assert_eq!(out, Outcome::Continue);
+        let limit = block_on(p.header_filter_io(&req.info(), &mut resp, &mut ctx));
+        (p, limit, resp, ctx)
+    }
+
+    #[test]
+    fn the_response_phase_calls_with_the_answer_and_can_refuse_it() {
+        let (addr, seen) = service();
+        let (p, limit, resp, mut ctx) = respond(json!({"phase": "response",
+            "uri": format!("{}/decision?order=$upstream_http_x_order&status=$status", base(&addr)),
+            "exit_on_error": true, "error_status": 502, "error_message": "refused",
+            "error_condition": [["status", "==", 200], ["$.decision", "==", "deny"]]}));
+        // called once, after the upstream answered, with what it answered
+        let raw = seen.lock().unwrap().clone();
+        assert_eq!(raw.len(), 1);
+        assert!(
+            raw[0].starts_with("GET /decision?order=o-7&status=200 "),
+            "{}",
+            raw[0]
+        );
+        // the answer is replaced by the refusal
+        assert_eq!(resp.status.as_u16(), 502);
+        assert_eq!(resp.headers["content-type"], "application/json");
+        assert!(resp.headers.get("content-length").is_none());
+        assert!(resp.headers.get("content-encoding").is_none());
+        let mut body = b"upstream".to_vec();
+        body.truncate(limit.expect("the body is replaced"));
+        p.body_filter(&mut body, &mut ctx);
+        assert_eq!(body, b"{\"message\":\"refused\"}\n");
+        assert_eq!(events(&ctx)[0]["event"], "rejected");
+        assert_eq!(events(&ctx)[0]["rejected_with"], 502);
+    }
+
+    #[test]
+    fn the_response_phase_sets_response_headers_and_variables() {
+        let (addr, _) = service();
+        let (_, limit, resp, ctx) = respond(json!({"phase": "response",
+            "uri": format!("{}/decision", base(&addr)),
+            "exit_on_error": true, "error_condition": [["status", ">=", 500]],
+            "extract": [{"source": "$.code", "target_header": "X-Risk-Code"}],
+            "variables": [{"name": "decision", "source": "$.decision"}]}));
+        assert_eq!(resp.status.as_u16(), 200);
+        assert_eq!(limit, None, "the body is left alone");
+        assert_eq!(resp.headers["x-risk-code"], "0014");
+        assert_eq!(resp.headers["content-length"], "8");
+        let req = Req::get("/");
+        assert_eq!(
+            crate::vars::get("ctx_decision", &req.info(), &ctx).as_deref(),
+            Some("deny")
+        );
+        assert_eq!(events(&ctx)[0]["event"], "ok");
+    }
+
+    #[test]
+    fn request_bodies_can_be_sent() {
+        let (addr, seen) = service();
+        let conf = |extra: Value| {
+            let mut c = json!({"uri": format!("{}/body", base(&addr)), "method": "POST",
+                "body": "{\"payload\": $request_body}"});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            HttpCallout::from_conf(&c).unwrap()
+        };
+        assert_eq!(conf(json!({})).request_body_limit(), Some(65_536));
+        assert_eq!(
+            conf(json!({"max_body_size": 10})).request_body_limit(),
+            Some(10)
+        );
+        let plain = HttpCallout::from_conf(&json!({"uri": "http://x", "body": "{}"})).unwrap();
+        assert_eq!(plain.request_body_limit(), None);
+        let mut ctx = PluginCtx {
+            request_body: Some(crate::plugins::RequestBody {
+                data: bytes::Bytes::from_static(br#"{"amount": 10}"#),
+                complete: true,
+                declared: Some(14),
+            }),
+            ..Default::default()
+        };
+        let p = conf(json!({}));
+        block_on(p.access_io(&Req::get("/").info(), &mut ctx, &Consumers::default()));
+        let raw = seen.lock().unwrap()[0].clone();
+        assert!(raw.ends_with(r#"{"payload": {"amount": 10}}"#), "{raw}");
+        // a request phase callout does not call again on the response
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        let limit = block_on(p.header_filter_io(&Req::get("/").info(), &mut resp, &mut ctx));
+        assert_eq!((limit, seen.lock().unwrap().len()), (None, 1));
+    }
+
+    #[test]
+    fn the_log_phase_sends_the_response_after_it() {
+        let (addr, seen) = service();
+        let p = HttpCallout::from_conf(&json!({"phase": "log",
+            "uri": format!("{}/audit$uri", base(&addr)), "method": "POST",
+            "body": "{\"response\": $response_body}"}))
+        .unwrap();
+        assert!(p.on_response());
+        // bodies sent after the response are copies, not read before the
+        // plugins
+        let after = HttpCallout::from_conf(&json!({"phase": "log", "uri": "http://x",
+            "body": "$request_body"}))
+        .unwrap();
+        assert_eq!(after.request_body_limit(), None);
+        let req = Req::get("/pay");
+        let mut ctx = PluginCtx::default();
+        block_on(async {
+            // asks for a copy of the response body
+            p.access_io(&req.info(), &mut ctx, &Consumers::default())
+                .await;
+            assert_eq!(ctx.capture_response_body, 65_536);
+            assert!(seen.lock().unwrap().is_empty(), "not called before");
+            ctx.captured_response_body = br#"{"paid": true}"#.to_vec();
+            p.log(&req.info(), &mut ctx);
+            for _ in 0..200 {
+                if !seen.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        });
+        let raw = seen.lock().unwrap()[0].clone();
+        assert!(raw.starts_with("POST /audit/pay "), "{raw}");
+        assert!(raw.ends_with(r#"{"response": {"paid": true}}"#), "{raw}");
+        assert_eq!(events(&ctx)[0]["event"], "dispatched");
+    }
+
     #[test]
     fn configurations_are_checked() {
         let bad = |c: Value| HttpCallout::from_conf(&c).is_err();
@@ -1150,6 +1513,24 @@ mod tests {
         ));
         assert!(bad(
             json!({"uri": "http://x", "variables": [{"name": "", "source": "$.a"}]})
+        ));
+        assert!(bad(json!({"uri": "http://x", "phase": "body"})));
+        assert!(bad(json!({"uri": "http://x", "max_body_size": 0})));
+        // the log phase runs after the response: nothing to refuse or set
+        for extra in [
+            json!({"exit_on_error": true}),
+            json!({"exit_on_status": [401]}),
+            json!({"extract": [{"source": "$.a", "target_header": "X-A"}]}),
+            json!({"variables": [{"name": "a", "source": "$.a"}]}),
+        ] {
+            let mut c = json!({"uri": "http://x", "phase": "log"});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(bad(c.clone()), "{c}");
+        }
+        assert!(!bad(
+            json!({"uri": "http://x", "phase": "response", "exit_on_error": true})
         ));
         assert!(!bad(
             json!({"uri": "http://x", "exit_on_error": true, "ignore_timeouts": true,
