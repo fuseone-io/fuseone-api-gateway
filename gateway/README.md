@@ -31,11 +31,24 @@ The configuration lives in Postgres, next to the console's data. The backend's
 no port to it and hold no database credentials.
 
 ```
-console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
-                 │ write-through
+console ──► gateway-api ──► APISIX Admin API (environments on apisix)
+                 │ write-through, or the only write (environments on fuseone-gw)
                  ▼
              Postgres ──NOTIFY──► control-plane ══gRPC, mTLS══► fuseone-gw × N
 ```
+
+- **Engine.** Each environment says where the console writes (Settings > Environments):
+  `apisix` writes through its Admin API and records each change in Postgres;
+  `fuseone-gw` writes Postgres alone and needs no APISIX. The gateway-api answers the
+  Admin API requests of a `fuseone-gw` environment itself, as APISIX does: ids for new
+  resources, `create_time`/`update_time`, PATCH as a merge, references that must exist
+  (`upstream_id`, `service_id`, `plugin_config_id`, `group_id`) and resources that cannot be
+  deleted while used, certificate keys sealed and never read back. Plugins only fuseone-gw
+  has (`script`, `client-cert`, `hmac-signature`, `client-ip-allowlist`,
+  `geoip-restriction`, `oidc-jwt`...) are saved there. Plugin settings are checked by the
+  data planes, which refuse a revision they cannot build and say why (see *Changes*).
+  Since `apisix` environments are recorded too, moving one to `fuseone-gw` keeps its
+  configuration; `control-plane import` then refuses to overwrite it without `--force`.
 
 - **Identity.** Each data plane has its own client certificate from the control plane's CA
   (`control-plane dp issue --env prod --name edge-1`). The certificate's serial says

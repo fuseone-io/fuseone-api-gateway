@@ -1,0 +1,466 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"go.uber.org/zap"
+
+	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
+)
+
+// EngineAPISIX and EngineFuseoneGW are the gateways an environment's
+// configuration is written to: APISIX's Admin API (recorded in Postgres
+// for the data planes), or Postgres alone, which the control plane streams
+// to fuseone-gw.
+const (
+	EngineAPISIX    = "apisix"
+	EngineFuseoneGW = "fuseone-gw"
+)
+
+// FuseoneGatewayPlugins are the plugins fuseone-gw builds (the plugin list
+// of an environment on fuseone-gw). A test checks it against the gateway's
+// source.
+var FuseoneGatewayPlugins = []string{
+	"ai-aliyun-content-moderation", "ai-aws-content-moderation", "ai-cache", "ai-lakera-guard",
+	"ai-prompt-decorator", "ai-prompt-guard", "ai-prompt-template", "ai-proxy", "ai-proxy-multi",
+	"ai-rag", "ai-rate-limiting", "ai-request-rewrite", "api-breaker", "api-composition",
+	"authz-keycloak", "basic-auth", "clickhouse-logger", "client-cert", "client-control",
+	"client-ip-allowlist", "consumer-restriction", "cors", "csrf", "data-masking",
+	"elasticsearch-logger", "fault-injection", "file-logger", "forward-auth", "fuseone-timing",
+	"geoip-restriction", "graphql-allowlist", "graphql-complexity", "graphql-depth-limit",
+	"graphql-introspection-guard", "graphql-proxy-cache", "grpc-transcode", "grpc-web", "gzip",
+	"hmac-auth", "hmac-signature", "http-callout", "http-logger", "ip-restriction", "jwt-auth",
+	"kafka-logger", "key-auth", "ldap-auth", "limit-conn", "limit-count", "limit-req", "mocking",
+	"oidc-jwt", "opa", "openid-connect", "opentelemetry", "prometheus", "proxy-cache",
+	"proxy-mirror", "proxy-rewrite", "public-api", "real-ip", "redirect", "referer-restriction",
+	"request-id", "request-validation", "response-rewrite", "rocketmq-logger", "script",
+	"skywalking-logger", "sls-logger", "syslog", "tcp-logger", "threat-protection",
+	"traffic-split", "ua-restriction", "udp-logger", "uri-blocker", "zipkin",
+}
+
+// AdminStore is an environment's configuration in Postgres
+// (repository.GatewayConfigRepository).
+type AdminStore interface {
+	List(ctx context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error)
+	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
+	Write(ctx context.Context, env uuid.UUID, w repository.Write) (int64, error)
+}
+
+// storeBase is the address the client of a store environment sends to; the
+// requests never leave the process.
+const storeBase = "http://fuseone-gw.store"
+
+// NewStoreAdminClient is the client of an environment on fuseone-gw: the
+// Admin API requests it makes are answered from the environment's
+// configuration in Postgres (see storeAdmin), so the callers of
+// APISIXClient work unchanged and no APISIX is needed.
+func NewStoreAdminClient(store AdminStore, env uuid.UUID, sealer *sealing.Sealer, logger *zap.Logger) *APISIXClient {
+	return &APISIXClient{
+		baseURL:    storeBase,
+		httpClient: &http.Client{Transport: refuseTransport{}, Timeout: 30 * time.Second},
+		logger:     logger,
+		store:      newStoreAdmin(store, env, sealer),
+	}
+}
+
+func newStoreAdmin(store AdminStore, env uuid.UUID, sealer *sealing.Sealer) *storeAdmin {
+	return &storeAdmin{store: store, env: env, sealer: sealer, now: time.Now}
+}
+
+// refuseTransport answers what an environment on fuseone-gw cannot serve:
+// requests to APISIX's Control API.
+type refuseTransport struct{}
+
+func (refuseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return reply(req, http.StatusNotImplemented, map[string]string{
+		"error_msg": "not available on an environment on the FuseOne Gateway"}), nil
+}
+
+// storeAdmin answers APISIX Admin API requests (/apisix/admin/<kind>[/<id>],
+// secrets/<manager>/<id>, plugins/list) on an environment's configuration,
+// as APISIX does: ids given to new resources, create_time and update_time,
+// PATCH as a merge, references that must exist and resources that cannot
+// be deleted while used, certificate keys sealed and never read back.
+// Plugin configurations are not checked here: the data planes check what
+// they apply and report a revision they refuse.
+type storeAdmin struct {
+	store  AdminStore
+	env    uuid.UUID
+	sealer *sealing.Sealer
+	now    func() time.Time
+}
+
+type adminError struct {
+	status int
+	msg    string
+}
+
+func (e *adminError) Error() string { return e.msg }
+
+func refuse(status int, format string, args ...any) error {
+	return &adminError{status: status, msg: fmt.Sprintf(format, args...)}
+}
+
+func reply(req *http.Request, status int, body any) *http.Response {
+	raw, _ := json.Marshal(body)
+	return &http.Response{
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
+		Header:        http.Header{"Content-Type": {"application/json"}},
+		Body:          io.NopCloser(bytes.NewReader(raw)),
+		ContentLength: int64(len(raw)),
+		Request:       req,
+		Proto:         "HTTP/1.1", ProtoMajor: 1, ProtoMinor: 1,
+	}
+}
+
+// RoundTrip answers one Admin API request.
+func (a *storeAdmin) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	path, ok := strings.CutPrefix(req.URL.Path, "/apisix/admin/")
+	if !ok {
+		return refuseTransport{}.RoundTrip(req)
+	}
+	var body []byte
+	if req.Body != nil {
+		var err error
+		if body, err = io.ReadAll(req.Body); err != nil {
+			return nil, err
+		}
+	}
+	status, out, err := a.serve(req.Context(), req.Method, path, body)
+	if err != nil {
+		var ae *adminError
+		if errors.As(err, &ae) {
+			return reply(req, ae.status, map[string]string{"error_msg": ae.msg}), nil
+		}
+		return reply(req, http.StatusInternalServerError, map[string]string{"error_msg": err.Error()}), nil
+	}
+	return reply(req, status, out), nil
+}
+
+// target is the resource a path names: its kind as stored, the Admin API
+// path of its collection, the stored id prefix (secrets: "<manager>/"), and
+// the id when one is named.
+type target struct {
+	kind, collection, prefix, id string
+}
+
+func parseTarget(path string) (target, error) {
+	segs := strings.Split(strings.Trim(path, "/"), "/")
+	var t target
+	switch {
+	case segs[0] == "secrets" && len(segs) >= 2 && segs[1] != "" && len(segs) <= 3:
+		t = target{kind: "secrets", collection: "secrets/" + segs[1], prefix: segs[1] + "/"}
+		if len(segs) == 3 {
+			t.id = segs[2]
+		}
+	case segs[0] != "secrets" && slices.Contains(repository.ConfigKinds, segs[0]) && len(segs) <= 2:
+		t = target{kind: segs[0], collection: segs[0]}
+		if len(segs) == 2 {
+			t.id = segs[1]
+		}
+	default:
+		return t, refuse(http.StatusNotFound, "resource not found: %s", path)
+	}
+	return t, nil
+}
+
+func (a *storeAdmin) serve(ctx context.Context, method, path string, body []byte) (int, any, error) {
+	switch {
+	case path == "plugins/list" && method == http.MethodGet:
+		return http.StatusOK, FuseoneGatewayPlugins, nil
+	case path == "plugins/reload" && method == http.MethodPut:
+		return http.StatusOK, map[string]string{"message": "nothing to reload"}, nil
+	case strings.HasPrefix(path, "plugins/"):
+		return 0, nil, refuse(http.StatusNotFound,
+			"plugin schemas are the console's on the FuseOne Gateway")
+	}
+	t, err := parseTarget(path)
+	if err != nil {
+		return 0, nil, err
+	}
+	switch method {
+	case http.MethodGet:
+		if t.id == "" {
+			return a.list(ctx, t)
+		}
+		v, found, err := a.store.Get(ctx, a.env, t.kind, t.prefix+t.id)
+		if err != nil {
+			return 0, nil, err
+		}
+		if !found {
+			return 0, nil, refuse(http.StatusNotFound, "Key not found")
+		}
+		return http.StatusOK, node(t, t.id, v), nil
+	case http.MethodPost:
+		if t.id != "" {
+			return 0, nil, refuse(http.StatusMethodNotAllowed, "POST names no id; use PUT")
+		}
+		return a.put(ctx, t, body, false, true)
+	case http.MethodPut:
+		return a.put(ctx, t, body, false, t.id == "")
+	case http.MethodPatch:
+		if t.id == "" {
+			return 0, nil, refuse(http.StatusBadRequest, "PATCH needs an id")
+		}
+		return a.put(ctx, t, body, true, false)
+	case http.MethodDelete:
+		if t.id == "" {
+			return 0, nil, refuse(http.StatusBadRequest, "DELETE needs an id")
+		}
+		return a.delete(ctx, t)
+	}
+	return 0, nil, refuse(http.StatusMethodNotAllowed, "method %s not allowed", method)
+}
+
+// node is the Admin API's answer for one resource; certificate keys are
+// never read back.
+func node(t target, id string, v json.RawMessage) map[string]any {
+	var value map[string]any
+	_ = json.Unmarshal(v, &value)
+	if t.kind == "ssls" {
+		delete(value, "key")
+		delete(value, "keys")
+	}
+	return map[string]any{"key": "/apisix/" + t.collection + "/" + id, "value": value}
+}
+
+func (a *storeAdmin) list(ctx context.Context, t target) (int, any, error) {
+	values, err := a.store.List(ctx, a.env, t.kind)
+	if err != nil {
+		return 0, nil, err
+	}
+	out := []any{}
+	for _, v := range values {
+		id := idOf(v)
+		short, ok := strings.CutPrefix(id, t.prefix)
+		if !ok || id == "" {
+			continue
+		}
+		out = append(out, node(t, short, v))
+	}
+	return http.StatusOK, map[string]any{"list": out, "total": len(out)}, nil
+}
+
+func idOf(v json.RawMessage) string {
+	var m struct {
+		ID any `json:"id"`
+	}
+	_ = json.Unmarshal(v, &m)
+	switch id := m.ID.(type) {
+	case string:
+		return id
+	case float64:
+		return fmt.Sprintf("%.0f", id)
+	}
+	return ""
+}
+
+// newID is an id as APISIX gives new resources: 18 digits.
+func newID() string {
+	n, err := rand.Int(rand.Reader, big.NewInt(9e17))
+	if err != nil {
+		return fmt.Sprintf("%018d", time.Now().UnixNano()%1e18)
+	}
+	return fmt.Sprintf("%018d", n.Int64()+1e17)
+}
+
+// merge is an RFC 7396 merge patch of patch onto base.
+func merge(base, patch any) any {
+	p, ok := patch.(map[string]any)
+	if !ok {
+		return patch
+	}
+	b, ok := base.(map[string]any)
+	if !ok {
+		b = map[string]any{}
+	}
+	for k, v := range p {
+		if v == nil {
+			delete(b, k)
+			continue
+		}
+		b[k] = merge(b[k], v)
+	}
+	return b
+}
+
+func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, create bool) (int, any, error) {
+	var sent map[string]any
+	if err := json.Unmarshal(body, &sent); err != nil || sent == nil {
+		return 0, nil, refuse(http.StatusBadRequest, "invalid request body: a JSON object is needed")
+	}
+	id := t.id
+	if t.kind == "consumers" {
+		name, _ := sent["username"].(string)
+		switch {
+		case patch:
+		case name == "":
+			return 0, nil, refuse(http.StatusBadRequest, "consumer username is required")
+		case id == "":
+			id = name
+		case id != name:
+			return 0, nil, refuse(http.StatusBadRequest, "wrong username: %s is not %s", name, id)
+		}
+	}
+	if given, ok := sent["id"]; ok && !patch && id != "" && fmt.Sprint(given) != id && fmt.Sprint(given) != t.prefix+id {
+		return 0, nil, refuse(http.StatusBadRequest, "wrong resource id: %v is not %s", given, id)
+	}
+	if id == "" {
+		id = newID()
+		if given, ok := sent["id"].(string); ok && given != "" {
+			id = given
+		}
+	}
+	stored := t.prefix + id
+	previous, found, err := a.store.Get(ctx, a.env, t.kind, stored)
+	if err != nil {
+		return 0, nil, err
+	}
+	if patch && !found {
+		return 0, nil, refuse(http.StatusNotFound, "Key not found")
+	}
+	var prev map[string]any
+	_ = json.Unmarshal(previous, &prev)
+	value := sent
+	if patch {
+		value, _ = merge(prev, sent).(map[string]any)
+	}
+	now := a.now().Unix()
+	value["id"] = stored
+	if t.kind != "secrets" {
+		value["id"] = id
+	}
+	value["update_time"] = now
+	if c, ok := prev["create_time"]; ok && found {
+		value["create_time"] = c
+	} else {
+		value["create_time"] = now
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return 0, nil, err
+	}
+	if t.kind == "ssls" {
+		if raw, err = a.sealKeys(raw, body, previous); err != nil {
+			return 0, nil, err
+		}
+	}
+	w := repository.Write{Kind: t.kind, ID: stored, Value: raw, Create: create && !found,
+		Check: func(list repository.Lister) error { return references(t.kind, value, list) }}
+	if _, err := a.store.Write(ctx, a.env, w); err != nil {
+		if errors.Is(err, repository.ErrExists) {
+			return 0, nil, refuse(http.StatusBadRequest, "%s %s exists", t.kind, id)
+		}
+		return 0, nil, err
+	}
+	status := http.StatusOK
+	if !found {
+		status = http.StatusCreated
+	}
+	return status, node(t, id, raw), nil
+}
+
+// sealKeys keeps the certificate's private keys sealed, as the recorder
+// does for APISIX environments; without a sealer they are not kept.
+func (a *storeAdmin) sealKeys(value json.RawMessage, sent []byte, previous json.RawMessage) (json.RawMessage, error) {
+	var m map[string]any
+	if err := json.Unmarshal(value, &m); err != nil {
+		return nil, err
+	}
+	delete(m, "key")
+	delete(m, "keys")
+	bare, err := json.Marshal(m)
+	if err != nil || a.sealer == nil {
+		return bare, err
+	}
+	return a.sealer.SealSSLKeys(bare, sent, previous)
+}
+
+// refs: the fields of each kind that name another resource.
+var refs = map[string][][2]string{
+	"routes":        {{"upstream_id", "upstreams"}, {"service_id", "services"}, {"plugin_config_id", "plugin_configs"}},
+	"stream_routes": {{"upstream_id", "upstreams"}, {"service_id", "services"}},
+	"services":      {{"upstream_id", "upstreams"}},
+	"consumers":     {{"group_id", "consumer_groups"}},
+}
+
+// singular names a kind in the Admin API's messages.
+func singular(kind string) string {
+	return strings.ReplaceAll(strings.TrimSuffix(kind, "s"), "_", " ")
+}
+
+// references refuses a resource naming another that does not exist.
+func references(kind string, value map[string]any, list repository.Lister) error {
+	for _, r := range refs[kind] {
+		want := value[r[0]]
+		if want == nil || fmt.Sprint(want) == "" {
+			continue
+		}
+		others, err := list(r[1])
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(others, func(v json.RawMessage) bool { return idOf(v) == fmt.Sprint(want) }) {
+			return refuse(http.StatusBadRequest, "failed to fetch %s info by %s id [%v], response code: 404",
+				singular(r[1]), singular(r[1]), want)
+		}
+	}
+	return nil
+}
+
+func (a *storeAdmin) delete(ctx context.Context, t target) (int, any, error) {
+	stored := t.prefix + t.id
+	_, found, err := a.store.Get(ctx, a.env, t.kind, stored)
+	if err != nil {
+		return 0, nil, err
+	}
+	if !found {
+		return 0, nil, refuse(http.StatusNotFound, "Key not found")
+	}
+	check := func(list repository.Lister) error {
+		for _, kind := range repository.ConfigKinds {
+			for _, r := range refs[kind] {
+				if r[1] != t.kind {
+					continue
+				}
+				users, err := list(kind)
+				if err != nil {
+					return err
+				}
+				for _, u := range users {
+					var m map[string]any
+					_ = json.Unmarshal(u, &m)
+					if m[r[0]] != nil && fmt.Sprint(m[r[0]]) == t.id {
+						return refuse(http.StatusBadRequest, "can not delete this %s, %s [%s] is still using it now",
+							singular(t.kind), singular(kind), idOf(u))
+					}
+				}
+			}
+		}
+		return nil
+	}
+	if _, err := a.store.Write(ctx, a.env, repository.Write{Kind: t.kind, ID: stored, Delete: true, Check: check}); err != nil {
+		return 0, nil, err
+	}
+	return http.StatusOK, map[string]string{"deleted": "1", "key": "/apisix/" + t.collection + "/" + t.id}, nil
+}
