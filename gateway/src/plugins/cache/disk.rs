@@ -107,9 +107,12 @@ struct Index {
     by_age: BTreeMap<Age, Arc<Path>>,
     seq: u64,
     total: u64,
+    /// The first look at the disk has begun.
+    loading: bool,
     loaded: bool,
-    /// Files that left the index before the files on disk were all found:
-    /// the scan does not bring them back.
+    /// Files that left the index while the files on disk were being found:
+    /// the scan, which may have seen them, does not bring them back. Before
+    /// it begins nothing is kept: it will not see them.
     left_while_loading: HashSet<Arc<Path>>,
 }
 
@@ -162,7 +165,7 @@ impl Index {
     /// A purge: the file is gone, known to the index or not; the first
     /// look at the disk does not bring it back either.
     fn purged(&mut self, path: &Path) {
-        if !self.drop_file(path) && !self.loaded {
+        if !self.drop_file(path) && self.scanning() {
             self.left_while_loading.insert(path.into());
         }
     }
@@ -187,8 +190,12 @@ impl Index {
         }
     }
 
+    fn scanning(&self) -> bool {
+        self.loading && !self.loaded
+    }
+
     fn left(&mut self, path: Arc<Path>) {
-        if !self.loaded {
+        if self.scanning() {
             self.left_while_loading.insert(path);
         }
     }
@@ -358,6 +365,7 @@ impl Store {
             let Ok(rt) = tokio::runtime::Handle::try_current() else {
                 return;
             };
+            self.lock().loading = true;
             let root = self.root.clone();
             let index = self.index.clone();
             rt.spawn(async move {
@@ -910,7 +918,10 @@ mod tests {
 
     #[test]
     fn the_first_look_at_the_disk_brings_back_nothing_that_left() {
-        let mut i = Index::default();
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
         i.put("/purged".into(), 5, 1.0);
         i.put("/evicted".into(), 5, 0.5);
         i.put("/rewritten".into(), 7, 2.0);
@@ -1271,6 +1282,26 @@ mod tests {
         recheck_eviction("rewrite");
     }
 
+    /// Purges before the first read or write (which start the look at the
+    /// disk) keep nothing: the scan comes after and will not see the files.
+    #[test]
+    fn purges_before_the_disk_is_looked_at_keep_nothing() {
+        let root = dir("purge-early");
+        let s = Store::new(root.clone(), vec![1], 320, 2 * KEY_BYTES);
+        block_on(async {
+            for n in 0..100 {
+                s.remove(&format!("k{n}")).await;
+            }
+        });
+        assert!(s.lock().left_while_loading.is_empty());
+        // the first read begins the look, and purges from then on count
+        block_on(async {
+            assert!(s.read("k0").await.is_none());
+            assert!(s.lock().loading);
+        });
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn recheck_purge_before_first_batch() {
         let root = dir("first-batch");
@@ -1278,6 +1309,8 @@ mod tests {
         let p = s.path("a");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, encode(&cached("a", "x"))).unwrap();
+        // the first look at the disk begun, as start() marks it
+        s.lock().loading = true;
         let snapshot = scan(&root);
         assert_eq!(snapshot.len(), 1);
         assert!(block_on(s.remove("a")));
