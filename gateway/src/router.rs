@@ -27,8 +27,9 @@ pub fn uri_params() -> bool {
 }
 
 /// How a router looks a URI up: a path that is exactly it, or one that
-/// starts with its part before the first parameter or `*` (its
-/// parameters then decide).
+/// starts with its part before its first `:` when parameters are on (even
+/// one after a `*`), else before its first `*` (its parameters then
+/// decide).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UriKey<'a> {
     Exact(&'a str),

@@ -126,16 +126,27 @@ impl CompiledFlow {
 }
 
 /// Which flows a path can apply to, by their URIs, built with the flows:
-/// a flow none of whose URIs can match the path is not looked at.
+/// a flow none of whose URIs can match the path is not looked at. Which
+/// of them apply is still for their routers and vars to say.
 #[derive(Debug, Default)]
 pub struct FlowIndex {
     /// Flows with no URI to look up by (no condition at all).
     general: Vec<usize>,
     exact: HashMap<Box<str>, Vec<usize>>,
-    /// By the part of the URI before its first parameter or `*`.
-    prefix: HashMap<Box<str>, Vec<usize>>,
-    /// The lengths of those parts, ascending.
-    lengths: Vec<usize>,
+    /// The parts of URIs before their first parameter or `*`, as a tree:
+    /// a prefix's children are the longer ones that start with it.
+    prefixes: Vec<FlowPrefix>,
+    /// The prefixes that start with no other.
+    roots: Vec<usize>,
+}
+
+/// Siblings are sorted by key. No sibling is a prefix of another, so a
+/// path walks down one branch and stops where it parts from it.
+#[derive(Debug)]
+struct FlowPrefix {
+    key: Box<str>,
+    flows: Vec<usize>,
+    children: Vec<usize>,
 }
 
 impl FlowIndex {
@@ -144,44 +155,87 @@ impl FlowIndex {
     fn new<'a>(flows: impl Iterator<Item = Option<&'a [String]>>, params: bool) -> FlowIndex {
         use crate::router::{uri_key, UriKey};
         let mut index = FlowIndex::default();
+        let mut prefixes = std::collections::BTreeMap::<&str, Vec<usize>>::new();
+        let mut keys = Vec::new();
         for (i, uris) in flows.enumerate() {
             let Some(uris) = uris else {
                 index.general.push(i);
                 continue;
             };
-            for uri in uris {
-                let (map, key) = match uri_key(uri, params) {
-                    UriKey::Exact(k) => (&mut index.exact, k),
-                    UriKey::Prefix(k) => (&mut index.prefix, k),
-                };
-                let at = map.entry(key.into()).or_default();
-                if at.last() != Some(&i) {
-                    at.push(i);
+            // Within one flow, a broader prefix already selects the router
+            // for every key below it. Keep all URIs in the router itself.
+            keys.clear();
+            keys.extend(uris.iter().map(|uri| match uri_key(uri, params) {
+                UriKey::Prefix(key) => (key, false),
+                UriKey::Exact(key) => (key, true),
+            }));
+            keys.sort_unstable();
+            keys.dedup();
+            let mut covered: Option<&str> = None;
+            for &(key, exact) in &keys {
+                if covered.is_some_and(|prefix| key.starts_with(prefix)) {
+                    continue;
+                }
+                if exact {
+                    index.exact.entry(key.into()).or_default().push(i);
+                } else {
+                    prefixes.entry(key).or_default().push(i);
+                    covered = Some(key);
                 }
             }
         }
-        index.lengths = index.prefix.keys().map(|k| k.len()).collect();
-        index.lengths.sort_unstable();
-        index.lengths.dedup();
+
+        // Lexicographic order visits a prefix before all its descendants.
+        let mut ancestors: Vec<usize> = Vec::new();
+        for (key, flows) in prefixes {
+            let next = index.prefixes.len();
+            while let Some(&i) = ancestors.last() {
+                if key.starts_with(index.prefixes[i].key.as_ref()) {
+                    break;
+                }
+                ancestors.pop();
+            }
+            if let Some(&i) = ancestors.last() {
+                index.prefixes[i].children.push(next);
+            } else {
+                index.roots.push(next);
+            }
+            index.prefixes.push(FlowPrefix {
+                key: key.into(),
+                flows,
+                children: Vec::new(),
+            });
+            ancestors.push(next);
+        }
         index
     }
 
-    /// The flows that can apply to `path`, in flow order.
+    /// The flows that can apply to `path`, in flow order. Each is in one
+    /// list at most that the path reaches (a flow's keys covered by another
+    /// of its prefixes are left out), so none comes twice.
     fn candidates(&self, path: &str) -> Vec<usize> {
         let mut out = self.general.clone();
         if let Some(e) = self.exact.get(path) {
             out.extend(e);
         }
-        for &len in &self.lengths {
-            if len > path.len() {
+        let mut level = &self.roots;
+        let mut at = 0;
+        while !level.is_empty() {
+            // Only the last sibling <= path can be its prefix.
+            let rest = &path[at..];
+            let n = level.partition_point(|&i| &self.prefixes[i].key[at..] <= rest);
+            if n == 0 {
                 break;
             }
-            if let Some(p) = path.get(..len).and_then(|k| self.prefix.get(k)) {
-                out.extend(p);
+            let p = &self.prefixes[level[n - 1]];
+            if !rest.starts_with(&p.key[at..]) {
+                break;
             }
+            out.extend(&p.flows);
+            at = p.key.len();
+            level = &p.children;
         }
         out.sort_unstable();
-        out.dedup();
         out
     }
 }
@@ -715,6 +769,77 @@ mod tests {
                 c.routes[i].accepts(&info, &ctx)
             })
             .map(|i| c.routes[i].id.clone())
+    }
+
+    #[test]
+    fn nested_flow_prefixes_keep_siblings_and_emit_each_candidate_once() {
+        let patterns = [
+            vec!["/a*", "/a", "/aa*", "/abc", "/a*"],
+            vec!["/abc*", "/ab*"],
+            vec!["/abé*", "/ac*"],
+            vec!["/á*", "/aa/*"],
+            vec!["/abé/x"],
+            vec!["/abé/x*", "/abé/xy*"],
+            vec!["/b*", "/abc*"],
+            vec!["/a/:id", "/a/é/x", "/b/:id"],
+            vec!["/a", "/ab*", "/ab"],
+        ];
+        let patterns = patterns.map(|row| row.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        for params in [false, true] {
+            let index = FlowIndex::new(patterns.iter().map(|v| Some(&v[..])), params);
+            for path in [
+                "",
+                "/",
+                "/a",
+                "/aa",
+                "/aa/",
+                "/a/é/x",
+                "/ab",
+                "/abc",
+                "/abcd",
+                "/abé",
+                "/abé/x",
+                "/abé/xy",
+                "/abé/xyz",
+                "/ac",
+                "/ad",
+                "/á",
+                "/áb",
+                "/b",
+                "/b/x",
+                "/c",
+            ] {
+                let expected: Vec<_> = patterns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, uris)| {
+                        uris.iter()
+                            .any(|uri| match crate::router::uri_key(uri, params) {
+                                crate::router::UriKey::Exact(key) => path == key,
+                                crate::router::UriKey::Prefix(key) => path.starts_with(key),
+                            })
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(index.candidates(path), expected, "{path} params={params}");
+            }
+        }
+    }
+
+    #[test]
+    fn five_hundred_distinct_prefix_lengths_keep_every_matching_flow() {
+        let keys: Vec<_> = (0..500)
+            .map(|i| [format!("/catalog/{}*", "a".repeat(i))])
+            .collect();
+        let index = FlowIndex::new(keys.iter().map(|v| Some(&v[..])), false);
+        assert!(index
+            .candidates(&format!("/orders/{}", "x".repeat(504)))
+            .is_empty());
+        for n in [0, 1, 50, 250, 499, 600] {
+            let path = format!("/catalog/{}x", "a".repeat(n));
+            let expected: Vec<_> = (0..=n.min(499)).collect();
+            assert_eq!(index.candidates(&path), expected);
+        }
     }
 
     /// Flows of every kind of condition, many sharing a URI, in an order
