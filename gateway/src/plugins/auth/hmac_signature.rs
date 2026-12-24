@@ -314,7 +314,7 @@ impl Plugin for HmacSignature {
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _c: &Consumers) -> Outcome {
         let body = ctx.request_body.as_ref();
         let result = match body {
-            Some(b) if !b.complete => Err(Failure::TooLarge),
+            Some(b) if !b.complete || b.data.len() > self.max_body => Err(Failure::TooLarge),
             _ => self.check(req, body.map_or(&[][..], |b| &b.data[..])),
         };
         let outcome = result.err().map_or("ok", Failure::outcome);
@@ -638,5 +638,14 @@ mod tests {
             }
             Outcome::Continue => panic!("let through"),
         }
+    }
+
+    #[test]
+    fn a_body_buffered_for_a_larger_reader_still_meets_max_body_size() {
+        let p = plugin(json!({"secret":"fixture","max_body_size":4}));
+        let body = "a normal webhook";
+        // A second reader with a larger limit requested a complete buffer.
+        assert!(body.len() > p.request_body_limit().unwrap());
+        assert_eq!(status(&p, &on("shared-body"), body), 413);
     }
 }
