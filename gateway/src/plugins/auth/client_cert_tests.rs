@@ -824,3 +824,16 @@ fn revocation_cache_stores_in_constant_time() {
     );
     assert_eq!(c.map.len(), 120_000);
 }
+
+#[test]
+fn a_body_buffered_for_a_larger_reader_still_meets_max_body_size() {
+    let root = ca("Example CA");
+    let cert = client("alice", &root, 30, 9);
+    let req = rq("body-read-limit");
+    let body = json!({"certificate":cert.0, "username":"alice"});
+    let size = body.to_string().len();
+    for (limit, expected) in [(size, 0), (size - 1, 413)] {
+        let p = plugin(json!({"source":"body","ca":root.0,"max_body_size":limit}));
+        assert_eq!(run(&p, &req, with_body(body.clone())).0, expected);
+    }
+}

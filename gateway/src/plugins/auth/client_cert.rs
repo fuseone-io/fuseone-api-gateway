@@ -578,6 +578,19 @@ impl Plugin for ClientCert {
         _consumers: &'a Consumers,
     ) -> IoFuture<'a> {
         Box::pin(async move {
+            // Another reader may have requested a larger buffer.
+            if self.reads_body()
+                && ctx
+                    .request_body
+                    .as_ref()
+                    .is_some_and(|b| !b.complete || b.data.len() > self.max_body)
+            {
+                metrics()
+                    .client_certs
+                    .with_label_values(&[req.route_id, "too_large"])
+                    .inc();
+                return Outcome::Reply(Reply::status_page(413));
+            }
             let result = self.check(req, ctx).await;
             let outcome = match &result {
                 Ok(_) => "ok",

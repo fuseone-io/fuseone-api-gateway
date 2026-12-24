@@ -890,7 +890,7 @@ Checks the client's certificate per route, ported from FuseOne's Gravitee polici
 | `revocation` | `mode` `crl` (default) or `ocsp`; `endpoints` tried first, then (`use_certificate_endpoints`, true) the certificate's CRL distribution points or OCSP responders; `allowed_hosts` (exact or parent domains) bounds what may be called; `connect_timeout_ms` 2000, `timeout_ms` 5000, `max_bytes` 16 MiB, `tls_verify` true; `cache_ttl` 3600 s (0: no cache); `on_unavailable` `fail` (default) or `pass` |
 | `token_binding` | `{"header": "authorization"}`: the access token (`Bearer` JWT) must carry the certificate's `cnf.x5t#S256` (RFC 8705), or a top-level `x5t#S256` |
 | `rejected_code`, `rejected_msg` | 401, `Client certificate refused` |
-| `max_body_size` | 65536: bytes of the body read for `body` and `cn_match.body_field` |
+| `max_body_size` | 65536: bytes of the body read for `body` and `cn_match.body_field`; a larger body answers 413 |
 
 - The CRL must be the issuer's, signed by it and before its `nextUpdate`; an OCSP answer
   must be signed by the CA (or a responder it certified), name the certificate and be
