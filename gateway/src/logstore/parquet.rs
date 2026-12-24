@@ -106,27 +106,41 @@ pub fn properties(metadata: Vec<(String, String)>) -> WriterProperties {
     b.build()
 }
 
+/// Rows made into one batch at a time when writing a file: a file's rows
+/// become columns a block at a time, not all at once.
+pub const WRITE_ROWS: usize = 8192;
+
 /// The rows of `records`, sorted by time.
 pub fn batch(records: &[Record]) -> Result<RecordBatch, String> {
     let mut rows: Vec<&Record> = records.iter().collect();
     rows.sort_by_key(|r| (r.time_ns, r.id));
+    sorted_batch(&rows)
+}
+
+/// The values of a fixed-size column, without a vector a row.
+fn fixed<const N: usize>(
+    rows: &[&Record],
+    f: impl Fn(&Record) -> Option<[u8; N]>,
+) -> Result<ArrayRef, String> {
+    let mut b = FixedSizeBinaryBuilder::with_capacity(rows.len(), N as i32);
+    for r in rows {
+        match f(r) {
+            Some(v) => b.append_value(v).map_err(|e| e.to_string())?,
+            None => b.append_null(),
+        }
+    }
+    Ok(Arc::new(b.finish()))
+}
+
+/// The rows of `rows`, already sorted by (time, id).
+pub fn sorted_batch(rows: &[&Record]) -> Result<RecordBatch, String> {
     let n = rows.len();
     let strings = |f: &dyn Fn(&Record) -> Option<&str>| {
         let mut b = StringBuilder::with_capacity(n, n * 16);
-        for r in &rows {
+        for r in rows {
             b.append_option(f(r));
         }
         Arc::new(b.finish()) as ArrayRef
-    };
-    let fixed = |size: i32, f: &dyn Fn(&Record) -> Option<Vec<u8>>| -> Result<ArrayRef, String> {
-        let mut b = FixedSizeBinaryBuilder::with_capacity(n, size);
-        for r in &rows {
-            match f(r) {
-                Some(v) => b.append_value(v).map_err(|e| e.to_string())?,
-                None => b.append_null(),
-            }
-        }
-        Ok(Arc::new(b.finish()))
     };
     let mut time = TimestampNanosecondBuilder::with_capacity(n).with_timezone("UTC");
     let mut status = UInt16Builder::with_capacity(n);
@@ -135,7 +149,7 @@ pub fn batch(records: &[Record]) -> Result<RecordBatch, String> {
     let mut upstream_latency = Float64Builder::with_capacity(n);
     let mut request_bytes = UInt64Builder::with_capacity(n);
     let mut response_bytes = UInt64Builder::with_capacity(n);
-    for r in &rows {
+    for r in rows {
         time.append_value(r.time_ns);
         status.append_value(r.status);
         upstream_status.append_option(r.upstream_status);
@@ -146,7 +160,7 @@ pub fn batch(records: &[Record]) -> Result<RecordBatch, String> {
     }
     let columns: Vec<ArrayRef> = vec![
         Arc::new(time.finish()),
-        fixed(16, &|r| Some(r.id.to_be_bytes().to_vec()))?,
+        fixed(rows, |r| Some(r.id.to_be_bytes()))?,
         strings(&|r| Some(&r.kind)),
         strings(&|r| r.route_id.as_deref()),
         strings(&|r| r.service_id.as_deref()),
@@ -164,18 +178,8 @@ pub fn batch(records: &[Record]) -> Result<RecordBatch, String> {
         Arc::new(request_bytes.finish()),
         Arc::new(response_bytes.finish()),
         strings(&|r| r.user_agent.as_deref()),
-        fixed(16, &|r| {
-            r.trace_id
-                .as_deref()
-                .and_then(hex_bytes::<16>)
-                .map(|b| b.to_vec())
-        })?,
-        fixed(8, &|r| {
-            r.span_id
-                .as_deref()
-                .and_then(hex_bytes::<8>)
-                .map(|b| b.to_vec())
-        })?,
+        fixed(rows, |r| r.trace_id.as_deref().and_then(hex_bytes::<16>))?,
+        fixed(rows, |r| r.span_id.as_deref().and_then(hex_bytes::<8>))?,
     ];
     RecordBatch::try_new(schema(), columns).map_err(|e| e.to_string())
 }
@@ -189,6 +193,20 @@ pub fn encode(records: &[Record], metadata: Vec<(String, String)>) -> Result<Vec
     w.write(&batch).map_err(|e| e.to_string())?;
     w.close().map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+/// Writes `rows`, sorted by (time, id), a block of [`WRITE_ROWS`] at a
+/// time: the writer cuts row groups as it does for one batch.
+pub async fn write_sorted<W: parquet::arrow::async_writer::AsyncFileWriter>(
+    w: &mut parquet::arrow::AsyncArrowWriter<W>,
+    rows: &[&Record],
+) -> Result<(), String> {
+    for block in rows.chunks(WRITE_ROWS) {
+        w.write(&sorted_batch(block)?)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The records of a file written by [`encode`].

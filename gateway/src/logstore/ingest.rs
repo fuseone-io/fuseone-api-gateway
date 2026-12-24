@@ -287,9 +287,10 @@ pub fn run(environment: &str, mut writer: Writer, rx: Receiver<Msg>, tick: Durat
                 while let Some(msg) = next.take() {
                     match msg {
                         Msg::Batch(records, done) => {
-                            let result = match writer.push_all(&records) {
+                            let n = records.len();
+                            let result = match writer.push_all(records) {
                                 Ok(()) => {
-                                    written += records.len();
+                                    written += n;
                                     Ok(())
                                 }
                                 Err(Rejected::Full) => Err(Refused::Full),
