@@ -6,8 +6,8 @@ on:
   push:
     branches: [main]
     paths: ['gateway/**', '.github/workflows/gateway.yml']
+  # every pull request, stacked ones included (their base is another branch)
   pull_request:
-    branches: [main]
     paths: ['gateway/**', '.github/workflows/gateway.yml']
 
 permissions:

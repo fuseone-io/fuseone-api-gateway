@@ -411,4 +411,6 @@ Required GitHub secrets:
 
 This project is licensed under the [Apache License 2.0](LICENSE). See [NOTICE](NOTICE) for attributions and [gateway/THIRD-PARTY-NOTICES.txt](gateway/THIRD-PARTY-NOTICES.txt) for third-party code ported into fuseone-gw.
 
+Each source file opens with `Copyright 2026 FuseOne` and `SPDX-License-Identifier: Apache-2.0`, in its comment style. Generated, third-party and adapted files are listed in [.spdx-exceptions](.spdx-exceptions) with the credit they keep. CI checks both (`python3 scripts/check_spdx.py`).
+
 Copyright © 2026 FuseOne. FuseOne API Gateway is an independent project, not affiliated with The Apache Software Foundation.

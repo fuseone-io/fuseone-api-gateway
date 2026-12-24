@@ -1,0 +1,27 @@
+# Source files that do not carry the FuseOne header, checked by
+# scripts/check_spdx.py. Each line starts with a path or glob.
+#
+# generated                                    made by a tool; skipped
+# third-party <credit>                         someone else's file, kept as
+#                                              it is; its credit must stay
+# adapted <SPDX expression> | <credit>         derived from another project;
+#                                              its credit must stay, and its
+#                                              one SPDX line must name exactly
+#                                              that expression
+#
+# Credits are looked for in the file's opening comments.
+
+# generated
+*.pb.go generated
+*/next-env.d.ts generated
+
+# third-party
+custom-plugins/apisix/plugins/opentelemetry.lua third-party Licensed to the Apache Software Foundation (ASF)
+gateway/bench/grpc/grpcbin.proto third-party grpcbin's API (github.com/moul/pb
+gateway/bench/grpc/hello.proto third-party grpcbin's hello service
+
+# adapted
+gateway/src/logstore/wal/*.rs adapted Apache-2.0 | Adapted from fusescope-engine's fs-wal
+gateway/src/plugins/traffic/limit_count.rs adapted Apache-2.0 | taken from Apache APISIX 3.21
+gateway/src/plugins/transform/grpc_transcode/luapb.rs adapted Apache-2.0 AND MIT | Ported to Rust from Apache APISIX 3.21's grpc-transcode
+gateway/src/plugins/cache/graphql_parse.rs adapted Apache-2.0 AND MIT | ported from graphql-lua 0.0.2
