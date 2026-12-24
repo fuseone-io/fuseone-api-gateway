@@ -200,16 +200,34 @@ pub fn lookup(ip: &str) -> Option<Geo> {
     current()?.lookup(ip)
 }
 
-fn modified(path: &Path) -> Option<SystemTime> {
-    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+/// What tells a new file apart: a copy put in place with the old one's
+/// mtime still has its own inode and change time, which no one can set.
+#[derive(PartialEq, Eq, Clone, Copy, Debug)]
+struct Stamp {
+    modified: SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    inode: (u64, u64, i64, i64),
+}
+
+fn modified(path: &Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
+    Some(Stamp {
+        modified: m.modified().ok()?,
+        len: m.len(),
+        #[cfg(unix)]
+        inode: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+    })
 }
 
 /// Opens `path`, installs it, and reads it again each `every` it changed.
 pub fn watch(path: PathBuf, every: Duration) -> Result<(), String> {
+    let mut seen = modified(&path);
     let db = Database::open(&path)?;
     log::info!("geoip: {} ({})", path.display(), db.kind());
     install(db);
-    let mut seen = modified(&path);
     std::thread::Builder::new()
         .name("geoip-reload".into())
         .spawn(move || loop {
@@ -218,11 +236,11 @@ pub fn watch(path: PathBuf, every: Duration) -> Result<(), String> {
             if now.is_none() || now == seen {
                 continue;
             }
-            seen = now;
             let outcome = match Database::open(&path) {
                 Ok(db) => {
                     log::info!("geoip: reloaded {} ({})", path.display(), db.kind());
                     install(db);
+                    seen = now;
                     "ok"
                 }
                 Err(e) => {
@@ -583,14 +601,36 @@ mod tests {
         std::fs::write(&path, one("CL")).unwrap();
         bump(1_000);
         wait("CL");
-        std::fs::write(&path, b"broken").unwrap();
-        bump(2_000);
-        std::thread::sleep(Duration::from_millis(150));
+        let replace = |bytes: &[u8]| {
+            let tmp = dir.path().join("staged");
+            std::fs::write(&tmp, bytes).unwrap();
+            let f = std::fs::File::options().write(true).open(&tmp).unwrap();
+            f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(2_000))
+                .unwrap();
+            drop(f);
+            std::fs::rename(&tmp, &path).unwrap();
+        };
+        let failures = crate::metrics::metrics()
+            .geoip_reloads
+            .with_label_values(&["failed"]);
+        let before = failures.get();
+        replace(b"broken");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while failures.get() == before {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(
             country().as_deref(),
             Some("CL"),
             "the broken file is not used"
         );
+        // a corrected copy may keep the timestamp of the broken one, and so
+        // may the copy after it
+        replace(&one("BR"));
+        wait("BR");
+        replace(&one("AR"));
+        wait("AR");
         assert!(watch(dir.path().join("missing.mmdb"), Duration::from_secs(60)).is_err());
     }
 }

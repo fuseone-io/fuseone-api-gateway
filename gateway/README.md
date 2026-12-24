@@ -791,8 +791,9 @@ Who may call by where they are (ported from Gravitee's GeoIP filtering). The gat
 reads a MaxMind database given with `--geoip-database` (`FUSEONE_GW_GEOIP_DATABASE`):
 GeoLite2 or GeoIP2, City or Country. None ships with the gateway: download it under
 MaxMind's licence (`geoipupdate` keeps it current). The file is held in memory and read
-again when it changes, checked every minute; a file that cannot be read keeps the one in
-use (`fuseone_gw_geoip_reload_total{outcome}`).
+again when it changes (its modification time, size, inode or change time), checked every
+minute. A file that cannot be read keeps the one in use and is tried again each minute
+until a good one replaces it (`fuseone_gw_geoip_reload_total{outcome}`).
 
 ```json
 {"geoip-restriction": {
