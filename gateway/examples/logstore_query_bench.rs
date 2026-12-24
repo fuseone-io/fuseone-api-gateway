@@ -5,6 +5,8 @@
 //! (written 32k a file), queried for the newest 1 and 100, an exact trace,
 //! a rare text and an absent one. Prints the median of five runs after a
 //! warm-up, rows and row groups read, and the peak heap of the query.
+//! Then one hour of 8k records in 32, 125 and 500 files (before the
+//! compactor merges them), for the newest one.
 //!
 //! `cargo run --release --example logstore_query_bench`
 
@@ -78,6 +80,33 @@ fn rec(i: u32, ns: i64) -> Record {
     }
 }
 
+fn measure(rt: &tokio::runtime::Runtime, b: &bucket::Bucket, n: u32, name: &str, q: &Query) {
+    let _ = rt.block_on(run(b, q)).unwrap();
+    let mut took = Vec::new();
+    let mut peak = 0;
+    let mut last = None;
+    for _ in 0..5 {
+        let live = LIVE.load(Relaxed);
+        PEAK.store(live, Relaxed);
+        let t = Instant::now();
+        let page = rt.block_on(run(b, q)).unwrap();
+        took.push(t.elapsed().as_secs_f64() * 1e3);
+        peak = peak.max(PEAK.load(Relaxed) - live);
+        last = Some(page);
+    }
+    took.sort_by(f64::total_cmp);
+    let page = last.unwrap();
+    println!(
+        "{n:>6} rows {name:<12} {:>8.2} ms  found {:>4}  rows read {:>6}  row groups {}/{} skipped  peak {:>6.1} MiB",
+        took[2],
+        page.records.len(),
+        page.scanned.rows,
+        page.scanned.row_groups_skipped,
+        page.scanned.row_groups,
+        peak as f64 / 1048576.0
+    );
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -147,30 +176,32 @@ fn main() {
             ),
         ];
         for (name, q) in cases {
-            let _ = rt.block_on(run(&b, &q)).unwrap();
-            let mut took = Vec::new();
-            let mut peak = 0;
-            let mut last = None;
-            for _ in 0..5 {
-                let live = LIVE.load(Relaxed);
-                PEAK.store(live, Relaxed);
-                let t = Instant::now();
-                let page = rt.block_on(run(&b, &q)).unwrap();
-                took.push(t.elapsed().as_secs_f64() * 1e3);
-                peak = peak.max(PEAK.load(Relaxed) - live);
-                last = Some(page);
-            }
-            took.sort_by(f64::total_cmp);
-            let page = last.unwrap();
-            println!(
-                "{n:>6} rows {name:<12} {:>8.2} ms  found {:>4}  rows read {:>6}  row groups {}/{} skipped  peak {:>6.1} MiB",
-                took[2],
-                page.records.len(),
-                page.scanned.rows,
-                page.scanned.row_groups_skipped,
-                page.scanned.row_groups,
-                peak as f64 / 1048576.0
-            );
+            measure(&rt, &b, n, name, &q);
         }
+    }
+    for files in [32u32, 125, 500] {
+        let n = 8_000u32;
+        let tmp = tempfile::tempdir().unwrap();
+        let b = bucket::open(tmp.path().join("bucket").to_str().unwrap()).unwrap();
+        rt.block_on(async {
+            let mut c = Config::new(tmp.path().join("wal"));
+            c.environment = "prod".into();
+            let mut w = Writer::open(c, b.clone()).unwrap();
+            let step = (HOUR_NS / 2) / i64::from(n);
+            for chunk in (0..n).collect::<Vec<_>>().chunks((n / files) as usize) {
+                for &i in chunk {
+                    w.push(&rec(i, T0 + i64::from(i) * step)).unwrap();
+                }
+                w.flush().await.unwrap();
+            }
+        });
+        let q = Query {
+            environment: "prod".into(),
+            from_ns: T0 - HOUR_NS,
+            to_ns: T0 + HOUR_NS,
+            limit: 1,
+            ..Default::default()
+        };
+        measure(&rt, &b, n, &format!("{files} files"), &q);
     }
 }

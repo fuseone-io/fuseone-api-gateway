@@ -315,12 +315,14 @@ async fn merge(
         heads.push(r);
     }
     let mut out = Output::new(bucket.store.clone(), cfg, env, dir, inputs.len());
-    let mut last_id = None;
+    // a record is its (time, id), as for the query; of copies, the one of
+    // the first input (the heap's order) is kept
+    let mut last = None;
     let mut written = 0;
     while let Some(std::cmp::Reverse((_, _, i))) = heap.pop() {
         let Some(r) = heads[i].take() else { continue };
-        if last_id != Some(r.id) {
-            last_id = Some(r.id);
+        if last != Some((r.time_ns, r.id)) {
+            last = Some((r.time_ns, r.id));
             out.push(r).await?;
             written += 1;
         }
@@ -539,6 +541,55 @@ mod tests {
         let page = run(&b, &all()).await.unwrap();
         assert_eq!(ids(page.records), want);
         assert_eq!(page.scanned.files, 1);
+    }
+
+    /// A record is its (time, id), as the query's cursor: the same id at
+    /// another time is another record, and of two copies of one record that
+    /// differ, the one in the first file is kept, here as by the query.
+    #[tokio::test]
+    async fn conflicting_copies_read_the_same_before_and_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x = Record {
+            id: Record::new_id(T0 + 10),
+            ..rec(1, T0 + 10)
+        };
+        let resent = Record {
+            status: 503,
+            ..x.clone()
+        };
+        let later = Record {
+            time_ns: T0 + 12,
+            ..x.clone()
+        };
+        let b = store(tmp.path(), &[x.clone(), rec(2, T0 + 1)], 10).await;
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        let other = parquet::encode(&[resent, later.clone()], vec![]).unwrap();
+        b.store
+            .put(&dir.clone().join("z-0-0.parquet"), other.into())
+            .await
+            .unwrap();
+        let read = |limit| {
+            let b = b.clone();
+            async move { run(&b, &Query { limit, ..all() }).await.unwrap().records }
+        };
+        let before = read(1000).await;
+        assert_eq!(
+            before
+                .iter()
+                .map(|r| (r.time_ns, r.status))
+                .collect::<Vec<_>>(),
+            vec![
+                (T0 + 12, later.status),
+                (T0 + 10, x.status),
+                (T0 + 1, rec(2, T0 + 1).status)
+            ]
+        );
+        for limit in [1, 2] {
+            assert_eq!(read(limit).await, before[..limit]);
+        }
+        let r = pass(&b, &cfg(), T0 + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((r.compacted, r.records), (1, 3));
+        assert_eq!(read(1000).await, before);
     }
 
     #[tokio::test]
