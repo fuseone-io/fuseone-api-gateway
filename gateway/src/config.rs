@@ -58,7 +58,8 @@ pub struct WafProfile {
     pub exclude: Vec<u16>,
     /// Rules left out, by id or range (`942100`, `942100-942199`).
     pub remove_rules: Vec<String>,
-    /// Whether responses are inspected too (for detection only).
+    /// Whether responses (status, headers, body) are inspected too, for
+    /// detection only. Off, no response rule runs.
     pub response: bool,
     /// Most request body bytes inspected; 1 MiB by default.
     pub body_limit: Option<usize>,
