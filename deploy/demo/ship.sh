@@ -29,6 +29,6 @@ docker save "${images[@]}" | gzip -1 | $ssh_cmd 'gunzip | docker load'
 
 $ssh_cmd "install -d -m 755 $dest"
 tar -C deploy/demo --exclude=.env --exclude=certs --exclude=generated --exclude=credentials.txt \
-	--exclude=pki --exclude=dp --exclude=cache -cf - . |
+	--exclude=pki --exclude=dp --exclude=cache --exclude=logs --exclude=waf/crs -cf - . |
 	$ssh_cmd "tar -C $dest --no-same-owner -xf -"
 echo "shipped $tag; on the host: $dest/install.sh $tag"

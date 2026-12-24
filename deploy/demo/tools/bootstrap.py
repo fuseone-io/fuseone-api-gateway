@@ -4,14 +4,14 @@
 """One-shot setup of the demo, safe to run again (install.sh and update.sh do).
 
 1. The admin user: replaces the seeded password (changeme) with ADMIN_PASSWORD.
-2. The default environment: points it at this compose's APISIX.
+2. The default environment: its Admin API (APISIX, the console's write path)
+   and its metrics (fuseone-gw, which serves the traffic).
 3. Sample APIs (orders, customers, payments) over tools/upstream.py, created or
    updated through the backend, then deployed.
-4. The comparison global rule, straight on APISIX: proxy-mirror to fuseone-gw,
-   http-logger to logsink. fuseone-gw reads the same rule and runs http-logger;
-   it drops proxy-mirror (FUSEONE_GW_SKIP_PLUGINS). The request id that pairs
-   the two logs, X-Correlation-Id, comes from the backend's own global rule
-   (fuseone_platform), which owns request-id.
+4. The log engine of the environment: the log store of this compose.
+5. A WAF profile, "demo", in detect mode over the sample APIs' services, made
+   once: later console edits are kept.
+6. The comparison global rule of the APISIX side-by-side days, removed.
 """
 import json
 import os
@@ -22,9 +22,9 @@ import urllib.request
 import uuid
 
 BACKEND = os.environ["BACKEND"]
-APISIX_ADMIN = os.environ["APISIX_ADMIN"]
 APISIX_KEY = os.environ["APISIX_ADMIN_KEY"]
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
+LOGSTORE_QUERY_TOKEN = os.environ["LOGSTORE_QUERY_TOKEN"]
 UPSTREAM = [{"host": "upstream", "port": 8080, "weight": 1}]
 
 
@@ -79,9 +79,18 @@ def configure_environment(token):
         "admin_url": "http://apisix:9180",
         "api_key": APISIX_KEY,
         "control_url": "http://apisix:9090",
-        "metrics_url": "http://apisix:9091/apisix/prometheus/metrics",
+        "metrics_url": "http://fuseone-gw:9091/metrics",
     }, auth(token))
-    print(f"environment {default['name']} -> apisix")
+    print(f"environment {default['name']}: writes through apisix, metrics from fuseone-gw")
+    return default["id"]
+
+
+def log_engine(token, env_id):
+    call("PUT", f"{BACKEND}/api/environments/{env_id}/log-engine", {
+        "engine": "logstore", "url": "http://logstore:9095",
+        "token": LOGSTORE_QUERY_TOKEN, "store_environment": "default",
+    }, auth(token))
+    print("log engine: logstore")
 
 
 def flow(name, uri, methods, policies):
@@ -114,6 +123,8 @@ APIS = [
 
 
 def seed_apis(token):
+    """Creates or updates the sample APIs; returns the ids of their services."""
+    services = []
     _, body = call("GET", BACKEND + "/api/apis", headers=auth(token))
     existing = {a["name"]: a for a in body["data"]}
     for name, desc, ctx, flows in APIS:
@@ -133,22 +144,38 @@ def seed_apis(token):
         api_id = rec["data"]["id"]
         call("POST", f"{BACKEND}/api/apis/{api_id}/deploy", {}, auth(token))
         print(f"api {name} deployed")
+        _, now = call("GET", f"{BACKEND}/api/apis/{api_id}", headers=auth(token))
+        service = (now["data"].get("definition") or {}).get("serviceId")
+        if service:
+            services.append(service)
+    return services
 
 
-def comparison_rule():
-    call("PUT", APISIX_ADMIN + "/apisix/admin/global_rules/fuseone-gw-demo", {
-        "plugins": {
-            "proxy-mirror": {"host": "http://fuseone-gw:9080"},
-            "http-logger": {"uri": "http://logsink:8080/log", "batch_max_size": 20,
-                            "inactive_timeout": 2, "timeout": 5},
-        }
-    }, {"X-API-KEY": APISIX_KEY})
-    print("global rule fuseone-gw-demo: proxy-mirror, http-logger")
+def waf_profile(token, services):
+    status, _ = call("GET", BACKEND + "/api/waf-profiles/demo", headers=auth(token), ok=(200, 404))
+    if status == 200:
+        print("waf profile demo: kept as the console left it")
+        return
+    call("POST", BACKEND + "/api/waf-profiles", {
+        "id": "demo", "name": "Demo", "desc": "Core Rule Set, paranoia level 1, detect only",
+        "mode": "detect", "paranoia_level": 1, "services": services,
+    }, auth(token))
+    print(f"waf profile demo: detect over {len(services)} services")
+
+
+def drop_comparison_rule(token):
+    # through the backend, so the control plane's copy goes too
+    status, _ = call("DELETE", BACKEND + "/api/apisix/global-rules/fuseone-gw-demo",
+                     headers=auth(token), ok=(200, 204, 404))
+    if status != 404:
+        print("global rule fuseone-gw-demo removed")
 
 
 wait_ready()
 tok = login()
-configure_environment(tok)
-seed_apis(tok)
-comparison_rule()
+env = configure_environment(tok)
+services = seed_apis(tok)
+log_engine(tok, env)
+waf_profile(tok, services)
+drop_comparison_rule(tok)
 print("bootstrap done")
