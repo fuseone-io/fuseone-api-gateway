@@ -125,14 +125,89 @@ impl CompiledFlow {
     }
 }
 
+/// Which flows a path can apply to, by their URIs, built with the flows:
+/// a flow none of whose URIs can match the path is not looked at.
+#[derive(Debug, Default)]
+pub struct FlowIndex {
+    /// Flows with no URI to look up by (no condition at all).
+    general: Vec<usize>,
+    exact: HashMap<Box<str>, Vec<usize>>,
+    /// By the part of the URI before its first parameter or `*`.
+    prefix: HashMap<Box<str>, Vec<usize>>,
+    /// The lengths of those parts, ascending.
+    lengths: Vec<usize>,
+}
+
+impl FlowIndex {
+    /// `uris`: each flow's, `None` for one without a router; `params`: as
+    /// the flows' routers are built.
+    fn new<'a>(flows: impl Iterator<Item = Option<&'a [String]>>, params: bool) -> FlowIndex {
+        use crate::router::{uri_key, UriKey};
+        let mut index = FlowIndex::default();
+        for (i, uris) in flows.enumerate() {
+            let Some(uris) = uris else {
+                index.general.push(i);
+                continue;
+            };
+            for uri in uris {
+                let (map, key) = match uri_key(uri, params) {
+                    UriKey::Exact(k) => (&mut index.exact, k),
+                    UriKey::Prefix(k) => (&mut index.prefix, k),
+                };
+                let at = map.entry(key.into()).or_default();
+                if at.last() != Some(&i) {
+                    at.push(i);
+                }
+            }
+        }
+        index.lengths = index.prefix.keys().map(|k| k.len()).collect();
+        index.lengths.sort_unstable();
+        index.lengths.dedup();
+        index
+    }
+
+    /// The flows that can apply to `path`, in flow order.
+    fn candidates(&self, path: &str) -> Vec<usize> {
+        let mut out = self.general.clone();
+        if let Some(e) = self.exact.get(path) {
+            out.extend(e);
+        }
+        for &len in &self.lengths {
+            if len > path.len() {
+                break;
+            }
+            if let Some(p) = path.get(..len).and_then(|k| self.prefix.get(k)) {
+                out.extend(p);
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
 impl Compiled {
-    /// The platform flows that apply to a request, in the order they run.
+    /// The platform flows that apply to a request, in the order they run:
+    /// of those its path can select ([`FlowIndex`]), those whose hosts,
+    /// methods, URIs and vars accept it.
     pub fn flows_for(
         &self,
         req: &crate::plugins::RequestInfo,
         ctx: &crate::plugins::PluginCtx,
     ) -> Vec<&CompiledFlow> {
-        self.flows.iter().filter(|f| f.applies(req, ctx)).collect()
+        if self.flows.is_empty() {
+            return Vec::new();
+        }
+        self.flow_candidates(req.path)
+            .into_iter()
+            .map(|i| &self.flows[i])
+            .filter(|f| f.applies(req, ctx))
+            .collect()
+    }
+
+    /// Indexes into `flows` of those `path` can select.
+    pub(crate) fn flow_candidates(&self, path: &str) -> Vec<usize> {
+        self.flow_index.candidates(path)
     }
 
     /// How much request body to read for `route` and the `flows` applying.
@@ -159,6 +234,7 @@ pub struct Compiled {
     pub global_error: Option<String>,
     /// Enabled platform flows, in the order they run.
     pub flows: Vec<CompiledFlow>,
+    pub flow_index: FlowIndex,
     pub consumers: Consumers,
     /// Downstream TLS certificates by SNI.
     pub tls: CertStore,
@@ -412,7 +488,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     warnings.extend(global_errors.iter().cloned());
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
-    let flows = compile_flows(s, &upstreams, &mut warnings);
+    let (flows, flow_index) = compile_flows(s, &upstreams, &mut warnings);
     let consumers = compile_consumers(s, &upstreams, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
@@ -449,6 +525,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         global,
         global_error,
         flows,
+        flow_index,
         consumers,
         tls,
         warnings,
@@ -469,14 +546,26 @@ fn body_limit(plugins: &[PluginRef]) -> Option<usize> {
     plugins.iter().filter_map(|p| p.request_body_limit()).max()
 }
 
+/// The URIs a flow's router is built with: `any` (`/*`) for one with hosts
+/// or methods only, none for one with no condition (it has no router).
+fn router_uris<'a>(f: &'a crate::config::PlatformFlow, any: &'a [String]) -> Option<&'a [String]> {
+    let conditional = !(f.uris.is_empty() && f.hosts.is_empty() && f.methods.is_empty());
+    conditional.then_some(if f.uris.is_empty() { any } else { &f.uris[..] })
+}
+
 fn compile_flows(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
     warnings: &mut Vec<String>,
-) -> Vec<CompiledFlow> {
+) -> (Vec<CompiledFlow>, FlowIndex) {
     let mut enabled: Vec<_> = s.platform_flows.iter().filter(|f| f.enabled()).collect();
     enabled.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
-    enabled
+    let any = ["/*".to_string()];
+    let index = FlowIndex::new(
+        enabled.iter().map(|f| router_uris(f, &any)),
+        crate::router::uri_params(),
+    );
+    let flows = enabled
         .into_iter()
         .map(|f| {
             let mut errors = Vec::new();
@@ -490,16 +579,10 @@ fn compile_flows(
             };
             let owner = |_: &str| format!("platform_flow:{}", f.id);
             let plugins = build_chain(&f.plugins, owner, |_| false, upstreams, &mut errors);
-            let conditional = !(f.uris.is_empty() && f.hosts.is_empty() && f.methods.is_empty());
-            let router = conditional.then(|| {
-                let uris = if f.uris.is_empty() {
-                    vec!["/*".to_string()]
-                } else {
-                    f.uris.clone()
-                };
+            let router = router_uris(f, &any).map(|uris| {
                 Router::new(&[RouteSpec {
                     index: 0,
-                    uris,
+                    uris: uris.to_vec(),
                     hosts: f.hosts.clone(),
                     methods: f.methods.clone(),
                     priority: 0,
@@ -530,7 +613,8 @@ fn compile_flows(
                 error,
             }
         })
-        .collect()
+        .collect();
+    (flows, index)
 }
 
 fn compile_consumers(
@@ -631,6 +715,200 @@ mod tests {
                 c.routes[i].accepts(&info, &ctx)
             })
             .map(|i| c.routes[i].id.clone())
+    }
+
+    /// Flows of every kind of condition, many sharing a URI, in an order
+    /// set by priorities with ties (broken by id).
+    fn many_flows() -> Snapshot {
+        let mut flows = vec![];
+        let uris = [
+            "/a",
+            "/a/b",
+            "/a/*",
+            "/a*",
+            "/ab",
+            "/users/:id",
+            "/users/:id/x",
+            "/files/*/raw",
+            "/",
+            "/*",
+            "/ç/é",
+            "/ç*",
+            "/q%20x",
+        ];
+        for (i, u) in uris.iter().enumerate() {
+            flows.push(
+                json!({"id": format!("u{i:02}"), "uris": [u], "priority": i % 3, "plugins": {}}),
+            );
+            flows.push(
+                json!({"id": format!("m{i:02}"), "uris": [u, "/other"], "methods": ["POST"],
+                              "priority": i % 2, "plugins": {}}),
+            );
+            flows.push(
+                json!({"id": format!("h{i:02}"), "uris": [u], "hosts": ["*.example.com"],
+                              "priority": 1, "plugins": {}}),
+            );
+            flows.push(json!({"id": format!("v{i:02}"), "uris": [u],
+                              "vars": [["http_x_flow", "==", "1"]], "priority": 0, "plugins": {}}));
+        }
+        for i in 0..40 {
+            flows.push(
+                json!({"id": format!("x{i:02}"), "uris": [format!("/never/{i}")], "priority": 2,
+                              "plugins": {}}),
+            );
+        }
+        flows.push(json!({"id": "all", "priority": 1, "plugins": {}}));
+        flows.push(json!({"id": "all-post", "stage": "post", "priority": 1, "plugins": {}}));
+        flows.push(json!({"id": "host-only", "hosts": ["api.example.com"], "plugins": {}}));
+        flows.push(json!({"id": "method-only", "methods": ["GET"], "priority": 5, "plugins": {}}));
+        flows.push(json!({"id": "vars-only", "vars": [["http_x_flow", "==", "1"]], "plugins": {}}));
+        flows.push(json!({"id": "off", "status": 0, "uris": ["/a"], "plugins": {}}));
+        snapshot(json!({"platform_flows": flows}))
+    }
+
+    #[test]
+    fn flows_chosen_are_those_of_a_scan_of_all_of_them() {
+        use crate::plugins::{testutil::Req, PluginCtx};
+        let c = compile(&many_flows(), 1);
+        let ctx = PluginCtx::default();
+        let paths = [
+            "/",
+            "",
+            "*",
+            "/a",
+            "/a/",
+            "/a/b",
+            "/a/b/c",
+            "/ab",
+            "/abc",
+            "/b",
+            "/users/1",
+            "/users/1/x",
+            "/users/",
+            "/users",
+            "/files/1/raw",
+            "/files/1/raw/2",
+            "/ç/é",
+            "/ç",
+            "/çx",
+            "/q%20x",
+            "/q",
+            "/never/1",
+            "/never/1/2",
+            "/other",
+            "//a",
+            // `:id` is literal unless URI parameters are on
+            "/users/:id",
+            "/users/:id/x",
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for path in paths {
+            for (method, host, flag) in [
+                ("GET", "h", false),
+                ("POST", "h", false),
+                ("GET", "api.example.com", false),
+                ("PUT", "x.example.com", true),
+            ] {
+                let mut req = Req::get(path);
+                req.method = method.into();
+                req.host = host.into();
+                if flag {
+                    req.headers.insert("x-flow", "1".parse().unwrap());
+                }
+                let info = req.info();
+                let ids =
+                    |f: Vec<&CompiledFlow>| f.iter().map(|f| f.id.clone()).collect::<Vec<_>>();
+                let scan = ids(c.flows.iter().filter(|f| f.applies(&info, &ctx)).collect());
+                assert_eq!(
+                    ids(c.flows_for(&info, &ctx)),
+                    scan,
+                    "{method} {host} {path} {flag}"
+                );
+                seen.extend(scan);
+            }
+        }
+        // every flow applied somewhere but those that never can
+        let never: Vec<_> = c
+            .flows
+            .iter()
+            .map(|f| &f.id)
+            .filter(|id| !seen.contains(*id))
+            .collect();
+        assert!(never.iter().all(|id| id.starts_with('x')), "{never:?}");
+    }
+
+    /// With URI parameters on or off: every flow whose router takes a path
+    /// is among the index's candidates for it.
+    #[test]
+    fn the_index_offers_every_flow_its_router_takes() {
+        let uris = [
+            "/a",
+            "/a/*",
+            "/a*",
+            "/users/:id",
+            "/users/:id/x",
+            "/files/*/raw",
+            "/:any",
+            "/*",
+            "/ç/:é",
+            "/x:y",
+            "/",
+        ];
+        let paths = [
+            "/",
+            "/a",
+            "/a/1",
+            "/ab",
+            "/users/1",
+            "/users/:id",
+            "/users/1/x",
+            "/files/1/raw",
+            "/ç/é",
+            "/x:y",
+            "/xz",
+            "/anything",
+            "",
+            "*",
+        ];
+        for params in [false, true] {
+            let flows: Vec<Vec<String>> = uris.iter().map(|u| vec![u.to_string()]).collect();
+            let index = FlowIndex::new(flows.iter().map(|u| Some(&u[..])), params);
+            for path in paths {
+                let candidates = index.candidates(path);
+                for (i, u) in flows.iter().enumerate() {
+                    let spec = RouteSpec {
+                        uris: u.clone(),
+                        ..Default::default()
+                    };
+                    let takes = Router::with_params(&[spec], params)
+                        .find("h", path, "GET")
+                        .is_some();
+                    assert!(!takes || candidates.contains(&i), "{params} {path} {u:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flows_whose_uris_cannot_match_the_path_are_not_looked_at() {
+        let mut flows: Vec<Value> = (0..500)
+            .map(|i| json!({"id": format!("e{i:03}"), "uris": [format!("/flow/{i}")], "plugins": {}}))
+            .collect();
+        flows.extend((0..100).map(
+            |i| json!({"id": format!("p{i:03}"), "uris": [format!("/flow{i}/*")], "plugins": {}}),
+        ));
+        flows.push(json!({"id": "all", "plugins": {}}));
+        flows.push(json!({"id": "any-path", "hosts": ["h"], "plugins": {}}));
+        let c = compile(&snapshot(json!({"platform_flows": flows})), 1);
+        let ids = |path| -> Vec<String> {
+            c.flow_candidates(path)
+                .into_iter()
+                .map(|i| c.flows[i].id.clone())
+                .collect()
+        };
+        assert_eq!(ids("/orders/42"), ["all", "any-path"]);
+        assert_eq!(ids("/flow/7"), ["all", "any-path", "e007"]);
+        assert_eq!(ids("/flow12/x"), ["all", "any-path", "p012"]);
     }
 
     #[test]

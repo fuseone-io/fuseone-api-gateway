@@ -21,6 +21,28 @@ pub fn set_uri_params(on: bool) {
     URI_PARAMS.store(on, Ordering::Relaxed);
 }
 
+/// Whether `:name` segments are parameters, as routers are built now.
+pub fn uri_params() -> bool {
+    URI_PARAMS.load(Ordering::Relaxed)
+}
+
+/// How a router looks a URI up: a path that is exactly it, or one that
+/// starts with its part before the first parameter or `*` (its
+/// parameters then decide).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UriKey<'a> {
+    Exact(&'a str),
+    Prefix(&'a str),
+}
+
+/// A URI's key; `params`: whether `:name` segments are parameters.
+pub fn uri_key(uri: &str, params: bool) -> UriKey<'_> {
+    match uri.find(':').filter(|_| params).or_else(|| uri.find('*')) {
+        Some(pos) => UriKey::Prefix(&uri[..pos]),
+        None => UriKey::Exact(uri),
+    }
+}
+
 /// What the router needs to know about a route.
 #[derive(Debug, Clone, Default)]
 pub struct RouteSpec {
@@ -195,32 +217,31 @@ impl Router {
                     uri: Arc::from(uri.as_str()),
                     ..entry.clone()
                 };
-                if let Some(pos) = uri.find(':').filter(|_| params) {
-                    let params = Params::parse(uri);
-                    router
-                        .prefixes
-                        .push((uri[..pos].to_string(), params, entry.clone()));
-                } else if let Some(pos) = uri.find('*') {
-                    let params = if pos + 1 == uri.len() {
-                        // a `*` segment captures `:ext` (grpc-web reads
-                        // it); `/files*` captures nothing
-                        Params {
-                            pattern: None,
-                            names: Vec::new(),
-                            rest: uri[..pos].ends_with('/').then_some(pos),
-                        }
-                    } else {
-                        Params::parse(uri)
-                    };
-                    router
-                        .prefixes
-                        .push((uri[..pos].to_string(), params, entry.clone()));
-                } else {
-                    router
-                        .exact
-                        .entry(uri.clone())
-                        .or_default()
-                        .push(entry.clone());
+                match uri_key(uri, params) {
+                    UriKey::Prefix(prefix) => {
+                        let pos = prefix.len();
+                        let params = if uri.as_bytes()[pos] == b'*' && pos + 1 == uri.len() {
+                            // a `*` segment captures `:ext` (grpc-web reads
+                            // it); `/files*` captures nothing
+                            Params {
+                                pattern: None,
+                                names: Vec::new(),
+                                rest: prefix.ends_with('/').then_some(pos),
+                            }
+                        } else {
+                            Params::parse(uri)
+                        };
+                        router
+                            .prefixes
+                            .push((prefix.to_string(), params, entry.clone()));
+                    }
+                    UriKey::Exact(_) => {
+                        router
+                            .exact
+                            .entry(uri.clone())
+                            .or_default()
+                            .push(entry.clone());
+                    }
                 }
             }
         }
