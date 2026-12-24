@@ -524,3 +524,14 @@ fn token_request_route() {
         403
     );
 }
+
+#[test]
+fn a_token_body_buffered_for_a_larger_reader_still_meets_max_body_size() {
+    let p = plugin(json!({"rules":rules(),"client_id_source":"token_request","max_body_size":32}));
+    let form = "grant_type=client_credentials&client_id=app-a";
+    // The proxy has already buffered the full request for a second plugin.
+    assert!(form.len() > p.request_body_limit().unwrap());
+    let mut req = token("");
+    req.route_id = "shared-body-token".into();
+    assert_eq!(run(&p, &req, &mut with_body(form, true)).0, 413);
+}

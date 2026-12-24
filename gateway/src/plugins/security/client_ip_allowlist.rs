@@ -240,7 +240,7 @@ impl ClientIpAllowlist {
             Source::Var => crate::vars::get(&self.var, req, ctx),
             Source::TokenRequest => {
                 let body = match &ctx.request_body {
-                    Some(b) if !b.complete => {
+                    Some(b) if !b.complete || b.data.len() > self.max_body => {
                         return Err((Refusal::TooLarge, "body over max_body_size".into()))
                     }
                     Some(b) => &b.data[..],
