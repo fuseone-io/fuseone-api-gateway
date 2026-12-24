@@ -134,6 +134,23 @@ class Exceptions(unittest.TestCase):
                 text = f"// SPDX-License-Identifier: {value}\n// Ported from graphql-lua.\n"
                 self.assertEqual(len(run({"g.rs": text}, rule)), 1)
 
+    def test_adapted_spdx_must_be_unique_throughout_the_opening_comments(self):
+        rule = "a.rs adapted Apache-2.0 | upstream\n"
+        header = "// SPDX-License-Identifier: Apache-2.0\n// From upstream\n"
+        other = "// SPDX-License-Identifier: MIT\n"
+        for n in (10, 11):
+            with self.subTest(line=n):
+                text = header + "// More details\n" * (n - 3)
+                self.assertEqual(len(run({"a.rs": text + other}, rule)), 1)
+                self.assertEqual(run({"a.rs": text + "fn a() {}\n" + other}, rule), [])
+
+    def test_adapted_spdx_still_belongs_in_the_first_ten_lines(self):
+        rule = "a.rs adapted Apache-2.0 | upstream\n"
+        prefix = "// From upstream\n" + "// More details\n" * 8
+        spdx = "// SPDX-License-Identifier: Apache-2.0\n"
+        self.assertEqual(run({"a.rs": prefix + spdx}, rule), [])
+        self.assertEqual(len(run({"a.rs": prefix + "// More details\n" + spdx}, rule)), 1)
+
     def test_incomplete_adapted_rules_are_reported(self):
         for fields in ("Apache-2.0", "Apache-2.0 |", "| credit"):
             with self.subTest(fields=fields), self.assertRaises(ValueError):

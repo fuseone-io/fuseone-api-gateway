@@ -38,7 +38,7 @@ COMMENT = {
     ".lua": "--",
 }
 
-# how far into the opening comments to look for third-party and adapted credits
+# Required credits and adapted SPDX declarations must appear in these first lines.
 HEAD_LINES = 10
 KINDS = ("generated", "third-party", "adapted")
 
@@ -102,13 +102,14 @@ def check(paths, read, exceptions):
         lines = header(read(path), c)
         q = re.escape(c)
         if rule:
-            lines = lines[:HEAD_LINES]
-            if not any(rule.credit in line for line in lines):
+            if not any(rule.credit in line for line in lines[:HEAD_LINES]):
                 problems.append(f"{path}: lost its credit {rule.credit!r}")
             if rule.kind == "adapted":
-                ids = [line.rstrip() for line in lines
+                # A second declaration can occur later in a long opening comment.
+                ids = [i for i, line in enumerate(lines)
                        if re.match(rf"\s*{q}\s*SPDX-License-Identifier:", line)]
-                if ids != [f"{c} SPDX-License-Identifier: {rule.spdx}"]:
+                if (len(ids) != 1 or ids[0] >= HEAD_LINES
+                        or lines[ids[0]].rstrip() != f"{c} SPDX-License-Identifier: {rule.spdx}"):
                     problems.append(f"{path}: expected SPDX-License-Identifier: {rule.spdx}")
             continue
         if (len(lines) < 2
