@@ -114,6 +114,9 @@ struct Index {
     /// the scan, which may have seen them, does not bring them back. Before
     /// it begins nothing is kept: it will not see them.
     left_while_loading: HashSet<Arc<Path>>,
+    /// Hits, meanwhile, on files the scan has not brought in yet: their
+    /// last use, which the scan takes over the file's older mtime.
+    hit_while_loading: HashMap<Arc<Path>, f64>,
 }
 
 impl Index {
@@ -142,9 +145,13 @@ impl Index {
     /// A hit: the file moves to the back, with one look-up. Only a file
     /// the index holds: one that left it (evicted, with its delete under
     /// way) is not brought back by a read, so the delete goes ahead and
-    /// the limits hold. Files not yet found at start the scan brings in.
+    /// the limits hold. Files not yet found at start the scan brings in,
+    /// with the time of their last hit.
     fn touch(&mut self, path: &Path, at: f64) {
         let Some(m) = self.files.get_mut(path) else {
+            if self.scanning() {
+                self.hit_while_loading.insert(path.into(), at);
+            }
             return;
         };
         self.seq += 1;
@@ -258,6 +265,10 @@ impl Index {
             if !self.files.contains_key(p.as_path())
                 && !self.left_while_loading.contains(p.as_path())
             {
+                let at = match self.hit_while_loading.get(p.as_path()) {
+                    Some(hit) => hit.max(at),
+                    None => at,
+                };
                 self.put(p, size, at);
             }
         }
@@ -382,6 +393,7 @@ impl Store {
                 let mut i = lock_index(&index);
                 i.loaded = true;
                 i.left_while_loading = HashSet::new();
+                i.hit_while_loading = HashMap::new();
             });
             let index = Arc::downgrade(&self.index);
             let publish = self.publish.clone();
@@ -563,7 +575,12 @@ impl Store {
         let path = self.path(key);
         let _order = self.publish.of(&path).lock().await;
         self.lock().purged(&path);
-        tokio::fs::remove_file(&path).await.is_ok()
+        let removed = tokio::fs::remove_file(&path).await.is_ok();
+        // the scan may have begun, seen the file and brought it in while
+        // it was being deleted: no write can have (this file's order is
+        // held), so whatever the index has of it now is stale
+        self.lock().purged(&path);
+        removed
     }
 
     #[cfg(test)]
@@ -1282,6 +1299,29 @@ mod tests {
         recheck_eviction("rewrite");
     }
 
+    #[test]
+    fn a_hit_during_the_load_keeps_its_age_for_the_scan() {
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
+        // not found yet: a hit is remembered, not indexed
+        i.touch(Path::new("/a"), 50.0);
+        assert!(i.files.is_empty());
+        i.found(
+            [("/a", 10.0), ("/b", 20.0)]
+                .into_iter()
+                .map(|(p, at)| (PathBuf::from(p), 1, at)),
+        );
+        // /b, last used at 20, goes before /a, hit at 50
+        assert_eq!(i.evictions(u64::MAX, 1, 50.0), paths(&["/b"]));
+        // after the load, a hit on an unknown file keeps nothing
+        i.loaded = true;
+        i.hit_while_loading.clear();
+        i.touch(Path::new("/c"), 60.0);
+        assert!(i.hit_while_loading.is_empty());
+    }
+
     /// Purges before the first read or write (which start the look at the
     /// disk) keep nothing: the scan comes after and will not see the files.
     #[test]
@@ -1356,5 +1396,146 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(root);
         assert_eq!(result.0, result.1);
+    }
+}
+
+#[cfg(test)]
+mod gw64_extra {
+    use super::*;
+    use std::future::Future;
+    use std::sync::mpsc;
+    use std::task::{Context, Waker};
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap()
+    }
+
+    fn sample(key: &str) -> Cached {
+        Cached {
+            key: key.into(),
+            entry: Entry {
+                status: 200,
+                headers: vec![],
+                body: Bytes::from_static(b"x"),
+                timestamp: 1000.5,
+                ttl: 10.0,
+            },
+            vary: vec![],
+            variant: String::new(),
+        }
+    }
+
+    fn new_store(root: &Path) -> Store {
+        let s = Store::new(root.to_owned(), vec![1], 1024, 2 * KEY_BYTES);
+        let p = s.path("a");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, encode(&sample("a"))).unwrap();
+        s
+    }
+
+    async fn wait_loaded(s: &Store) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !s.lock().loaded {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn purge_starts_before_load_and_unlinks_after_load() {
+        let root = tempfile::tempdir().unwrap();
+        let s = new_store(root.path());
+        let purge_rt = runtime();
+        let read_rt = runtime();
+        let (started, ready) = mpsc::channel();
+        let (release, wait) = mpsc::channel();
+        let gate = purge_rt.spawn_blocking(move || {
+            started.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(15)).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut purge = Box::pin(s.remove("a"));
+        purge_rt.block_on(async {
+            assert!(purge
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+        });
+        assert!(!s.lock().loading);
+        assert!(s.path("a").exists());
+        read_rt.block_on(async {
+            assert!(s.read("unrelated").await.is_none());
+            wait_loaded(&s).await;
+        });
+        let seen = s.total();
+        release.send(()).unwrap();
+        purge_rt.block_on(gate).unwrap();
+        assert!(purge_rt.block_on(purge));
+        let files = scan(root.path());
+        let disk: u64 = files.iter().map(|v| v.1).sum();
+        let keys = s.lock().files.len();
+        eprintln!(
+            "overlap: scanned={seen} keys={keys} tracked={} files={} disk={disk}",
+            s.total(),
+            files.len()
+        );
+        assert_eq!((keys, s.total(), files.len(), disk), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn purge_finished_before_real_load() {
+        let root = tempfile::tempdir().unwrap();
+        let s = new_store(root.path());
+        runtime().block_on(async {
+            assert!(s.remove("a").await);
+            for n in 0..100 {
+                assert!(!s.remove(&format!("absent{n}")).await);
+            }
+            assert!(s.lock().left_while_loading.is_empty());
+            assert!(s.read("unrelated").await.is_none());
+            wait_loaded(&s).await;
+            assert_eq!(s.total(), 0);
+            assert!(s.lock().left_while_loading.is_empty());
+        });
+    }
+
+    #[test]
+    fn hit_before_scan_must_count_for_lru() {
+        let root = tempfile::tempdir().unwrap();
+        let s = new_store(root.path());
+        let rt = runtime();
+        for (k, age) in [("a", 120), ("b", 60)] {
+            let p = s.path(k);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut c = sample(k);
+            c.entry.ttl = 3600.0;
+            c.entry.timestamp = now() - age as f64;
+            std::fs::write(&p, encode(&c)).unwrap();
+            let f = std::fs::File::open(p).unwrap();
+            f.set_modified(std::time::SystemTime::now() - Duration::from_secs(age))
+                .unwrap();
+        }
+        {
+            // Complete the first read before running the background scan.
+            let _enter = rt.enter();
+            assert!(futures::executor::block_on(s.read("a")).is_some());
+            assert!(!s.lock().loaded);
+        }
+        rt.block_on(async {
+            wait_loaded(&s).await;
+            s.write(&sample("c")).await.unwrap();
+        });
+        let kept: Vec<_> = ["a", "b", "c"]
+            .into_iter()
+            .filter(|k| s.path(k).exists())
+            .collect();
+        eprintln!("after a hit on a, then write c: retained={kept:?}");
+        assert_eq!(kept, vec!["a", "c"]);
     }
 }
