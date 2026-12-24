@@ -136,17 +136,35 @@ impl Index {
         }
     }
 
-    /// A hit: the file moves to the back. Its size stays the one its
-    /// writer recorded, which a read that started before a rewrite may not
-    /// have seen; one the index does not know is added.
-    fn touch(&mut self, path: PathBuf, size: u64, at: f64) {
-        let size = self.files.get(path.as_path()).map_or(size, |m| m.size);
-        self.put(path, size, at);
+    /// A hit: the file moves to the back, with one look-up. Only a file
+    /// the index holds: one that left it (evicted, with its delete under
+    /// way) is not brought back by a read, so the delete goes ahead and
+    /// the limits hold. Files not yet found at start the scan brings in.
+    fn touch(&mut self, path: &Path, at: f64) {
+        let Some(m) = self.files.get_mut(path) else {
+            return;
+        };
+        self.seq += 1;
+        let age = Age {
+            at: Secs(at),
+            seq: self.seq,
+        };
+        let path = self.by_age.remove(&m.age).expect("indexed by age");
+        m.age = age;
+        self.by_age.insert(age, path);
     }
 
     /// Which use of `path` the index holds, if any.
     fn version(&self, path: &Path) -> Option<u64> {
         self.files.get(path).map(|m| m.age.seq)
+    }
+
+    /// A purge: the file is gone, known to the index or not; the first
+    /// look at the disk does not bring it back either.
+    fn purged(&mut self, path: &Path) {
+        if !self.drop_file(path) && !self.loaded {
+            self.left_while_loading.insert(path.into());
+        }
     }
 
     fn drop_file(&mut self, path: &Path) -> bool {
@@ -404,8 +422,7 @@ impl Store {
         };
         let cached = decode(&raw).filter(|c| c.key == key);
         if cached.is_some() {
-            let size = raw.len() as u64;
-            self.lock().touch(path, size, now());
+            self.lock().touch(&path, now());
         }
         cached
     }
@@ -459,6 +476,16 @@ impl Store {
                 return;
             }
         }
+    }
+
+    /// Whether any announced write is still under way.
+    #[cfg(test)]
+    pub(super) fn writing(&self) -> bool {
+        !self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub(super) fn is_pending(&self, key: &str) -> bool {
@@ -527,7 +554,7 @@ impl Store {
     async fn remove_file(&self, key: &str) -> bool {
         let path = self.path(key);
         let _order = self.publish.of(&path).lock().await;
-        self.lock().drop_file(&path);
+        self.lock().purged(&path);
         tokio::fs::remove_file(&path).await.is_ok()
     }
 
@@ -909,15 +936,16 @@ mod tests {
     }
 
     #[test]
-    fn a_late_hit_keeps_the_size_its_writer_recorded() {
+    fn a_hit_moves_a_file_back_but_adds_none() {
         let mut i = Index::default();
         i.put("/a".into(), 4247, 1.0);
-        // a read of the file as it was before that write
-        i.touch("/a".into(), 151, 2.0);
-        assert_eq!(i.total, 4247);
-        // one the index does not know is added
-        i.touch("/b".into(), 10, 3.0);
-        assert_eq!(i.total, 4257);
+        i.put("/b".into(), 10, 2.0);
+        i.touch(Path::new("/a"), 3.0);
+        assert_eq!((i.total, i.files.len()), (4257, 2));
+        assert_eq!(i.evictions(u64::MAX, 1, 3.0), paths(&["/b"]));
+        // evicted, its delete under way: a read does not bring it back
+        i.touch(Path::new("/b"), 4.0);
+        assert_eq!((i.total, i.files.len()), (4247, 1));
     }
 
     #[test]
@@ -1152,5 +1180,148 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(root);
         assert_eq!(indexed, actual);
+    }
+
+    fn recheck_eviction(case: &str) {
+        let root = dir(case);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let observed = rt.block_on(async {
+            let s = Store::new(root.clone(), vec![1], 320, 2 * KEY_BYTES);
+            s.start();
+            while !s.lock().loaded {
+                tokio::task::yield_now().await;
+            }
+            s.write(&cached("a", "x")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            s.write(&cached("b", "y")).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(4)).await;
+            let mut hit = Box::pin(s.read("b"));
+            if case == "early" || case == "late" {
+                advance_one_io(hit.as_mut()).await;
+            }
+
+            // A and B must both go. Stop after the first unlink.
+            let c = cached("c", &"z".repeat(100));
+            let mut writer = Box::pin(s.write(&c));
+            for _ in 0..7 {
+                advance_one_io(writer.as_mut()).await;
+                if !s.path("a").exists() {
+                    break;
+                }
+            }
+            assert!(!s.path("a").exists() && s.path("b").exists());
+            assert!(!s.lock().files.contains_key(s.path("b").as_path()));
+            match case {
+                "early" | "gap" => {
+                    let _ = hit.await;
+                    writer.await.unwrap();
+                }
+                "late" => {
+                    writer.await.unwrap();
+                    let _ = hit.await;
+                }
+                "rewrite" => {
+                    s.write(&cached("b", "new")).await.unwrap();
+                    writer.await.unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let files = scan(&root);
+            let size = files.iter().map(|v| v.1).sum::<u64>();
+            let keys = s.lock().files.len();
+            let total = s.total();
+            let b = s.path("b").exists();
+            println!(
+                "{} case={case} keys={keys} tracked={total} files={} disk={size} b={b}",
+                module_path!(),
+                files.len()
+            );
+            (keys, total, files.len(), size, b)
+        });
+        let _ = std::fs::remove_dir_all(root);
+        let size = if case == "rewrite" {
+            encode(&cached("b", "new")).len()
+        } else {
+            encode(&cached("c", &"z".repeat(100))).len()
+        } as u64;
+        assert_eq!(observed, (1, size, 1, size, case == "rewrite"));
+    }
+
+    #[test]
+    fn recheck_early_hit() {
+        recheck_eviction("early");
+    }
+
+    #[test]
+    fn recheck_hit_in_gap() {
+        recheck_eviction("gap");
+    }
+
+    #[test]
+    fn recheck_hit_after_unlink() {
+        recheck_eviction("late");
+    }
+
+    #[test]
+    fn recheck_actual_rewrite() {
+        recheck_eviction("rewrite");
+    }
+
+    #[test]
+    fn recheck_purge_before_first_batch() {
+        let root = dir("first-batch");
+        let s = Store::new(root.clone(), vec![1], 320, 2 * KEY_BYTES);
+        let p = s.path("a");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, encode(&cached("a", "x"))).unwrap();
+        let snapshot = scan(&root);
+        assert_eq!(snapshot.len(), 1);
+        assert!(block_on(s.remove("a")));
+        s.lock().found(snapshot.into_iter());
+        let size = s.total();
+        let keys = s.lock().files.len();
+        let files = scan(&root).len();
+        println!(
+            "{} case=purge keys={keys} tracked={size} files={files}",
+            module_path!()
+        );
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!((keys, size, files), (0, 0, 0));
+    }
+
+    #[test]
+    fn recheck_missing_indexed_entry_rewritten() {
+        let root = dir("miss-indexed");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let result = rt.block_on(async {
+            let s = Store::new(root.clone(), vec![1], 320, 2 * KEY_BYTES);
+            s.start();
+            while !s.lock().loaded {
+                tokio::task::yield_now().await;
+            }
+            s.write(&cached("a", "x")).await.unwrap();
+            std::fs::remove_file(s.path("a")).unwrap();
+            let mut miss = Box::pin(s.read("a"));
+            advance_one_io(miss.as_mut()).await;
+            s.write(&cached("a", "new")).await.unwrap();
+            assert!(miss.await.is_none());
+            let size = std::fs::metadata(s.path("a")).unwrap().len();
+            println!(
+                "{} case=indexed-miss tracked={} disk={size}",
+                module_path!(),
+                s.total()
+            );
+            (s.total(), size)
+        });
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(result.0, result.1);
     }
 }
