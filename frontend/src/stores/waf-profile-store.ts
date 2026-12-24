@@ -31,6 +31,8 @@ function targets(list: Node[], detail: (v: NonNullable<Node["value"]>) => string
 }
 
 const read = latestOnly()
+// Only the latest in-flight list needs the edits completed since it started.
+let pending: Map<string, WafProfile | null> | null = null
 
 export const useWafProfileStore = create<WafProfileState>((set) => ({
   profiles: [],
@@ -40,6 +42,8 @@ export const useWafProfileStore = create<WafProfileState>((set) => ({
 
   fetchAll: async () => {
     const current = read()
+    const edits = new Map<string, WafProfile | null>()
+    pending = edits
     set({ loading: true })
     try {
       const [profiles, routes, services] = await Promise.all([
@@ -48,8 +52,13 @@ export const useWafProfileStore = create<WafProfileState>((set) => ({
         api.listResource("services"),
       ])
       if (current()) {
+        const byId = new Map((profiles.list || []).map((p) => [p.id, p]))
+        for (const [id, edit] of edits) {
+          if (edit === null) byId.delete(id)
+          else byId.set(id, edit)
+        }
         set({
-          profiles: profiles.list || [],
+          profiles: [...byId.values()],
           routes: targets((routes.list || []) as Node[], (v) => v.uri || (v.uris || []).join(" ")),
           services: targets((services.list || []) as Node[], (v) => (v.hosts || []).join(" ")),
         })
@@ -58,12 +67,14 @@ export const useWafProfileStore = create<WafProfileState>((set) => ({
       // a later read, or another environment, has the say now
       if (current() && !isEnvironmentChange(err)) throw err
     } finally {
+      if (pending === edits) pending = null
       if (current()) set({ loading: false })
     }
   },
 
   saveProfile: async (profile) => {
     const saved = await api.saveWafProfile(profile)
+    pending?.set(saved.id, saved)
     set((s) => ({
       profiles: s.profiles.some((p) => p.id === saved.id)
         ? s.profiles.map((p) => (p.id === saved.id ? saved : p))
@@ -74,15 +85,20 @@ export const useWafProfileStore = create<WafProfileState>((set) => ({
 
   createProfile: async (profile) => {
     const created = await api.createWafProfile(profile)
+    pending?.set(created.id, created)
     set((s) => ({ profiles: [...s.profiles.filter((p) => p.id !== created.id), created] }))
     return created
   },
 
   deleteProfile: async (id) => {
     await api.deleteWafProfile(id)
+    pending?.set(id, null)
     set((s) => ({ profiles: s.profiles.filter((p) => p.id !== id) }))
   },
 }))
 
 // The profiles belong to the environment left
-onEnvironmentChange(() => useWafProfileStore.setState({ profiles: [], routes: [], services: [], loading: false }))
+onEnvironmentChange(() => {
+  pending = null
+  useWafProfileStore.setState({ profiles: [], routes: [], services: [], loading: false })
+})

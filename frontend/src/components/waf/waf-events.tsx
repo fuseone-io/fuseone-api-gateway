@@ -21,7 +21,7 @@ import { RANGES } from "@/lib/logs"
 import { topRules, type WafEventFilters } from "@/lib/waf-events"
 import type { LogRange, LogRecord } from "@/types/logs"
 
-const ANY = "__any"
+const ANY = "*" // Outside the profile ID alphabet.
 
 function time(iso: string, locale: string): string {
   return new Date(iso).toLocaleString(locale, {
@@ -234,8 +234,8 @@ export function WafEvents() {
                 </TableCell>
               </TableRow>
             ) : (
-              records.map((r) => (
-                <TableRow key={r.id} className="cursor-pointer" onClick={() => setOpen(r)}>
+              records.map((r, index) => (
+                <TableRow key={`${r.id}:${index}`} className="cursor-pointer" onClick={() => setOpen(r)}>
                   <TableCell className="whitespace-nowrap text-xs tabular-nums">{time(r.time, locale)}</TableCell>
                   <TableCell>
                     <Verdict verdict={r.waf?.verdict} t={t} />

@@ -152,18 +152,14 @@ export default function WafPage() {
   }
 
   // labels by id: a profile row names many, the catalog may hold thousands
-  const labels = useMemo(() => {
-    const m = new Map<string, string>()
-    for (const x of [...routes, ...services]) m.set(x.id, x.label)
-    return m
-  }, [routes, services])
-  const label = (_list: WafTarget[], id: string) => labels.get(id) ?? id
+  const routeLabels = useMemo(() => new Map(routes.map((r) => [r.id, r.label])), [routes])
+  const serviceLabels = useMemo(() => new Map(services.map((s) => [s.id, s.label])), [services])
 
   const row = (p: WafProfile) => {
     const left = p.exclude ?? []
     const named = [
-      ...(p.routes ?? []).map((id) => label(routes, id)),
-      ...(p.services ?? []).map((id) => label(services, id)),
+      ...(p.routes ?? []).map((id) => routeLabels.get(id) ?? id),
+      ...(p.services ?? []).map((id) => serviceLabels.get(id) ?? id),
     ]
     return (
       <TableRow key={p.id}>
