@@ -5,6 +5,7 @@ package repository
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -141,8 +142,24 @@ func TestAppliedRecordsWhatADataPlaneServes(t *testing.T) {
 	}
 	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.5:4431", Applied{Serving: 10})
 	again, _ := repo.BySerial(ctx, "01")
-	if *again.AppliedRevision != 10 || again.RefusedRevision != 0 || again.ApplyError != "" {
+	if *again.AppliedRevision != 10 || again.RefusedRevision != 0 || again.ApplyError != "" ||
+		again.ApplyErrors == nil || len(again.ApplyErrors) != 0 {
 		t.Fatalf("after serving: %+v", again)
+	}
+	// served with errors, then without
+	broken := []string{"route r1: script: timeout_ms must be at least 1", "consumer ann: bad key"}
+	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.5:4431", Applied{Serving: 11, Errors: broken})
+	if v, _ := repo.BySerial(ctx, "01"); !slices.Equal(v.ApplyErrors, broken) || *v.AppliedRevision != 11 {
+		t.Fatalf("with errors: %+v", v)
+	}
+	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.5:4431", Applied{Serving: 12})
+	if v, _ := repo.BySerial(ctx, "01"); len(v.ApplyErrors) != 0 {
+		t.Fatalf("errors kept: %+v", v)
+	}
+	_, _ = repo.Applied(ctx, dp.ID, "10.0.0.5:4431", Applied{Serving: 13, Errors: broken})
+	_ = repo.Opened(ctx, dp.ID, Contact{Stream: "s9", Revision: 13, Addr: "10.0.0.6:1"})
+	if v, _ := repo.BySerial(ctx, "01"); len(v.ApplyErrors) != 0 {
+		t.Fatalf("a new stream keeps the errors: %+v", v)
 	}
 }
 

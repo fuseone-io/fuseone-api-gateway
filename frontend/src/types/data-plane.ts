@@ -28,6 +28,10 @@ export interface DataPlane {
    * it goes on serving the previous one. */
   refused_revision: number
   apply_error: string
+  /** What of the revision it serves it could not build, one line each
+   * ("route r1: script: ..."): those resources answer 503 or are left out,
+   * the rest is served. Absent from control planes that predate it. */
+  apply_errors?: string[]
 }
 
 export interface DataPlaneList {

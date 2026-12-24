@@ -46,7 +46,7 @@ console ──► gateway-api ──► APISIX Admin API (environments on apisix
   deleted while used, certificate keys sealed and never read back. Plugins only fuseone-gw
   has (`script`, `client-cert`, `hmac-signature`, `client-ip-allowlist`,
   `geoip-restriction`, `oidc-jwt`...) are saved there. Plugin settings are checked by the
-  data planes, which refuse a revision they cannot build and say why (see *Changes*).
+  data planes as they build each revision, and reported (see *Changes*).
   Since `apisix` environments are recorded too, moving one to `fuseone-gw` keeps its
   configuration; `control-plane import` then refuses to overwrite it without `--force`.
 
@@ -61,10 +61,14 @@ console ──► gateway-api ──► APISIX Admin API (environments on apisix
 - **Changes.** Each environment has a revision that grows with every change; a change
   reaches the data planes in milliseconds (Postgres `NOTIFY`), with a periodic resync behind it.
   A slow data plane gets only the latest revision. After each snapshot it tells the control
-  plane what it serves (`Report`): the revision applied, or one it refused and why, while it
-  goes on serving the previous one. The console shows the revision applied, not the one
-  sent (Monitoring > Gateway, Data Planes); `fuseone_gw_control_plane_revision` says the
-  same in the metrics.
+  plane what it serves (`Report`). A revision it cannot read at all is refused, and why,
+  while it goes on serving the previous one. A revision it reads is served even when some
+  of it cannot be built (an invalid plugin setting, a missing GeoIP database): those
+  resources answer 503 or are left out, the others are served, and the report names each
+  of them with why (the first 50), so one bad route does not hold back the others. The
+  console shows the revision applied, not the one sent, and what of it is not built
+  (Monitoring > Gateway, Data Planes); `fuseone_gw_control_plane_revision` says the
+  revision in the metrics.
 - **Outages.** Data planes keep serving their last revision while the control plane is
   away, and reconnect by themselves. With `--control-plane-cache`, a data plane restarted
   during an outage serves the cached revision (after `--control-plane-startup-timeout-secs`).

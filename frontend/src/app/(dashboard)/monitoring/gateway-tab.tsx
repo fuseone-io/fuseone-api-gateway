@@ -197,6 +197,7 @@ function DataPlanesPanel({
   const online = rows.filter(({ s }) => s.state === "online").length
   const inSync = rows.filter(({ s }) => s.state === "online" && s.inSync).length
   const refusing = rows.filter(({ s }) => s.refused).length
+  const withErrors = rows.filter(({ s }) => s.errors.length > 0).length
 
   return (
     <div className="rounded-lg border bg-card p-6">
@@ -214,6 +215,12 @@ function DataPlanesPanel({
             <Badge className="bg-destructive/15 text-destructive hover:bg-destructive/15">
               <TriangleAlert className="h-3 w-3 mr-1" />
               {t("refusing", { n: refusing })}
+            </Badge>
+          )}
+          {withErrors > 0 && (
+            <Badge className="bg-amber-500/15 text-amber-700 dark:text-amber-400 hover:bg-amber-500/15">
+              <TriangleAlert className="h-3 w-3 mr-1" />
+              {t("withErrors", { n: withErrors })}
             </Badge>
           )}
         </div>

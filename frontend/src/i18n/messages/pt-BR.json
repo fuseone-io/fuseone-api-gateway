@@ -823,6 +823,7 @@
       "desiredRevision": "Revisão do ambiente {n}",
       "summary": "{online} de {total} conectados · {inSync} sincronizados",
       "refusing": "{n} recusando uma revisão",
+      "withErrors": "{n} servindo com erros",
       "metrics": "Métricas",
       "metricsUnavailable": "Métricas indisponíveis",
       "metricsHint": "Configure a URL de métricas do ambiente (uma por réplica do gateway, separadas por vírgula) em Configurações para ver os números de tráfego.",
@@ -2703,6 +2704,7 @@
     "sentOnly": "{n} enviada, sem confirmação",
     "notReportedHint": "Este data plane não informa o que serve (versão anterior): só a revisão enviada é conhecida.",
     "refused": "recusou {n}: {why}",
+    "servedWithErrors": "{n, plural, one {# recurso não montado} other {# recursos não montados}}: {first}",
     "traffic": {
       "serving": "Servindo",
       "none": "Sem configuração",

@@ -142,17 +142,20 @@ impl Compose {
     }
 }
 
-pub(crate) fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
+/// Serves `snapshot`; returns what of it could not be built.
+pub(crate) fn publish(store: &Store, snapshot: &Snapshot, revision: u64) -> Vec<String> {
     let compiled = compile(snapshot, revision);
     for w in &compiled.warnings {
         warn!("config revision {revision}: {w}");
     }
+    let warnings = compiled.warnings.clone();
     info!(
         "serving config revision {revision} ({} routes)",
         compiled.routes.len()
     );
     store.store(Arc::new(compiled));
     metrics().config_revision.set(revision as i64);
+    warnings
 }
 
 /// Loads the first snapshot, then follows the source in a background thread.

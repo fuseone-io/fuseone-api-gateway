@@ -361,6 +361,102 @@ func TestGatewayConfigWriteChecksUnderTheLock(t *testing.T) {
 	}
 }
 
+func TestGatewayConfigWritePreparesFromWhatIsStoredUnderTheLock(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "prep")
+	if _, err := repo.Put(ctx, env, "routes", "r1", raw(`{"id":"r1","n":0}`)); err != nil {
+		t.Fatal(err)
+	}
+	// twenty increments read, changed and written at once: none is lost
+	add := func() error {
+		_, err := repo.Write(ctx, env, Write{Kind: "routes", ID: "r1",
+			Prepare: func(r Reader) (json.RawMessage, error) {
+				v, found, err := r.Get("routes", "r1")
+				if err != nil || !found {
+					return nil, fmt.Errorf("get: %v %v", found, err)
+				}
+				var m map[string]any
+				_ = json.Unmarshal(v, &m)
+				m["n"] = m["n"].(float64) + 1
+				return json.Marshal(m)
+			}})
+		return err
+	}
+	errs := make(chan error, 20)
+	for range 20 {
+		go func() { errs <- add() }()
+	}
+	for range 20 {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	v, _, _ := repo.Get(ctx, env, "routes", "r1")
+	if !strings.Contains(string(v), `"n": 20`) {
+		t.Fatalf("lost increments: %s", v)
+	}
+	// a Prepare error writes nothing
+	errNo := errors.New("no")
+	if _, err := repo.Write(ctx, env, Write{Kind: "routes", ID: "r2",
+		Prepare: func(Reader) (json.RawMessage, error) { return nil, errNo }}); !errors.Is(err, errNo) {
+		t.Fatalf("prepare error: %v", err)
+	}
+	if _, found, _ := repo.Get(ctx, env, "routes", "r2"); found {
+		t.Fatal("written despite the error")
+	}
+}
+
+func TestGatewayConfigReaderFindsReferrersAndEntriesCarryTheirIDs(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "refs")
+	other := newEnv(t, pool, "refs2")
+	for id, v := range map[string]string{
+		"b": `{"id":"b","upstream_id":"u1"}`,
+		"a": `{"id":"a","upstream_id":"u1"}`,
+		"n": `{"id":"n","upstream_id":7}`,
+	} {
+		if _, err := repo.Put(ctx, env, "routes", id, raw(v)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := repo.Put(ctx, other, "routes", "x", raw(`{"id":"x","upstream_id":"u9"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Put(ctx, env, "consumers", "ann", raw(`{"username":"ann"}`)); err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	_, err := repo.Write(ctx, env, Write{Kind: "upstreams", ID: "u1", Delete: true,
+		Prepare: func(r Reader) (json.RawMessage, error) {
+			for _, id := range []string{"u1", "7", "u9", "u2"} {
+				ref, err := r.Referrer("routes", "upstream_id", id)
+				if err != nil {
+					return nil, err
+				}
+				found[id] = ref
+			}
+			return nil, errors.New("keep")
+		}})
+	if err == nil || err.Error() != "keep" {
+		t.Fatal(err)
+	}
+	// the first by id, numbers as text, and only this environment's
+	want := map[string]string{"u1": "a", "7": "n", "u9": "", "u2": ""}
+	for id, ref := range want {
+		if found[id] != ref {
+			t.Errorf("referrer of %s: %q, want %q", id, found[id], ref)
+		}
+	}
+	entries, err := repo.Entries(ctx, env, "consumers")
+	if err != nil || len(entries) != 1 || entries[0].ID != "ann" {
+		t.Fatalf("entries: %+v %v", entries, err)
+	}
+}
+
 // What a periodic check of an environment of 500 routes and 50 upstreams
 // costs when nothing changed (`known`) and when it reads everything (`full`).
 //

@@ -57,7 +57,7 @@ var FuseoneGatewayPlugins = []string{
 // AdminStore is an environment's configuration in Postgres
 // (repository.GatewayConfigRepository).
 type AdminStore interface {
-	List(ctx context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error)
+	Entries(ctx context.Context, env uuid.UUID, kind string) ([]repository.Entry, error)
 	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
 	Write(ctx context.Context, env uuid.UUID, w repository.Write) (int64, error)
 }
@@ -245,34 +245,19 @@ func node(t target, id string, v json.RawMessage) map[string]any {
 }
 
 func (a *storeAdmin) list(ctx context.Context, t target) (int, any, error) {
-	values, err := a.store.List(ctx, a.env, t.kind)
+	entries, err := a.store.Entries(ctx, a.env, t.kind)
 	if err != nil {
 		return 0, nil, err
 	}
 	out := []any{}
-	for _, v := range values {
-		id := idOf(v)
-		short, ok := strings.CutPrefix(id, t.prefix)
-		if !ok || id == "" {
+	for _, e := range entries {
+		short, ok := strings.CutPrefix(e.ID, t.prefix)
+		if !ok || short == "" {
 			continue
 		}
-		out = append(out, node(t, short, v))
+		out = append(out, node(t, short, e.Value))
 	}
 	return http.StatusOK, map[string]any{"list": out, "total": len(out)}, nil
-}
-
-func idOf(v json.RawMessage) string {
-	var m struct {
-		ID any `json:"id"`
-	}
-	_ = json.Unmarshal(v, &m)
-	switch id := m.ID.(type) {
-	case string:
-		return id
-	case float64:
-		return fmt.Sprintf("%.0f", id)
-	}
-	return ""
 }
 
 // newID is an id as APISIX gives new resources: 18 digits.
@@ -332,41 +317,57 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 		}
 	}
 	stored := t.prefix + id
-	previous, found, err := a.store.Get(ctx, a.env, t.kind, stored)
-	if err != nil {
-		return 0, nil, err
-	}
-	if patch && !found {
-		return 0, nil, refuse(http.StatusNotFound, "Key not found")
-	}
-	var prev map[string]any
-	_ = json.Unmarshal(previous, &prev)
-	value := sent
-	if patch {
-		value, _ = merge(prev, sent).(map[string]any)
-	}
-	now := a.now().Unix()
-	value["id"] = stored
-	if t.kind != "secrets" {
-		value["id"] = id
-	}
-	value["update_time"] = now
-	if c, ok := prev["create_time"]; ok && found {
-		value["create_time"] = c
-	} else {
-		value["create_time"] = now
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return 0, nil, err
-	}
-	if t.kind == "ssls" {
-		if raw, err = a.sealKeys(raw, body, previous); err != nil {
-			return 0, nil, err
+	var (
+		raw   json.RawMessage
+		found bool
+	)
+	// read, merged and checked under the revision lock, so a write made
+	// meanwhile is not lost; Create refuses an id in use rather than
+	// replacing what is there
+	prepare := func(r repository.Reader) (json.RawMessage, error) {
+		previous, present, err := r.Get(t.kind, stored)
+		if err != nil {
+			return nil, err
 		}
+		found = present
+		if patch && !found {
+			return nil, refuse(http.StatusNotFound, "Key not found")
+		}
+		var prev map[string]any
+		_ = json.Unmarshal(previous, &prev)
+		value := sent
+		if patch {
+			value, _ = merge(prev, sent).(map[string]any)
+			if t.kind == "consumers" && value["username"] != id {
+				return nil, refuse(http.StatusBadRequest, "wrong username: %v is not %s", value["username"], id)
+			}
+		}
+		now := a.now().Unix()
+		value["id"] = stored
+		if t.kind != "secrets" {
+			value["id"] = id
+		}
+		value["update_time"] = now
+		if c, ok := prev["create_time"]; ok && found {
+			value["create_time"] = c
+		} else {
+			value["create_time"] = now
+		}
+		if err := references(t.kind, value, r); err != nil {
+			return nil, err
+		}
+		raw, err = json.Marshal(value)
+		if err != nil {
+			return nil, err
+		}
+		if t.kind == "ssls" {
+			if raw, err = a.sealKeys(raw, body, previous); err != nil {
+				return nil, err
+			}
+		}
+		return raw, nil
 	}
-	w := repository.Write{Kind: t.kind, ID: stored, Value: raw, Create: create && !found,
-		Check: func(list repository.Lister) error { return references(t.kind, value, list) }}
+	w := repository.Write{Kind: t.kind, ID: stored, Create: create, Prepare: prepare}
 	if _, err := a.store.Write(ctx, a.env, w); err != nil {
 		if errors.Is(err, repository.ErrExists) {
 			return 0, nil, refuse(http.StatusBadRequest, "%s %s exists", t.kind, id)
@@ -410,17 +411,17 @@ func singular(kind string) string {
 }
 
 // references refuses a resource naming another that does not exist.
-func references(kind string, value map[string]any, list repository.Lister) error {
+func references(kind string, value map[string]any, store repository.Reader) error {
 	for _, r := range refs[kind] {
 		want := value[r[0]]
 		if want == nil || fmt.Sprint(want) == "" {
 			continue
 		}
-		others, err := list(r[1])
+		_, found, err := store.Get(r[1], fmt.Sprint(want))
 		if err != nil {
 			return err
 		}
-		if !slices.ContainsFunc(others, func(v json.RawMessage) bool { return idOf(v) == fmt.Sprint(want) }) {
+		if !found {
 			return refuse(http.StatusBadRequest, "failed to fetch %s info by %s id [%v], response code: 404",
 				singular(r[1]), singular(r[1]), want)
 		}
@@ -430,36 +431,32 @@ func references(kind string, value map[string]any, list repository.Lister) error
 
 func (a *storeAdmin) delete(ctx context.Context, t target) (int, any, error) {
 	stored := t.prefix + t.id
-	_, found, err := a.store.Get(ctx, a.env, t.kind, stored)
-	if err != nil {
-		return 0, nil, err
-	}
-	if !found {
-		return 0, nil, refuse(http.StatusNotFound, "Key not found")
-	}
-	check := func(list repository.Lister) error {
+	prepare := func(r repository.Reader) (json.RawMessage, error) {
+		if _, found, err := r.Get(t.kind, stored); err != nil || !found {
+			if err == nil {
+				err = refuse(http.StatusNotFound, "Key not found")
+			}
+			return nil, err
+		}
 		for _, kind := range repository.ConfigKinds {
-			for _, r := range refs[kind] {
-				if r[1] != t.kind {
+			for _, ref := range refs[kind] {
+				if ref[1] != t.kind {
 					continue
 				}
-				users, err := list(kind)
+				user, err := r.Referrer(kind, ref[0], t.id)
 				if err != nil {
-					return err
+					return nil, err
 				}
-				for _, u := range users {
-					var m map[string]any
-					_ = json.Unmarshal(u, &m)
-					if m[r[0]] != nil && fmt.Sprint(m[r[0]]) == t.id {
-						return refuse(http.StatusBadRequest, "can not delete this %s, %s [%s] is still using it now",
-							singular(t.kind), singular(kind), idOf(u))
-					}
+				if user != "" {
+					return nil, refuse(http.StatusBadRequest, "can not delete this %s, %s [%s] is still using it now",
+						singular(t.kind), singular(kind), user)
 				}
 			}
 		}
-		return nil
+		return nil, nil
 	}
-	if _, err := a.store.Write(ctx, a.env, repository.Write{Kind: t.kind, ID: stored, Delete: true, Check: check}); err != nil {
+	w := repository.Write{Kind: t.kind, ID: stored, Delete: true, Prepare: prepare}
+	if _, err := a.store.Write(ctx, a.env, w); err != nil {
 		return 0, nil, err
 	}
 	return http.StatusOK, map[string]string{"deleted": "1", "key": "/apisix/" + t.collection + "/" + t.id}, nil

@@ -37,12 +37,17 @@ type DataPlane struct {
 	// The last revision it refused (0: none since it last served one), and why.
 	RefusedRevision int64  `json:"refused_revision"`
 	ApplyError      string `json:"apply_error"`
+	// What of the revision it serves it could not build, one line each:
+	// those resources answer 503 or are left out, the rest is served.
+	ApplyErrors []string `json:"apply_errors"`
 }
 
 // Applied is what a data plane reports it serves.
 type Applied struct {
 	Serving, Refused int64
 	Error            string
+	// What of the revision served could not be built.
+	Errors []string
 }
 
 // Contact is what a data plane told on its last contact.
@@ -67,14 +72,14 @@ func NewDataPlaneRepository(pool *pgxpool.Pool) *DataPlaneRepository {
 
 const dataPlaneColumns = `d.id, d.environment_id, e.slug, d.name, d.cert_serial, d.cert_expires_at,
 	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports,
-	d.applied_revision, d.applied_at, d.refused_revision, d.apply_error`
+	d.applied_revision, d.applied_at, d.refused_revision, d.apply_error, d.apply_errors`
 
 func scanDataPlane(row pgx.Row) (*DataPlane, error) {
 	var d DataPlane
 	err := row.Scan(&d.ID, &d.EnvironmentID, &d.EnvironmentSlug, &d.Name, &d.CertSerial,
 		&d.CertExpiresAt, &d.CreatedAt, &d.RevokedAt, &d.LastSeenAt, &d.LastRevision,
 		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts,
-		&d.AppliedRevision, &d.AppliedAt, &d.RefusedRevision, &d.ApplyError)
+		&d.AppliedRevision, &d.AppliedAt, &d.RefusedRevision, &d.ApplyError, &d.ApplyErrors)
 	if err != nil {
 		return nil, err
 	}
@@ -147,7 +152,7 @@ func (r *DataPlaneRepository) Seen(ctx context.Context, id uuid.UUID, c Contact)
 func (r *DataPlaneRepository) Opened(ctx context.Context, id uuid.UUID, c Contact) error {
 	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET last_seen_at = NOW(), last_revision = $2,
 		last_addr = $3, version = $4, hostname = $5, stream_ports = $6, stream_addr = $3, stream_id = $7,
-		applied_revision = NULL, applied_at = NULL, refused_revision = 0, apply_error = ''
+		applied_revision = NULL, applied_at = NULL, refused_revision = 0, apply_error = '', apply_errors = '{}'
 		WHERE id = $1`,
 		id, c.Revision, c.Addr, c.Version, c.Hostname, c.StreamPorts, c.Stream)
 	return err
@@ -157,8 +162,8 @@ func (r *DataPlaneRepository) Opened(ctx context.Context, id uuid.UUID, c Contac
 // from the connection of its current stream (addr); returns whether it did.
 func (r *DataPlaneRepository) Applied(ctx context.Context, id uuid.UUID, addr string, a Applied) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `UPDATE data_planes SET applied_revision = $3, applied_at = NOW(),
-		refused_revision = $4, apply_error = $5 WHERE id = $1 AND stream_addr = $2`,
-		id, addr, a.Serving, a.Refused, a.Error)
+		refused_revision = $4, apply_error = $5, apply_errors = $6 WHERE id = $1 AND stream_addr = $2`,
+		id, addr, a.Serving, a.Refused, a.Error, nonNil(a.Errors))
 	if err != nil {
 		return false, err
 	}
@@ -183,4 +188,11 @@ func (r *DataPlaneRepository) List(ctx context.Context, env uuid.UUID) ([]DataPl
 		out = append(out, *d)
 	}
 	return out, rows.Err()
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }

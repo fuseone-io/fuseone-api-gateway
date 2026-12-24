@@ -177,6 +177,10 @@ struct Follower {
     serving: u64,
     /// The last revision refused since one was served, and why.
     refused: Option<(u64, String)>,
+    /// What of the revision served could not be built.
+    errors: Vec<String>,
+    /// The certificates of the revision received left out for want of a key.
+    skipped: Vec<String>,
 }
 
 /// What a data plane tells the control plane it serves.
@@ -184,6 +188,24 @@ struct Follower {
 struct Report {
     serving: u64,
     refused: Option<(u64, String)>,
+    errors: Vec<String>,
+}
+
+/// The errors a report carries, and the length of each: enough to say which
+/// resources and why, never a message the size of a configuration.
+const REPORT_ERRORS: usize = 50;
+const REPORT_ERROR_LEN: usize = 512;
+
+/// `s` cut to at most `max` bytes, on a character boundary.
+fn clip(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let mut end = max - '…'.len_utf8();
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
 
 impl Follower {
@@ -191,6 +213,7 @@ impl Follower {
         Report {
             serving: self.serving,
             refused: self.refused.clone(),
+            errors: self.errors.clone(),
         }
     }
 
@@ -236,6 +259,10 @@ impl Follower {
             }
         }
         info!("control plane revision {revision} of environment {environment}");
+        self.skipped = skipped
+            .iter()
+            .map(|id| format!("ssl {id}: no usable key (is GATEWAY_CONFIG_KEY set on the backend and the control plane?)"))
+            .collect();
         self.known = revision;
         self.environment = environment.to_string();
         self.received = Some(snapshot);
@@ -255,9 +282,16 @@ impl Follower {
         }
         if self.served.as_ref() != Some(&snapshot) {
             self.revision += 1;
-            publish(&self.store, &snapshot, self.revision);
+            let built = publish(&self.store, &snapshot, self.revision);
             metrics().config_reloads.with_label_values(&["ok"]).inc();
             self.served = Some(snapshot);
+            self.errors = self
+                .skipped
+                .iter()
+                .chain(&built)
+                .take(REPORT_ERRORS)
+                .map(|e| clip(e, REPORT_ERROR_LEN))
+                .collect();
         }
         Ok(())
     }
@@ -442,6 +476,7 @@ async fn report_loop(
             serving: now.serving,
             refused,
             error,
+            errors: now.errors.clone(),
         };
         match tokio::time::timeout(REPORT_TIMEOUT, client.report(req)).await {
             Ok(Ok(_)) => {
@@ -563,6 +598,8 @@ pub(crate) fn start(
         revision: 0,
         serving: 0,
         refused: None,
+        errors: Vec::new(),
+        skipped: Vec::new(),
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1064,6 +1101,50 @@ mod tests {
         cp.push(&call, routes(9, &["c"]));
         let r = cp.next_report();
         assert_eq!((r.serving, r.refused, r.error.as_str()), (9, 0, ""));
+    }
+
+    #[test]
+    fn reports_what_of_the_revision_it_serves_could_not_be_built() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.errors.len()), (7, 0));
+        // b's plugin cannot be built: the revision is served, b answers 503,
+        // and the report says so
+        let mut broken = routes(8, &["a", "b"]);
+        let mut cfg: serde_json::Value = serde_json::from_slice(&broken.config).unwrap();
+        cfg["routes"][1]["plugins"] =
+            serde_json::json!({"script": {"source": "function request(r) {}", "timeout_ms": 0}});
+        broken.config = serde_json::to_vec(&cfg).unwrap();
+        cp.push(&call, broken);
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused), (8, 0));
+        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        assert!(
+            r.errors[0].starts_with("route b: ") && r.errors[0].contains("timeout_ms"),
+            "{:?}",
+            r.errors
+        );
+        assert_eq!(served(&store), ["a", "b"]);
+        // fixed: nothing more to say
+        cp.push(&call, routes(9, &["a", "b"]));
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.errors.len()), (9, 0));
+    }
+
+    #[test]
+    fn report_errors_are_clipped_on_a_character_boundary() {
+        assert_eq!(clip("short", 10), "short");
+        let long = "é".repeat(400);
+        let c = clip(&long, REPORT_ERROR_LEN);
+        assert!(
+            c.len() <= REPORT_ERROR_LEN && c.ends_with('…'),
+            "{}",
+            c.len()
+        );
+        assert!(c.len() > REPORT_ERROR_LEN - 4);
     }
 
     // A control plane slow to answer a report does not hold the next

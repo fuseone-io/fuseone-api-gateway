@@ -823,6 +823,7 @@
       "desiredRevision": "Environment revision {n}",
       "summary": "{online} of {total} connected · {inSync} in sync",
       "refusing": "{n} refusing a revision",
+      "withErrors": "{n} serving with errors",
       "metrics": "Metrics",
       "metricsUnavailable": "Metrics unavailable",
       "metricsHint": "Set the environment's metrics URL (one per gateway replica, comma separated) in Settings to see traffic figures.",
@@ -2703,6 +2704,7 @@
     "sentOnly": "{n} sent, not confirmed",
     "notReportedHint": "This data plane does not report what it serves (an older version): only the revision sent is known.",
     "refused": "refused {n}: {why}",
+    "servedWithErrors": "{n, plural, one {# resource} other {# resources}} not built: {first}",
     "traffic": {
       "serving": "Serving",
       "none": "No configuration",

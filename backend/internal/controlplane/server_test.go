@@ -8,7 +8,9 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -325,14 +327,24 @@ func TestADataPlaneReportsWhatItServes(t *testing.T) {
 	if _, err := c.Report(ctx, &pb.ApplyReport{Serving: 4, Refused: 5, Error: "route r1: bad uri"}); err != nil {
 		t.Fatal(err)
 	}
+	// served with errors: the first 50 lines are kept, each cut
+	many := []string{"route r2: script: timeout_ms must be at least 1", strings.Repeat("x", 3000)}
+	for i := range 60 {
+		many = append(many, fmt.Sprintf("route r%d: broken", i))
+	}
+	if _, err := c.Report(ctx, &pb.ApplyReport{Serving: 6, Errors: many}); err != nil {
+		t.Fatal(err)
+	}
 	e.dps.mu.Lock()
 	defer e.dps.mu.Unlock()
 	id := e.dps.dps[serial].ID
+	kept := append([]string{many[0], strings.Repeat("x", maxApplyError) + "…"}, many[2:50]...)
 	want := []applied{
-		{id, repository.Applied{Serving: 4}},
-		{id, repository.Applied{Serving: 4, Refused: 5, Error: "route r1: bad uri"}},
+		{id, repository.Applied{Serving: 4, Errors: []string{}}},
+		{id, repository.Applied{Serving: 4, Refused: 5, Error: "route r1: bad uri", Errors: []string{}}},
+		{id, repository.Applied{Serving: 6, Errors: kept}},
 	}
-	if len(e.dps.applied) != 2 || e.dps.applied[0] != want[0] || e.dps.applied[1] != want[1] {
+	if !reflect.DeepEqual(e.dps.applied, want) {
 		t.Fatalf("recorded %+v, want %+v", e.dps.applied, want)
 	}
 }
@@ -410,7 +422,7 @@ func TestReportsCountOnlyFromTheCurrentStream(t *testing.T) {
 	if len(e.dps.opened) != 1 {
 		t.Fatalf("streams opened: %v", e.dps.opened)
 	}
-	if len(e.dps.applied) != 1 || e.dps.applied[0].a != (repository.Applied{Serving: 4}) {
+	if len(e.dps.applied) != 1 || !reflect.DeepEqual(e.dps.applied[0].a, repository.Applied{Serving: 4, Errors: []string{}}) {
 		t.Fatalf("recorded %+v", e.dps.applied)
 	}
 }

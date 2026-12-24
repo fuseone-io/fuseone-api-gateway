@@ -140,16 +140,49 @@ func (r *GatewayConfigRepository) Insert(ctx context.Context, env uuid.UUID, kin
 // Lister lists the resources of a kind, inside a Write's transaction.
 type Lister func(kind string) ([]json.RawMessage, error)
 
-// Write is a change checked against the other resources: Check runs under
-// the environment's revision lock, with the change, so two writes that
-// each check the other is absent cannot both pass. Its error is returned
-// as is, and nothing changes.
+// Reader reads the environment's resources inside a Write's transaction,
+// under its revision lock.
+type Reader interface {
+	Get(kind, id string) (json.RawMessage, bool, error)
+	// Referrer is the id of a resource of kind whose value names id in
+	// field, "" when none does.
+	Referrer(kind, field, id string) (string, error)
+}
+
+// Write is a change checked against the other resources: Prepare and Check
+// run under the environment's revision lock, with the change, so two writes
+// that each check the other is absent cannot both pass, and a change made
+// from what is stored (a merge patch) cannot lose another made meanwhile.
+// Their errors are returned as is, and nothing changes.
 type Write struct {
 	Kind, ID string
 	Value    json.RawMessage
+	// Prepare, when set, makes Value from what is stored.
+	Prepare func(r Reader) (json.RawMessage, error)
 	// Create: ErrExists if the id is in use. Delete: Value is not used.
 	Create, Delete bool
 	Check          func(list Lister) error
+}
+
+type txReader struct {
+	ctx context.Context
+	tx  pgx.Tx
+	env uuid.UUID
+}
+
+func (r txReader) Get(kind, id string) (json.RawMessage, bool, error) {
+	return getIn(r.ctx, r.tx, r.env, kind, id)
+}
+
+func (r txReader) Referrer(kind, field, id string) (string, error) {
+	var ref string
+	err := r.tx.QueryRow(r.ctx, `SELECT resource_id FROM gateway_resources
+		WHERE environment_id = $1 AND kind = $2 AND value->>$3 = $4
+		ORDER BY resource_id LIMIT 1`, r.env, kind, field, id).Scan(&ref)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return ref, err
 }
 
 // Write applies w; the revision moves only if something changed.
@@ -158,6 +191,13 @@ func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Wr
 		return 0, err
 	}
 	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		if w.Prepare != nil {
+			value, err := w.Prepare(txReader{ctx, tx, env})
+			if err != nil {
+				return false, err
+			}
+			w.Value = value
+		}
 		if w.Check != nil {
 			list := func(kind string) ([]json.RawMessage, error) { return listIn(ctx, tx, env, kind) }
 			if err := w.Check(list); err != nil {
@@ -339,13 +379,50 @@ func (r *GatewayConfigRepository) Get(ctx context.Context, env uuid.UUID, kind, 
 	if err := checkKind(kind); err != nil {
 		return nil, false, err
 	}
+	return getIn(ctx, r.pool, env, kind, id)
+}
+
+type rowQuerier interface {
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
+func getIn(ctx context.Context, q rowQuerier, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
 	var value json.RawMessage
-	err := r.pool.QueryRow(ctx, `SELECT value FROM gateway_resources
+	err := q.QueryRow(ctx, `SELECT value FROM gateway_resources
 		WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, kind, id).Scan(&value)
-	if err == pgx.ErrNoRows {
+	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, false, nil
 	}
 	return value, err == nil, err
+}
+
+// Entry is a resource with the id it is kept under.
+type Entry struct {
+	ID    string
+	Value json.RawMessage
+}
+
+// Entries reads the environment's resources of one kind with their ids, by
+// id: a value need not carry its id (an imported consumer has a username).
+func (r *GatewayConfigRepository) Entries(ctx context.Context, env uuid.UUID, kind string) ([]Entry, error) {
+	if err := checkKind(kind); err != nil {
+		return nil, err
+	}
+	rows, err := r.pool.Query(ctx, `SELECT resource_id, value FROM gateway_resources
+		WHERE environment_id = $1 AND kind = $2 ORDER BY resource_id`, env, kind)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Entry{}
+	for rows.Next() {
+		var e Entry
+		if err := rows.Scan(&e.ID, &e.Value); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
 }
 
 // Revision is the environment's configuration revision (0 before any change).

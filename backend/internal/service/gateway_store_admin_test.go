@@ -7,9 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http/httptest"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -23,6 +26,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
+	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
 // memStore is the environment's configuration in memory, as the Postgres
@@ -62,10 +66,41 @@ func (m *memStore) list(env uuid.UUID, kind string) []json.RawMessage {
 	return out
 }
 
-func (m *memStore) List(_ context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error) {
+func (m *memStore) Entries(_ context.Context, env uuid.UUID, kind string) ([]repository.Entry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.list(env, kind), nil
+	b := m.bucket(env, kind)
+	out := []repository.Entry{}
+	for _, id := range slices.Sorted(maps.Keys(b)) {
+		out = append(out, repository.Entry{ID: id, Value: b[id]})
+	}
+	return out, nil
+}
+
+// memReader is a repository.Reader on the store, its lock held.
+type memReader struct {
+	m   *memStore
+	env uuid.UUID
+}
+
+func (r memReader) Get(kind, id string) (json.RawMessage, bool, error) {
+	v, ok := r.m.bucket(r.env, kind)[id]
+	return v, ok, nil
+}
+
+func (r memReader) Referrer(kind, field, id string) (string, error) {
+	b := r.m.bucket(r.env, kind)
+	for _, key := range slices.Sorted(maps.Keys(b)) {
+		var v map[string]any
+		_ = json.Unmarshal(b[key], &v)
+		if s, ok := v[field].(string); ok && s == id {
+			return key, nil
+		}
+		if f, ok := v[field].(float64); ok && fmt.Sprintf("%.0f", f) == id {
+			return key, nil
+		}
+	}
+	return "", nil
 }
 
 func (m *memStore) Get(_ context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
@@ -78,6 +113,13 @@ func (m *memStore) Get(_ context.Context, env uuid.UUID, kind, id string) (json.
 func (m *memStore) Write(_ context.Context, env uuid.UUID, w repository.Write) (int64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if w.Prepare != nil {
+		value, err := w.Prepare(memReader{m, env})
+		if err != nil {
+			return 0, err
+		}
+		w.Value = value
+	}
 	if w.Check != nil {
 		if err := w.Check(func(kind string) ([]json.RawMessage, error) { return m.list(env, kind), nil }); err != nil {
 			return 0, err
@@ -447,3 +489,146 @@ func TestRegistryServesEnvironmentsOnFuseoneGatewayFromTheStore(t *testing.T) {
 		t.Fatal("an APISIX environment is served by the store")
 	}
 }
+
+// interleaved: a store that runs another call right before a write
+type interleaved struct {
+	AdminStore
+	before func()
+}
+
+func (s *interleaved) Write(ctx context.Context, env uuid.UUID, w repository.Write) (int64, error) {
+	if f := s.before; f != nil {
+		s.before = nil
+		f()
+	}
+	return s.AdminStore.Write(ctx, env, w)
+}
+
+// stores: the in-memory store, and Postgres when TEST_DATABASE_URL is set.
+func stores(t *testing.T) map[string]func(t *testing.T) (AdminStore, uuid.UUID) {
+	return map[string]func(t *testing.T) (AdminStore, uuid.UUID){
+		"memory": func(*testing.T) (AdminStore, uuid.UUID) {
+			env := uuid.New()
+			return newMemStore(env), env
+		},
+		"postgres": func(t *testing.T) (AdminStore, uuid.UUID) {
+			pool, _ := testdb.Pool(t)
+			return repository.NewGatewayConfigRepository(pool), testdb.Env(t, pool, "store")
+		},
+	}
+}
+
+func TestStoreAdminKeepsEditsMadeMeanwhileAndNeverReplacesOnCreate(t *testing.T) {
+	for name, open := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			repo, env := open(t)
+			s := &interleaved{AdminStore: repo}
+			c := NewStoreAdminClient(s, env, nil, zap.NewNop())
+			ctx := context.Background()
+			if _, err := c.Update(ctx, "routes", "r1", raw(`{"uri":"/demo","name":"initial","desc":"initial"}`)); err != nil {
+				t.Fatal(err)
+			}
+			// another edit lands between this one's request and its write
+			s.before = func() {
+				if _, err := c.Patch(ctx, "routes", "r1", raw(`{"desc":"edited description"}`)); err != nil {
+					t.Error(err)
+				}
+			}
+			if _, err := c.Patch(ctx, "routes", "r1", raw(`{"name":"edited name"}`)); err != nil {
+				t.Fatal(err)
+			}
+			got := value(t, c, "routes", "r1")
+			if got["name"] != "edited name" || got["desc"] != "edited description" {
+				t.Errorf("an edit was lost: %v", got)
+			}
+
+			// a second create of the same id is refused, the first kept whole
+			if _, err := c.Create(ctx, "routes", raw(`{"id":"r2","uri":"/original","name":"first"}`)); err != nil {
+				t.Fatal(err)
+			}
+			_, err := c.Create(ctx, "routes", raw(`{"id":"r2","uri":"/another"}`))
+			var ge *GatewayError
+			if !errors.As(err, &ge) || ge.Status != 400 || !strings.Contains(ge.Message, "exists") {
+				t.Fatalf("duplicate create: %v", err)
+			}
+			if got := value(t, c, "routes", "r2"); got["uri"] != "/original" || got["name"] != "first" {
+				t.Errorf("original replaced: %v", got)
+			}
+		})
+	}
+}
+
+func TestStoreAdminListsImportedConsumersAndKeepsTheirUsername(t *testing.T) {
+	for name, open := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			repo, env := open(t)
+			c := NewStoreAdminClient(repo, env, nil, zap.NewNop())
+			ctx := context.Background()
+			// as an import keeps it (TestImportCopiesEveryGatewayResourceOfAnEnvironment)
+			if _, err := repo.Write(ctx, env, repository.Write{Kind: "consumers", ID: "ann",
+				Value: raw(`{"username":"ann"}`)}); err != nil {
+				t.Fatal(err)
+			}
+			list, err := c.List(ctx, "consumers")
+			if err != nil || list.Total != 1 || list.List[0].Key != "/apisix/consumers/ann" {
+				t.Fatalf("list %+v %v", list, err)
+			}
+			// a patch cannot rename the consumer away from its key
+			_, err = c.Patch(ctx, "consumers", "ann", raw(`{"username":"bob"}`))
+			var ge *GatewayError
+			if !errors.As(err, &ge) || ge.Status != 400 {
+				t.Fatalf("rename: %v", err)
+			}
+			if _, err := c.Patch(ctx, "consumers", "ann", raw(`{"desc":"d"}`)); err != nil {
+				t.Fatal(err)
+			}
+			if got := value(t, c, "consumers", "ann"); got["username"] != "ann" || got["desc"] != "d" {
+				t.Errorf("patched: %v", got)
+			}
+		})
+	}
+}
+
+func TestStoreAdminReferencesAreLookedUpNotScanned(t *testing.T) {
+	for name, open := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			repo, env := open(t)
+			c := NewStoreAdminClient(repo, env, nil, zap.NewNop())
+			ctx := context.Background()
+			for _, id := range []string{"u1", "u2"} {
+				if _, err := c.Update(ctx, "upstreams", id, raw(`{"type":"roundrobin","nodes":{"127.0.0.1:1":1}}`)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := c.Update(ctx, "routes", "r1", raw(`{"uri":"/a","upstream_id":"u2"}`)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Update(ctx, "routes", "r2", raw(`{"uri":"/b","upstream_id":"u3"}`)); err == nil {
+				t.Fatal("missing upstream accepted")
+			}
+			err := c.Delete(ctx, "upstreams", "u2")
+			var ge *GatewayError
+			if !errors.As(err, &ge) || !strings.Contains(ge.Message, "route [r1] is still using it") {
+				t.Fatalf("delete in use: %v", err)
+			}
+			if err := c.Delete(ctx, "upstreams", "u1"); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Delete(ctx, "upstreams", "u1"); !errors.As(err, &ge) || ge.Status != 404 {
+				t.Fatalf("delete again: %v", err)
+			}
+		})
+	}
+}
+
+func value(t *testing.T, c *APISIXClient, kind, id string) map[string]any {
+	t.Helper()
+	body, err := c.Get(context.Background(), kind, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, _ := obj(t, body)["value"].(map[string]any)
+	return v
+}
+
+func raw(s string) json.RawMessage { return json.RawMessage(s) }
