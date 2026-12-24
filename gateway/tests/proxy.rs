@@ -9,7 +9,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -2127,7 +2127,7 @@ fn ai_routes_call_the_provider_and_count_tokens() {
     // tokens in the metrics
     let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
     assert!(
-        metrics.contains("fuseone_gw_llm_completion_tokens_total{model=\"m\",node=\"ai-proxy-openai-compatible\",route=\"chat\"} 10"),
+        metrics.contains("fuseone_gw_llm_completion_tokens_total{model=\"m\",node=\"ai-proxy-openai-compatible\",provider=\"openai-compatible\",route=\"chat\"} 10"),
         "{metrics}"
     );
 }
@@ -3591,6 +3591,7 @@ fn the_data_plane_sends_what_is_waiting_on_shutdown() {
     let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
     let mut flags = sending_to(&store.url, &[]);
     *flags.last_mut().unwrap() = "3600000".into(); // --log-store-batch-ms
+    flags.extend(["--shutdown-grace-secs".into(), "1".into()]);
     let gw = start_gateway_with(base_config(upstream), &strs(&flags));
     let c = client();
     assert_eq!(
@@ -3600,12 +3601,43 @@ fn the_data_plane_sends_what_is_waiting_on_shutdown() {
     thread::sleep(Duration::from_millis(1500));
     assert!(log_store_records(&store.bucket).is_empty());
     // Pingora's graceful shutdown waits out its grace period before the
-    // process exits; the batch goes when it starts.
+    // process exits; the batch goes then.
     unsafe { libc::kill(gw.child.id() as i32, libc::SIGTERM) };
     eventually("the waiting record sent and uploaded", || {
         log_store_records(&store.bucket).len() == 1
     });
     drop(gw);
+}
+
+// A request still under way at SIGTERM is logged too: the queue is emptied
+// once no request is left, not when the signal comes.
+#[test]
+fn a_request_under_way_at_shutdown_is_logged() {
+    let upstream = start_slow_upstream(Duration::from_millis(1500));
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(&store.url, &["--shutdown-grace-secs", "3"]);
+    let mut gw = start_gateway_with(base_config(upstream), &strs(&flags));
+    let base = gw.base.clone();
+    let inflight = thread::spawn(move || {
+        client()
+            .get(format!("{base}/get?under=way"))
+            .send()
+            .map(|r| r.status().as_u16())
+    });
+    thread::sleep(Duration::from_millis(300));
+    unsafe { libc::kill(gw.child.id() as i32, libc::SIGTERM) };
+    assert_eq!(inflight.join().unwrap().unwrap(), 200);
+    let started = Instant::now();
+    while !matches!(gw.child.try_wait(), Ok(Some(_))) {
+        assert!(started.elapsed() < Duration::from_secs(20), "still running");
+        thread::sleep(Duration::from_millis(100));
+    }
+    eventually("the request under way uploaded", || {
+        log_store_records(&store.bucket)
+            .iter()
+            .any(|r| r.uri.as_deref() == Some("/get?under=way"))
+    });
 }
 
 #[test]
@@ -4037,4 +4069,33 @@ fn wait_for_metric(gw: &Gateway, line: &str) {
         assert!(Instant::now() < deadline, "no {line} in {metrics}");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+// Active checks start with the configuration, not with the first request:
+// the node is probed before any client comes.
+#[test]
+fn active_checks_run_before_the_first_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let probes = std::sync::Arc::new(AtomicUsize::new(0));
+    let seen = probes.clone();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut buf = [0u8; 1024];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if buf[..n].starts_with(b"GET /probe ") {
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok");
+        }
+    });
+    let config = json!({"routes": [{"id": "r", "uri": "/orders", "upstream": {
+        "nodes": {format!("127.0.0.1:{port}"): 1},
+        "checks": {"active": {"http_path": "/probe",
+                              "healthy": {"interval": 1}, "unhealthy": {"interval": 1}}}}}]});
+    let _gw = start_gateway(config);
+    eventually("a probe without traffic", || {
+        probes.load(Ordering::SeqCst) > 0
+    });
 }

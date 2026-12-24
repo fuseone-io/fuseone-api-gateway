@@ -22,7 +22,7 @@
 
 use std::collections::{BinaryHeap, VecDeque};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ::parquet::arrow::async_reader::{ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder};
 use ::parquet::arrow::AsyncArrowWriter;
@@ -112,10 +112,14 @@ pub async fn pass(bucket: &Bucket, cfg: &Config, now_ns: i64) -> Result<Report, 
     let last = (now_ns - ns(cfg.settle)).div_euclid(HOUR_NS) - 1;
     let first = (now_ns - ns(cfg.lookback)).div_euclid(HOUR_NS);
     let mut report = Report::default();
+    // A pass may take long: each hour is leased, merged and cleaned up at
+    // the time it is, not the pass's.
+    let started = Instant::now();
+    let clock = move || now_ns.saturating_add(ns(started.elapsed()));
     for env in &envs {
         for hour in first..=last {
             report.hours += 1;
-            compact_hour(bucket, cfg, env, hour, now_ns, &mut report).await?;
+            compact_hour(bucket, cfg, env, hour, &clock, &mut report).await?;
         }
     }
     Ok(report)
@@ -126,9 +130,10 @@ async fn compact_hour(
     cfg: &Config,
     env: &str,
     hour: i64,
-    now_ns: i64,
+    clock: &(dyn Fn() -> i64 + Sync),
     report: &mut Report,
 ) -> Result<(), String> {
+    let now_ns = clock();
     let store = bucket.store.as_ref();
     let dir = layout::hour(&bucket.prefix, env, hour);
     let (m, files) = manifest::hour(store, &dir).await?;
@@ -142,7 +147,7 @@ async fn compact_hour(
         report.leased_elsewhere += 1;
         return Ok(());
     };
-    let result = compact_leased(bucket, cfg, env, &dir, now_ns, report).await;
+    let result = compact_leased(bucket, cfg, env, &dir, &held, clock, report).await;
     lease::release(store, &held).await;
     result
 }
@@ -160,25 +165,23 @@ fn work(cfg: &Config, m: &Manifest, files: &[ObjectMeta], now_ns: i64) -> bool {
     inputs(cfg, m, files).len() >= 2 || !garbage(cfg, m, files, now_ns).is_empty()
 }
 
-/// Files to delete: replaced long enough ago, or outputs no manifest names
-/// (a compactor that died before writing it).
+/// Files to delete: replaced long enough ago (outputs merged again too),
+/// or outputs no manifest knows (a compactor that died before writing it).
 fn garbage(cfg: &Config, m: &Manifest, files: &[ObjectMeta], now_ns: i64) -> Vec<ObjectMeta> {
     files
         .iter()
         .filter(|f| layout::is_data(&f.location))
         .filter(|f| {
             let name = layout::name(&f.location);
-            if name.starts_with(COMPACTED) {
-                if m.outputs.iter().any(|o| o == name) {
-                    return false;
-                }
+            let v = manifest::version(f);
+            if let Some(r) = m.replaced.iter().find(|r| r.name == name && r.version == v) {
+                return r.at_ns + ns(cfg.delete_after) <= now_ns;
+            }
+            if name.starts_with(COMPACTED) && !m.outputs.iter().any(|o| o == name) {
                 let modified = f.last_modified.timestamp_nanos_opt().unwrap_or(i64::MAX);
                 return modified + ns(cfg.lease_ttl) <= now_ns;
             }
-            let v = manifest::version(f);
-            m.replaced.iter().any(|r| {
-                r.name == name && r.version == v && r.at_ns + ns(cfg.delete_after) <= now_ns
-            })
+            false
         })
         .cloned()
         .collect()
@@ -189,19 +192,26 @@ async fn compact_leased(
     cfg: &Config,
     env: &str,
     dir: &Path,
-    now_ns: i64,
+    held: &lease::Lease,
+    clock: &(dyn Fn() -> i64 + Sync),
     report: &mut Report,
 ) -> Result<(), String> {
     let store = bucket.store.as_ref();
+    let now_ns = clock();
     // Read again: another compactor may have finished before the lease.
-    let (mut m, files) = manifest::hour(store, dir).await?;
+    let (mut m, files, mut base) = manifest::hour_for_update(store, dir).await?;
     let ins: Vec<ObjectMeta> = inputs(cfg, &m, &files).into_iter().cloned().collect();
     if ins.len() >= 2 {
         let (outputs, n) = merge(bucket, cfg, env, dir, &ins).await?;
-        report.compacted += 1;
-        report.inputs += ins.len();
-        report.outputs += outputs.len();
-        report.records += n;
+        let now_ns = clock();
+        if !held.held_at(now_ns) {
+            log::warn!(
+                "log store: compacting {dir} took past its lease; \
+                 its outputs are left to be deleted"
+            );
+            return Ok(());
+        }
+        let n_outputs = outputs.len();
         for f in &ins {
             let name = layout::name(&f.location).to_string();
             m.outputs.retain(|o| *o != name);
@@ -213,10 +223,23 @@ async fn compact_leased(
         }
         m.outputs.extend(outputs);
         m.version = 1;
-        manifest::save(store, dir, &m).await?;
+        match manifest::save(store, dir, &m, &base).await? {
+            manifest::Saved::Published(v) => base = v,
+            manifest::Saved::Superseded => {
+                log::warn!(
+                    "log store: another compactor published {dir} meanwhile; \
+                     these outputs are left to be deleted"
+                );
+                return Ok(());
+            }
+        }
+        report.compacted += 1;
+        report.inputs += ins.len();
+        report.outputs += n_outputs;
+        report.records += n;
     }
     let trash = garbage(cfg, &m, &files, now_ns);
-    if !trash.is_empty() {
+    if !trash.is_empty() && held.held_at(clock()) {
         for f in &trash {
             match store.delete(&f.location).await {
                 Ok(()) | Err(object_store::Error::NotFound { .. }) => report.deleted += 1,
@@ -230,8 +253,10 @@ async fn compact_leased(
         let before = m.replaced.len();
         m.replaced
             .retain(|r| !gone.iter().any(|(n, v)| *n == r.name && *v == r.version));
-        if m.replaced.len() != before {
-            manifest::save(store, dir, &m).await?;
+        // Superseded: the successor's manifest lists them still; it drops
+        // them on its own cleanup, as they are gone.
+        if m.replaced.len() != before && held.held_at(clock()) {
+            manifest::save(store, dir, &m, &base).await?;
         }
     }
     Ok(())
@@ -290,12 +315,20 @@ async fn merge(
         heads.push(r);
     }
     let mut out = Output::new(bucket.store.clone(), cfg, env, dir, inputs.len());
-    let mut last_id = None;
+    // a record is its place, as for the query: of copies of a time and id,
+    // each that differs is written once, whatever input it is in
+    let mut last = None;
+    let mut seen: Vec<u64> = vec![];
     let mut written = 0;
     while let Some(std::cmp::Reverse((_, _, i))) = heap.pop() {
         let Some(r) = heads[i].take() else { continue };
-        if last_id != Some(r.id) {
-            last_id = Some(r.id);
+        if last != Some((r.time_ns, r.id)) {
+            last = Some((r.time_ns, r.id));
+            seen.clear();
+        }
+        let digest = r.digest();
+        if !seen.contains(&digest) {
+            seen.push(digest);
             out.push(r).await?;
             written += 1;
         }
@@ -516,6 +549,51 @@ mod tests {
         assert_eq!(page.scanned.files, 1);
     }
 
+    /// A record is its place (time, id, digest), as the query's cursor:
+    /// the same id at another time is another record, copies that are the
+    /// same are one, and copies that differ are each a record, whatever
+    /// file holds them, before and after the compactor.
+    #[tokio::test]
+    async fn conflicting_copies_read_the_same_before_and_after() {
+        let tmp = tempfile::tempdir().unwrap();
+        let x = Record {
+            id: Record::new_id(T0 + 10),
+            ..rec(1, T0 + 10)
+        };
+        let resent = Record {
+            status: 503,
+            ..x.clone()
+        };
+        let later = Record {
+            time_ns: T0 + 12,
+            ..x.clone()
+        };
+        let b = store(tmp.path(), &[x.clone(), rec(2, T0 + 1)], 10).await;
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        // x sent again as it was (one record) and as it was not (another)
+        let other = parquet::encode(&[x.clone(), resent.clone(), later.clone()], vec![]).unwrap();
+        b.store
+            // before any writer's name ('-' sorts before letters and digits)
+            .put(&dir.clone().join("0-0-0.parquet"), other.into())
+            .await
+            .unwrap();
+        let read = |limit| {
+            let b = b.clone();
+            async move { run(&b, &Query { limit, ..all() }).await.unwrap().records }
+        };
+        let before = read(1000).await;
+        // the two of T0 + 10 by their digest, whichever file holds them
+        let mut want = vec![later, x, resent, rec(2, T0 + 1)];
+        want.sort_by_key(|r| std::cmp::Reverse(r.place()));
+        assert_eq!(before, want);
+        for limit in [1, 2, 3] {
+            assert_eq!(read(limit).await, before[..limit]);
+        }
+        let r = pass(&b, &cfg(), T0 + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((r.compacted, r.records), (1, 4));
+        assert_eq!(read(1000).await, before);
+    }
+
     #[tokio::test]
     async fn outputs_without_a_manifest_are_ignored_then_deleted() {
         let tmp = tempfile::tempdir().unwrap();
@@ -536,6 +614,59 @@ mod tests {
         let r = pass(&b, &c, now).await.unwrap();
         assert_eq!((r.compacted, r.deleted), (0, 1));
         assert_eq!(names(&b, T0 / HOUR_NS).await.len(), 1);
+    }
+
+    // An output merged again with late records is replaced like any file:
+    // readers on the manifest before keep it for `delete_after`, however
+    // old it is.
+    #[tokio::test]
+    async fn an_output_merged_again_stays_for_its_readers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..8).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs[..4], 2).await;
+        // Far past the files' wall-clock times, as in production a day on.
+        let now = layout::parse_time("2030-01-01").unwrap();
+        let mut c = cfg();
+        c.settle = Duration::from_nanos((now - T0 - 2 * HOUR_NS) as u64);
+        c.lookback = c.settle + Duration::from_secs(3 * 3600);
+        assert_eq!(pass(&b, &c, now).await.unwrap().compacted, 1);
+        let h = T0 / HOUR_NS;
+        let dir = layout::hour(&b.prefix, "prod", h);
+        let (m, _) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        let first = m.outputs[0].clone();
+        // Late records, then a second merge with the first output.
+        let late = parquet::encode(&recs[4..], vec![]).unwrap();
+        b.store
+            .put(&dir.clone().join("late-0-0.parquet"), late.into())
+            .await
+            .unwrap();
+        let r = pass(&b, &c, now + 11 * MIN).await.unwrap();
+        assert_eq!(r.compacted, 1);
+        assert!(
+            names(&b, h).await.contains(&first),
+            "replaced output deleted at once"
+        );
+        let r = pass(&b, &c, now + 22 * MIN).await.unwrap();
+        assert!(r.deleted >= 2, "{r:?}");
+        assert!(!names(&b, h).await.contains(&first));
+        assert_eq!(run(&b, &all()).await.unwrap().records.len(), 8);
+    }
+
+    // A compactor that ran past its lease publishes nothing: another may
+    // hold the hour by then. Its outputs are left as orphans.
+    #[tokio::test]
+    async fn a_compactor_past_its_lease_publishes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..4).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let b = store(tmp.path(), &recs, 1).await;
+        let mut c = cfg();
+        c.lease_ttl = Duration::from_nanos(1);
+        let r = pass(&b, &c, T0 + 3 * HOUR_NS).await.unwrap();
+        assert_eq!(r.compacted, 0, "{r:?}");
+        let dir = layout::hour(&b.prefix, "prod", T0 / HOUR_NS);
+        let (m, _) = manifest::hour(b.store.as_ref(), &dir).await.unwrap();
+        assert_eq!(m, Manifest::default());
+        assert_eq!(run(&b, &all()).await.unwrap().records.len(), 4);
     }
 
     #[tokio::test]
@@ -575,6 +706,154 @@ mod tests {
         let page = run(&b, &all()).await.unwrap();
         assert_eq!(page.records.len(), 140_000);
         assert_eq!(page.scanned.files, 3);
+    }
+
+    /// A bucket that lets another compactor take an hour over right before
+    /// a manifest is written: the write is stalled while it publishes.
+    struct Stalled {
+        inner: Arc<object_store::memory::InMemory>,
+        meanwhile: std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>,
+    }
+
+    impl std::fmt::Debug for Stalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Stalled")
+        }
+    }
+
+    impl std::fmt::Display for Stalled {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Stalled")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for Stalled {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            if layout::name(location) == manifest_name() {
+                let taken = self.meanwhile.lock().unwrap().take();
+                if let Some(other) = taken {
+                    other.await;
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    fn manifest_name() -> &'static str {
+        crate::logstore::layout::MANIFEST
+    }
+
+    // A's lease runs out while its manifest write is stalled in the store;
+    // B takes the hour over and publishes first. A's write must not land:
+    // B keeps the lease and its manifest, and reads stay whole.
+    #[tokio::test]
+    async fn a_stalled_publish_does_not_replace_its_successors_manifest() {
+        use object_store::ObjectStoreExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let recs: Vec<Record> = (0..4).map(|i| rec(i, T0 + i64::from(i) * MIN)).collect();
+        let local = store(tmp.path(), &recs, 1).await;
+        let inner = Arc::new(object_store::memory::InMemory::new());
+        {
+            use futures::TryStreamExt;
+            let all: Vec<ObjectMeta> = local.store.list(None).try_collect().await.unwrap();
+            for f in all {
+                let bytes = local
+                    .store
+                    .get(&f.location)
+                    .await
+                    .unwrap()
+                    .bytes()
+                    .await
+                    .unwrap();
+                inner.put(&f.location, bytes.into()).await.unwrap();
+            }
+        }
+        let dir = layout::hour(&local.prefix, "prod", T0 / HOUR_NS);
+        let now = T0 + 3 * HOUR_NS;
+        let later = now + 2 * ns(cfg().lease_ttl);
+        let b_manifest = Manifest {
+            version: 1,
+            outputs: vec!["c-b.parquet".into()],
+            replaced: vec![],
+        };
+        let meanwhile = {
+            let (inner, dir, b_manifest) = (inner.clone(), dir.clone(), b_manifest.clone());
+            Box::pin(async move {
+                let s = inner.as_ref();
+                let b = lease::acquire(s, &dir.clone().join(LEASE), "B", HOUR_NS, later)
+                    .await
+                    .unwrap();
+                assert!(b.is_some(), "A's lease ran out");
+                let (_, _, base) = manifest::hour_for_update(s, &dir).await.unwrap();
+                s.put(&dir.clone().join("c-b.parquet"), "b".into())
+                    .await
+                    .unwrap();
+                let saved = manifest::save(s, &dir, &b_manifest, &base).await.unwrap();
+                assert!(matches!(saved, manifest::Saved::Published(_)));
+            }) as futures::future::BoxFuture<'static, ()>
+        };
+        let racing = Bucket {
+            store: Arc::new(Stalled {
+                inner: inner.clone(),
+                meanwhile: std::sync::Mutex::new(Some(meanwhile)),
+            }),
+            prefix: local.prefix.clone(),
+            url: "memory://".into(),
+        };
+        let r = pass(&racing, &cfg(), now).await.unwrap();
+        assert_eq!(r.compacted, 0, "{r:?}");
+        let (m, _) = manifest::hour(inner.as_ref(), &dir).await.unwrap();
+        assert_eq!(m, b_manifest, "A replaced B's manifest");
+        let c = lease::acquire(inner.as_ref(), &dir.clone().join(LEASE), "C", 1, later + 1)
+            .await
+            .unwrap();
+        assert!(c.is_none(), "B no longer holds the hour");
     }
 }
 
@@ -660,5 +939,254 @@ mod s3 {
         for f in all {
             b.store.delete(&f.location).await.unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod review_0491608 {
+    use super::*;
+    use crate::logstore::query::tests::rec;
+    use crate::logstore::query::{run, Query};
+    const T: i64 = 1_797_933_600_000_000_000;
+    fn base(limit: usize) -> Query {
+        Query {
+            environment: "prod".into(),
+            from_ns: T,
+            to_ns: T + HOUR_NS,
+            limit,
+            ..Default::default()
+        }
+    }
+    fn cfg() -> Config {
+        Config {
+            environments: vec!["prod".into()],
+            ..Default::default()
+        }
+    }
+    fn record(n: u32, offset: i64, status: u16) -> Record {
+        let mut r = rec(n, T + offset);
+        r.id = Record::new_id(T + offset);
+        r.status = status;
+        r.route_id = Some(format!("r{status}"));
+        r.uri = Some(format!("/status/{status}"));
+        r
+    }
+    async fn write(b: &Bucket, name: &str, items: &[Record]) -> u64 {
+        let path = layout::hour(&b.prefix, "prod", T / HOUR_NS).join(name);
+        let bytes = parquet::encode(items, vec![]).unwrap();
+        let size = bytes.len() as u64;
+        b.store.put(&path, bytes.into()).await.unwrap();
+        size
+    }
+    fn pair() -> (Record, Record) {
+        let x = record(11, 10000, 200);
+        let mut loser = record(22, 10000, 503);
+        loser.id = x.id;
+        (x, loser)
+    }
+
+    async fn conflicting_filter(which: &str) {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let y = record(33, 1, 503);
+        write(&b, "2-1-2.parquet", &[other.clone(), y.clone()]).await;
+        write(&b, "1-1-2.parquet", std::slice::from_ref(&x)).await;
+        let unfiltered = run(&b, &base(1)).await.unwrap();
+        // no copy wins: the two of a time and id are two records, in the
+        // order of their digests
+        let newest = std::cmp::max_by_key(x.clone(), other.clone(), Record::place);
+        assert_eq!(unfiltered.records, vec![newest]);
+        let mut q = base(1);
+        match which {
+            "status" => q.status = Some((503, 503)),
+            "route" => q.route_id = Some("r503".into()),
+            "text" => q.text = Some("/status/503".into()),
+            _ => unreachable!(),
+        }
+        let before = run(&b, &q).await.unwrap();
+        let rep = pass(&b, &cfg(), T + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((rep.compacted, rep.records), (1, 3));
+        let after = run(&b, &q).await.unwrap();
+        let read = |p: &crate::logstore::query::Page| {
+            p.records
+                .iter()
+                .map(|r| (r.time_ns - T, r.status))
+                .collect::<Vec<_>>()
+        };
+        eprintln!(
+            "{which} unfiltered={:?} before={:?} after={:?} skipped_before={} cursor_changed={}",
+            read(&unfiltered),
+            read(&before),
+            read(&after),
+            before.scanned.row_groups_skipped,
+            before.next != after.next
+        );
+        // the 503 copy is a record of its own: the filter finds it, before
+        // and after the compactor, whatever the other copy holds
+        assert_eq!(after.records, vec![other]);
+        assert_eq!(before.records, after.records);
+        assert_eq!(read(&before), read(&after));
+        assert_eq!(before.next, after.next);
+    }
+
+    #[tokio::test]
+    async fn status_before_and_after() {
+        conflicting_filter("status").await;
+    }
+    #[tokio::test]
+    async fn route_before_and_after() {
+        conflicting_filter("route").await;
+    }
+    #[tokio::test]
+    async fn text_before_and_after() {
+        conflicting_filter("text").await;
+    }
+
+    #[tokio::test]
+    async fn partial_compaction_must_preserve_unfiltered_winner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let a = write(&b, "1-1-2.parquet", std::slice::from_ref(&x)).await;
+        let mut large: Vec<_> = (0..128)
+            .map(|i| record(i, i64::from(i) + 20, 204))
+            .collect();
+        large.push(other.clone());
+        let big = write(&b, "2-1-2.parquet", &large).await;
+        let z = write(&b, "3-1-2.parquet", &[record(40, 1, 201)]).await;
+        assert!(a.max(z) < big);
+        let config = Config {
+            target_bytes: big,
+            ..cfg()
+        };
+        let before = run(&b, &base(1)).await.unwrap();
+        assert_eq!(
+            before.records,
+            vec![std::cmp::max_by_key(x, other, Record::place)]
+        );
+        let rep = pass(&b, &config, T + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((rep.compacted, rep.inputs, rep.outputs), (1, 2, 1));
+        let after = run(&b, &base(1)).await.unwrap();
+        let (m, files) = manifest::hour(
+            b.store.as_ref(),
+            &layout::hour(&b.prefix, "prod", T / HOUR_NS),
+        )
+        .await
+        .unwrap();
+        let names: Vec<_> = m
+            .live(&files)
+            .iter()
+            .map(|f| layout::name(&f.location).to_owned())
+            .collect();
+        eprintln!("input sizes {a}/{big}/{z}, target={big}, live={names:?}, status {} -> {}, same cursor={}",before.records[0].status,after.records[0].status,before.next==after.next);
+        assert_eq!(before.next, after.next);
+        assert_eq!(before.records[0].status, after.records[0].status);
+        assert_eq!(before.records, after.records);
+    }
+
+    async fn walk(b: &Bucket, limit: usize) -> Vec<Record> {
+        let mut q = base(limit);
+        let mut out = vec![];
+        loop {
+            let page = run(b, &q).await.unwrap();
+            out.extend(page.records);
+            if let Some(next) = page.next {
+                assert!(q.before.is_none_or(|p| next < p));
+                q.before = Some(next);
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn same_id_two_instants_and_identical_resends_on_all_pages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let later = Record {
+            time_ns: x.time_ns + 2,
+            ..x.clone()
+        };
+        let y = record(3, 1, 302);
+        write(
+            &b,
+            "2-1-2.parquet",
+            &[other.clone(), later.clone(), y.clone()],
+        )
+        .await;
+        write(&b, "1-1-2.parquet", &[x.clone(), later.clone(), y.clone()]).await;
+        // identical resends are one record, differing copies two
+        let mut expect = vec![later, x, other, y];
+        expect.sort_by_key(|r| std::cmp::Reverse(r.place()));
+        for n in [1, 2, 1000] {
+            assert_eq!(walk(&b, n).await, expect);
+        }
+        let rep = pass(&b, &cfg(), T + 3 * HOUR_NS).await.unwrap();
+        assert_eq!((rep.compacted, rep.records), (1, 4));
+        for n in [1, 2, 1000] {
+            assert_eq!(walk(&b, n).await, expect);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_read_after_the_page_is_full_still_takes_its_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let (x, other) = pair();
+        let (low, high) = if x.place() < other.place() {
+            (x, other)
+        } else {
+            (other, x)
+        };
+        let z = record(5, 20000, 200);
+        // read first (its newest is z): the page of two is full with low
+        write(&b, "1-1-2.parquet", &[low.clone(), z.clone()]).await;
+        // then high, of the same time and id as the page's oldest
+        write(&b, "2-1-2.parquet", std::slice::from_ref(&high)).await;
+        let p = run(&b, &base(2)).await.unwrap();
+        assert_eq!(p.records, vec![z.clone(), high.clone()]);
+        assert_eq!(walk(&b, 1).await, vec![z, high.clone(), low.clone()]);
+
+        // in one row group, low the last row of a batch read, high the
+        // first of the next: the page of one is full with low by then
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let mut rows: Vec<Record> = (0..8191).map(|i| record(i, i64::from(i), 200)).collect();
+        rows.extend([low.clone(), high.clone()]);
+        write(&b, "1-1-2.parquet", &rows).await;
+        let p = run(&b, &base(1)).await.unwrap();
+        assert_eq!(p.records, vec![high]);
+        assert_eq!(p.scanned.rows, 8193);
+    }
+
+    #[tokio::test]
+    async fn oldest_match_beyond_metadata_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(tmp.path().to_str().unwrap()).unwrap();
+        let oldest = record(0, 1, 505);
+        write(&b, "000-1-2.parquet", std::slice::from_ref(&oldest)).await;
+        for i in 1..70u32 {
+            write(
+                &b,
+                &format!("{i:03}-1-2.parquet"),
+                &[record(i, i64::from(i) + 1, 200)],
+            )
+            .await;
+        }
+        let mut q = base(1);
+        q.text = Some("/STATUS/505".into());
+        let p = run(&b, &q).await.unwrap();
+        assert_eq!(p.records, vec![oldest]);
+        assert_eq!(
+            (
+                p.scanned.files,
+                p.scanned.rows,
+                p.scanned.row_groups_skipped
+            ),
+            (70, 70, 0)
+        );
     }
 }

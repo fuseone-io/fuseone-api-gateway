@@ -16,6 +16,11 @@ service ConfigDiscovery {
   // stream ends (data plane gone, control plane restarting, certificate
   // revoked).
   rpc Watch(WatchRequest) returns (stream ConfigSnapshot);
+  // What the data plane serves, told after each snapshot it takes or
+  // refuses: the console shows each data plane's applied revision by it,
+  // not only the revision sent. A control plane without it answers
+  // UNIMPLEMENTED, which the data plane ignores.
+  rpc Report(ApplyReport) returns (ApplyAck);
 }
 
 message WatchRequest {
@@ -40,3 +45,14 @@ message ConfigSnapshot {
   // ssls, plugin_metadata, secrets), as the APISIX Admin API returns them.
   bytes config = 3;
 }
+
+message ApplyReport {
+  // The control plane revision the data plane serves (0: none yet).
+  uint64 serving = 1;
+  // A revision it received and could not serve, 0 if none: it goes on
+  // serving the previous one. Why, in error.
+  uint64 refused = 2;
+  string error = 3;
+}
+
+message ApplyAck {}

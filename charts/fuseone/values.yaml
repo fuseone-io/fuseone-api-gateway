@@ -61,6 +61,14 @@ backend:
     debugEnabled: "false"
     debugRetentionHours: "48"
     debugMaxRows: "50000"
+    # Prometheus endpoints the analytics read, comma separated: one per
+    # gateway replica serving its own traffic, fuseone-gw's
+    # (http://<gw>:9091/metrics) or APISIX's
+    # (http://<apisix>:9091/apisix/prometheus/metrics). Their counts are
+    # added: never list two gateways that see the same requests (one
+    # mirroring to the other). Empty: the backend's default, APISIX on
+    # localhost.
+    metricsScrapeURL: ""
     # Override when apisix.enabled=false (console-only mode)
     apisixAdminURL: ""
     apisixControlURL: ""

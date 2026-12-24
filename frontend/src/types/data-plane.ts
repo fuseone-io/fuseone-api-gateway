@@ -20,6 +20,14 @@ export interface DataPlane {
    * --stream-ports and --stream-udp-ports, e.g. "9100-9199,5432"); empty
    * when it opens none. */
   stream_ports: string
+  /** The control plane revision it reports it serves; null until it
+   * reports (data planes from before the report never do). */
+  applied_revision: number | null
+  applied_at: string | null
+  /** The last revision it refused (0: none since it served one), and why:
+   * it goes on serving the previous one. */
+  refused_revision: number
+  apply_error: string
 }
 
 export interface DataPlaneList {

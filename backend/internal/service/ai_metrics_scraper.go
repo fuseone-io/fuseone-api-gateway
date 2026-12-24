@@ -22,6 +22,7 @@ import (
 // aiTokenAccumulator holds running token counters for a route+consumer+provider+model.
 type aiTokenAccumulator struct {
 	routeName        string
+	byID             bool // routeName holds the route ID (fuseone-gw)
 	consumerName     string
 	provider         string
 	modelName        string
@@ -41,8 +42,7 @@ type AIMetricsScraper struct {
 
 	mu           sync.Mutex
 	accumulators map[string]*aiTokenAccumulator
-	prevCounters map[string]float64
-	firstScrape  bool
+	counters     counters
 	costModels   model.CostModels
 }
 
@@ -61,8 +61,6 @@ func NewAIMetricsScraper(
 		httpClient:    &http.Client{Timeout: 10 * time.Second},
 		routeResolver: routeResolver,
 		accumulators:  make(map[string]*aiTokenAccumulator),
-		prevCounters:  make(map[string]float64),
-		firstScrape:   true,
 	}
 }
 
@@ -118,35 +116,36 @@ func (s *AIMetricsScraper) refreshCostModels(ctx context.Context) {
 }
 
 func (s *AIMetricsScraper) scrapeOnce(ctx context.Context) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.cfg.ScrapeURL, nil)
-	if err != nil {
-		return fmt.Errorf("create request: %w", err)
-	}
-
-	resp, err := s.httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("fetch metrics: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected status: %d", resp.StatusCode)
-	}
-
-	families, err := parseFamilies(resp.Body)
-	if err != nil {
-		return fmt.Errorf("parse metrics: %w", err)
-	}
+	sources := scrapeSources(ctx, s.httpClient, s.cfg.ScrapeURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.processAIMetrics(families)
-	return nil
+	s.processSources(sources)
+	return sourceErrors(sources)
 }
 
+// processAIMetrics reads one source's families: a scraper with one endpoint.
 func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamily) {
-	newCounters := make(map[string]float64)
+	s.processSources([]scraped{{families: families}})
+}
+
+// processSources accumulates what each source's counters grew by (see
+// counters).
+func (s *AIMetricsScraper) processSources(sources []scraped) {
+	s.counters.begin()
+	for _, src := range sources {
+		if src.err != nil {
+			s.counters.keep(src.url)
+			continue
+		}
+		s.counters.source(src.url)
+		s.processFamilies(src.families)
+	}
+	s.counters.end(sources)
+}
+
+func (s *AIMetricsScraper) processFamilies(families map[string]*dto.MetricFamily) {
 
 	// Process apisix_ai_llm_prompt_tokens_total (counter per route/provider/model)
 	if fam, ok := families["apisix_ai_llm_prompt_tokens_total"]; ok {
@@ -160,14 +159,7 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 			}
 
 			key := fmt.Sprintf("ai_prompt|%s|%s|%s|%s", route, provider, modelName, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -189,14 +181,7 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 			}
 
 			key := fmt.Sprintf("ai_completion|%s|%s|%s|%s", route, provider, modelName, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -218,14 +203,7 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 			}
 
 			key := fmt.Sprintf("ai_requests|%s|%s|%s|%s", route, provider, modelName, consumer)
-			val := m.Counter.GetValue()
-			newCounters[key] = val
-
-			if s.firstScrape {
-				continue
-			}
-
-			delta := s.computeDelta(key, val)
+			delta := s.counters.delta(key, m.Counter.GetValue())
 			if delta <= 0 {
 				continue
 			}
@@ -235,25 +213,40 @@ func (s *AIMetricsScraper) processAIMetrics(families map[string]*dto.MetricFamil
 		}
 	}
 
-	for k, v := range newCounters {
-		s.prevCounters[k] = v
-	}
-
-	if s.firstScrape {
-		s.firstScrape = false
-	}
+	s.processGwAIMetrics(families)
 }
 
-func (s *AIMetricsScraper) computeDelta(key string, currentVal float64) float64 {
-	prev, ok := s.prevCounters[key]
-	if !ok {
-		return currentVal
+// processGwAIMetrics reads fuseone-gw's token counters, labelled by route
+// ID, instance (node), provider and model. The gateway counts no requests
+// per model: those stay zero, rather than guessed from the tokens.
+func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFamily) {
+	for _, family := range []struct {
+		name string
+		add  func(*aiTokenAccumulator, int)
+	}{
+		{"fuseone_gw_llm_prompt_tokens_total", func(a *aiTokenAccumulator, n int) { a.promptTokens += n }},
+		{"fuseone_gw_llm_completion_tokens_total", func(a *aiTokenAccumulator, n int) { a.completionTokens += n }},
+	} {
+		fam, ok := families[family.name]
+		if !ok {
+			continue
+		}
+		for _, m := range fam.Metric {
+			route := getLabelValue(m.Label, "route")
+			node := getLabelValue(m.Label, "node")
+			provider := getLabelValue(m.Label, "provider")
+			modelName := getLabelValue(m.Label, "model")
+			if route == "" || m.Counter == nil {
+				continue
+			}
+			key := fmt.Sprintf("gw|%s|%s|%s|%s|%s", family.name, route, node, provider, modelName)
+			if delta := s.counters.delta(key, m.Counter.GetValue()); delta > 0 {
+				acc := s.getOrCreateAccumulator(route, "", provider, modelName)
+				acc.byID = true
+				family.add(acc, int(delta))
+			}
+		}
 	}
-	delta := currentVal - prev
-	if delta < 0 {
-		return currentVal
-	}
-	return delta
 }
 
 func (s *AIMetricsScraper) getOrCreateAccumulator(route, consumer, provider, modelName string) *aiTokenAccumulator {
@@ -299,7 +292,10 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 			continue
 		}
 
-		resolvedID := s.routeResolver.Resolve(acc.routeName)
+		resolvedID, routeName := s.routeResolver.Resolve(acc.routeName), acc.routeName
+		if acc.byID {
+			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookup(acc.routeName)
+		}
 
 		cost := 0.0
 		if s.costModels != nil {
@@ -309,7 +305,7 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 		rows = append(rows, model.AITokenRow{
 			Ts:               now,
 			RouteID:          resolvedID,
-			RouteName:        acc.routeName,
+			RouteName:        routeName,
 			ConsumerName:     acc.consumerName,
 			Provider:         acc.provider,
 			Model:            acc.modelName,

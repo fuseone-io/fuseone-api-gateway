@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -227,6 +228,39 @@ func TestGatewayOnlyKindsAreKeptAndSurviveAnImport(t *testing.T) {
 	}
 }
 
+// A snapshot since a revision already known reads no resources; one since
+// an older revision is the whole snapshot, and a new environment's, from
+// -1, is the empty one at revision 0.
+func TestGatewayConfigSnapshotSinceAKnownRevision(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+
+	empty, changed, err := repo.SnapshotSince(ctx, env, -1)
+	if err != nil || !changed || empty.Revision != 0 || !strings.Contains(string(empty.JSON), `"routes":[]`) {
+		t.Fatalf("new environment: %v %v %d %s", changed, err, empty.Revision, empty.JSON)
+	}
+	if _, changed, _ := repo.SnapshotSince(ctx, env, 0); changed {
+		t.Fatal("revision 0 known: changed")
+	}
+	_, _ = repo.Put(ctx, env, "routes", "1", raw(`{"id":"1","uri":"/a"}`))
+	_, _ = repo.Put(ctx, env, "upstreams", "u", raw(`{"id":"u"}`))
+	full, _ := repo.Snapshot(ctx, env)
+	for _, known := range []int64{2, 3, 99} {
+		snap, changed, err := repo.SnapshotSince(ctx, env, known)
+		if err != nil || changed || snap.Revision != 2 || snap.JSON != nil {
+			t.Fatalf("since %d: %v %v %d %s", known, changed, err, snap.Revision, snap.JSON)
+		}
+	}
+	for _, known := range []int64{-1, 0, 1} {
+		snap, changed, err := repo.SnapshotSince(ctx, env, known)
+		if err != nil || !changed || snap.Revision != 2 || string(snap.JSON) != string(full.JSON) {
+			t.Fatalf("since %d: %v %v %d %s", known, changed, err, snap.Revision, snap.JSON)
+		}
+	}
+}
+
 func TestGatewayConfigRevision(t *testing.T) {
 	pool, _ := testPool(t)
 	repo := NewGatewayConfigRepository(pool)
@@ -263,5 +297,51 @@ func TestGatewayConfigInsertNeverReplaces(t *testing.T) {
 	}
 	if _, err := repo.Insert(ctx, other, "platform_flows", "f", raw(`{"id":"f"}`)); err != nil {
 		t.Fatalf("same id in another environment: %v", err)
+	}
+}
+
+// What a periodic check of an environment of 500 routes and 50 upstreams
+// costs when nothing changed (`known`) and when it reads everything (`full`).
+//
+//	TEST_DATABASE_URL=... go test ./internal/repository -run '^$' -bench SnapshotSince -benchmem
+func BenchmarkSnapshotSince(b *testing.B) {
+	pool, _ := testdb.Pool(b)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := testdb.Env(b, pool, "bench")
+	var rev int64
+	put := func(kind, id string, value json.RawMessage) {
+		b.Helper()
+		n, err := repo.Put(ctx, env, kind, id, value)
+		if err != nil || n != rev+1 {
+			b.Fatalf("put %s/%s: want revision %d, got %d, err %v", kind, id, rev+1, n, err)
+		}
+		rev = n
+	}
+	for i := range 50 {
+		put("upstreams", fmt.Sprint("u", i),
+			raw(fmt.Sprintf(`{"id":"u%d","type":"roundrobin","nodes":{"10.0.0.%d:8080":1}}`, i, i)))
+	}
+	for i := range 500 {
+		put("routes", fmt.Sprint("r", i), raw(fmt.Sprintf(
+			`{"id":"r%d","uri":"/api/v1/items/%d/*","methods":["GET","POST"],"upstream_id":"u%d",`+
+				`"plugins":{"limit-count":{"count":100,"time_window":60},"cors":{}}}`, i, i, i%50)))
+	}
+	full, err := repo.Snapshot(ctx, env)
+	if err != nil || full.Revision != rev || rev != 550 || !json.Valid(full.JSON) {
+		b.Fatalf("benchmark setup: last write %d, snapshot revision %d, %d bytes, err %v", rev, full.Revision, len(full.JSON), err)
+	}
+	b.Logf("revision %d, %d bytes", rev, len(full.JSON))
+	for _, c := range []struct {
+		name  string
+		known int64
+	}{{"known", rev}, {"full", rev - 1}} {
+		b.Run(c.name, func(b *testing.B) {
+			for b.Loop() {
+				if _, changed, err := repo.SnapshotSince(ctx, env, c.known); err != nil || changed != (c.known < rev) {
+					b.Fatal(changed, err)
+				}
+			}
+		})
 	}
 }

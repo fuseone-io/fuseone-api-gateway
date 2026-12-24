@@ -148,6 +148,9 @@ services:
       APISIX_ADMIN_URL: http://apisix:9180
       APISIX_CONTROL_URL: http://apisix:9090
       APISIX_API_KEY: ${APISIX_ADMIN_KEY}
+      # APISIX serves the demo's traffic and mirrors it to fuseone-gw: read
+      # one of the two, or every request counts twice. When the traffic
+      # moves to fuseone-gw, read http://fuseone-gw:9091/metrics instead.
       METRICS_SCRAPE_URL: http://apisix:9091/apisix/prometheus/metrics
       DEBUG_CALLBACK_URL: http://backend:8080/internal/debug-logs
       TRACING_COLLECTOR_ADDRESS: backend:8080

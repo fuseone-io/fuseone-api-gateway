@@ -8,21 +8,33 @@
 //! manifest ([`crate::logstore::manifest`]). In a file, a row group is
 //! skipped when its statistics put its times or statuses outside the query,
 //! or when a bloom filter says the trace, route, consumer or client looked
-//! for is not in it. What is read is filtered row by row. An hour is read
-//! whole (files overlap in time), so a page ends at an hour's end: the
-//! cursor carries the last record's time and id.
+//! for is not in it. What is read is filtered row by row, in place, and
+//! only the rows that can still be on the page become records: a page
+//! costs what it holds, not what the hour holds. Row groups are read newest
+//! first, and one older than the records already found is not read (files
+//! overlap in time, so an hour is not cut short otherwise).
+//!
+//! A record is where it sits: its time, its id and a digest of the rest
+//! ([`Record::place`]). Copies that are the same (a batch sent again) are
+//! one record; copies that differ are each a record, so what a page holds
+//! does not hang on which files a filter, a statistic or a bloom filter
+//! passed over, on the files' order, or on the compactor having run. The
+//! cursor carries the last record's place.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use futures::{StreamExt, TryStreamExt};
 use object_store::{ObjectMeta, ObjectStore};
+use parquet::arrow::arrow_reader::ArrowReaderMetadata;
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 use parquet::file::statistics::Statistics;
 
 use crate::logstore::bucket::Bucket;
 use crate::logstore::layout::{self, HOUR_NS};
 use crate::logstore::manifest;
-use crate::logstore::parquet::records;
+use crate::logstore::parquet::{Rows, Text};
 use crate::logstore::record::{hex_bytes, Record};
 
 /// Files read at once.
@@ -50,8 +62,9 @@ pub struct Query {
     /// route, consumer or client address.
     pub text: Option<String>,
     pub limit: usize,
-    /// Records strictly older than this (time, id): the previous page's end.
-    pub before: Option<(i64, u128)>,
+    /// Records strictly before this place (time, id, digest): the previous
+    /// page's end.
+    pub before: Option<(i64, u128, u64)>,
 }
 
 /// What a page cost.
@@ -68,7 +81,7 @@ pub struct Scanned {
 pub struct Page {
     pub records: Vec<Record>,
     /// Where the next page starts, when there may be one.
-    pub next: Option<(i64, u128)>,
+    pub next: Option<(i64, u128, u64)>,
     pub scanned: Scanned,
 }
 
@@ -80,7 +93,7 @@ impl Query {
         };
         r.time_ns >= self.from_ns
             && r.time_ns < self.to_ns
-            && self.before.is_none_or(|b| (r.time_ns, r.id) < b)
+            && self.before.is_none_or(|b| r.place() < b)
             && eq(&self.route_id, r.route_id.as_deref())
             && eq(&self.service_id, r.service_id.as_deref())
             && eq(&self.consumer, r.consumer.as_deref())
@@ -132,16 +145,23 @@ fn text_matches(r: &Record, t: &str) -> bool {
 }
 
 /// Runs a query.
+///
+/// An hour gives at most the records still missing from the page: each
+/// file's rows are looked at in place, and only those that can still be
+/// among the newest are made into records. Files are read newest first
+/// (by their statistics), a few at a time, then more at once; one that
+/// cannot hold a record newer than those already found is not read.
 pub async fn run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
     let limit = q.limit.max(1);
     let to = match q.before {
-        Some((t, _)) => q.to_ns.min(t.saturating_add(1)),
+        Some((t, ..)) => q.to_ns.min(t.saturating_add(1)),
         None => q.to_ns,
     };
     let mut page = Page::default();
     if to <= q.from_ns {
         return Ok(page);
     }
+    let filter = Filter::new(q);
     let first = q.from_ns.div_euclid(HOUR_NS);
     let mut hour = (to - 1).div_euclid(HOUR_NS);
     while hour >= first {
@@ -149,25 +169,12 @@ pub async fn run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
         let (m, files) = manifest::hour(bucket.store.as_ref(), &dir).await?;
         let live: Vec<ObjectMeta> = m.live(&files).into_iter().cloned().collect();
         page.scanned.hours += 1;
-        let read: Vec<(Vec<Record>, Scanned)> = futures::stream::iter(live)
-            .map(|f| read_file(bucket.store.clone(), f, q))
-            .buffer_unordered(PARALLEL_FILES)
-            .try_collect()
-            .await?;
-        let mut found = vec![];
-        for (recs, s) in read {
-            page.scanned.files += 1;
-            page.scanned.row_groups += s.row_groups;
-            page.scanned.row_groups_skipped += s.row_groups_skipped;
-            page.scanned.rows += s.rows;
-            found.extend(recs);
-        }
-        found.sort_by_key(|r| std::cmp::Reverse((r.time_ns, r.id)));
-        found.dedup_by_key(|r| r.id);
+        let need = limit - page.records.len();
+        let found = read_hour(bucket.store.clone(), live, &filter, need, &mut page.scanned).await?;
         page.records.extend(found);
         if page.records.len() >= limit {
             page.records.truncate(limit);
-            page.next = page.records.last().map(|r| (r.time_ns, r.id));
+            page.next = page.records.last().map(Record::place);
             break;
         }
         hour -= 1;
@@ -175,19 +182,255 @@ pub async fn run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
     Ok(page)
 }
 
-/// The records of a file that answer the query.
-async fn read_file(
+/// A query made ready for rows: the text lowered once, the trace as bytes.
+struct Filter<'q> {
+    q: &'q Query,
+    text: Option<String>,
+    /// `Some(None)`: a trace no record can have (not 32 lowercase hex).
+    trace: Option<Option<[u8; 16]>>,
+}
+
+impl<'q> Filter<'q> {
+    fn new(q: &'q Query) -> Self {
+        let lower_hex = |t: &str| t.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+        Filter {
+            q,
+            text: q.text.as_deref().map(str::to_lowercase),
+            trace: q
+                .trace_id
+                .as_deref()
+                .map(|t| hex_bytes::<16>(t).filter(|_| lower_hex(t))),
+        }
+    }
+
+    /// As [`Query::matches`] on the row's record, but for the cursor's
+    /// digest: a row of the cursor's time and id passes, its record is to
+    /// be checked with [`Filter::after_cursor`].
+    fn row(&self, r: &Rows, i: usize) -> bool {
+        let q = self.q;
+        let eq = |want: &Option<String>, got: Option<&str>| {
+            want.as_deref().is_none_or(|w| Some(w) == got)
+        };
+        let (time, id) = r.key(i);
+        time >= q.from_ns
+            && time < q.to_ns
+            && q.before.is_none_or(|(bt, bid, _)| (time, id) <= (bt, bid))
+            && eq(&q.route_id, r.text(Text::RouteId, i))
+            && eq(&q.service_id, r.text(Text::ServiceId, i))
+            && eq(&q.consumer, r.text(Text::Consumer, i))
+            && eq(&q.client_ip, Some(r.text(Text::ClientIp, i).unwrap_or("")))
+            && match &self.trace {
+                None => true,
+                Some(want) => want.is_some_and(|w| r.trace_id(i) == Some(&w[..])),
+            }
+            && eq(&q.method, r.text(Text::Method, i))
+            && eq(&q.host, r.text(Text::Host, i))
+            && eq(&q.kind, Some(r.text(Text::Kind, i).unwrap_or("")))
+            && q.status
+                .is_none_or(|(lo, hi)| (lo..=hi).contains(&r.status(i)))
+            && q.min_latency_ms.is_none_or(|m| r.latency_ms(i) >= m)
+            && self.text.as_deref().is_none_or(|t| {
+                [
+                    r.text(Text::Uri, i),
+                    r.text(Text::Host, i),
+                    r.text(Text::UserAgent, i),
+                    r.text(Text::UpstreamAddr, i),
+                    r.text(Text::RouteId, i),
+                    r.text(Text::Consumer, i),
+                    Some(r.text(Text::ClientIp, i).unwrap_or("")),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|f| contains_lowered(f, t))
+            })
+    }
+}
+
+impl Filter<'_> {
+    /// Whether a record (of a row that passed) is before the cursor.
+    fn after_cursor(&self, r: &Record) -> bool {
+        self.q.before.is_none_or(|b| r.place() < b)
+    }
+
+    /// Whether rows of this time and id need their record made to be
+    /// checked against the cursor.
+    fn at_cursor(&self, key: (i64, u128)) -> bool {
+        self.q.before.is_some_and(|(t, id, _)| (t, id) == key)
+    }
+}
+
+/// Whether `field`, lowercased, contains `needle` (already lowercase),
+/// without lowering an ASCII field into a new string.
+fn contains_lowered(field: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if field.is_ascii() {
+        // a lowercase ASCII field holds only ASCII
+        needle.is_ascii()
+            && field
+                .as_bytes()
+                .windows(needle.len())
+                .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+    } else {
+        field.to_lowercase().contains(needle)
+    }
+}
+
+type Place = (i64, u128, u64);
+
+/// The newest records found, at most `need`, by place.
+struct Top {
+    need: usize,
+    found: BTreeMap<Place, Record>,
+}
+
+impl Top {
+    fn new(need: usize) -> Self {
+        Top {
+            need,
+            found: BTreeMap::new(),
+        }
+    }
+
+    /// Whether a record of this time and id could still be among them
+    /// (one of the same time and id as the oldest too: its digest decides).
+    fn wants(&self, key: (i64, u128)) -> bool {
+        self.found.len() < self.need
+            || self
+                .found
+                .first_key_value()
+                .is_some_and(|(k, _)| key >= (k.0, k.1))
+    }
+
+    fn add(&mut self, r: Record) {
+        let place = r.place();
+        if self.found.len() >= self.need
+            && self
+                .found
+                .first_key_value()
+                .is_some_and(|(k, _)| place <= *k)
+        {
+            return;
+        }
+        self.found.insert(place, r);
+        if self.found.len() > self.need {
+            self.found.pop_first();
+        }
+    }
+
+    /// The time no record older than can be among them, once full.
+    fn floor(&self) -> Option<i64> {
+        (self.found.len() >= self.need)
+            .then(|| self.found.first_key_value().map(|(k, _)| k.0))
+            .flatten()
+    }
+
+    fn merge(&mut self, other: Top) {
+        for r in other.found.into_values() {
+            self.add(r);
+        }
+    }
+
+    /// Newest first.
+    fn records(self) -> Vec<Record> {
+        self.found.into_values().rev().collect()
+    }
+}
+
+/// Row groups whose file's metadata is kept between finding and reading
+/// them, the newest: the others read it again, so an hour of many small
+/// files does not hold all of theirs at once.
+const METADATA_KEPT: usize = 64;
+
+/// A row group worth reading: its file, and its newest time.
+struct Group {
+    file: ObjectMeta,
+    /// Read again when not kept.
+    meta: Option<ArrowReaderMetadata>,
+    index: usize,
+    newest: i64,
+}
+
+/// The newest `need` records of an hour's files.
+async fn read_hour(
+    store: Arc<dyn ObjectStore>,
+    files: Vec<ObjectMeta>,
+    filter: &Filter<'_>,
+    need: usize,
+    scanned: &mut Scanned,
+) -> Result<Vec<Record>, String> {
+    let mut opened = futures::stream::iter(files)
+        .map(|f| groups(store.clone(), f, filter.q))
+        .buffer_unordered(PARALLEL_FILES);
+    let mut todo: Vec<Group> = vec![];
+    // the groups holding metadata, oldest on top
+    let mut kept = std::collections::BinaryHeap::new();
+    while let Some(found) = opened.next().await {
+        let (g, s) = found?;
+        scanned.files += 1;
+        scanned.row_groups += s.row_groups;
+        scanned.row_groups_skipped += s.row_groups_skipped;
+        for g in g {
+            kept.push(std::cmp::Reverse((g.newest, todo.len())));
+            todo.push(g);
+            if kept.len() > METADATA_KEPT {
+                if let Some(std::cmp::Reverse((_, at))) = kept.pop() {
+                    todo[at].meta = None;
+                }
+            }
+        }
+    }
+    drop(opened);
+    todo.sort_by_key(|g| std::cmp::Reverse(g.newest));
+    let floor = AtomicI64::new(i64::MIN);
+    let mut top = Top::new(need);
+    let mut todo = todo.into_iter().peekable();
+    let mut wave = 1;
+    while todo.peek().is_some() {
+        let mut now = vec![];
+        while now.len() < wave {
+            let Some(g) = todo.next() else { break };
+            if g.newest < floor.load(Ordering::Relaxed) {
+                // older than the records found: so is every group after it
+                scanned.row_groups_skipped += 1 + todo.len();
+                todo.by_ref().for_each(drop);
+                break;
+            }
+            now.push(g);
+        }
+        let read: Vec<(Top, usize)> = futures::stream::iter(now)
+            .map(|g| read_group(store.clone(), g, filter, need, &floor))
+            .buffer_unordered(PARALLEL_FILES)
+            .try_collect()
+            .await?;
+        for (t, rows) in read {
+            scanned.rows += rows;
+            top.merge(t);
+        }
+        if let Some(f) = top.floor() {
+            floor.fetch_max(f, Ordering::Relaxed);
+        }
+        wave = (wave * 2).min(PARALLEL_FILES);
+    }
+    Ok(top.records())
+}
+
+/// A file's row groups that can answer the query, by their statistics and
+/// bloom filters.
+async fn groups(
     store: Arc<dyn ObjectStore>,
     file: ObjectMeta,
     q: &Query,
-) -> Result<(Vec<Record>, Scanned), String> {
+) -> Result<(Vec<Group>, Scanned), String> {
     let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", file.location);
-    let reader = crate::logstore::io::Reader::new(store, &file);
-    let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
+    let mut reader = crate::logstore::io::Reader::new(store, &file);
+    let meta = ArrowReaderMetadata::load_async(&mut reader, Default::default())
         .await
         .map_err(|e| fail(&e))?;
-    let meta = builder.metadata().clone();
-    let columns = meta.file_metadata().schema_descr().columns().to_vec();
+    let mut builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, meta.clone());
+    let md = meta.metadata().clone();
+    let columns = md.file_metadata().schema_descr().columns().to_vec();
     let index = |name: &str| columns.iter().position(|c| c.name() == name);
     let (time, status) = (index("timestamp"), index("status"));
     let blooms: Vec<(usize, Vec<u8>)> = q
@@ -196,15 +439,17 @@ async fn read_file(
         .filter_map(|(c, v)| index(c).map(|i| (i, v)))
         .collect();
     let mut scanned = Scanned::default();
-    let mut groups = vec![];
-    'groups: for (i, rg) in meta.row_groups().iter().enumerate() {
+    let mut out = vec![];
+    'groups: for (i, rg) in md.row_groups().iter().enumerate() {
         scanned.row_groups += 1;
+        let mut newest = i64::MAX;
         if let Some(Statistics::Int64(s)) = time.and_then(|c| rg.column(c).statistics()) {
             if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
-                if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, _)| lo > t) {
+                if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, ..)| lo > t) {
                     scanned.row_groups_skipped += 1;
                     continue;
                 }
+                newest = hi;
             }
         }
         if let (Some((want_lo, want_hi)), Some(Statistics::Int32(s))) =
@@ -229,28 +474,201 @@ async fn read_file(
                 }
             }
         }
-        groups.push(i);
+        out.push(Group {
+            file: file.clone(),
+            meta: Some(meta.clone()),
+            index: i,
+            newest,
+        });
     }
-    let mut out = vec![];
-    if groups.is_empty() {
-        return Ok((out, scanned));
-    }
-    let mut stream = builder
-        .with_row_groups(groups)
+    Ok((out, scanned))
+}
+
+/// The newest `need` records of a row group, and the rows read. Rows older
+/// than `floor` (the time the hour's records found so far reach) are
+/// passed over without being looked at.
+async fn read_group(
+    store: Arc<dyn ObjectStore>,
+    g: Group,
+    filter: &Filter<'_>,
+    need: usize,
+    floor: &AtomicI64,
+) -> Result<(Top, usize), String> {
+    let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", g.file.location);
+    let mut reader = crate::logstore::io::Reader::new(store, &g.file);
+    let meta = match g.meta {
+        Some(m) => m,
+        None => ArrowReaderMetadata::load_async(&mut reader, Default::default())
+            .await
+            .map_err(|e| fail(&e))?,
+    };
+    let mut stream = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, meta)
+        .with_row_groups(vec![g.index])
         .with_batch_size(8192)
         .build()
         .map_err(|e| fail(&e))?;
+    let mut top = Top::new(need);
+    let mut rows = 0;
     while let Some(batch) = stream.next().await {
         let batch = batch.map_err(|e| fail(&e))?;
-        scanned.rows += batch.num_rows();
-        out.extend(records(&batch)?.into_iter().filter(|r| q.matches(r)));
+        rows += batch.num_rows();
+        let view = Rows::new(&batch)?;
+        let floor_now = floor.load(Ordering::Relaxed);
+        // chosen by time and id first: only the rows still among the
+        // newest at the batch's end are made into records (rows come
+        // oldest first, so each would otherwise beat the last and be
+        // dropped by the next); `need` times and ids hold `need` records
+        let mut chosen: BTreeMap<(i64, u128), Vec<usize>> = BTreeMap::new();
+        for i in 0..view.len() {
+            let key = view.key(i);
+            if key.0 < floor_now
+                || !top.wants(key)
+                || (chosen.len() >= need && chosen.first_key_value().is_some_and(|(k, _)| key < *k))
+                || !filter.row(&view, i)
+                || (filter.at_cursor(key) && !filter.after_cursor(&view.record(i)))
+            {
+                continue;
+            }
+            chosen.entry(key).or_default().push(i);
+            if chosen.len() > need {
+                chosen.pop_first();
+            }
+        }
+        for i in chosen.into_values().flatten() {
+            top.add(view.record(i));
+        }
+        if let Some(f) = top.floor() {
+            floor.fetch_max(f, Ordering::Relaxed);
+        }
     }
-    Ok((out, scanned))
+    Ok((top, rows))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::logstore::parquet::records;
+
+    /// The reader as it was before the page cost followed the page: every
+    /// record of an hour, sorted, with the rule for copies made explicit
+    /// (a record is its place: copies that are the same are one). What
+    /// `run` answers must be the same.
+    pub(crate) async fn reference_run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
+        let limit = q.limit.max(1);
+        let to = match q.before {
+            Some((t, ..)) => q.to_ns.min(t.saturating_add(1)),
+            None => q.to_ns,
+        };
+        let mut page = Page::default();
+        if to <= q.from_ns {
+            return Ok(page);
+        }
+        let first = q.from_ns.div_euclid(HOUR_NS);
+        let mut hour = (to - 1).div_euclid(HOUR_NS);
+        while hour >= first {
+            let dir = layout::hour(&bucket.prefix, &q.environment, hour);
+            let (m, files) = manifest::hour(bucket.store.as_ref(), &dir).await?;
+            let live: Vec<ObjectMeta> = m.live(&files).into_iter().cloned().collect();
+            page.scanned.hours += 1;
+            let read: Vec<(Vec<Record>, Scanned)> = futures::stream::iter(live)
+                .map(|f| reference_read_file(bucket.store.clone(), f, q))
+                .buffered(PARALLEL_FILES)
+                .try_collect()
+                .await?;
+            let mut found = vec![];
+            for (recs, s) in read {
+                page.scanned.files += 1;
+                page.scanned.row_groups += s.row_groups;
+                page.scanned.row_groups_skipped += s.row_groups_skipped;
+                page.scanned.rows += s.rows;
+                found.extend(recs);
+            }
+            found.sort_by_key(|r| std::cmp::Reverse(r.place()));
+            found.dedup_by_key(|r| r.place());
+            page.records.extend(found);
+            if page.records.len() >= limit {
+                page.records.truncate(limit);
+                page.next = page.records.last().map(Record::place);
+                break;
+            }
+            hour -= 1;
+        }
+        Ok(page)
+    }
+
+    /// The records of a file that answer the query.
+    async fn reference_read_file(
+        store: Arc<dyn ObjectStore>,
+        file: ObjectMeta,
+        q: &Query,
+    ) -> Result<(Vec<Record>, Scanned), String> {
+        let fail = |e: &dyn std::fmt::Display| format!("{}: {e}", file.location);
+        let reader = crate::logstore::io::Reader::new(store, &file);
+        let mut builder = ParquetRecordBatchStreamBuilder::new(reader)
+            .await
+            .map_err(|e| fail(&e))?;
+        let meta = builder.metadata().clone();
+        let columns = meta.file_metadata().schema_descr().columns().to_vec();
+        let index = |name: &str| columns.iter().position(|c| c.name() == name);
+        let (time, status) = (index("timestamp"), index("status"));
+        let blooms: Vec<(usize, Vec<u8>)> = q
+            .blooms()
+            .into_iter()
+            .filter_map(|(c, v)| index(c).map(|i| (i, v)))
+            .collect();
+        let mut scanned = Scanned::default();
+        let mut groups = vec![];
+        'groups: for (i, rg) in meta.row_groups().iter().enumerate() {
+            scanned.row_groups += 1;
+            if let Some(Statistics::Int64(s)) = time.and_then(|c| rg.column(c).statistics()) {
+                if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                    if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, ..)| lo > t) {
+                        scanned.row_groups_skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            if let (Some((want_lo, want_hi)), Some(Statistics::Int32(s))) =
+                (q.status, status.and_then(|c| rg.column(c).statistics()))
+            {
+                if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
+                    if hi < i32::from(want_lo) || lo > i32::from(want_hi) {
+                        scanned.row_groups_skipped += 1;
+                        continue;
+                    }
+                }
+            }
+            for (c, v) in &blooms {
+                if let Some(sbbf) = builder
+                    .get_row_group_column_bloom_filter(i, *c)
+                    .await
+                    .map_err(|e| fail(&e))?
+                {
+                    if !sbbf.check(v.as_slice()) {
+                        scanned.row_groups_skipped += 1;
+                        continue 'groups;
+                    }
+                }
+            }
+            groups.push(i);
+        }
+        let mut out = vec![];
+        if groups.is_empty() {
+            return Ok((out, scanned));
+        }
+        let mut stream = builder
+            .with_row_groups(groups)
+            .with_batch_size(8192)
+            .build()
+            .map_err(|e| fail(&e))?;
+        while let Some(batch) = stream.next().await {
+            let batch = batch.map_err(|e| fail(&e))?;
+            scanned.rows += batch.num_rows();
+            out.extend(records(&batch)?.into_iter().filter(|r| q.matches(r)));
+        }
+        Ok((out, scanned))
+    }
+
     use crate::logstore::bucket;
     use crate::logstore::writer::{Config, Writer};
     use object_store::ObjectStoreExt;
@@ -430,6 +848,124 @@ pub(crate) mod tests {
         assert_eq!((p.records.len(), p.scanned.rows), (0, 0));
     }
 
+    /// Pages, followed cursor by cursor, are what the reader that sorted
+    /// every record of an hour gave: same records, same order, same cursors.
+    #[tokio::test]
+    async fn pages_are_those_of_the_reader_that_read_everything() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut seed = 11u64;
+        let mut rnd = |m: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % m
+        };
+        // three hours; times on a coarse grid so many are equal
+        let mut recs = vec![];
+        for i in 0..1600u32 {
+            let ns = T0 - HOUR_NS + (rnd(3 * 3600) as i64) * 1_000_000_000;
+            let mut r = rec(i, ns);
+            r.id = (u128::from(rnd(1 << 20)) << 32) | u128::from(i);
+            r.uri = Some(match i % 11 {
+                0 => format!("/caf\u{e9}/{i}/\u{c9}t\u{e9}"),
+                1 => format!("/kelvin/\u{212a}/{i}"),
+                _ => format!("/items/{i}?q=Find-Me-{}", i % 97),
+            });
+            r.user_agent = (i % 4 == 0).then(|| format!("Agent/{}", i % 13));
+            r.upstream_addr = (i % 3 == 0).then(|| format!("10.9.0.{}:80", i % 6));
+            r.kind = if i % 17 == 0 {
+                "stream".into()
+            } else {
+                "http".into()
+            };
+            r.trace_id = (i % 5 != 0).then(|| format!("{:032x}", i % 400 + 1));
+            recs.push(r);
+        }
+        // files that overlap in time, and some records sent twice
+        let b = bucket::open(tmp.path().join("bucket").to_str().unwrap()).unwrap();
+        let mut c = Config::new(tmp.path().join("wal"));
+        c.environment = "prod".into();
+        let mut w = Writer::open(c, b.clone()).unwrap();
+        let mut order: Vec<usize> = (0..recs.len()).collect();
+        for i in (1..order.len()).rev() {
+            order.swap(i, rnd(i as u64 + 1) as usize);
+        }
+        for chunk in order.chunks(300) {
+            for &i in chunk {
+                w.push(&recs[i]).unwrap();
+                if i % 23 == 0 {
+                    w.push(&recs[(i + 7) % recs.len()]).unwrap();
+                }
+                // a copy that differs, in another file
+                if i % 31 == 0 {
+                    let mut c = recs[(i + 3) % recs.len()].clone();
+                    c.status = 299;
+                    w.push(&c).unwrap();
+                }
+            }
+            w.flush().await.unwrap();
+        }
+        let mut queries = vec![query()];
+        let some = |v: &str| Some(v.to_string());
+        for f in 0..16 {
+            let mut q = query();
+            match f {
+                0 => q.route_id = some("r1"),
+                1 => q.consumer = some("alice"),
+                2 => q.client_ip = some("10.0.0.3"),
+                3 => q.trace_id = Some(format!("{:032x}", 77)),
+                4 => q.trace_id = Some(format!("{:032X}", 0xabc)),
+                5 => q.trace_id = some("not-a-trace"),
+                6 => q.method = some("GET"),
+                7 => q.kind = some("stream"),
+                8 => q.status = Some((500, 599)),
+                9 => q.min_latency_ms = Some(2000.0),
+                10 => q.text = some("FIND-me-42"),
+                11 => q.text = some("\u{c9}T\u{c9}"),
+                12 => q.text = some("k/"),
+                13 => q.text = some("agent/7"),
+                14 => {
+                    q.host = some("api.test");
+                    q.status = Some((404, 404));
+                    q.text = some("10.9.0.");
+                }
+                _ => q.text = some(""),
+            }
+            queries.push(q);
+        }
+        let mut q = query();
+        q.from_ns = T0 - HOUR_NS / 2;
+        q.to_ns = T0 + HOUR_NS / 3;
+        queries.push(q);
+        for base in queries {
+            for limit in [1, 7, 50, 1000] {
+                let mut q = Query {
+                    limit,
+                    ..base.clone()
+                };
+                let mut pages = 0;
+                loop {
+                    let got = run(&b, &q).await.unwrap();
+                    let want = reference_run(&b, &q).await.unwrap();
+                    let ids = |p: &Page| {
+                        p.records
+                            .iter()
+                            .map(|r| (r.time_ns, r.id))
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(ids(&got), ids(&want), "{q:?}");
+                    assert_eq!(got.records, want.records, "{q:?}");
+                    assert_eq!(got.next, want.next, "{q:?}");
+                    pages += 1;
+                    match got.next {
+                        Some(n) if pages < 12 => q.before = Some(n),
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn a_record_uploaded_twice_is_returned_once() {
         let tmp = tempfile::tempdir().unwrap();
@@ -441,5 +977,186 @@ pub(crate) mod tests {
         b.store.put(&path, bytes.into()).await.unwrap();
         let p = run(&b, &query()).await.unwrap();
         assert_eq!(p.records.len(), 5);
+    }
+}
+
+#[cfg(test)]
+mod review65 {
+    use super::tests::{rec, reference_run, store};
+    use super::*;
+    use object_store::ObjectStoreExt;
+    const T: i64 = 1_797_933_600_000_000_000;
+    fn base(limit: usize) -> Query {
+        Query {
+            environment: "prod".into(),
+            from_ns: T,
+            to_ns: T + HOUR_NS,
+            limit,
+            ..Query::default()
+        }
+    }
+    async fn compare(b: &Bucket, q: &Query) -> Page {
+        let p = run(b, q).await.unwrap();
+        let r = reference_run(b, q).await.unwrap();
+        assert_eq!(p.next, r.next);
+        assert_eq!(p.records.len(), r.records.len());
+        for (a, z) in p.records.iter().zip(&r.records) {
+            assert_eq!(a, z);
+        }
+        p
+    }
+    #[tokio::test]
+    async fn all_cursors_for_many_overlapping_files_and_resends() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut v = Vec::new();
+        for idx in 0..249u32 {
+            let mut r = rec(idx, T + i64::from((idx * 17) % 4));
+            r.service_id = (idx % 2 == 1).then(|| format!("s{}", idx % 3));
+            r.id = (u128::MAX - u128::from(idx)) ^ (1 << 112);
+            if idx % 13 == 0 {
+                r.uri = Some("K cafÉ İ".into());
+            }
+            v.push(r);
+        }
+        v.extend_from_within(0..88);
+        let b = store(dir.path(), &v, 17).await;
+        for mut q in [
+            base(13),
+            Query {
+                service_id: Some("s0".into()),
+                ..base(4)
+            },
+            Query {
+                text: Some("k CAFÉ".into()),
+                ..base(1)
+            },
+            Query {
+                text: Some("i\u{307}".into()),
+                ..base(3)
+            },
+        ] {
+            let mut count = 0;
+            loop {
+                let page = compare(&b, &q).await;
+                count += page.records.len();
+                if let Some(next) = page.next {
+                    assert!(q.before.is_none_or(|c| next < c));
+                    q.before = Some(next);
+                } else {
+                    break;
+                }
+            }
+            assert_eq!(
+                count,
+                v[..249]
+                    .iter()
+                    .filter(|r| Query {
+                        before: None,
+                        ..q.clone()
+                    }
+                    .matches(r))
+                    .count()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn multiple_groups_in_one_file_and_rare_old_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = crate::logstore::bucket::open(dir.path().to_str().unwrap()).unwrap();
+        let v: Vec<_> = (0..66_001).map(|n| rec(n, T + i64::from(n))).collect();
+        let path = layout::hour(&b.prefix, "prod", T / HOUR_NS).join("a-1-2.parquet");
+        let data = crate::logstore::parquet::encode(&v, vec![]).unwrap();
+        b.store.put(&path, data.into()).await.unwrap();
+        let p = compare(&b, &base(100)).await;
+        eprintln!("one file with 2 groups {:?}", p.scanned);
+        assert_eq!(
+            (
+                p.scanned.row_groups,
+                p.scanned.row_groups_skipped,
+                p.scanned.rows
+            ),
+            (2, 1, 465)
+        );
+        let p = compare(
+            &b,
+            &Query {
+                before: Some((T + 65_548, u128::MAX, u64::MAX)),
+                ..base(80)
+            },
+        )
+        .await;
+        assert_eq!(p.records.len(), 80);
+        let p = compare(
+            &b,
+            &Query {
+                text: Some("/ITEMS/8?".to_owned()),
+                ..base(1)
+            },
+        )
+        .await;
+        assert_eq!(p.records[0].id, v[8].id);
+        let p = compare(
+            &b,
+            &Query {
+                trace_id: v[8].trace_id.clone(),
+                ..base(1)
+            },
+        )
+        .await;
+        assert_eq!(p.records[0].id, v[8].id);
+        eprintln!("trace {:?}", p.scanned);
+    }
+
+    #[tokio::test]
+    async fn same_id_distinct_ns_in_one_millisecond() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Record {
+            id: Record::new_id(T + 10),
+            ..rec(12, T + 10)
+        };
+        let z = Record {
+            time_ns: T + 12,
+            ..a.clone()
+        };
+        let b = store(d.path(), &[a, z, rec(1, T + 1)], 10).await;
+        let q = base(2);
+        for p in [
+            reference_run(&b, &q).await.unwrap(),
+            run(&b, &q).await.unwrap(),
+        ] {
+            eprintln!(
+                "time/id {:?}, cursor {:?}",
+                p.records
+                    .iter()
+                    .map(|r| (r.time_ns, r.id))
+                    .collect::<Vec<_>>(),
+                p.next
+            );
+        }
+        compare(&b, &q).await;
+    }
+
+    #[tokio::test]
+    async fn same_key_conflicting_payload_inside_one_batch() {
+        let d = tempfile::tempdir().unwrap();
+        let a = Record {
+            id: Record::new_id(T + 10),
+            ..rec(12, T + 10)
+        };
+        let z = Record {
+            status: 503,
+            ..a.clone()
+        };
+        let b = store(d.path(), &[a, z], 10).await;
+        for limit in [1, 2] {
+            let q = base(limit);
+            eprintln!(
+                "limit={limit} status old={} new={}",
+                reference_run(&b, &q).await.unwrap().records[0].status,
+                run(&b, &q).await.unwrap().records[0].status
+            );
+            compare(&b, &q).await;
+        }
     }
 }
