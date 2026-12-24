@@ -14,7 +14,7 @@ The files in .spdx-exceptions are the others:
 - generated ones are skipped;
 - third-party ones must keep their own credit;
 - adapted ones must keep their credit and still name their license with an
-  SPDX line.
+  SPDX line matching the expression in the list.
 
 Covered: source code (see COMMENT). Not covered: SQL migrations, YAML, Helm
 templates, Markdown, JSON, CSS and HTML.
@@ -23,6 +23,7 @@ templates, Markdown, JSON, CSS and HTML.
 """
 
 import fnmatch
+import os
 import re
 import subprocess
 import sys
@@ -37,7 +38,7 @@ COMMENT = {
     ".lua": "--",
 }
 
-# how far into a file the header and the credits are looked for
+# how far into the opening comments to look for third-party and adapted credits
 HEAD_LINES = 10
 KINDS = ("generated", "third-party", "adapted")
 
@@ -47,10 +48,11 @@ class Exception_:
     pattern: str
     kind: str
     credit: str
+    spdx: str = ""
 
 
 def parse_exceptions(text):
-    """`<path or glob> <kind> [credit text]` per line; `#` starts a comment."""
+    """Read the rules in .spdx-exceptions, skipping comments and blank lines."""
     out = []
     for n, line in enumerate(text.splitlines(), 1):
         line = line.strip()
@@ -60,17 +62,28 @@ def parse_exceptions(text):
         if len(parts) < 2 or parts[1] not in KINDS:
             raise ValueError(f".spdx-exceptions:{n}: <path> {'|'.join(KINDS)} [credit]")
         credit = parts[2] if len(parts) == 3 else ""
+        spdx = ""
+        if parts[1] == "adapted":
+            expression, _, credit = credit.partition("|")
+            spdx, credit = expression.strip(), credit.strip()
+            if not spdx or not credit:
+                raise ValueError(f".spdx-exceptions:{n}: expected adapted <SPDX> | <credit>")
         if parts[1] != "generated" and not credit:
             raise ValueError(f".spdx-exceptions:{n}: {parts[1]} needs the credit it keeps")
-        out.append(Exception_(parts[0], parts[1], credit))
+        out.append(Exception_(parts[0], parts[1], credit, spdx))
     return out
 
 
-def head(text):
+def header(text, comment):
+    """Opening comments and blank lines, preserving positions after any shebang."""
     lines = text.splitlines()
-    if lines and lines[0].startswith("#!"):
+    # A Rust inner attribute such as #![allow(dead_code)] is code.
+    if lines and re.match(r"^#![ \t]*/", lines[0]):
         lines = lines[1:]
-    return lines[:HEAD_LINES]
+    for i, line in enumerate(lines):
+        if line.strip() and not line.lstrip().startswith(comment):
+            return lines[:i]
+    return lines
 
 
 def check(paths, read, exceptions):
@@ -86,24 +99,27 @@ def check(paths, read, exceptions):
             used.add(rule)
         if rule and rule.kind == "generated":
             continue
-        lines = head(read(path))
+        lines = header(read(path), c)
         q = re.escape(c)
         if rule:
+            lines = lines[:HEAD_LINES]
             if not any(rule.credit in line for line in lines):
                 problems.append(f"{path}: lost its credit {rule.credit!r}")
-            if rule.kind == "adapted" and not any(
-                re.match(rf"{q} SPDX-License-Identifier: \S", line) for line in lines
-            ):
-                problems.append(f"{path}: adapted, but has no SPDX-License-Identifier line")
+            if rule.kind == "adapted":
+                ids = [line.rstrip() for line in lines
+                       if re.match(rf"\s*{q}\s*SPDX-License-Identifier:", line)]
+                if ids != [f"{c} SPDX-License-Identifier: {rule.spdx}"]:
+                    problems.append(f"{path}: expected SPDX-License-Identifier: {rule.spdx}")
             continue
-        copyright = any(re.match(rf"{q} Copyright \d{{4}}(-\d{{4}})? FuseOne\b", l) for l in lines)
-        spdx = any(re.fullmatch(rf"{q} SPDX-License-Identifier: Apache-2\.0\s*", l) for l in lines)
-        if not (copyright and spdx):
-            missing = [w for w, ok in (("Copyright FuseOne", copyright), ("SPDX", spdx)) if not ok]
+        if (len(lines) < 2
+                or not re.fullmatch(rf"{q} Copyright \d{{4}}(-\d{{4}})? FuseOne\s*", lines[0])
+                or lines[1].rstrip() != f"{c} SPDX-License-Identifier: Apache-2.0"):
             problems.append(
-                f"{path}: no {' or '.join(missing)} line in its first {HEAD_LINES} "
+                f"{path}: expected two opening lines after any shebang "
                 f"({c} Copyright 2026 FuseOne / {c} SPDX-License-Identifier: Apache-2.0)"
             )
+        elif any(re.match(rf"\s*{q}\s*SPDX-License-Identifier:", line) for line in lines[2:]):
+            problems.append(f"{path}: multiple SPDX-License-Identifier lines in the header")
     for e in exceptions:
         if e not in used:
             problems.append(f".spdx-exceptions: {e.pattern} matches no file")
@@ -112,7 +128,9 @@ def check(paths, read, exceptions):
 
 def main():
     root = Path(subprocess.check_output(["git", "rev-parse", "--show-toplevel"], text=True).strip())
-    paths = subprocess.check_output(["git", "ls-files"], cwd=root, text=True).splitlines()
+    # Git otherwise quotes some paths, including names with non-ASCII characters.
+    tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+    paths = (os.fsdecode(p) for p in tracked.split(b"\0") if p)
     exceptions = parse_exceptions((root / ".spdx-exceptions").read_text())
     read = lambda p: (root / p).read_text(errors="replace")
     problems = check([p for p in paths if (root / p).is_file()], read, exceptions)

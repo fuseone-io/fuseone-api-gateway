@@ -3,7 +3,11 @@
 
 """Tests of check_spdx.py: python3 -m unittest discover -s scripts"""
 
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from check_spdx import Exception_, check, parse_exceptions
 
@@ -12,6 +16,25 @@ OWN_RS = "// Copyright 2026 FuseOne\n// SPDX-License-Identifier: Apache-2.0\n\nf
 
 def run(files, exceptions=""):
     return check(sorted(files), files.__getitem__, parse_exceptions(exceptions))
+
+
+class TrackedFiles(unittest.TestCase):
+    def test_git_quoted_names_are_checked(self):
+        script = Path(__file__).resolve().with_name("check_spdx.py")
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            subprocess.run(["git", "config", "--local", "core.quotePath", "true"], cwd=root, check=True)
+            (root / ".spdx-exceptions").write_text("")
+            names = ["ação.ts", 'a"b.rs', "a\tb.go"]
+            for name in names:
+                (root / name).write_text("")
+            subprocess.run(["git", "add", "-f", "--", *names], cwd=root, check=True)
+            result = subprocess.run([sys.executable, "-B", str(script)], cwd=root,
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            for name in names:
+                self.assertIn(name, result.stdout)
 
 
 class Own(unittest.TestCase):
@@ -40,6 +63,28 @@ class Own(unittest.TestCase):
         body = "\n" * 12
         self.assertEqual(len(run({"late.rs": "fn a() {}\n" + body + OWN_RS})), 1)
 
+    def test_code_before_the_header_is_too_late_even_on_line_two(self):
+        self.assertEqual(len(run({"a.rs": "fn a() {}\n" + OWN_RS})), 1)
+        self.assertEqual(len(run({"a.rs": "#![allow(dead_code)]\n" + OWN_RS})), 1)
+
+    def test_header_text_in_a_string_is_not_a_header(self):
+        body = "export const example = `\n" + OWN_RS + "`\n"
+        self.assertEqual(len(run({"a.ts": body})), 1)
+
+    def test_header_lines_are_consecutive_and_in_order(self):
+        copyright, spdx = OWN_RS.splitlines()[:2]
+        for lines in ([spdx, copyright], [copyright, "// other", spdx]):
+            with self.subTest(lines=lines):
+                self.assertEqual(len(run({"a.rs": "\n".join(lines)})), 1)
+
+    def test_conflicting_spdx_in_the_header_is_reported(self):
+        text = OWN_RS.replace("\n\n", "\n// SPDX-License-Identifier: MIT\n\n")
+        self.assertEqual(len(run({"a.rs": text})), 1)
+
+    def test_the_copyright_line_names_the_project_exactly(self):
+        self.assertEqual(len(run({"a.rs": OWN_RS.replace("FuseOne", "FuseOne Labs")})), 1)
+        self.assertEqual(run({"a.rs": OWN_RS.replace("2026", "2025-2026")}), [])
+
     def test_another_license_is_not_ours(self):
         files = {"m.rs": "// Copyright 2026 FuseOne\n// SPDX-License-Identifier: Apache-2.0 AND MIT\n"}
         self.assertEqual(len(run(files)), 1)
@@ -63,15 +108,36 @@ class Exceptions(unittest.TestCase):
             "// SPDX-License-Identifier: Apache-2.0\n"
             "// Adapted from fusescope-engine's fs-wal, Copyright FuseOne.\n"
         )
-        listed = "wal/*.rs adapted Adapted from fusescope-engine\n"
+        listed = "wal/*.rs adapted Apache-2.0 | Adapted from fusescope-engine\n"
         self.assertEqual(run({"wal/a.rs": wal}, listed), [])
         self.assertEqual(len(run({"wal/a.rs": OWN_RS}, listed)), 1, "credit removed")
         no_spdx = "// Adapted from fusescope-engine's fs-wal.\n"
         self.assertEqual(len(run({"wal/a.rs": no_spdx}, listed)), 1, "no SPDX line")
 
+    def test_credit_must_be_in_the_opening_comments(self):
+        text = '// SPDX-License-Identifier: Apache-2.0\nconst NAME: &str = "upstream";\n'
+        for kind in ("adapted Apache-2.0 |", "third-party"):
+            with self.subTest(kind=kind):
+                problems = run({"a.rs": text}, f"a.rs {kind} upstream\n")
+                self.assertEqual(len(problems), 1)
+                self.assertIn("credit", problems[0])
+
     def test_an_adapted_file_may_name_more_licenses(self):
         both = "// SPDX-License-Identifier: Apache-2.0 AND MIT\n// Ported from graphql-lua.\n"
-        self.assertEqual(run({"g.rs": both}, "g.rs adapted graphql-lua\n"), [])
+        rule = "g.rs adapted Apache-2.0 AND MIT | graphql-lua\n"
+        self.assertEqual(run({"g.rs": both}, rule), [])
+
+    def test_an_adapted_file_must_keep_all_its_licenses(self):
+        rule = "g.rs adapted Apache-2.0 AND MIT | graphql-lua\n"
+        for value in ("Apache-2.0", "MIT", "?"):
+            with self.subTest(value=value):
+                text = f"// SPDX-License-Identifier: {value}\n// Ported from graphql-lua.\n"
+                self.assertEqual(len(run({"g.rs": text}, rule)), 1)
+
+    def test_incomplete_adapted_rules_are_reported(self):
+        for fields in ("Apache-2.0", "Apache-2.0 |", "| credit"):
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                parse_exceptions(f"x.rs adapted {fields}\n")
 
     def test_an_exception_that_matches_nothing_is_reported(self):
         problems = run({"a.rs": OWN_RS}, "gone.rs generated\n")

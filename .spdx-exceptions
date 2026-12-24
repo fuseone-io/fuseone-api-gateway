@@ -1,10 +1,15 @@
 # Source files that do not carry the FuseOne header, checked by
-# scripts/check_spdx.py: `<path or glob> <kind> [the credit they keep]`.
+# scripts/check_spdx.py. Each line starts with a path or glob.
 #
-# generated    made by a tool; skipped
-# third-party  someone else's file, kept as it is; its credit must stay
-# adapted      derived from another project; its credit must stay, with an
-#              SPDX-License-Identifier line for the license it is under
+# generated                                    made by a tool; skipped
+# third-party <credit>                         someone else's file, kept as
+#                                              it is; its credit must stay
+# adapted <SPDX expression> | <credit>         derived from another project;
+#                                              its credit must stay, and its
+#                                              one SPDX line must name exactly
+#                                              that expression
+#
+# Credits are looked for in the file's opening comments.
 
 # generated
 *.pb.go generated
@@ -16,7 +21,7 @@ gateway/bench/grpc/grpcbin.proto third-party grpcbin's API (github.com/moul/pb
 gateway/bench/grpc/hello.proto third-party grpcbin's hello service
 
 # adapted
-gateway/src/logstore/wal/*.rs adapted Adapted from fusescope-engine's fs-wal
-gateway/src/plugins/traffic/limit_count.rs adapted taken from Apache APISIX 3.21
-gateway/src/plugins/transform/grpc_transcode/luapb.rs adapted Ported to Rust from Apache APISIX 3.21's grpc-transcode
-gateway/src/plugins/cache/graphql_parse.rs adapted ported from graphql-lua 0.0.2
+gateway/src/logstore/wal/*.rs adapted Apache-2.0 | Adapted from fusescope-engine's fs-wal
+gateway/src/plugins/traffic/limit_count.rs adapted Apache-2.0 | taken from Apache APISIX 3.21
+gateway/src/plugins/transform/grpc_transcode/luapb.rs adapted Apache-2.0 AND MIT | Ported to Rust from Apache APISIX 3.21's grpc-transcode
+gateway/src/plugins/cache/graphql_parse.rs adapted Apache-2.0 AND MIT | ported from graphql-lua 0.0.2
