@@ -11,6 +11,7 @@ import { useEnvironmentStore } from "@/stores/environment-store"
 import { usePlatformFlowStore } from "@/stores/platform-flow-store"
 import { useSecretManagerStore } from "@/stores/secret-manager-store"
 import { useDataPlaneStore } from "@/stores/data-plane-store"
+import { useWafProfileStore } from "@/stores/waf-profile-store"
 import { EnvironmentScope } from "@/components/environment-scope"
 
 /** A fetch whose answers the test releases one by one. */
@@ -87,6 +88,11 @@ describe("switching environment", () => {
     usePlatformFlowStore.setState({ flows: [{ id: "orders" } as never] })
     useSecretManagerStore.setState({ managers: [{ id: "vault/prod" } as never] })
     useDataPlaneStore.setState({ dataPlanes: [{ name: "edge" } as never], revision: 9 })
+    useWafProfileStore.setState({
+      profiles: [{ id: "public" }],
+      routes: [{ id: "r", label: "r", detail: "" }],
+      services: [{ id: "s", label: "s", detail: "" }],
+    })
 
     useEnvironmentStore.getState().setActiveEnvironment("env-b")
 
@@ -94,6 +100,8 @@ describe("switching environment", () => {
     expect(useSecretManagerStore.getState().managers).toEqual([])
     expect(useDataPlaneStore.getState().dataPlanes).toEqual([])
     expect(useDataPlaneStore.getState().revision).toBe(0)
+    const waf = useWafProfileStore.getState()
+    expect([waf.profiles, waf.routes, waf.services]).toEqual([[], [], []])
   })
 
   it("does not let a list read in A fill B", async () => {

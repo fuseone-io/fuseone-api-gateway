@@ -22,47 +22,101 @@ import (
 type fakeFlowStore struct {
 	env   uuid.UUID
 	items map[string]json.RawMessage
+	// resources of other kinds, by kind then id
+	others map[string]map[string]json.RawMessage
+	// mu is the environment's lock: Write holds it while it checks
+	mu sync.Mutex
+	// duringCheck, when set, runs inside a Write's check
+	duringCheck func()
+	// fail, when set, fails every read and write
+	fail error
 }
 
-func (f *fakeFlowStore) check(env uuid.UUID, kind string) {
-	if env != f.env || kind != "platform_flows" {
-		panic("wrong environment or kind")
+func (f *fakeFlowStore) Write(_ context.Context, env uuid.UUID, w repository.Write) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fail != nil {
+		return 0, f.fail
 	}
+	if w.Check != nil {
+		list := func(kind string) ([]json.RawMessage, error) {
+			out := []json.RawMessage{}
+			for _, v := range f.bucket(env, kind) {
+				out = append(out, v)
+			}
+			if f.duringCheck != nil {
+				f.duringCheck()
+			}
+			return out, nil
+		}
+		if err := w.Check(list); err != nil {
+			return 0, err
+		}
+	}
+	b := f.bucket(env, w.Kind)
+	switch {
+	case w.Delete:
+		delete(b, w.ID)
+	case w.Create:
+		if _, ok := b[w.ID]; ok {
+			return 0, repository.ErrExists
+		}
+		b[w.ID] = w.Value
+	default:
+		b[w.ID] = w.Value
+	}
+	return 1, nil
+}
+
+// bucket is where the store keeps `kind`: items for platform flows.
+func (f *fakeFlowStore) bucket(env uuid.UUID, kind string) map[string]json.RawMessage {
+	if env != f.env {
+		panic("wrong environment")
+	}
+	if kind == "platform_flows" {
+		return f.items
+	}
+	if f.others == nil {
+		f.others = map[string]map[string]json.RawMessage{}
+	}
+	if f.others[kind] == nil {
+		f.others[kind] = map[string]json.RawMessage{}
+	}
+	return f.others[kind]
 }
 
 func (f *fakeFlowStore) List(_ context.Context, env uuid.UUID, kind string) ([]json.RawMessage, error) {
-	f.check(env, kind)
+	if f.fail != nil {
+		return nil, f.fail
+	}
 	out := []json.RawMessage{}
-	for _, v := range f.items {
+	for _, v := range f.bucket(env, kind) {
 		out = append(out, v)
 	}
 	return out, nil
 }
 
 func (f *fakeFlowStore) Get(_ context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error) {
-	f.check(env, kind)
-	v, ok := f.items[id]
+	v, ok := f.bucket(env, kind)[id]
 	return v, ok, nil
 }
 
 func (f *fakeFlowStore) Put(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
-	f.check(env, kind)
-	f.items[id] = value
+	f.bucket(env, kind)[id] = value
 	return 1, nil
 }
 
 func (f *fakeFlowStore) Insert(_ context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error) {
-	f.check(env, kind)
-	if _, ok := f.items[id]; ok {
+	b := f.bucket(env, kind)
+	if _, ok := b[id]; ok {
 		return 0, repository.ErrExists
 	}
-	f.items[id] = value
+	b[id] = value
 	return 1, nil
 }
 
 func (f *fakeFlowStore) Delete(_ context.Context, env uuid.UUID, kind, id string) (int64, error) {
-	f.check(env, kind)
-	delete(f.items, id)
+	delete(f.bucket(env, kind), id)
 	return 1, nil
 }
 
@@ -254,5 +308,19 @@ func TestCreatingAFlowWithAnIDInUse(t *testing.T) {
 	// an update still replaces
 	if w := call(r, "PUT", "/platform-flows/auth", `{"name":"Edited"}`); w.Code != http.StatusOK {
 		t.Fatalf("update: %d", w.Code)
+	}
+}
+
+// A flow binds a WAF profile that exists: fuseone-gw answers 503 on its
+// routes otherwise.
+func TestAFlowBindsAnExistingWafProfile(t *testing.T) {
+	r, store, _ := flowRouter(t)
+	body := `{"stage":"pre","uris":["/*"],"plugins":{"waf":{"profile":"edge"}}}`
+	if w := call(r, "PUT", "/platform-flows/f", body); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing profile: %d %s", w.Code, w.Body)
+	}
+	store.bucket(store.env, "waf_profiles")["edge"] = json.RawMessage(`{"id":"edge"}`)
+	if w := call(r, "PUT", "/platform-flows/f", body); w.Code != http.StatusOK {
+		t.Fatalf("existing profile: %d %s", w.Code, w.Body)
 	}
 }

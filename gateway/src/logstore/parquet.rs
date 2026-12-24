@@ -1,7 +1,8 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-//! The Parquet file of the log store: its schema (version 1) and encoding.
+//! The Parquet file of the log store: its schema (version 2) and encoding.
+//! Version 2 adds the WAF's verdict; version 1 files are read with none.
 //!
 //! Rows are sorted by time. Files are zstd-compressed, with statistics per
 //! page and bloom filters on the columns looked up by value (trace, route,
@@ -23,7 +24,7 @@ use parquet::schema::types::ColumnPath;
 use std::sync::{Arc, OnceLock};
 
 /// Version of the schema below.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Rows per row group: the unit a reader skips by statistics and blooms.
 const ROW_GROUP_ROWS: usize = 65_536;
@@ -62,6 +63,9 @@ pub fn schema() -> SchemaRef {
                 utf8("user_agent", true),
                 Field::new("trace_id", DataType::FixedSizeBinary(16), true),
                 Field::new("span_id", DataType::FixedSizeBinary(8), true),
+                utf8("waf_profile", true),
+                utf8("waf_verdict", true),
+                utf8("waf_rules", true),
             ];
             let metadata = [
                 ("fuseone.signal".to_string(), "access_logs".to_string()),
@@ -180,6 +184,9 @@ pub fn sorted_batch(rows: &[&Record]) -> Result<RecordBatch, String> {
         strings(&|r| r.user_agent.as_deref()),
         fixed(rows, |r| r.trace_id.as_deref().and_then(hex_bytes::<16>))?,
         fixed(rows, |r| r.span_id.as_deref().and_then(hex_bytes::<8>))?,
+        strings(&|r| r.waf_profile.as_deref()),
+        strings(&|r| r.waf_verdict.as_deref()),
+        strings(&|r| r.waf_rules.as_deref()),
     ];
     RecordBatch::try_new(schema(), columns).map_err(|e| e.to_string())
 }
@@ -254,6 +261,10 @@ pub struct Rows<'a> {
     user_agent: &'a arrow_array::StringArray,
     trace_id: &'a arrow_array::FixedSizeBinaryArray,
     span_id: &'a arrow_array::FixedSizeBinaryArray,
+    /// Added in version 2: `None` in files of version 1.
+    waf_profile: Option<&'a arrow_array::StringArray>,
+    waf_verdict: Option<&'a arrow_array::StringArray>,
+    waf_rules: Option<&'a arrow_array::StringArray>,
 }
 
 /// The text columns of a row, by name.
@@ -269,6 +280,9 @@ pub enum Text {
     ClientIp,
     UpstreamAddr,
     UserAgent,
+    WafProfile,
+    WafVerdict,
+    WafRules,
 }
 
 impl<'a> Rows<'a> {
@@ -301,6 +315,13 @@ impl<'a> Rows<'a> {
             user_agent: text("user_agent")?,
             trace_id: binary("trace_id")?,
             span_id: binary("span_id")?,
+            waf_profile: b
+                .column_by_name("waf_profile")
+                .map(|c| c.as_string::<i32>()),
+            waf_verdict: b
+                .column_by_name("waf_verdict")
+                .map(|c| c.as_string::<i32>()),
+            waf_rules: b.column_by_name("waf_rules").map(|c| c.as_string::<i32>()),
         })
     }
 
@@ -340,6 +361,14 @@ impl<'a> Rows<'a> {
             Text::ClientIp => self.client_ip,
             Text::UpstreamAddr => self.upstream_addr,
             Text::UserAgent => self.user_agent,
+            Text::WafProfile | Text::WafVerdict | Text::WafRules => {
+                let a = match c {
+                    Text::WafProfile => self.waf_profile,
+                    Text::WafVerdict => self.waf_verdict,
+                    _ => self.waf_rules,
+                };
+                return a.and_then(|a| a.is_valid(i).then(|| a.value(i)));
+            }
         };
         a.is_valid(i).then(|| a.value(i))
     }
@@ -385,6 +414,9 @@ impl<'a> Rows<'a> {
             user_agent: text(self.user_agent),
             trace_id: hex(self.trace_id),
             span_id: hex(self.span_id),
+            waf_profile: self.text(Text::WafProfile, i).map(str::to_string),
+            waf_verdict: self.text(Text::WafVerdict, i).map(str::to_string),
+            waf_rules: self.text(Text::WafRules, i).map(str::to_string),
         }
     }
 }
@@ -417,6 +449,7 @@ pub(crate) mod tests {
             user_agent: Some("curl/8".into()),
             trace_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
             span_id: Some("b7ad6b7169203331".into()),
+            ..Default::default()
         }
     }
 
@@ -434,6 +467,29 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn waf_verdicts_round_trip_and_older_files_have_none() {
+        let mut recs: Vec<Record> = (0..4).map(sample).collect();
+        recs[1].waf_profile = Some("public".into());
+        recs[1].waf_verdict = Some("blocked".into());
+        recs[1].waf_rules = Some(r#"[{"id":942100,"msg":"SQL injection"}]"#.into());
+        recs[2].waf_profile = Some("public".into());
+        recs[2].waf_verdict = Some("pass".into());
+        let back = decode(encode(&recs, vec![]).unwrap().into()).unwrap();
+        assert_eq!(back, recs);
+
+        // a version 1 file: without the WAF columns
+        let b = batch(&recs).unwrap();
+        let v1: Vec<usize> = (0..b.num_columns())
+            .filter(|&i| !b.schema().field(i).name().starts_with("waf_"))
+            .collect();
+        let old = records(&b.project(&v1).unwrap()).unwrap();
+        assert!(old
+            .iter()
+            .all(|r| r.waf_verdict.is_none() && r.waf_rules.is_none()));
+        assert_eq!(old[0], recs[0]);
+    }
+
+    #[test]
     fn files_are_compressed_with_blooms_and_metadata() {
         let records: Vec<Record> = (0..1000).map(sample).collect();
         let bytes = encode(&records, vec![("fuseone.writer".into(), "logs-0".into())]).unwrap();
@@ -447,7 +503,7 @@ pub(crate) mod tests {
         let kv = meta.key_value_metadata().unwrap();
         assert!(kv.iter().any(|k| k.key == "fuseone.writer"));
         let version = kv.iter().find(|k| k.key == "fuseone.schema_version");
-        assert_eq!(version.and_then(|k| k.value.as_deref()), Some("1"));
+        assert_eq!(version.and_then(|k| k.value.as_deref()), Some("2"));
         assert!(kv
             .iter()
             .any(|k| k.key == "fuseone.signal" && k.value.as_deref() == Some("access_logs")));

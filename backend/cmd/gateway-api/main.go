@@ -223,6 +223,9 @@ func main() {
 		return def.ID, nil
 	}
 	platformFlowHandler := handler.NewPlatformFlowHandler(gatewayConfigRepo, envOf, auditLogger)
+	// WAF profiles: fuseone-gw only too, bound by the routes and services
+	// they name and by platform flows.
+	wafProfileHandler := handler.NewWafProfileHandler(gatewayConfigRepo, envOf, auditLogger)
 	// fuseone-gw data planes: listed and revoked here, issued with the CLI.
 	dataPlaneHandler := handler.NewDataPlaneHandler(repository.NewDataPlaneRepository(pool),
 		gatewayConfigRepo, envOf, auditLogger)
@@ -431,6 +434,14 @@ func main() {
 			flows.POST("", middleware.RequirePermission("global_rules:write"), platformFlowHandler.Create)
 			flows.PUT("/:id", middleware.RequirePermission("global_rules:write"), platformFlowHandler.Update)
 			flows.DELETE("/:id", middleware.RequirePermission("global_rules:write"), platformFlowHandler.Delete)
+		}
+		wafProfiles := api.Group("/waf-profiles")
+		{
+			wafProfiles.GET("", middleware.RequirePermission("global_rules:read"), wafProfileHandler.List)
+			wafProfiles.GET("/:id", middleware.RequirePermission("global_rules:read"), wafProfileHandler.Get)
+			wafProfiles.POST("", middleware.RequirePermission("global_rules:write"), wafProfileHandler.Create)
+			wafProfiles.PUT("/:id", middleware.RequirePermission("global_rules:write"), wafProfileHandler.Update)
+			wafProfiles.DELETE("/:id", middleware.RequirePermission("global_rules:write"), wafProfileHandler.Delete)
 		}
 
 		// Plugins

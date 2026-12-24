@@ -503,7 +503,10 @@ or `stream`), `route_id`, `service_id`, `consumer`, `method`, `host`, `uri` (pat
 as sent), `status` (for a stream connection nginx's: 200, 502, or 1 when a plugin refused
 it), `client_ip`, `protocol`, `upstream_addr`, `upstream_status`, `latency_ms`,
 `upstream_latency_ms`, `request_bytes`, `response_bytes`, `user_agent`, `trace_id` and
-`span_id` (from the opentelemetry plugin's span, or the request's `traceparent`). Bodies are
+`span_id` (from the opentelemetry plugin's span, or the request's `traceparent`), and, on a
+route a WAF profile covers, `waf_profile`, `waf_verdict` (`pass`, `detected` or `blocked`)
+and `waf_rules` (the matched rules as JSON, `[{"id":942100,"msg":"..."}]`; schema version
+2, files of version 1 read with these empty). Bodies are
 not kept.
 
 Metrics of a data plane: `fuseone_gw_logstore_records_total` (by result: accepted, dropped,
@@ -538,12 +541,15 @@ fuseone-gw logs compact --store s3://my-logs/gw
 | `route_id`, `service_id`, `consumer`, `client_ip`, `trace_id`, `method`, `host`, `kind` | exact values |
 | `status` | `503`, `5xx` or `500-599` |
 | `min_latency_ms` | |
+| `waf` | `events` (detected or blocked), `pass`, `detected` or `blocked` |
+| `waf_profile`, `waf_rule` | the profile's id; a rule id among the matched ones |
 | `q` | case-insensitive text in the URI, host, user agent, upstream, route, consumer or client |
 | `limit`, `cursor` | page size (100, at most 1000) and the previous page's `next_cursor` |
 
 Only the hours of the range are listed. In each file, row groups are skipped by their time
-and status statistics, and by the bloom filters of `route_id`, `consumer`, `client_ip` and
-`trace_id`; the answer's `scanned` says how much was read. With `--token`, callers send
+and status statistics, by the bloom filters of `route_id`, `consumer`, `client_ip` and
+`trace_id`, and, for a `waf` query, by the null count of `waf_verdict` (files and row groups
+without WAF events are not read); the answer's `scanned` says how much was read. With `--token`, callers send
 `Authorization: Bearer`.
 
 The console's Logs page uses it: set its URL and token per environment in Settings →
@@ -591,17 +597,12 @@ fuseone-gw --config config.json --waf-rules crs.conf
 {
   "waf_profiles": [
     {"id": "public", "mode": "block", "paranoia_level": 1, "exclude": [933, 944],
-     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\""},
-    {"id": "watch"}
+     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\"",
+     "routes": ["checkout"], "services": ["shop"]},
+    {"id": "watch", "routes": ["orders"]}
   ],
   "platform_flows": [
-    {"id": "edge", "hosts": ["shop.example.com"], "plugins": {"waf": {"profile": "public"}}}
-  ],
-  "routes": [
-    {"id": "orders", "uri": "/orders/*", "upstream_id": "u1",
-     "plugins": {"waf": {"profile": "watch"}}},
-    {"id": "health", "uri": "/health", "upstream_id": "u1",
-     "plugins": {"waf": {"_meta": {"disable": true}}}}
+    {"id": "edge", "hosts": ["admin.example.com"], "plugins": {"waf": {"profile": "public"}}}
   ]
 }
 ```
@@ -614,16 +615,24 @@ fuseone-gw --config config.json --waf-rules crs.conf
 | `remove_rules` | — | Rules left out, by id or range: `"942100"`, `"942100-942199"` |
 | `directives` | — | SecLang run after the rule set: exceptions, custom rules. `Include` is refused |
 | `response` | `false` | Inspect responses too (status, headers and body), for detection only; off, no response rule runs |
-| `body_limit` | 1 MiB | Most request body bytes inspected |
+| `body_limit` | 1 MiB | Most request body bytes inspected, up to 64 MiB |
+| `routes` | — | Routes inspected, by id |
+| `services` | — | Services whose routes are inspected, by id |
 
-**Binding.** A `waf` entry among the plugins of a route, plugin config or
-service binds a profile: `{"profile": "<id>"}`. The route's entry wins over
-its plugin config's, which wins over its service's; `{"_meta": {"disable":
-true}}` turns the WAF off for that route. A platform flow's entry wins over
-all of them and cannot be turned off: platform teams use it to cover a whole
-host. A route bound to a profile that does not exist or does not compile is
-not served (503), so a typo never leaves it unprotected. Profiles a reload
-leaves unchanged are not compiled again.
+**Binding.** A profile names the routes and services it inspects: a route
+named by a profile uses it, the other routes of a service use the service's.
+The bindings live in the profiles, a resource only fuseone-gw has, so routes
+and services stay as the Admin API writes them; the console's WAF page edits
+both, and refuses a route or service two profiles name (the gateway does not
+serve such a route: 503). A platform flow binds a profile with a `waf` entry
+among its plugins, `{"profile": "<id>"}`: it wins over the routes' own and
+cannot be turned off, so platform teams use it to cover a whole host. A flow
+naming a profile that does not exist or does not compile is not served
+(503), so a typo never leaves its routes unprotected; the console refuses to
+delete a profile a flow binds. Reloads reuse a live engine when only
+labels or bindings change. Unbound profiles are checked when their definitions
+change. If no live engine remains, binding a profile builds one again.
+A failure to load the rule file is retried on the next snapshot build.
 
 **Order.** The WAF runs once the route is found, before any plugin
 (authentication included), on the request as the client sent it (the
@@ -631,7 +640,9 @@ client's `X-Forwarded-*`, not the gateway's); the body is read once for the
 WAF and the plugins. Requests that match no route answer 404 without
 inspection. `fuseone_gw_waf_requests_total{profile,verdict}` counts `pass`,
 `detected` and `blocked`; each match is logged at `warn` with the route,
-profile and rule ids. `--waf-error-log <file>` writes Coraza's error log, one
+profile and rule ids, and the access log record keeps the profile, the
+verdict and the matched rules (see Log store), which the console's WAF →
+Events tab lists: counts, the rules matched most, and each event. `--waf-error-log <file>` writes Coraza's error log, one
 line per logged match after each request's `X-CRS-Test` marker, for the CRS
 test runner.
 

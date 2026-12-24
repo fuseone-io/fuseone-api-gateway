@@ -59,7 +59,7 @@ pub struct CompiledRoute {
     /// Request body bytes to read before the plugins run, when a plugin that
     /// may run for this route reads the body.
     pub body_limit: Option<usize>,
-    /// The WAF profile bound to the route, its plugin config or service.
+    /// The WAF profile naming the route, else its service.
     pub waf: Option<Arc<crate::waf::Waf>>,
     /// Set when the route cannot be served safely. The route stays in the
     /// router and answers 503, so its traffic never falls through to a
@@ -323,13 +323,12 @@ pub struct Compiled {
     pub has_waf: bool,
 }
 
-/// Profiles by id, compiled or not.
-type Profiles = HashMap<String, Result<Arc<crate::waf::Waf>, String>>;
+use crate::waf::Profiles;
 
-/// The profile a `waf` entry binds, if it is not disabled.
-fn waf_binding(
+/// The profile a platform flow's `waf` entry binds, if it is not disabled.
+fn waf_entry(
     conf: Option<Value>,
-    profiles: &Profiles,
+    profiles: &Profiles<'_>,
     errors: &mut Vec<String>,
 ) -> Option<Arc<crate::waf::Waf>> {
     let conf = conf.filter(|c| !disabled(c))?;
@@ -337,8 +336,16 @@ fn waf_binding(
         errors.push("waf: profile is required".into());
         return None;
     };
+    waf_profile(id, profiles, errors)
+}
+
+fn waf_profile(
+    id: &str,
+    profiles: &Profiles<'_>,
+    errors: &mut Vec<String>,
+) -> Option<Arc<crate::waf::Waf>> {
     match profiles.get(id) {
-        Some(Ok(waf)) => Some(waf.clone()),
+        Some(Ok(waf)) => Some(waf),
         Some(Err(e)) => {
             errors.push(format!("waf profile {id}: {e}"));
             None
@@ -347,6 +354,51 @@ fn waf_binding(
             errors.push(format!("waf profile {id} not found"));
             None
         }
+    }
+}
+
+/// The ids of the profiles naming each route, and each service.
+struct WafBindings<'a> {
+    routes: HashMap<&'a str, Vec<&'a str>>,
+    services: HashMap<&'a str, Vec<&'a str>>,
+}
+
+impl<'a> WafBindings<'a> {
+    fn new(s: &'a Snapshot) -> Self {
+        let mut b = WafBindings {
+            routes: HashMap::new(),
+            services: HashMap::new(),
+        };
+        for p in &s.waf_profiles {
+            for r in &p.routes {
+                b.routes.entry(r).or_default().push(&p.id);
+            }
+            for svc in &p.services {
+                b.services.entry(svc).or_default().push(&p.id);
+            }
+        }
+        b
+    }
+
+    /// The profile of a route: the one naming it, else its service's.
+    fn of(
+        &self,
+        route: &str,
+        service: Option<&str>,
+        profiles: &Profiles<'_>,
+        errors: &mut Vec<String>,
+    ) -> Option<Arc<crate::waf::Waf>> {
+        let ids = self
+            .routes
+            .get(route)
+            .or_else(|| service.and_then(|s| self.services.get(s)))?;
+        if let [id] = ids[..] {
+            return waf_profile(id, profiles, errors);
+        }
+        let mut ids = ids.clone();
+        ids.sort_unstable();
+        errors.push(format!("bound to WAF profiles {}", ids.join(" and ")));
+        None
     }
 }
 
@@ -424,11 +476,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .collect();
     let plugin_configs = by_id(&s.plugin_configs);
     let profiles = crate::waf::compile_profiles(&s.waf_profiles);
-    for (id, p) in &profiles {
-        if let Err(e) = p {
-            warnings.push(format!("waf profile {id}: {e}"));
-        }
-    }
+    let bindings = WafBindings::new(s);
 
     let mut specs = Vec::new();
     let mut routes = Vec::new();
@@ -475,7 +523,14 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 format!("service:{}", r.service_id.as_deref().unwrap_or_default())
             }
         };
-        let waf = waf_binding(merged.remove("waf"), &profiles, &mut errors);
+        if merged.remove("waf").is_some() {
+            errors.push(
+                "the waf entry belongs to platform flows: name routes and services in \
+                 their WAF profile"
+                    .into(),
+            );
+        }
+        let waf = bindings.of(&r.id, r.service_id.as_deref(), &profiles, &mut errors);
         let chain = build_chain(&merged, owner, |_| false, &upstreams, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
@@ -597,6 +652,9 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
     let (flows, flow_index) = compile_flows(s, &upstreams, &profiles, &mut warnings);
+    for (id, e) in profiles.errors() {
+        warnings.push(format!("waf profile {id}: {e}"));
+    }
     let consumers = compile_consumers(s, &upstreams, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
@@ -665,7 +723,7 @@ fn router_uris<'a>(f: &'a crate::config::PlatformFlow, any: &'a [String]) -> Opt
 fn compile_flows(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
-    profiles: &Profiles,
+    profiles: &Profiles<'_>,
     warnings: &mut Vec<String>,
 ) -> (Vec<CompiledFlow>, FlowIndex) {
     let mut enabled: Vec<_> = s.platform_flows.iter().filter(|f| f.enabled()).collect();
@@ -689,7 +747,7 @@ fn compile_flows(
             };
             let owner = |_: &str| format!("platform_flow:{}", f.id);
             let mut set = f.plugins.clone();
-            let waf = waf_binding(set.remove("waf"), profiles, &mut errors);
+            let waf = waf_entry(set.remove("waf"), profiles, &mut errors);
             let plugins = build_chain(&set, owner, |_| false, upstreams, &mut errors);
             let router = router_uris(f, &any).map(|uris| {
                 Router::new(&[RouteSpec {
@@ -1398,32 +1456,29 @@ mod tests {
     }
 
     #[test]
-    fn waf_profiles_bind_by_flow_then_route_plugin_config_or_service() {
+    fn waf_profiles_bind_by_flow_then_route_then_service() {
         use crate::plugins::testutil::Req;
         crate::waf::install_test_rules();
         let c = compile(
             &snapshot(json!({
-                "waf_profiles": [{"id": "strict", "mode": "block"}, {"id": "watch"},
-                                 {"id": "broken", "paranoia_level": 9}],
-                "services": [{"id": "s", "upstream_id": "u",
-                              "plugins": {"waf": {"profile": "watch"}}}],
-                "plugin_configs": [{"id": "pc", "plugins": {"waf": {"profile": "strict"}}}],
+                "waf_profiles": [
+                    {"id": "strict", "mode": "block", "routes": ["r1", "both"]},
+                    {"id": "watch", "services": ["s"], "routes": ["both"]},
+                    {"id": "broken", "paranoia_level": 9, "routes": ["bad"]},
+                    {"id": "idle"}
+                ],
+                "services": [{"id": "s", "upstream_id": "u"}],
                 "platform_flows": [{"id": "edge", "uris": ["/edge/*"],
                                     "plugins": {"waf": {"profile": "strict"}}}],
                 "routes": [
                     {"id": "svc", "uri": "/svc", "service_id": "s"},
-                    {"id": "pc", "uri": "/pc", "service_id": "s", "plugin_config_id": "pc"},
-                    {"id": "off", "uri": "/off", "service_id": "s",
-                     "plugins": {"waf": {"_meta": {"disable": true}}}},
-                    {"id": "edge", "uri": "/edge/*", "upstream_id": "u",
-                     "plugins": {"waf": {"_meta": {"disable": true}}}},
+                    {"id": "r1", "uri": "/r1", "service_id": "s"},
+                    {"id": "edge", "uri": "/edge/*", "service_id": "s"},
                     {"id": "none", "uri": "/none", "upstream_id": "u"},
-                    {"id": "missing", "uri": "/missing", "upstream_id": "u",
-                     "plugins": {"waf": {"profile": "nope"}}},
-                    {"id": "bad", "uri": "/bad", "upstream_id": "u",
-                     "plugins": {"waf": {"profile": "broken"}}},
-                    {"id": "empty", "uri": "/empty", "upstream_id": "u",
-                     "plugins": {"waf": {}}}
+                    {"id": "both", "uri": "/both", "upstream_id": "u"},
+                    {"id": "bad", "uri": "/bad", "upstream_id": "u"},
+                    {"id": "entry", "uri": "/entry", "upstream_id": "u",
+                     "plugins": {"waf": {"profile": "strict"}}}
                 ],
                 "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
             })),
@@ -1438,28 +1493,121 @@ mod tests {
             let flows = c.flows_for(&req.info(), &ctx);
             c.waf(r, &flows).map(|w| w.profile().to_string())
         };
-        assert_eq!(profile("/svc").as_deref(), Some("watch"));
-        assert_eq!(profile("/pc").as_deref(), Some("strict"));
-        assert_eq!(profile("/off"), None);
+        assert_eq!(profile("/svc").as_deref(), Some("watch"), "the service's");
+        assert_eq!(
+            profile("/r1").as_deref(),
+            Some("strict"),
+            "the route's wins"
+        );
         assert_eq!(
             profile("/edge/x").as_deref(),
             Some("strict"),
-            "a flow's cannot be turned off"
+            "a flow's wins"
         );
         assert_eq!(profile("/none"), None);
         // a binding that cannot be honored fails closed
         for (path, why) in [
-            ("/missing", "waf profile nope not found"),
+            ("/both", "bound to WAF profiles strict and watch"),
             ("/bad", "waf profile broken: paranoia_level 9"),
-            ("/empty", "waf: profile is required"),
+            ("/entry", "the waf entry belongs to platform flows"),
         ] {
             let e = route(&c, path).error.clone().unwrap_or_default();
             assert!(e.contains(why), "{path}: {e}");
         }
-        assert!(
-            route(&c, "/svc").error.is_none(),
-            "the waf entry is not a plugin"
-        );
+        assert!(route(&c, "/svc").error.is_none());
         assert!(c.warnings.iter().any(|w| w.contains("waf profile broken")));
+
+        // a flow naming a profile that does not exist is not served
+        let c = compile(
+            &snapshot(json!({
+                "platform_flows": [{"id": "f", "plugins": {"waf": {"profile": "nope"}}}],
+                "routes": [{"id": "r", "uri": "/r", "upstream_id": "u"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        assert!(c.flows[0]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("waf profile nope not found"));
+    }
+
+    /// WAF-02: a reload compiles only the profiles whose rules changed, and
+    /// keeps no engine a route or flow does not use.
+    #[test]
+    fn reloads_compile_only_the_profiles_whose_rules_changed() {
+        let (rules, _dir) = crate::waf::test_rules_on_this_thread();
+        let at = |uri: &str, active: Value| {
+            snapshot(json!({
+                "waf_profiles": [
+                    active,
+                    {"id": "idle", "paranoia_level": 2},
+                    {"id": "broken", "directives": "SecNoSuchDirective on"}
+                ],
+                "routes": [{"id": "r", "uri": uri, "upstream_id": "u"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            }))
+        };
+        let active = json!({"id": "active", "mode": "block", "routes": ["r"]});
+        let engine = |c: &Compiled| c.routes[0].waf.clone().expect("the route's profile");
+        let mut c = compile(&at("/v0", active.clone()), 1);
+        assert_eq!(rules.compiles(), 3, "each profile is checked once");
+        assert!(c.warnings.iter().any(|w| w.contains("waf profile broken")));
+        let first = engine(&c);
+        for i in 1..=10 {
+            let next = compile(&at(&format!("/v{i}"), active.clone()), 1 + i);
+            assert!(Arc::ptr_eq(&first, &engine(&next)));
+            assert!(
+                next.warnings
+                    .iter()
+                    .any(|w| w.contains("waf profile broken")),
+                "a profile that does not compile is still reported"
+            );
+            c = next;
+        }
+        assert_eq!(rules.compiles(), 3, "a URI change compiles no profile");
+        assert_eq!(c.routes[0].meta.uris, ["/v10"]);
+
+        // renamed and described, the rules are the same
+        let relabeled = json!({"id": "active", "mode": "block", "routes": ["r"],
+                               "name": "Active", "desc": "renamed"});
+        c = compile(&at("/v0", relabeled), 20);
+        assert!(Arc::ptr_eq(&first, &engine(&c)));
+        assert_eq!(rules.compiles(), 3);
+
+        let changed = json!({"id": "active", "mode": "block", "routes": ["r"],
+                             "paranoia_level": 3});
+        c = compile(&at("/v0", changed.clone()), 21);
+        assert_eq!(rules.compiles(), 4, "a change to its rules compiles it");
+        let second = engine(&c);
+        assert!(!Arc::ptr_eq(&first, &second));
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        assert!(gone.upgrade().is_none(), "the replaced engine is released");
+
+        // removed, its engine goes with the last snapshot using it
+        let removed = Arc::downgrade(&second);
+        drop(second);
+        c = compile(
+            &snapshot(json!({
+                "waf_profiles": [{"id": "idle", "paranoia_level": 2}],
+                "routes": [{"id": "r", "uri": "/v0", "upstream_id": "u"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            22,
+        );
+        assert!(c.routes[0].waf.is_none());
+        assert!(removed.upgrade().is_none(), "a removed profile is released");
+        assert_eq!(rules.compiles(), 4);
+        assert_eq!(
+            rules.known(),
+            1,
+            "only the profiles in the snapshot are remembered"
+        );
+
+        // put back, it is compiled again
+        compile(&at("/v0", changed), 23);
+        assert_eq!(rules.compiles(), 6, "the removed ones are new again");
     }
 }

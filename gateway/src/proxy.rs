@@ -130,8 +130,16 @@ async fn waf_stopped(session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
 /// The forwarding headers the gateway sets in place of the client's.
 const FORWARDED: [&str; 3] = ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"];
 
+/// What the WAF found in a request.
+struct WafOutcome {
+    profile: String,
+    verdict: &'static str,
+    /// As [`crate::waf::Inspection::matches_json`].
+    rules: Option<String>,
+}
+
 /// Counts and logs what the WAF found, and ends its transaction.
-fn waf_done(inspection: crate::waf::Inspection, route: &str) {
+fn waf_done(inspection: crate::waf::Inspection, route: &str) -> WafOutcome {
     let inspection = inspection.finish();
     let profile = inspection.profile().to_string();
     let matched = inspection.matched();
@@ -153,6 +161,11 @@ fn waf_done(inspection: crate::waf::Inspection, route: &str) {
         .waf_requests
         .with_label_values(&[profile.as_str(), verdict])
         .inc();
+    WafOutcome {
+        profile,
+        verdict,
+        rules: inspection.matches_json(),
+    }
 }
 
 const CONSUMER_HEADERS: [&str; 3] = [
@@ -245,6 +258,8 @@ pub struct Ctx {
     injected: Option<crate::inject::Slot>,
     /// The WAF's inspection of this request, ended when it is logged.
     waf: Option<crate::waf::Inspection>,
+    /// What the WAF found, for the log store, once the request is done.
+    waf_outcome: Option<WafOutcome>,
 }
 
 impl Ctx {
@@ -503,6 +518,9 @@ fn access_record(
         user_agent: header("user-agent"),
         trace_id,
         span_id,
+        waf_profile: ctx.waf_outcome.as_ref().map(|w| w.profile.clone()),
+        waf_verdict: ctx.waf_outcome.as_ref().map(|w| w.verdict.to_string()),
+        waf_rules: ctx.waf_outcome.as_ref().and_then(|w| w.rules.clone()),
     }
 }
 
@@ -686,6 +704,7 @@ impl ProxyHttp for Gateway {
             upstream_addr: None,
             injected: None,
             waf: None,
+            waf_outcome: None,
             body: None,
             gzip: None,
             mirror: None,
@@ -1391,7 +1410,7 @@ impl ProxyHttp for Gateway {
 
     async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
         if let Some(inspection) = ctx.waf.take() {
-            waf_done(inspection, ctx.route_label());
+            ctx.waf_outcome = Some(waf_done(inspection, ctx.route_label()));
         }
         if let Some(slot) = ctx.injected.take() {
             crate::inject::unwrap(session, &slot, e.is_some());
@@ -1502,7 +1521,9 @@ mod tests {
             .waf_requests
             .with_label_values(&["logging-phase", "detected"]);
         let before = detected.get();
-        super::waf_done(i, "orders");
+        let outcome = super::waf_done(i, "orders");
+        assert_eq!(outcome.verdict, "detected", "what the log store keeps");
+        assert!(outcome.rules.unwrap().contains("81001"));
         assert_eq!(detected.get(), before + 1);
     }
 

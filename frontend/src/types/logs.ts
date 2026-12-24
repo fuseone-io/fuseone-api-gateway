@@ -24,6 +24,16 @@ export interface LogRecord {
   user_agent: string | null
   trace_id: string | null
   span_id: string | null
+  /** What the WAF found, when a profile inspected the request. */
+  waf?: WafVerdict | null
+}
+
+/** The WAF's verdict on a request. */
+export interface WafVerdict {
+  profile: string | null
+  verdict: "pass" | "detected" | "blocked"
+  /** The logged rules matched. */
+  rules: { id: number; msg: string }[]
 }
 
 /** What a page cost the log engine. */

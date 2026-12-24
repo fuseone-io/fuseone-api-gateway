@@ -41,7 +41,9 @@ pub struct Snapshot {
 }
 
 /// How the web application firewall inspects the requests bound to it: the
-/// gateway's rule set (`--waf-rules`), tuned. Not an APISIX resource.
+/// gateway's rule set (`--waf-rules`), tuned. It binds the routes and
+/// services it names; platform flows bind it with a `waf` entry. Not an
+/// APISIX resource.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct WafProfile {
@@ -66,6 +68,11 @@ pub struct WafProfile {
     /// SecLang directives run after the rule set: exceptions
     /// (`SecRuleUpdateTargetById`...), custom rules. No `Include`.
     pub directives: Option<String>,
+    /// Routes inspected, by id. A route named by no profile takes its
+    /// service's.
+    pub routes: Vec<String>,
+    /// Services whose routes are inspected, by id.
+    pub services: Vec<String>,
 }
 
 /// A stream route (the APISIX `stream_routes` resource): which TCP
@@ -519,6 +526,38 @@ mod tests {
         }
         for flow in contract["unparseable"].as_array().unwrap() {
             assert!(parse(flow).is_err(), "parsed {flow}");
+        }
+    }
+
+    /// The console validates WAF profiles with the same examples
+    /// (backend/internal/handler/waf_profile_test.go).
+    #[test]
+    fn waf_profile_contract() {
+        crate::waf::install_test_rules();
+        let contract: Value =
+            serde_json::from_str(include_str!("../tests/contract/waf_profiles.json")).unwrap();
+        let parse = |profile: &Value| {
+            let mut profile = profile.clone();
+            profile["id"] = Value::from("p");
+            Snapshot::from_json(&serde_json::json!({ "waf_profiles": [profile] }).to_string())
+        };
+        let compiles = |s: &Snapshot| {
+            crate::waf::compile_profiles(&s.waf_profiles)
+                .get("p")
+                .unwrap()
+        };
+        for p in contract["accepted"].as_array().unwrap() {
+            let s = parse(p).unwrap_or_else(|e| panic!("refused {p}: {e:?}"));
+            if let Err(e) = compiles(&s) {
+                panic!("{p} does not compile: {e}");
+            }
+        }
+        for p in contract["unparseable"].as_array().unwrap() {
+            assert!(parse(p).is_err(), "parsed {p}");
+        }
+        for p in contract["invalid"].as_array().unwrap() {
+            let s = parse(p).unwrap_or_else(|e| panic!("refused {p}: {e:?}"));
+            assert!(compiles(&s).is_err(), "compiled {p}");
         }
     }
 

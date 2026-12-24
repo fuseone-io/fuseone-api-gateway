@@ -10,7 +10,9 @@ describe("logsQuery", () => {
   it("turns the range into from and leaves empty filters out", () => {
     const q = logsQuery(DEFAULT_FILTERS, NOW)
     expect(q.get("from")).toBe("2026-12-22T09:00:00.000Z")
-    expect([...q.keys()].sort()).toEqual(["from", "limit"])
+    // both ends from one instant: the log store checks the width
+    expect(q.get("to")).toBe("2026-12-22T10:00:00.000Z")
+    expect([...q.keys()].sort()).toEqual(["from", "limit", "to"])
     expect(q.get("limit")).toBe("100")
   })
 

@@ -41,6 +41,12 @@ pub struct Record {
     /// W3C trace context, lowercase hex.
     pub trace_id: Option<String>,
     pub span_id: Option<String>,
+    /// The WAF profile that inspected the request, if one did.
+    pub waf_profile: Option<String>,
+    /// `pass`, `detected` (rules matched, let through) or `blocked`.
+    pub waf_verdict: Option<String>,
+    /// The logged rules matched, as JSON: `[{"id": 942100, "msg": "..."}]`.
+    pub waf_rules: Option<String>,
 }
 
 impl Record {
@@ -81,6 +87,15 @@ impl Record {
         h.bytes(&self.response_bytes.to_be_bytes());
         for v in [&self.user_agent, &self.trace_id, &self.span_id] {
             h.opt(v.as_deref());
+        }
+        // a record the WAF did not inspect keeps the digest it had before
+        // these fields
+        let waf = [&self.waf_profile, &self.waf_verdict, &self.waf_rules];
+        if waf.iter().any(|v| v.is_some()) {
+            h.bytes(&[1]);
+            for v in waf {
+                h.opt(v.as_deref());
+            }
         }
         h.0
     }
@@ -214,6 +229,19 @@ mod tests {
             },
             Record {
                 upstream_latency_ms: Some(0.0),
+                ..r.clone()
+            },
+            Record {
+                waf_verdict: Some("pass".into()),
+                ..r.clone()
+            },
+            Record {
+                waf_rules: Some(String::new()),
+                ..r.clone()
+            },
+            Record {
+                waf_profile: Some("p".into()),
+                waf_verdict: Some("blocked".into()),
                 ..r.clone()
             },
         ] {

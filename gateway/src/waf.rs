@@ -7,11 +7,12 @@
 //!
 //! The gateway has one rule set (`--waf-rules`). A profile
 //! ([`WafProfile`]) tunes it: mode, paranoia level, groups and rules left
-//! out, exceptions. Routes, services and platform flows bind a profile with
-//! a `waf` entry among their plugins, `{"profile": "<id>"}`; a platform
-//! flow's binding wins and cannot be turned off, a route's (or its plugin
-//! config's or service's) applies otherwise. Requests bound to none are not
-//! inspected, at no cost.
+//! out, exceptions. A profile names the routes and services it inspects;
+//! platform flows bind one with a `waf` entry among their plugins,
+//! `{"profile": "<id>"}`. A flow's binding wins and cannot be turned off; a
+//! route's applies otherwise, then its service's. Requests bound to none are
+//! not inspected, at no cost. Bindings live in the profiles, a resource
+//! only fuseone-gw has, so routes and services stay as APISIX writes them.
 //!
 //! The request line and headers are inspected first; the body, up to the
 //! profile's limit, after them. Responses are inspected when the profile
@@ -22,11 +23,13 @@ use crate::config::WafProfile;
 use coraza::config::WafConfig;
 use coraza::seclang::Parser;
 use coraza::transaction::Transaction;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// What the gateway does with a request the rules interrupt.
@@ -53,6 +56,10 @@ pub struct Options {
 pub struct RuleSet {
     rules: PathBuf,
     error_log: Option<Arc<Mutex<File>>>,
+    /// What each profile definition of the last snapshot compiled to, so
+    /// that a reload compiles only the profiles whose rules changed.
+    known: Mutex<HashMap<Key, Known>>,
+    compiles: AtomicUsize,
 }
 
 impl RuleSet {
@@ -64,52 +71,229 @@ impl RuleSet {
         Ok(RuleSet {
             rules: options.rules.clone(),
             error_log,
+            known: Mutex::new(HashMap::new()),
+            compiles: AtomicUsize::new(0),
         })
     }
+
+    /// How many profiles it has compiled.
+    pub fn compiles(&self) -> usize {
+        self.compiles.load(Ordering::Relaxed)
+    }
+
+    /// How many profile definitions it remembers.
+    #[cfg(test)]
+    pub(crate) fn known(&self) -> usize {
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn compile(
+        &self,
+        p: &WafProfile,
+        key: Key,
+        known: &mut HashMap<Key, Known>,
+    ) -> Result<Arc<Waf>, String> {
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        match Waf::try_load(self, p) {
+            Ok(waf) => {
+                let waf = Arc::new(waf);
+                known.insert(key, Known::Compiled(Arc::downgrade(&waf)));
+                Ok(waf)
+            }
+            Err(LoadError::Profile(e)) => {
+                known.insert(key, Known::Failed(e.clone()));
+                Err(e)
+            }
+            Err(LoadError::RuleFile(e)) => {
+                // A failed read says nothing about the profile. Retry on
+                // the next snapshot, even if its definition is unchanged.
+                known.remove(&key);
+                Err(e)
+            }
+        }
+    }
+
+    /// The engine of `p`: the one compiled from the same rules if a
+    /// snapshot still uses it, else a new one.
+    fn engine(&self, p: &WafProfile) -> Result<Arc<Waf>, String> {
+        let key = Key::of(p);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        match known.get(&key) {
+            Some(Known::Compiled(waf)) => {
+                if let Some(waf) = waf.upgrade() {
+                    return Ok(waf);
+                }
+            }
+            Some(Known::Failed(e)) => return Err(e.clone()),
+            None => {}
+        }
+        self.compile(p, key, &mut known)
+    }
+
+    /// Whether `p` compiles, compiling it only if its rules are new. Its
+    /// engine is not kept.
+    fn check(&self, p: &WafProfile) -> Result<(), String> {
+        let key = Key::of(p);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        match known.get(&key) {
+            Some(Known::Compiled(_)) => Ok(()),
+            Some(Known::Failed(e)) => Err(e.clone()),
+            None => self.compile(p, key, &mut known).map(drop),
+        }
+    }
+
+    /// Forgets the definitions not among `profiles`.
+    fn keep(&self, profiles: &[WafProfile]) {
+        let keys: HashSet<Key> = profiles.iter().map(Key::of).collect();
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| keys.contains(k));
+    }
+}
+
+/// What makes a profile's engine: every field but its labels and what it
+/// binds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    id: String,
+    mode: Option<String>,
+    paranoia_level: Option<u8>,
+    exclude: Vec<u16>,
+    remove_rules: Vec<String>,
+    response: bool,
+    body_limit: Option<usize>,
+    directives: Option<String>,
+}
+
+impl Key {
+    fn of(p: &WafProfile) -> Key {
+        // no `..`: a new field has to be placed in the key or out of it
+        let WafProfile {
+            id,
+            name: _,
+            desc: _,
+            mode,
+            paranoia_level,
+            exclude,
+            remove_rules,
+            response,
+            body_limit,
+            directives,
+            routes: _,
+            services: _,
+        } = p;
+        Key {
+            id: id.clone(),
+            mode: mode.clone(),
+            paranoia_level: *paranoia_level,
+            exclude: exclude.clone(),
+            remove_rules: remove_rules.clone(),
+            response: *response,
+            body_limit: *body_limit,
+            directives: directives.clone(),
+        }
+    }
+}
+
+/// What a profile definition compiled to: an engine, held only by the
+/// routes and flows bound to it, or why it does not compile.
+enum Known {
+    Compiled(Weak<Waf>),
+    Failed(String),
+}
+
+enum LoadError {
+    Profile(String),
+    RuleFile(String),
 }
 
 /// The rule set in use, set at start-up.
 static RULE_SET: RwLock<Option<Arc<RuleSet>>> = RwLock::new(None);
 
-/// Profiles compiled from the rule set in use, by what they are made of,
-/// while a snapshot uses them: a profile a reload leaves unchanged is not
-/// compiled again.
-static COMPILED: Mutex<Option<HashMap<String, Weak<Waf>>>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    /// A test's own rule set, in place of the installed one on its thread.
+    static THREAD_RULE_SET: std::cell::RefCell<Option<Arc<RuleSet>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Makes `rules` the rule set profiles compile.
 pub fn install(rules: RuleSet) {
     *RULE_SET.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(rules));
-    *COMPILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Compiles the profiles of a snapshot, by id. Those unchanged since the
-/// last snapshot are reused.
-pub fn compile_profiles(profiles: &[WafProfile]) -> HashMap<String, Result<Arc<Waf>, String>> {
-    let rules = RULE_SET
+fn rule_set() -> Option<Arc<RuleSet>> {
+    #[cfg(test)]
+    if let Some(rules) = THREAD_RULE_SET.with(|r| r.borrow().clone()) {
+        return Some(rules);
+    }
+    RULE_SET
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let mut out = HashMap::new();
-    let mut guard = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
-    let compiled = guard.get_or_insert_with(HashMap::new);
-    compiled.retain(|_, w| w.strong_count() > 0);
-    for p in profiles {
-        let result = match &rules {
-            None => Err("the gateway has no WAF rule set (--waf-rules)".to_string()),
-            Some(rules) => {
-                let key = format!("{p:?}");
-                match compiled.get(&key).and_then(Weak::upgrade) {
-                    Some(waf) => Ok(waf),
-                    None => Waf::load(rules, p).map(Arc::new).inspect(|waf| {
-                        compiled.insert(key, Arc::downgrade(waf));
-                    }),
-                }
-            }
-        };
-        out.insert(p.id.clone(), result);
-    }
-    out
+        .clone()
 }
+
+/// The profiles of a snapshot, compiled as routes and flows ask for them.
+pub struct Profiles<'a> {
+    rules: Option<Arc<RuleSet>>,
+    all: &'a [WafProfile],
+    by_id: HashMap<&'a str, &'a WafProfile>,
+    taken: RefCell<HashMap<&'a str, Result<Arc<Waf>, String>>>,
+}
+
+/// The profiles of a snapshot. None is compiled until it is asked for.
+pub fn compile_profiles(profiles: &[WafProfile]) -> Profiles<'_> {
+    Profiles {
+        rules: rule_set(),
+        all: profiles,
+        by_id: profiles.iter().map(|p| (p.id.as_str(), p)).collect(),
+        taken: RefCell::new(HashMap::new()),
+    }
+}
+
+impl Profiles<'_> {
+    /// The engine of profile `id`, or why it does not compile; `None` if
+    /// there is no such profile. An engine a snapshot still uses for the
+    /// same rules is shared.
+    pub fn get(&self, id: &str) -> Option<Result<Arc<Waf>, String>> {
+        let (&id, &p) = self.by_id.get_key_value(id)?;
+        let mut taken = self.taken.borrow_mut();
+        let result = taken.entry(id).or_insert_with(|| match &self.rules {
+            None => Err(NO_RULE_SET.to_string()),
+            Some(rules) => rules.engine(p),
+        });
+        Some(result.clone())
+    }
+
+    /// Why each profile does not compile, by id. Those no route or flow
+    /// took are checked too, compiled only if their rules are new and not
+    /// kept. The rule set forgets the definitions of earlier snapshots.
+    pub fn errors(&self) -> Vec<(String, String)> {
+        let taken = self.taken.borrow();
+        let mut errors = Vec::new();
+        for (&id, &p) in &self.by_id {
+            let result = match (taken.get(id), &self.rules) {
+                (Some(r), _) => r.as_ref().map(drop).map_err(Clone::clone),
+                (None, None) => Err(NO_RULE_SET.to_string()),
+                (None, Some(rules)) => rules.check(p),
+            };
+            if let Err(e) = result {
+                errors.push((id.to_string(), e));
+            }
+        }
+        if let Some(rules) = &self.rules {
+            rules.keep(self.all);
+        }
+        errors.sort();
+        errors
+    }
+}
+
+const NO_RULE_SET: &str = "the gateway has no WAF rule set (--waf-rules)";
 
 /// A profile, compiled once, shared by every request bound to it.
 pub struct Waf {
@@ -119,6 +303,9 @@ pub struct Waf {
     inspect_response: bool,
     error_log: Option<Arc<Mutex<File>>>,
 }
+
+/// The most request body a profile inspects: 64 MiB.
+const MAX_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// The Core Rule Set groups a profile may leave out: the attack ones, not
 /// those that set up, score and report.
@@ -153,6 +340,9 @@ fn directives(p: &WafProfile) -> Result<(Mode, String, String), String> {
     let response = if p.response { "On" } else { "Off" };
     after.push_str(&format!("SecResponseBodyAccess {response}\n"));
     let limit = p.body_limit.unwrap_or(1024 * 1024);
+    if !(1..=MAX_BODY_LIMIT).contains(&limit) {
+        return Err(format!("body_limit {limit}: 1 to {MAX_BODY_LIMIT} bytes"));
+    }
     after.push_str(&format!("SecRequestBodyLimit {limit}\n"));
     for g in &p.exclude {
         if !GROUPS.contains(g) {
@@ -192,7 +382,13 @@ impl Waf {
     /// Compiles `profile` over the rule set. Directives the engine does not
     /// support are skipped and logged, as with Coraza's own servers.
     pub fn load(rules: &RuleSet, profile: &WafProfile) -> Result<Self, String> {
-        let (mode, before, after) = directives(profile)?;
+        Self::try_load(rules, profile).map_err(|e| match e {
+            LoadError::Profile(e) | LoadError::RuleFile(e) => e,
+        })
+    }
+
+    fn try_load(rules: &RuleSet, profile: &WafProfile) -> Result<Self, LoadError> {
+        let (mode, before, after) = directives(profile).map_err(LoadError::Profile)?;
         let mut parser = Parser::new();
         *parser.config_mut() = WafConfig {
             request_body_access: true,
@@ -209,22 +405,24 @@ impl Waf {
         }
         parser
             .from_string(&before)
-            .map_err(|e| format!("profile: {e}"))?;
+            .map_err(|e| LoadError::Profile(format!("profile: {e}")))?;
         parser
             .from_file(&rules.rules)
-            .map_err(|e| format!("{}: {e}", rules.rules.display()))?;
+            .map_err(|e| LoadError::RuleFile(format!("{}: {e}", rules.rules.display())))?;
         let skipped = parser.skipped().len();
         parser
             .from_string(&after)
-            .map_err(|e| format!("profile: {e}"))?;
+            .map_err(|e| LoadError::Profile(format!("profile: {e}")))?;
         for (i, s) in parser.skipped().iter().enumerate() {
             if i < skipped {
                 log::warn!("waf: skipped {s}");
             } else {
-                return Err(format!("profile: {s}"));
+                return Err(LoadError::Profile(format!("profile: {s}")));
             }
         }
-        let engine = parser.into_waf().map_err(|e| e.to_string())?;
+        let engine = parser
+            .into_waf()
+            .map_err(|e| LoadError::Profile(e.to_string()))?;
         Ok(Waf {
             profile: profile.id.as_str().into(),
             engine,
@@ -413,6 +611,27 @@ impl Inspection {
             .collect()
     }
 
+    /// The logged rules the request matched, with their messages, as the
+    /// log store keeps them: `[{"id": 942100, "msg": "..."}]`; `None` when
+    /// none matched.
+    pub fn matches_json(&self) -> Option<String> {
+        #[derive(serde::Serialize)]
+        struct Match<'a> {
+            id: i32,
+            msg: &'a str,
+        }
+        let rules = self.tx.matched_rules();
+        let matches: Vec<Match<'_>> = rules
+            .iter()
+            .filter(|m| m.rule.log())
+            .map(|m| Match {
+                id: m.rule_id(),
+                msg: m.message(),
+            })
+            .collect();
+        (!matches.is_empty()).then(|| serde_json::to_string(&matches).unwrap_or_default())
+    }
+
     /// Runs phase 5 before the gateway reads the final list of matches.
     pub fn finish(mut self) -> Self {
         if let Err(e) = self.tx.process_logging() {
@@ -472,6 +691,24 @@ fn escape(value: &str) -> String {
         }
     }
     out
+}
+
+/// A rule set of the tests' rules that only this thread's snapshots
+/// compile with, to count what they compile.
+#[cfg(test)]
+pub(crate) fn test_rules_on_this_thread() -> (Arc<RuleSet>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(&rules, tests::RULES).unwrap();
+    let set = Arc::new(
+        RuleSet::new(&Options {
+            rules,
+            error_log: None,
+        })
+        .unwrap(),
+    );
+    THREAD_RULE_SET.with(|r| *r.borrow_mut() = Some(set.clone()));
+    (set, dir)
 }
 
 /// A rule set for the tests of other modules, installed once.
@@ -609,6 +846,10 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         let i = waf.begin(&get("/search?q=an+attack", &h));
         assert_eq!(i.blocked(), None);
         assert_eq!(i.matched(), vec![1001, 1002]);
+        assert_eq!(
+            i.matches_json().as_deref(),
+            Some(r#"[{"id":1001,"msg":"attack in q"},{"id":1002,"msg":""}]"#)
+        );
         assert_eq!(i.profile(), "p");
         i.finish();
     }
@@ -639,6 +880,7 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         i.body(b"hello");
         assert_eq!(i.blocked(), None);
         assert!(i.matched().is_empty(), "nolog rules are left out");
+        assert_eq!(i.matches_json(), None);
     }
 
     #[test]
@@ -711,23 +953,84 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
 
     #[test]
     fn unchanged_profiles_are_not_compiled_again() {
-        install_test_rules();
+        let (rules, _dir) = test_rules_on_this_thread();
         let p = profile(serde_json::json!({"id": "cached", "paranoia_level": 3}));
-        let first = compile_profiles(std::slice::from_ref(&p));
-        let again = compile_profiles(std::slice::from_ref(&p));
-        let (a, b) = (&first["cached"], &again["cached"]);
-        assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        let one = |p: &WafProfile| {
+            compile_profiles(std::slice::from_ref(p))
+                .get(&p.id)
+                .unwrap()
+        };
+        let first = one(&p).unwrap();
+        assert!(Arc::ptr_eq(&first, &one(&p).unwrap()));
+        let rebound = WafProfile {
+            routes: vec!["r".into()],
+            name: Some("renamed".into()),
+            desc: Some("described".into()),
+            ..p.clone()
+        };
+        assert!(
+            Arc::ptr_eq(&first, &one(&rebound).unwrap()),
+            "binding other routes does not compile it again"
+        );
+        assert_eq!(rules.compiles(), 1);
         let changed = WafProfile {
             mode: Some("block".into()),
+            ..p.clone()
+        };
+        assert!(!Arc::ptr_eq(&first, &one(&changed).unwrap()));
+        assert_eq!(rules.compiles(), 2);
+        let renamed = WafProfile {
+            id: "other".into(),
             ..p
         };
-        let c = compile_profiles(&[changed]);
-        assert!(!Arc::ptr_eq(
-            a.as_ref().unwrap(),
-            c["cached"].as_ref().unwrap()
-        ));
+        assert_eq!(
+            one(&renamed).unwrap().profile(),
+            "other",
+            "an id is its own"
+        );
         let bad = profile(serde_json::json!({"id": "bad", "mode": "x"}));
-        assert!(compile_profiles(&[bad])["bad"].is_err());
+        assert!(compile_profiles(&[bad]).get("bad").unwrap().is_err());
+        assert!(compile_profiles(&[]).get("cached").is_none());
+    }
+
+    #[test]
+    fn profiles_nothing_takes_are_checked_once_and_not_kept() {
+        let (rules, _dir) = test_rules_on_this_thread();
+        let defs = [
+            profile(serde_json::json!({"id": "idle", "paranoia_level": 2})),
+            profile(serde_json::json!({"id": "broken", "directives": "SecNoSuchDirective on"})),
+        ];
+        for _ in 0..10 {
+            let errors = compile_profiles(&defs).errors();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].0, "broken");
+        }
+        assert_eq!(rules.compiles(), 2, "each is compiled once");
+        assert_eq!(rules.known(), 2);
+        // taken afterwards, the idle one has no engine yet
+        let p = compile_profiles(&defs);
+        let idle = p.get("idle").unwrap().unwrap();
+        assert_eq!(p.errors().len(), 1);
+        assert_eq!(rules.compiles(), 3);
+        // gone from the snapshot, forgotten
+        compile_profiles(&defs[..1]).errors();
+        assert_eq!(rules.known(), 1);
+        let held = Arc::downgrade(&idle);
+        drop((p, idle));
+        assert!(
+            held.upgrade().is_none(),
+            "no engine is held past its routes"
+        );
+        // without a rule set, every profile says so
+        let none = Profiles {
+            rules: None,
+            ..compile_profiles(&defs)
+        };
+        assert_eq!(none.errors().len(), 2);
+        assert_eq!(
+            none.get("idle").unwrap().err().as_deref(),
+            Some(NO_RULE_SET)
+        );
     }
 
     #[test]
@@ -744,5 +1047,63 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
         let line = lines.next().unwrap();
         assert!(line.contains(r#"[id "1001"]"#), "{line}");
         assert!(line.contains("attack in q"), "{line}");
+    }
+
+    /// Two reloads without the rule file, then ten with it: only what it
+    /// failed is compiled again, and a profile's own error stays.
+    #[test]
+    fn reloads_without_the_rule_file_compile_again_only_what_it_failed() {
+        let (rules, tmp) = test_rules_on_this_thread();
+        let saved = tmp.path().join("saved");
+        let profile = |id: &str| WafProfile {
+            id: id.to_string(),
+            ..Default::default()
+        };
+        let broken = WafProfile {
+            paranoia_level: Some(9),
+            ..profile("broken")
+        };
+        let first = [profile("live"), profile("idle"), broken.clone()];
+        let live = {
+            let p = compile_profiles(&first);
+            let live = p.get("live").unwrap().unwrap();
+            assert_eq!(p.errors().len(), 1);
+            live
+        };
+        assert_eq!((rules.compiles(), rules.known()), (3, 3));
+        let defs = [profile("live"), profile("idle"), broken, profile("new")];
+        std::fs::rename(&rules.rules, &saved).unwrap();
+        for i in 1..=2 {
+            let p = compile_profiles(&defs);
+            assert!(Arc::ptr_eq(&live, &p.get("live").unwrap().unwrap()));
+            // taken now, the idle one was checked before but has no engine
+            for _ in 0..10 {
+                assert!(p.get("idle").unwrap().is_err());
+            }
+            let errors = p.errors();
+            assert_eq!(
+                errors.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+                ["broken", "idle", "new"]
+            );
+            assert!(errors[0].1.contains("paranoia_level"));
+            assert_eq!((rules.compiles(), rules.known()), (3 + 2 * i, 2));
+        }
+        std::fs::rename(&saved, &rules.rules).unwrap();
+        let active = {
+            let p = compile_profiles(&defs);
+            let idle = p.get("idle").unwrap().unwrap();
+            let errors = p.errors();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].0, "broken");
+            assert_eq!((rules.compiles(), rules.known()), (9, 4));
+            idle
+        };
+        for _ in 0..10 {
+            let p = compile_profiles(&defs);
+            assert!(Arc::ptr_eq(&live, &p.get("live").unwrap().unwrap()));
+            assert!(Arc::ptr_eq(&active, &p.get("idle").unwrap().unwrap()));
+            assert_eq!(p.errors().len(), 1);
+        }
+        assert_eq!((rules.compiles(), rules.known()), (9, 4));
     }
 }

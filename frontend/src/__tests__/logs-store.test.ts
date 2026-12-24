@@ -45,6 +45,37 @@ describe("useLogsStore", () => {
     expect(api.searchLogs).toHaveBeenCalledTimes(2)
   })
 
+  it("pages the search made, not the form edited since", async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date("2026-12-23T12:00:00.000Z"))
+      vi.mocked(api.searchLogs).mockResolvedValue({ records: [rec("a")], next_cursor: "c1", scanned })
+      useLogsStore.getState().setFilters({ client_ip: "192.0.2.1", range: "7d" })
+      await useLogsStore.getState().search()
+      vi.advanceTimersByTime(60_000)
+      useLogsStore.getState().setFilters({ client_ip: "192.0.2.2" })
+      await useLogsStore.getState().loadMore()
+      const [first, second] = vi.mocked(api.searchLogs).mock.calls.map((c) => c[0])
+      expect(second.get("client_ip")).toBe("192.0.2.1")
+      expect(second.get("from")).toBe(first.get("from"))
+      expect(second.get("to")).toBe(first.get("to"))
+      expect(second.get("cursor")).toBe("c1")
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it("has no next page after a failed search", async () => {
+    vi.mocked(api.searchLogs)
+      .mockResolvedValueOnce({ records: [rec("a")], next_cursor: "c1", scanned })
+      .mockRejectedValueOnce(new Error("down"))
+    await useLogsStore.getState().search()
+    await useLogsStore.getState().search()
+    expect(useLogsStore.getState().nextCursor).toBeNull()
+    await useLogsStore.getState().loadMore()
+    expect(api.searchLogs).toHaveBeenCalledTimes(2)
+  })
+
   it("keeps the engine's error to show it", async () => {
     vi.mocked(api.searchLogs).mockRejectedValueOnce(new Error("bad status \"x\""))
     await useLogsStore.getState().search()

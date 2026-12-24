@@ -1,0 +1,50 @@
+{
+  "_doc": "WAF profiles the console stores and fuseone-gw reads. Every 'accepted' profile must parse and compile in fuseone-gw (gateway/src/config.rs, gateway/src/waf.rs) and be accepted by the console (backend/internal/handler/waf_profile.go). Every 'unparseable' one would stop fuseone-gw from loading the whole snapshot, and every 'invalid' one would leave the routes it names unserved (503): the console must refuse both. The id comes from the path.",
+  "accepted": [
+    {},
+    {"name": "Public APIs", "desc": "Shop and checkout", "mode": "block", "paranoia_level": 2,
+     "exclude": [933, 944, 952, 953, 954], "remove_rules": ["920350", "942100-942199"],
+     "response": true, "body_limit": 65536,
+     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\"",
+     "routes": ["orders", "checkout"], "services": ["shop"]},
+    {"name": null, "desc": null, "mode": "detect", "paranoia_level": 1},
+    {"paranoia_level": 4, "response": false, "routes": [], "services": []},
+    {"body_limit": 67108864},
+    {"unknown_field": {"kept": true}}
+  ],
+  "unparseable": [
+    {"name": 42},
+    {"desc": true},
+    {"mode": 1},
+    {"paranoia_level": "2"},
+    {"paranoia_level": 1.5},
+    {"paranoia_level": 300},
+    {"exclude": 933},
+    {"exclude": ["933"]},
+    {"exclude": [-1]},
+    {"exclude": null},
+    {"remove_rules": [942100]},
+    {"response": "yes"},
+    {"response": null},
+    {"body_limit": -1},
+    {"body_limit": 1.5},
+    {"directives": ["SecRuleEngine On"]},
+    {"routes": "orders"},
+    {"routes": [1]},
+    {"services": null}
+  ],
+  "invalid": [
+    {"mode": "drop"},
+    {"paranoia_level": 0},
+    {"paranoia_level": 5},
+    {"exclude": [949]},
+    {"exclude": [901]},
+    {"remove_rules": ["1001; SecRuleEngine Off"]},
+    {"remove_rules": ["-5"]},
+    {"remove_rules": [""]},
+    {"body_limit": 0},
+    {"body_limit": 67108865},
+    {"directives": "Include /etc/passwd"},
+    {"directives": "SecRule ARGS:a \"@rx a\" \"id:1,phase:1,pass\"\n  include /etc/passwd"}
+  ]
+}

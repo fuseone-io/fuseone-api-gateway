@@ -77,6 +77,9 @@ fn rec(i: u32, ns: i64) -> Record {
         user_agent: Some("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0".into()),
         trace_id: Some(format!("{:032x}", u128::from(i) * 7919 + 1)),
         span_id: Some(format!("{:016x}", u64::from(i) + 1)),
+        waf_profile: None,
+        waf_verdict: None,
+        waf_rules: None,
     }
 }
 

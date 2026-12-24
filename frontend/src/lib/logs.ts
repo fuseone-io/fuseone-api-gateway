@@ -24,11 +24,13 @@ export const DEFAULT_FILTERS: LogFilters = {
   q: "",
 }
 
-/** The query string of a search: the range's start, the filters given, and
+/** The query string of a search: the range, both ends from one instant (the
+ * log store refuses a range wider than its limit), the filters given, and
  * the previous page's cursor. */
 export function logsQuery(f: LogFilters, now: number = Date.now(), cursor?: string): URLSearchParams {
   const q = new URLSearchParams()
   q.set("from", new Date(now - RANGES[f.range]).toISOString())
+  q.set("to", new Date(now).toISOString())
   const fields: (keyof Omit<LogFilters, "range">)[] = [
     "route_id",
     "consumer",
