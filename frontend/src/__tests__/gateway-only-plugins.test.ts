@@ -76,3 +76,29 @@ describe("plugins only the FuseOne Gateway has", () => {
     expect(field("geoip-restriction", "fail_on_unknown")).toMatchObject({ type: "boolean", defaultValue: true })
   })
 })
+
+describe("gateway form edits", () => {
+  it("uses the effective scheme for display and removes only plain fields on preset selection", () => {
+    const form = PLUGIN_FORM_REGISTRY["hmac-signature"]
+    expect(form.displayConfig?.({})).toEqual({ scheme: "plain" })
+    const edited = { scheme: "github", algorithm: "sha256", encoding: "hex", prefix: "p", header: "x-custom" }
+    expect(form.afterEdit?.(edited, "scheme")).toEqual({ scheme: "github", header: "x-custom" })
+  })
+
+  it("removes obsolete client source settings while preserving the rules", () => {
+    const form = PLUGIN_FORM_REGISTRY["client-ip-allowlist"]
+    const rules = [{ client_id: "app", ips: "10.0.0.1" }]
+    for (const old of [{ client_id_var: "route_id" }, { max_body_size: 1024 }]) {
+      const next = { ...old, client_id_source: "consumer", rules }
+      expect(form.afterEdit?.(next, "client_id_source")).toEqual({ client_id_source: "consumer", rules })
+    }
+  })
+
+  it("shows the gateway's implicit CRL mode and removes the whole group on an explicit Off", () => {
+    const form = PLUGIN_FORM_REGISTRY["client-cert"]
+    const config = { revocation: { cache_ttl: 60 } }
+    expect(form.displayConfig?.({})).toEqual({})
+    expect(form.displayConfig?.(config)).toEqual({ revocation: { mode: "crl", cache_ttl: 60 } })
+    expect(form.afterEdit?.(config, "revocation.mode")).toEqual({})
+  })
+})

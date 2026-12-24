@@ -65,7 +65,13 @@ export interface PluginFieldGroup {
   visibleWhen?: { field: string; value?: unknown; notValue?: unknown }
 }
 
+type FormConfig = Record<string, unknown>
+
 export interface PluginFormDef {
+  // Display defaults without writing them to the saved configuration.
+  displayConfig?: (config: FormConfig) => FormConfig
+  // The renderer passes a fresh configuration with one field edited.
+  afterEdit?: (next: FormConfig, key: string) => FormConfig
   pluginName: string
   groups: PluginFieldGroup[]
 }
@@ -2597,6 +2603,18 @@ const SCRIPT: PluginFormDef = {
 
 const CLIENT_CERT: PluginFormDef = {
   pluginName: "client-cert",
+  displayConfig(config) {
+    const r = config.revocation
+    if (!r || typeof r !== "object" || Array.isArray(r)) return config
+    return { ...config, revocation: { mode: "crl", ...r } }
+  },
+  afterEdit(next, key) {
+    if (key === "revocation.mode") {
+      const r = next.revocation as FormConfig | undefined
+      if (!r?.mode) delete next.revocation
+    }
+    return next
+  },
   groups: [
     {
       title: "Certificate",
@@ -2629,9 +2647,10 @@ const CLIENT_CERT: PluginFormDef = {
       title: "Revocation",
       collapsible: true,
       defaultOpen: false,
-      description: "Leave the mode empty to skip revocation checks.",
+      description: "Selecting Off removes the revocation settings. Settings without a mode use CRL.",
       fields: [
         { key: "revocation.mode", label: "Mode", type: "enum", options: [
+          { value: "", label: "Off" },
           { value: "crl", label: "CRL" },
           { value: "ocsp", label: "OCSP" },
         ]},
@@ -2660,6 +2679,15 @@ const CLIENT_CERT: PluginFormDef = {
 
 const HMAC_SIGNATURE: PluginFormDef = {
   pluginName: "hmac-signature",
+  displayConfig: (config) => ({ ...config, scheme: config.scheme ?? "plain" }),
+  afterEdit(next, key) {
+    if (key === "scheme" && next.scheme !== "plain") {
+      delete next.algorithm
+      delete next.encoding
+      delete next.prefix
+    }
+    return next
+  },
   groups: [
     {
       title: "Signature",
@@ -2704,6 +2732,13 @@ const HMAC_SIGNATURE: PluginFormDef = {
 
 const CLIENT_IP_ALLOWLIST: PluginFormDef = {
   pluginName: "client-ip-allowlist",
+  afterEdit(next, key) {
+    if (key === "client_id_source") {
+      if (next.client_id_source !== "var") delete next.client_id_var
+      if (next.client_id_source !== "token_request") delete next.max_body_size
+    }
+    return next
+  },
   groups: [
     {
       title: "Clients",
