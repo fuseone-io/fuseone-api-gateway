@@ -14,3 +14,4 @@ pub mod real_ip;
 pub mod redirect;
 pub mod request_id;
 pub mod response_rewrite;
+pub mod script;

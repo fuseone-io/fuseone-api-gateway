@@ -36,6 +36,8 @@ pub struct Metrics {
     pub waf_requests: IntCounterVec,
     pub callouts: IntCounterVec,
     pub callout_seconds: HistogramVec,
+    pub scripts: IntCounterVec,
+    pub script_seconds: HistogramVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -186,6 +188,20 @@ pub fn metrics() -> &'static Metrics {
             "http-callout calls, by route and outcome: ok, rejected, failed \
              (the request was answered) or failed_ignored (it went on)",
             &["route", "outcome"]
+        )
+        .unwrap(),
+        scripts: register_int_counter_vec!(
+            "fuseone_gw_script_total",
+            "script plugin calls, by route, phase and outcome: ok, responded, \
+             error, timeout or memory",
+            &["route", "phase", "outcome"]
+        )
+        .unwrap(),
+        script_seconds: register_histogram_vec!(
+            "fuseone_gw_script_duration_seconds",
+            "Time script plugin calls took, by route and phase",
+            &["route", "phase"],
+            vec![0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.05, 0.25, 1.0]
         )
         .unwrap(),
         callout_seconds: register_histogram_vec!(

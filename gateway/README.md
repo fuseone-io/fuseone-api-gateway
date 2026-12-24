@@ -752,6 +752,7 @@ not set it.
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
+| script | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's Groovy/JavaScript policies: JavaScript (QuickJS) run on the request, the answer's headers, its body and after it; reads the gateway's variables, sets headers, path, status and `$ctx_` variables, or answers; time, memory and stack limits, no I/O; fails closed (see below) |
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
 | opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
 | fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
@@ -829,6 +830,59 @@ record (`callouts`, and the `callout` query), to one JSON line each on the
 `fuseone_gw_callout_total{route,outcome}` and
 `fuseone_gw_callout_duration_seconds{route}`. A call in the background is counted and
 logged when it ends.
+
+### script
+
+JavaScript for the logic a setting cannot express, run by QuickJS (QuickJS-ng through
+rquickjs) inside the gateway. The script declares the phases it wants as functions:
+
+```js
+function request(r) {
+  if (r.header("x-tenant") === undefined) return r.respond(400, { error: "tenant" });
+  r.setHeader("x-route", r.routeId);
+  r.setVar("tier", r.consumer === "acme" ? "gold" : "free");   // $ctx_tier
+}
+function response(r) { if (r.status >= 500) r.setHeader("retry-after", "5"); }
+function body(r, text) { const o = JSON.parse(text); delete o.internal; return JSON.stringify(o); }
+function log(r) { if (r.status >= 400) r.log("refused", r.path, r.status); }
+```
+
+| Phase | Runs | Can |
+|---|---|---|
+| `request` | before proxying | read the request (and its body with `read_request_body`), `setHeader`/`removeHeader` (request headers), `setPath` (the query kept unless the new path has one), `setVar`, `respond` |
+| `response` | once the upstream (or a plugin) answered, before the answer goes out | read `status` and `responseHeader`, set and remove response headers, `setStatus`, `respond` (replaces the answer) |
+| `body` | on the whole answer body (a gzip answer decoded and sent plain), up to `max_body_size` | return the new body (nothing returned keeps it); the status and headers were sent already |
+| `log` | after the answer was sent | read everything, `log` |
+
+`r` reads `method`, `path`, `query`, `host`, `clientIp`, `routeId`, `serviceId`,
+`consumer`, `status`, `body`, and `var(name)`, `arg(name)`, `cookie(name)`,
+`header(name)`, `responseHeader(name)`: any gateway variable (`$ctx_<name>` of an
+http-callout's `variables` included). `respond(status, body, headers)` sends a string as
+it is and anything else as JSON. A script that answers in `request` skips its own
+`response` and `body`.
+
+| Setting | |
+|---|---|
+| `source` | the script (required) |
+| `timeout_ms` | 10 (1–1000): time of one call; past it the call is stopped |
+| `memory_limit_mb` | 16 (1–256): the engine's heap (plus a 512 KiB stack) |
+| `max_body_size` | 1048576 (up to 10 MiB): bytes of the answer the `body` phase holds; past it the body is cut |
+| `read_request_body` | false: `r.body` in `request` (up to `max_body_size`) |
+| `on_error` | `fail` (the default): a thrown error, a timeout or the memory limit answers 500 `script failed` (in `body`, the body becomes that message: the status was sent). `continue`: the request goes on as if the script had not run |
+
+Each worker thread compiles the script once and keeps its engine (globals set in one
+call can be seen by the next calls on that thread, never by other threads: do not keep
+state there). An engine stopped by the time or memory limit is dropped and compiled again.
+Scripts get no network, file or timer APIs, and their changes are applied after they
+return. Priority 400: after the auth plugins, proxy-rewrite and http-callout (405), so its
+`variables` are there.
+
+Errors log on the `fuseone_gw::script` target; `fuseone_gw_script_total{route,phase,outcome}`
+(`ok`, `responded`, `error`, `timeout`, `memory`) and
+`fuseone_gw_script_duration_seconds{route,phase}` count them. In release builds
+(`examples/script_bench.rs`), a call costs about 2 µs empty, 6.5 µs reading three
+variables and setting a header, 7.5 µs answering JSON, and 63 µs rewriting a 1.2 KB JSON
+body (most of it QuickJS's JSON parse and stringify).
 
 ## Deliberate differences from APISIX
 

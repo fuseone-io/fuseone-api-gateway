@@ -12,6 +12,7 @@ name = "fuseone-gw"
 path = "src/main.rs"
 
 [dependencies]
+rquickjs = "0.15"
 pingora = { version = "0.9.1", features = ["proxy", "openssl"] }
 pingora-prometheus = "0.9.1"
 prometheus = "0.14"
