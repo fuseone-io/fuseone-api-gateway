@@ -1,0 +1,24 @@
+name: licenses
+
+# Every source file carries the FuseOne header, or is listed in
+# .spdx-exceptions with the credit it keeps (scripts/check_spdx.py).
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  headers:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Test the check
+        run: python3 -B -m unittest discover -s scripts -p 'test_check_spdx.py'
+
+      - name: Check the headers
+        run: python3 -B scripts/check_spdx.py
