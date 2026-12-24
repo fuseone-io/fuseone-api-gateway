@@ -4389,3 +4389,81 @@ fn the_listener_takes_the_client_from_trusted_proxies_before_the_route() {
     assert_eq!(get("/get", Some("203.0.113.66")).status(), 403);
     assert_eq!(get("/get", Some("203.0.113.67")).status(), 200);
 }
+
+#[test]
+fn the_upstream_gets_every_x_forwarded_for_line_and_the_hop() {
+    let cfg = base_config(start_echo_upstream());
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1,10.1.2.3",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let response = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-forwarded-for", "10.1.2.3")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let echo: Value = response.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(
+        echo["headers"]["x-forwarded-for"],
+        "203.0.113.9, 10.1.2.3, 127.0.0.1"
+    );
+}
+
+#[test]
+fn the_client_a_trusted_proxy_names_is_the_one_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(
+        &store.url,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "CF-Connecting-IP",
+        ],
+    );
+    let gw = start_gateway_with(base_config(start_echo_upstream()), &strs(&flags));
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("cf-connecting-ip", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    eventually("request uploaded", || {
+        !log_store_records(&store.bucket).is_empty()
+    });
+    assert_eq!(log_store_records(&store.bucket)[0].client_ip, "203.0.113.9");
+}
+
+#[test]
+fn the_client_a_trusted_proxy_names_scopes_platform_flows() {
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["platform_flows"] = json!([{
+        "id":"stamp", "stage":"post", "vars":[["remote_addr","==","203.0.113.9"]],
+        "plugins":{"response-rewrite":{"headers":{"set":{"X-Flow-Client":"$remote_addr"}}}}
+    }]);
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-flow-client"], "203.0.113.9");
+}

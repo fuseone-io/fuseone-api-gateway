@@ -1119,14 +1119,20 @@ impl ProxyHttp for Gateway {
             up.insert_header("content-type", "application/grpc")?;
             up.insert_header("te", "trailers")?;
         } else {
-            let xff = match up
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-            {
-                Some(prev) if !prev.is_empty() => format!("{prev}, {}", hop(ctx)),
-                _ => hop(ctx).to_string(),
-            };
+            let mut xff = String::new();
+            for part in up.headers.get_all("x-forwarded-for") {
+                if let Ok(value) = part.to_str() {
+                    if !value.is_empty() {
+                        xff.push_str(value);
+                        xff.push_str(", ");
+                    }
+                }
+                // without --real-ip-header, the first line only, as before
+                if crate::realip::REAL_IP.get().is_none() {
+                    break;
+                }
+            }
+            xff.push_str(hop(ctx));
             up.insert_header("x-forwarded-for", xff)?;
             up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
             up.insert_header(

@@ -140,8 +140,8 @@ every plugin (`remote_addr`), the logs and the upstream's `X-Real-IP` see the cl
   connection's address); when every address is trusted, the leftmost.
 - Another header (`X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`...) is one address,
   sent once: sent twice, or not an address, the connection's address stays.
-- The upstream's `X-Forwarded-For` gets the proxy the request came through, after what
-  it was sent; `$realip_remote_addr` is that proxy's address.
+- The upstream's `X-Forwarded-For` is what was sent (every line, in order) and then the
+  proxy the request came through; `$realip_remote_addr` is that proxy's address.
 - The `real-ip` plugin still works (APISIX's) and runs later, in the rewrite phase: route
   matching, flows and the WAF do not see what it sets. Prefer the flags.
 - Stream routes (TCP, UDP) keep the connection's address.
