@@ -2782,7 +2782,32 @@
     "responseBytes": "Response size",
     "empty": "No requests match these filters in this period.",
     "loadMore": "Load more",
-    "scanned": "{records} records · {files} files read · {skipped} of {groups} row groups skipped"
+    "scanned": "{records} records · {files} files read · {skipped} of {groups} row groups skipped",
+    "callouts": {
+      "title": "Callouts",
+      "filter": "Callout outcome",
+      "any": "Any callout",
+      "only": {
+        "events": "Callout refused or failed",
+        "rejected": "Callout refused",
+        "failed": "Callout failed",
+        "failed_ignored": "Callout failed, let through",
+        "ok": "Callout passed",
+        "dispatched": "Callout in background"
+      },
+      "outcome": {
+        "ok": "Passed",
+        "rejected": "Refused",
+        "failed": "Failed",
+        "failed_ignored": "Failed, let through",
+        "dispatched": "Sent in background"
+      },
+      "status": "answered",
+      "rejectedWith": "client got",
+      "cached": "cached",
+      "timeout": "timeout",
+      "swallowedBy": "Let through by"
+    }
   },
   "logEngine": {
     "title": "Log engine: {name}",

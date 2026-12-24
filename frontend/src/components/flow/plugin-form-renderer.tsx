@@ -34,7 +34,7 @@ import type {
   PluginFieldDef,
   PluginFieldGroup,
 } from "@/lib/plugin-forms"
-import { addArrayItem } from "@/lib/plugin-forms"
+import { addArrayItem, jsonFieldText, parseJsonField } from "@/lib/plugin-forms"
 import { SecretSelector } from "./secret-selector"
 
 // --- Helpers for nested paths (e.g., "abort.http_status") ---
@@ -251,6 +251,8 @@ function FieldRenderer({
       return <StringArrayField field={field} value={value} onChange={onChange} readOnly={readOnly} />
     case "text":
       return <TextareaField field={field} value={value} onChange={onChange} readOnly={readOnly} />
+    case "json":
+      return <JsonField field={field} value={value} onChange={onChange} readOnly={readOnly} />
     default:
       return <StringField field={field} value={value} onChange={onChange} readOnly={readOnly} />
   }
@@ -582,6 +584,59 @@ function StringArrayField({
           </Button>
         </div>
       )}
+    </FieldWrapper>
+  )
+}
+
+/** A JSON value edited as text: saved once it parses, the text kept as typed
+ * meanwhile. */
+function JsonField({
+  field,
+  value,
+  onChange,
+  readOnly,
+}: {
+  field: PluginFieldDef
+  value: unknown
+  onChange: (value: unknown) => void
+  readOnly: boolean
+}) {
+  // Local UI state: the text being typed, which may not parse yet.
+  const [text, setText] = useState(() => jsonFieldText(value))
+  const [error, setError] = useState<string | null>(null)
+  // A value changed from elsewhere (the JSON tab) replaces the text.
+  const [seen, setSeen] = useState(value)
+  if (value !== seen) {
+    setSeen(value)
+    const parsed = parseJsonField(text)
+    if (!("value" in parsed) || JSON.stringify(parsed.value) !== JSON.stringify(value)) {
+      setText(jsonFieldText(value))
+      setError(null)
+    }
+  }
+  const change = (next: string) => {
+    setText(next)
+    const parsed = parseJsonField(next)
+    if ("error" in parsed) {
+      setError(parsed.error)
+      return
+    }
+    setError(null)
+    onChange(parsed.value)
+  }
+  return (
+    <FieldWrapper label={field.label} required={field.required} description={field.description}>
+      <textarea
+        value={text}
+        onChange={(e) => change(e.target.value)}
+        placeholder={field.placeholder}
+        disabled={readOnly}
+        rows={4}
+        aria-invalid={error !== null}
+        className="w-full rounded-md border bg-transparent px-3 py-2 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-ring disabled:opacity-50 resize-y aria-[invalid=true]:border-destructive"
+        spellCheck={false}
+      />
+      {error && <p className="text-[11px] text-destructive">Invalid JSON: {error}</p>}
     </FieldWrapper>
   )
 }

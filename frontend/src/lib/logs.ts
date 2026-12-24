@@ -22,6 +22,7 @@ export const DEFAULT_FILTERS: LogFilters = {
   client_ip: "",
   trace_id: "",
   q: "",
+  callout: "",
 }
 
 /** The query string of a search: the range, both ends from one instant (the
@@ -39,6 +40,7 @@ export function logsQuery(f: LogFilters, now: number = Date.now(), cursor?: stri
     "client_ip",
     "trace_id",
     "q",
+    "callout",
   ]
   for (const k of fields) {
     let v = f[k].trim()

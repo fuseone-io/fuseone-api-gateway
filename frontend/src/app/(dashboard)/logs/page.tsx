@@ -15,6 +15,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from "@/components/ui/sheet"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { PageHeader } from "@/components/page-header"
+import { CalloutEvents } from "@/components/logs/callout-events"
 import { useLogsStore } from "@/stores/logs-store"
 import { RANGES, formatBytes, formatLatency, statusTone, type StatusTone } from "@/lib/logs"
 import type { LogFilters, LogRange, LogRecord } from "@/types/logs"
@@ -27,6 +28,8 @@ const TONE: Record<StatusTone, string> = {
 }
 
 const STATUS_OPTIONS = ["", "2xx", "3xx", "4xx", "5xx"]
+
+const CALLOUT_OPTIONS = ["", "events", "rejected", "failed", "failed_ignored", "ok", "dispatched"]
 
 function time(iso: string, locale: string): string {
   return new Date(iso).toLocaleString(locale, {
@@ -77,7 +80,7 @@ export default function LogsPage() {
     if (configured) search()
   }, [configured, search])
 
-  const field = (key: keyof Omit<LogFilters, "range" | "status">, placeholder: string, width = "w-40") => (
+  const field = (key: keyof Omit<LogFilters, "range" | "status" | "callout">, placeholder: string, width = "w-40") => (
     <Input
       className={`h-9 ${width}`}
       placeholder={placeholder}
@@ -149,6 +152,21 @@ export default function LogsPage() {
                 {STATUS_OPTIONS.map((s) => (
                   <SelectItem key={s || "any"} value={s || "any"}>
                     {s || t("anyStatus")}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            <Select
+              value={filters.callout || "any"}
+              onValueChange={(v) => setFilters({ callout: v === "any" ? "" : v })}
+            >
+              <SelectTrigger className="h-9 w-44" aria-label={t("callouts.filter")}>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {CALLOUT_OPTIONS.map((c) => (
+                  <SelectItem key={c || "any"} value={c || "any"}>
+                    {c ? t(`callouts.only.${c}`) : t("callouts.any")}
                   </SelectItem>
                 ))}
               </SelectContent>
@@ -318,6 +336,12 @@ export default function LogsPage() {
                 />
                 <Detail label={t("spanId")} value={open.span_id} mono />
               </div>
+              {open.callouts && open.callouts.length > 0 && (
+                <div className="space-y-2 px-4 pb-4">
+                  <h3 className="text-sm font-medium">{t("callouts.title")}</h3>
+                  <CalloutEvents events={open.callouts} />
+                </div>
+              )}
             </>
           )}
         </SheetContent>

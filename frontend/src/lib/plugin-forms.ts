@@ -11,7 +11,7 @@ export interface PluginFieldDef {
   key: string                    // JSON path in config (supports dot notation: "abort.http_status")
   label: string
   description?: string
-  type: "string" | "number" | "integer" | "boolean" | "enum" | "password" | "string-array" | "integer-array" | "text"
+  type: "string" | "number" | "integer" | "boolean" | "enum" | "password" | "string-array" | "integer-array" | "text" | "json"
   required?: boolean
   defaultValue?: unknown
   placeholder?: string
@@ -35,6 +35,25 @@ export function addArrayItem(items: unknown[], input: string, integer: boolean):
   if (integer && !Number.isInteger(item)) return items
   if (items.includes(item)) return items
   return [...items, item]
+}
+
+/** What a JSON field's text saves: nothing when empty, the parsed value,
+ * or why it does not parse. */
+export function parseJsonField(text: string): { value: unknown } | { error: string } {
+  if (!text.trim()) return { value: undefined }
+  try {
+    return { value: JSON.parse(text) }
+  } catch (e) {
+    return { error: e instanceof Error ? e.message : String(e) }
+  }
+}
+
+/** The text a JSON field shows for a stored value; a value older forms
+ * saved as text is shown as it is. */
+export function jsonFieldText(value: unknown): string {
+  if (value === undefined || value === null) return ""
+  if (typeof value === "string") return value
+  return JSON.stringify(value, null, 2)
 }
 
 export interface PluginFieldGroup {
@@ -498,7 +517,7 @@ const TRAFFIC_SPLIT: PluginFormDef = {
       title: "Traffic Split",
       description: "Route traffic to different upstreams based on weights or conditions. Use the JSON tab for advanced match rules.",
       fields: [
-        { key: "rules", label: "Rules (JSON)", type: "text", required: true, placeholder: `[{
+        { key: "rules", label: "Rules (JSON)", type: "json", required: true, placeholder: `[{
   "weighted_upstreams": [
     { "upstream": { "type": "roundrobin", "nodes": {"host:80": 1} }, "weight": 2 },
     { "weight": 1 }
@@ -640,8 +659,8 @@ const PROXY_REWRITE: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "headers.set", label: "Set Headers (JSON)", type: "text", placeholder: '{"X-Custom": "value"}', description: "Headers to set (overwrite existing)" },
-        { key: "headers.add", label: "Add Headers (JSON)", type: "text", placeholder: '{"X-Extra": "value"}', description: "Headers to add (append)" },
+        { key: "headers.set", label: "Set Headers (JSON)", type: "json", placeholder: '{"X-Custom": "value"}', description: "Headers to set (overwrite existing)" },
+        { key: "headers.add", label: "Add Headers (JSON)", type: "json", placeholder: '{"X-Extra": "value"}', description: "Headers to add (append)" },
         { key: "headers.remove", label: "Remove Headers", type: "string-array", placeholder: "X-Unwanted", description: "Headers to remove" },
       ],
     },
@@ -664,8 +683,8 @@ const RESPONSE_REWRITE: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "headers.set", label: "Set Headers (JSON)", type: "text", placeholder: '{"X-Custom": "value"}', description: "Headers to set (overwrite existing)" },
-        { key: "headers.add", label: "Add Headers (JSON)", type: "text", placeholder: '{"X-Extra": "value"}', description: "Headers to add (append)" },
+        { key: "headers.set", label: "Set Headers (JSON)", type: "json", placeholder: '{"X-Custom": "value"}', description: "Headers to set (overwrite existing)" },
+        { key: "headers.add", label: "Add Headers (JSON)", type: "json", placeholder: '{"X-Extra": "value"}', description: "Headers to add (append)" },
         { key: "headers.remove", label: "Remove Headers", type: "string-array", placeholder: "X-Unwanted", description: "Headers to remove" },
       ],
     },
@@ -830,7 +849,7 @@ const KAFKA_LOGGER: PluginFormDef = {
     {
       title: "Kafka Connection",
       fields: [
-        { key: "broker_list", label: "Brokers (JSON)", type: "text", required: true, placeholder: '[{"host":"kafka","port":9092}]', description: "Kafka broker addresses as JSON array of {host, port} objects" },
+        { key: "broker_list", label: "Brokers (JSON)", type: "json", required: true, placeholder: '[{"host":"kafka","port":9092}]', description: "Kafka broker addresses as JSON array of {host, port} objects" },
         { key: "kafka_topic", label: "Topic", type: "string", required: true, placeholder: "apisix-logs" },
         { key: "producer_type", label: "Producer Type", type: "enum", defaultValue: "async", options: [
           { value: "async", label: "Async" },
@@ -936,7 +955,7 @@ const OPENTELEMETRY: PluginFormDef = {
           { value: "parent_based_trace_id_ratio", label: "Parent Based (Ratio)" },
         ]},
         { key: "sampler.options.fraction", label: "Sample Fraction", type: "number", min: 0, max: 1, step: 0.01, defaultValue: 1, description: "Sampling rate (0-1)", visibleWhen: { field: "sampler.name", value: "trace_id_ratio" } },
-        { key: "additional_attributes", label: "Extra Attributes (JSON)", type: "text", placeholder: '["key","value"]', description: "Additional span attributes as JSON arrays" },
+        { key: "additional_attributes", label: "Extra Attributes (JSON)", type: "json", placeholder: '["key","value"]', description: "Additional span attributes as JSON arrays" },
       ],
     },
   ],
@@ -1166,8 +1185,8 @@ const REQUEST_VALIDATION: PluginFormDef = {
     {
       title: "Request Validation",
       fields: [
-        { key: "header_schema", label: "Header Schema (JSON)", type: "text", placeholder: '{"type":"object","required":["Authorization"]}', description: "JSON Schema to validate request headers" },
-        { key: "body_schema", label: "Body Schema (JSON)", type: "text", placeholder: '{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}', description: "JSON Schema to validate request body" },
+        { key: "header_schema", label: "Header Schema (JSON)", type: "json", placeholder: '{"type":"object","required":["Authorization"]}', description: "JSON Schema to validate request headers" },
+        { key: "body_schema", label: "Body Schema (JSON)", type: "json", placeholder: '{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}', description: "JSON Schema to validate request body" },
         { key: "rejected_code", label: "Rejected Status Code", type: "integer", defaultValue: 400, min: 200, max: 599 },
         { key: "rejected_msg", label: "Rejected Message", type: "string", placeholder: "Request validation failed" },
       ],
@@ -1553,7 +1572,7 @@ const WORKFLOW: PluginFormDef = {
       title: "Workflow Rules",
       description: "Define conditional actions using lua-resty-expr matching rules. Each rule has a 'case' (match condition) and 'actions' (what to do).",
       fields: [
-        { key: "rules", label: "Rules (JSON)", type: "text", required: true, placeholder: `[
+        { key: "rules", label: "Rules (JSON)", type: "json", required: true, placeholder: `[
   {
     "case": [["uri", "==", "/blocked"]],
     "actions": [["return", {"code": 403}]]
@@ -1718,7 +1737,7 @@ const ROCKETMQ_LOGGER: PluginFormDef = {
     {
       title: "RocketMQ Connection",
       fields: [
-        { key: "nameserver_list", label: "Nameservers (JSON)", type: "text", required: true, placeholder: '{"host:port": "rocketmq:9876"}', description: "RocketMQ nameserver addresses" },
+        { key: "nameserver_list", label: "Nameservers (JSON)", type: "json", required: true, placeholder: '{"host:port": "rocketmq:9876"}', description: "RocketMQ nameserver addresses" },
         { key: "topic", label: "Topic", type: "string", required: true, placeholder: "apisix-logs" },
         { key: "key", label: "Message Key", type: "string", placeholder: "route_id" },
         { key: "tag", label: "Message Tag", type: "string" },
@@ -2444,7 +2463,8 @@ const HTTP_CALLOUT: PluginFormDef = {
       collapsible: true,
       defaultOpen: true,
       fields: [
-        { key: "extract", label: "Extraction Rules (JSON)", type: "text", placeholder: "[{\"source\": \"$.user_id\", \"target_header\": \"X-User-Id\"}]", description: "JSON array of extraction rules. Each rule needs a 'source' (JSONPath) and 'target_header' (header name to inject)." },
+        { key: "variables", label: "Context Variables (JSON)", type: "json", placeholder: "[{\"name\": \"risk_score\", \"source\": \"$.score\"}]", description: "Fields of the JSON answer kept for the plugins after this one, read as $ctx_<name> (e.g. $ctx_risk_score in response-rewrite headers)." },
+        { key: "extract", label: "Extraction Rules (JSON)", type: "json", placeholder: "[{\"source\": \"$.user_id\", \"target_header\": \"X-User-Id\"}]", description: "JSON array of extraction rules. Each rule needs a 'source' (JSONPath) and 'target_header' (header name to inject)." },
       ],
     },
     {
@@ -2454,9 +2474,11 @@ const HTTP_CALLOUT: PluginFormDef = {
       defaultOpen: false,
       fields: [
         { key: "exit_on_error", label: "Exit on Any Error", type: "boolean", defaultValue: false, description: "Stop request on ANY callout failure (connection timeout, HTTP error, etc). Use this when callout availability is critical." },
-        { key: "exit_on_status", label: "Exit on Status Codes", type: "string", placeholder: "401, 403, 422", description: "Comma-separated HTTP status codes. Stop ONLY when the callout returns one of these codes. Connection/timeout errors are silently ignored and the flow continues. Useful when the callout is 'best effort' but specific rejection statuses must be honored." },
+        { key: "exit_on_status", label: "Exit on Status Codes", type: "integer-array", placeholder: "401", description: "HTTP status codes. Stop ONLY when the callout returns one of these codes. Connection/timeout errors are silently ignored and the flow continues. Useful when the callout is 'best effort' but specific rejection statuses must be honored." },
         { key: "error_status", label: "Error Status Code", type: "integer", defaultValue: 503, min: 400, max: 599, description: "HTTP status code returned to the client when the callout triggers an exit." },
         { key: "error_message", label: "Error Message", type: "string", defaultValue: "External service unavailable", description: "Error message returned to the client when the callout triggers an exit." },
+        { key: "error_condition", label: "Error Condition (JSON)", type: "json", placeholder: "[[\"$.decision\", \"==\", \"deny\"]]", visibleWhen: { field: "exit_on_error", value: true }, description: "With Exit on Any Error: a vars expression on the answer, true to refuse the request (otherwise any status from 400 refuses it). It reads callout_status, callout_body, callout_http_<header>, a JSONPath of the JSON answer ($.decision) and the request's variables. Not with Exit on Status Codes." },
+        { key: "ignore_timeouts", label: "Let Timeouts Through", type: "boolean", defaultValue: false, visibleWhen: { field: "exit_on_error", value: true }, description: "With Exit on Any Error: a connection or read timeout lets the request through (the call is logged as failed and let through); other failures still refuse it." },
       ],
     },
     {
@@ -2480,7 +2502,7 @@ const DATA_MASKING: PluginFormDef = {
       title: "Masking Rules",
       description: "Define fields to mask in the JSON response body. Each rule specifies a JSONPath and masking strategy.",
       fields: [
-        { key: "rules", label: "Rules (JSON)", type: "text", required: true, placeholder: "[\n  {\"path\": \"$.cpf\", \"strategy\": \"partial\", \"visible_chars\": 3},\n  {\"path\": \"$.data[*].email\", \"strategy\": \"email\"},\n  {\"path\": \"$.password\", \"strategy\": \"full\", \"replacement\": \"[REDACTED]\"}\n]", description: "JSON array of masking rules. Each rule needs a 'path' (JSONPath) and 'strategy' (full, partial, hash, email, phone). Optional: 'replacement' for full strategy, 'visible_chars' for partial strategy." },
+        { key: "rules", label: "Rules (JSON)", type: "json", required: true, placeholder: "[\n  {\"path\": \"$.cpf\", \"strategy\": \"partial\", \"visible_chars\": 3},\n  {\"path\": \"$.data[*].email\", \"strategy\": \"email\"},\n  {\"path\": \"$.password\", \"strategy\": \"full\", \"replacement\": \"[REDACTED]\"}\n]", description: "JSON array of masking rules. Each rule needs a 'path' (JSONPath) and 'strategy' (full, partial, hash, email, phone). Optional: 'replacement' for full strategy, 'visible_chars' for partial strategy." },
       ],
     },
     {
@@ -2488,7 +2510,7 @@ const DATA_MASKING: PluginFormDef = {
       collapsible: true,
       defaultOpen: false,
       fields: [
-        { key: "content_types", label: "Content Types (JSON array)", type: "text", placeholder: "[\"application/json\"]", description: "Response content-types to process. Defaults to application/json." },
+        { key: "content_types", label: "Content Types (JSON array)", type: "json", placeholder: "[\"application/json\"]", description: "Response content-types to process. Defaults to application/json." },
         { key: "enabled_for_debug", label: "Debug Bypass", type: "boolean", defaultValue: false, description: "Skip masking when X-FuseOne-Debug header is present." },
       ],
     },
