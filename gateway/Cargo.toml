@@ -2,7 +2,7 @@
 name = "fuseone-gw"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.99"
 license = "Apache-2.0"
 description = "FuseOne API Gateway data plane (proof of concept) built on Pingora"
 publish = false
@@ -66,6 +66,8 @@ uuid = { version = "1", features = ["v4", "serde"] }
 thiserror = "2"
 url = "2"
 futures = "0.3"
+# WAF (spike): SecLang + OWASP CRS, Rust Coraza. No release on crates.io yet.
+coraza = { git = "https://github.com/networking-incubator/coraza-rs", rev = "0e3bcd7020369ec2f7dbab07f853f18e58f5ca71", default-features = false, features = ["hash-transformations"] }
 
 [features]
 # mimalloc measured fastest in bench/ (see bench/README.md). Build with

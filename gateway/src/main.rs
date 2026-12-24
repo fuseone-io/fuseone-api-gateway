@@ -146,6 +146,18 @@ struct Args {
           value_parser = clap::value_parser!(u64).range(1..))]
     upstream_timeout_secs: u64,
 
+    /// SecLang rule file of the web application firewall, such as one that
+    /// includes the OWASP Core Rule Set: what the WAF profiles of the
+    /// configuration tune and run, on the routes bound to them. Without it,
+    /// routes bound to a profile are not served.
+    #[arg(long, env = "FUSEONE_GW_WAF_RULES")]
+    waf_rules: Option<PathBuf>,
+
+    /// File the WAF writes its error log to: one line per logged rule match,
+    /// after the request's X-CRS-Test marker (for the CRS test runner).
+    #[arg(long, env = "FUSEONE_GW_WAF_ERROR_LOG")]
+    waf_error_log: Option<PathBuf>,
+
     /// Requests an HTTP/1.1 client connection serves before it is closed
     /// (nginx's `keepalive_requests`). HTTP/2 connections are not limited.
     #[arg(long, env = "FUSEONE_GW_KEEPALIVE_REQUESTS", default_value_t = 1000)]
@@ -607,6 +619,21 @@ fn main() {
         if let Err(e) = fuseone_gw::plugins::cache::configure(conf) {
             fail(&format!("--proxy-cache: {e}"));
         }
+    }
+    if let Some(rules) = &args.waf_rules {
+        use fuseone_gw::waf;
+        let options = waf::Options {
+            rules: rules.clone(),
+            error_log: args.waf_error_log.clone(),
+        };
+        // checked now, with a default profile, rather than on first use
+        let set =
+            waf::RuleSet::new(&options).unwrap_or_else(|e| fail(&format!("--waf-rules: {e}")));
+        match waf::Waf::load(&set, &Default::default()) {
+            Ok(w) => log::info!("waf: {} rules", w.rule_count()),
+            Err(e) => fail(&format!("--waf-rules: {e}")),
+        }
+        waf::install(set);
     }
     let store = match provider::start(
         source,

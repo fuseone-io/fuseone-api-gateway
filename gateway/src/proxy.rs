@@ -103,6 +103,58 @@ async fn read_body(session: &mut Session, limit: usize) -> Result<(RequestBody, 
     Ok((body, replay))
 }
 
+/// The request declares a body.
+fn has_body(req: &RequestHeader) -> bool {
+    req.headers.contains_key("transfer-encoding")
+        || req
+            .headers
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .is_some_and(|n| n > 0)
+}
+
+/// Answers a request the WAF stopped, in block mode.
+async fn waf_stopped(session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
+    let Some(block) = ctx.waf.as_ref().and_then(|i| i.blocked()).cloned() else {
+        return Ok(false);
+    };
+    let mut reply = Reply::status_page(block.status);
+    if let Some(location) = block.location {
+        reply.headers.push(("location".to_string(), location));
+    }
+    send_reply(session, reply, ctx).await?;
+    Ok(true)
+}
+
+/// The forwarding headers the gateway sets in place of the client's.
+const FORWARDED: [&str; 3] = ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"];
+
+/// Counts and logs what the WAF found, and ends its transaction.
+fn waf_done(inspection: crate::waf::Inspection, route: &str) {
+    let inspection = inspection.finish();
+    let profile = inspection.profile().to_string();
+    let matched = inspection.matched();
+    let verdict = match (inspection.blocked(), matched.is_empty()) {
+        (Some(b), _) => {
+            warn!(
+                "waf: route {route:?}, profile {profile:?}: blocked by rule {}, matched {matched:?}",
+                b.rule_id
+            );
+            "blocked"
+        }
+        (None, false) => {
+            warn!("waf: route {route:?}, profile {profile:?}: matched {matched:?}");
+            "detected"
+        }
+        (None, true) => "pass",
+    };
+    crate::metrics::metrics()
+        .waf_requests
+        .with_label_values(&[profile.as_str(), verdict])
+        .inc();
+}
+
 const CONSUMER_HEADERS: [&str; 3] = [
     "x-consumer-username",
     "x-credential-identifier",
@@ -191,6 +243,8 @@ pub struct Ctx {
     /// The client's session, wrapped to send a plugin's body upstream for
     /// a request that had none (see [`crate::inject`]).
     injected: Option<crate::inject::Slot>,
+    /// The WAF's inspection of this request, ended when it is logged.
+    waf: Option<crate::waf::Inspection>,
 }
 
 impl Ctx {
@@ -631,6 +685,7 @@ impl ProxyHttp for Gateway {
             upstream_headers: None,
             upstream_addr: None,
             injected: None,
+            waf: None,
             body: None,
             gzip: None,
             mirror: None,
@@ -675,6 +730,11 @@ impl ProxyHttp for Gateway {
         ctx.https = session.digest().is_some_and(|d| d.ssl_digest.is_some());
         let host = normalize_host(host_header);
         ctx.norm_host = host.to_string();
+        // the client's, for the WAF, before the gateway sets its own
+        let replaced = ctx
+            .cfg
+            .has_waf
+            .then(|| FORWARDED.map(|name| (name, session.req_header().headers.get(name).cloned())));
         set_forwarded_headers(session.req_header_mut(), ctx.https, ctx.plugin.server_addr)?;
         let req = session.req_header();
         let Some(normalized) = crate::uri::normalize(req.uri.path()) else {
@@ -722,13 +782,53 @@ impl ProxyHttp for Gateway {
             },
             &ctx.plugin,
         );
-        if let Some(limit) = cfg.body_limit(route, &flows) {
+        // The WAF profile bound to the request, if any, inspects it before
+        // any plugin, as the client sent it
+        if let Some(waf) = cfg.waf(route, &flows) {
+            let inet = |a: Option<&pingora::protocols::l4::socket::SocketAddr>| {
+                a.and_then(|a| a.as_inet().copied())
+            };
+            let req = session.req_header();
+            let inspection = waf.begin(&crate::waf::Request {
+                method: req.method.as_str(),
+                // as sent: an absolute URI keeps its scheme and host
+                uri: &req.uri.to_string(),
+                version: req.version,
+                headers: &req.headers,
+                replaced: replaced.as_ref().map_or(&[], |r| &r[..]),
+                client: inet(session.client_addr()),
+                server: inet(session.server_addr()),
+            });
+            ctx.waf = Some(inspection);
+            if waf_stopped(session, ctx).await? {
+                return Ok(true);
+            }
+        }
+        // The WAF reads the body when there is one, the plugins when they
+        // need it: once, as much as the larger limit
+        let waf_limit = ctx
+            .waf
+            .as_ref()
+            .and_then(|i| i.body_limit())
+            .filter(|_| has_body(session.req_header()));
+        let limit = match (cfg.body_limit(route, &flows), waf_limit) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        if let Some(limit) = limit {
             let (body, replay) = read_body(session, limit).await?;
             if replay == Replay::Tail {
                 ctx.replay_whole = Some(body.data.clone());
             }
             ctx.body_replay = replay;
             ctx.plugin.request_body = Some(body);
+        }
+        if let Some(inspection) = ctx.waf.as_mut() {
+            let body = ctx.plugin.request_body.as_ref().map(|b| &b.data[..]);
+            inspection.body(body.unwrap_or_default());
+            if waf_stopped(session, ctx).await? {
+                return Ok(true);
+            }
         }
         let req = session.req_header();
         let info = RequestInfo {
@@ -1166,6 +1266,9 @@ impl ProxyHttp for Gateway {
     ) -> Result<()> {
         ctx.plugin.upstream_status = Some(resp.status.as_u16());
         ctx.upstream_header = ctx.upstream_started.map(|t| t.elapsed());
+        if let Some(inspection) = ctx.waf.as_mut() {
+            inspection.response_headers(resp.status.as_u16(), resp.version, &resp.headers);
+        }
         crate::plugins::cache::proxy_cache::upstream_response(&mut ctx.plugin, resp);
         resp.insert_header("server", SERVER)?;
         apply_response_headers(resp, &ctx.plugin)?;
@@ -1210,6 +1313,14 @@ impl ProxyHttp for Gateway {
     ) -> Result<Option<Duration>> {
         if let Some(chunk) = body.as_ref() {
             crate::plugins::cache::proxy_cache::capture_upstream(&mut ctx.plugin, chunk);
+        }
+        if let Some(inspection) = ctx.waf.as_mut() {
+            if let Some(chunk) = body.as_ref() {
+                inspection.response_chunk(chunk);
+            }
+            if end_of_stream {
+                inspection.response_end();
+            }
         }
         if end_of_stream {
             crate::plugins::cache::proxy_cache::upstream_ended(&mut ctx.plugin);
@@ -1279,6 +1390,9 @@ impl ProxyHttp for Gateway {
     }
 
     async fn logging(&self, session: &mut Session, e: Option<&pingora::Error>, ctx: &mut Ctx) {
+        if let Some(inspection) = ctx.waf.take() {
+            waf_done(inspection, ctx.route_label());
+        }
         if let Some(slot) = ctx.injected.take() {
             crate::inject::unwrap(session, &slot, e.is_some());
         }
@@ -1350,6 +1464,47 @@ fn client_went_away(e: &pingora::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_logging_phase_runs_before_the_verdict() {
+        use crate::waf::{Options, Request, RuleSet, Waf};
+        let dir = tempfile::tempdir().unwrap();
+        let rules = dir.path().join("rules.conf");
+        std::fs::write(
+            &rules,
+            "SecAction \"id:81001,phase:5,pass,log,msg:'completion'\"\n",
+        )
+        .unwrap();
+        let set = RuleSet::new(&Options {
+            rules,
+            error_log: None,
+        })
+        .unwrap();
+        let profile = crate::config::WafProfile {
+            id: "logging-phase".into(),
+            ..Default::default()
+        };
+        let waf = Waf::load(&set, &profile).unwrap();
+        let mut i = waf.begin(&Request {
+            method: "GET",
+            uri: "/",
+            version: http::Version::HTTP_11,
+            headers: &http::HeaderMap::new(),
+            replaced: &[],
+            client: None,
+            server: None,
+        });
+        i.body(b"");
+        i.response_headers(200, http::Version::HTTP_11, &http::HeaderMap::new());
+        i.response_end();
+        assert!(i.matched().is_empty());
+        let detected = crate::metrics::metrics()
+            .waf_requests
+            .with_label_values(&["logging-phase", "detected"]);
+        let before = detected.get();
+        super::waf_done(i, "orders");
+        assert_eq!(detected.get(), before + 1);
+    }
 
     #[test]
     fn logged_status_is_499_when_the_client_left_before_any_response() {

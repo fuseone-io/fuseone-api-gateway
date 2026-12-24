@@ -59,6 +59,8 @@ pub struct CompiledRoute {
     /// Request body bytes to read before the plugins run, when a plugin that
     /// may run for this route reads the body.
     pub body_limit: Option<usize>,
+    /// The WAF profile bound to the route, its plugin config or service.
+    pub waf: Option<Arc<crate::waf::Waf>>,
     /// Set when the route cannot be served safely. The route stays in the
     /// router and answers 503, so its traffic never falls through to a
     /// broader route that lacks its plugins.
@@ -104,6 +106,8 @@ pub struct CompiledFlow {
     pub body_limit: Option<usize>,
     /// Whether it authenticates: consumers' plugins may then run.
     pub auth: bool,
+    /// The WAF profile bound to the flow: it wins over the route's.
+    pub waf: Option<Arc<crate::waf::Waf>>,
 }
 
 impl CompiledFlow {
@@ -264,6 +268,19 @@ impl Compiled {
         self.flow_index.candidates(path)
     }
 
+    /// The WAF profile inspecting a request: the first flow's that binds
+    /// one, else the route's.
+    pub fn waf<'a>(
+        &self,
+        route: &'a CompiledRoute,
+        flows: &[&'a CompiledFlow],
+    ) -> Option<&'a Arc<crate::waf::Waf>> {
+        flows
+            .iter()
+            .find_map(|f| f.waf.as_ref())
+            .or(route.waf.as_ref())
+    }
+
     /// How much request body to read for `route` and the `flows` applying.
     pub fn body_limit(&self, route: &CompiledRoute, flows: &[&CompiledFlow]) -> Option<usize> {
         let auth = flows.iter().any(|f| f.auth);
@@ -302,6 +319,35 @@ pub struct Compiled {
     pub protos: plugins::transform::grpc_transcode::proto::Protos,
     /// Stream (layer 4) routes.
     pub stream: crate::stream::Routes,
+    /// Whether a route or flow binds a WAF profile.
+    pub has_waf: bool,
+}
+
+/// Profiles by id, compiled or not.
+type Profiles = HashMap<String, Result<Arc<crate::waf::Waf>, String>>;
+
+/// The profile a `waf` entry binds, if it is not disabled.
+fn waf_binding(
+    conf: Option<Value>,
+    profiles: &Profiles,
+    errors: &mut Vec<String>,
+) -> Option<Arc<crate::waf::Waf>> {
+    let conf = conf.filter(|c| !disabled(c))?;
+    let Some(id) = conf.get("profile").and_then(Value::as_str) else {
+        errors.push("waf: profile is required".into());
+        return None;
+    };
+    match profiles.get(id) {
+        Some(Ok(waf)) => Some(waf.clone()),
+        Some(Err(e)) => {
+            errors.push(format!("waf profile {id}: {e}"));
+            None
+        }
+        None => {
+            errors.push(format!("waf profile {id} not found"));
+            None
+        }
+    }
 }
 
 fn disabled(conf: &Value) -> bool {
@@ -377,6 +423,12 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .map(|svc| (svc.id.as_str(), svc))
         .collect();
     let plugin_configs = by_id(&s.plugin_configs);
+    let profiles = crate::waf::compile_profiles(&s.waf_profiles);
+    for (id, p) in &profiles {
+        if let Err(e) = p {
+            warnings.push(format!("waf profile {id}: {e}"));
+        }
+    }
 
     let mut specs = Vec::new();
     let mut routes = Vec::new();
@@ -423,6 +475,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 format!("service:{}", r.service_id.as_deref().unwrap_or_default())
             }
         };
+        let waf = waf_binding(merged.remove("waf"), &profiles, &mut errors);
         let chain = build_chain(&merged, owner, |_| false, &upstreams, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
@@ -516,6 +569,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             plugins: chain,
             balancer,
             body_limit: None,
+            waf,
             error,
         });
     }
@@ -542,7 +596,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     warnings.extend(global_errors.iter().cloned());
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
-    let (flows, flow_index) = compile_flows(s, &upstreams, &mut warnings);
+    let (flows, flow_index) = compile_flows(s, &upstreams, &profiles, &mut warnings);
     let consumers = compile_consumers(s, &upstreams, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
@@ -570,6 +624,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let stream = crate::stream::compile(s, &upstreams, &services, &mut warnings);
 
     Compiled {
+        has_waf: routes.iter().any(|r| r.waf.is_some()) || flows.iter().any(|f| f.waf.is_some()),
         protos,
         stream,
         consumer_body_limit: consumer_limit,
@@ -610,6 +665,7 @@ fn router_uris<'a>(f: &'a crate::config::PlatformFlow, any: &'a [String]) -> Opt
 fn compile_flows(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
+    profiles: &Profiles,
     warnings: &mut Vec<String>,
 ) -> (Vec<CompiledFlow>, FlowIndex) {
     let mut enabled: Vec<_> = s.platform_flows.iter().filter(|f| f.enabled()).collect();
@@ -632,7 +688,9 @@ fn compile_flows(
                 }
             };
             let owner = |_: &str| format!("platform_flow:{}", f.id);
-            let plugins = build_chain(&f.plugins, owner, |_| false, upstreams, &mut errors);
+            let mut set = f.plugins.clone();
+            let waf = waf_binding(set.remove("waf"), profiles, &mut errors);
+            let plugins = build_chain(&set, owner, |_| false, upstreams, &mut errors);
             let router = router_uris(f, &any).map(|uris| {
                 Router::new(&[RouteSpec {
                     index: 0,
@@ -664,6 +722,7 @@ fn compile_flows(
                 body_limit: body_limit(&plugins),
                 auth: plugins.iter().any(|p| p.is_auth()),
                 plugins,
+                waf,
                 error,
             }
         })
@@ -1336,5 +1395,71 @@ mod tests {
         assert_eq!(limit("POST", "/plain"), Some(10), "flow b applies");
         // where a flow authenticates, consumers' plugins may run
         assert_eq!(limit("GET", "/x/1"), Some(30));
+    }
+
+    #[test]
+    fn waf_profiles_bind_by_flow_then_route_plugin_config_or_service() {
+        use crate::plugins::testutil::Req;
+        crate::waf::install_test_rules();
+        let c = compile(
+            &snapshot(json!({
+                "waf_profiles": [{"id": "strict", "mode": "block"}, {"id": "watch"},
+                                 {"id": "broken", "paranoia_level": 9}],
+                "services": [{"id": "s", "upstream_id": "u",
+                              "plugins": {"waf": {"profile": "watch"}}}],
+                "plugin_configs": [{"id": "pc", "plugins": {"waf": {"profile": "strict"}}}],
+                "platform_flows": [{"id": "edge", "uris": ["/edge/*"],
+                                    "plugins": {"waf": {"profile": "strict"}}}],
+                "routes": [
+                    {"id": "svc", "uri": "/svc", "service_id": "s"},
+                    {"id": "pc", "uri": "/pc", "service_id": "s", "plugin_config_id": "pc"},
+                    {"id": "off", "uri": "/off", "service_id": "s",
+                     "plugins": {"waf": {"_meta": {"disable": true}}}},
+                    {"id": "edge", "uri": "/edge/*", "upstream_id": "u",
+                     "plugins": {"waf": {"_meta": {"disable": true}}}},
+                    {"id": "none", "uri": "/none", "upstream_id": "u"},
+                    {"id": "missing", "uri": "/missing", "upstream_id": "u",
+                     "plugins": {"waf": {"profile": "nope"}}},
+                    {"id": "bad", "uri": "/bad", "upstream_id": "u",
+                     "plugins": {"waf": {"profile": "broken"}}},
+                    {"id": "empty", "uri": "/empty", "upstream_id": "u",
+                     "plugins": {"waf": {}}}
+                ],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        assert!(c.has_waf);
+        let profile = |path: &str| {
+            let r = route(&c, path);
+            let mut req = Req::get(path);
+            req.route_id = r.id.clone();
+            let ctx = crate::plugins::PluginCtx::default();
+            let flows = c.flows_for(&req.info(), &ctx);
+            c.waf(r, &flows).map(|w| w.profile().to_string())
+        };
+        assert_eq!(profile("/svc").as_deref(), Some("watch"));
+        assert_eq!(profile("/pc").as_deref(), Some("strict"));
+        assert_eq!(profile("/off"), None);
+        assert_eq!(
+            profile("/edge/x").as_deref(),
+            Some("strict"),
+            "a flow's cannot be turned off"
+        );
+        assert_eq!(profile("/none"), None);
+        // a binding that cannot be honored fails closed
+        for (path, why) in [
+            ("/missing", "waf profile nope not found"),
+            ("/bad", "waf profile broken: paranoia_level 9"),
+            ("/empty", "waf: profile is required"),
+        ] {
+            let e = route(&c, path).error.clone().unwrap_or_default();
+            assert!(e.contains(why), "{path}: {e}");
+        }
+        assert!(
+            route(&c, "/svc").error.is_none(),
+            "the waf entry is not a plugin"
+        );
+        assert!(c.warnings.iter().any(|w| w.contains("waf profile broken")));
     }
 }

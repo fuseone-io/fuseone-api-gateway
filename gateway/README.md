@@ -565,6 +565,130 @@ compactor there. Flags:
 `fuseone_gw_logstore_compactions_total`, `fuseone_gw_logstore_compacted_files_total`,
 `fuseone_gw_logstore_deleted_files_total`.
 
+## Web application firewall (experimental)
+
+A web application firewall runs SecLang rules, such as the
+[OWASP Core Rule Set](https://coreruleset.org/), with the Rust Coraza engine
+([coraza-rs](https://github.com/networking-incubator/coraza-rs)), on the
+requests bound to a **WAF profile**. Requests bound to none are not
+inspected and cost nothing more. It is a first cut: profiles come from the
+configuration (a snapshot file or the control plane); there is no console
+screen yet.
+
+The gateway has one rule set, `--waf-rules <file>`; a profile tunes it.
+
+```sh
+# crs.conf: the rule set. The profiles set the engine mode, the paranoia
+# level and the body limits: leave them out of it.
+Include /etc/fuseone/waf/coraza.conf-recommended
+Include /etc/fuseone/waf/crs/crs-setup.conf
+Include /etc/fuseone/waf/crs/rules/*.conf
+
+fuseone-gw --config config.json --waf-rules crs.conf
+```
+
+```json
+{
+  "waf_profiles": [
+    {"id": "public", "mode": "block", "paranoia_level": 1, "exclude": [933, 944],
+     "directives": "SecRuleUpdateTargetById 942100 \"!ARGS:query\""},
+    {"id": "watch"}
+  ],
+  "platform_flows": [
+    {"id": "edge", "hosts": ["shop.example.com"], "plugins": {"waf": {"profile": "public"}}}
+  ],
+  "routes": [
+    {"id": "orders", "uri": "/orders/*", "upstream_id": "u1",
+     "plugins": {"waf": {"profile": "watch"}}},
+    {"id": "health", "uri": "/health", "upstream_id": "u1",
+     "plugins": {"waf": {"_meta": {"disable": true}}}}
+  ]
+}
+```
+
+| Profile field | Default | |
+|---|---|---|
+| `mode` | `detect` | `detect` logs the rules a request matched and lets it through; `block` answers with the interrupting rule's status (403 when it sets none) |
+| `paranoia_level` | 1 | Core Rule Set paranoia level, 1 to 4 |
+| `exclude` | — | Core Rule Set groups left out, by number: 933 (PHP), 944 (Java), 954 (IIS)... Only attack groups, not those that score and report |
+| `remove_rules` | — | Rules left out, by id or range: `"942100"`, `"942100-942199"` |
+| `directives` | — | SecLang run after the rule set: exceptions, custom rules. `Include` is refused |
+| `response` | `false` | Inspect responses too (status, headers and body), for detection only; off, no response rule runs |
+| `body_limit` | 1 MiB | Most request body bytes inspected |
+
+**Binding.** A `waf` entry among the plugins of a route, plugin config or
+service binds a profile: `{"profile": "<id>"}`. The route's entry wins over
+its plugin config's, which wins over its service's; `{"_meta": {"disable":
+true}}` turns the WAF off for that route. A platform flow's entry wins over
+all of them and cannot be turned off: platform teams use it to cover a whole
+host. A route bound to a profile that does not exist or does not compile is
+not served (503), so a typo never leaves it unprotected. Profiles a reload
+leaves unchanged are not compiled again.
+
+**Order.** The WAF runs once the route is found, before any plugin
+(authentication included), on the request as the client sent it (the
+client's `X-Forwarded-*`, not the gateway's); the body is read once for the
+WAF and the plugins. Requests that match no route answer 404 without
+inspection. `fuseone_gw_waf_requests_total{profile,verdict}` counts `pass`,
+`detected` and `blocked`; each match is logged at `warn` with the route,
+profile and rule ids. `--waf-error-log <file>` writes Coraza's error log, one
+line per logged match after each request's `X-CRS-Test` marker, for the CRS
+test runner.
+
+**Measured** (CRS v4.31.0, go-ftw, the coraza-rs test configuration, every
+request through one profile): 5269 of 5328 tests pass; Coraza's own server,
+the reference, passes 5312. The differences:
+
+- 29 tests send `"`, `<` or `>` unescaped in the URI and 2 send `HTTP/1.2`:
+  the gateway's HTTP parser answers 400 before any filter, so the request is
+  refused, not logged as an attack.
+- 13 response tests read a `text/html` body that the test configuration does
+  not inspect (Coraza's harness labels every response `text/plain`); with
+  `text/html` inspected all 111 response tests pass.
+- Header names reach the rules lowercased (1 test matches on `Referer`), an
+  absolute URI gains a trailing `/` (1), and `CONNECT` is not proxied (1).
+- 4 tests the reference fails pass here.
+
+**Detection** ([GoTestWAF](https://github.com/wallarm/gotestwaf), 667
+attacks with evasions and 141 legitimate texts, `block` mode):
+
+| Profile | Attacks blocked | Legitimate texts let through |
+|---|---|---|
+| Paranoia level 1 | 49% | 91% |
+| Paranoia level 1, without the PHP, Java and IIS groups (933, 944, 952-954) | 49% | 91% |
+| Paranoia level 2 | 58% | 38% |
+| Paranoia level 3 | 60% | 28% |
+| Paranoia level 4 | 65% | 0% |
+
+Coraza's own server, with the same rules at level 1, blocks the same attacks
+(330 of 668 against 329 of 667 here): the gateway loses nothing to the
+engine. Above level 1 the Core Rule Set needs exceptions for the
+application's own traffic (`directives`, `remove_rules`) before it can
+block. Leaving out the generic groups (930, 931, 934) does cost detection:
+file inclusion attacks went from 100% to 25% blocked.
+
+**Cost**, on the bench (2 threads, one physical core, 64 connections, clean
+traffic, `block` mode):
+
+| Route | GET, requests/s | 1.3 KiB JSON POST, requests/s |
+|---|---|---|
+| No profile | 33k | 27k |
+| Paranoia level 1 | 3.0k | 445 |
+| Same, without the PHP, Java and IIS groups | 3.4k | 500 |
+
+One request at a time, the full profile adds 0.34 ms to a GET and 2.7 ms to
+the JSON POST (p50). That is the engine's CRS cost (coraza-rs records
+0.86 ms for CRS phases 1 and 2 with ten arguments), not the gateway's: bind
+profiles where the risk is, and leave out the groups that do not apply.
+The allocator does not change it: jemalloc measured as mimalloc (the
+default), the system allocator 10% slower.
+
+Known limits: a chunked request body over 64 KiB that the WAF reads cannot be
+sent on (413, as with plugins that read the body); a body declared over the
+profile's `body_limit` is not inspected; compressed responses are inspected
+compressed; the paranoia level is the profile's only if the rule set does
+not set it.
+
 ## Plugins
 
 | Plugin | Status | Notes |

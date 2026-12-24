@@ -100,6 +100,7 @@ impl Source {
                     ssls: Vec::new(),
                     // Not an APISIX resource.
                     platform_flows: Vec::new(),
+                    waf_profiles: Vec::new(),
                     protos: parse_admin_list(&protos)?,
                     stream_routes: parse_admin_list(&stream_routes)?,
                 })

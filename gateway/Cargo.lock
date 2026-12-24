@@ -523,6 +523,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-oid"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
 name = "const-random"
 version = "0.1.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -539,6 +545,27 @@ checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
  "getrandom 0.4.4",
  "tiny-keccak",
+]
+
+[[package]]
+name = "coraza"
+version = "0.1.0"
+source = "git+https://github.com/networking-incubator/coraza-rs?rev=0e3bcd7020369ec2f7dbab07f853f18e58f5ca71#0e3bcd7020369ec2f7dbab07f853f18e58f5ca71"
+dependencies = [
+ "ahash",
+ "aho-corasick",
+ "fastrand",
+ "glob",
+ "indexmap 2.15.0",
+ "ipnet",
+ "libperfusion",
+ "md-5",
+ "memchr",
+ "regex",
+ "serde_json",
+ "sha1",
+ "tempfile",
+ "winnow",
 ]
 
 [[package]]
@@ -709,6 +736,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.3",
+ "const-oid",
  "crypto-common 0.2.2",
 ]
 
@@ -899,6 +927,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "clap",
+ "coraza",
  "crc32c",
  "crc32fast",
  "env_logger",
@@ -1068,6 +1097,12 @@ dependencies = [
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "glob"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
 name = "h2"
@@ -1614,6 +1649,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a45a52f43e1c16f667ccfe4dd8c85b7f7c204fd5e3bf46c5b0db9a5c3c0b8e9"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "libperfusion"
+version = "0.1.0"
+source = "git+https://github.com/networking-incubator/coraza-rs?rev=0e3bcd7020369ec2f7dbab07f853f18e58f5ca71#0e3bcd7020369ec2f7dbab07f853f18e58f5ca71"
+dependencies = [
+ "memchr",
 ]
 
 [[package]]
@@ -3259,6 +3302,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4253,6 +4307,15 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "winnow"
+version = "1.0.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "writeable"

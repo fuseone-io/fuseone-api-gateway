@@ -58,7 +58,7 @@ fn rec(i: u32, ns: i64) -> Record {
         kind: "http".into(),
         route_id: Some(format!("route-{}", i % 40)),
         service_id: Some(format!("svc-{}", i % 7)),
-        consumer: (i % 2 == 0).then(|| format!("consumer-{}", i % 100)),
+        consumer: i.is_multiple_of(2).then(|| format!("consumer-{}", i % 100)),
         method: Some(["GET", "POST", "PUT"][i as usize % 3].into()),
         host: Some("api.example.com".into()),
         uri: Some(format!(

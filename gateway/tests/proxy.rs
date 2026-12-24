@@ -3916,6 +3916,161 @@ fn the_shutdown_grace_period_is_a_flag() {
     );
 }
 
+const WAF_RULES: &str = r#"
+SecRequestBodyAccess On
+SecRule ARGS:q "@contains attack" "id:1001,phase:1,deny,status:403,log,msg:'attack in q'"
+SecRule ARGS:note "@contains evil" "id:1003,phase:2,deny,status:403,log"
+"#;
+
+/// A gateway that can run the rules above, with `config`.
+fn start_waf_gateway(config: Value) -> (Gateway, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(&rules, WAF_RULES).unwrap();
+    let gw = start_gateway_with(config, &["--waf-rules", rules.to_str().unwrap()]);
+    (gw, dir)
+}
+
+/// `base_config` with a block and a detect profile, the routes `open` and
+/// `secure` bound to the block one, and `free`, with no WAF.
+fn waf_config(upstream: u16) -> Value {
+    let mut config = base_config(upstream);
+    config["waf_profiles"] = json!([
+        {"id": "strict", "mode": "block"},
+        {"id": "watch", "mode": "detect"}
+    ]);
+    let routes = config["routes"].as_array_mut().unwrap();
+    for r in routes.iter_mut() {
+        if r["id"] == "open" || r["id"] == "secure" {
+            r["plugins"]["waf"] = json!({"profile": "strict"});
+        }
+    }
+    routes.push(json!({"id": "free", "uri": "/free", "upstream_id": "u1"}));
+    config
+}
+
+fn status(c: &reqwest::blocking::Client, url: String) -> u16 {
+    c.get(url).send().unwrap().status().as_u16()
+}
+
+#[test]
+fn the_waf_runs_on_the_routes_bound_to_a_profile_before_any_plugin() {
+    let (gw, _rules) = start_waf_gateway(waf_config(start_echo_upstream()));
+    let c = client();
+    assert_eq!(status(&c, format!("{}/get?q=hello", gw.base)), 200);
+    assert_eq!(status(&c, format!("{}/get?q=an+attack", gw.base)), 403);
+    // before key-auth, which would answer 401
+    assert_eq!(status(&c, format!("{}/secure/x?q=attack", gw.base)), 403);
+    // a route bound to no profile is not inspected
+    assert_eq!(status(&c, format!("{}/free?q=an+attack", gw.base)), 200);
+    // the body
+    let res = c
+        .post(format!("{}/get", gw.base))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("note=pure+evil")
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 403);
+    let res = c
+        .post(format!("{}/get", gw.base))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body("note=kind+words")
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let echo: Value = res.json().unwrap();
+    assert_eq!(echo["body"], "note=kind+words", "the body read is sent on");
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{profile="strict",verdict="blocked"} 3"#,
+    );
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{profile="strict",verdict="pass"} 2"#,
+    );
+}
+
+#[test]
+fn a_service_binds_its_routes_and_a_route_can_opt_out() {
+    let mut config = waf_config(start_echo_upstream());
+    config["services"] = json!([
+        {"id": "s1", "upstream_id": "u1", "plugins": {"waf": {"profile": "strict"}}}
+    ]);
+    config["routes"] = json!([
+        {"id": "a", "uri": "/a", "service_id": "s1"},
+        {"id": "b", "uri": "/b", "service_id": "s1",
+         "plugins": {"waf": {"_meta": {"disable": true}}}}
+    ]);
+    let (gw, _rules) = start_waf_gateway(config);
+    let c = client();
+    assert_eq!(status(&c, format!("{}/a?q=attack", gw.base)), 403);
+    assert_eq!(status(&c, format!("{}/b?q=attack", gw.base)), 200);
+}
+
+#[test]
+fn a_platform_flow_binds_a_host_and_its_routes_cannot_opt_out() {
+    let mut config = waf_config(start_echo_upstream());
+    config["platform_flows"] = json!([
+        {"id": "edge", "hosts": ["api.example.com"],
+         "plugins": {"waf": {"profile": "strict"}}}
+    ]);
+    config["routes"] = json!([
+        {"id": "free", "uri": "/free", "upstream_id": "u1",
+         "plugins": {"waf": {"profile": "watch"}}},
+        {"id": "off", "uri": "/off", "upstream_id": "u1",
+         "plugins": {"waf": {"_meta": {"disable": true}}}}
+    ]);
+    let (gw, _rules) = start_waf_gateway(config);
+    let c = client();
+    let on_host = |path: &str| {
+        c.get(format!("{}{path}?q=attack", gw.base))
+            .header("host", "api.example.com")
+            .send()
+            .unwrap()
+            .status()
+    };
+    // the flow's profile wins over the route's, and cannot be turned off
+    assert_eq!(on_host("/free"), 403);
+    assert_eq!(on_host("/off"), 403);
+    // other hosts: the route's own binding
+    assert_eq!(status(&c, format!("{}/free?q=attack", gw.base)), 200);
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{profile="watch",verdict="detected"} 1"#,
+    );
+}
+
+#[test]
+fn a_profile_change_is_picked_up_on_reload_and_a_missing_one_fails_closed() {
+    let mut config = waf_config(start_echo_upstream());
+    config["waf_profiles"][0]["mode"] = json!("detect");
+    config["routes"][1]["plugins"]["waf"] = json!({"profile": "nonexistent"});
+    let (gw, _rules) = start_waf_gateway(config.clone());
+    let c = client();
+    assert_eq!(status(&c, format!("{}/get?q=attack", gw.base)), 200);
+    // a route bound to a profile that does not exist is not served
+    assert_eq!(status(&c, format!("{}/secure/x", gw.base)), 503);
+
+    config["waf_profiles"][0]["mode"] = json!("block");
+    write_config(&gw.config, &config);
+    eventually("the block mode", || {
+        status(&c, format!("{}/get?q=attack", gw.base)) == 403
+    });
+}
+
+/// The verdict is counted once the request is logged, after the answer.
+fn wait_for_metric(gw: &Gateway, line: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+        if metrics.contains(line) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {line} in {metrics}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 // Active checks start with the configuration, not with the first request:
 // the node is probed before any client comes.
 #[test]
