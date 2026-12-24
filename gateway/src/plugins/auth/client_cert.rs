@@ -498,12 +498,38 @@ fn percent_decode(s: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// Envoy's `x-forwarded-client-cert`: the `Chain` (else `Cert`) of its last
+/// element, the one the nearest proxy added
+/// (`By=...;Hash=...;Cert="<URL-encoded PEM>";Chain="..."`).
+fn xfcc_cert(raw: &str) -> Option<String> {
+    if !raw.contains("Cert=") && !raw.contains("cert=") {
+        return None;
+    }
+    // elements are comma-separated, pairs semicolon-separated; values may
+    // be quoted (URL-encoded PEM holds neither comma nor semicolon)
+    let element = raw
+        .rsplit(',')
+        .find(|e| e.to_ascii_lowercase().contains("cert="))?;
+    let field = |name: &str| {
+        element.split(';').find_map(|pair| {
+            let (k, v) = pair.trim().split_once('=')?;
+            k.eq_ignore_ascii_case(name)
+                .then(|| v.trim().trim_matches('"').to_string())
+        })
+    };
+    field("Chain")
+        .filter(|v| !v.is_empty())
+        .or_else(|| field("Cert"))
+}
+
 /// A certificate as proxies pass it on: URL-encoded PEM (nginx's
-/// `$ssl_client_escaped_cert`, Envoy's XFCC `Cert`), PEM (with its chain,
+/// `$ssl_client_escaped_cert`, ingress-nginx's `ssl-client-cert`), Envoy's
+/// XFCC, PEM (with its chain,
 /// tab-indented as `$ssl_client_cert` too), or base64 DER (Cloudflare's
 /// `cf-client-cert-der-base64`).
 pub fn decode(raw: &str) -> Option<(X509, Vec<X509>)> {
-    let raw = raw.trim();
+    let xfcc = xfcc_cert(raw);
+    let raw = xfcc.as_deref().unwrap_or(raw).trim();
     let text = if raw.contains('%') {
         percent_decode(raw)?
     } else {

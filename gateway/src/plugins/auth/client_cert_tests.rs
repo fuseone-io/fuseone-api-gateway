@@ -709,3 +709,32 @@ fn decode_reads_the_forms_and_refuses_garbage() {
     assert_eq!(token_thumbprint("Bearer a.b"), None);
     assert_eq!(token_thumbprint(""), None);
 }
+
+#[test]
+fn envoy_forwarded_client_cert_is_read() {
+    let root = ca("XFCC CA");
+    let issuing = intermediate("XFCC Issuing", &root);
+    let bob = client("bob", &issuing, 30, 51);
+    let esc = crate::plugins::auth::openid_connect::escape_uri;
+    let chain = format!("{}{}", bob.0, issuing.0);
+    let p = plugin(json!({"source": "header", "header": "x-forwarded-client-cert", "ca": root.0}));
+    // a hop before, then the nearest proxy's element with Cert and Chain
+    let xfcc = format!(
+        "By=spiffe://a;Hash=00;Cert=\"{}\",By=spiffe://b;Hash=11;Subject=\"CN=bob\";Cert=\"{}\";Chain=\"{}\"",
+        esc(&client("mallory", &ca("Other"), 30, 52).0),
+        esc(&bob.0),
+        esc(&chain)
+    );
+    let req = rq("envoy_forwarded_client_cert_is_read").header("x-forwarded-client-cert", &xfcc);
+    let (status, ctx) = run(&p, &req, PluginCtx::default());
+    assert_eq!(status, 0, "the chain brings the intermediate");
+    assert_eq!(var(&ctx, "client_cert_cn"), Some("bob"));
+    // Cert alone lacks the intermediate
+    let only = format!("Hash=11;Cert=\"{}\"", esc(&bob.0));
+    let req = rq("envoy_forwarded_client_cert_is_read").header("x-forwarded-client-cert", &only);
+    assert_eq!(run(&p, &req, PluginCtx::default()).0, 401);
+    let alice = client("alice", &root, 30, 53);
+    let only = format!("Hash=11;Cert=\"{}\"", esc(&alice.0));
+    let req = rq("envoy_forwarded_client_cert_is_read").header("x-forwarded-client-cert", &only);
+    assert_eq!(run(&p, &req, PluginCtx::default()).0, 0);
+}

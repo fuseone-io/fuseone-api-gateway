@@ -878,8 +878,8 @@ Checks the client's certificate per route, ported from FuseOne's Gravitee polici
 | Setting | |
 |---|---|
 | `source` | `tls` (the default): the handshake's certificate, which the `ssls` entry's `client` asked for. `header`: one a proxy in front sends (Cloudflare, a load balancer ending TLS). `body`: a string field of the JSON body |
-| `header` | `ssl-client-cert`: URL-encoded PEM (nginx's `$ssl_client_escaped_cert`), PEM, or base64 DER (Cloudflare's `cf-client-cert-der-base64`); a PEM chain brings its intermediates |
-| `trusted_addresses` | with `header`: the peers (CIDRs) whose header is believed; others are refused. The direct peer, never an address real-ip took from a header |
+| `header` | `ssl-client-cert`, as ingress-nginx sends it (`auth-tls-pass-certificate-to-upstream`): URL-encoded PEM (nginx's `$ssl_client_escaped_cert`), PEM, base64 DER (Cloudflare's `cf-client-cert-der-base64`), or Envoy's `x-forwarded-client-cert` (the `Chain`, else `Cert`, of its last element); a PEM chain brings its intermediates |
+| `trusted_addresses` | with `header`: the peers (CIDRs) whose header is believed (the ingress pods, Cloudflare's ranges); others are refused. The direct peer, never an address real-ip took from a header. Set it: anyone reaching the gateway past the proxy could send the header |
 | `body_field` | with `body`: `certificate` |
 | `ca` | the authorities to chain to (PEM bundle). Required with `header` and `body`; with `tls`, left out, the handshake's check (and its CAs) is relied on |
 | `required` | true: no certificate is refused; false: requests without one go on, those with one are checked |
