@@ -3348,9 +3348,11 @@ fn mqtt_proxy_sends_each_client_to_its_broker() {
     eventually("port of mqtt opens", || {
         TcpStream::connect(("127.0.0.1", p1)).is_ok()
     });
-    // each client id keeps its broker; the ids spread over both
+    // each client id keeps its broker; the ids spread over both. How evenly
+    // depends on the brokers' ports (resty.chash's chained CRC32 points can
+    // give one node most of the ring), so ids are tried until both answered
     let mut seen = std::collections::HashSet::new();
-    for i in 0..12 {
+    for i in 0..200 {
         let id = format!("sensor-{i}");
         let first = mqtt_call(p1, &mqtt_connect(4, &id));
         assert!(first == "a" || first == "b", "{id}: {first}");
@@ -3358,6 +3360,9 @@ fn mqtt_proxy_sends_each_client_to_its_broker() {
             assert_eq!(mqtt_call(p1, &mqtt_connect(4, &id)), first, "{id}");
         }
         seen.insert(first);
+        if seen.len() == 2 && i >= 11 {
+            break;
+        }
     }
     assert_eq!(seen.len(), 2, "both brokers get clients");
     // no client id: the client's address is hashed, so one broker
