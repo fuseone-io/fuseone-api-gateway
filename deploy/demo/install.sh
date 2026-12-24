@@ -91,6 +91,10 @@ if [ ! -f dp/demo-gw.crt ]; then
 fi
 chown -R 65532 dp
 docker compose up -d --remove-orphans
+# Caddyfile is mounted as a file: a new copy is a new inode the running
+# container does not see. Recreate caddy when its copy differs.
+docker compose exec -T caddy cat /etc/caddy/Caddyfile | cmp -s - Caddyfile ||
+	docker compose up -d --force-recreate --no-deps caddy
 
 umask 077
 cat >credentials.txt <<CRED
