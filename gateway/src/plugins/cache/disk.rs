@@ -116,16 +116,25 @@ struct Index {
     left_while_loading: HashSet<Arc<Path>>,
     /// Hits, meanwhile, on files the scan has not brought in yet: their
     /// last use, which the scan takes over the file's older mtime.
-    hit_while_loading: HashMap<Arc<Path>, f64>,
+    hit_while_loading: HashMap<Arc<Path>, Age>,
 }
 
 impl Index {
     fn put(&mut self, path: PathBuf, size: u64, last_access: f64) {
+        let age = self.next_age(last_access);
+        self.place(path, size, age);
+    }
+
+    /// The age of a use at `at`, after every use before it.
+    fn next_age(&mut self, at: f64) -> Age {
         self.seq += 1;
-        let age = Age {
-            at: Secs(last_access),
+        Age {
+            at: Secs(at),
             seq: self.seq,
-        };
+        }
+    }
+
+    fn place(&mut self, path: PathBuf, size: u64, age: Age) {
         match self.files.get_mut(path.as_path()) {
             Some(m) => {
                 let path = self.by_age.remove(&m.age).expect("indexed by age");
@@ -148,16 +157,17 @@ impl Index {
     /// the limits hold. Files not yet found at start the scan brings in,
     /// with the time of their last hit.
     fn touch(&mut self, path: &Path, at: f64) {
-        let Some(m) = self.files.get_mut(path) else {
+        if !self.files.contains_key(path) {
             if self.scanning() {
-                self.hit_while_loading.insert(path.into(), at);
+                // its place among the other uses, kept for the scan
+                let age = self.next_age(at);
+                self.hit_while_loading.insert(path.into(), age);
             }
             return;
-        };
-        self.seq += 1;
-        let age = Age {
-            at: Secs(at),
-            seq: self.seq,
+        }
+        let age = self.next_age(at);
+        let Some(m) = self.files.get_mut(path) else {
+            return;
         };
         let path = self.by_age.remove(&m.age).expect("indexed by age");
         m.age = age;
@@ -265,11 +275,11 @@ impl Index {
             if !self.files.contains_key(p.as_path())
                 && !self.left_while_loading.contains(p.as_path())
             {
-                let at = match self.hit_while_loading.get(p.as_path()) {
-                    Some(hit) => hit.max(at),
-                    None => at,
-                };
-                self.put(p, size, at);
+                match self.hit_while_loading.get(p.as_path()) {
+                    // hit after it was last written: the hit's place
+                    Some(&hit) if hit.at.0 >= at => self.place(p, size, hit),
+                    _ => self.put(p, size, at),
+                }
             }
         }
     }
@@ -379,6 +389,8 @@ impl Store {
             self.lock().loading = true;
             let root = self.root.clone();
             let index = self.index.clone();
+            let publish = self.publish.clone();
+            let (max_size, max_keys) = (self.max_size, self.max_keys);
             rt.spawn(async move {
                 let found = tokio::task::spawn_blocking(move || scan(&root))
                     .await
@@ -390,6 +402,23 @@ impl Store {
                     lock_index(&index).found(found.by_ref().take(SWEEP_BATCH));
                     tokio::task::yield_now().await;
                 }
+                // what was there, with what came meanwhile, may not fit:
+                // the limits again, in batches, before the load ends (so
+                // what leaves meanwhile is still kept from the scan)
+                loop {
+                    let gone = lock_index(&index).evict_some(
+                        max_size,
+                        max_keys,
+                        now(),
+                        SWEEP_BATCH,
+                        SWEEP_BATCH,
+                    );
+                    let done = gone.len() < SWEEP_BATCH;
+                    delete(&index, &publish, gone).await;
+                    if done {
+                        break;
+                    }
+                }
                 let mut i = lock_index(&index);
                 i.loaded = true;
                 i.left_while_loading = HashSet::new();
@@ -397,7 +426,6 @@ impl Store {
             });
             let index = Arc::downgrade(&self.index);
             let publish = self.publish.clone();
-            let (max_size, max_keys) = (self.max_size, self.max_keys);
             rt.spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_secs(3600));
                 tick.tick().await;
@@ -1537,5 +1565,129 @@ mod gw64_extra {
             .collect();
         eprintln!("after a hit on a, then write c: retained={kept:?}");
         assert_eq!(kept, vec!["a", "c"]);
+    }
+}
+
+#[cfg(test)]
+mod gw64_review_capacity {
+    use super::*;
+
+    fn hit_and_write_before_scan(limit_bytes: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let time = now().floor() - 10.0;
+        let answer = |key: &str| Cached {
+            key: key.into(),
+            entry: Entry {
+                status: 200,
+                headers: vec![],
+                body: Bytes::from_static(b"x"),
+                timestamp: time,
+                ttl: 3600.0,
+            },
+            vary: vec![],
+            variant: String::new(),
+        };
+        let a = encode(&answer("a"));
+        let one = a.len() as u64;
+        let (size, keys) = if limit_bytes { (one, 4) } else { (4 * one, 1) };
+        let s = Store::new(root.path().to_owned(), vec![1], size, keys * KEY_BYTES);
+        let p = s.path("a");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, a).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        {
+            // As in hit_before_scan_must_count_for_lru, run the I/O first.
+            let _enter = rt.enter();
+            assert!(futures::executor::block_on(s.read("a")).is_some());
+            std::thread::sleep(Duration::from_millis(4));
+            futures::executor::block_on(s.write(&answer("b"))).unwrap();
+            assert!(!s.lock().loaded);
+        }
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !s.lock().loaded {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        });
+        let files = scan(root.path());
+        let disk: u64 = files.iter().map(|v| v.1).sum();
+        let entries = s.lock().files.len();
+        let tracked = s.total();
+        let kept = (s.path("a").exists(), s.path("b").exists());
+        eprintln!("{} max_bytes={size}, max_keys={keys}: entries={entries} tracked={tracked} files={} disk={disk} kept(A,B)={kept:?}", module_path!(), files.len());
+        assert_eq!(
+            (entries, tracked, files.len(), disk, kept),
+            (1, one, 1, one, (false, true))
+        );
+    }
+
+    #[test]
+    fn key_limit_after_first_load() {
+        hit_and_write_before_scan(false);
+    }
+
+    #[test]
+    fn byte_limit_after_first_load() {
+        hit_and_write_before_scan(true);
+    }
+}
+
+#[cfg(test)]
+mod gw64_review_order {
+    use super::*;
+
+    #[test]
+    fn same_tick_hits_before_scan_use_hit_order() {
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
+        i.touch(Path::new("/a"), 50.0);
+        i.touch(Path::new("/b"), 50.0);
+        i.found([("/b".into(), 1, 10.0), ("/a".into(), 1, 20.0)].into_iter());
+        let gone = i.evictions(100, 1, 51.0);
+        assert_eq!(gone.as_slice(), &[Arc::<Path>::from(Path::new("/a"))]);
+    }
+
+    #[test]
+    fn late_hits_cannot_revive_a_purge_or_an_eviction_during_scan() {
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
+        i.put("/evicted".into(), 100, 1.0);
+        i.touch(Path::new("/purged"), 2.0);
+        i.purged(Path::new("/purged"));
+        assert_eq!(i.evictions(1, 1, 3.0).len(), 1);
+        for p in ["/evicted", "/purged"] {
+            i.touch(Path::new(p), 4.0);
+            i.found(std::iter::once((p.into(), 100, 0.0)));
+        }
+        assert_eq!((i.files.len(), i.total, i.by_age.len()), (0, 0, 0));
+    }
+
+    #[test]
+    fn rewrite_overrides_the_hit_and_old_snapshot_during_load() {
+        let mut i = Index {
+            loading: true,
+            ..Index::default()
+        };
+        i.touch(Path::new("/a"), 1.0);
+        i.purged(Path::new("/a"));
+        i.put("/b".into(), 3, 2.0);
+        i.put("/a".into(), 50, 3.0);
+        i.found(std::iter::once(("/a".into(), 20, 0.0)));
+        assert_eq!(i.total, 53);
+        assert_eq!(
+            i.evictions(1000, 1, 4.0),
+            vec![Arc::<Path>::from(Path::new("/b"))]
+        );
+        assert_eq!(i.total, 50);
     }
 }
