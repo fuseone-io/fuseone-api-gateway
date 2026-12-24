@@ -12,8 +12,14 @@
 //! only the rows that can still be on the page become records: a page
 //! costs what it holds, not what the hour holds. Row groups are read newest
 //! first, and one older than the records already found is not read (files
-//! overlap in time, so an hour is not cut short otherwise). The cursor
-//! carries the last record's time and id.
+//! overlap in time, so an hour is not cut short otherwise).
+//!
+//! A record is where it sits: its time, its id and a digest of the rest
+//! ([`Record::place`]). Copies that are the same (a batch sent again) are
+//! one record; copies that differ are each a record, so what a page holds
+//! does not hang on which files a filter, a statistic or a bloom filter
+//! passed over, on the files' order, or on the compactor having run. The
+//! cursor carries the last record's place.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -56,8 +62,9 @@ pub struct Query {
     /// route, consumer or client address.
     pub text: Option<String>,
     pub limit: usize,
-    /// Records strictly older than this (time, id): the previous page's end.
-    pub before: Option<(i64, u128)>,
+    /// Records strictly before this place (time, id, digest): the previous
+    /// page's end.
+    pub before: Option<(i64, u128, u64)>,
 }
 
 /// What a page cost.
@@ -74,7 +81,7 @@ pub struct Scanned {
 pub struct Page {
     pub records: Vec<Record>,
     /// Where the next page starts, when there may be one.
-    pub next: Option<(i64, u128)>,
+    pub next: Option<(i64, u128, u64)>,
     pub scanned: Scanned,
 }
 
@@ -86,7 +93,7 @@ impl Query {
         };
         r.time_ns >= self.from_ns
             && r.time_ns < self.to_ns
-            && self.before.is_none_or(|b| (r.time_ns, r.id) < b)
+            && self.before.is_none_or(|b| r.place() < b)
             && eq(&self.route_id, r.route_id.as_deref())
             && eq(&self.service_id, r.service_id.as_deref())
             && eq(&self.consumer, r.consumer.as_deref())
@@ -147,7 +154,7 @@ fn text_matches(r: &Record, t: &str) -> bool {
 pub async fn run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
     let limit = q.limit.max(1);
     let to = match q.before {
-        Some((t, _)) => q.to_ns.min(t.saturating_add(1)),
+        Some((t, ..)) => q.to_ns.min(t.saturating_add(1)),
         None => q.to_ns,
     };
     let mut page = Page::default();
@@ -167,7 +174,7 @@ pub async fn run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
         page.records.extend(found);
         if page.records.len() >= limit {
             page.records.truncate(limit);
-            page.next = page.records.last().map(|r| (r.time_ns, r.id));
+            page.next = page.records.last().map(Record::place);
             break;
         }
         hour -= 1;
@@ -196,7 +203,9 @@ impl<'q> Filter<'q> {
         }
     }
 
-    /// As [`Query::matches`] on the row's record.
+    /// As [`Query::matches`] on the row's record, but for the cursor's
+    /// digest: a row of the cursor's time and id passes, its record is to
+    /// be checked with [`Filter::after_cursor`].
     fn row(&self, r: &Rows, i: usize) -> bool {
         let q = self.q;
         let eq = |want: &Option<String>, got: Option<&str>| {
@@ -205,7 +214,7 @@ impl<'q> Filter<'q> {
         let (time, id) = r.key(i);
         time >= q.from_ns
             && time < q.to_ns
-            && q.before.is_none_or(|b| (time, id) < b)
+            && q.before.is_none_or(|(bt, bid, _)| (time, id) <= (bt, bid))
             && eq(&q.route_id, r.text(Text::RouteId, i))
             && eq(&q.service_id, r.text(Text::ServiceId, i))
             && eq(&q.consumer, r.text(Text::Consumer, i))
@@ -237,6 +246,19 @@ impl<'q> Filter<'q> {
     }
 }
 
+impl Filter<'_> {
+    /// Whether a record (of a row that passed) is before the cursor.
+    fn after_cursor(&self, r: &Record) -> bool {
+        self.q.before.is_none_or(|b| r.place() < b)
+    }
+
+    /// Whether rows of this time and id need their record made to be
+    /// checked against the cursor.
+    fn at_cursor(&self, key: (i64, u128)) -> bool {
+        self.q.before.is_some_and(|(t, id, _)| (t, id) == key)
+    }
+}
+
 /// Whether `field`, lowercased, contains `needle` (already lowercase),
 /// without lowering an ASCII field into a new string.
 fn contains_lowered(field: &str, needle: &str) -> bool {
@@ -255,15 +277,12 @@ fn contains_lowered(field: &str, needle: &str) -> bool {
     }
 }
 
-/// Where a copy of a record was found: its file's place among the hour's
-/// live files, its row group, its row. Of copies of one record (same time
-/// and id) the first is kept, as the compactor keeps it.
-type Rank = (usize, usize, usize);
+type Place = (i64, u128, u64);
 
-/// The newest records found, at most `need`, by (time, id).
+/// The newest records found, at most `need`, by place.
 struct Top {
     need: usize,
-    found: BTreeMap<(i64, u128), (Rank, Record)>,
+    found: BTreeMap<Place, Record>,
 }
 
 impl Top {
@@ -274,24 +293,29 @@ impl Top {
         }
     }
 
-    /// Whether a record at `key` could still be among them (a copy of one
-    /// of them too: it may be the one kept).
+    /// Whether a record of this time and id could still be among them
+    /// (one of the same time and id as the oldest too: its digest decides).
     fn wants(&self, key: (i64, u128)) -> bool {
-        self.found.len() < self.need || self.found.first_key_value().is_some_and(|(k, _)| key >= *k)
+        self.found.len() < self.need
+            || self
+                .found
+                .first_key_value()
+                .is_some_and(|(k, _)| key >= (k.0, k.1))
     }
 
-    fn add(&mut self, key: (i64, u128), rank: Rank, r: impl FnOnce() -> Record) {
-        if let Some(have) = self.found.get_mut(&key) {
-            if rank < have.0 {
-                *have = (rank, r());
-            }
+    fn add(&mut self, r: Record) {
+        let place = r.place();
+        if self.found.len() >= self.need
+            && self
+                .found
+                .first_key_value()
+                .is_some_and(|(k, _)| place <= *k)
+        {
             return;
         }
-        if self.wants(key) {
-            self.found.insert(key, (rank, r()));
-            if self.found.len() > self.need {
-                self.found.pop_first();
-            }
+        self.found.insert(place, r);
+        if self.found.len() > self.need {
+            self.found.pop_first();
         }
     }
 
@@ -303,14 +327,14 @@ impl Top {
     }
 
     fn merge(&mut self, other: Top) {
-        for (k, (rank, r)) in other.found {
-            self.add(k, rank, || r);
+        for r in other.found.into_values() {
+            self.add(r);
         }
     }
 
     /// Newest first.
     fn records(self) -> Vec<Record> {
-        self.found.into_values().rev().map(|(_, r)| r).collect()
+        self.found.into_values().rev().collect()
     }
 }
 
@@ -322,8 +346,6 @@ const METADATA_KEPT: usize = 64;
 /// A row group worth reading: its file, and its newest time.
 struct Group {
     file: ObjectMeta,
-    /// The file's place among the hour's live files.
-    place: usize,
     /// Read again when not kept.
     meta: Option<ArrowReaderMetadata>,
     index: usize,
@@ -338,8 +360,8 @@ async fn read_hour(
     need: usize,
     scanned: &mut Scanned,
 ) -> Result<Vec<Record>, String> {
-    let mut opened = futures::stream::iter(files.into_iter().enumerate())
-        .map(|(place, f)| groups(store.clone(), place, f, filter.q))
+    let mut opened = futures::stream::iter(files)
+        .map(|f| groups(store.clone(), f, filter.q))
         .buffer_unordered(PARALLEL_FILES);
     let mut todo: Vec<Group> = vec![];
     // the groups holding metadata, oldest on top
@@ -398,7 +420,6 @@ async fn read_hour(
 /// bloom filters.
 async fn groups(
     store: Arc<dyn ObjectStore>,
-    place: usize,
     file: ObjectMeta,
     q: &Query,
 ) -> Result<(Vec<Group>, Scanned), String> {
@@ -424,7 +445,7 @@ async fn groups(
         let mut newest = i64::MAX;
         if let Some(Statistics::Int64(s)) = time.and_then(|c| rg.column(c).statistics()) {
             if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
-                if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, _)| lo > t) {
+                if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, ..)| lo > t) {
                     scanned.row_groups_skipped += 1;
                     continue;
                 }
@@ -455,7 +476,6 @@ async fn groups(
         }
         out.push(Group {
             file: file.clone(),
-            place,
             meta: Some(meta.clone()),
             index: i,
             newest,
@@ -491,32 +511,31 @@ async fn read_group(
     let mut rows = 0;
     while let Some(batch) = stream.next().await {
         let batch = batch.map_err(|e| fail(&e))?;
-        // the batch's first row, in its group
-        let row = rows;
         rows += batch.num_rows();
         let view = Rows::new(&batch)?;
         let floor_now = floor.load(Ordering::Relaxed);
-        // chosen by key first: only the rows still among the newest at the
-        // batch's end are made into records (rows come oldest first, so
-        // each would otherwise beat the last and be dropped by the next)
-        let mut chosen: BTreeMap<(i64, u128), usize> = BTreeMap::new();
+        // chosen by time and id first: only the rows still among the
+        // newest at the batch's end are made into records (rows come
+        // oldest first, so each would otherwise beat the last and be
+        // dropped by the next); `need` times and ids hold `need` records
+        let mut chosen: BTreeMap<(i64, u128), Vec<usize>> = BTreeMap::new();
         for i in 0..view.len() {
             let key = view.key(i);
             if key.0 < floor_now
                 || !top.wants(key)
                 || (chosen.len() >= need && chosen.first_key_value().is_some_and(|(k, _)| key < *k))
                 || !filter.row(&view, i)
+                || (filter.at_cursor(key) && !filter.after_cursor(&view.record(i)))
             {
                 continue;
             }
-            // of copies in the batch, the first row's
-            chosen.entry(key).or_insert(i);
+            chosen.entry(key).or_default().push(i);
             if chosen.len() > need {
                 chosen.pop_first();
             }
         }
-        for (key, i) in chosen {
-            top.add(key, (g.place, g.index, row + i), || view.record(i));
+        for i in chosen.into_values().flatten() {
+            top.add(view.record(i));
         }
         if let Some(f) = top.floor() {
             floor.fetch_max(f, Ordering::Relaxed);
@@ -532,12 +551,12 @@ pub(crate) mod tests {
 
     /// The reader as it was before the page cost followed the page: every
     /// record of an hour, sorted, with the rule for copies made explicit
-    /// (a record is its time and id; of copies, the first file's first, as
-    /// the compactor keeps). What `run` answers must be the same.
+    /// (a record is its place: copies that are the same are one). What
+    /// `run` answers must be the same.
     pub(crate) async fn reference_run(bucket: &Bucket, q: &Query) -> Result<Page, String> {
         let limit = q.limit.max(1);
         let to = match q.before {
-            Some((t, _)) => q.to_ns.min(t.saturating_add(1)),
+            Some((t, ..)) => q.to_ns.min(t.saturating_add(1)),
             None => q.to_ns,
         };
         let mut page = Page::default();
@@ -556,25 +575,20 @@ pub(crate) mod tests {
                 .buffered(PARALLEL_FILES)
                 .try_collect()
                 .await?;
-            // (time, id) is a record; of copies, the first file's first
             let mut found = vec![];
-            for (place, (recs, s)) in read.into_iter().enumerate() {
+            for (recs, s) in read {
                 page.scanned.files += 1;
                 page.scanned.row_groups += s.row_groups;
                 page.scanned.row_groups_skipped += s.row_groups_skipped;
                 page.scanned.rows += s.rows;
-                found.extend(
-                    recs.into_iter()
-                        .enumerate()
-                        .map(|(row, r)| ((place, row), r)),
-                );
+                found.extend(recs);
             }
-            found.sort_by_key(|(rank, r)| (std::cmp::Reverse((r.time_ns, r.id)), *rank));
-            found.dedup_by_key(|(_, r)| (r.time_ns, r.id));
-            page.records.extend(found.into_iter().map(|(_, r)| r));
+            found.sort_by_key(|r| std::cmp::Reverse(r.place()));
+            found.dedup_by_key(|r| r.place());
+            page.records.extend(found);
             if page.records.len() >= limit {
                 page.records.truncate(limit);
-                page.next = page.records.last().map(|r| (r.time_ns, r.id));
+                page.next = page.records.last().map(Record::place);
                 break;
             }
             hour -= 1;
@@ -608,7 +622,7 @@ pub(crate) mod tests {
             scanned.row_groups += 1;
             if let Some(Statistics::Int64(s)) = time.and_then(|c| rg.column(c).statistics()) {
                 if let (Some(&lo), Some(&hi)) = (s.min_opt(), s.max_opt()) {
-                    if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, _)| lo > t) {
+                    if hi < q.from_ns || lo >= q.to_ns || q.before.is_some_and(|(t, ..)| lo > t) {
                         scanned.row_groups_skipped += 1;
                         continue;
                     }
@@ -1067,7 +1081,7 @@ mod review65 {
         let p = compare(
             &b,
             &Query {
-                before: Some((T + 65_548, u128::MAX)),
+                before: Some((T + 65_548, u128::MAX, u64::MAX)),
                 ..base(80)
             },
         )

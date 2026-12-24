@@ -44,6 +44,52 @@ pub struct Record {
 }
 
 impl Record {
+    /// A digest of everything a record holds but its time and id, the same
+    /// in every process and version (FNV-1a, 64 bits): with them, its place.
+    /// Copies of a record that are the same are one record; copies that
+    /// differ (same time and id, other fields) are records of their own.
+    pub fn digest(&self) -> u64 {
+        let mut h = Fnv::default();
+        h.str(&self.kind);
+        for v in [
+            &self.route_id,
+            &self.service_id,
+            &self.consumer,
+            &self.method,
+            &self.host,
+            &self.uri,
+        ] {
+            h.opt(v.as_deref());
+        }
+        h.bytes(&self.status.to_be_bytes());
+        h.str(&self.client_ip);
+        h.str(&self.protocol);
+        h.opt(self.upstream_addr.as_deref());
+        match self.upstream_status {
+            Some(s) => h.bytes(&[1, (s >> 8) as u8, s as u8]),
+            None => h.bytes(&[0]),
+        }
+        h.bytes(&self.latency_ms.to_bits().to_be_bytes());
+        match self.upstream_latency_ms {
+            Some(l) => {
+                h.bytes(&[1]);
+                h.bytes(&l.to_bits().to_be_bytes());
+            }
+            None => h.bytes(&[0]),
+        }
+        h.bytes(&self.request_bytes.to_be_bytes());
+        h.bytes(&self.response_bytes.to_be_bytes());
+        for v in [&self.user_agent, &self.trace_id, &self.span_id] {
+            h.opt(v.as_deref());
+        }
+        h.0
+    }
+
+    /// Where a record sits, newest last: time, id, digest.
+    pub fn place(&self) -> (i64, u128, u64) {
+        (self.time_ns, self.id, self.digest())
+    }
+
     /// A new record's id for a start time.
     pub fn new_id(time_ns: i64) -> u128 {
         let ms = (time_ns.max(0) / 1_000_000) as u128 & ((1 << 48) - 1);
@@ -75,6 +121,39 @@ pub fn traceparent(v: &str) -> Option<(String, String)> {
     (t != [0; 16] && s != [0; 8]).then_some((trace, span))
 }
 
+/// FNV-1a, 64 bits, over length-prefixed fields.
+struct Fnv(u64);
+
+impl Default for Fnv {
+    fn default() -> Self {
+        Fnv(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl Fnv {
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= u64::from(x);
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+
+    fn str(&mut self, s: &str) {
+        self.bytes(&(s.len() as u32).to_be_bytes());
+        self.bytes(s.as_bytes());
+    }
+
+    fn opt(&mut self, s: Option<&str>) {
+        match s {
+            Some(s) => {
+                self.bytes(&[1]);
+                self.str(s);
+            }
+            None => self.bytes(&[0]),
+        }
+    }
+}
+
 /// `n` bytes of lowercase hex, when `s` is exactly that.
 pub fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
     if s.len() != N * 2 {
@@ -90,6 +169,57 @@ pub fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_digest_is_the_same_everywhere_and_tells_copies_apart() {
+        let r = Record {
+            time_ns: 1,
+            id: 2,
+            kind: "http".into(),
+            route_id: Some("r".into()),
+            status: 200,
+            client_ip: "10.0.0.1".into(),
+            latency_ms: 1.5,
+            ..Default::default()
+        };
+        // fixed: a cursor carries it across processes and versions
+        const GOLDEN: u64 = 0xcc20_6c87_40b2_13f6;
+        assert_eq!(r.digest(), GOLDEN);
+        assert_eq!(
+            Record {
+                time_ns: 9,
+                id: 9,
+                ..r.clone()
+            }
+            .digest(),
+            r.digest()
+        );
+        for other in [
+            Record {
+                status: 503,
+                ..r.clone()
+            },
+            Record {
+                route_id: None,
+                ..r.clone()
+            },
+            Record {
+                route_id: Some(String::new()),
+                ..r.clone()
+            },
+            Record {
+                consumer: Some("r".into()),
+                route_id: None,
+                ..r.clone()
+            },
+            Record {
+                upstream_latency_ms: Some(0.0),
+                ..r.clone()
+            },
+        ] {
+            assert_ne!(other.digest(), r.digest(), "{other:?}");
+        }
+    }
 
     #[test]
     fn ids_sort_by_time() {
