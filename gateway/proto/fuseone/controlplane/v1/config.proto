@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Control plane <-> data plane contract.
 //
 // A fuseone-gw data plane opens one Watch stream to the control plane, over

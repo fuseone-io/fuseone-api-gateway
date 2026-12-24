@@ -1,3 +1,6 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+
 # Policies the conformance asks through both gateways' opa plugin.
 package bench
 
