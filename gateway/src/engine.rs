@@ -323,13 +323,12 @@ pub struct Compiled {
     pub has_waf: bool,
 }
 
-/// Profiles by id, compiled or not.
-type Profiles = HashMap<String, Result<Arc<crate::waf::Waf>, String>>;
+use crate::waf::Profiles;
 
 /// The profile a platform flow's `waf` entry binds, if it is not disabled.
 fn waf_entry(
     conf: Option<Value>,
-    profiles: &Profiles,
+    profiles: &Profiles<'_>,
     errors: &mut Vec<String>,
 ) -> Option<Arc<crate::waf::Waf>> {
     let conf = conf.filter(|c| !disabled(c))?;
@@ -342,11 +341,11 @@ fn waf_entry(
 
 fn waf_profile(
     id: &str,
-    profiles: &Profiles,
+    profiles: &Profiles<'_>,
     errors: &mut Vec<String>,
 ) -> Option<Arc<crate::waf::Waf>> {
     match profiles.get(id) {
-        Some(Ok(waf)) => Some(waf.clone()),
+        Some(Ok(waf)) => Some(waf),
         Some(Err(e)) => {
             errors.push(format!("waf profile {id}: {e}"));
             None
@@ -386,7 +385,7 @@ impl<'a> WafBindings<'a> {
         &self,
         route: &str,
         service: Option<&str>,
-        profiles: &Profiles,
+        profiles: &Profiles<'_>,
         errors: &mut Vec<String>,
     ) -> Option<Arc<crate::waf::Waf>> {
         let ids = self
@@ -478,11 +477,6 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let plugin_configs = by_id(&s.plugin_configs);
     let profiles = crate::waf::compile_profiles(&s.waf_profiles);
     let bindings = WafBindings::new(s);
-    for (id, p) in &profiles {
-        if let Err(e) = p {
-            warnings.push(format!("waf profile {id}: {e}"));
-        }
-    }
 
     let mut specs = Vec::new();
     let mut routes = Vec::new();
@@ -658,6 +652,9 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
     let (flows, flow_index) = compile_flows(s, &upstreams, &profiles, &mut warnings);
+    for (id, e) in profiles.errors() {
+        warnings.push(format!("waf profile {id}: {e}"));
+    }
     let consumers = compile_consumers(s, &upstreams, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
@@ -726,7 +723,7 @@ fn router_uris<'a>(f: &'a crate::config::PlatformFlow, any: &'a [String]) -> Opt
 fn compile_flows(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
-    profiles: &Profiles,
+    profiles: &Profiles<'_>,
     warnings: &mut Vec<String>,
 ) -> (Vec<CompiledFlow>, FlowIndex) {
     let mut enabled: Vec<_> = s.platform_flows.iter().filter(|f| f.enabled()).collect();
@@ -1534,5 +1531,83 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("waf profile nope not found"));
+    }
+
+    /// WAF-02: a reload compiles only the profiles whose rules changed, and
+    /// keeps no engine a route or flow does not use.
+    #[test]
+    fn reloads_compile_only_the_profiles_whose_rules_changed() {
+        let (rules, _dir) = crate::waf::test_rules_on_this_thread();
+        let at = |uri: &str, active: Value| {
+            snapshot(json!({
+                "waf_profiles": [
+                    active,
+                    {"id": "idle", "paranoia_level": 2},
+                    {"id": "broken", "directives": "SecNoSuchDirective on"}
+                ],
+                "routes": [{"id": "r", "uri": uri, "upstream_id": "u"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            }))
+        };
+        let active = json!({"id": "active", "mode": "block", "routes": ["r"]});
+        let engine = |c: &Compiled| c.routes[0].waf.clone().expect("the route's profile");
+        let mut c = compile(&at("/v0", active.clone()), 1);
+        assert_eq!(rules.compiles(), 3, "each profile is checked once");
+        assert!(c.warnings.iter().any(|w| w.contains("waf profile broken")));
+        let first = engine(&c);
+        for i in 1..=10 {
+            let next = compile(&at(&format!("/v{i}"), active.clone()), 1 + i);
+            assert!(Arc::ptr_eq(&first, &engine(&next)));
+            assert!(
+                next.warnings
+                    .iter()
+                    .any(|w| w.contains("waf profile broken")),
+                "a profile that does not compile is still reported"
+            );
+            c = next;
+        }
+        assert_eq!(rules.compiles(), 3, "a URI change compiles no profile");
+        assert_eq!(c.routes[0].meta.uris, ["/v10"]);
+
+        // renamed and described, the rules are the same
+        let relabeled = json!({"id": "active", "mode": "block", "routes": ["r"],
+                               "name": "Active", "desc": "renamed"});
+        c = compile(&at("/v0", relabeled), 20);
+        assert!(Arc::ptr_eq(&first, &engine(&c)));
+        assert_eq!(rules.compiles(), 3);
+
+        let changed = json!({"id": "active", "mode": "block", "routes": ["r"],
+                             "paranoia_level": 3});
+        c = compile(&at("/v0", changed.clone()), 21);
+        assert_eq!(rules.compiles(), 4, "a change to its rules compiles it");
+        let second = engine(&c);
+        assert!(!Arc::ptr_eq(&first, &second));
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        assert!(gone.upgrade().is_none(), "the replaced engine is released");
+
+        // removed, its engine goes with the last snapshot using it
+        let removed = Arc::downgrade(&second);
+        drop(second);
+        c = compile(
+            &snapshot(json!({
+                "waf_profiles": [{"id": "idle", "paranoia_level": 2}],
+                "routes": [{"id": "r", "uri": "/v0", "upstream_id": "u"}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            22,
+        );
+        assert!(c.routes[0].waf.is_none());
+        assert!(removed.upgrade().is_none(), "a removed profile is released");
+        assert_eq!(rules.compiles(), 4);
+        assert_eq!(
+            rules.known(),
+            1,
+            "only the profiles in the snapshot are remembered"
+        );
+
+        // put back, it is compiled again
+        compile(&at("/v0", changed), 23);
+        assert_eq!(rules.compiles(), 6, "the removed ones are new again");
     }
 }

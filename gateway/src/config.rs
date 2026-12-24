@@ -540,7 +540,11 @@ mod tests {
             profile["id"] = Value::from("p");
             Snapshot::from_json(&serde_json::json!({ "waf_profiles": [profile] }).to_string())
         };
-        let compiles = |s: &Snapshot| crate::waf::compile_profiles(&s.waf_profiles)["p"].clone();
+        let compiles = |s: &Snapshot| {
+            crate::waf::compile_profiles(&s.waf_profiles)
+                .get("p")
+                .unwrap()
+        };
         for p in contract["accepted"].as_array().unwrap() {
             let s = parse(p).unwrap_or_else(|e| panic!("refused {p}: {e:?}"));
             if let Err(e) = compiles(&s) {

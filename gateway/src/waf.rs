@@ -23,11 +23,13 @@ use crate::config::WafProfile;
 use coraza::config::WafConfig;
 use coraza::seclang::Parser;
 use coraza::transaction::Transaction;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
 /// What the gateway does with a request the rules interrupt.
@@ -54,6 +56,10 @@ pub struct Options {
 pub struct RuleSet {
     rules: PathBuf,
     error_log: Option<Arc<Mutex<File>>>,
+    /// What each profile definition of the last snapshot compiled to, so
+    /// that a reload compiles only the profiles whose rules changed.
+    known: Mutex<HashMap<Key, Known>>,
+    compiles: AtomicUsize,
 }
 
 impl RuleSet {
@@ -65,62 +71,218 @@ impl RuleSet {
         Ok(RuleSet {
             rules: options.rules.clone(),
             error_log,
+            known: Mutex::new(HashMap::new()),
+            compiles: AtomicUsize::new(0),
         })
+    }
+
+    /// How many profiles it has compiled.
+    pub fn compiles(&self) -> usize {
+        self.compiles.load(Ordering::Relaxed)
+    }
+
+    /// How many profile definitions it remembers.
+    #[cfg(test)]
+    pub(crate) fn known(&self) -> usize {
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    fn compile(&self, p: &WafProfile) -> Result<Arc<Waf>, String> {
+        self.compiles.fetch_add(1, Ordering::Relaxed);
+        Waf::load(self, p).map(Arc::new)
+    }
+
+    /// The engine of `p`: the one compiled from the same rules if a
+    /// snapshot still uses it, else a new one.
+    fn engine(&self, p: &WafProfile) -> Result<Arc<Waf>, String> {
+        let key = Key::of(p);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        match known.get(&key) {
+            Some(Known::Compiled(waf)) => {
+                if let Some(waf) = waf.upgrade() {
+                    return Ok(waf);
+                }
+            }
+            Some(Known::Failed(e)) => return Err(e.clone()),
+            None => {}
+        }
+        let result = self.compile(p);
+        known.insert(key, Known::of(&result));
+        result
+    }
+
+    /// Whether `p` compiles, compiling it only if its rules are new. Its
+    /// engine is not kept.
+    fn check(&self, p: &WafProfile) -> Result<(), String> {
+        let key = Key::of(p);
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        match known.get(&key) {
+            Some(Known::Compiled(_)) => Ok(()),
+            Some(Known::Failed(e)) => Err(e.clone()),
+            None => {
+                let result = self.compile(p);
+                known.insert(key, Known::of(&result));
+                result.map(drop)
+            }
+        }
+    }
+
+    /// Forgets the definitions not among `profiles`.
+    fn keep(&self, profiles: &[WafProfile]) {
+        let keys: HashSet<Key> = profiles.iter().map(Key::of).collect();
+        self.known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|k, _| keys.contains(k));
+    }
+}
+
+/// What makes a profile's engine: every field but its labels and what it
+/// binds.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Key {
+    id: String,
+    mode: Option<String>,
+    paranoia_level: Option<u8>,
+    exclude: Vec<u16>,
+    remove_rules: Vec<String>,
+    response: bool,
+    body_limit: Option<usize>,
+    directives: Option<String>,
+}
+
+impl Key {
+    fn of(p: &WafProfile) -> Key {
+        // no `..`: a new field has to be placed in the key or out of it
+        let WafProfile {
+            id,
+            name: _,
+            desc: _,
+            mode,
+            paranoia_level,
+            exclude,
+            remove_rules,
+            response,
+            body_limit,
+            directives,
+            routes: _,
+            services: _,
+        } = p;
+        Key {
+            id: id.clone(),
+            mode: mode.clone(),
+            paranoia_level: *paranoia_level,
+            exclude: exclude.clone(),
+            remove_rules: remove_rules.clone(),
+            response: *response,
+            body_limit: *body_limit,
+            directives: directives.clone(),
+        }
+    }
+}
+
+/// What a profile definition compiled to: an engine, held only by the
+/// routes and flows bound to it, or why it does not compile.
+enum Known {
+    Compiled(Weak<Waf>),
+    Failed(String),
+}
+
+impl Known {
+    fn of(result: &Result<Arc<Waf>, String>) -> Known {
+        match result {
+            Ok(waf) => Known::Compiled(Arc::downgrade(waf)),
+            Err(e) => Known::Failed(e.clone()),
+        }
     }
 }
 
 /// The rule set in use, set at start-up.
 static RULE_SET: RwLock<Option<Arc<RuleSet>>> = RwLock::new(None);
 
-/// Profiles compiled from the rule set in use, by what they are made of,
-/// while a snapshot uses them: a profile a reload leaves unchanged is not
-/// compiled again.
-static COMPILED: Mutex<Option<HashMap<String, Weak<Waf>>>> = Mutex::new(None);
+#[cfg(test)]
+thread_local! {
+    /// A test's own rule set, in place of the installed one on its thread.
+    static THREAD_RULE_SET: std::cell::RefCell<Option<Arc<RuleSet>>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 /// Makes `rules` the rule set profiles compile.
 pub fn install(rules: RuleSet) {
     *RULE_SET.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(rules));
-    *COMPILED.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
-/// Compiles the profiles of a snapshot, by id. Those unchanged since the
-/// last snapshot are reused.
-pub fn compile_profiles(profiles: &[WafProfile]) -> HashMap<String, Result<Arc<Waf>, String>> {
-    let rules = RULE_SET
+fn rule_set() -> Option<Arc<RuleSet>> {
+    #[cfg(test)]
+    if let Some(rules) = THREAD_RULE_SET.with(|r| r.borrow().clone()) {
+        return Some(rules);
+    }
+    RULE_SET
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    let mut out = HashMap::new();
-    let mut guard = COMPILED.lock().unwrap_or_else(PoisonError::into_inner);
-    let compiled = guard.get_or_insert_with(HashMap::new);
-    compiled.retain(|_, w| w.strong_count() > 0);
-    for p in profiles {
-        let result = match &rules {
-            None => Err("the gateway has no WAF rule set (--waf-rules)".to_string()),
-            Some(rules) => {
-                // what it binds and its labels do not change the rules
-                let key = format!(
-                    "{:?}",
-                    WafProfile {
-                        name: None,
-                        desc: None,
-                        routes: Vec::new(),
-                        services: Vec::new(),
-                        ..p.clone()
-                    }
-                );
-                match compiled.get(&key).and_then(Weak::upgrade) {
-                    Some(waf) => Ok(waf),
-                    None => Waf::load(rules, p).map(Arc::new).inspect(|waf| {
-                        compiled.insert(key, Arc::downgrade(waf));
-                    }),
-                }
-            }
-        };
-        out.insert(p.id.clone(), result);
-    }
-    out
+        .clone()
 }
+
+/// The profiles of a snapshot, compiled as routes and flows ask for them.
+pub struct Profiles<'a> {
+    rules: Option<Arc<RuleSet>>,
+    all: &'a [WafProfile],
+    by_id: HashMap<&'a str, &'a WafProfile>,
+    taken: RefCell<HashMap<&'a str, Result<Arc<Waf>, String>>>,
+}
+
+/// The profiles of a snapshot. None is compiled until it is asked for.
+pub fn compile_profiles(profiles: &[WafProfile]) -> Profiles<'_> {
+    Profiles {
+        rules: rule_set(),
+        all: profiles,
+        by_id: profiles.iter().map(|p| (p.id.as_str(), p)).collect(),
+        taken: RefCell::new(HashMap::new()),
+    }
+}
+
+impl Profiles<'_> {
+    /// The engine of profile `id`, or why it does not compile; `None` if
+    /// there is no such profile. An engine a snapshot still uses for the
+    /// same rules is shared.
+    pub fn get(&self, id: &str) -> Option<Result<Arc<Waf>, String>> {
+        let (&id, &p) = self.by_id.get_key_value(id)?;
+        let mut taken = self.taken.borrow_mut();
+        let result = taken.entry(id).or_insert_with(|| match &self.rules {
+            None => Err(NO_RULE_SET.to_string()),
+            Some(rules) => rules.engine(p),
+        });
+        Some(result.clone())
+    }
+
+    /// Why each profile does not compile, by id. Those no route or flow
+    /// took are checked too, compiled only if their rules are new and not
+    /// kept. The rule set forgets the definitions of earlier snapshots.
+    pub fn errors(&self) -> Vec<(String, String)> {
+        let taken = self.taken.borrow();
+        let mut errors = Vec::new();
+        for (&id, &p) in &self.by_id {
+            let result = match (taken.get(id), &self.rules) {
+                (Some(r), _) => r.as_ref().map(drop).map_err(Clone::clone),
+                (None, None) => Err(NO_RULE_SET.to_string()),
+                (None, Some(rules)) => rules.check(p),
+            };
+            if let Err(e) = result {
+                errors.push((id.to_string(), e));
+            }
+        }
+        if let Some(rules) = &self.rules {
+            rules.keep(self.all);
+        }
+        errors.sort();
+        errors
+    }
+}
+
+const NO_RULE_SET: &str = "the gateway has no WAF rule set (--waf-rules)";
 
 /// A profile, compiled once, shared by every request bound to it.
 pub struct Waf {
@@ -507,6 +669,24 @@ fn escape(value: &str) -> String {
     out
 }
 
+/// A rule set of the tests' rules that only this thread's snapshots
+/// compile with, to count what they compile.
+#[cfg(test)]
+pub(crate) fn test_rules_on_this_thread() -> (Arc<RuleSet>, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(&rules, tests::RULES).unwrap();
+    let set = Arc::new(
+        RuleSet::new(&Options {
+            rules,
+            error_log: None,
+        })
+        .unwrap(),
+    );
+    THREAD_RULE_SET.with(|r| *r.borrow_mut() = Some(set.clone()));
+    (set, dir)
+}
+
 /// A rule set for the tests of other modules, installed once.
 #[cfg(test)]
 pub(crate) fn install_test_rules() {
@@ -734,33 +914,84 @@ SecRule ARGS:lang "@streq php" "id:933110,phase:1,deny,log"
 
     #[test]
     fn unchanged_profiles_are_not_compiled_again() {
-        install_test_rules();
+        let (rules, _dir) = test_rules_on_this_thread();
         let p = profile(serde_json::json!({"id": "cached", "paranoia_level": 3}));
-        let first = compile_profiles(std::slice::from_ref(&p));
-        let again = compile_profiles(std::slice::from_ref(&p));
-        let (a, b) = (&first["cached"], &again["cached"]);
-        assert!(Arc::ptr_eq(a.as_ref().unwrap(), b.as_ref().unwrap()));
+        let one = |p: &WafProfile| {
+            compile_profiles(std::slice::from_ref(p))
+                .get(&p.id)
+                .unwrap()
+        };
+        let first = one(&p).unwrap();
+        assert!(Arc::ptr_eq(&first, &one(&p).unwrap()));
         let rebound = WafProfile {
             routes: vec!["r".into()],
             name: Some("renamed".into()),
+            desc: Some("described".into()),
             ..p.clone()
         };
-        let c = compile_profiles(&[rebound]);
         assert!(
-            Arc::ptr_eq(a.as_ref().unwrap(), c["cached"].as_ref().unwrap()),
+            Arc::ptr_eq(&first, &one(&rebound).unwrap()),
             "binding other routes does not compile it again"
         );
+        assert_eq!(rules.compiles(), 1);
         let changed = WafProfile {
             mode: Some("block".into()),
+            ..p.clone()
+        };
+        assert!(!Arc::ptr_eq(&first, &one(&changed).unwrap()));
+        assert_eq!(rules.compiles(), 2);
+        let renamed = WafProfile {
+            id: "other".into(),
             ..p
         };
-        let c = compile_profiles(&[changed]);
-        assert!(!Arc::ptr_eq(
-            a.as_ref().unwrap(),
-            c["cached"].as_ref().unwrap()
-        ));
+        assert_eq!(
+            one(&renamed).unwrap().profile(),
+            "other",
+            "an id is its own"
+        );
         let bad = profile(serde_json::json!({"id": "bad", "mode": "x"}));
-        assert!(compile_profiles(&[bad])["bad"].is_err());
+        assert!(compile_profiles(&[bad]).get("bad").unwrap().is_err());
+        assert!(compile_profiles(&[]).get("cached").is_none());
+    }
+
+    #[test]
+    fn profiles_nothing_takes_are_checked_once_and_not_kept() {
+        let (rules, _dir) = test_rules_on_this_thread();
+        let defs = [
+            profile(serde_json::json!({"id": "idle", "paranoia_level": 2})),
+            profile(serde_json::json!({"id": "broken", "directives": "SecNoSuchDirective on"})),
+        ];
+        for _ in 0..10 {
+            let errors = compile_profiles(&defs).errors();
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(errors[0].0, "broken");
+        }
+        assert_eq!(rules.compiles(), 2, "each is compiled once");
+        assert_eq!(rules.known(), 2);
+        // taken afterwards, the idle one has no engine yet
+        let p = compile_profiles(&defs);
+        let idle = p.get("idle").unwrap().unwrap();
+        assert_eq!(p.errors().len(), 1);
+        assert_eq!(rules.compiles(), 3);
+        // gone from the snapshot, forgotten
+        compile_profiles(&defs[..1]).errors();
+        assert_eq!(rules.known(), 1);
+        let held = Arc::downgrade(&idle);
+        drop((p, idle));
+        assert!(
+            held.upgrade().is_none(),
+            "no engine is held past its routes"
+        );
+        // without a rule set, every profile says so
+        let none = Profiles {
+            rules: None,
+            ..compile_profiles(&defs)
+        };
+        assert_eq!(none.errors().len(), 2);
+        assert_eq!(
+            none.get("idle").unwrap().err().as_deref(),
+            Some(NO_RULE_SET)
+        );
     }
 
     #[test]
