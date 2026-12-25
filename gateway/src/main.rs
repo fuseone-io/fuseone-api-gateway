@@ -153,6 +153,12 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_WAF_RULES")]
     waf_rules: Option<PathBuf>,
 
+    /// A MaxMind database (`.mmdb`: GeoLite2 or GeoIP2, City or Country) for
+    /// the geoip-restriction plugin and the `geoip_*` variables. It is read
+    /// again when the file changes (checked every minute).
+    #[arg(long, env = "FUSEONE_GW_GEOIP_DATABASE")]
+    geoip_database: Option<PathBuf>,
+
     /// File the WAF writes its error log to: one line per logged rule match,
     /// after the request's X-CRS-Test marker (for the CRS test runner).
     #[arg(long, env = "FUSEONE_GW_WAF_ERROR_LOG")]
@@ -634,6 +640,10 @@ fn main() {
         if let Err(e) = fuseone_gw::plugins::cache::configure(conf) {
             fail(&format!("--proxy-cache: {e}"));
         }
+    }
+    if let Some(db) = &args.geoip_database {
+        fuseone_gw::geoip::watch(db.clone(), std::time::Duration::from_secs(60))
+            .unwrap_or_else(|e| fail(&format!("--geoip-database: {e}")));
     }
     if let Some(rules) = &args.waf_rules {
         use fuseone_gw::waf;

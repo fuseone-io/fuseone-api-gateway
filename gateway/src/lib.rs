@@ -8,6 +8,7 @@ pub mod deadline;
 pub mod dns;
 pub mod engine;
 pub mod expr;
+pub mod geoip;
 pub mod gzip;
 pub mod health;
 pub mod inject;

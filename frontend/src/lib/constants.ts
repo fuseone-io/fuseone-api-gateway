@@ -69,6 +69,10 @@ export const PLUGINS: PluginDefinition[] = [
 
   // Security (request phase)
   { name: "ip-restriction", label: "IP Restriction", description: "Allow or deny access by IP address", category: "security", phase: "request", icon: "Shield" },
+  { name: "client-ip-allowlist", label: "Client IP Allowlist", description: "The source IPs each OAuth2 client may call from, on API calls and on token requests", category: "security", phase: "request", icon: "Network", gatewayOnly: true },
+  { name: "geoip-restriction", label: "GeoIP Restriction", description: "Allow or deny clients by country, continent or distance from a point", category: "security", phase: "request", icon: "MapPin", gatewayOnly: true },
+  { name: "client-cert", label: "Client Certificate", description: "Check the client's certificate: authority, names, revocation (CRL, OCSP) and token binding", category: "security", phase: "request", icon: "ShieldCheck", gatewayOnly: true },
+  { name: "hmac-signature", label: "Webhook Signature", description: "Check the HMAC signature of webhooks (GitHub, Stripe, Slack, Shopify or your own)", category: "security", phase: "request", icon: "Fingerprint", gatewayOnly: true },
   { name: "uri-blocker", label: "URI Blocker", description: "Block requests by URI pattern", category: "security", phase: "request", icon: "Ban" },
   { name: "cors", label: "CORS", description: "Cross-Origin Resource Sharing headers", category: "security", phase: "response", icon: "Globe" },
   { name: "csrf", label: "CSRF", description: "Cross-Site Request Forgery protection", category: "security", phase: "request", icon: "ShieldAlert" },
@@ -108,6 +112,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "openwhisk", label: "OpenWhisk", description: "Proxy requests to Apache OpenWhisk actions", category: "transformation", phase: "request", icon: "Cloud" },
   { name: "gzip", label: "Gzip", description: "Compress response body with gzip", category: "transformation", phase: "response", icon: "FileArchive" },
   { name: "grpc-web", label: "gRPC-Web", description: "Enable gRPC-Web protocol for browser clients", category: "transformation", phase: "request", icon: "ArrowLeftRight" },
+  { name: "script", label: "Script", description: "JavaScript on the request, the answer, its body and after it", category: "transformation", phase: "request", icon: "Code", gatewayOnly: true },
   { name: "http-callout", label: "HTTP Callout", description: "Call external services during request processing for enrichment or validation", category: "transformation", phase: "request", icon: "Globe" },
   { name: "api-composition", label: "API Composition", description: "Orchestrate multiple backend calls into a single aggregated response", category: "transformation", phase: "request", icon: "GitMerge" },
 
