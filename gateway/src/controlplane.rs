@@ -11,7 +11,8 @@
 //!
 //! The last snapshot received can be kept in a cache file, so that a data
 //! plane restarted while the control plane is unreachable still serves its
-//! last configuration.
+//! last configuration. The credentials of secret managers are never written
+//! to it: they live in memory only.
 
 use crate::config::Snapshot;
 use crate::engine::compile;
@@ -311,6 +312,12 @@ impl Follower {
         };
         let cached: Cached =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        if self.received.is_none() && has_managers(cached.config.get()) {
+            warn!(
+                "serving the cached revision {}: its secret managers have no credentials (they are never written to the cache) until the control plane is back",
+                cached.revision
+            );
+        }
         self.accept(
             cached.revision,
             &cached.environment,
@@ -322,7 +329,63 @@ impl Follower {
     }
 }
 
-/// Writes the cache atomically: a crash never leaves half a file.
+/// The credential fields of each secret manager type (a manager's id is
+/// `<type>/<name>`), as the control plane seals them in Postgres.
+const MANAGER_CREDENTIALS: &[(&str, &[&[&str]])] = &[
+    ("vault", &[&["token"]]),
+    ("aws", &[&["secret_access_key"], &["session_token"]]),
+    ("gcp", &[&["auth_config", "private_key"]]),
+];
+
+/// `config` without the credentials of its secret managers, which are only
+/// ever held in memory. References (`$env://`) are no secrets: they stay.
+fn without_credentials(config: &str) -> Result<String, String> {
+    let mut v: serde_json::Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
+    let Some(managers) = v.get_mut("secrets").and_then(|s| s.as_array_mut()) else {
+        return Ok(config.to_string());
+    };
+    for m in managers {
+        let kind = m
+            .get("id")
+            .and_then(|i| i.as_str())
+            .and_then(|i| i.split_once('/'))
+            .map(|(k, _)| k.to_string())
+            .unwrap_or_default();
+        let Some((_, paths)) = MANAGER_CREDENTIALS.iter().find(|(k, _)| *k == kind) else {
+            continue;
+        };
+        for path in *paths {
+            let (last, parents) = path.split_last().expect("a path has a field");
+            let holder = parents
+                .iter()
+                .try_fold(&mut *m, |cur, p| cur.get_mut(*p))
+                .and_then(|h| h.as_object_mut());
+            if let Some(holder) = holder {
+                let reference = holder
+                    .get(*last)
+                    .and_then(|x| x.as_str())
+                    .is_some_and(crate::secrets::is_ref);
+                if !reference {
+                    holder.remove(*last);
+                }
+            }
+        }
+    }
+    Ok(v.to_string())
+}
+
+/// Whether a snapshot has secret managers.
+fn has_managers(config: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(config)
+        .ok()
+        .and_then(|v| v.get("secrets")?.as_array().map(|a| !a.is_empty()))
+        .unwrap_or(false)
+}
+
+/// Writes the cache atomically: a crash never leaves half a file. The
+/// credentials of secret managers are left out: a data plane restarted
+/// while the control plane is away serves the cache, but its managers
+/// fetch nothing until the control plane sends them again.
 async fn write_cache(
     path: &std::path::Path,
     revision: u64,
@@ -332,7 +395,7 @@ async fn write_cache(
     let cached = Cached {
         revision,
         environment: environment.to_string(),
-        config: RawValue::from_string(config.to_string()).map_err(|e| e.to_string())?,
+        config: RawValue::from_string(without_credentials(config)?).map_err(|e| e.to_string())?,
     };
     let body = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
@@ -627,6 +690,41 @@ pub(crate) fn start(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn the_cache_never_holds_secret_manager_credentials() {
+        let dir = std::env::temp_dir().join(format!("fogw-cache-creds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+        let snapshot = serde_json::json!({
+            "routes": [],
+            "secrets": [
+                {"id": "vault/1", "uri": "https://v", "prefix": "kv", "token": "hvs.PLAIN"},
+                {"id": "aws/1", "region": "r", "access_key_id": "AK",
+                 "secret_access_key": "SK.PLAIN", "session_token": "ST.PLAIN"},
+                {"id": "gcp/1", "auth_config": {"client_email": "e", "private_key": "PK.PLAIN", "project_id": "p"}},
+                {"id": "vault/env", "uri": "https://v", "prefix": "kv", "token": "$env://VAULT_TOKEN"}
+            ]
+        })
+        .to_string();
+        write_cache(&path, 3, "default", &snapshot).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for secret in ["hvs.PLAIN", "SK.PLAIN", "ST.PLAIN", "PK.PLAIN"] {
+            assert!(
+                !text.contains(secret),
+                "{secret} written to the cache: {text}"
+            );
+        }
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        let config: serde_json::Value = serde_json::from_str(cached.config.get()).unwrap();
+        let managers = config["secrets"].as_array().unwrap();
+        assert_eq!(managers[0]["uri"], "https://v");
+        assert_eq!(managers[1]["access_key_id"], "AK");
+        assert_eq!(managers[2]["auth_config"]["client_email"], "e");
+        // a reference is no secret: it stays, and works from the cache
+        assert_eq!(managers[3]["token"], "$env://VAULT_TOKEN");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn the_cache_is_readable_by_its_owner_only() {

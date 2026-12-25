@@ -59,6 +59,11 @@ func ImportGatewayConfig(ctx context.Context, client *APISIXClient, store Config
 					value = sealing.KeepSSLKeys(value, previous)
 				}
 			}
+			if kind == "secrets" && client.sealer != nil {
+				if value, err = client.sealer.SealSecretCredentials(id, value); err != nil {
+					return 0, nil, fmt.Errorf("sealing secret manager %s: %w", id, err)
+				}
+			}
 			byID[id] = value
 		}
 		all[kind] = byID

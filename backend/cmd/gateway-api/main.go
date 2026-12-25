@@ -90,11 +90,15 @@ func main() {
 	// configuration the control plane streams to fuseone-gw data planes.
 	gatewayConfigRepo := repository.NewGatewayConfigRepository(pool)
 	registry.SetRecorder(gatewayConfigRepo)
-	// Certificates are recorded with their keys, sealed for the control plane.
+	// Certificates are recorded with their keys, and secret managers with
+	// their credentials, sealed for the control plane.
 	if cfg.Secrets.GatewayConfigKey != "" {
-		registry.SetSealer(sealing.New(cfg.Secrets.GatewayConfigKey))
+		sealer := sealing.New(cfg.Secrets.GatewayConfigKey)
+		registry.SetSealer(sealer)
+		sealStoredSecretCredentials(ctx, envRepo, gatewayConfigRepo, sealer, logger)
 	} else {
-		logger.Warn("GATEWAY_CONFIG_KEY is not set: certificates reach fuseone-gw data planes without their keys")
+		logger.Warn("GATEWAY_CONFIG_KEY is not set: certificates reach fuseone-gw data planes without their keys, " +
+			"and secret manager credentials are stored in clear")
 	}
 
 	// Initialize services (domain)
@@ -842,5 +846,29 @@ func registerResourceRoutes(group *gin.RouterGroup, path string, h *handler.APIS
 		g.PUT("/:id", middleware.RequirePermission(permBase+":write"), h.Update)
 		g.PATCH("/:id", middleware.RequirePermission(permBase+":write"), h.Patch)
 		g.DELETE("/:id", middleware.RequirePermission(permBase+":write"), h.Delete)
+	}
+}
+
+// sealStoredSecretCredentials seals the secret manager credentials recorded
+// in clear before they were sealed. A failure is logged: the managers keep
+// working, in clear, until the next start.
+func sealStoredSecretCredentials(ctx context.Context, envs *repository.EnvironmentRepository,
+	store service.AdminStore, sealer *sealing.Sealer, logger *zap.Logger) {
+	list, err := envs.List(ctx)
+	if err != nil {
+		logger.Error("sealing stored secret manager credentials: listing environments", zap.Error(err))
+		return
+	}
+	ids := make([]uuid.UUID, 0, len(list))
+	for _, e := range list {
+		ids = append(ids, e.ID)
+	}
+	n, err := service.SealStoredSecretCredentials(ctx, store, ids, sealer)
+	if err != nil {
+		logger.Error("sealing stored secret manager credentials", zap.Int("sealed", n), zap.Error(err))
+		return
+	}
+	if n > 0 {
+		logger.Info("sealed the credentials of secret managers stored in clear", zap.Int("managers", n))
 	}
 }

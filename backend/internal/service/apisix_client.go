@@ -116,6 +116,9 @@ func (c *APISIXClient) recordPut(ctx context.Context, resource, id string, sent 
 					value, err = c.sealer.SealSSLKeys(value, sent, previous)
 				}
 			}
+			if kind == "secrets" && c.sealer != nil && err == nil {
+				value, err = c.sealer.SealSecretCredentials(recordedID, value)
+			}
 			if err == nil {
 				_, err = c.recorder.Put(ctx, env, kind, recordedID, value)
 			}

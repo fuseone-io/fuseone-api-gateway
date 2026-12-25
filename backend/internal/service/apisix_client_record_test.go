@@ -317,3 +317,20 @@ func TestCertificateKeysAreNotRecordedWithoutASealer(t *testing.T) {
 		t.Fatalf("recorded %v", rec.got[0].value)
 	}
 }
+
+func TestSecretManagerCredentialsAreRecordedSealed(t *testing.T) {
+	c, rec, _ := newRecordingClient(t)
+	sealer := sealing.New("config-key")
+	c.SetSealer(sealer)
+	if _, err := c.CreateWithID(context.Background(), "secrets/vault", "1",
+		json.RawMessage(`{"uri":"http://vault:8200","prefix":"kv","token":"hvs.PLAIN"}`)); err != nil {
+		t.Fatal(err)
+	}
+	token, _ := rec.got[0].value["token"].(string)
+	if plain, err := sealer.Open(token); err != nil || plain != "hvs.PLAIN" {
+		t.Fatalf("recorded token %q (%v)", token, err)
+	}
+	if rec.got[0].value["uri"] != "http://vault:8200" {
+		t.Fatalf("recorded %v", rec.got[0].value)
+	}
+}

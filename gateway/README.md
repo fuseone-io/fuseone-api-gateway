@@ -78,7 +78,8 @@ console ──► gateway-api ──► APISIX Admin API (environments on apisix
   given the same value, opens it just before streaming the snapshot over mTLS; Postgres
   and backups only ever hold sealed keys. Without the key, or if it cannot open one, the
   certificate is streamed without its key and data planes skip it (with a warning).
-  The cache file (`--control-plane-cache`) holds the keys, so it is written mode 0600.
+  The cache file (`--control-plane-cache`) holds the keys, so it is written mode 0600;
+  it never holds the credentials of secret managers (see Secrets).
   `--tls-cert-dir` still adds certificates of its own.
 
 Setting it up, with the gateway-api's database:
@@ -183,6 +184,20 @@ only, so such a value reaches the provider as written there.
 A manager's credentials can themselves be `$env://` references, so that
 neither etcd nor Postgres holds them. With the control plane, Postgres keeps
 the references and each data plane resolves them.
+
+Credentials written in the console (Vault's `token`, AWS's `secret_access_key`
+and `session_token`, the `private_key` of a GCP service account) are stored in
+Postgres sealed with `GATEWAY_CONFIG_KEY`, as certificate keys are, and never
+read back to the browser. Those stored in clear before are sealed when the
+gateway-api starts. The control plane opens them just before streaming the
+snapshot over mTLS; a credential it cannot open is left out and reported, and
+that manager fetches nothing. A data plane holds them in memory only: the
+cache file (`--control-plane-cache`) is written without them, so a data plane
+restarted while the control plane is away serves the cached revision with
+managers that fetch nothing until the control plane is back (values already
+fetched are not in the cache either). `$env://` references are kept in the
+cache and keep working. Without `GATEWAY_CONFIG_KEY` the gateway-api stores
+credentials as it is sent them, and warns when it starts.
 
 References are resolved when a configuration is composed, so plugins only see
 values. Values are kept 300 seconds, a missing one 60 (APISIX's defaults). A

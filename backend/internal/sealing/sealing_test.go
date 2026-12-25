@@ -104,3 +104,104 @@ func TestKeysAreKeptOnlyForTheSameCertificate(t *testing.T) {
 		t.Fatalf("new certificate without a key kept the old one: %s", sealed)
 	}
 }
+
+func TestSecretManagerCredentialsAreSealed(t *testing.T) {
+	s := New("k")
+	sealedField := func(t *testing.T, v map[string]any, path ...string) string {
+		t.Helper()
+		var cur any = v
+		for _, p := range path {
+			cur = cur.(map[string]any)[p]
+		}
+		text, _ := cur.(string)
+		if !IsSealed(text) {
+			t.Fatalf("%v is not sealed: %q", path, text)
+		}
+		plain, err := s.Open(text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return plain
+	}
+	for _, tc := range []struct {
+		id, value string
+		check     func(t *testing.T, v map[string]any)
+	}{
+		{"vault/1", `{"uri":"https://v","prefix":"kv","token":"hvs.T"}`, func(t *testing.T, v map[string]any) {
+			if sealedField(t, v, "token") != "hvs.T" || v["uri"] != "https://v" {
+				t.Fatalf("vault %v", v)
+			}
+		}},
+		{"aws/1", `{"region":"r","access_key_id":"AK","secret_access_key":"SK","session_token":"ST"}`, func(t *testing.T, v map[string]any) {
+			if sealedField(t, v, "secret_access_key") != "SK" || sealedField(t, v, "session_token") != "ST" || v["access_key_id"] != "AK" {
+				t.Fatalf("aws %v", v)
+			}
+		}},
+		{"gcp/1", `{"auth_config":{"client_email":"e","private_key":"PK","project_id":"p"}}`, func(t *testing.T, v map[string]any) {
+			if sealedField(t, v, "auth_config", "private_key") != "PK" || v["auth_config"].(map[string]any)["client_email"] != "e" {
+				t.Fatalf("gcp %v", v)
+			}
+		}},
+	} {
+		t.Run(tc.id, func(t *testing.T) {
+			out, err := s.SealSecretCredentials(tc.id, json.RawMessage(tc.value))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var v map[string]any
+			if err := json.Unmarshal(out, &v); err != nil {
+				t.Fatal(err)
+			}
+			tc.check(t, v)
+			// sealing again leaves the sealed value as it is
+			again, err := s.SealSecretCredentials(tc.id, out)
+			if err != nil || string(again) != string(out) {
+				t.Fatalf("sealed twice: %s -> %s (%v)", out, again, err)
+			}
+		})
+	}
+
+	// references are not secrets: they stay readable
+	out, err := s.SealSecretCredentials("vault/1", json.RawMessage(`{"token":"$env://VAULT_TOKEN"}`))
+	if err != nil || string(out) != `{"token":"$env://VAULT_TOKEN"}` {
+		t.Fatalf("reference sealed: %s %v", out, err)
+	}
+	// a type that is not a secret manager is left alone
+	out, err = s.SealSecretCredentials("other/1", json.RawMessage(`{"token":"t"}`))
+	if err != nil || string(out) != `{"token":"t"}` {
+		t.Fatalf("unknown type changed: %s %v", out, err)
+	}
+	if HasPlainSecretCredentials("vault/1", json.RawMessage(`{"token":"t"}`)) != true ||
+		HasPlainSecretCredentials("vault/1", json.RawMessage(`{"token":"$ENV://T"}`)) ||
+		HasPlainSecretCredentials("aws/1", json.RawMessage(`{"region":"r"}`)) {
+		t.Fatal("HasPlainSecretCredentials")
+	}
+}
+
+func TestSnapshotsOpenSecretManagerCredentials(t *testing.T) {
+	s := New("k")
+	vault, _ := s.SealSecretCredentials("vault/1", json.RawMessage(`{"id":"vault/1","uri":"https://v","prefix":"kv","token":"T"}`))
+	gcp, _ := s.SealSecretCredentials("gcp/1", json.RawMessage(`{"id":"gcp/1","auth_config":{"client_email":"e","private_key":"PK","project_id":"p"}}`))
+	snap := json.RawMessage(`{"routes":[],"secrets":[` + string(vault) + `,` + string(gcp) +
+		`,{"id":"aws/bad","region":"r","access_key_id":"AK","secret_access_key":"` + Prefix + `xx"}` +
+		`,{"id":"vault/env","uri":"https://v","prefix":"kv","token":"$env://T"}]}`)
+	opened, problems := s.OpenSnapshot(snap)
+	var o struct {
+		Secrets []map[string]any `json:"secrets"`
+	}
+	if err := json.Unmarshal(opened, &o); err != nil {
+		t.Fatal(err)
+	}
+	if o.Secrets[0]["token"] != "T" || o.Secrets[1]["auth_config"].(map[string]any)["private_key"] != "PK" {
+		t.Fatalf("opened %v", o.Secrets)
+	}
+	if _, has := o.Secrets[2]["secret_access_key"]; has || o.Secrets[2]["access_key_id"] != "AK" {
+		t.Fatalf("an unreadable credential must be dropped, the rest kept: %v", o.Secrets[2])
+	}
+	if len(problems) != 1 || !strings.Contains(problems[0], "aws/bad") {
+		t.Fatalf("problems %v", problems)
+	}
+	if o.Secrets[3]["token"] != "$env://T" {
+		t.Fatalf("a reference must pass as it is: %v", o.Secrets[3])
+	}
+}

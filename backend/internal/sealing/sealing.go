@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Package sealing encrypts the secrets of the gateway configuration kept in
-// Postgres (today: TLS private keys), which the control plane opens before it
-// streams a snapshot to the data planes. Backend and control plane share the
+// Postgres (TLS private keys and the credentials of secret managers), which
+// the control plane opens before it streams a snapshot to the data planes. Backend and control plane share the
 // passphrase (GATEWAY_CONFIG_KEY); nothing else needs it.
 package sealing
 
@@ -140,34 +140,166 @@ func KeepSSLKeys(current, previous json.RawMessage) json.RawMessage {
 	return b
 }
 
-// OpenSnapshot opens the sealed keys of a snapshot's certificates. A
-// certificate whose keys cannot be opened loses them (the data plane then
-// skips it) and is reported.
+// OpenSnapshot opens the sealed values of a snapshot: its certificates'
+// keys and its secret managers' credentials. A certificate whose keys cannot
+// be opened loses them (the data plane then skips it); a credential that
+// cannot be opened is dropped (the manager then fails to fetch). Each is
+// reported.
 func (s *Sealer) OpenSnapshot(snap json.RawMessage) (json.RawMessage, []string) {
 	var all map[string]json.RawMessage
-	var ssls []map[string]any
-	if json.Unmarshal(snap, &all) != nil || json.Unmarshal(all["ssls"], &ssls) != nil || len(ssls) == 0 {
+	if json.Unmarshal(snap, &all) != nil {
 		return snap, nil
 	}
 	var problems []string
-	for _, ssl := range ssls {
-		err := s.openSSL(ssl)
-		if err != nil {
-			delete(ssl, "key")
-			delete(ssl, "keys")
-			problems = append(problems, fmt.Sprintf("ssl %v: %v", ssl["id"], err))
+	changed := false
+	var ssls []map[string]any
+	if json.Unmarshal(all["ssls"], &ssls) == nil && len(ssls) > 0 {
+		for _, ssl := range ssls {
+			if err := s.openSSL(ssl); err != nil {
+				delete(ssl, "key")
+				delete(ssl, "keys")
+				problems = append(problems, fmt.Sprintf("ssl %v: %v", ssl["id"], err))
+			}
 		}
+		raw, err := json.Marshal(ssls)
+		if err != nil {
+			return snap, []string{err.Error()}
+		}
+		all["ssls"], changed = raw, true
 	}
-	raw, err := json.Marshal(ssls)
-	if err != nil {
-		return snap, []string{err.Error()}
+	var managers []map[string]any
+	if json.Unmarshal(all["secrets"], &managers) == nil && len(managers) > 0 {
+		for _, m := range managers {
+			id, _ := m["id"].(string)
+			for _, path := range credentialPaths(id) {
+				v, _ := lookup(m, path).(string)
+				if !IsSealed(v) {
+					continue
+				}
+				plain, err := s.Open(v)
+				if err != nil {
+					remove(m, path)
+					problems = append(problems, fmt.Sprintf("secret manager %s: %s: %v", id, strings.Join(path, "."), err))
+					continue
+				}
+				set(m, path, plain)
+			}
+		}
+		raw, err := json.Marshal(managers)
+		if err != nil {
+			return snap, []string{err.Error()}
+		}
+		all["secrets"], changed = raw, true
 	}
-	all["ssls"] = raw
+	if !changed {
+		return snap, problems
+	}
 	out, err := json.Marshal(all)
 	if err != nil {
 		return snap, []string{err.Error()}
 	}
 	return out, problems
+}
+
+// SecretCredentials are the credential fields of each secret manager type,
+// as paths in its settings. A manager's id is <type>/<name>.
+var SecretCredentials = map[string][][]string{
+	"vault": {{"token"}},
+	"aws":   {{"secret_access_key"}, {"session_token"}},
+	"gcp":   {{"auth_config", "private_key"}},
+}
+
+func credentialPaths(id string) [][]string {
+	typ, _, _ := strings.Cut(id, "/")
+	return SecretCredentials[typ]
+}
+
+// IsReference tells a reference to a value ($env://, $secret://), which is
+// not itself a secret, from the value.
+func IsReference(s string) bool {
+	l := strings.ToLower(s)
+	return strings.HasPrefix(l, "$env://") || strings.HasPrefix(l, "$secret://")
+}
+
+// plainCredential: a credential held in clear (not sealed, not a reference).
+func plainCredential(v any) (string, bool) {
+	s, ok := v.(string)
+	return s, ok && s != "" && !IsSealed(s) && !IsReference(s)
+}
+
+// HasPlainSecretCredentials reports whether the settings of the secret
+// manager id hold a credential in clear.
+func HasPlainSecretCredentials(id string, value json.RawMessage) bool {
+	var m map[string]any
+	if json.Unmarshal(value, &m) != nil {
+		return false
+	}
+	for _, path := range credentialPaths(id) {
+		if _, plain := plainCredential(lookup(m, path)); plain {
+			return true
+		}
+	}
+	return false
+}
+
+// SealSecretCredentials is the settings of the secret manager id with its
+// credentials sealed; sealed values and references are left as they are.
+func (s *Sealer) SealSecretCredentials(id string, value json.RawMessage) (json.RawMessage, error) {
+	if !HasPlainSecretCredentials(id, value) {
+		return value, nil
+	}
+	var m map[string]any
+	if err := json.Unmarshal(value, &m); err != nil {
+		return nil, err
+	}
+	for _, path := range credentialPaths(id) {
+		plain, ok := plainCredential(lookup(m, path))
+		if !ok {
+			continue
+		}
+		sealed, err := s.Seal(plain)
+		if err != nil {
+			return nil, err
+		}
+		set(m, path, sealed)
+	}
+	return json.Marshal(m)
+}
+
+func lookup(m map[string]any, path []string) any {
+	var cur any = m
+	for _, p := range path {
+		obj, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur = obj[p]
+	}
+	return cur
+}
+
+// parent is the object that holds the last segment of path, if there is one.
+func parent(m map[string]any, path []string) (map[string]any, bool) {
+	for _, p := range path[:len(path)-1] {
+		next, ok := m[p].(map[string]any)
+		if !ok {
+			return nil, false
+		}
+		m = next
+	}
+	return m, true
+}
+
+func set(m map[string]any, path []string, v any) {
+	if p, ok := parent(m, path); ok {
+		p[path[len(path)-1]] = v
+	}
+}
+
+func remove(m map[string]any, path []string) {
+	if p, ok := parent(m, path); ok {
+		delete(p, path[len(path)-1])
+	}
 }
 
 func (s *Sealer) openSSL(ssl map[string]any) error {

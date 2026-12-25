@@ -16,6 +16,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/service"
 )
 
@@ -33,12 +34,9 @@ func NewGatewaySecretManagerHandler(registry *service.APISIXClientRegistry, audi
 	return &GatewaySecretManagerHandler{registry: registry, audit: audit}
 }
 
-// managerSecrets are the credential fields of each type, as paths.
-var managerSecrets = map[string][][]string{
-	"vault": {{"token"}},
-	"aws":   {{"secret_access_key"}, {"session_token"}},
-	"gcp":   {{"auth_config", "private_key"}},
-}
+// managerSecrets are the credential fields of each type, as paths: those
+// the gateway-api seals in the database.
+var managerSecrets = sealing.SecretCredentials
 
 var managerName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 
@@ -53,10 +51,7 @@ type GatewaySecretManager struct {
 }
 
 // isReference tells a secret reference (not itself a secret) from a value.
-func isReference(s string) bool {
-	l := strings.ToLower(s)
-	return strings.HasPrefix(l, "$env://") || strings.HasPrefix(l, "$secret://")
-}
+func isReference(s string) bool { return sealing.IsReference(s) }
 
 func lookup(m map[string]any, path []string) (any, bool) {
 	var cur any = m

@@ -266,7 +266,7 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	listen := fs.String("listen", envOr("CONTROL_PLANE_LISTEN", ":9443"), "gRPC address (CONTROL_PLANE_LISTEN)")
 	resync := fs.Duration("resync", 5*time.Minute, "reload every watched environment this often besides notifications")
 	configKey := fs.String("config-key", os.Getenv("GATEWAY_CONFIG_KEY"),
-		"passphrase the backend seals certificate keys with (GATEWAY_CONFIG_KEY); without it certificates reach the data planes without keys")
+		"passphrase the backend seals certificate keys and secret manager credentials with (GATEWAY_CONFIG_KEY); without it certificates reach the data planes without keys and sealed credentials are left out")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
