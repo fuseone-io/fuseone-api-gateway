@@ -251,10 +251,22 @@ func main() {
 	// Environment handler
 	envHandler := handler.NewEnvironmentHandler(envRepo, auditLogger, logger)
 	envHandler.SetRegistry(registry)
+	// on the FuseOne Gateway, global policies are platform flows
+	envHandler.OnMoveToGateway(func(ctx context.Context, env uuid.UUID) error {
+		_, err := service.ConvertGlobalRules(ctx, gatewayConfigRepo, env)
+		return err
+	})
 
 	// Tracing (uses analytics proxy for storage)
 	traceCollector := service.NewTraceCollector(&cfg.Tracing, analyticsProxy, logger)
 	systemPolicies := service.NewSystemPolicies(registry.Fallback(), &cfg.Tracing, logger)
+	systemPolicies.SetFlowStore(gatewayConfigRepo, func(ctx context.Context) (uuid.UUID, bool) {
+		env, err := envRepo.GetDefault(ctx)
+		if err != nil || env == nil || env.Engine != service.EngineFuseoneGW {
+			return uuid.Nil, false
+		}
+		return env.ID, true
+	})
 	traceHandler := handler.NewTraceHandler(analyticsProxy, traceCollector, &cfg.Tracing, systemPolicies, settingsRepo, apiDefRepo, logger)
 
 	// Debug / Troubleshooting
@@ -728,8 +740,10 @@ func main() {
 		}
 	}
 
-	// Ensure platform-level global rules (best-effort, non-blocking)
+	// Ensure platform-level global rules (best-effort, non-blocking); on the
+	// FuseOne Gateway, global rules left from before are platform flows first
 	go func() {
+		convertGlobalRules(context.Background(), envRepo, gatewayConfigRepo, logger)
 		if err := systemPolicies.EnsureSystemGlobalRules(context.Background()); err != nil {
 			logger.Warn("system policies init failed", zap.Error(err))
 		}
@@ -870,5 +884,29 @@ func sealStoredSecretCredentials(ctx context.Context, envs *repository.Environme
 	}
 	if n > 0 {
 		logger.Info("sealed the credentials of secret managers stored in clear", zap.Int("managers", n))
+	}
+}
+
+// convertGlobalRules makes the global rules of every environment on the
+// FuseOne Gateway platform flows (service.ConvertGlobalRules).
+func convertGlobalRules(ctx context.Context, envs *repository.EnvironmentRepository,
+	store service.FlowBatcher, logger *zap.Logger) {
+	list, err := envs.List(ctx)
+	if err != nil {
+		logger.Error("converting global rules to platform flows: listing environments", zap.Error(err))
+		return
+	}
+	for _, e := range list {
+		if e.Engine != service.EngineFuseoneGW {
+			continue
+		}
+		n, err := service.ConvertGlobalRules(ctx, store, e.ID)
+		if err != nil {
+			logger.Error("converting global rules to platform flows", zap.String("environment", e.Slug), zap.Error(err))
+			continue
+		}
+		if n > 0 {
+			logger.Info("global rules are platform flows now", zap.String("environment", e.Slug), zap.Int("rules", n))
+		}
 	}
 }

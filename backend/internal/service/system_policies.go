@@ -7,9 +7,11 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/repository"
 )
 
 // SystemGlobalRuleID is the fixed ID for the platform-managed global rule.
@@ -21,6 +23,16 @@ type SystemPolicies struct {
 	apisix  *APISIXClient
 	tracing *config.TracingConfig
 	logger  *zap.Logger
+	// flows keeps the platform's policies as its system flow when the
+	// environment (gatewayEnv) is served by the FuseOne Gateway.
+	flows      FlowBatcher
+	gatewayEnv func(context.Context) (uuid.UUID, bool)
+}
+
+// SetFlowStore makes the platform's policies a platform flow, not a global
+// rule, when gatewayEnv names an environment on the FuseOne Gateway.
+func (sp *SystemPolicies) SetFlowStore(flows FlowBatcher, gatewayEnv func(context.Context) (uuid.UUID, bool)) {
+	sp.flows, sp.gatewayEnv = flows, gatewayEnv
 }
 
 func NewSystemPolicies(apisix *APISIXClient, tracing *config.TracingConfig, logger *zap.Logger) *SystemPolicies {
@@ -84,13 +96,19 @@ func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
 		plugins["fuseone-timing"] = map[string]interface{}{}
 	}
 
-	payload := map[string]interface{}{
-		"plugins": plugins,
+	var err error
+	if env, onGateway := sp.onGateway(ctx); onGateway {
+		// the flow and, in the same revision, the rule it replaces
+		_, err = sp.flows.Batch(ctx, env, func(repository.BatchReader) ([]repository.Write, error) {
+			return []repository.Write{
+				{Kind: "platform_flows", ID: SystemFlowID, Value: SystemFlow(plugins)},
+				{Kind: "global_rules", ID: SystemGlobalRuleID, Delete: true},
+			}, nil
+		})
+	} else {
+		data, _ := json.Marshal(map[string]interface{}{"plugins": plugins})
+		_, err = sp.apisix.CreateWithID(ctx, "global_rules", SystemGlobalRuleID, data)
 	}
-
-	data, _ := json.Marshal(payload)
-
-	_, err := sp.apisix.CreateWithID(ctx, "global_rules", SystemGlobalRuleID, data)
 	if err != nil {
 		sp.logger.Warn("failed to ensure system global rule",
 			zap.String("id", SystemGlobalRuleID),
@@ -141,6 +159,13 @@ func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (sp *SystemPolicies) onGateway(ctx context.Context) (uuid.UUID, bool) {
+	if sp.flows == nil || sp.gatewayEnv == nil {
+		return uuid.Nil, false
+	}
+	return sp.gatewayEnv(ctx)
 }
 
 // UpdateTracing updates the tracing configuration at runtime.

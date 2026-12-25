@@ -16,6 +16,12 @@ export function engineOf(env: Partial<Pick<Environment, "engine">>): Environment
   return env.engine ?? "apisix"
 }
 
+/** On the FuseOne Gateway, global policies are platform flows: an
+ * unconditional pre flow runs where a global rule did. */
+export function globalPoliciesAreFlows(env: Partial<Pick<Environment, "engine">> | undefined): boolean {
+  return !!env && engineOf(env) === "fuseone-gw"
+}
+
 /** Whether the engine writes through an Admin API (and so needs its URLs). */
 export function usesAdminApi(engine: EnvironmentEngine): boolean {
   return engine === "apisix"

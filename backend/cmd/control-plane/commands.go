@@ -256,9 +256,20 @@ func importConfig(ctx context.Context, args []string, out io.Writer) error {
 	} else {
 		fmt.Fprintln(out, "warning: no GATEWAY_CONFIG_KEY: secret manager credentials are stored in clear")
 	}
-	rev, counts, err := service.ImportGatewayConfig(ctx, client, repository.NewGatewayConfigRepository(pool), env.ID)
+	store := repository.NewGatewayConfigRepository(pool)
+	rev, counts, err := service.ImportGatewayConfig(ctx, client, store, env.ID)
 	if err != nil {
 		return err
+	}
+	if env.Engine == service.EngineFuseoneGW {
+		// there, global policies are platform flows
+		n, err := service.ConvertGlobalRules(ctx, store, env.ID)
+		if err != nil {
+			return fmt.Errorf("converting global rules to platform flows: %w", err)
+		}
+		if n > 0 {
+			fmt.Fprintf(out, "  %d global rules are platform flows now\n", n)
+		}
 	}
 	fmt.Fprintf(out, "%s imported, revision %d\n", env.Slug, rev)
 	for _, kind := range repository.ConfigKinds {
