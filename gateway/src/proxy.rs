@@ -528,24 +528,40 @@ fn set_forwarded_headers(
     Ok(())
 }
 
+/// nginx's `$request_length`: the request line (`line` bytes), headers
+/// and body as read.
+fn request_length(session: &Session, line: usize) -> u64 {
+    let req = session.req_header();
+    header_bytes(line, req.headers.iter().map(|(k, v)| (k.as_str(), v.len())))
+        + session.body_bytes_read() as u64
+}
+
+/// nginx's `$bytes_sent`: the response's status line, headers and body.
+fn bytes_sent(session: &Session) -> u64 {
+    session.response_written().map_or(0, |r| {
+        let reason = r.status.canonical_reason().unwrap_or("");
+        header_bytes(
+            "HTTP/1.1 200 ".len() + reason.len(),
+            r.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
+        )
+    }) + session.body_bytes_sent() as u64
+}
+
+/// The request line's length, as `$request_length` counts it.
+fn request_line_len(req: &RequestHeader) -> usize {
+    let (method, version) = (req.method.as_str(), version_name(req.version));
+    method.len() + 1 + req.uri.to_string().len() + 1 + version.len()
+}
+
 /// What the loggers know of a served request.
 fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
     let req = session.req_header();
     let resp = session.response_written();
     let since = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
     let request_line = format!("{} {} {}", req.method, req.uri, version_name(req.version));
-    let request_length = header_bytes(
-        request_line.len(),
-        req.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
-    ) + session.body_bytes_read() as u64;
+    let request_length = request_length(session, request_line.len());
     let body_bytes_sent = session.body_bytes_sent() as u64;
-    let bytes_sent = resp.map_or(0, |r| {
-        let reason = r.status.canonical_reason().unwrap_or("");
-        header_bytes(
-            "HTTP/1.1 200 ".len() + reason.len(),
-            r.headers.iter().map(|(k, v)| (k.as_str(), v.len())),
-        )
-    }) + body_bytes_sent;
+    let bytes_sent = bytes_sent(session);
     let request_headers = match ctx.upstream_headers.take() {
         Some(mut h) => {
             h.remove("x-forwarded-for");
@@ -1614,13 +1630,62 @@ impl ProxyHttp for Gateway {
         }
         let route = ctx.route_label();
         let m = metrics();
-        m.requests
-            .with_label_values(&[route, &status.to_string()])
-            .inc();
-        m.latency
-            .with_label_values(&[route])
-            .observe(ctx.started.elapsed().as_secs_f64());
+        let code = status.to_string();
+        let elapsed = ctx.started.elapsed().as_secs_f64();
+        m.requests.with_label_values(&[route, &code]).inc();
+        m.latency.with_label_values(&[route]).observe(elapsed);
+
+        // APISIX's families: by route, service, consumer and node
+        let service = ctx
+            .route
+            .and_then(|i| ctx.cfg.routes[i].service_id.as_deref())
+            .unwrap_or("");
+        let consumer = crate::metrics::consumer_label(
+            ctx.plugin.consumer.as_ref().map(|c| c.username.as_str()),
+        );
+        let node = node_label(ctx);
+        let who = [route, service, consumer, node.as_str()];
+        fn with<'a>(first: &'a str, who: [&'a str; 4]) -> [&'a str; 5] {
+            [first, who[0], who[1], who[2], who[3]]
+        }
+        m.http_status.with_label_values(&with(&code, who)).inc();
+        let line = request_line_len(session.req_header());
+        m.bandwidth
+            .with_label_values(&with("ingress", who))
+            .inc_by(request_length(session, line));
+        m.bandwidth
+            .with_label_values(&with("egress", who))
+            .inc_by(bytes_sent(session));
+        m.http_latency
+            .with_label_values(&with("request", who))
+            .observe(elapsed);
+        let upstream = ctx.node.as_ref().and(
+            ctx.upstream_done
+                .or(ctx.upstream_header)
+                .map(|d| d.as_secs_f64()),
+        );
+        if let Some(up) = upstream {
+            m.http_latency
+                .with_label_values(&with("upstream", who))
+                .observe(up);
+        }
+        m.http_latency
+            .with_label_values(&with("gateway", who))
+            .observe((elapsed - upstream.unwrap_or(0.0)).max(0.0));
     }
+}
+
+/// The node label: the address the request went to (as APISIX's, the
+/// node's IP), else the node's host; empty when none was picked.
+fn node_label(ctx: &Ctx) -> String {
+    let Some(node) = &ctx.node else {
+        return String::new();
+    };
+    ctx.upstream_addr
+        .as_deref()
+        .and_then(|a| a.parse::<std::net::SocketAddr>().ok())
+        .map(|a| a.ip().to_string())
+        .unwrap_or_else(|| node.host.clone())
 }
 
 /// The status a request is logged and counted with: the response's, or as

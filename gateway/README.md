@@ -101,6 +101,28 @@ control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.cr
 control-plane serve                              # :9443
 ```
 
+## Metrics
+
+Prometheus metrics are served on `--metrics-listen` (default
+`127.0.0.1:9091`, path `/metrics`). The HTTP families follow APISIX's
+prometheus plugin, for every request (no plugin needed):
+
+| Family | APISIX | Labels |
+|---|---|---|
+| `fuseone_gw_http_status_total` | `apisix_http_status` | `code`, `route`, `service`, `consumer`, `node` |
+| `fuseone_gw_bandwidth_bytes_total` | `apisix_bandwidth` | `type` (`ingress`: the request as read; `egress`: the response as sent), `route`, `service`, `consumer`, `node` |
+| `fuseone_gw_http_latency_seconds` | `apisix_http_latency` | `type` (`request`, `upstream`, `gateway`: APISIX's `apisix`), `route`, `service`, `consumer`, `node` |
+
+Unlike APISIX, `route` and `service` are the objects' IDs (APISIX names
+them by `name` when they have one), and latency is in seconds (APISIX's is
+in milliseconds) with APISIX's default buckets, 1 ms to 60 s. `node` is the
+upstream address the request went to. `consumer` is the authenticated
+consumer; with many consumers, `--metrics-consumer-label false`
+(`FUSEONE_GW_METRICS_CONSUMER_LABEL`) leaves it empty.
+
+`fuseone_gw_requests_total` (`route`, `status`) and
+`fuseone_gw_request_duration_seconds` (`route`) stay as before.
+
 ## Request paths
 
 As APISIX (nginx with `merge_slashes on`), routes are matched on the

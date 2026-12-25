@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -20,6 +21,52 @@ import (
 // since APISIX exports route names (not IDs) in its Prometheus metrics.
 type RouteIDResolver interface {
 	ReverseLookup(id string) string
+}
+
+// RouteNameResolver, when the resolver is one, turns the route names APISIX
+// labels its metrics with into route IDs.
+type RouteNameResolver interface {
+	Resolve(name string) string
+}
+
+// GatewayEngineTeller, when the resolver is one, tells the engine of the
+// gateway the metrics are of ("fuseone-gw" or "apisix"): it picks the
+// metric families read.
+type GatewayEngineTeller interface {
+	GatewayEngine(ctx context.Context) string
+}
+
+// promFamilies are the metric families a gateway's HTTP traffic is read
+// from, with the latency type and the factor making its unit milliseconds.
+type promFamilies struct {
+	status, bandwidth, latency, latencyType string
+	toMs                                    string
+	// whether routes are labelled by ID (else by name)
+	byID bool
+}
+
+var (
+	apisixFamilies = promFamilies{status: "apisix_http_status", bandwidth: "apisix_bandwidth",
+		latency: "apisix_http_latency", latencyType: "apisix"}
+	// fuseone-gw's: by route ID, the request's latency, in seconds
+	gwFamilies = promFamilies{status: "fuseone_gw_http_status_total", bandwidth: "fuseone_gw_bandwidth_bytes_total",
+		latency: "fuseone_gw_http_latency_seconds", latencyType: "request", toMs: " * 1000", byID: true}
+)
+
+// expand fills a query's {{status}}, {{bandwidth}}, {{latency}},
+// {{lattype}} and {{ms}} (after a latency in the family's unit).
+func (f promFamilies) expand(q string) string {
+	return strings.NewReplacer("{{status}}", f.status, "{{bandwidth}}", f.bandwidth,
+		"{{latency}}", f.latency, "{{lattype}}", f.latencyType, "{{ms}}", f.toMs).Replace(q)
+}
+
+// families are those of the engine of the gateway the metrics are of: during
+// a migration Prometheus may scrape both, and each request is read once.
+func (r *PrometheusMetricsRepository) families(ctx context.Context) promFamilies {
+	if t, ok := r.resolver.(GatewayEngineTeller); ok && t.GatewayEngine(ctx) == "fuseone-gw" {
+		return gwFamilies
+	}
+	return apisixFamilies
 }
 
 // PrometheusMetricsRepository implements MetricsQuerier by querying
@@ -62,22 +109,23 @@ func (r *PrometheusMetricsRepository) CleanupExpired(_ context.Context, _, _ int
 // TimeSeries returns time-bucketed metrics for chart display.
 func (r *PrometheusMetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter) ([]model.TimeSeriesPoint, error) {
 	start, end, step := r.resolveTimeRange(filter)
-	routeSel := r.routeSelector(filter.RouteIDs)
+	f := r.families(ctx)
+	routeSel := r.selector(f, filter)
 
 	// Query requests by status class
-	q2xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"2.."%s}[%s]))`, routeSel, stepStr(step))
-	q3xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"3.."%s}[%s]))`, routeSel, stepStr(step))
-	q4xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"4.."%s}[%s]))`, routeSel, stepStr(step))
-	q5xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"5.."%s}[%s]))`, routeSel, stepStr(step))
+	q2xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"2.."%s}[%s]))`, routeSel, stepStr(step)))
+	q3xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"3.."%s}[%s]))`, routeSel, stepStr(step)))
+	q4xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"4.."%s}[%s]))`, routeSel, stepStr(step)))
+	q5xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"5.."%s}[%s]))`, routeSel, stepStr(step)))
 
 	// Latency percentiles
-	qP50 := fmt.Sprintf(`histogram_quantile(0.50, sum by (le) (rate(apisix_http_latency_bucket{type="apisix"%s}[%s])))`, routeSel, stepStr(step))
-	qP95 := fmt.Sprintf(`histogram_quantile(0.95, sum by (le) (rate(apisix_http_latency_bucket{type="apisix"%s}[%s])))`, routeSel, stepStr(step))
-	qP99 := fmt.Sprintf(`histogram_quantile(0.99, sum by (le) (rate(apisix_http_latency_bucket{type="apisix"%s}[%s])))`, routeSel, stepStr(step))
+	qP50 := f.expand(fmt.Sprintf(`histogram_quantile(0.50, sum by (le) (rate({{latency}}_bucket{type="{{lattype}}"%s}[%s]))){{ms}}`, routeSel, stepStr(step)))
+	qP95 := f.expand(fmt.Sprintf(`histogram_quantile(0.95, sum by (le) (rate({{latency}}_bucket{type="{{lattype}}"%s}[%s]))){{ms}}`, routeSel, stepStr(step)))
+	qP99 := f.expand(fmt.Sprintf(`histogram_quantile(0.99, sum by (le) (rate({{latency}}_bucket{type="{{lattype}}"%s}[%s]))){{ms}}`, routeSel, stepStr(step)))
 
 	// Bandwidth
-	qBwIn := fmt.Sprintf(`sum(increase(apisix_bandwidth{type="ingress"%s}[%s]))`, routeSel, stepStr(step))
-	qBwOut := fmt.Sprintf(`sum(increase(apisix_bandwidth{type="egress"%s}[%s]))`, routeSel, stepStr(step))
+	qBwIn := f.expand(fmt.Sprintf(`sum(increase({{bandwidth}}{type="ingress"%s}[%s]))`, routeSel, stepStr(step)))
+	qBwOut := f.expand(fmt.Sprintf(`sum(increase({{bandwidth}}{type="egress"%s}[%s]))`, routeSel, stepStr(step)))
 
 	// Execute all queries
 	type queryResult struct {
@@ -150,20 +198,21 @@ func (r *PrometheusMetricsRepository) TimeSeries(ctx context.Context, filter Met
 // Summary returns aggregate metrics for a time range.
 func (r *PrometheusMetricsRepository) Summary(ctx context.Context, filter MetricsFilter) (*model.MetricsSummary, error) {
 	rangeStr := r.resolveRangeStr(filter)
-	routeSel := r.routeSelector(filter.RouteIDs)
+	f := r.families(ctx)
+	routeSel := r.selector(f, filter)
 
 	// Total requests by status class
-	q2xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"2.."%s}[%s])) or vector(0)`, routeSel, rangeStr)
-	q3xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"3.."%s}[%s])) or vector(0)`, routeSel, rangeStr)
-	q4xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"4.."%s}[%s])) or vector(0)`, routeSel, rangeStr)
-	q5xx := fmt.Sprintf(`sum(increase(apisix_http_status{code=~"5.."%s}[%s])) or vector(0)`, routeSel, rangeStr)
+	q2xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"2.."%s}[%s])) or vector(0)`, routeSel, rangeStr))
+	q3xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"3.."%s}[%s])) or vector(0)`, routeSel, rangeStr))
+	q4xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"4.."%s}[%s])) or vector(0)`, routeSel, rangeStr))
+	q5xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"5.."%s}[%s])) or vector(0)`, routeSel, rangeStr))
 
 	// Average latency
-	qLatency := fmt.Sprintf(`sum(rate(apisix_http_latency_sum{type="apisix"%s}[%s])) / sum(rate(apisix_http_latency_count{type="apisix"%s}[%s])) or vector(0)`, routeSel, rangeStr, routeSel, rangeStr)
+	qLatency := f.expand(fmt.Sprintf(`sum(rate({{latency}}_sum{type="{{lattype}}"%s}[%s])) / sum(rate({{latency}}_count{type="{{lattype}}"%s}[%s])){{ms}} or vector(0)`, routeSel, rangeStr, routeSel, rangeStr))
 
 	// Bandwidth
-	qBwIn := fmt.Sprintf(`sum(increase(apisix_bandwidth{type="ingress"%s}[%s])) or vector(0)`, routeSel, rangeStr)
-	qBwOut := fmt.Sprintf(`sum(increase(apisix_bandwidth{type="egress"%s}[%s])) or vector(0)`, routeSel, rangeStr)
+	qBwIn := f.expand(fmt.Sprintf(`sum(increase({{bandwidth}}{type="ingress"%s}[%s])) or vector(0)`, routeSel, rangeStr))
+	qBwOut := f.expand(fmt.Sprintf(`sum(increase({{bandwidth}}{type="egress"%s}[%s])) or vector(0)`, routeSel, rangeStr))
 
 	_, end, _ := r.resolveTimeRange(filter)
 
@@ -199,17 +248,18 @@ func (r *PrometheusMetricsRepository) Summary(ctx context.Context, filter Metric
 // TopRoutes returns the top N routes by request count.
 func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter MetricsFilter, limit int) ([]model.TopRoute, error) {
 	rangeStr := r.resolveRangeStr(filter)
-	routeSel := r.routeSelector(filter.RouteIDs)
+	f := r.families(ctx)
+	routeSel := r.selector(f, filter)
 
 	// Top routes by total requests
-	qTotal := fmt.Sprintf(`topk(%d, sum by (route) (increase(apisix_http_status{route!=""%s}[%s])))`, limit, routeSel, rangeStr)
+	qTotal := f.expand(fmt.Sprintf(`topk(%d, sum by (route) (increase({{status}}{route!=""%s}[%s])))`, limit, routeSel, rangeStr))
 	// Error counts per route
-	qErrors := fmt.Sprintf(`sum by (route) (increase(apisix_http_status{code=~"[45].."%s}[%s]))`, routeSel, rangeStr)
+	qErrors := f.expand(fmt.Sprintf(`sum by (route) (increase({{status}}{code=~"[45].."%s}[%s]))`, routeSel, rangeStr))
 	// Avg latency per route
-	qLatency := fmt.Sprintf(`sum by (route) (rate(apisix_http_latency_sum{type="apisix"%s}[%s])) / sum by (route) (rate(apisix_http_latency_count{type="apisix"%s}[%s]))`, routeSel, rangeStr, routeSel, rangeStr)
+	qLatency := f.expand(fmt.Sprintf(`sum by (route) (rate({{latency}}_sum{type="{{lattype}}"%s}[%s])) / sum by (route) (rate({{latency}}_count{type="{{lattype}}"%s}[%s])){{ms}}`, routeSel, rangeStr, routeSel, rangeStr))
 	// Bandwidth per route
-	qBwIn := fmt.Sprintf(`sum by (route) (increase(apisix_bandwidth{type="ingress"%s}[%s]))`, routeSel, rangeStr)
-	qBwOut := fmt.Sprintf(`sum by (route) (increase(apisix_bandwidth{type="egress"%s}[%s]))`, routeSel, rangeStr)
+	qBwIn := f.expand(fmt.Sprintf(`sum by (route) (increase({{bandwidth}}{type="ingress"%s}[%s]))`, routeSel, rangeStr))
+	qBwOut := f.expand(fmt.Sprintf(`sum by (route) (increase({{bandwidth}}{type="egress"%s}[%s]))`, routeSel, rangeStr))
 
 	_, end, _ := r.resolveTimeRange(filter)
 
@@ -232,9 +282,10 @@ func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter Metr
 			if routeName == "" || val <= 0 {
 				continue
 			}
+			id, name := r.route(f, routeName)
 			routeMap[routeName] = &model.TopRoute{
-				RouteID:       r.resolveRouteID(routeName),
-				RouteName:     routeName,
+				RouteID:       id,
+				RouteName:     name,
 				RequestsTotal: int64(math.Round(val)),
 			}
 		}
@@ -279,13 +330,14 @@ func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter Metr
 // TopConsumers returns the top N consumers by request count.
 func (r *PrometheusMetricsRepository) TopConsumers(ctx context.Context, filter MetricsFilter, limit int) ([]model.TopConsumer, error) {
 	rangeStr := r.resolveRangeStr(filter)
-	routeSel := r.routeSelector(filter.RouteIDs)
+	f := r.families(ctx)
+	routeSel := r.selector(f, filter)
 
-	qTotal := fmt.Sprintf(`topk(%d, sum by (consumer) (increase(apisix_http_status{consumer!=""%s}[%s])))`, limit, routeSel, rangeStr)
-	qErrors := fmt.Sprintf(`sum by (consumer) (increase(apisix_http_status{code=~"[45].."%s, consumer!=""}[%s]))`, routeSel, rangeStr)
-	qLatency := fmt.Sprintf(`sum by (consumer) (rate(apisix_http_latency_sum{type="apisix"%s, consumer!=""}[%s])) / sum by (consumer) (rate(apisix_http_latency_count{type="apisix"%s, consumer!=""}[%s]))`, routeSel, rangeStr, routeSel, rangeStr)
-	qBwIn := fmt.Sprintf(`sum by (consumer) (increase(apisix_bandwidth{type="ingress"%s, consumer!=""}[%s]))`, routeSel, rangeStr)
-	qBwOut := fmt.Sprintf(`sum by (consumer) (increase(apisix_bandwidth{type="egress"%s, consumer!=""}[%s]))`, routeSel, rangeStr)
+	qTotal := f.expand(fmt.Sprintf(`topk(%d, sum by (consumer) (increase({{status}}{consumer!=""%s}[%s])))`, limit, routeSel, rangeStr))
+	qErrors := f.expand(fmt.Sprintf(`sum by (consumer) (increase({{status}}{code=~"[45].."%s, consumer!=""}[%s]))`, routeSel, rangeStr))
+	qLatency := f.expand(fmt.Sprintf(`sum by (consumer) (rate({{latency}}_sum{type="{{lattype}}"%s, consumer!=""}[%s])) / sum by (consumer) (rate({{latency}}_count{type="{{lattype}}"%s, consumer!=""}[%s])){{ms}}`, routeSel, rangeStr, routeSel, rangeStr))
+	qBwIn := f.expand(fmt.Sprintf(`sum by (consumer) (increase({{bandwidth}}{type="ingress"%s, consumer!=""}[%s]))`, routeSel, rangeStr))
+	qBwOut := f.expand(fmt.Sprintf(`sum by (consumer) (increase({{bandwidth}}{type="egress"%s, consumer!=""}[%s]))`, routeSel, rangeStr))
 
 	_, end, _ := r.resolveTimeRange(filter)
 
@@ -411,34 +463,38 @@ func (r *PrometheusMetricsRepository) resolveRangeStr(f MetricsFilter) string {
 	}
 }
 
-// routeSelector builds a PromQL label selector for routes.
-// Returns empty string if no route filter, or `, route=~"name1|name2"`.
-func (r *PrometheusMetricsRepository) routeSelector(routeIDs []string) string {
-	if len(routeIDs) == 0 {
-		return ""
-	}
-
-	names := make([]string, 0, len(routeIDs))
-	for _, id := range routeIDs {
-		name := id
-		if r.resolver != nil {
-			name = r.resolver.ReverseLookup(id)
+// selector is the filter's label matchers, each after a comma: routes
+// (by ID on fuseone-gw, else by name) and consumers. Empty without filters.
+func (r *PrometheusMetricsRepository) selector(f promFamilies, filter MetricsFilter) string {
+	var sel strings.Builder
+	if len(filter.RouteIDs) > 0 {
+		names := make([]string, 0, len(filter.RouteIDs))
+		for _, id := range filter.RouteIDs {
+			if !f.byID && r.resolver != nil {
+				id = r.resolver.ReverseLookup(id)
+			}
+			names = append(names, id)
 		}
-		names = append(names, escapePromQLLabel(name))
+		sel.WriteString(`, route=~` + promRegexAlternatives(names))
 	}
-
-	return fmt.Sprintf(`, route=~"%s"`, strings.Join(names, "|"))
+	if len(filter.ConsumerNames) > 0 {
+		sel.WriteString(`, consumer=~` + promRegexAlternatives(filter.ConsumerNames))
+	}
+	return sel.String()
 }
 
-// resolveRouteID resolves a Prometheus route name back to the internal route ID.
-func (r *PrometheusMetricsRepository) resolveRouteID(routeName string) string {
-	if r.resolver == nil {
-		return routeName
+// route is the ID and name of the route a series is labelled with.
+func (r *PrometheusMetricsRepository) route(f promFamilies, label string) (id, name string) {
+	if f.byID {
+		if r.resolver == nil {
+			return label, label
+		}
+		return label, r.resolver.ReverseLookup(label)
 	}
-	// The resolver's ReverseLookup takes an ID and returns a name.
-	// We need the forward direction: name → ID. Use the scraper's Resolve method
-	// which does name → ID.
-	return routeName // Will be overridden by the concrete resolver
+	if n, ok := r.resolver.(RouteNameResolver); ok {
+		return n.Resolve(label), label
+	}
+	return label, label
 }
 
 // queryScalar executes an instant query and returns a single float value.
@@ -501,24 +557,15 @@ func stepStr(d time.Duration) string {
 	return fmt.Sprintf("%dh", secs/3600)
 }
 
-// escapePromQLLabel escapes special regex characters in a PromQL label value.
-func escapePromQLLabel(s string) string {
-	replacer := strings.NewReplacer(
-		".", "\\.",
-		"*", "\\*",
-		"+", "\\+",
-		"?", "\\?",
-		"(", "\\(",
-		")", "\\)",
-		"[", "\\[",
-		"]", "\\]",
-		"{", "\\{",
-		"}", "\\}",
-		"|", "\\|",
-		"^", "\\^",
-		"$", "\\$",
-	)
-	return replacer.Replace(s)
+// promRegexAlternatives is a PromQL string matching any of values exactly:
+// each regex-quoted, joined by |, then quoted as a PromQL string (its
+// backslashes and quotes escaped).
+func promRegexAlternatives(values []string) string {
+	quoted := make([]string, len(values))
+	for i, v := range values {
+		quoted[i] = regexp.QuoteMeta(v)
+	}
+	return strconv.Quote(strings.Join(quoted, "|"))
 }
 
 // mergeVectorByRoute merges a Prometheus vector result into a route map.

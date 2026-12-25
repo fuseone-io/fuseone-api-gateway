@@ -438,6 +438,120 @@ fn exposes_request_metrics() {
     assert!(metrics.contains(want), "{metrics}");
 }
 
+/// The sample of `family` whose labels are all of `labels` (in any order),
+/// as its value.
+fn sample(metrics: &str, family: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    metrics.lines().find_map(|line| {
+        let rest = line.strip_prefix(family)?.strip_prefix('{')?;
+        let (set, value) = rest.split_once("} ")?;
+        let all = labels
+            .iter()
+            .all(|(k, v)| set.split(',').any(|kv| kv == format!("{k}=\"{v}\"")));
+        all.then(|| value.trim().parse().ok()).flatten()
+    })
+}
+
+fn http_metrics_config(upstream: u16) -> Value {
+    json!({
+        "services": [{"id": "s1", "upstream": {"nodes": {format!("127.0.0.1:{upstream}"): 1}}}],
+        "routes": [{"id": "keyed", "uri": "/get", "service_id": "s1", "plugins": {"key-auth": {}}}],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+/// Waits for the request the gateway counts in its log phase.
+fn metrics_once(gw: &Gateway, family: &str, labels: &[(&str, &str)]) -> String {
+    let c = client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+        if sample(&metrics, family, labels).is_some() || Instant::now() > deadline {
+            return metrics;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn http_metrics_carry_the_route_service_consumer_and_node() {
+    let gw = start_gateway(http_metrics_config(start_echo_upstream()));
+    let c = client();
+    let r = c
+        .get(format!("{}/get", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let who = [
+        ("route", "keyed"),
+        ("service", "s1"),
+        ("consumer", "alice"),
+        ("node", "127.0.0.1"),
+    ];
+    let mut status = who.to_vec();
+    status.push(("code", "200"));
+    let metrics = metrics_once(&gw, "fuseone_gw_http_status_total", &status);
+    assert_eq!(
+        sample(&metrics, "fuseone_gw_http_status_total", &status),
+        Some(1.0),
+        "{metrics}"
+    );
+    for kind in ["ingress", "egress"] {
+        let mut l = who.to_vec();
+        l.push(("type", kind));
+        let bytes = sample(&metrics, "fuseone_gw_bandwidth_bytes_total", &l);
+        assert!(bytes.is_some_and(|b| b > 0.0), "{kind}: {metrics}");
+    }
+    for kind in ["request", "upstream", "gateway"] {
+        let mut l = who.to_vec();
+        l.push(("type", kind));
+        assert_eq!(
+            sample(&metrics, "fuseone_gw_http_latency_seconds_count", &l),
+            Some(1.0),
+            "{kind}: {metrics}"
+        );
+    }
+    // the buckets are APISIX's (1 ms to 60 s), in seconds
+    let mut l = who.to_vec();
+    l.extend([("type", "request"), ("le", "0.001")]);
+    assert!(
+        sample(&metrics, "fuseone_gw_http_latency_seconds_bucket", &l).is_some(),
+        "{metrics}"
+    );
+    l.pop();
+    l.push(("le", "60"));
+    assert!(
+        sample(&metrics, "fuseone_gw_http_latency_seconds_bucket", &l).is_some(),
+        "{metrics}"
+    );
+    // the families from before stay
+    assert!(
+        metrics.contains(r#"fuseone_gw_requests_total{route="keyed",status="200"} 1"#),
+        "{metrics}"
+    );
+}
+
+#[test]
+fn the_consumer_label_can_be_left_out() {
+    let gw = start_gateway_with(
+        http_metrics_config(start_echo_upstream()),
+        &["--metrics-consumer-label", "false"],
+    );
+    client()
+        .get(format!("{}/get", gw.base))
+        .header("apikey", "alice-key")
+        .send()
+        .unwrap();
+    let labels = [("route", "keyed"), ("code", "200"), ("consumer", "")];
+    let metrics = metrics_once(&gw, "fuseone_gw_http_status_total", &labels);
+    assert_eq!(
+        sample(&metrics, "fuseone_gw_http_status_total", &labels),
+        Some(1.0),
+        "{metrics}"
+    );
+    assert!(!metrics.contains(r#"consumer="alice""#), "{metrics}");
+}
+
 #[test]
 fn resolves_upstream_node_names() {
     let upstream = start_echo_upstream();

@@ -114,6 +114,15 @@ func (r *RouteNameResolver) Resolve(name string) string {
 
 // ReverseLookup returns the APISIX route name for a given route object ID.
 // Used by PrometheusMetricsRepository to translate internal IDs to Prometheus labels.
+// GatewayEngine is the engine of the gateway the routes are of: the
+// default environment's when the client follows it.
+func (r *RouteNameResolver) GatewayEngine(ctx context.Context) string {
+	if r.apisix != nil && r.apisix.admin(ctx) != nil {
+		return EngineFuseoneGW
+	}
+	return EngineAPISIX
+}
+
 // If no mapping exists, returns the ID itself as fallback.
 func (r *RouteNameResolver) ReverseLookup(id string) string {
 	r.mu.RLock()
@@ -320,11 +329,17 @@ func (s *MetricsScraper) processFamilies(families map[string]*dto.MetricFamily) 
 	s.processGwMetrics(families)
 }
 
-// processGwMetrics reads fuseone-gw's own families: requests by route ID and
-// status, and the request duration histogram in seconds (turned into
-// milliseconds, the unit of APISIX's histogram). fuseone-gw has no consumer or
-// bandwidth labels: those stay empty.
+// processGwMetrics reads fuseone-gw's families: its APISIX-like ones when
+// the data plane exposes them (by route ID, with the consumer and
+// bandwidth), else, from a data plane before them, requests by route ID and
+// status and the request duration histogram, without consumer or
+// bandwidth. Histograms are in seconds, turned into milliseconds (the unit
+// of APISIX's).
 func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily) {
+	if _, ok := families["fuseone_gw_http_status_total"]; ok {
+		s.processGwHTTPFamilies(families)
+		return
+	}
 	if fam, ok := families["fuseone_gw_requests_total"]; ok {
 		for _, m := range fam.Metric {
 			route := getLabelValue(m.Label, "route")
@@ -335,7 +350,7 @@ func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily)
 			key := fmt.Sprintf("gw_requests|%s|%s", route, status)
 			if delta := s.counters.delta(key, m.Counter.GetValue()); delta > 0 {
 				code, _ := strconv.Atoi(status)
-				s.getOrCreateGwAccumulator(route).statusCounts[code] += int(delta)
+				s.getOrCreateGwAccumulator(route, "").statusCounts[code] += int(delta)
 			}
 		}
 	}
@@ -348,9 +363,63 @@ func (s *MetricsScraper) processGwMetrics(families map[string]*dto.MetricFamily)
 			}
 			// seconds, made milliseconds as APISIX reports them
 			s.histogramDelta("gw_latency|"+route, m.Histogram, 1000, func() *routeAccumulator {
-				return s.getOrCreateGwAccumulator(route)
+				return s.getOrCreateGwAccumulator(route, "")
 			})
 		}
+	}
+}
+
+// processGwHTTPFamilies reads fuseone_gw_http_status_total,
+// fuseone_gw_bandwidth_bytes_total and fuseone_gw_http_latency_seconds
+// (type request: the whole request, as the older family).
+func (s *MetricsScraper) processGwHTTPFamilies(families map[string]*dto.MetricFamily) {
+	series := func(m *dto.Metric, first string) (route, consumer, key string) {
+		route = getLabelValue(m.Label, "route")
+		consumer = getLabelValue(m.Label, "consumer")
+		key = strings.Join([]string{first, route, getLabelValue(m.Label, "service"),
+			consumer, getLabelValue(m.Label, "node")}, "|")
+		return
+	}
+	for _, m := range families["fuseone_gw_http_status_total"].GetMetric() {
+		code := getLabelValue(m.Label, "code")
+		route, consumer, key := series(m, "gw_status|"+code)
+		if route == "" || m.Counter == nil {
+			continue
+		}
+		if delta := s.counters.delta(key, m.Counter.GetValue()); delta > 0 {
+			c, _ := strconv.Atoi(code)
+			s.getOrCreateGwAccumulator(route, consumer).statusCounts[c] += int(delta)
+		}
+	}
+	for _, m := range families["fuseone_gw_bandwidth_bytes_total"].GetMetric() {
+		kind := getLabelValue(m.Label, "type")
+		route, consumer, key := series(m, "gw_bandwidth|"+kind)
+		if route == "" || m.Counter == nil {
+			continue
+		}
+		delta := s.counters.delta(key, m.Counter.GetValue())
+		if delta <= 0 {
+			continue
+		}
+		acc := s.getOrCreateGwAccumulator(route, consumer)
+		switch kind {
+		case "ingress":
+			acc.bandwidthIn += int64(delta)
+		case "egress":
+			acc.bandwidthOut += int64(delta)
+		}
+	}
+	for _, m := range families["fuseone_gw_http_latency_seconds"].GetMetric() {
+		if getLabelValue(m.Label, "type") != "request" || m.Histogram == nil {
+			continue
+		}
+		route, consumer, key := series(m, "gw_http_latency")
+		if route == "" {
+			continue
+		}
+		s.histogramDelta(key, m.Histogram, 1000, func() *routeAccumulator {
+			return s.getOrCreateGwAccumulator(route, consumer)
+		})
 	}
 }
 
@@ -404,8 +473,8 @@ func (s *MetricsScraper) histogramDelta(key string, h *dto.Histogram, unit float
 
 // getOrCreateGwAccumulator keys fuseone-gw's routes by ID: its labels carry
 // the route object ID, not the name.
-func (s *MetricsScraper) getOrCreateGwAccumulator(routeID string) *routeAccumulator {
-	acc := s.getOrCreateAccumulator(routeID, "")
+func (s *MetricsScraper) getOrCreateGwAccumulator(routeID, consumer string) *routeAccumulator {
+	acc := s.getOrCreateAccumulator(routeID, consumer)
 	acc.byID = true
 	return acc
 }
