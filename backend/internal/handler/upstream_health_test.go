@@ -316,3 +316,21 @@ func TestGetHealthForAPI_MatchesResourcesByTypeAndID(t *testing.T) {
 		t.Fatalf("checkers %v, want %s", names, want)
 	}
 }
+
+// The gateway takes an upstream_id as a string or a number, at the top of
+// the object or in the Admin API's value.
+func TestUpstreamIDIn_StringOrNumber(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"upstream_id":"7"}`:                           "7",
+		`{"upstream_id":7}`:                             "7",
+		`{"value":{"upstream_id":"7"}}`:                 "7",
+		`{"value":{"upstream_id":7}}`:                   "7",
+		`{"key":"/apisix/routes/r","value":{"id":"r"}}`: "",
+		`{"upstream_id":null}`:                          "",
+		`not json`:                                      "",
+	} {
+		if got := upstreamIDIn([]byte(raw)); got != want {
+			t.Errorf("%s: %q, want %q", raw, got, want)
+		}
+	}
+}

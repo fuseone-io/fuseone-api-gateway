@@ -138,17 +138,36 @@ func upstreamIDOf(ctx context.Context, client *service.APISIXClient, kind, id st
 	if err != nil {
 		return ""
 	}
+	return upstreamIDIn(raw)
+}
+
+// upstreamIDIn is the upstream_id of a service or route as the Admin API
+// answers it (in value, or the object itself), a string or a number.
+func upstreamIDIn(raw []byte) string {
 	var r struct {
-		UpstreamID string `json:"upstream_id"`
+		UpstreamID json.RawMessage `json:"upstream_id"`
 		Value      struct {
-			UpstreamID string `json:"upstream_id"`
+			UpstreamID json.RawMessage `json:"upstream_id"`
 		} `json:"value"`
 	}
 	if json.Unmarshal(raw, &r) != nil {
 		return ""
 	}
-	if r.Value.UpstreamID != "" {
-		return r.Value.UpstreamID
+	if id := idText(r.Value.UpstreamID); id != "" {
+		return id
 	}
-	return r.UpstreamID
+	return idText(r.UpstreamID)
+}
+
+// idText is an id given as a JSON string or number, "" otherwise.
+func idText(raw json.RawMessage) string {
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var n json.Number
+	if json.Unmarshal(raw, &n) == nil {
+		return n.String()
+	}
+	return ""
 }

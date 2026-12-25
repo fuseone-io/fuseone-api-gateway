@@ -112,3 +112,27 @@ func TestMeshReadsTheSelectedEnvironment(t *testing.T) {
 		t.Fatalf("services %+v", services)
 	}
 }
+
+// The gateway takes ids as strings or numbers: a route, service or upstream
+// with numeric ones is still read, and linked.
+func TestMeshReadsNumericIDs(t *testing.T) {
+	var r apisixRoute
+	if err := json.Unmarshal([]byte(`{"id":3,"uri":"/a","upstream_id":7,"service_id":9}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	var svc apisixService
+	if err := json.Unmarshal([]byte(`{"id":9,"upstream_id":7}`), &svc); err != nil {
+		t.Fatal(err)
+	}
+	var u apisixUpstream
+	if err := json.Unmarshal([]byte(`{"id":7,"nodes":{"10.0.0.1:80":1}}`), &u); err != nil {
+		t.Fatal(err)
+	}
+	if r.ID != "3" || r.UpstreamID != "7" || r.ServiceID != "9" || svc.ID != "9" || svc.UpstreamID != "7" || u.ID != "7" {
+		t.Fatalf("route %+v service %+v upstream %+v", r, svc, u)
+	}
+	byUpstream := (&MeshService{}).buildRoutesByUpstream([]apisixRoute{r}, []apisixService{svc})
+	if got := byUpstream["7"]; len(got) != 1 || got[0] != "3" {
+		t.Fatalf("routes of upstream 7: %v", got)
+	}
+}

@@ -73,6 +73,70 @@ type apisixService struct {
 	Upstream   json.RawMessage `json:"upstream,omitempty"`
 }
 
+// flexID is an id as the gateway takes it: a JSON string or number.
+type flexID string
+
+func (f *flexID) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*f = flexID(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*f = flexID(n.String())
+	return nil
+}
+
+// The gateway takes ids as strings or numbers: these read both.
+
+func (r *apisixRoute) UnmarshalJSON(b []byte) error {
+	type plain apisixRoute
+	var aux struct {
+		*plain
+		ID         flexID `json:"id"`
+		UpstreamID flexID `json:"upstream_id"`
+		ServiceID  flexID `json:"service_id"`
+	}
+	aux.plain = (*plain)(r)
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	r.ID, r.UpstreamID, r.ServiceID = string(aux.ID), string(aux.UpstreamID), string(aux.ServiceID)
+	return nil
+}
+
+func (s *apisixService) UnmarshalJSON(b []byte) error {
+	type plain apisixService
+	var aux struct {
+		*plain
+		ID         flexID `json:"id"`
+		UpstreamID flexID `json:"upstream_id"`
+	}
+	aux.plain = (*plain)(s)
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	s.ID, s.UpstreamID = string(aux.ID), string(aux.UpstreamID)
+	return nil
+}
+
+func (u *apisixUpstream) UnmarshalJSON(b []byte) error {
+	type plain apisixUpstream
+	var aux struct {
+		*plain
+		ID flexID `json:"id"`
+	}
+	aux.plain = (*plain)(u)
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	u.ID = string(aux.ID)
+	return nil
+}
+
 // ----- Fetch helpers -----
 
 // fetchUpstreams lists all upstreams from the APISIX Admin API.
