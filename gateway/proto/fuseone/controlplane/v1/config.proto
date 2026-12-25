@@ -30,6 +30,12 @@ service ConfigDiscovery {
   // comes in chunks; the stream stays quiet while there is none. A control
   // plane without it answers UNIMPLEMENTED.
   rpc WatchGeoip(GeoipRequest) returns (stream GeoipChunk);
+  // The health of the upstream nodes the data plane checks: sent when a
+  // node's health changes, and every 30 s while none does, so a report
+  // older than that tells a data plane that stopped reporting. Each report
+  // replaces the previous one. A control plane without it answers
+  // UNIMPLEMENTED, and the data plane stops sending.
+  rpc ReportHealth(HealthReport) returns (ApplyAck);
 }
 
 message WatchRequest {
@@ -97,4 +103,32 @@ message GeoipDatabase {
   string database_type = 1;
   uint64 build_epoch = 2;
   string sha256 = 3;
+}
+
+message HealthReport {
+  // One per health checker, by owner. At most 1000, the first by owner.
+  repeated HealthChecker checkers = 1;
+}
+
+message HealthChecker {
+  // What the checks belong to, as APISIX's Control API names it without its
+  // "/apisix/" prefix: "upstreams/u1", "routes/r1", "services/s1".
+  string owner = 1;
+  // What the active checks probe: "http", "https" or "tcp".
+  string type = 2;
+  // At most 1000.
+  repeated HealthNode nodes = 3;
+}
+
+message HealthNode {
+  // The node as configured (a name or an address) and the port checked.
+  string host = 1;
+  uint32 port = 2;
+  // "healthy", "unhealthy", "mostly_healthy" or "mostly_unhealthy".
+  string status = 3;
+  // The counts toward the next change of health, as APISIX shows them.
+  uint32 success = 4;
+  uint32 http_failure = 5;
+  uint32 tcp_failure = 6;
+  uint32 timeout_failure = 7;
 }

@@ -30,9 +30,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ConfigDiscovery_Watch_FullMethodName      = "/fuseone.controlplane.v1.ConfigDiscovery/Watch"
-	ConfigDiscovery_Report_FullMethodName     = "/fuseone.controlplane.v1.ConfigDiscovery/Report"
-	ConfigDiscovery_WatchGeoip_FullMethodName = "/fuseone.controlplane.v1.ConfigDiscovery/WatchGeoip"
+	ConfigDiscovery_Watch_FullMethodName        = "/fuseone.controlplane.v1.ConfigDiscovery/Watch"
+	ConfigDiscovery_Report_FullMethodName       = "/fuseone.controlplane.v1.ConfigDiscovery/Report"
+	ConfigDiscovery_WatchGeoip_FullMethodName   = "/fuseone.controlplane.v1.ConfigDiscovery/WatchGeoip"
+	ConfigDiscovery_ReportHealth_FullMethodName = "/fuseone.controlplane.v1.ConfigDiscovery/ReportHealth"
 )
 
 // ConfigDiscoveryClient is the client API for ConfigDiscovery service.
@@ -54,6 +55,12 @@ type ConfigDiscoveryClient interface {
 	// comes in chunks; the stream stays quiet while there is none. A control
 	// plane without it answers UNIMPLEMENTED.
 	WatchGeoip(ctx context.Context, in *GeoipRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GeoipChunk], error)
+	// The health of the upstream nodes the data plane checks: sent when a
+	// node's health changes, and every 30 s while none does, so a report
+	// older than that tells a data plane that stopped reporting. Each report
+	// replaces the previous one. A control plane without it answers
+	// UNIMPLEMENTED, and the data plane stops sending.
+	ReportHealth(ctx context.Context, in *HealthReport, opts ...grpc.CallOption) (*ApplyAck, error)
 }
 
 type configDiscoveryClient struct {
@@ -112,6 +119,16 @@ func (c *configDiscoveryClient) WatchGeoip(ctx context.Context, in *GeoipRequest
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ConfigDiscovery_WatchGeoipClient = grpc.ServerStreamingClient[GeoipChunk]
 
+func (c *configDiscoveryClient) ReportHealth(ctx context.Context, in *HealthReport, opts ...grpc.CallOption) (*ApplyAck, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ApplyAck)
+	err := c.cc.Invoke(ctx, ConfigDiscovery_ReportHealth_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ConfigDiscoveryServer is the server API for ConfigDiscovery service.
 // All implementations must embed UnimplementedConfigDiscoveryServer
 // for forward compatibility.
@@ -131,6 +148,12 @@ type ConfigDiscoveryServer interface {
 	// comes in chunks; the stream stays quiet while there is none. A control
 	// plane without it answers UNIMPLEMENTED.
 	WatchGeoip(*GeoipRequest, grpc.ServerStreamingServer[GeoipChunk]) error
+	// The health of the upstream nodes the data plane checks: sent when a
+	// node's health changes, and every 30 s while none does, so a report
+	// older than that tells a data plane that stopped reporting. Each report
+	// replaces the previous one. A control plane without it answers
+	// UNIMPLEMENTED, and the data plane stops sending.
+	ReportHealth(context.Context, *HealthReport) (*ApplyAck, error)
 	mustEmbedUnimplementedConfigDiscoveryServer()
 }
 
@@ -149,6 +172,9 @@ func (UnimplementedConfigDiscoveryServer) Report(context.Context, *ApplyReport) 
 }
 func (UnimplementedConfigDiscoveryServer) WatchGeoip(*GeoipRequest, grpc.ServerStreamingServer[GeoipChunk]) error {
 	return status.Errorf(codes.Unimplemented, "method WatchGeoip not implemented")
+}
+func (UnimplementedConfigDiscoveryServer) ReportHealth(context.Context, *HealthReport) (*ApplyAck, error) {
+	return nil, status.Errorf(codes.Unimplemented, "method ReportHealth not implemented")
 }
 func (UnimplementedConfigDiscoveryServer) mustEmbedUnimplementedConfigDiscoveryServer() {}
 func (UnimplementedConfigDiscoveryServer) testEmbeddedByValue()                         {}
@@ -211,6 +237,24 @@ func _ConfigDiscovery_WatchGeoip_Handler(srv interface{}, stream grpc.ServerStre
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type ConfigDiscovery_WatchGeoipServer = grpc.ServerStreamingServer[GeoipChunk]
 
+func _ConfigDiscovery_ReportHealth_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(HealthReport)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConfigDiscoveryServer).ReportHealth(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConfigDiscovery_ReportHealth_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConfigDiscoveryServer).ReportHealth(ctx, req.(*HealthReport))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ConfigDiscovery_ServiceDesc is the grpc.ServiceDesc for ConfigDiscovery service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -221,6 +265,10 @@ var ConfigDiscovery_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Report",
 			Handler:    _ConfigDiscovery_Report_Handler,
+		},
+		{
+			MethodName: "ReportHealth",
+			Handler:    _ConfigDiscovery_ReportHealth_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

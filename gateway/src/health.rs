@@ -20,7 +20,7 @@
 
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -394,6 +394,9 @@ impl Checker {
     /// Keeps the state of the targets still wanted, adds new ones healthy.
     fn sync(&self, specs: Vec<TargetSpec>) {
         let mut targets = self.lock();
+        if targets.len() != specs.len() || targets.iter().zip(&specs).any(|(t, s)| t.spec != *s) {
+            changed();
+        }
         let mut old: Vec<Target> = std::mem::take(&mut *targets);
         for spec in specs {
             match old.iter().position(|t| t.spec == spec) {
@@ -558,6 +561,7 @@ impl Target {
                     self.spec.port
                 );
                 self.health = h;
+                changed();
             }
         }
     }
@@ -706,6 +710,98 @@ pub(crate) async fn tls(
     Ok(s)
 }
 
+/// A node as its checker sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NodeState {
+    pub host: String,
+    pub port: u16,
+    pub health: Health,
+    /// The counts toward the next change, as APISIX's Control API shows them.
+    pub success: u8,
+    pub http_failure: u8,
+    pub tcp_failure: u8,
+    pub timeout_failure: u8,
+}
+
+/// The nodes of one checker.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CheckerState {
+    /// `upstreams/u1`, `routes/r1`...: the name APISIX's Control API gives
+    /// it, without `/apisix/`.
+    pub owner: String,
+    pub kind: Kind,
+    pub nodes: Vec<NodeState>,
+}
+
+impl Health {
+    /// As APISIX's Control API writes it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Health::Healthy => "healthy",
+            Health::Unhealthy => "unhealthy",
+            Health::MostlyHealthy => "mostly_healthy",
+            Health::MostlyUnhealthy => "mostly_unhealthy",
+        }
+    }
+}
+
+impl Kind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Http => "http",
+            Kind::Https => "https",
+            Kind::Tcp => "tcp",
+        }
+    }
+}
+
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+fn changed() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Moves whenever a node's health changes or a checker's nodes do: a
+/// reporter compares it to tell when to send [`states`] again. A checker
+/// that goes away does not move it (the next periodic report leaves it out).
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Relaxed)
+}
+
+/// Every live checker, by owner.
+pub fn states() -> Vec<CheckerState> {
+    let live: Vec<(String, Arc<Checker>)> = {
+        let mut r = registry();
+        r.by_owner.retain(|_, w| w.strong_count() > 0);
+        r.by_owner
+            .iter()
+            .filter_map(|(o, w)| Some((o.clone(), w.upgrade()?)))
+            .collect()
+    };
+    let mut out: Vec<CheckerState> = live
+        .into_iter()
+        .map(|(owner, c)| CheckerState {
+            owner,
+            kind: c.checks.active.kind,
+            nodes: c
+                .lock()
+                .iter()
+                .map(|t| NodeState {
+                    host: t.spec.host.clone(),
+                    port: t.spec.port,
+                    health: t.health,
+                    success: t.counters.success,
+                    http_failure: t.counters.http,
+                    tcp_failure: t.counters.tcp,
+                    timeout_failure: t.counters.timeout,
+                })
+                .collect(),
+        })
+        .collect();
+    out.sort_by(|a, b| a.owner.cmp(&b.owner));
+    out
+}
+
 #[derive(Default)]
 struct Registry {
     by_owner: HashMap<String, Weak<Checker>>,
@@ -738,6 +834,7 @@ pub fn checker(
     let c = Arc::new(Checker::new(checks, source.clone(), specs));
     r.by_owner.insert(owner.to_string(), Arc::downgrade(&c));
     drop(r);
+    changed();
     ensure_loop();
     Ok(c)
 }
@@ -801,6 +898,43 @@ mod tests {
             port,
             host_header: None,
         }
+    }
+
+    #[test]
+    fn states_list_each_checker_by_owner_and_changes_move_the_generation() {
+        let source = json!({"active": {"type": "tcp", "healthy": {"interval": 3600},
+            "unhealthy": {"interval": 3600, "tcp_failures": 2}}});
+        let c = checker(
+            "upstreams/states-test",
+            &source,
+            vec![spec("10.9.0.1", 80), spec("10.9.0.2", 81)],
+        )
+        .unwrap();
+        let find = || {
+            states()
+                .into_iter()
+                .find(|s| s.owner == "upstreams/states-test")
+                .expect("listed")
+        };
+        let s = find();
+        assert_eq!(s.kind, Kind::Tcp);
+        assert_eq!(s.nodes.len(), 2);
+        assert!(s.nodes.iter().all(|n| n.health == Health::Healthy));
+
+        let before = generation();
+        c.report("10.9.0.1", 80, Outcome::TcpFailure, true);
+        assert!(generation() > before, "a change of health is seen");
+        let n = find().nodes.into_iter().find(|n| n.port == 80).unwrap();
+        assert_eq!((n.health, n.tcp_failure), (Health::MostlyHealthy, 1));
+
+        let same = generation();
+        c.report("10.9.0.2", 81, Outcome::Success, true);
+        assert_eq!(generation(), same, "no change, no new generation");
+        c.report("10.9.0.1", 80, Outcome::TcpFailure, true);
+        assert_eq!(find().nodes[0].health, Health::Unhealthy);
+
+        drop(c);
+        assert!(states().iter().all(|s| s.owner != "upstreams/states-test"));
     }
 
     #[test]

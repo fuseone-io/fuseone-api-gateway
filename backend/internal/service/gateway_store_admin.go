@@ -108,6 +108,8 @@ type storeAdmin struct {
 	now    func() time.Time
 	// the environment's data planes, to tell the gateway's status by
 	planes DataPlaneLister
+	// where the Control API's upstream health comes from, if anywhere
+	health HealthSource
 }
 
 type adminError struct {

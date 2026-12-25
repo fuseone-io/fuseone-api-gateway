@@ -178,19 +178,25 @@ export interface DashboardSummary {
   apisix_status: "healthy" | "degraded" | "unhealthy"
 }
 
-// Upstream Health (from APISIX Control API /v1/healthcheck)
+// Upstream Health (the Control API's /v1/healthcheck shape; on the FuseOne
+// Gateway, combined from the data planes' reports)
+
+export type UpstreamHealthStatus = "healthy" | "unhealthy" | "mostly_healthy" | "mostly_unhealthy"
 
 export interface UpstreamHealthNode {
   ip: string
   port: number
   hostname?: string
-  status: "healthy" | "unhealthy"
+  status: UpstreamHealthStatus
   counter: {
     http_failure: number
     success: number
     timeout_failure: number
     tcp_failure: number
   }
+  /** On the FuseOne Gateway: what each data plane finds, the status above
+   * combining them. */
+  data_planes?: { name: string; status: UpstreamHealthStatus }[]
 }
 
 export interface UpstreamHealthChecker {

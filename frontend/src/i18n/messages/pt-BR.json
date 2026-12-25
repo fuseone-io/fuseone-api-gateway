@@ -605,7 +605,9 @@
         "type": "Tipo"
       },
       "statusHealthy": "Saudável",
-      "statusUnhealthy": "Não Saudável"
+      "statusUnhealthy": "Não Saudável",
+      "statusDegraded": "Parcialmente saudável",
+      "dataPlanesHealthy": "{healthy}/{total} data planes saudáveis"
     },
     "analytics": {
       "autoRefresh30s": "Atualização automática (30s)",

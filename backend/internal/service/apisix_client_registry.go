@@ -27,6 +27,7 @@ type APISIXClientRegistry struct {
 	recorder ConfigRecorder
 	sealer   *sealing.Sealer
 	planes   DataPlaneLister
+	health   HealthSource
 }
 
 // SetRecorder makes the clients record the gateway resources they write (see
@@ -56,10 +57,11 @@ func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
 			return nil
 		}
 		r.mu.RLock()
-		sealer, planes := r.sealer, r.planes
+		sealer, planes, health := r.sealer, r.planes, r.health
 		r.mu.RUnlock()
 		a := newStoreAdmin(store, env.ID, sealer)
 		a.planes = planes
+		a.health = health
 		return a
 	}
 }
@@ -69,6 +71,15 @@ func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
 func (r *APISIXClientRegistry) SetDataPlanes(p DataPlaneLister) {
 	r.mu.Lock()
 	r.planes = p
+	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.mu.Unlock()
+}
+
+// SetHealth gives environments on fuseone-gw their upstream health (the
+// Control API's /v1/healthcheck): their data planes' reports.
+func (r *APISIXClientRegistry) SetHealth(h HealthSource) {
+	r.mu.Lock()
+	r.health = h
 	r.clients = make(map[uuid.UUID]*APISIXClient)
 	r.mu.Unlock()
 }
@@ -136,6 +147,7 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 	if store, ok := r.recorder.(AdminStore); ok && env.Engine == EngineFuseoneGW {
 		client := NewStoreAdminClient(store, envID, r.sealer, r.logger)
 		client.store.planes = r.planes
+		client.store.health = r.health
 		r.clients[envID] = client
 		r.mu.Unlock()
 		return client, nil

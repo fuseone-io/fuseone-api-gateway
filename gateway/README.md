@@ -56,6 +56,12 @@ console ──► gateway-api ──► APISIX Admin API (environments on apisix
   console's **Data Planes** page lists them (connected or not, revision, version,
   certificate expiry) and revokes them; issuing stays on the CLI, since it needs the CA
   key. A live stream is recorded every minute, so "connected" is at most a few minutes old.
+- **Upstream health.** Each data plane reports the health of the nodes it checks
+  (`ReportHealth`): when a node's health changes, and every 30 s. The console's Upstream
+  Health tab shows an environment's nodes in the shape of APISIX's Control API
+  (`/v1/healthcheck`), combined over the data planes that reported in the last 90 s: a
+  node they all agree on has that health, otherwise it is mostly healthy when at least half
+  send it traffic, and each data plane's view is listed.
 - **TLS.** 1.3 only, X25519MLKEM768 preferred, on both sides. fuseone-gw uses its own
   OpenSSL here too and trusts only the control plane's CA, not the system's.
 - **Changes.** Each environment has a revision that grows with every change; a change
@@ -1442,7 +1448,9 @@ body (most of it QuickJS's JSON parse and stringify).
   by a domain is resolved at each probe (APISIX expands it into one node per address).
   Changing `checks` starts from fresh counts. Retries follow connection failures only
   (refused, timed out, TLS); nginx also retries read errors and timeouts on idempotent
-  requests. No control API (`/v1/healthcheck`): each change of health is logged as a warning.
+  requests. No control API (`/v1/healthcheck`): each change of health is logged as a warning,
+  and a data plane following a control plane reports its nodes' health there (on a change,
+  and every 30 s), which the console shows in the Control API's shape.
 - Guards on answers (ai-lakera-guard, ai-aws-content-moderation,
   ai-aliyun-content-moderation) read the text of OpenAI chat and Anthropic streams;
   Responses and Bedrock streams reach them without text (APISIX reads none either for

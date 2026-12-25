@@ -49,6 +49,7 @@ import { TroubleshootingTab } from "./troubleshooting-tab"
 import { AlertsTab } from "./alerts-tab"
 import { TracesTab } from "./traces-tab"
 import { GatewayTab } from "./gateway-tab"
+import { dataPlaneSummary, healthTone } from "@/lib/upstream-health"
 
 const AUTO_REFRESH_INTERVAL = 10_000
 
@@ -85,8 +86,17 @@ function countNodes(checkers: UpstreamHealthChecker[]) {
 
 function StatusBadge({ status }: { status: UpstreamHealthNode["status"] }) {
   const t = useTranslations("monitoring")
+  const tone = healthTone(status)
 
-  if (status === "healthy") {
+  if (tone === "degraded") {
+    return (
+      <Badge variant="outline" className="gap-1 border-amber-500 text-amber-600">
+        <AlertTriangle className="h-3 w-3" />
+        {t("upstreamHealth.statusDegraded")}
+      </Badge>
+    )
+  }
+  if (tone === "healthy") {
     return (
       <Badge variant="default" className="bg-emerald-600 hover:bg-emerald-700 gap-1">
         <CheckCircle2 className="h-3 w-3" />
@@ -322,6 +332,14 @@ function UpstreamHealthTab() {
                       </TableCell>
                       <TableCell>
                         <StatusBadge status={node.status} />
+                        {(() => {
+                          const planes = dataPlaneSummary(node)
+                          return planes && (
+                            <span className="block text-[10px] text-muted-foreground mt-0.5" title={planes.detail}>
+                              {t("upstreamHealth.dataPlanesHealthy", { healthy: planes.healthy, total: planes.total })}
+                            </span>
+                          )
+                        })()}
                       </TableCell>
                       <TableCell className="text-right font-mono text-emerald-600">
                         {node.counter.success}
