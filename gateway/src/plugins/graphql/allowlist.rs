@@ -34,7 +34,8 @@ struct Conf {
     enforce: bool,
     #[serde(default)]
     allowed_queries: Vec<Entry>,
-    #[schemars(extend("enum" = ["sha256", "md5"]))]
+    // accepted, but the hash is always MD5: not offered
+    #[schemars(skip)]
     hash_algorithm: Option<String>,
 }
 

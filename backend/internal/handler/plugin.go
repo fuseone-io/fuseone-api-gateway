@@ -5,6 +5,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -50,6 +51,11 @@ func (h *PluginHandler) GetPluginSchema(c *gin.Context) {
 
 	result, err := client.GetPluginSchema(c.Request.Context(), name)
 	if err != nil {
+		var gwErr *service.GatewayError
+		if errors.As(err, &gwErr) && gwErr.Status == http.StatusNotFound {
+			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "no schema for plugin "+name))
+			return
+		}
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("APISIX_ERROR", err.Error()))
 		return
 	}

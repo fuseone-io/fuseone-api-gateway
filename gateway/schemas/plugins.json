@@ -295,9 +295,7 @@
           "type": "object"
         },
         "exact": {
-          "default": {
-            "ttl": null
-          },
+          "default": {},
           "properties": {
             "ttl": {
               "format": "int64",
@@ -455,12 +453,7 @@
               "type": "object"
             },
             "match": {
-              "default": {
-                "ignore_assistant_prompts": null,
-                "ignore_system_prompts": null,
-                "ignore_tool_prompts": null,
-                "message_countback": null
-              },
+              "default": {},
               "properties": {
                 "ignore_assistant_prompts": {
                   "type": "boolean"
@@ -2945,13 +2938,6 @@
         "enforce": {
           "default": false,
           "type": "boolean"
-        },
-        "hash_algorithm": {
-          "enum": [
-            "sha256",
-            "md5"
-          ],
-          "type": "string"
         }
       },
       "type": "object"
@@ -4710,10 +4696,8 @@
         },
         "sampler": {
           "default": {
-            "name": null,
             "options": {
-              "fraction": 0.0,
-              "root": null
+              "fraction": 0.0
             }
           },
           "properties": {
@@ -4729,8 +4713,7 @@
             },
             "options": {
               "default": {
-                "fraction": 0.0,
-                "root": null
+                "fraction": 0.0
               },
               "properties": {
                 "fraction": {
@@ -5790,13 +5773,7 @@
           "type": "object"
         },
         "json": {
-          "default": {
-            "max_array_length": null,
-            "max_body_size": null,
-            "max_depth": null,
-            "max_object_entries": null,
-            "max_string_length": null
-          },
+          "default": {},
           "properties": {
             "max_array_length": {
               "format": "int64",

@@ -32,6 +32,18 @@ pub fn of<T: JsonSchema>() -> Value {
     v
 }
 
+/// Takes the null-valued keys out of a value's objects, at any depth.
+fn without_null_values(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.retain(|_, v| !v.is_null());
+            o.values_mut().for_each(without_null_values);
+        }
+        Value::Array(a) => a.iter_mut().for_each(without_null_values),
+        _ => {}
+    }
+}
+
 /// Takes the null out of optional fields (`"type": ["string", "null"]`,
 /// `anyOf: [..., {"type": "null"}]`): an absent field is how a
 /// configuration leaves one out, and APISIX's schemas say so.
@@ -65,6 +77,11 @@ fn without_null(v: &mut Value) {
             }
             if o.get("default").is_some_and(Value::is_null) {
                 o.remove("default");
+            }
+            // a default object's absent options print as nulls: left out,
+            // as a configuration leaves them out
+            if let Some(d) = o.get_mut("default") {
+                without_null_values(d);
             }
             o.values_mut().for_each(without_null);
         }
@@ -299,6 +316,61 @@ mod tests {
             assert!(!text.contains("$ref"), "{name}: {text}");
             assert!(!text.contains("\"null\""), "{name}: {text}");
         }
+    }
+
+    /// Every `default` (at any depth), with the schema it is the default of.
+    fn defaults<'a>(path: &str, s: &'a Value, out: &mut Vec<(String, &'a Value, &'a Value)>) {
+        let Some(o) = s.as_object() else { return };
+        if let Some(d) = o.get("default") {
+            out.push((path.to_string(), s, d));
+        }
+        for (k, v) in o {
+            match (k.as_str(), v) {
+                ("properties", Value::Object(props)) => {
+                    for (name, p) in props {
+                        defaults(&format!("{path}.{name}"), p, out);
+                    }
+                }
+                ("default", _) => {}
+                (_, Value::Object(_)) => defaults(&format!("{path}/{k}"), v, out),
+                (_, Value::Array(a)) => {
+                    for (i, item) in a.iter().enumerate() {
+                        defaults(&format!("{path}/{k}[{i}]"), item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn every_default_is_valid_by_its_schema() {
+        let all = all();
+        let mut checked = 0;
+        for (name, s) in &all {
+            let mut found = Vec::new();
+            defaults(name, s, &mut found);
+            for (path, schema, default) in found {
+                let mut schema = schema.clone();
+                schema.as_object_mut().unwrap().remove("default");
+                let v = crate::jsonschema::Validator::compile(&schema)
+                    .unwrap_or_else(|e| panic!("{path}: {e}"));
+                let mut d = default.clone();
+                if let Err(e) = v.validate(&mut d) {
+                    panic!("{path}: default {default} is not valid: {e}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{checked} defaults");
+    }
+
+    #[test]
+    fn graphql_allowlist_offers_no_hash_algorithm() {
+        // the hash is always MD5
+        assert!(all()["graphql-allowlist"]["properties"]
+            .get("hash_algorithm")
+            .is_none());
     }
 
     #[test]

@@ -4,8 +4,12 @@
 import { describe, it, expect, vi, beforeEach } from "vitest"
 
 const getPluginSchema = vi.fn()
-vi.mock("@/lib/api-client", () => ({ api: { getPluginSchema: (n: string) => getPluginSchema(n) } }))
+vi.mock("@/lib/api-client", async (orig) => ({
+  ...(await orig<typeof import("@/lib/api-client")>()),
+  api: { getPluginSchema: (n: string) => getPluginSchema(n) },
+}))
 
+import { ApiError } from "@/lib/api-client"
 import { usePluginSchemaStore, schemaKey } from "@/stores/plugin-schema-store"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import type { Environment } from "@/types/environment"
@@ -50,13 +54,34 @@ describe("plugin schema cache", () => {
     expect(keys("b|fuseone-gw|cors")).toEqual(["from_gw"])
   })
 
-  it("keeps a failed read as no form, for that environment only", async () => {
-    getPluginSchema.mockRejectedValueOnce(new Error("404")).mockResolvedValueOnce(schema("x"))
+  it("keeps a plugin without a schema (404) as no form, for that environment only", async () => {
+    getPluginSchema.mockRejectedValueOnce(new ApiError("no schema", 404)).mockResolvedValueOnce(schema("x"))
     on("b", "fuseone-gw")
+    await usePluginSchemaStore.getState().load("script")
     await usePluginSchemaStore.getState().load("script")
     expect(usePluginSchemaStore.getState().forms["b|fuseone-gw|script"]).toBeNull()
     on("c", "fuseone-gw")
     await usePluginSchemaStore.getState().load("script")
     expect(usePluginSchemaStore.getState().forms["c|fuseone-gw|script"]).not.toBeNull()
+    expect(getPluginSchema).toHaveBeenCalledTimes(2)
+  })
+
+  it("asks again after a read was cancelled or failed (A, B, back to A)", async () => {
+    getPluginSchema
+      .mockRejectedValueOnce(new DOMException("aborted", "AbortError"))
+      .mockResolvedValueOnce(schema("from_b"))
+      .mockRejectedValueOnce(new ApiError("bad gateway", 502))
+      .mockResolvedValueOnce(schema("from_a"))
+    on("a", "apisix")
+    await usePluginSchemaStore.getState().load("cors")
+    on("b", "fuseone-gw")
+    await usePluginSchemaStore.getState().load("cors")
+    on("a", "apisix")
+    await usePluginSchemaStore.getState().load("cors")
+    expect("a|apisix|cors" in usePluginSchemaStore.getState().forms).toBe(false)
+    await usePluginSchemaStore.getState().load("cors")
+    const form = usePluginSchemaStore.getState().forms["a|apisix|cors"]
+    expect(form?.groups.flatMap((g) => g.fields.map((f) => f.key))).toEqual(["from_a"])
+    expect(usePluginSchemaStore.getState().loading).toEqual({})
   })
 })
