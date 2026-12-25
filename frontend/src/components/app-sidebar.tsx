@@ -40,6 +40,8 @@ import { usePathname } from "next/navigation"
 import { useEffect } from "react"
 import { useTranslations } from "next-intl"
 import { useAlertStore } from "@/stores/alert-store"
+import { useEnvironmentStore } from "@/stores/environment-store"
+import { globalPoliciesAreFlows } from "@/lib/environments"
 import { Badge } from "@/components/ui/badge"
 import {
   Collapsible,
@@ -74,6 +76,8 @@ type NavItem = {
   labelKey: string
   icon: LucideIcon
   badge?: "firing"
+  /** Not shown where global policies are platform flows (FuseOne Gateway). */
+  notOnGateway?: boolean
 }
 
 type NavGroup = {
@@ -99,7 +103,7 @@ const navGroups: NavGroup[] = [
     items: [
       { path: "/plugins", labelKey: "policyCatalog", icon: Puzzle },
       { path: "/plugin-configs", labelKey: "policyTemplates", icon: FileJson },
-      { path: "/global-rules", labelKey: "globalPolicies", icon: ShieldCheck },
+      { path: "/global-rules", labelKey: "globalPolicies", icon: ShieldCheck, notOnGateway: true },
       { path: "/platform-flows", labelKey: "platformFlows", icon: Waypoints },
       { path: "/waf", labelKey: "waf", icon: ShieldAlert },
       { path: "/ssl", labelKey: "sslCertificates", icon: Lock },
@@ -149,6 +153,14 @@ export function AppSidebar({ user }: { user: User | null }) {
     startPolling()
   }, [startPolling])
 
+  const onGateway = useEnvironmentStore((s) =>
+    globalPoliciesAreFlows(s.environments.find((e) => e.id === s.activeEnvironmentId)),
+  )
+  const groups = navGroups.map((g) => ({
+    ...g,
+    items: g.items.filter((i) => !(onGateway && i.notOnGateway)),
+  }))
+
   return (
     <Sidebar collapsible="icon">
       <SidebarHeader>
@@ -184,7 +196,7 @@ export function AppSidebar({ user }: { user: User | null }) {
         </SidebarGroup>
 
         {/* Grouped items */}
-        {navGroups.map((group) =>
+        {groups.map((group) =>
           group.collapsible ? (
             <CollapsibleNavGroup
               key={group.labelKey}

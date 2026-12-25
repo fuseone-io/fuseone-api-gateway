@@ -21,6 +21,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/service"
 )
 
 // platformFlowKind is the gateway resource kind of platform flows.
@@ -77,6 +78,9 @@ type GatewayOnlyHandler struct {
 	// inUse, when set, tells why a resource cannot be deleted (with the
 	// delete, as conflict).
 	inUse func(list repository.Lister, id string) (string, error)
+	// readOnly, when set, tells why a resource cannot be written nor
+	// deleted here ("" when it can).
+	readOnly func(id string) string
 }
 
 // PlatformFlowHandler manages platform flows: policies fuseone-gw runs on
@@ -86,7 +90,7 @@ type PlatformFlowHandler = GatewayOnlyHandler
 func NewPlatformFlowHandler(store FlowStore, envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *PlatformFlowHandler {
 	return &GatewayOnlyHandler{store: store, envOf: envOf, audit: audit,
 		kind: platformFlowKind, noun: "platform flow", validate: validateFlow,
-		conflict: flowProfileExists}
+		conflict: flowProfileExists, readOnly: systemFlow}
 }
 
 // flowProfileExists refuses a flow binding a WAF profile that is not there:
@@ -115,6 +119,15 @@ func flowProfileExists(list repository.Lister, _ string, value json.RawMessage) 
 		}
 	}
 	return invalid("WAF profile %s does not exist", flow.Plugins.Waf.Profile)
+}
+
+// systemFlow refuses changes to the platform's own flow: its plugins follow
+// the tracing settings (service.SystemPolicies).
+func systemFlow(id string) string {
+	if id == service.SystemFlowID {
+		return "the platform's flow is managed by the platform: tracing is set in Settings"
+	}
+	return ""
 }
 
 // maxExactInt is the largest integer a JSON number keeps exactly (2^53 - 1).
@@ -192,6 +205,9 @@ func validateFlow(id string, body []byte) (json.RawMessage, error) {
 	default:
 		return nil, fmt.Errorf("plugins must be an object")
 	}
+	// only the platform marks its own flow
+	delete(flow, "system")
+	delete(flow, "source_global_rule")
 	flow["id"] = id
 	return json.Marshal(flow)
 }
@@ -234,7 +250,22 @@ func (h *GatewayOnlyHandler) Get(c *gin.Context) {
 	}
 }
 
+// refused answers 403 when the resource is read-only.
+func (h *GatewayOnlyHandler) refused(c *gin.Context, id string) bool {
+	if h.readOnly == nil {
+		return false
+	}
+	why := h.readOnly(id)
+	if why != "" {
+		c.JSON(http.StatusForbidden, model.NewErrorResponse("READ_ONLY", why))
+	}
+	return why != ""
+}
+
 func (h *GatewayOnlyHandler) save(c *gin.Context, id, action string, status int) {
+	if h.refused(c, id) {
+		return
+	}
 	env, ok := h.env(c)
 	if !ok {
 		return
@@ -250,6 +281,27 @@ func (h *GatewayOnlyHandler) save(c *gin.Context, id, action string, status int)
 		return
 	}
 	w := repository.Write{Kind: h.kind, ID: id, Value: value, Create: action == "CREATE"}
+	if h.kind == platformFlowKind && !w.Create {
+		// Preserve only the provenance recorded by the conversion.
+		w.Prepare = func(r repository.Reader) (json.RawMessage, error) {
+			old, ok, err := r.Get(h.kind, id)
+			if err != nil || !ok {
+				return value, err
+			}
+			var m struct {
+				Rule string `json:"source_global_rule"`
+			}
+			if json.Unmarshal(old, &m) == nil && m.Rule != "" {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(value, &obj); err != nil {
+					return nil, err
+				}
+				obj["source_global_rule"], _ = json.Marshal(m.Rule)
+				return json.Marshal(obj)
+			}
+			return value, nil
+		}
+	}
 	if h.conflict != nil {
 		w.Check = func(list repository.Lister) error { return h.conflict(list, id, value) }
 	}
@@ -299,6 +351,9 @@ func (h *GatewayOnlyHandler) Delete(c *gin.Context) {
 		return
 	}
 	id := c.Param("id")
+	if h.refused(c, id) {
+		return
+	}
 	w := repository.Write{Kind: h.kind, ID: id, Delete: true}
 	if h.inUse != nil {
 		w.Check = func(list repository.Lister) error {

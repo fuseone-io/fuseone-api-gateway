@@ -27,3 +27,21 @@ func TestEnvironmentEngine(t *testing.T) {
 		}
 	}
 }
+
+// An environment that moves to the FuseOne Gateway has its global rules
+// made platform flows; any other change leaves them alone.
+func TestMovedToTheGateway(t *testing.T) {
+	for _, c := range []struct {
+		before, after string
+		want          bool
+	}{
+		{"apisix", "fuseone-gw", true},
+		{"fuseone-gw", "fuseone-gw", false},
+		{"apisix", "apisix", false},
+		{"fuseone-gw", "apisix", false},
+	} {
+		if got := movedToGateway(c.before, c.after); got != c.want {
+			t.Errorf("%s -> %s: %v", c.before, c.after, got)
+		}
+	}
+}

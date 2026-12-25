@@ -19,6 +19,8 @@ export interface PlatformFlow {
   methods?: string[]
   vars?: unknown[]
   plugins: Record<string, unknown>
+  /** The platform's own flow (request id, metrics, tracing): read-only. */
+  system?: boolean
 }
 
 export interface PlatformFlowList {

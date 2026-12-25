@@ -8,6 +8,15 @@ export const FLOW_METHODS = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "O
 /** The enabled flows in the order the gateway runs them: `pre` flows, then
  * `post` flows (the route's own policies run in between), each by
  * descending priority, then id. */
+/** The priority of the flows global policies became (and above it, the
+ * platform's own): they run before every flow made here. */
+export const GLOBAL_POLICY_PRIORITY = 9007199254740990
+
+/** The platform's own flow: managed by the platform, never edited here. */
+export function isSystemFlow(f: PlatformFlow): boolean {
+  return f.system === true
+}
+
 export function executionOrder(flows: PlatformFlow[]): PlatformFlow[] {
   const byPriority = (a: PlatformFlow, b: PlatformFlow) =>
     (b.priority ?? 0) - (a.priority ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
