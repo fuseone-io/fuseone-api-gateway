@@ -53,4 +53,17 @@ describe("useGeoipStore", () => {
     expect(await useGeoipStore.getState().refresh()).toBe(true)
     expect(useGeoipStore.getState().refreshing).toBe(false)
   })
+
+  it("drops an answer a newer request overtook", async () => {
+    const older = { settings: { enabled: false }, database: null, editions: [], sealing: true } as unknown as GeoipView
+    const newer = { ...older, database: db } as GeoipView
+    let answer: (v: GeoipView) => void = () => {}
+    vi.mocked(api.getGeoip).mockReturnValueOnce(new Promise((r) => { answer = r }))
+    const slow = useGeoipStore.getState().fetch()
+    vi.mocked(api.saveGeoip).mockResolvedValue(newer)
+    await useGeoipStore.getState().save({} as never)
+    answer(older)
+    await slow
+    expect(useGeoipStore.getState().view).toEqual(newer)
+  })
 })

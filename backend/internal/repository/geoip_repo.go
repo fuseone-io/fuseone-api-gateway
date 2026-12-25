@@ -56,23 +56,35 @@ func (r *GeoipRepository) Settings(ctx context.Context) (GeoipSettings, error) {
 // SaveSettings stores s; its LicenseKey only with withKey.
 func (r *GeoipRepository) SaveSettings(ctx context.Context, s GeoipSettings, withKey bool) error {
 	_, err := r.pool.Exec(ctx, `UPDATE geoip_settings SET enabled = $1, edition = $2, account_id = $3,
-		refresh_hours = $4, license_key = CASE WHEN $5 THEN $6 ELSE license_key END, updated_at = NOW()`,
+		refresh_hours = $4, license_key = CASE WHEN $5 THEN $6 ELSE license_key END, updated_at = clock_timestamp(), last_check_at = NULL, last_error = ''`,
 		s.Enabled, s.Edition, s.AccountID, s.RefreshHours, withKey, s.LicenseKey)
 	return err
 }
 
-// Claim takes the next check: true when downloads are enabled and none was
-// made within refresh_hours (or force), so that one replica checks.
-func (r *GeoipRepository) Claim(ctx context.Context, force bool) (bool, error) {
-	tag, err := r.pool.Exec(ctx, `UPDATE geoip_settings SET last_check_at = NOW()
-		WHERE enabled AND ($1 OR last_check_at IS NULL
-			OR last_check_at < NOW() - make_interval(hours => refresh_hours))`, force)
-	return tag.RowsAffected() == 1, err
+// Claim returns the settings and the check time atomically. A later claim
+// or a settings edit supersedes this one while the download is running.
+func (r *GeoipRepository) Claim(ctx context.Context, force bool) (*GeoipSettings, error) {
+	var s GeoipSettings
+	err := r.pool.QueryRow(ctx, `UPDATE geoip_settings SET last_check_at =
+        GREATEST(clock_timestamp(), last_check_at + INTERVAL '1 microsecond')
+        WHERE enabled AND ($1 OR last_check_at IS NULL
+            OR last_check_at < NOW() - make_interval(hours => refresh_hours))
+        RETURNING enabled, edition, account_id, license_key, refresh_hours,
+        last_check_at, last_error, updated_at`, force).Scan(&s.Enabled, &s.Edition, &s.AccountID,
+		&s.LicenseKey, &s.RefreshHours, &s.LastCheckAt, &s.LastError, &s.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &s, nil
 }
 
-// RecordCheck records how the claimed check went: why it failed, or "".
-func (r *GeoipRepository) RecordCheck(ctx context.Context, failure string) error {
-	_, err := r.pool.Exec(ctx, `UPDATE geoip_settings SET last_error = $1`, failure)
+// RecordCheck only updates the status of the latest check.
+func (r *GeoipRepository) RecordCheck(ctx context.Context, s GeoipSettings, failure string) error {
+	_, err := r.pool.Exec(ctx, `UPDATE geoip_settings SET last_error=$1
+        WHERE last_check_at=$2 AND updated_at=$3`, failure, s.LastCheckAt, s.UpdatedAt)
 	return err
 }
 
@@ -100,11 +112,16 @@ func (r *GeoipRepository) Data(ctx context.Context, sha string) ([]byte, error) 
 	return data, err
 }
 
-// Store makes data the database in use.
-func (r *GeoipRepository) Store(ctx context.Context, d GeoipDatabase, data []byte) error {
-	_, err := r.pool.Exec(ctx, `INSERT INTO geoip_database (id, edition, version, sha256, size, data)
-		VALUES (TRUE, $1, $2, $3, $4, $5)
-		ON CONFLICT (id) DO UPDATE SET edition = $1, version = $2, sha256 = $3, size = $4, data = $5,
-			fetched_at = NOW()`, d.Edition, d.Version, d.SHA256, int64(len(data)), data)
-	return err
+// Store serializes only the publication with settings edits and claims.
+// It never holds the row lock across a network download.
+func (r *GeoipRepository) Store(ctx context.Context, s GeoipSettings, d GeoipDatabase, data []byte) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `WITH claim AS (
+        SELECT id FROM geoip_settings WHERE enabled AND last_check_at=$6
+            AND updated_at=$7 AND edition=$1 FOR UPDATE
+    )
+    INSERT INTO geoip_database(id,edition,version,sha256,size,data)
+    SELECT id,$1,$2,$3,$4,$5 FROM claim
+    ON CONFLICT(id) DO UPDATE SET edition=$1,version=$2,sha256=$3,size=$4,data=$5,
+        fetched_at=NOW()`, d.Edition, d.Version, d.SHA256, int64(len(data)), data, s.LastCheckAt, s.UpdatedAt)
+	return tag.RowsAffected() == 1, err
 }

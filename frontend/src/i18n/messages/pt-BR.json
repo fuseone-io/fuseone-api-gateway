@@ -2757,8 +2757,8 @@
     "geoip": {
       "title": "GeoIP",
       "current": "atual · gerada em {built}",
-      "outdated": "desatualizada · gerada em {built}",
-      "own": "arquivo próprio · gerada em {built}"
+      "outdated": "base diferente · gerada em {built}",
+      "own": "sem comparação · gerada em {built}"
     }
   },
   "protos": {

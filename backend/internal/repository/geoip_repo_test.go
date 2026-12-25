@@ -37,29 +37,30 @@ func TestAGeoipCheckIsClaimedOncePerInterval(t *testing.T) {
 	pool, _ := testPool(t)
 	repo := NewGeoipRepository(pool)
 	ctx := context.Background()
-	if ok, err := repo.Claim(ctx, false); err != nil || ok {
+	if ok, err := repo.Claim(ctx, false); err != nil || ok != nil {
 		t.Fatalf("disabled: %v %v", ok, err)
 	}
 	s, _ := repo.Settings(ctx)
 	s.Enabled = true
 	_ = repo.SaveSettings(ctx, s, false)
-	if ok, _ := repo.Claim(ctx, false); !ok {
+	if ok, _ := repo.Claim(ctx, false); ok == nil {
 		t.Fatal("first claim refused")
 	}
-	if ok, _ := repo.Claim(ctx, false); ok {
+	if ok, _ := repo.Claim(ctx, false); ok != nil {
 		t.Fatal("claimed twice in the interval")
 	}
-	if ok, _ := repo.Claim(ctx, true); !ok {
+	latest, _ := repo.Claim(ctx, true)
+	if latest == nil {
 		t.Fatal("a forced check refused")
 	}
-	if err := repo.RecordCheck(ctx, "401 Unauthorized"); err != nil {
+	if err := repo.RecordCheck(ctx, *latest, "401 Unauthorized"); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := repo.Settings(ctx); got.LastError != "401 Unauthorized" || got.LastCheckAt == nil {
 		t.Fatalf("recorded: %+v", got)
 	}
 	_, _ = pool.Exec(ctx, `UPDATE geoip_settings SET last_check_at = NOW() - INTERVAL '25 hours'`)
-	if ok, _ := repo.Claim(ctx, false); !ok {
+	if ok, _ := repo.Claim(ctx, false); ok == nil {
 		t.Fatal("not claimed after the interval")
 	}
 }
@@ -71,8 +72,17 @@ func TestTheGeoipDatabaseIsReplacedWhole(t *testing.T) {
 	if cur, err := repo.Current(ctx); err != nil || cur != nil {
 		t.Fatalf("none yet: %+v %v", cur, err)
 	}
+	s, _ := repo.Settings(ctx)
+	s.Enabled = true
+	if err := repo.SaveSettings(ctx, s, false); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := repo.Claim(ctx, false)
+	if err != nil || claim == nil {
+		t.Fatal(err)
+	}
 	for _, v := range []struct{ version, sha, data string }{{"20261215", "aa", "old"}, {"20261222", "bb", "new!"}} {
-		if err := repo.Store(ctx, GeoipDatabase{Edition: "GeoLite2-City", Version: v.version, SHA256: v.sha}, []byte(v.data)); err != nil {
+		if ok, err := repo.Store(ctx, *claim, GeoipDatabase{Edition: "GeoLite2-City", Version: v.version, SHA256: v.sha}, []byte(v.data)); err != nil || !ok {
 			t.Fatal(err)
 		}
 	}
@@ -105,4 +115,51 @@ func TestAppliedRecordsTheGeoipDatabase(t *testing.T) {
 	if got.Geoip != g {
 		t.Fatalf("geoip %+v", got.Geoip)
 	}
+}
+
+func TestSupersededGeoipCheckCannotPublishOrChangeStatus(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGeoipRepository(pool)
+	ctx := context.Background()
+	s, err := repo.Settings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Enabled = true
+	if err := repo.SaveSettings(ctx, s, false); err != nil {
+		t.Fatal(err)
+	}
+	a, err := repo.Claim(ctx, false)
+	if err != nil || a == nil {
+		t.Fatal(err)
+	}
+	b, err := repo.Claim(ctx, true)
+	if err != nil || b == nil {
+		t.Fatal(err)
+	}
+	store := func(c *GeoipSettings, want bool) {
+		t.Helper()
+		got, err := repo.Store(ctx, *c, GeoipDatabase{Edition: c.Edition, Version: "20261222", SHA256: "abc"}, []byte("fixture"))
+		if err != nil || got != want {
+			t.Fatalf("store returned %v, %v", got, err)
+		}
+	}
+	store(b, true)
+	store(a, false)
+	if err := repo.RecordCheck(ctx, *a, "obsolete"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := repo.Settings(ctx); err != nil || got.LastError != "" {
+		t.Fatal("obsolete status", err)
+	}
+	s.Edition = "GeoLite2-Country"
+	if err := repo.SaveSettings(ctx, s, false); err != nil {
+		t.Fatal(err)
+	}
+	store(b, false)
+	c, err := repo.Claim(ctx, false)
+	if err != nil || c == nil || c.Edition != s.Edition {
+		t.Fatalf("new edition not claimed: %v", err)
+	}
+	store(c, true)
 }

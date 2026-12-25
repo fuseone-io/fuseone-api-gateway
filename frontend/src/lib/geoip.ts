@@ -4,8 +4,9 @@
 import type { GeoipDatabase, GeoipInUse, GeoipSettingsInput } from "@/types/geoip"
 
 /** How a data plane's GeoIP database compares with the control plane's:
- * the same, another (it has not taken the newer one yet), its own file
- * while the control plane keeps none, or no database at all. */
+ * the same, another one, or no comparison (the control plane keeps none,
+ * or this user cannot read it), or no database at all. The report names
+ * no origin: "another" may be an older download or a file of its own. */
 export type GeoipState = "current" | "outdated" | "own" | "none"
 
 export function geoipOf(inUse: GeoipInUse | undefined, current: GeoipDatabase | null): GeoipState {

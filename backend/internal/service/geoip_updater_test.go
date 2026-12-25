@@ -36,8 +36,14 @@ func (m *memGeoip) Settings(context.Context) (repository.GeoipSettings, error) {
 	defer m.mu.Unlock()
 	return m.settings, nil
 }
-func (m *memGeoip) Claim(context.Context, bool) (bool, error) { return m.settings.Enabled, nil }
-func (m *memGeoip) RecordCheck(_ context.Context, failure string) error {
+func (m *memGeoip) Claim(ctx context.Context, _ bool) (*repository.GeoipSettings, error) {
+	s, _ := m.Settings(ctx)
+	if !s.Enabled {
+		return nil, nil
+	}
+	return &s, nil
+}
+func (m *memGeoip) RecordCheck(_ context.Context, _ repository.GeoipSettings, failure string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.checked = append(m.checked, failure)
@@ -48,13 +54,16 @@ func (m *memGeoip) Current(context.Context) (*repository.GeoipDatabase, error) {
 	defer m.mu.Unlock()
 	return m.current, nil
 }
-func (m *memGeoip) Store(_ context.Context, d repository.GeoipDatabase, data []byte) error {
+func (m *memGeoip) Store(_ context.Context, s repository.GeoipSettings, d repository.GeoipDatabase, data []byte) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if s.Edition != m.settings.Edition {
+		return false, nil
+	}
 	d.Size = int64(len(data))
 	m.current, m.data = &d, data
 	m.stores++
-	return nil
+	return true, nil
 }
 
 // fakeMMDB is enough of a MaxMind DB for the updater: its metadata marker.

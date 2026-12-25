@@ -42,11 +42,10 @@ var hexSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // GeoipStore keeps the settings and the database (repository.GeoipRepository).
 type GeoipStore interface {
-	Settings(ctx context.Context) (repository.GeoipSettings, error)
-	Claim(ctx context.Context, force bool) (bool, error)
-	RecordCheck(ctx context.Context, failure string) error
+	Claim(ctx context.Context, force bool) (*repository.GeoipSettings, error)
+	RecordCheck(ctx context.Context, s repository.GeoipSettings, failure string) error
 	Current(ctx context.Context) (*repository.GeoipDatabase, error)
-	Store(ctx context.Context, d repository.GeoipDatabase, data []byte) error
+	Store(ctx context.Context, s repository.GeoipSettings, d repository.GeoipDatabase, data []byte) (bool, error)
 }
 
 // GeoipUpdater downloads the GeoIP database from MaxMind when it has a
@@ -88,25 +87,21 @@ func (u *GeoipUpdater) Run(ctx context.Context, every time.Duration) {
 // failure is recorded and leaves the database in use.
 func (u *GeoipUpdater) Check(ctx context.Context, force bool) (bool, error) {
 	claimed, err := u.store.Claim(ctx, force)
-	if err != nil || !claimed {
+	if err != nil || claimed == nil {
 		return false, err
 	}
-	changed, err := u.check(ctx)
+	changed, err := u.check(ctx, *claimed)
 	why := ""
 	if err != nil {
 		why = err.Error()
 	}
-	if rerr := u.store.RecordCheck(ctx, why); rerr != nil && err == nil {
+	if rerr := u.store.RecordCheck(ctx, *claimed, why); rerr != nil && err == nil {
 		err = rerr
 	}
 	return changed, err
 }
 
-func (u *GeoipUpdater) check(ctx context.Context) (bool, error) {
-	s, err := u.store.Settings(ctx)
-	if err != nil {
-		return false, err
-	}
+func (u *GeoipUpdater) check(ctx context.Context, s repository.GeoipSettings) (bool, error) {
 	if s.AccountID == "" || s.LicenseKey == "" {
 		return false, errors.New("no MaxMind account ID or license key")
 	}
@@ -155,7 +150,7 @@ func (u *GeoipUpdater) check(ctx context.Context) (bool, error) {
 	version := releaseOf(archiveName)
 	if cur, err := u.store.Current(ctx); err != nil {
 		return false, err
-	} else if cur != nil && cur.Edition == s.Edition && cur.Version == version && version != "" {
+	} else if cur != nil && cur.Edition == s.Edition && (cur.Version == version || (len(cur.Version) == 8 && len(version) == 8 && cur.Version > version)) && version != "" {
 		return false, nil
 	}
 	archive, err := get("tar.gz", geoipMaxArchive)
@@ -174,7 +169,7 @@ func (u *GeoipUpdater) check(ctx context.Context) (bool, error) {
 	if cur, _ := u.store.Current(ctx); cur != nil && cur.SHA256 == d.SHA256 {
 		return false, nil
 	}
-	return true, u.store.Store(ctx, d, data)
+	return u.store.Store(ctx, s, d, data)
 }
 
 // releaseOf is the release in an archive name: 20261222 of

@@ -3,7 +3,7 @@
 
 "use client"
 
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { Server, MoreHorizontal, Ban, RefreshCw, TriangleAlert } from "lucide-react"
@@ -67,14 +67,19 @@ export default function DataPlanesPage() {
   // Local UI state: the data plane pending revocation.
   const [revokeName, setRevokeName] = useState<string | null>(null)
 
-  useEffect(() => {
-    const load = () => fetchDataPlanes().catch((err) => toast.error(err.message))
-    load()
-    // only to compare databases: without settings:read the column shows each one's
+  // The database to compare with is reloaded with the data planes: it
+  // changes as the control plane downloads a newer one. Without
+  // settings:read there is none to compare with.
+  const load = useCallback(() => {
+    fetchDataPlanes().catch((err) => toast.error(err.message))
     fetchGeoip().catch(() => {})
+  }, [fetchDataPlanes, fetchGeoip])
+
+  useEffect(() => {
+    load()
     const timer = setInterval(load, 30_000)
     return () => clearInterval(timer)
-  }, [fetchDataPlanes, fetchGeoip])
+  }, [load])
 
   const handleRevoke = async () => {
     if (!revokeName) return
@@ -95,7 +100,7 @@ export default function DataPlanesPage() {
         description={t("description")}
         icon={<Server className="h-6 w-6" />}
         actions={
-          <Button variant="outline" onClick={() => fetchDataPlanes().catch((e) => toast.error(e.message))}>
+          <Button variant="outline" onClick={load}>
             <RefreshCw className={`mr-2 h-4 w-4 ${loading ? "animate-spin" : ""}`} />
             {t("refresh")}
           </Button>
