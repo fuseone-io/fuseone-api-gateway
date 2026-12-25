@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -143,12 +144,15 @@ func TestImportCopiesTheEnvironmentsGatewayConfig(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "/routes") {
 			list = append(list, map[string]any{"key": "/apisix/routes/r1", "value": map[string]any{"id": "r1", "uri": "/a"}})
 		}
+		if strings.HasSuffix(r.URL.Path, "/global_rules") {
+			list = append(list, map[string]any{"key": "/apisix/global_rules/1", "value": map[string]any{"id": "1", "plugins": map[string]any{"cors": map[string]any{}}}})
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"total": len(list), "list": list})
 	}))
 	defer admin.Close()
 	pool, dsn := testdb.Pool(t)
 	env := testdb.Env(t, pool, "prod")
-	if _, err := pool.Exec(context.Background(), `UPDATE environments SET admin_url = $1, api_key = 'k' WHERE id = $2`, admin.URL, env); err != nil {
+	if _, err := pool.Exec(context.Background(), `UPDATE environments SET engine = 'apisix', admin_url = $1, api_key = 'k' WHERE id = $2`, admin.URL, env); err != nil {
 		t.Fatal(err)
 	}
 
@@ -174,6 +178,28 @@ func TestImportCopiesTheEnvironmentsGatewayConfig(t *testing.T) {
 		t.Fatalf("imported over an environment on fuseone-gw: %v", err)
 	}
 	must(t, "import", "--database-url", dsn, "--env", "prod", "--force")
+	// there, global policies are platform flows
+	repo := repository.NewGatewayConfigRepository(pool)
+	if _, found, _ := repo.Get(context.Background(), env, "global_rules", "1"); found {
+		t.Fatal("a global rule imported into an environment on fuseone-gw")
+	}
+	if _, found, _ := repo.Get(context.Background(), env, "platform_flows", "global-1"); !found {
+		t.Fatal("the global rule is not a platform flow")
+	}
+	// At this point global-1 exists. An identical import must not
+	// temporarily publish global_rules/1 alongside platform_flows/global-1.
+	before, err := repo.Revision(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	printed := must(t, "import", "--database-url", dsn, "--env", "prod", "--force")
+	after, err := repo.Revision(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before || !strings.Contains(printed, fmt.Sprintf("revision %d\n", after)) {
+		t.Fatalf("identical import: before=%d, after=%d, output=%s", before, after, printed)
+	}
 }
 
 func freeAddr(t *testing.T) string {

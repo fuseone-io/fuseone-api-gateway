@@ -2244,7 +2244,10 @@
       "configure": "Configure {plugin}",
       "configurationJson": "Configuration (JSON)",
       "apply": "Apply"
-    }
+    },
+    "areFlowsTitle": "Global policies are platform flows here",
+    "areFlowsBody": "On the FuseOne Gateway a global policy is a platform flow that runs before the route on every route. Existing global policies were converted; manage them in Platform Flows.",
+    "openFlows": "Open Platform Flows"
   },
   "pluginConfigs": {
     "title": "Policy Templates",
@@ -2683,7 +2686,10 @@
       "hosts": "Invalid host.",
       "vars": "A JSON list of expressions.",
       "plugins": "A JSON object."
-    }
+    },
+    "systemFlow": "System",
+    "priorityFirst": "first",
+    "managedByPlatform": "Managed by the platform"
   },
   "dataPlanes": {
     "title": "Data Planes",

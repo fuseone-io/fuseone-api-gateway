@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
@@ -169,5 +170,69 @@ func TestEnsureSystemGlobalRules_HandlesAPIError(t *testing.T) {
 func TestSystemPolicyID(t *testing.T) {
 	if SystemGlobalRuleID != "fuseone_platform" {
 		t.Errorf("expected SystemGlobalRuleID=fuseone_platform, got %s", SystemGlobalRuleID)
+	}
+}
+
+// On an environment served by the FuseOne Gateway, the platform's policies
+// are its system flow, not a global rule; APISIX is not written.
+func TestSystemPoliciesAreAFlowOnTheFuseoneGateway(t *testing.T) {
+	var globalRulePuts int
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/global_rules") {
+			globalRulePuts++
+		}
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte(`{"key":"/apisix/plugin_metadata/opentelemetry","value":{}}`))
+	}))
+	defer mock.Close()
+	env := uuid.New()
+	store := newMemStore(env)
+	store.bucket(env, "global_rules")[SystemGlobalRuleID] = json.RawMessage(`{"id":"fuseone_platform","plugins":{"request-id":{}}}`)
+	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
+	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
+	sp.SetFlowStore(store, func(context.Context) (uuid.UUID, bool) { return env, true })
+
+	if err := sp.EnsureSystemGlobalRules(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if globalRulePuts != 0 {
+		t.Fatalf("%d global rule writes", globalRulePuts)
+	}
+	if _, left := store.bucket(env, "global_rules")[SystemGlobalRuleID]; left {
+		t.Fatal("the system global rule was kept next to its flow")
+	}
+	var flow struct {
+		System   bool           `json:"system"`
+		Stage    string         `json:"stage"`
+		Priority int64          `json:"priority"`
+		Plugins  map[string]any `json:"plugins"`
+	}
+	if err := json.Unmarshal(store.bucket(env, "platform_flows")[SystemFlowID], &flow); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"request-id", "prometheus", "opentelemetry", "fuseone-timing"} {
+		if flow.Plugins[p] == nil {
+			t.Errorf("no %s in %v", p, flow.Plugins)
+		}
+	}
+	if !flow.System || flow.Stage != "pre" || flow.Priority != SystemFlowPriority {
+		t.Fatalf("flow %+v", flow)
+	}
+
+	// tracing off: the flow follows
+	if err := sp.UpdateTracing(context.Background(), false, 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	_ = json.Unmarshal(store.bucket(env, "platform_flows")[SystemFlowID], &flow)
+	flow.Plugins = nil
+	_ = json.Unmarshal(store.bucket(env, "platform_flows")[SystemFlowID], &flow)
+	if flow.Plugins["opentelemetry"] != nil {
+		t.Fatalf("tracing still on: %v", flow.Plugins)
+	}
+
+	// an environment on APISIX keeps the global rule
+	sp.SetFlowStore(store, func(context.Context) (uuid.UUID, bool) { return uuid.Nil, false })
+	if err := sp.EnsureSystemGlobalRules(context.Background()); err != nil || globalRulePuts != 1 {
+		t.Fatalf("APISIX: %d global rule writes, %v", globalRulePuts, err)
 	}
 }

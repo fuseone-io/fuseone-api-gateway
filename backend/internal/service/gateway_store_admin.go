@@ -60,6 +60,8 @@ type AdminStore interface {
 	Entries(ctx context.Context, env uuid.UUID, kind string) ([]repository.Entry, error)
 	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
 	Write(ctx context.Context, env uuid.UUID, w repository.Write) (int64, error)
+	// Batch applies the writes of plan as one revision (global rules).
+	Batch(ctx context.Context, env uuid.UUID, plan func(repository.BatchReader) ([]repository.Write, error)) (int64, error)
 }
 
 // storeBase is the address the client of a store environment sends to; the
@@ -197,6 +199,9 @@ func (a *storeAdmin) serve(ctx context.Context, method, path string, body []byte
 	t, err := parseTarget(path)
 	if err != nil {
 		return 0, nil, err
+	}
+	if t.kind == "global_rules" && method != http.MethodGet {
+		return a.globalRule(ctx, method, t, body)
 	}
 	switch method {
 	case http.MethodGet:
@@ -469,4 +474,97 @@ func (a *storeAdmin) delete(ctx context.Context, t target) (int, any, error) {
 		return 0, nil, err
 	}
 	return http.StatusOK, map[string]string{"deleted": "1", "key": "/apisix/" + t.collection + "/" + t.id}, nil
+}
+
+// globalRule writes a global rule as what it is on the FuseOne Gateway: an
+// unconditional pre flow (see ConvertGlobalRules), in one revision with the
+// removal of any rule left under its id.
+func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, body []byte) (int, any, error) {
+	if t.id == SystemGlobalRuleID {
+		return 0, nil, refuse(http.StatusBadRequest,
+			"the platform's policies are managed by the platform (tracing is set in Settings)")
+	}
+	switch method {
+	case http.MethodPatch:
+		return 0, nil, refuse(http.StatusBadRequest,
+			"global policies are platform flows on the FuseOne Gateway: edit the flow %s", GlobalRuleFlowID(t.id))
+	case http.MethodDelete:
+		flow := GlobalRuleFlowID(t.id)
+		found := false
+		_, err := a.store.Batch(ctx, a.env, func(r repository.BatchReader) ([]repository.Write, error) {
+			if t.id == "" {
+				return nil, refuse(http.StatusBadRequest, "DELETE needs an id")
+			}
+			if err := checkFlowTarget(r, t.id, false); err != nil {
+				return nil, err
+			}
+			_, isFlow, err := r.Get("platform_flows", flow)
+			if err != nil {
+				return nil, err
+			}
+			_, isRule, err := r.Get("global_rules", t.id)
+			if err != nil {
+				return nil, err
+			}
+			found = isFlow || isRule
+			return []repository.Write{
+				{Kind: "platform_flows", ID: flow, Delete: true},
+				{Kind: "global_rules", ID: t.id, Delete: true},
+			}, nil
+		})
+		if err != nil {
+			return 0, nil, err
+		}
+		if !found {
+			return 0, nil, refuse(http.StatusNotFound, "Key not found")
+		}
+		return http.StatusOK, map[string]string{"deleted": "1", "key": "/apisix/global_rules/" + t.id}, nil
+	}
+	var sent map[string]any
+	if err := json.Unmarshal(body, &sent); err != nil || sent == nil {
+		return 0, nil, refuse(http.StatusBadRequest, "invalid request body: a JSON object is needed")
+	}
+	id := t.id
+	if id == "" {
+		id = newID()
+		if given, ok := sent["id"].(string); ok && given != "" {
+			id = given
+		}
+	}
+	if id == SystemGlobalRuleID {
+		return 0, nil, refuse(http.StatusBadRequest,
+			"the platform's policies are managed by the platform (tracing is set in Settings)")
+	}
+	flow, err := FlowFromGlobalRule(id, body)
+	if err != nil {
+		return 0, nil, refuse(http.StatusBadRequest, "%v", err)
+	}
+	if given, ok := sent["id"].(string); ok && given != "" && given != id {
+		return 0, nil, refuse(http.StatusBadRequest, "wrong resource id")
+	}
+	if _, err := a.store.Batch(ctx, a.env, func(r repository.BatchReader) ([]repository.Write, error) {
+		create := method == http.MethodPost || t.id == ""
+		if err := checkFlowTarget(r, id, create); err != nil {
+			return nil, err
+		}
+		if create {
+			if _, found, err := r.Get("global_rules", id); err != nil {
+				return nil, err
+			} else if found {
+				return nil, refuse(http.StatusConflict, "global rule %s exists", id)
+			}
+		}
+		return []repository.Write{
+			{Kind: "platform_flows", ID: GlobalRuleFlowID(id), Value: flow},
+			{Kind: "global_rules", ID: id, Delete: true},
+		}, nil
+	}); err != nil {
+		return 0, nil, err
+	}
+	sent["id"] = id
+	status := http.StatusOK
+	if t.id == "" {
+		status = http.StatusCreated
+	}
+	return status, map[string]any{"key": "/apisix/global_rules/" + id, "value": sent}, nil
 }

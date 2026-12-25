@@ -502,3 +502,119 @@ func BenchmarkSnapshotSince(b *testing.B) {
 		})
 	}
 }
+
+func TestGatewayConfigBatchIsOneRevisionPlannedUnderTheLock(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	_, _ = repo.Put(ctx, env, "global_rules", "1", raw(`{"id":"1","plugins":{}}`))
+	_, _ = repo.Put(ctx, env, "global_rules", "2", raw(`{"id":"2","plugins":{}}`))
+	move := func(r BatchReader) ([]Write, error) {
+		rules, err := r.Entries("global_rules")
+		if err != nil {
+			return nil, err
+		}
+		var ws []Write
+		for _, e := range rules {
+			ws = append(ws,
+				Write{Kind: "platform_flows", ID: "global-" + e.ID, Value: raw(`{"id":"global-` + e.ID + `"}`)},
+				Write{Kind: "global_rules", ID: e.ID, Delete: true})
+		}
+		return ws, nil
+	}
+	rev, err := repo.Batch(ctx, env, move)
+	if err != nil || rev != 3 {
+		t.Fatalf("batch: rev %d, err %v", rev, err)
+	}
+	snap, _ := repo.Snapshot(ctx, env)
+	var got map[string][]map[string]any
+	_ = json.Unmarshal(snap.JSON, &got)
+	if len(got["global_rules"]) != 0 || len(got["platform_flows"]) != 2 {
+		t.Fatalf("after the batch: %s", snap.JSON)
+	}
+	// nothing left to do: no new revision
+	if rev, err = repo.Batch(ctx, env, move); err != nil || rev != 3 {
+		t.Fatalf("empty batch: rev %d, err %v", rev, err)
+	}
+	// an error leaves everything as it was
+	_, _ = repo.Put(ctx, env, "global_rules", "3", raw(`{"id":"3"}`))
+	_, err = repo.Batch(ctx, env, func(r BatchReader) ([]Write, error) {
+		return []Write{{Kind: "global_rules", ID: "3", Delete: true}, {Kind: "nope", ID: "x"}}, nil
+	})
+	if err == nil {
+		t.Fatal("a write of an unknown kind went through")
+	}
+	if _, found, _ := repo.Get(ctx, env, "global_rules", "3"); !found {
+		t.Fatal("a failed batch deleted a resource")
+	}
+}
+
+// The referrer lookup of a DELETE (is this upstream still used?) is an
+// index lookup, not a scan of the environment's resources of that kind.
+func TestReferrerLookupsUseAnIndex(t *testing.T) {
+	pool, _ := testPool(t)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	if _, err := pool.Exec(ctx, `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+		SELECT $1, 'routes', 'r' || i, jsonb_build_object('upstream_id', 'u' || (i % 50), 'service_id', 's' || (i % 50),
+			'plugin_config_id', 'p' || (i % 50), 'group_id', 'g' || (i % 50)), 1
+		FROM generate_series(1, 2000) i`, env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE gateway_resources`); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range referenceFields {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows, err := tx.Query(ctx, "EXPLAIN "+referrerQuery(field), env, "routes", "1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var all []string
+		for rows.Next() {
+			var line string
+			if err := rows.Scan(&line); err != nil {
+				t.Fatal(err)
+			}
+			all = append(all, line)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		_ = tx.Rollback(ctx)
+		if text := strings.Join(all, "\n"); !strings.Contains(text, "gateway_resources_ref_"+field) {
+			t.Errorf("%s: no index used:\n%s", field, text)
+		}
+	}
+}
+
+// go test -run x -bench Referrer ./internal/repository (with TEST_DATABASE_URL)
+func BenchmarkReferrerAmong10kRoutes(b *testing.B) {
+	pool, _ := testdb.Pool(b)
+	ctx := context.Background()
+	env := testdb.Env(b, pool, "b")
+	if _, err := pool.Exec(ctx, `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+		SELECT $1, 'routes', 'r' || i, jsonb_build_object('id', 'r' || i, 'uri', '/' || i, 'upstream_id', 'u' || (i % 500)), 1
+		FROM generate_series(1, 10000) i`, env); err != nil {
+		b.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `ANALYZE gateway_resources`); err != nil {
+		b.Fatal(err)
+	}
+	repo := NewGatewayConfigRepository(pool)
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, err := repo.Write(ctx, env, Write{Kind: "upstreams", ID: "none", Delete: true, Prepare: func(r Reader) (json.RawMessage, error) {
+			_, err := r.Referrer("routes", "upstream_id", "nobody")
+			return nil, err
+		}})
+		if err != nil {
+			b.Fatal(err)
+		}
+	}
+}

@@ -474,7 +474,8 @@ func TestRegistryServesEnvironmentsOnFuseoneGatewayFromTheStore(t *testing.T) {
 	if _, err := reg.Fallback().CreateWithID(ctx, "global_rules", "g", json.RawMessage(`{"plugins":{}}`)); err != nil {
 		t.Fatal(err)
 	}
-	if store.kinds["routes"]["a"] == nil || store.kinds["global_rules"]["g"] == nil {
+	// (a global rule, which is a platform flow there)
+	if store.kinds["routes"]["a"] == nil || store.kinds["platform_flows"]["global-g"] == nil {
 		t.Fatalf("store %v", store.kinds)
 	}
 	if len(apisix.objs) != 0 {
