@@ -90,6 +90,9 @@ func main() {
 	// configuration the control plane streams to fuseone-gw data planes.
 	gatewayConfigRepo := repository.NewGatewayConfigRepository(pool)
 	registry.SetRecorder(gatewayConfigRepo)
+	dataPlaneRepo := repository.NewDataPlaneRepository(pool)
+	// environments on fuseone-gw: the gateway's status from their data planes
+	registry.SetDataPlanes(dataPlaneRepo)
 	// Certificates are recorded with their keys, and secret managers with
 	// their credentials, sealed for the control plane.
 	var sealer *sealing.Sealer
@@ -241,7 +244,7 @@ func main() {
 		geoipUpdater.BaseURL = u
 	}
 	geoipHandler := handler.NewGeoipHandler(geoipRepo, geoipUpdater, sealer, auditLogger)
-	dataPlaneHandler := handler.NewDataPlaneHandler(repository.NewDataPlaneRepository(pool),
+	dataPlaneHandler := handler.NewDataPlaneHandler(dataPlaneRepo,
 		gatewayConfigRepo, envOf, auditLogger)
 
 	// Access logs: each environment's log engine (fuseone-gw's log store,
