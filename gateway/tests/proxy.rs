@@ -53,6 +53,14 @@ fn serve_connection(stream: TcpStream) {
                 if k == "content-length" {
                     content_length = v.trim().parse().unwrap_or(0);
                 }
+                // Forwarded is a list. Echo the equivalent comma-joined value.
+                if k == "forwarded" {
+                    if let Some(previous) = headers.get(&k).and_then(Value::as_str) {
+                        let joined = format!("{previous}, {}", v.trim());
+                        headers.insert(k, Value::String(joined));
+                        continue;
+                    }
+                }
                 headers.insert(k, Value::String(v.trim().to_string()));
             }
         }
@@ -5069,4 +5077,175 @@ fn the_client_a_trusted_proxy_names_scopes_platform_flows() {
         .unwrap();
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-flow-client"], "203.0.113.9");
+}
+
+/// As APISIX 3.21 with `trusted_addresses`: a trusted proxy's own forwarding
+/// headers reach the plugins and the upstream (redirect's http_to_https
+/// behind a TLS-terminating ingress no longer loops); from any other peer
+/// the gateway's replace them and its X-Forwarded-For is dropped; Forwarded
+/// is dropped unless a trusted proxy sent it.
+#[test]
+fn a_trusted_proxys_forwarding_headers_are_kept() {
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["routes"].as_array_mut().unwrap().push(json!({
+        "id": "secure-only", "uri": "/only-https", "upstream_id": "u1",
+        "plugins": {"redirect": {"http_to_https": true}}
+    }));
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |gw: &Gateway, path: &str| {
+        c.get(format!("{}{path}", gw.base))
+            .header("host", "api.internal:9080")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "api.example.com")
+            .header("x-forwarded-port", "443")
+            .header("forwarded", "for=203.0.113.9;proto=https")
+            .header("x-forwarded-for", "203.0.113.9")
+            .send()
+            .unwrap()
+    };
+    let headers =
+        |gw: &Gateway| -> Value { send(gw, "/get").json::<Value>().unwrap()["headers"].clone() };
+
+    let trusted = start_gateway_with(cfg.clone(), &["--trusted-addresses", "127.0.0.1"]);
+    assert_eq!(
+        send(&trusted, "/only-https").status(),
+        200,
+        "no redirect loop"
+    );
+    let h = headers(&trusted);
+    assert_eq!(h["x-forwarded-proto"], "https");
+    assert_eq!(h["x-forwarded-host"], "api.example.com");
+    assert_eq!(h["x-forwarded-port"], "443");
+    assert_eq!(h["forwarded"], "for=203.0.113.9;proto=https");
+    assert_eq!(h["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+
+    // With listener real-IP enabled, the TLS terminator is still the peer.
+    let listener = start_gateway_with(
+        cfg.clone(),
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    assert_eq!(
+        send(&listener, "/only-https").status(),
+        200,
+        "TLS already terminated at the ingress"
+    );
+    let h = headers(&listener);
+    assert_eq!(h["x-real-ip"], "203.0.113.9");
+    assert_eq!(h["x-forwarded-proto"], "https");
+    assert_eq!(h["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+
+    let untrusted = start_gateway_with(cfg.clone(), &["--trusted-addresses", "10.0.0.1"]);
+    assert_eq!(send(&untrusted, "/only-https").status(), 301);
+    let h = headers(&untrusted);
+    assert_eq!(h["x-forwarded-proto"], "http");
+    assert_eq!(h["x-forwarded-host"], "api.internal:9080");
+    assert_eq!(h["x-forwarded-port"], "9080");
+    assert!(h.get("forwarded").is_none(), "{h}");
+    assert_eq!(
+        h["x-forwarded-for"], "127.0.0.1",
+        "an untrusted chain is dropped"
+    );
+
+    // no trust boundary: the chain is kept, the rest replaced
+    let none = start_gateway(cfg);
+    let h = headers(&none);
+    assert_eq!(h["x-forwarded-proto"], "http");
+    assert!(h.get("forwarded").is_none(), "{h}");
+    assert_eq!(h["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+}
+
+#[test]
+fn the_waf_sees_the_forwarding_headers_the_client_sent() {
+    let mut config = waf_config(start_echo_upstream());
+    config["waf_profiles"][0]["mode"] = json!("detect");
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(
+        &rules,
+        r#"SecRule REQUEST_HEADERS:X-Forwarded-For "@streq 203.0.113.9" "id:2082,phase:1,pass,log,msg:'original XFF'""#,
+    )
+    .unwrap();
+    let gw = start_gateway_with(
+        config,
+        &[
+            "--waf-rules",
+            rules.to_str().unwrap(),
+            "--trusted-addresses",
+            "10.0.0.1",
+        ],
+    );
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-forwarded-for"], "127.0.0.1");
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{profile="strict",verdict="detected"} 1"#,
+    );
+}
+
+#[test]
+fn the_waf_sees_every_line_of_a_forwarding_header_the_gateway_replaces() {
+    let mut config = waf_config(start_echo_upstream());
+    config["waf_profiles"][0]["mode"] = json!("detect");
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(
+        &rules,
+        r#"SecRule REQUEST_HEADERS:X-Forwarded-For "@streq 198.51.100.4" "id:2083,phase:1,pass,log,msg:'second XFF line'""#,
+    )
+    .unwrap();
+    let gw = start_gateway_with(
+        config,
+        &[
+            "--waf-rules",
+            rules.to_str().unwrap(),
+            "--trusted-addresses",
+            "10.0.0.1",
+        ],
+    );
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-forwarded-for", "198.51.100.4")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    wait_for_metric(
+        &gw,
+        r#"fuseone_gw_waf_requests_total{profile="strict",verdict="detected"} 1"#,
+    );
+}
+
+#[test]
+fn forwarding_a_trusted_proxys_rfc7239_list_keeps_both_lines() {
+    let gw = start_gateway_with(
+        base_config(start_echo_upstream()),
+        &["--trusted-addresses", "127.0.0.1"],
+    );
+    let echo: Value = client()
+        .get(format!("{}/get", gw.base))
+        .header("forwarded", "for=203.0.113.9;proto=https")
+        .header("forwarded", "for=198.51.100.4")
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(
+        echo["headers"]["forwarded"],
+        "for=203.0.113.9;proto=https, for=198.51.100.4"
+    );
 }

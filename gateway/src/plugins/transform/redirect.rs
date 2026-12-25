@@ -20,11 +20,11 @@ const NAME: &str = "redirect";
 /// APISIX's `apisix.trusted_addresses`). Unset: nobody's.
 pub static TRUSTED_ADDRESSES: OnceLock<IpMatcher> = OnceLock::new();
 
-/// The request's scheme: X-Forwarded-Proto from a trusted peer, else the
-/// connection's.
+/// The request's scheme: X-Forwarded-Proto from a trusted peer (the
+/// connection's address, not a client real-ip set), else the connection's.
 fn scheme(req: &RequestInfo, ctx: &PluginCtx, trusted: Option<&IpMatcher>) -> String {
     let forwarded = trusted
-        .filter(|t| t.matches(ctx.client_ip(req)))
+        .filter(|t| t.matches(ctx.peer_ip.as_deref().unwrap_or(req.client_ip)))
         .and_then(|_| req.header("x-forwarded-proto"));
     match forwarded {
         Some(p) => p.to_ascii_lowercase(),
