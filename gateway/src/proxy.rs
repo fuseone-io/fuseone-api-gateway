@@ -16,6 +16,7 @@ use crate::pipeline::{self, BodyFilters};
 use crate::plugins::{observability, PluginCtx, Reply, RequestBody, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
+use crate::tls::{normalize_sni, CertStore, ClientTls};
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::warn;
@@ -378,6 +379,41 @@ fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
         }
     }
     h
+}
+
+/// APISIX's client certificate checks of an HTTPS request: 400 when the
+/// connection's certificate entry checks clients and this one has no valid
+/// certificate (unless `skip_mtls_uri_regex` lets its path through); 421
+/// when the host's entry checks clients but the handshake was for another
+/// server name (its certificate was not asked for that entry).
+fn mtls_refusal(
+    tls: Option<&ClientTls>,
+    certs: &CertStore,
+    host: &str,
+    path: &str,
+    raw_path: &str,
+) -> Option<u16> {
+    if let Some(t) = tls {
+        if let Some(client) = t.client() {
+            if !t.verified() && !client.skips(path, raw_path) {
+                match t.verify() {
+                    "NONE" => log::error!("client certificate was not present"),
+                    v => log::error!("client certificate verification is not passed: {v}"),
+                }
+                return Some(400);
+            }
+        }
+    }
+    let host = normalize_sni(host);
+    let checks = certs.lookup(&host).is_some_and(|c| c.client.is_some());
+    if checks && tls.and_then(ClientTls::sni) != Some(host.as_str()) {
+        log::error!(
+            "request SNI {} does not match host {host} for an mTLS-enabled SSL configuration",
+            tls.and_then(ClientTls::sni).unwrap_or_default()
+        );
+        return Some(421);
+    }
+    None
 }
 
 /// X-Forwarded-Proto, -Host and -Port, as APISIX 3.21 sets them before any
@@ -765,6 +801,20 @@ impl ProxyHttp for Gateway {
         };
         ctx.path = normalized.uri;
         ctx.forward_path = normalized.forward;
+        if ctx.https {
+            ctx.plugin.tls = session
+                .digest()
+                .and_then(|d| d.ssl_digest.as_ref())
+                .and_then(|d| d.extension.get::<ClientTls>())
+                .cloned();
+            let raw = session.req_header().uri.path();
+            if let Some(status) =
+                mtls_refusal(ctx.plugin.tls.as_ref(), &ctx.cfg.tls, &host, &ctx.path, raw)
+            {
+                send_reply(session, Reply::status_page(status), ctx).await?;
+                return Ok(true);
+            }
+        }
         let req = session.req_header();
         let method = req.method.as_str();
         let path = ctx.path.as_str();

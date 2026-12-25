@@ -38,6 +38,8 @@ pub struct Metrics {
     pub callout_seconds: HistogramVec,
     pub scripts: IntCounterVec,
     pub script_seconds: HistogramVec,
+    pub client_certs: IntCounterVec,
+    pub revocation_fetches: IntCounterVec,
     pub geoip: IntCounterVec,
     pub geoip_reloads: IntCounterVec,
     pub client_ip_allowlist: IntCounterVec,
@@ -199,6 +201,21 @@ pub fn metrics() -> &'static Metrics {
             "hmac-signature checks, by route and outcome: ok, missing, \
              malformed, invalid, stale or too_large",
             &["route", "outcome"]
+        )
+        .unwrap(),
+        client_certs: register_int_counter_vec!(
+            "fuseone_gw_client_cert_total",
+            "client-cert checks, by route and outcome: ok, missing, invalid, \
+             untrusted_source, untrusted, expired, blocked, mismatch, revoked, \
+             revocation_unavailable, unbound or too_large",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        revocation_fetches: register_int_counter_vec!(
+            "fuseone_gw_revocation_fetch_total",
+            "CRL and OCSP answers client-cert used, by mode and source: \
+             fetched, cached or failed",
+            &["mode", "source"]
         )
         .unwrap(),
         scripts: register_int_counter_vec!(

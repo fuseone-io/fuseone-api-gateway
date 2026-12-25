@@ -940,6 +940,7 @@ dependencies = [
  "jsonwebtoken",
  "libc",
  "log",
+ "lru",
  "maxminddb",
  "mimalloc",
  "object_store",

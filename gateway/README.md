@@ -171,6 +171,35 @@ authenticates anyone.
   ML-DSA certificates yet. Key exchange is what protects today's traffic against
   "harvest now, decrypt later".
 
+### Client certificates (mTLS)
+
+An `ssls` entry with APISIX's `client` asks clients for a certificate and checks it:
+
+```json
+{"id": "partners", "snis": ["api.partner.example"], "cert": "...", "key": "...",
+ "client": {"ca": "-----BEGIN CERTIFICATE-----...", "depth": 1,
+            "skip_mtls_uri_regex": ["^/health$"]}}
+```
+
+- `ca`: the authorities client certificates must chain to (PEM, several allowed).
+  `depth` (1): the most intermediates between the client certificate and them.
+- Without `skip_mtls_uri_regex`, the handshake fails without a valid certificate. With
+  it, the handshake asks for one without requiring it; then a request to a path the
+  patterns do not match, without a valid certificate, is answered 400. On the stream
+  proxy the check is always in the handshake, as in APISIX.
+- A request whose `Host` names an entry with `client` must come on a connection made for
+  that server name: otherwise 421, so a connection to another name (without the check,
+  or with another CA) cannot reach it. A session resumed from another server name does
+  not carry its check over.
+- nginx's variables, for the plugins and `log_format`: `$ssl_server_name`,
+  `$ssl_client_verify` (`SUCCESS`, `FAILED:<reason>`, `NONE`), `$ssl_client_s_dn` and
+  `$ssl_client_i_dn` (RFC 2253), `$ssl_client_serial`, `$ssl_client_fingerprint` (SHA-1),
+  `$ssl_client_raw_cert`, `$ssl_client_cert`, `$ssl_client_escaped_cert`,
+  `$ssl_client_v_start`, `$ssl_client_v_end` and `$ssl_client_v_remain`.
+
+Per-route checks (revocation, subjects, tokens bound to the certificate, a certificate
+sent by a proxy in front) are the [client-cert](#client-cert) plugin's.
+
 ## Execution model
 
 Same order as APISIX 3.21:
@@ -751,6 +780,7 @@ not set it.
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
+| client-cert | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's certificate policies: the client's certificate from the handshake, a proxy's header or the body, chained to `ca`, valid, allowed and blocked CNs, the CN matched with a variable or a body field, revocation by CRL or OCSP (cached), tokens bound to it (RFC 8705 `cnf.x5t#S256`); see below |
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
 | hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
@@ -974,6 +1004,60 @@ Priority 2540, with the auth plugins. Refusals log a JSON line at warn on
 `fuseone_gw::hmac_signature`; `fuseone_gw_hmac_signature_total{route,outcome}` counts
 `ok`, `missing`, `malformed`, `invalid`, `stale` and `too_large`.
 
+### client-cert
+
+Checks the client's certificate per route, ported from FuseOne's Gravitee policies
+(certificate authority, revocation, thumbprint) and joined into one plugin:
+
+```json
+"client-cert": {
+  "ca": "-----BEGIN CERTIFICATE-----...",
+  "allowed_cn": ["acme", "globex"],
+  "revocation": {"mode": "ocsp", "allowed_hosts": ["pki.example.com"]},
+  "token_binding": {}
+}
+```
+
+| Setting | |
+|---|---|
+| `source` | `tls` (the default): the handshake's certificate, which the `ssls` entry's `client` asked for. `header`: one a proxy in front sends (Cloudflare, a load balancer ending TLS). `body`: a string field of the JSON body |
+| `header` | `ssl-client-cert`, as ingress-nginx sends it (`auth-tls-pass-certificate-to-upstream`): URL-encoded PEM (nginx's `$ssl_client_escaped_cert`), PEM, base64 DER (Cloudflare's `cf-client-cert-der-base64`), or Envoy's `x-forwarded-client-cert` (the `Chain`, else `Cert`, of its last element); a PEM chain brings its intermediates |
+| `trusted_addresses` | with `header`: the peers (CIDRs) whose header is believed (the ingress pods, Cloudflare's ranges); others are refused. The direct peer, never an address real-ip took from a header. Set it: anyone reaching the gateway past the proxy could send the header |
+| `body_field` | with `body`: `certificate` |
+| `ca` | the authorities to chain to (PEM bundle). Required with `header` and `body`; with `tls`, left out, the handshake's check (and its CAs) is relied on |
+| `required` | true: no certificate is refused; false: requests without one go on, those with one are checked |
+| `check_validity` | true: expired and not yet valid certificates are refused |
+| `allowed_cn`, `blocked_cn` | CNs let through and refused |
+| `cn_first_label` | false: compare only the CN's first label (`acme` of `acme.devices.example`) |
+| `cn_match` | `{"var": "consumer_name"}` (any variable) or `{"body_field": "username"}`: the CN must equal it |
+| `revocation` | `mode` `crl` (default) or `ocsp`; `endpoints` tried first, then (`use_certificate_endpoints`, true) the certificate's CRL distribution points or OCSP responders; `allowed_hosts` (exact or parent domains) bounds what may be called; `connect_timeout_ms` 2000, `timeout_ms` 5000, `max_bytes` 16 MiB, `tls_verify` true; `cache_ttl` 3600 s (0: no cache); `on_unavailable` `fail` (default) or `pass` |
+| `token_binding` | `{"header": "authorization"}`: the access token (`Bearer` JWT) must carry the certificate's `cnf.x5t#S256` (RFC 8705), or a top-level `x5t#S256` |
+| `rejected_code`, `rejected_msg` | 401, `Client certificate refused` |
+| `max_body_size` | 65536: bytes of the body read for `body` and `cn_match.body_field`; a larger body answers 413 |
+
+- The CRL must be the issuer's, signed by it and before its `nextUpdate`; an OCSP answer
+  must be signed by the CA (or a responder it certified), name the certificate and be
+  current. Endpoints written in a certificate are only called once the certificate
+  chained to `ca`. Either is kept until the earlier of `cache_ttl` and its `nextUpdate`, in
+  a cache of the process (64 MiB; CRLs over 8 MiB are fetched each time), and concurrent
+  misses share one fetch. An OCSP answer without `nextUpdate` is not kept.
+- The token itself is not verified here: the route's auth plugin (jwt-auth, oidc-jwt,
+  openid-connect) does, so put one on the route with `token_binding`.
+- Accepted certificates leave `$ctx_client_cert_cn`, `$ctx_client_cert_dn`,
+  `$ctx_client_cert_serial` and `$ctx_client_cert_x5t_s256` for the plugins after it.
+- Priority 2620, before the auth plugins. Refusals log one JSON line at warn on
+  `fuseone_gw::client_cert` (route, outcome, CN, client address);
+  `fuseone_gw_client_cert_total{route,outcome}` counts `ok`, `missing`, `invalid`,
+  `untrusted_source`, `untrusted`, `expired`, `blocked`, `mismatch`, `revoked`,
+  `revocation_unavailable` and `unbound`, and
+  `fuseone_gw_revocation_fetch_total{mode,source}` the CRL and OCSP answers `fetched`,
+  `cached` or `failed`.
+
+Changes from the Gravitee policies: the whole chain is checked (they checked the
+signature of the bundle's first certificate only); the CRL signature is always checked;
+the token's thumbprint is read as base64url; blocked CNs are refused whether or not the
+body names a user.
+
 ### script
 
 JavaScript for the logic a setting cannot express, run by QuickJS (QuickJS-ng through
@@ -1042,9 +1126,9 @@ body (most of it QuickJS's JSON parse and stringify).
 - Upstream TLS certificates are verified unless the upstream sets `tls.verify: false`.
   APISIX does not verify by default, so HTTPS upstreams with self-signed or internal-CA
   certificates need `tls.verify: false` (or a trusted CA) here.
-- TLS: client certificate verification (`ssls[].client`, mTLS) is not supported yet;
-  certificates that require it are not served rather than served without it.
-  `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
+- TLS: `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
+  `skip_mtls_uri_regex` patterns are Rust regexes, matched against the decoded path and
+  the path as sent; APISIX checks the second form only for encoded slashes.
 - Plugin answers in JSON (`{"message": ...}`, `{"error_msg": ...}`) are labeled
   `application/json`; APISIX labels them `text/plain`. nginx also appends
   `; charset=utf-8` to text types, including the upstream's; fuseone-gw passes the
