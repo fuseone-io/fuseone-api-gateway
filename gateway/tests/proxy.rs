@@ -3579,14 +3579,18 @@ fn stream_tls_as(
     Ok((name, s))
 }
 
-fn tls_line(s: &mut openssl::ssl::SslStream<TcpStream>, msg: &str) -> String {
-    s.write_all(format!("{msg}\n").as_bytes()).unwrap();
+fn try_tls_line(s: &mut openssl::ssl::SslStream<TcpStream>, msg: &str) -> std::io::Result<String> {
+    s.write_all(format!("{msg}\n").as_bytes())?;
     let mut out = Vec::new();
     let mut byte = [0u8; 1];
     while s.read_exact(&mut byte).is_ok() && byte[0] != b'\n' {
         out.push(byte[0]);
     }
-    String::from_utf8(out).unwrap()
+    Ok(String::from_utf8(out).unwrap())
+}
+
+fn tls_line(s: &mut openssl::ssl::SslStream<TcpStream>, msg: &str) -> String {
+    try_tls_line(s, msg).unwrap()
 }
 
 #[test]
@@ -3686,9 +3690,9 @@ fn stream_tls_ports_check_client_certificates_in_the_handshake() {
     assert_eq!(tls_line(&mut s, "hi"), "db:hi");
     let other = testcert::client("mallory", &testcert::ca("Other CA"), 30, 2);
     for client in [None, Some(&other)] {
-        // TLS 1.3: the client hears of the refusal once it reads
-        let answer =
-            stream_tls_as(port, "db.test", client).map(|(_, mut s)| tls_line(&mut s, "hi"));
+        // The refusal may reach a TLS 1.3 client on its first write or read.
+        let answer = stream_tls_as(port, "db.test", client)
+            .and_then(|(_, mut s)| try_tls_line(&mut s, "hi").map_err(|e| e.to_string()));
         assert!(
             answer.as_deref().unwrap_or_default().is_empty(),
             "{answer:?}"
