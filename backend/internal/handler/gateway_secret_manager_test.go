@@ -312,3 +312,81 @@ func TestCreatingASecretManagerNeverReplacesOne(t *testing.T) {
 		t.Fatalf("audit %s", got)
 	}
 }
+
+// With workload identity a manager carries no credentials: the data plane
+// takes its identity from where it runs.
+func TestWorkloadIdentityManagersCarryNoCredentials(t *testing.T) {
+	r, admin, _ := secretManagerRouter(t)
+	for path, body := range map[string]string{
+		"/secret-managers/vault/a": `{"config":{"auth_method":"workload_identity","uri":"https://v","prefix":"kv"}}`,
+		"/secret-managers/vault/b": `{"config":{"auth_method":"workload_identity","uri":"https://v","prefix":"kv","role":"gw","token":"t"}}`,
+		"/secret-managers/aws/c":   `{"config":{"auth_method":"workload_identity","region":"us-east-1","access_key_id":"AK","secret_access_key":"s"}}`,
+		"/secret-managers/aws/d":   `{"config":{"auth_method":"workload_identity"}}`,
+		"/secret-managers/gcp/e":   `{"config":{"auth_method":"workload_identity","auth_file":"/etc/sa.json"}}`,
+		"/secret-managers/gcp/f":   `{"config":{"auth_method":"workload_identity","auth_config":{"client_email":"a","private_key":"k","project_id":"p"}}}`,
+		"/secret-managers/aws/g":   `{"config":{"auth_method":"magic","region":"us-east-1"}}`,
+	} {
+		if w := call(r, "PUT", path, body); w.Code != http.StatusBadRequest {
+			t.Errorf("%s %s: %d %s", path, body, w.Code, w.Body)
+		}
+	}
+	if len(admin.objs) != 0 {
+		t.Fatalf("stored %v", admin.objs)
+	}
+	for path, body := range map[string]string{
+		"/secret-managers/vault/k8s": `{"config":{"auth_method":"workload_identity","uri":"https://v","prefix":"kv","role":"gw","auth_mount":"kubernetes"}}`,
+		"/secret-managers/aws/irsa":  `{"config":{"auth_method":"workload_identity","region":"us-east-1","role_arn":"arn:aws:iam::1:role/r"}}`,
+		"/secret-managers/gcp/gke":   `{"config":{"auth_method":"workload_identity","project_id":"p"}}`,
+		"/secret-managers/gcp/any":   `{"config":{"auth_method":"workload_identity"}}`,
+	} {
+		if w := call(r, "PUT", path, body); w.Code != http.StatusOK {
+			t.Errorf("%s %s: %d %s", path, body, w.Code, w.Body)
+		}
+	}
+	if got := admin.objs["vault/k8s"]; got["auth_method"] != "workload_identity" || got["role"] != "gw" {
+		t.Fatalf("stored %v", got)
+	}
+
+	// moving to workload identity drops the stored credentials
+	if w := call(r, "PUT", "/secret-managers/aws/prod",
+		`{"config":{"region":"us-east-1","access_key_id":"AKIA1","secret_access_key":"s3cret","session_token":"tok"}}`); w.Code != http.StatusOK {
+		t.Fatalf("static: %d %s", w.Code, w.Body)
+	}
+	if w := call(r, "PUT", "/secret-managers/aws/prod",
+		`{"config":{"auth_method":"workload_identity","region":"us-east-1","access_key_id":""}}`); w.Code != http.StatusOK {
+		t.Fatalf("to workload identity: %d %s", w.Code, w.Body)
+	}
+	got := admin.objs["aws/prod"]
+	for _, k := range []string{"access_key_id", "secret_access_key", "session_token"} {
+		if _, has := got[k]; has {
+			t.Fatalf("%s kept: %v", k, got)
+		}
+	}
+	// and back: credentials are needed again, none are kept
+	if w := call(r, "PUT", "/secret-managers/aws/prod", `{"config":{"region":"us-east-1","access_key_id":"AKIA1"}}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("static without a secret: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestManagerRejectsAmbiguousAuthMethodBeforeReplacingCredentials(t *testing.T) {
+	for _, method := range []string{`" workload_identity "`, `true`, `["workload_identity"]`} {
+		t.Run(method, func(t *testing.T) {
+			r, admin, _ := secretManagerRouter(t)
+			const path = "/secret-managers/aws/prod"
+			if w := call(r, "PUT", path, `{"config":{"region":"us-east-1","access_key_id":"AK","secret_access_key":"test"}}`); w.Code != http.StatusOK {
+				t.Fatal(w.Code)
+			}
+			body := `{"config":{"auth_method":` + method + `,"region":"us-east-1"`
+			if method != `" workload_identity "` {
+				body += `,"access_key_id":"AK"`
+			}
+			if w := call(r, "PUT", path, body+"}}"); w.Code != http.StatusBadRequest {
+				t.Errorf("invalid auth_method accepted: %d", w.Code)
+			}
+			got := admin.objs["aws/prod"]
+			if got["secret_access_key"] != "test" || got["auth_method"] != nil {
+				t.Error("invalid edit replaced the stored manager")
+			}
+		})
+	}
+}

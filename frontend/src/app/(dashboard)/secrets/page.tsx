@@ -72,13 +72,14 @@ import { api, isConflict } from "@/lib/api-client"
 import type { Secret, GatewaySecretManager } from "@/types/api"
 import { useSecretManagerStore } from "@/stores/secret-manager-store"
 import {
-  MANAGER_FIELDS,
+  managerFields,
   MANAGER_TYPE_LABELS,
   emptyManagerForm,
   isManagerType,
   formFromManager,
   managerRequest,
   referenceExample,
+  WORKLOAD_IDENTITY,
   type ManagerForm,
 } from "@/lib/secret-managers"
 
@@ -553,6 +554,11 @@ function SecretManagersTab() {
                   <Badge variant="outline" className="text-[10px] uppercase">
                     {isManagerType(manager.type) ? MANAGER_TYPE_LABELS[manager.type].label : manager.type}
                   </Badge>
+                  {manager.config.auth_method === WORKLOAD_IDENTITY && (
+                    <Badge variant="secondary" className="text-[10px]">
+                      {t("authWorkload")}
+                    </Badge>
+                  )}
                   {manager.desc && (
                     <span className="truncate text-xs text-muted-foreground">{manager.desc}</span>
                   )}
@@ -720,7 +726,26 @@ function ManagerFormDialog({
             <Input value={form.desc} onChange={(e) => setForm({ ...form, desc: e.target.value })} />
           </div>
 
-          {MANAGER_FIELDS[form.type].map((field) => (
+          <div className="space-y-2">
+            <Label>{t("field.auth")}</Label>
+            <Select
+              value={form.auth}
+              onValueChange={(v) => (v === "static" || v === "workload") && setForm({ ...form, auth: v, clear: [] })}
+            >
+              <SelectTrigger>
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="static">{t("authStatic")}</SelectItem>
+                <SelectItem value="workload">{t("authWorkload")}</SelectItem>
+              </SelectContent>
+            </Select>
+            {form.auth === "workload" && (
+              <p className="text-xs text-muted-foreground">{t(`workloadHint.${form.type}`)}</p>
+            )}
+          </div>
+
+          {managerFields(form.type, form.auth).map((field) => (
             <div key={field.key} className="space-y-2">
               <Label>
                 {t(`field.${field.key}`)}
@@ -755,7 +780,7 @@ function ManagerFormDialog({
             </div>
           ))}
 
-          {form.type === "gcp" && (
+          {form.type === "gcp" && form.auth === "static" && (
             <div className="space-y-2">
               <Label>{t("field.gcpSource")}</Label>
               <Select
@@ -773,7 +798,7 @@ function ManagerFormDialog({
             </div>
           )}
 
-          {form.type === "gcp" && form.gcpSource === "account" && (
+          {form.type === "gcp" && form.auth === "static" && form.gcpSource === "account" && (
             <div className="space-y-2">
               <Label>{t("field.serviceAccount")}</Label>
               <Textarea
@@ -788,7 +813,7 @@ function ManagerFormDialog({
             </div>
           )}
 
-          {form.type === "gcp" && form.gcpSource === "file" && (
+          {form.type === "gcp" && form.auth === "static" && form.gcpSource === "file" && (
             <div className="space-y-2">
               <Label>{t("field.authFile")}</Label>
               <Input

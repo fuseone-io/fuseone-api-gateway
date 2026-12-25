@@ -724,7 +724,8 @@ mod tests {
                 {"id": "aws/1", "region": "r", "access_key_id": "AK",
                  "secret_access_key": "SK.PLAIN", "session_token": "ST.PLAIN"},
                 {"id": "gcp/1", "auth_config": {"client_email": "e", "private_key": "PK.PLAIN", "project_id": "p"}},
-                {"id": "vault/env", "uri": "https://v", "prefix": "kv", "token": "$env://VAULT_TOKEN"}
+                {"id": "vault/env", "uri": "https://v", "prefix": "kv", "token": "$env://VAULT_TOKEN"},
+                {"id": "aws/wi", "region": "r", "auth_method": "workload_identity"}
             ]
         })
         .to_string();
@@ -744,6 +745,8 @@ mod tests {
         assert_eq!(managers[2]["auth_config"]["client_email"], "e");
         // a reference is no secret: it stays, and works from the cache
         assert_eq!(managers[3]["token"], "$env://VAULT_TOKEN");
+        // nor is a workload identity: that manager works from the cache too
+        assert_eq!(managers[4]["auth_method"], "workload_identity");
         assert_eq!(
             cached.unavailable_managers,
             BTreeSet::from(["vault/1".into(), "aws/1".into(), "gcp/1".into()])

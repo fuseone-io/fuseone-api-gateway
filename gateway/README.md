@@ -209,6 +209,24 @@ the file cannot be replaced, the data plane logs a warning and uses the
 sanitized configuration in memory. Check the cache directory permissions
 and replace the legacy file after restoring write access.
 
+### Workload identity
+
+With `"auth_method": "workload_identity"` (a fuseone-gw extension) a manager
+carries no credentials at all: each data plane uses the identity of the
+workload it runs as, and holds what it obtains in memory only, asking again
+before it expires. Nothing is sealed, streamed or cached, so such a manager
+also works from the cache while the control plane is away.
+
+| Manager | Settings | Identity |
+|---|---|---|
+| `vault` | `uri`, `prefix`, `role`, `auth_mount` (`kubernetes`), `namespace` | Vault's Kubernetes auth method, with the pod's service account token (`/var/run/secrets/kubernetes.io/serviceaccount/token`, or `FUSEONE_GW_K8S_TOKEN_FILE` for a projected token with Vault's audience). A token Vault refuses is dropped and the next fetch logs in again. |
+| `aws` | `region`, `role_arn`, `endpoint_url` | In order: IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, exchanged with STS), the ECS or EKS Pod Identity container credentials (`AWS_CONTAINER_CREDENTIALS_*`), the EC2 instance role (IMDSv2; `AWS_EC2_METADATA_DISABLED=true` turns it off). With `role_arn`, that role is then assumed. `AWS_ENDPOINT_URL_STS` and `AWS_EC2_METADATA_SERVICE_ENDPOINT` are honoured. |
+| `gcp` | `project_id`, `service_account` (`default`), `ssl_verify` | The metadata server (`GCE_METADATA_HOST`): GKE workload identity or the VM's service account. Without `project_id`, the workload's project. |
+
+The data planes, not the control plane, need the identity: on Kubernetes,
+give the data plane's service account the role (IRSA annotation, GKE
+workload identity binding, Vault Kubernetes role).
+
 References are resolved when a configuration is composed, so plugins only see
 values. Values are kept 300 seconds, a missing one 60 (APISIX's defaults). A
 value whose refresh fails is kept until the manager answers again. A reference

@@ -41,6 +41,39 @@ export const MANAGER_FIELDS: Record<ManagerType, ManagerField[]> = {
   gcp: [],
 }
 
+/**
+ * How a manager authenticates: with credentials configured here, or with
+ * the identity of the workload each data plane runs as (AWS IRSA, ECS or
+ * instance role; GCP workload identity; Vault Kubernetes auth).
+ */
+export type ManagerAuth = "static" | "workload"
+
+export const WORKLOAD_IDENTITY = "workload_identity"
+
+/** The settings of a manager with workload identity: none is a credential. */
+export const WORKLOAD_FIELDS: Record<ManagerType, ManagerField[]> = {
+  vault: [
+    { key: "uri", required: true, placeholder: "https://vault.example.com" },
+    { key: "prefix", required: true, placeholder: "kv/apisix" },
+    { key: "role", required: true, placeholder: "fuseone-gw" },
+    { key: "auth_mount", placeholder: "kubernetes" },
+    { key: "namespace", placeholder: "admin" },
+  ],
+  aws: [
+    { key: "region", required: true, placeholder: "us-east-1" },
+    { key: "role_arn", placeholder: "arn:aws:iam::123456789012:role/secrets-reader" },
+    { key: "endpoint_url", placeholder: "https://secretsmanager.us-east-1.amazonaws.com" },
+  ],
+  gcp: [
+    { key: "project_id", placeholder: "my-project" },
+    { key: "service_account", placeholder: "default" },
+  ],
+}
+
+export function managerFields(type: ManagerType, auth: ManagerAuth): ManagerField[] {
+  return (auth === "workload" ? WORKLOAD_FIELDS : MANAGER_FIELDS)[type]
+}
+
 /** A GCP manager carries its service account, or the gateway reads it from a file. */
 export type GcpSource = "account" | "file"
 
@@ -48,7 +81,8 @@ export interface ManagerForm {
   type: ManagerType
   name: string
   desc: string
-  /** Vault and AWS settings, by key. */
+  auth: ManagerAuth
+  /** The settings of the fields shown, by key. */
   fields: Record<string, string>
   /** GCP: where the gateway gets the service account from. */
   gcpSource: GcpSource
@@ -69,6 +103,7 @@ export function emptyManagerForm(): ManagerForm {
     type: "vault",
     name: "",
     desc: "",
+    auth: "static",
     fields: {},
     gcpSource: "account",
     serviceAccount: "",
@@ -81,9 +116,10 @@ export function emptyManagerForm(): ManagerForm {
 export function formFromManager(m: GatewaySecretManager): ManagerForm {
   const fields: Record<string, string> = {}
   const extra: Record<string, unknown> = {}
-  const shown = new Set(MANAGER_FIELDS[m.type].map((f) => f.key))
+  // either method's fields: switching drops what the other one used
+  const shown = new Set([...MANAGER_FIELDS[m.type], ...WORKLOAD_FIELDS[m.type]].map((f) => f.key))
   for (const [k, v] of Object.entries(m.config)) {
-    if (k === "id" || k === "auth_config") continue
+    if (k === "id" || k === "auth_config" || k === "auth_method") continue
     if (k === "auth_file" && m.type === "gcp") continue
     if (shown.has(k) && typeof v === "string") fields[k] = v
     else extra[k] = v
@@ -93,6 +129,7 @@ export function formFromManager(m: GatewaySecretManager): ManagerForm {
     type: m.type,
     name: m.name,
     desc: m.desc ?? "",
+    auth: m.config.auth_method === WORKLOAD_IDENTITY ? "workload" : "static",
     fields,
     // the gateway uses auth_config when a manager has both
     gcpSource: !m.config.auth_config && typeof authFile === "string" ? "file" : "account",
@@ -120,6 +157,19 @@ export function managerRequest(
   const name = form.name.trim()
   if (!/^[A-Za-z0-9_.-]{1,64}$/.test(name)) return { ok: false, field: "name" }
   const config: Record<string, unknown> = { ...form.extra }
+  if (form.auth === "workload") {
+    config.auth_method = WORKLOAD_IDENTITY
+    for (const f of WORKLOAD_FIELDS[form.type]) {
+      const v = (form.fields[f.key] ?? "").trim()
+      if (!v) {
+        if (f.required) return { ok: false, field: f.key }
+        continue
+      }
+      if (f.key === "uri" && !/^https?:\/\/[^/\s]+/.test(v)) return { ok: false, field: f.key }
+      config[f.key] = v
+    }
+    return { ok: true, type: form.type, name, body: { desc: form.desc.trim(), config } }
+  }
   if (form.type === "gcp") {
     const text = form.serviceAccount.trim()
     delete config.auth_file

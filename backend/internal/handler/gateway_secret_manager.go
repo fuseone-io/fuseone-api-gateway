@@ -121,25 +121,48 @@ func str(m map[string]any, k string) string {
 	return strings.TrimSpace(s)
 }
 
+// workloadIdentity is the auth_method of a manager whose data planes take
+// their identity from where they run (AWS IRSA, ECS or instance role, GCP
+// metadata server, Vault Kubernetes auth) instead of configured credentials.
+const workloadIdentity = "workload_identity"
+
+func usesWorkloadIdentity(conf map[string]any) bool {
+	return conf["auth_method"] == workloadIdentity
+}
+
+func need(m map[string]any, keys ...string) error {
+	for _, k := range keys {
+		if str(m, k) == "" {
+			return fmt.Errorf("%s is required", k)
+		}
+	}
+	return nil
+}
+
+func validVaultURI(conf map[string]any) error {
+	u, err := url.Parse(str(conf, "uri"))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("uri must be an http(s) URL")
+	}
+	return nil
+}
+
 // validateManager checks the settings of a manager of type typ.
 func validateManager(typ string, conf map[string]any) error {
-	need := func(m map[string]any, keys ...string) error {
-		for _, k := range keys {
-			if str(m, k) == "" {
-				return fmt.Errorf("%s is required", k)
-			}
-		}
-		return nil
+	// The gateway and the console match this wire value exactly.
+	switch conf["auth_method"] {
+	case nil, "":
+	case workloadIdentity:
+		return validateWorkloadManager(typ, conf)
+	default:
+		return fmt.Errorf("auth_method must be %s, or left out to use credentials", workloadIdentity)
 	}
 	switch typ {
 	case "vault":
 		if err := need(conf, "uri", "prefix", "token"); err != nil {
 			return err
 		}
-		u, err := url.Parse(str(conf, "uri"))
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			return fmt.Errorf("uri must be an http(s) URL")
-		}
+		return validVaultURI(conf)
 	case "aws":
 		return need(conf, "region", "access_key_id", "secret_access_key")
 	case "gcp":
@@ -157,6 +180,36 @@ func validateManager(typ string, conf map[string]any) error {
 			return fmt.Errorf("auth_config (the service account) or auth_file is required")
 		}
 		return need(auth, "client_email", "private_key", "project_id")
+	}
+	return nil
+}
+
+// validateWorkloadManager checks a manager with workload identity: it has
+// what the data plane needs to sign in, and no credentials.
+func validateWorkloadManager(typ string, conf map[string]any) error {
+	for _, path := range managerSecrets[typ] {
+		if _, has := lookup(conf, path); has {
+			return fmt.Errorf("a manager with workload identity takes no credentials: remove %s", strings.Join(path, "."))
+		}
+	}
+	switch typ {
+	case "vault":
+		// the role of Vault's Kubernetes auth method
+		if err := need(conf, "uri", "prefix", "role"); err != nil {
+			return err
+		}
+		return validVaultURI(conf)
+	case "aws":
+		if str(conf, "access_key_id") != "" {
+			return fmt.Errorf("a manager with workload identity takes no credentials: remove access_key_id")
+		}
+		return need(conf, "region")
+	case "gcp":
+		for _, k := range []string{"auth_config", "auth_file"} {
+			if _, has := conf[k]; has {
+				return fmt.Errorf("a manager with workload identity takes no service account key: remove %s", k)
+			}
+		}
 	}
 	return nil
 }
@@ -262,6 +315,13 @@ func (h *GatewaySecretManagerHandler) save(c *gin.Context, create bool) {
 			delete(conf, "auth_file")
 		}
 	}
+	if m, has := conf["auth_method"]; has && (m == nil || m == "") {
+		delete(conf, "auth_method")
+	}
+	workload := usesWorkloadIdentity(conf)
+	if workload && typ == "aws" && str(conf, "access_key_id") == "" {
+		delete(conf, "access_key_id")
+	}
 	if create {
 		all, err := stored(c, client)
 		if err != nil {
@@ -274,7 +334,8 @@ func (h *GatewaySecretManagerHandler) save(c *gin.Context, create bool) {
 		}
 	}
 	// keep the stored credentials the request left out
-	if missing := !create && func() bool {
+	// (with workload identity there are none to keep: they are dropped)
+	if missing := !create && !workload && func() bool {
 		for _, path := range managerSecrets[typ] {
 			if _, has := lookup(conf, path); !has && kept(path) {
 				return true
