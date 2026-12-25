@@ -183,11 +183,10 @@ const CONSUMER_HEADERS: [&str; 3] = [
 
 /// The request without a WebSocket (or other) upgrade, as APISIX sends it
 /// on a route without `enable_websocket`: no `Upgrade`, and no `Connection`
-/// naming it.
+/// naming it. Applied after the plugins' header changes, so one setting
+/// them (proxy-rewrite) does not open the tunnel either.
 fn without_upgrade(up: &mut RequestHeader) {
-    if up.remove_header(&http::header::UPGRADE).is_none() {
-        return;
-    }
+    up.remove_header(&http::header::UPGRADE);
     let names_upgrade = up
         .headers
         .get_all(http::header::CONNECTION)
@@ -1198,9 +1197,6 @@ impl ProxyHttp for Gateway {
         let route = &ctx.cfg.routes[ctx.route.expect("routed")];
         let balancer = ctx.balancer.as_ref().expect("set in upstream_peer");
         let p = &ctx.plugin;
-        if !route.websocket {
-            without_upgrade(up);
-        }
 
         if let Some(m) = &p.upstream_method {
             if let Ok(method) = m.parse() {
@@ -1287,6 +1283,9 @@ impl ProxyHttp for Gateway {
         }
         for (k, v) in &p.add_headers {
             up.append_header(k.clone(), v.as_str())?;
+        }
+        if !route.websocket {
+            without_upgrade(up);
         }
         if let Some(body) = &p.upstream_body {
             up.remove_header("transfer-encoding");

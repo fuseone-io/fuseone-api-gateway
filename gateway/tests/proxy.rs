@@ -5341,7 +5341,10 @@ fn websocket_config(upstream: u16) -> Value {
             {"id": "ws", "uri": "/ws", "enable_websocket": true, "upstream": up},
             {"id": "plain", "uri": "/plain", "upstream": up},
             {"id": "by-service", "uri": "/svc", "service_id": "s1"},
-            {"id": "off", "uri": "/off", "service_id": "s1", "enable_websocket": false}
+            {"id": "off", "uri": "/off", "service_id": "s1", "enable_websocket": false},
+            {"id": "rewritten", "uri": "/rewritten", "upstream": up, "plugins": {
+                "proxy-rewrite": {"headers": {"set": {"Upgrade": "websocket", "Connection": "Upgrade"}}}
+            }}
         ],
         "services": [{"id": "s1", "enable_websocket": true, "upstream": up}]
     })
@@ -5380,7 +5383,8 @@ fn websocket_routes_tunnel_both_ways_after_the_upgrade() {
 fn without_enable_websocket_the_upgrade_does_not_reach_the_upstream() {
     let (port, heads) = start_websocket_upstream();
     let gw = start_gateway(websocket_config(port));
-    for path in ["/plain", "/off"] {
+    // a plugin putting the headers back does not open the tunnel either
+    for path in ["/plain", "/off", "/rewritten"] {
         let (_s, head) = websocket_upgrade(&gw, path);
         assert!(head.starts_with("http/1.1 426"), "{path}: {head}");
         let sent = heads.recv_timeout(Duration::from_secs(5)).unwrap();
