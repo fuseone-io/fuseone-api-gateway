@@ -436,13 +436,18 @@ mod tests {
             .collect();
         assert!(!owners.is_empty());
         assert!(
-            owners.iter().all(|o| !o.contains("s3cr3t") && !o.contains("Authorization")),
+            owners
+                .iter()
+                .all(|o| !o.contains("s3cr3t") && !o.contains("Authorization")),
             "{owners:?}"
         );
         // the same upstream keeps its checker, another gets its own
         assert_eq!(Balancer::default_owner(&up), Balancer::default_owner(&up));
         let other = upstream(json!({"nodes": {"10.7.0.2:80": 1}, "checks": {"active": {}}}));
-        assert_ne!(Balancer::default_owner(&up), Balancer::default_owner(&other));
+        assert_ne!(
+            Balancer::default_owner(&up),
+            Balancer::default_owner(&other)
+        );
         drop(b);
     }
 
