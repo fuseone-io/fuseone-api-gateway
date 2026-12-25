@@ -1201,13 +1201,13 @@ export const api = {
       body: JSON.stringify(settings),
     }).then((r) => r.data),
 
-  testClickHouseConnection: (params: { addr: string; database: string; user: string; password: string }) =>
+  testClickHouseConnection: (params: { addr: string; database: string; user: string; password: string; slot?: "trace" | "metrics" }) =>
     request<{ data: { ok: boolean; message: string } }>("/api/settings/clickhouse/test", {
       method: "POST",
       body: JSON.stringify(params),
     }).then((r) => r.data),
 
-  testElasticsearchConnection: (params: { addresses: string[]; username: string; password: string; api_key: string }) =>
+  testElasticsearchConnection: (params: { addresses: string[]; username: string; password: string; api_key: string; slot?: "trace" | "metrics" }) =>
     request<{ data: { ok: boolean; message: string } }>("/api/settings/elasticsearch/test", {
       method: "POST",
       body: JSON.stringify(params),

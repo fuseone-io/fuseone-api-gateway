@@ -8,11 +8,43 @@ use prometheus::{
     register_histogram_vec, register_int_counter, register_int_counter_vec, register_int_gauge,
     HistogramVec, IntCounter, IntCounterVec, IntGauge,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+
+/// Whether the HTTP families carry the consumer (`--metrics-consumer-label`):
+/// one series per consumer can be too many. Off, the label is empty.
+pub static CONSUMER_LABEL: AtomicBool = AtomicBool::new(true);
+
+/// The consumer label of a request by `consumer`.
+pub fn consumer_label(consumer: Option<&str>) -> &str {
+    match consumer {
+        Some(c) if CONSUMER_LABEL.load(Ordering::Relaxed) => c,
+        _ => "",
+    }
+}
+
+/// The latency buckets: APISIX's default (1 ms to 60 s), in seconds, so a
+/// quantile reads the same on either gateway.
+pub const LATENCY_BUCKETS: [f64; 15] = [
+    0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0,
+];
+
+/// The labels of the HTTP families, as APISIX's prometheus plugin names
+/// them (route and service by ID).
+const HTTP_LABELS: [&str; 4] = ["route", "service", "consumer", "node"];
 
 pub struct Metrics {
     pub requests: IntCounterVec,
     pub latency: HistogramVec,
+    /// APISIX's apisix_http_status: requests by code, route, service,
+    /// consumer and node.
+    pub http_status: IntCounterVec,
+    /// APISIX's apisix_bandwidth, in bytes: type ingress (the request as
+    /// read) or egress (the response as sent).
+    pub bandwidth: IntCounterVec,
+    /// APISIX's apisix_http_latency, in seconds: type request (all of it),
+    /// upstream (the upstream's answer) or gateway (the rest).
+    pub http_latency: HistogramVec,
     pub config_revision: IntGauge,
     pub control_plane_revision: IntGauge,
     pub config_reloads: IntCounterVec,
@@ -60,6 +92,43 @@ pub fn metrics() -> &'static Metrics {
             "Time from request received to response logged, by route",
             &["route"],
             vec![0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+        )
+        .unwrap(),
+        http_status: register_int_counter_vec!(
+            "fuseone_gw_http_status_total",
+            "HTTP requests, by code, route, service, consumer and node",
+            &[
+                "code",
+                HTTP_LABELS[0],
+                HTTP_LABELS[1],
+                HTTP_LABELS[2],
+                HTTP_LABELS[3]
+            ]
+        )
+        .unwrap(),
+        bandwidth: register_int_counter_vec!(
+            "fuseone_gw_bandwidth_bytes_total",
+            "HTTP traffic in bytes, by type (ingress, egress), route, service, consumer and node",
+            &[
+                "type",
+                HTTP_LABELS[0],
+                HTTP_LABELS[1],
+                HTTP_LABELS[2],
+                HTTP_LABELS[3]
+            ]
+        )
+        .unwrap(),
+        http_latency: register_histogram_vec!(
+            "fuseone_gw_http_latency_seconds",
+            "HTTP latency, by type (request, upstream, gateway), route, service, consumer and node",
+            &[
+                "type",
+                HTTP_LABELS[0],
+                HTTP_LABELS[1],
+                HTTP_LABELS[2],
+                HTTP_LABELS[3]
+            ],
+            LATENCY_BUCKETS.to_vec()
         )
         .unwrap(),
         config_revision: register_int_gauge!(

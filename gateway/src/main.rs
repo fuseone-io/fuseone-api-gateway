@@ -111,6 +111,16 @@ struct Args {
     )]
     metrics_listen: String,
 
+    /// Whether the HTTP metrics carry the consumer: off, one series per
+    /// consumer is no more (its label is empty).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_METRICS_CONSUMER_LABEL",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    metrics_consumer_label: bool,
+
     /// How often to check the configuration source for changes.
     #[arg(long, env = "FUSEONE_GW_RELOAD_INTERVAL_MS", default_value_t = 1000)]
     reload_interval_ms: u64,
@@ -801,6 +811,10 @@ fn main() {
         server.add_service(stream);
     }
 
+    fuseone_gw::metrics::CONSUMER_LABEL.store(
+        args.metrics_consumer_label,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     let mut prom = pingora_prometheus::prometheus_http_service();
     prom.add_tcp(&args.metrics_listen);
     server.add_service(prom);

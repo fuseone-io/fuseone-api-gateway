@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -46,4 +47,44 @@ func (r *SettingsRepository) Upsert(ctx context.Context, key string, value json.
 		return fmt.Errorf("upserting setting %s: %w", key, err)
 	}
 	return nil
+}
+
+// Swap stores value at key only while the stored value is still old (nil:
+// none stored), and deletes the keys in drop in the same transaction:
+// false, with nothing written, when another write came between.
+func (r *SettingsRepository) Swap(ctx context.Context, key string, old, value json.RawMessage, updatedBy uuid.UUID, drop ...string) (bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, fmt.Errorf("swapping setting %s: %w", key, err)
+	}
+	defer tx.Rollback(ctx)
+
+	var tag pgconn.CommandTag
+	if old == nil {
+		tag, err = tx.Exec(ctx,
+			`INSERT INTO system_settings (key, value, updated_by, updated_at)
+			 VALUES ($1, $2, $3, NOW())
+			 ON CONFLICT (key) DO NOTHING`,
+			key, value, updatedBy)
+	} else {
+		tag, err = tx.Exec(ctx,
+			`UPDATE system_settings SET value = $2, updated_by = $3, updated_at = NOW()
+			 WHERE key = $1 AND value = $4::jsonb`,
+			key, value, updatedBy, old)
+	}
+	if err != nil {
+		return false, fmt.Errorf("swapping setting %s: %w", key, err)
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	if len(drop) > 0 {
+		if _, err := tx.Exec(ctx, "DELETE FROM system_settings WHERE key = ANY($1)", drop); err != nil {
+			return false, fmt.Errorf("swapping setting %s: %w", key, err)
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, fmt.Errorf("swapping setting %s: %w", key, err)
+	}
+	return true, nil
 }

@@ -127,6 +127,12 @@ func main() {
 	// Analytics proxy (pluggable backend: PostgreSQL / ClickHouse / Elasticsearch)
 	analyticsProxy := repository.NewAnalyticsProxy(pool, logger)
 	analyticsHandler := handler.NewAnalyticsBackendHandler(analyticsProxy, settingsRepo, auditLogger, logger)
+	// Route names and the gateway's engine for the Prometheus backend: set
+	// before the stored backend is opened (it keeps the resolver), refreshed
+	// by its own loop below whether or not the internal scraper runs
+	routeResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
+	analyticsHandler.SetRouteResolver(routeResolver)
+	analyticsHandler.SetSealer(sealer)
 	analyticsHandler.InitFromSettings(context.Background())
 
 	upstreamHealthHandler := handler.NewUpstreamHealthHandler(registry, apiDefRepo)
@@ -780,21 +786,21 @@ func main() {
 	var bgCtx context.Context
 	bgCtx, bgCancel = context.WithCancel(context.Background())
 
-	if cfg.Metrics.Enabled {
-		// Route name resolver (shared with scraper and Prometheus backend)
-		routeResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
-		analyticsHandler.SetRouteResolver(routeResolver)
+	go routeResolver.Run(bgCtx, time.Minute)
 
-		// Only start the built-in scraper/rollup if metrics backend is NOT external (Prometheus/VM)
-		if !analyticsProxy.IsExternalMetrics() {
-			metricsScraper := service.NewMetricsScraper(&cfg.Metrics, analyticsProxy, registry.Fallback(), logger)
-			metricsRollup := service.NewMetricsRollup(analyticsProxy, &cfg.Metrics, logger)
-			go metricsScraper.Start(bgCtx)
-			go metricsRollup.Start(bgCtx)
-		} else {
-			logger.Info("metrics scraper/rollup skipped — external metrics backend active",
+	if cfg.Metrics.Enabled {
+
+		// The built-in scraper/rollup run while the metrics backend is not
+		// external (Prometheus/VM scrape the gateway themselves), switches
+		// made in the console included: each start is a fresh scraper.
+		collection := service.NewMetricsCollection(bgCtx, func(ctx context.Context) {
+			logger.Info("metrics scraper/rollup started",
 				zap.String("type", string(analyticsProxy.CurrentMetricsType())))
-		}
+			go service.NewMetricsRollup(analyticsProxy, &cfg.Metrics, logger).Start(ctx)
+			service.NewMetricsScraper(&cfg.Metrics, analyticsProxy, registry.Fallback(), logger).Start(ctx)
+		})
+		analyticsProxy.OnMetricsSwitch(collection.Set)
+		collection.Set(analyticsProxy.IsExternalMetrics())
 
 		// AI token metrics scraper (shares same Prometheus endpoint)
 		aiRouteResolver := service.NewRouteNameResolver(registry.Fallback(), logger)

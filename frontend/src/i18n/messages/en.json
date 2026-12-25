@@ -1383,7 +1383,8 @@
       "prometheusDesc": "Connect to an external Prometheus server",
       "victoriaMetricsDesc": "Connect to an external VictoriaMetrics server",
       "newDataNotice": "New data will be written to the selected engine. Existing data remains in the previous backend.",
-      "externalMetricsNotice": "When using an external {name} server, the built-in metrics scraper is disabled. Ensure your {name} instance is configured to scrape the API Gateway's /apisix/prometheus/metrics endpoint."
+      "externalMetricsNotice": "When using an external {name} server, the built-in metrics scraper is disabled. Ensure your {name} instance is configured to scrape the API Gateway's /apisix/prometheus/metrics endpoint.",
+      "savedKeepEmpty": "Saved — leave empty to keep it"
     },
     "backup": {
       "title": "Backup & Restore",

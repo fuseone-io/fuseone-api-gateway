@@ -4,12 +4,21 @@
 package service
 
 import (
+	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
+
+	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
 	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
 )
@@ -512,6 +521,67 @@ fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
 	}
 }
 
+// fuseone-gw's APISIX-like families carry the consumer and bandwidth; when
+// a data plane exposes them, its older families are not counted again.
+func TestProcessMetrics_FuseoneGwHTTPFamilies(t *testing.T) {
+	resolver := NewRouteNameResolver(nil, zap.NewNop())
+	resolver.setRoutes(map[string]string{"Orders": "r1"})
+	s := &MetricsScraper{
+		accumulators:  make(map[string]*routeAccumulator),
+		routeResolver: resolver,
+	}
+	scrape := func(alice, bob, in, out int, le10ms, inf int, sum float64) {
+		input := fmt.Sprintf(`# TYPE fuseone_gw_requests_total counter
+fuseone_gw_requests_total{route="r1",status="200"} %[1]d
+# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="r1",service="s1",consumer="alice",node="10.0.0.1"} %[1]d
+fuseone_gw_http_status_total{code="500",route="r1",service="s1",consumer="bob",node="10.0.0.2"} %[2]d
+# TYPE fuseone_gw_bandwidth_bytes_total counter
+fuseone_gw_bandwidth_bytes_total{type="ingress",route="r1",service="s1",consumer="alice",node="10.0.0.1"} %[3]d
+fuseone_gw_bandwidth_bytes_total{type="egress",route="r1",service="s1",consumer="alice",node="10.0.0.1"} %[4]d
+# TYPE fuseone_gw_http_latency_seconds histogram
+fuseone_gw_http_latency_seconds_bucket{type="request",route="r1",service="s1",consumer="alice",node="10.0.0.1",le="0.01"} %[5]d
+fuseone_gw_http_latency_seconds_bucket{type="request",route="r1",service="s1",consumer="alice",node="10.0.0.1",le="+Inf"} %[6]d
+fuseone_gw_http_latency_seconds_sum{type="request",route="r1",service="s1",consumer="alice",node="10.0.0.1"} %[7]g
+fuseone_gw_http_latency_seconds_count{type="request",route="r1",service="s1",consumer="alice",node="10.0.0.1"} %[6]d
+fuseone_gw_http_latency_seconds_bucket{type="upstream",route="r1",service="s1",consumer="alice",node="10.0.0.1",le="+Inf"} 999
+fuseone_gw_http_latency_seconds_sum{type="upstream",route="r1",service="s1",consumer="alice",node="10.0.0.1"} 999
+fuseone_gw_http_latency_seconds_count{type="upstream",route="r1",service="s1",consumer="alice",node="10.0.0.1"} 999
+`, alice, bob, in, out, le10ms, inf, sum)
+		families, err := parseFamilies(strings.NewReader(input))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processMetrics(families)
+	}
+	scrape(10, 1, 1000, 5000, 10, 10, 0.05)
+	scrape(30, 3, 3000, 9000, 25, 30, 0.25)
+
+	rows := s.buildRows()
+	byConsumer := map[string]model.MetricsRow{}
+	for _, r := range rows {
+		byConsumer[r.ConsumerName] = r
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows: want alice and bob, got %+v", rows)
+	}
+	a, b := byConsumer["alice"], byConsumer["bob"]
+	if a.RouteID != "r1" || a.RouteName != "Orders" {
+		t.Errorf("route: id %q name %q", a.RouteID, a.RouteName)
+	}
+	// the older family's 20 requests are not added to the 20 here
+	if a.RequestsTotal != 20 || a.Status2xx != 20 || b.RequestsTotal != 2 || b.Status5xx != 2 {
+		t.Errorf("counts: alice %+v bob %+v", a, b)
+	}
+	if a.BandwidthIngress != 2000 || a.BandwidthEgress != 4000 {
+		t.Errorf("bandwidth: in %d out %d", a.BandwidthIngress, a.BandwidthEgress)
+	}
+	// the request latency, in milliseconds; not the upstream's
+	if a.LatencyCount != 20 || math.Abs(a.LatencySum-200) > 1e-6 {
+		t.Errorf("latency sum %v count %d, want 200 ms over 20", a.LatencySum, a.LatencyCount)
+	}
+}
+
 // gwScraper is a scraper fed fuseone-gw's exposition for route "r", with
 // buckets at 2.5 s and 5 s.
 func gwScraper(t *testing.T) (*MetricsScraper, func(le2500, le5000, inf int, sum float64)) {
@@ -600,4 +670,52 @@ func TestRouteNameResolver_ReverseLookup(t *testing.T) {
 	if got := r.Resolve("Orders"); got != "1" {
 		t.Errorf("Orders: got %q", got)
 	}
+}
+
+// The resolver tells the engine of the gateway its routes are of, so the
+// Prometheus backend reads that engine's families.
+func TestRouteNameResolver_TellsTheGatewayEngine(t *testing.T) {
+	var _ repository.GatewayEngineTeller = (*RouteNameResolver)(nil)
+	var _ repository.RouteNameResolver = (*RouteNameResolver)(nil)
+	ctx := context.Background()
+	if got := NewRouteNameResolver(nil, zap.NewNop()).GatewayEngine(ctx); got != EngineAPISIX {
+		t.Errorf("no client: %s", got)
+	}
+	apisix := NewAPISIXClient(&config.APISIXConfig{AdminURL: "http://127.0.0.1:1"}, zap.NewNop())
+	if got := NewRouteNameResolver(apisix, zap.NewNop()).GatewayEngine(ctx); got != EngineAPISIX {
+		t.Errorf("apisix: %s", got)
+	}
+	gw := NewStoreAdminClient(nil, uuid.New(), nil, nil)
+	if got := NewRouteNameResolver(gw, zap.NewNop()).GatewayEngine(ctx); got != EngineFuseoneGW {
+		t.Errorf("gateway: %s", got)
+	}
+}
+
+// Run keeps the map current on its own (the Prometheus backend has no
+// scraper refreshing it): at once, then every interval, until cancelled.
+func TestRouteNameResolver_RunRefreshesOnItsOwn(t *testing.T) {
+	var name atomic.Value
+	name.Store("Orders")
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"total":1,"list":[{"key":"/apisix/routes/r1","value":{"id":"r1","name":%q}}]}`, name.Load())
+	}))
+	defer admin.Close()
+	r := NewRouteNameResolver(NewAPISIXClient(&config.APISIXConfig{AdminURL: admin.URL}, zap.NewNop()), zap.NewNop())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.Run(ctx, 10*time.Millisecond); close(done) }()
+	waitFor := func(want string) {
+		deadline := time.Now().Add(2 * time.Second)
+		for r.ReverseLookup("r1") != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("r1: %q, want %q", r.ReverseLookup("r1"), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitFor("Orders")
+	name.Store("Orders v2")
+	waitFor("Orders v2")
+	cancel()
+	<-done
 }
