@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -66,8 +67,10 @@ type AnalyticsBackendHandler struct {
 	settings      *repository.SettingsRepository
 	routeResolver repository.RouteIDResolver
 	sealer        *sealing.Sealer
-	auditor       *middleware.AuditLogger
-	logger        *zap.Logger
+	// one switch at a time: each reads, stores and applies the settings
+	mu      sync.Mutex
+	auditor *middleware.AuditLogger
+	logger  *zap.Logger
 }
 
 func NewAnalyticsBackendHandler(
@@ -90,39 +93,133 @@ func (h *AnalyticsBackendHandler) SetSealer(s *sealing.Sealer) {
 	h.sealer = s
 }
 
-// stored is the stored settings (empty when none).
-func (h *AnalyticsBackendHandler) stored(ctx context.Context) AnalyticsBackendSettings {
+// load is the stored settings (empty when none) and their raw value, to
+// put back when a switch fails; an error when they cannot be read, so
+// that nothing is written over them.
+func (h *AnalyticsBackendHandler) load(ctx context.Context) (AnalyticsBackendSettings, json.RawMessage, error) {
 	var existing AnalyticsBackendSettings
-	if raw, _ := h.settings.Get(ctx, "analytics_backend"); raw != nil {
-		_ = json.Unmarshal(raw, &existing)
+	raw, err := h.settings.Get(ctx, "analytics_backend")
+	if err != nil {
+		return existing, nil, err
 	}
-	return existing
+	if raw != nil {
+		if err := json.Unmarshal(raw, &existing); err != nil {
+			return existing, raw, fmt.Errorf("reading the stored analytics backend: %w", err)
+		}
+		return existing, raw, nil
+	}
+	// the oldest format: a ClickHouse setting of its own
+	legacy, err := h.settings.Get(ctx, "clickhouse")
+	if err != nil {
+		return existing, nil, err
+	}
+	var ch struct {
+		Enabled  bool   `json:"enabled"`
+		Addr     string `json:"addr"`
+		Database string `json:"database"`
+		User     string `json:"user"`
+		Password string `json:"password"`
+	}
+	if legacy != nil && json.Unmarshal(legacy, &ch) == nil && ch.Enabled {
+		existing.Type = "clickhouse"
+		existing.ClickHouse = &ClickHouseSettingsPayload{Addr: ch.Addr, Database: ch.Database, User: ch.User, Password: ch.Password}
+	}
+	return existing, nil, nil
 }
 
-// prepare is req with the secrets it leaves empty kept from stored on the
-// same connection, to connect with (opened) and to store (sealed).
-func (h *AnalyticsBackendHandler) prepare(req, stored *BackendConfig) (plain, sealed *BackendConfig, err error) {
-	keepStored(req, stored)
-	if sealed, err = sealConfig(h.sealer, req); err != nil {
+// slots is the stored trace and metrics backends, the legacy single
+// backend standing for both where a slot is not stored (nil: none).
+func slots(s AnalyticsBackendSettings) (trace, metrics *BackendConfig) {
+	trace, metrics = s.TraceBackend, s.MetricsBackend
+	if legacy := legacyConfig(s); legacy != nil {
+		if trace == nil {
+			trace = copyConfig(legacy)
+		}
+		if metrics == nil {
+			metrics = copyConfig(legacy)
+		}
+	}
+	return trace, metrics
+}
+
+// resolve is req with the secrets it leaves empty taken from the saved
+// backends on the same connection (the first of saved, the one edited,
+// preferred), and only the authentication its mode uses: what a
+// connection test and a switch both connect with. Its secrets may be
+// sealed.
+func resolve(req *BackendConfig, saved ...*BackendConfig) *BackendConfig {
+	out := copyConfig(req)
+	// a secret filled is not filled again: the first saved one wins
+	for _, slot := range saved {
+		keepStored(out, slot)
+	}
+	// Elasticsearch takes an API key or a user and password: a key given
+	// (or kept) is the mode, the user left in the form is not stored
+	if es := out.Elasticsearch; es != nil && es.APIKey != "" {
+		es.Username, es.Password = "", ""
+	}
+	return out
+}
+
+// prepare is req resolved against saved, to connect with (opened) and to
+// store (sealed).
+func (h *AnalyticsBackendHandler) prepare(req *BackendConfig, saved ...*BackendConfig) (plain, sealed *BackendConfig, err error) {
+	resolved := resolve(req, saved...)
+	if sealed, err = sealConfig(h.sealer, resolved); err != nil {
 		return nil, nil, err
 	}
-	if plain, err = openConfig(h.sealer, req); err != nil {
+	if plain, err = openConfig(h.sealer, resolved); err != nil {
 		return nil, nil, err
 	}
 	return plain, sealed, nil
 }
 
-// withSaved is cfg (a connection being tested) with the secrets it leaves
-// empty taken, opened, from the saved backends on the same connection.
-func (h *AnalyticsBackendHandler) withSaved(ctx context.Context, cfg *BackendConfig) *BackendConfig {
-	stored := h.stored(ctx)
-	for _, slot := range []*BackendConfig{stored.TraceBackend, stored.MetricsBackend, legacyConfig(stored)} {
-		keepStored(cfg, slot)
+// withSaved is cfg (a connection being tested) resolved, opened, against
+// the saved backends: the same credentials a switch would take.
+func (h *AnalyticsBackendHandler) withSaved(ctx context.Context, cfg *BackendConfig) (*BackendConfig, error) {
+	stored, _, err := h.load(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if opened, err := openConfig(h.sealer, cfg); err == nil {
-		return opened
+	trace, metrics := slots(stored)
+	return openConfig(h.sealer, resolve(cfg, trace, metrics))
+}
+
+// connectError is err, connecting with cfg, saying when a user was given
+// with no password, given or saved for that connection.
+func connectError(cfg *BackendConfig, err error) error {
+	if cfg == nil || err == nil {
+		return err
 	}
-	return cfg
+	missing := false
+	if ch := cfg.ClickHouse; ch != nil && ch.User != "" && ch.Password == "" {
+		missing = true
+	}
+	if es := cfg.Elasticsearch; es != nil && es.Username != "" && es.Password == "" && es.APIKey == "" {
+		missing = true
+	}
+	if p := cfg.Prometheus; p != nil && p.Username != "" && p.Password == "" {
+		missing = true
+	}
+	if missing {
+		return fmt.Errorf("%w (no saved password for this address and user: enter it)", err)
+	}
+	return err
+}
+
+// testResult answers a connection test.
+func testResult(c *gin.Context, cfg *BackendConfig, err error) {
+	if err != nil {
+		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
+			"ok":      false,
+			"message": connectError(cfg, err).Error(),
+		}))
+		return
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
+		"ok":      true,
+		"message": "Connection successful",
+	}))
 }
 
 // legacyConfig is the stored settings' legacy single backend, nil when
@@ -156,20 +253,13 @@ func (h *AnalyticsBackendHandler) TestClickHouse(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	ch := h.withSaved(ctx, &BackendConfig{ClickHouse: &ClickHouseSettingsPayload{Addr: req.Addr,
-		Database: req.Database, User: req.User, Password: req.Password}}).ClickHouse
-	if err := repository.TestClickHouseConnection(ctx, ch.Addr, ch.Database, ch.User, ch.Password); err != nil {
-		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-			"ok":      false,
-			"message": err.Error(),
-		}))
-		return
+	cfg, err := h.withSaved(ctx, &BackendConfig{ClickHouse: &ClickHouseSettingsPayload{Addr: req.Addr,
+		Database: req.Database, User: req.User, Password: req.Password}})
+	if err == nil {
+		ch := cfg.ClickHouse
+		err = repository.TestClickHouseConnection(ctx, ch.Addr, ch.Database, ch.User, ch.Password)
 	}
-
-	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-		"ok":      true,
-		"message": "Connection successful",
-	}))
+	testResult(c, cfg, err)
 }
 
 // TestElasticsearch tests an Elasticsearch connection.
@@ -185,20 +275,13 @@ func (h *AnalyticsBackendHandler) TestElasticsearch(c *gin.Context) {
 		return
 	}
 
-	es := h.withSaved(c.Request.Context(), &BackendConfig{Elasticsearch: &ESSettingsPayload{Addresses: req.Addresses,
-		Username: req.Username, Password: req.Password, APIKey: req.APIKey}}).Elasticsearch
-	if err := repository.TestElasticsearchConnection(es.Addresses, es.Username, es.Password, es.APIKey); err != nil {
-		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-			"ok":      false,
-			"message": err.Error(),
-		}))
-		return
+	cfg, err := h.withSaved(c.Request.Context(), &BackendConfig{Elasticsearch: &ESSettingsPayload{Addresses: req.Addresses,
+		Username: req.Username, Password: req.Password, APIKey: req.APIKey}})
+	if err == nil {
+		es := cfg.Elasticsearch
+		err = repository.TestElasticsearchConnection(es.Addresses, es.Username, es.Password, es.APIKey)
 	}
-
-	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-		"ok":      true,
-		"message": "Connection successful",
-	}))
+	testResult(c, cfg, err)
 }
 
 // TestPrometheus tests a Prometheus/VictoriaMetrics connection.
@@ -216,20 +299,13 @@ func (h *AnalyticsBackendHandler) TestPrometheus(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	p := h.withSaved(ctx, &BackendConfig{Prometheus: &PrometheusSettingsPayload{URL: req.URL,
-		Username: req.Username, Password: req.Password}}).Prometheus
-	if err := repository.TestPrometheusConnection(ctx, p.URL, p.Username, p.Password); err != nil {
-		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-			"ok":      false,
-			"message": err.Error(),
-		}))
-		return
+	cfg, err := h.withSaved(ctx, &BackendConfig{Prometheus: &PrometheusSettingsPayload{URL: req.URL,
+		Username: req.Username, Password: req.Password}})
+	if err == nil {
+		p := cfg.Prometheus
+		err = repository.TestPrometheusConnection(ctx, p.URL, p.Username, p.Password)
 	}
-
-	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-		"ok":      true,
-		"message": "Connection successful",
-	}))
+	testResult(c, cfg, err)
 }
 
 // SwitchBackend changes both trace and metrics backend at once (legacy).
@@ -239,70 +315,37 @@ func (h *AnalyticsBackendHandler) SwitchBackend(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
-
-	ctx := c.Request.Context()
-
-	// credentials kept from the stored ones on the same connection, sealed
-	// to store
-	plain, sealed, err := h.prepare(&BackendConfig{Type: req.Type, ClickHouse: req.ClickHouse,
-		Elasticsearch: req.Elasticsearch}, h.stored(ctx).TraceBackend)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
-		return
-	}
-	req.ClickHouse, req.Elasticsearch = plain.ClickHouse, plain.Elasticsearch
-
 	switch req.Type {
-	case "postgresql":
-		h.proxy.SwitchToPostgreSQL()
-
-	case "clickhouse":
-		if req.ClickHouse == nil {
-			c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "clickhouse config required"))
-			return
-		}
-		if err := h.proxy.SwitchToClickHouse(ctx,
-			req.ClickHouse.Addr, req.ClickHouse.Database,
-			req.ClickHouse.User, req.ClickHouse.Password,
-		); err != nil {
-			c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", err.Error()))
-			return
-		}
-
-	case "elasticsearch":
-		if req.Elasticsearch == nil {
-			c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "elasticsearch config required"))
-			return
-		}
-		prefix := req.Elasticsearch.IndexPrefix
-		if prefix == "" {
-			prefix = "fuseone"
-		}
-		if err := h.proxy.SwitchToElasticsearch(ctx,
-			req.Elasticsearch.Addresses, req.Elasticsearch.Username,
-			req.Elasticsearch.Password, req.Elasticsearch.APIKey, prefix,
-		); err != nil {
-			c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", err.Error()))
-			return
-		}
-
+	case "postgresql", "clickhouse", "elasticsearch":
 	default:
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "invalid type: must be postgresql, clickhouse, or elasticsearch"))
 		return
 	}
 
-	// Persist as split format
-	h.persistSplitSettings(ctx, c, req.Type, req.Type,
-		&AnalyticsBackendSettings{ClickHouse: sealed.ClickHouse, Elasticsearch: sealed.Elasticsearch})
-
-	h.auditor.LogSuccess(c, "update", "analytics_backend", nil, "")
-	h.logger.Info("analytics backend switched", zap.String("type", req.Type))
-
-	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-		"trace_backend":   req.Type,
-		"metrics_backend": req.Type,
-		"message":         "Backend switched successfully",
-	}))
+	h.switchSlots(c, &BackendConfig{Type: req.Type, ClickHouse: req.ClickHouse, Elasticsearch: req.Elasticsearch},
+		true, true, func(ctx context.Context, cfg *BackendConfig) error {
+			switch cfg.Type {
+			case "clickhouse":
+				if cfg.ClickHouse == nil {
+					return fmt.Errorf("clickhouse config required")
+				}
+				return h.proxy.SwitchToClickHouse(ctx, cfg.ClickHouse.Addr, cfg.ClickHouse.Database,
+					cfg.ClickHouse.User, cfg.ClickHouse.Password)
+			case "elasticsearch":
+				if cfg.Elasticsearch == nil {
+					return fmt.Errorf("elasticsearch config required")
+				}
+				return h.proxy.SwitchToElasticsearch(ctx, cfg.Elasticsearch.Addresses, cfg.Elasticsearch.Username,
+					cfg.Elasticsearch.Password, cfg.Elasticsearch.APIKey, indexPrefix(cfg.Elasticsearch))
+			default:
+				h.proxy.SwitchToPostgreSQL()
+				return nil
+			}
+		}, "analytics_backend", gin.H{
+			"trace_backend":   req.Type,
+			"metrics_backend": req.Type,
+			"message":         "Backend switched successfully",
+		})
 }
 
 // SwitchTraceBackend changes only the trace storage backend.
@@ -312,26 +355,10 @@ func (h *AnalyticsBackendHandler) SwitchTraceBackend(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
-
-	ctx := c.Request.Context()
-
-	plain, sealed, err := h.prepare(&req, h.stored(ctx).TraceBackend)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
-		return
-	}
-	if err := h.applyTraceBackend(ctx, plain); err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", err.Error()))
-		return
-	}
-
-	h.persistCurrentSettings(ctx, c, sealed, nil)
-	h.auditor.LogSuccess(c, "update", "trace_backend", nil, "")
-
-	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
+	h.switchSlots(c, &req, true, false, h.applyTraceBackend, "trace_backend", gin.H{
 		"trace_backend": req.Type,
 		"message":       "Trace backend switched successfully",
-	}))
+	})
 }
 
 // SwitchMetricsBackend changes only the metrics storage backend.
@@ -341,26 +368,94 @@ func (h *AnalyticsBackendHandler) SwitchMetricsBackend(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
+	h.switchSlots(c, &req, false, true, h.applyMetricsBackend, "metrics_backend", gin.H{
+		"metrics_backend": req.Type,
+		"message":         "Metrics backend switched successfully",
+	})
+}
 
+// switchSlots switches the trace and/or metrics backend to req: its
+// secrets resolved against the saved backends, the result stored (the
+// slot not switched as it is stored), then applied. A store that fails
+// changes nothing; an apply that fails puts the stored settings back.
+// Success is answered, and audited, only when both are done.
+func (h *AnalyticsBackendHandler) switchSlots(c *gin.Context, req *BackendConfig, trace, metrics bool,
+	apply func(context.Context, *BackendConfig) error, audited string, answer gin.H) {
 	ctx := c.Request.Context()
+	h.mu.Lock()
+	defer h.mu.Unlock()
 
-	plain, sealed, err := h.prepare(&req, h.stored(ctx).MetricsBackend)
+	existing, raw, err := h.load(ctx)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("SETTINGS_UNREADABLE", err.Error()))
+		return
+	}
+	storedTrace, storedMetrics := slots(existing)
+	saved := []*BackendConfig{storedTrace, storedMetrics}
+	if !trace {
+		saved = []*BackendConfig{storedMetrics, storedTrace}
+	}
+	plain, sealed, err := h.prepare(req, saved...)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
-	if err := h.applyMetricsBackend(ctx, plain); err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", err.Error()))
+
+	next := AnalyticsBackendSettings{TraceBackend: storedTrace, MetricsBackend: storedMetrics}
+	if trace {
+		next.TraceBackend = sealed
+	}
+	if metrics {
+		next.MetricsBackend = copyConfig(sealed)
+	}
+	for _, slot := range []**BackendConfig{&next.TraceBackend, &next.MetricsBackend} {
+		if *slot == nil {
+			*slot = &BackendConfig{Type: "postgresql"}
+		}
+		// what was stored in the clear (before sealing) is sealed now;
+		// without the key it stays as it was
+		if s, err := sealConfig(h.sealer, *slot); err == nil {
+			*slot = s
+		}
+	}
+	data, err := json.Marshal(next)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("PERSIST_FAILED", err.Error()))
+		return
+	}
+	userID, _ := middleware.GetUserID(c)
+	if err := h.settings.Upsert(ctx, "analytics_backend", data, userID); err != nil {
+		h.logger.Error("failed to persist analytics backend setting", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("PERSIST_FAILED", err.Error()))
 		return
 	}
 
-	h.persistCurrentSettings(ctx, c, nil, sealed)
-	h.auditor.LogSuccess(c, "update", "metrics_backend", nil, "")
+	if err := apply(ctx, plain); err != nil {
+		var undo error
+		if raw == nil {
+			undo = h.settings.Delete(ctx, "analytics_backend")
+		} else {
+			undo = h.settings.Upsert(ctx, "analytics_backend", raw, userID)
+		}
+		if undo != nil {
+			h.logger.Error("failed to restore the analytics backend setting", zap.Error(undo))
+		}
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", connectError(plain, err).Error()))
+		return
+	}
 
-	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-		"metrics_backend": req.Type,
-		"message":         "Metrics backend switched successfully",
-	}))
+	h.auditor.LogSuccess(c, "update", audited, nil, "")
+	h.logger.Info("analytics backend switched", zap.String("which", audited), zap.String("type", req.Type))
+	c.JSON(http.StatusOK, model.NewDataResponse(answer))
+}
+
+// indexPrefix is the configured Elasticsearch index prefix, fuseone when
+// none is.
+func indexPrefix(es *ESSettingsPayload) string {
+	if es.IndexPrefix == "" {
+		return "fuseone"
+	}
+	return es.IndexPrefix
 }
 
 // GetStatus returns the current analytics backend status.
@@ -501,84 +596,6 @@ func (h *AnalyticsBackendHandler) applyMetricsBackend(ctx context.Context, cfg *
 			h.routeResolver)
 	default:
 		return fmt.Errorf("invalid metrics backend type: %s", cfg.Type)
-	}
-}
-
-func (h *AnalyticsBackendHandler) persistSplitSettings(ctx context.Context, c *gin.Context, traceType, metricsType string, legacy *AnalyticsBackendSettings) {
-	settings := AnalyticsBackendSettings{
-		TraceBackend: &BackendConfig{
-			Type:          traceType,
-			ClickHouse:    legacy.ClickHouse,
-			Elasticsearch: legacy.Elasticsearch,
-		},
-		MetricsBackend: &BackendConfig{
-			Type:          metricsType,
-			ClickHouse:    legacy.ClickHouse,
-			Elasticsearch: legacy.Elasticsearch,
-		},
-	}
-	data, _ := json.Marshal(settings)
-	userID, _ := middleware.GetUserID(c)
-	if err := h.settings.Upsert(ctx, "analytics_backend", data, userID); err != nil {
-		h.logger.Error("failed to persist analytics backend setting", zap.Error(err))
-	}
-}
-
-// persistCurrentSettings stores the backends in use: the one just switched
-// to (trace or metrics, the other nil) with the connection it was given,
-// the other as stored.
-func (h *AnalyticsBackendHandler) persistCurrentSettings(ctx context.Context, c *gin.Context, trace, metrics *BackendConfig) {
-	// Read current stored settings to preserve config for each backend
-	raw, _ := h.settings.Get(ctx, "analytics_backend")
-	var existing AnalyticsBackendSettings
-	if raw != nil {
-		json.Unmarshal(raw, &existing)
-	}
-
-	// the legacy single backend becomes both slots (each keeps it unless
-	// switched now), and its fields go
-	if legacy := legacyConfig(existing); legacy != nil {
-		if existing.TraceBackend == nil {
-			existing.TraceBackend = copyConfig(legacy)
-		}
-		if existing.MetricsBackend == nil {
-			existing.MetricsBackend = copyConfig(legacy)
-		}
-	}
-	existing.ClickHouse, existing.Elasticsearch = nil, nil
-	if trace != nil {
-		cfg := *trace
-		existing.TraceBackend = &cfg
-	}
-	if metrics != nil {
-		cfg := *metrics
-		existing.MetricsBackend = &cfg
-	}
-	if existing.TraceBackend == nil {
-		existing.TraceBackend = &BackendConfig{}
-	}
-	if existing.MetricsBackend == nil {
-		existing.MetricsBackend = &BackendConfig{}
-	}
-
-	existing.TraceBackend.Type = string(h.proxy.CurrentTraceType())
-	existing.MetricsBackend.Type = string(h.proxy.CurrentMetricsType())
-
-	// Clear legacy fields
-	existing.Type = ""
-
-	// what was stored in the clear (before sealing) is sealed now; without
-	// the key it stays as it was
-	for _, slot := range []**BackendConfig{&existing.TraceBackend, &existing.MetricsBackend} {
-		if sealed, err := sealConfig(h.sealer, *slot); err == nil {
-			*slot = sealed
-		}
-	}
-
-	data, _ := json.Marshal(existing)
-	userID, _ := middleware.GetUserID(c)
-	if err := h.settings.Upsert(ctx, "analytics_backend", data, userID); err != nil {
-		h.logger.Error("failed to persist analytics backend setting", zap.Error(err))
 	}
 }
 

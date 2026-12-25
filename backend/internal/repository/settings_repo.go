@@ -47,3 +47,11 @@ func (r *SettingsRepository) Upsert(ctx context.Context, key string, value json.
 	}
 	return nil
 }
+
+// Delete removes a setting (none there is no error).
+func (r *SettingsRepository) Delete(ctx context.Context, key string) error {
+	if _, err := r.pool.Exec(ctx, "DELETE FROM system_settings WHERE key = $1", key); err != nil {
+		return fmt.Errorf("deleting setting %s: %w", key, err)
+	}
+	return nil
+}
