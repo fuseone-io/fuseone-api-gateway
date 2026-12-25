@@ -18,7 +18,7 @@ use serde_json::Value;
 
 const NAME: &str = "geoip-restriction";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleConf {
     country: Option<String>,
@@ -28,11 +28,30 @@ struct RuleConf {
     distance: Option<f64>,
 }
 
+/// A rule, or a bare country code: what a country list (`$list://`) puts
+/// in a rule list.
+#[derive(Debug)]
+struct RuleEntry(RuleConf);
+
+impl<'de> Deserialize<'de> for RuleEntry {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(country) => Ok(RuleEntry(RuleConf {
+                country: Some(country),
+                ..RuleConf::default()
+            })),
+            v => serde_json::from_value(v)
+                .map(RuleEntry)
+                .map_err(serde::de::Error::custom),
+        }
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Conf {
-    allow: Option<Vec<RuleConf>>,
-    deny: Option<Vec<RuleConf>>,
+    allow: Option<Vec<RuleEntry>>,
+    deny: Option<Vec<RuleEntry>>,
     #[serde(default = "yes")]
     fail_on_unknown: bool,
     rejected_code: Option<u16>,
@@ -113,14 +132,14 @@ pub struct GeoipRestriction {
     message: String,
 }
 
-fn rules(list: Option<Vec<RuleConf>>, key: &str) -> Result<Option<Vec<Rule>>, BuildError> {
+fn rules(list: Option<Vec<RuleEntry>>, key: &str) -> Result<Option<Vec<Rule>>, BuildError> {
     let Some(list) = list else { return Ok(None) };
     if list.is_empty() {
         return Err(invalid(NAME, format!("{key} must not be empty")));
     }
     list.into_iter()
         .enumerate()
-        .map(|(i, r)| Rule::parse(r).map_err(|e| invalid(NAME, format!("{key}[{i}]: {e}"))))
+        .map(|(i, r)| Rule::parse(r.0).map_err(|e| invalid(NAME, format!("{key}[{i}]: {e}"))))
         .collect::<Result<Vec<_>, _>>()
         .map(Some)
 }
@@ -316,6 +335,16 @@ mod tests {
             Err(BuildError::Invalid(e)) => assert!(e.contains("--geoip-database"), "{e}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn country_codes_stand_for_country_rules() {
+        // a country list's values, as $list:// puts them
+        let p = plugin(json!({"allow": ["BR", {"continent": "AS"}], "deny": ["PT"]}));
+        assert_eq!(run(&p, &on("geo-codes", "200.1.2.3")).0, 0, "Brazil");
+        assert_eq!(run(&p, &on("geo-codes", "85.1.1.1")).0, 403, "Portugal");
+        assert!(err(json!({"allow": ["BRA"]})).contains("allow[0]: country \"BRA\""));
+        assert!(err(json!({"allow": [{"country": "BR", "town": "x"}]})).contains("town"));
     }
 
     #[test]

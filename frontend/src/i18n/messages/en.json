@@ -103,7 +103,8 @@
     "documentation": "Documentation",
     "grpcProtos": "gRPC Protos",
     "logs": "Logs",
-    "waf": "WAF"
+    "waf": "WAF",
+    "lists": "Lists"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
@@ -136,7 +137,8 @@
     "tracing": "Tracing",
     "protos": "gRPC Protos",
     "logs": "Logs",
-    "waf": "WAF"
+    "waf": "WAF",
+    "lists": "Lists"
   },
   "navUser": {
     "profile": "Profile",
@@ -2957,5 +2959,51 @@
       "notConfiguredHint": "WAF events are kept in the environment's log engine, with the access logs. Configure one to see them here.",
       "exceptionHint": "A legitimate request matched? Add an exception to its profile: the rule in Rules left out, or a SecRuleUpdateTargetById directive for the field it matched."
     }
+  },
+  "lists": {
+    "title": "Lists",
+    "description": "Named sets of addresses, countries or strings your policies share",
+    "explanation": "A list keeps values many policies use: office networks, partner ranges, blocked countries, bad user agents. Where a policy takes a list of values, put $list://offices (the list's id after $list://) as one of them and the gateway uses the list's entries in its place. Edit the list once and every policy naming it follows. A policy naming a list that is missing or invalid is refused, so its route answers 503 instead of letting traffic through.",
+    "newList": "New list",
+    "editList": "Edit list",
+    "editorDescription": "One entry a line; text after \" #\" is a comment.",
+    "empty": "No lists yet",
+    "createFirst": "Create the first list",
+    "name": "Name",
+    "descriptionField": "Description",
+    "kindLabel": "Kind",
+    "kind": {
+      "ip": "IP addresses",
+      "country": "Countries",
+      "string": "Strings"
+    },
+    "kindLong": {
+      "ip": "IP addresses and CIDR ranges (IPv4 and IPv6)",
+      "country": "Country codes (ISO 3166, e.g. BR)",
+      "string": "Strings (user agents, hosts, names)"
+    },
+    "entries": "Entries",
+    "entriesHint": {
+      "ip": "An address (192.0.2.7, 2001:db8::1) or a range (10.0.0.0/8). Use it in ip-restriction whitelist or blacklist.",
+      "country": "Two uppercase letters, as ISO 3166-1 alpha-2: BR, PT, US.",
+      "string": "Any text up to 512 bytes, e.g. user agents for ua-restriction."
+    },
+    "reference": "Reference",
+    "copyReference": "Copy the reference to use in a policy",
+    "copied": "Reference copied",
+    "importFile": "Import file",
+    "imported": "{count} entries added from the file",
+    "useIt": "Use it in a policy as {reference}.",
+    "invalidId": "The id must be 1-64 letters, digits, '.', '_' or '-'.",
+    "idInUse": "A list with this id exists.",
+    "invalidEntry": "Line {line}: \"{value}\" is not valid in a list of {kind}.",
+    "tooMany": "A list holds at most {max} entries.",
+    "saving": "Saving...",
+    "saved": "List saved",
+    "saveFailed": "Could not save the list",
+    "deleted": "List deleted",
+    "deleteFailed": "Could not delete the list",
+    "deleteTitle": "Delete this list?",
+    "deleteConfirm": "Lists a policy still names cannot be deleted: remove the reference first."
   }
 }

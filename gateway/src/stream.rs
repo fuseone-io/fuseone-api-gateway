@@ -178,7 +178,7 @@ pub fn set_modes(modes: Modes) {
     let _ = MODES.set(modes);
 }
 
-fn modes() -> &'static Modes {
+pub(crate) fn modes() -> &'static Modes {
     static NONE: OnceLock<Modes> = OnceLock::new();
     MODES
         .get()
@@ -325,6 +325,18 @@ pub fn compile_with(
     modes: &Modes,
     warnings: &mut Vec<String>,
 ) -> Routes {
+    let lists = crate::lists::Catalog::new(s, warnings);
+    compile_with_lists(s, upstreams, services, modes, &lists, warnings)
+}
+
+pub(crate) fn compile_with_lists(
+    s: &Snapshot,
+    upstreams: &plugins::Upstreams,
+    services: &HashMap<&str, &Service>,
+    modes: &Modes,
+    lists: &crate::lists::Catalog,
+    warnings: &mut Vec<String>,
+) -> Routes {
     let mut routes = Vec::new();
     for r in &s.stream_routes {
         let named = r.sni.is_some() || !r.snis.is_empty();
@@ -351,7 +363,7 @@ pub fn compile_with(
                 ));
             }
         }
-        let route = compile_route(r, upstreams, services);
+        let route = compile_route(r, upstreams, services, lists);
         if let (Some(p), Some(b)) = (r.server_port, &route.balancer) {
             if b.tls && modes.udp.contains(p) {
                 warnings.push(format!(
@@ -375,6 +387,7 @@ fn compile_route(
     r: &RouteConf,
     upstreams: &plugins::Upstreams,
     services: &HashMap<&str, &Service>,
+    lists: &crate::lists::Catalog,
 ) -> Route {
     let mut errors = Vec::new();
     if r.protocol.is_some() {
@@ -393,6 +406,7 @@ fn compile_route(
     for (k, v) in &r.plugins {
         merged.insert(k.clone(), v.clone());
     }
+    lists.apply(&mut merged);
     for name in merged.keys() {
         if !PLUGINS.contains(&name.as_str()) {
             errors.push(format!("plugin {name} is not supported on stream routes"));

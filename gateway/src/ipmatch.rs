@@ -30,6 +30,7 @@ impl Net {
         Some(Net { addr, prefix })
     }
 
+    #[cfg(test)]
     fn contains(&self, ip: &IpAddr) -> bool {
         match (self.addr, ip) {
             (IpAddr::V4(net), IpAddr::V4(ip)) => {
@@ -45,21 +46,73 @@ impl Net {
     }
 }
 
+/// Sorted, merged address ranges, looked up by binary search: a list of
+/// thousands of networks costs a few comparisons per request.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct IpMatcher {
-    nets: Vec<Net>,
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+/// Sorts and merges overlapping or adjacent ranges.
+fn merge<T: Copy + Ord + num_like::Succ>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
+    ranges.sort_unstable();
+    let mut out: Vec<(T, T)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        match out.last_mut() {
+            Some(last) if start <= last.1.succ() => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
+mod num_like {
+    /// The next value, saturating at the top.
+    pub trait Succ {
+        fn succ(self) -> Self;
+    }
+    impl Succ for u32 {
+        fn succ(self) -> Self {
+            self.saturating_add(1)
+        }
+    }
+    impl Succ for u128 {
+        fn succ(self) -> Self {
+            self.saturating_add(1)
+        }
+    }
+}
+
+fn contains<T: Copy + Ord>(ranges: &[(T, T)], x: T) -> bool {
+    let i = ranges.partition_point(|r| r.0 <= x);
+    i > 0 && ranges[i - 1].1 >= x
 }
 
 impl IpMatcher {
     /// Fails on the first entry that is not an address or network.
     pub fn new<S: AsRef<str>>(entries: &[S]) -> Result<Self, String> {
-        let nets = entries
-            .iter()
-            .map(|e| {
-                Net::parse(e.as_ref()).ok_or_else(|| format!("invalid ip address: {}", e.as_ref()))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(IpMatcher { nets })
+        let (mut v4, mut v6) = (Vec::new(), Vec::new());
+        for e in entries {
+            let n = Net::parse(e.as_ref())
+                .ok_or_else(|| format!("invalid ip address: {}", e.as_ref()))?;
+            match n.addr {
+                IpAddr::V4(a) => {
+                    let host = u32::MAX.checked_shr(n.prefix as u32).unwrap_or(0);
+                    let start = u32::from(a) & !host;
+                    v4.push((start, start | host));
+                }
+                IpAddr::V6(a) => {
+                    let host = u128::MAX.checked_shr(n.prefix as u32).unwrap_or(0);
+                    let start = u128::from(a) & !host;
+                    v6.push((start, start | host));
+                }
+            }
+        }
+        Ok(IpMatcher {
+            v4: merge(v4),
+            v6: merge(v6),
+        })
     }
 
     /// False for anything that is not an IP address.
@@ -68,11 +121,13 @@ impl IpMatcher {
             return false;
         };
         // An IPv4-mapped IPv6 client (::ffff:10.0.0.1) matches IPv4 entries.
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
-            v4 => v4,
-        };
-        self.nets.iter().any(|n| n.contains(&ip))
+        match ip {
+            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => contains(&self.v4, u32::from(v4)),
+                None => contains(&self.v6, u128::from(v6)),
+            },
+            IpAddr::V4(v4) => contains(&self.v4, u32::from(v4)),
+        }
     }
 }
 
@@ -115,5 +170,51 @@ mod tests {
         );
         assert!(IpMatcher::new(&["example.com"]).is_err());
         assert!(IpMatcher::new(&["10.0.0.1/x"]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod range_tests {
+    use super::*;
+
+    /// The matcher answers as checking every entry would, for networks of
+    /// every size, overlapping or not, v4, v6 and mapped clients.
+    #[test]
+    fn answers_as_a_scan_of_every_entry() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..50 {
+            let mut entries = Vec::new();
+            for _ in 0..(next() % 200) {
+                let r = next();
+                if r % 3 == 0 {
+                    let a = std::net::Ipv6Addr::from(((next() as u128) << 64) | next() as u128);
+                    entries.push(format!("{a}/{}", next() % 129));
+                } else {
+                    let a = std::net::Ipv4Addr::from(next() as u32);
+                    entries.push(format!("{a}/{}", next() % 33));
+                }
+            }
+            let m = IpMatcher::new(&entries).unwrap();
+            let nets: Vec<Net> = entries.iter().map(|e| Net::parse(e).unwrap()).collect();
+            for _ in 0..300 {
+                let ip: IpAddr = if next() % 3 == 0 {
+                    std::net::Ipv6Addr::from(((next() as u128) << 64) | next() as u128).into()
+                } else {
+                    std::net::Ipv4Addr::from(next() as u32).into()
+                };
+                let want = nets.iter().any(|n| n.contains(&ip));
+                assert_eq!(m.matches(&ip.to_string()), want, "{ip} in {entries:?}");
+            }
+            // the entries' own first and last addresses
+            for n in &nets {
+                assert!(m.matches(&n.addr.to_string()), "{} in {entries:?}", n.addr);
+            }
+        }
     }
 }

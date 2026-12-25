@@ -384,6 +384,45 @@ runs any `global_rules` a snapshot carries.
   condition or stage) makes every request it applies to answer 503.
 - `$secret://` and `$env://` references resolve in flows as anywhere else.
 
+## Lists
+
+Named sets of values that many policies share: office networks, partner ranges, blocked
+countries, unwanted user agents. Edit a list once and every policy naming it follows. A
+fuseone-gw resource: the console edits them under **Lists**; the control plane stores
+and streams them as `lists`; a snapshot file can carry them too.
+
+```json
+{"lists": [
+  {"id": "offices", "name": "Office networks", "kind": "ip",
+   "items": [{"value": "10.1.0.0/16", "comment": "Recife"}, {"value": "2001:db8::/32"}]},
+  {"id": "latam", "kind": "country", "items": [{"value": "BR"}, {"value": "AR"}]}
+],
+ "routes": [{"id": "admin", "uri": "/admin/*", "plugins": {
+   "ip-restriction": {"whitelist": ["$list://offices", "192.0.2.7"]},
+   "geoip-restriction": {"allow": ["$list://latam", {"continent": "EU"}]}}}]}
+```
+
+| `kind` | Entries |
+|---|---|
+| `ip` | An IPv4 or IPv6 address or CIDR range (`10.0.0.0/8`, `::ffff:10.0.0.1`); no leading zeros, no zone. |
+| `country` | An ISO 3166-1 alpha-2 code, uppercase (`BR`). |
+| `string` | Any text, 1 to 512 bytes, trimmed (user agents, hosts, header values). |
+
+- **Where.** An array item that is exactly `"$list://<id>"`, in the plugins of routes,
+  services, consumers, consumer groups, plugin configs, global rules, platform flows and
+  stream routes, is replaced by the list's values, in order, before the plugin is built.
+  Any plugin taking a list of strings can use one: `ip-restriction`, `ua-restriction`,
+  `referer-restriction`, `client-ip-allowlist`, `geoip-restriction` (a bare country
+  code is a country rule) and so on. Elsewhere (inside a longer string, as an object
+  value) the text is left as it is.
+- **Fail closed.** A plugin naming a list that is missing, or that has an entry its kind
+  refuses, is not built: its route answers 503 rather than let traffic through with a
+  shorter list. The control plane refuses such writes and refuses to delete a list a
+  resource still names.
+- **Large lists are cheap.** IP lists, and `ip-restriction` with them, keep sorted,
+  merged ranges: a lookup is a binary search, whatever the size (up to 100 000 entries a
+  list).
+
 ## Upstreams
 
 Upstreams balance by weighted round robin or by consistent hashing (`type: chash`;

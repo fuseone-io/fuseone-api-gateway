@@ -562,9 +562,14 @@ fn strings_mut<'a>(v: &'a mut Value, out: &mut Vec<&'a mut String>) {
     }
 }
 
+/// The same whole or embedded reference that the resolver looks for.
+pub(crate) fn contains_reference(s: &str) -> bool {
+    is_ref(s) || embedded_ref(s).is_some()
+}
+
 fn has_ref(v: &Value) -> bool {
     match v {
-        Value::String(s) => is_ref(s) || embedded_ref(s).is_some(),
+        Value::String(s) => contains_reference(s),
         Value::Array(l) => l.iter().any(has_ref),
         Value::Object(m) => m.values().any(has_ref),
         _ => false,

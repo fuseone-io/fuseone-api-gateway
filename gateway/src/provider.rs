@@ -101,6 +101,7 @@ impl Source {
                     // Not an APISIX resource.
                     platform_flows: Vec::new(),
                     waf_profiles: Vec::new(),
+                    lists: Vec::new(),
                     protos: parse_admin_list(&protos)?,
                     stream_routes: parse_admin_list(&stream_routes)?,
                 })
@@ -137,6 +138,9 @@ impl Compose {
             snapshot.ssls.extend(ssls);
         }
         snapshot.remove_plugins(&self.skip_plugins);
+        for problem in crate::lists::before_secrets(&mut snapshot) {
+            warn!("{problem}: its references are refused");
+        }
         self.secrets.resolve(&mut snapshot).await;
         Ok(snapshot)
     }

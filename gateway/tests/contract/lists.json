@@ -1,0 +1,27 @@
+{
+  "accepted": [
+    {"name": "Offices", "kind": "ip", "items": [{"value": "10.1.0.0/16", "comment": "Recife"}, {"value": "192.0.2.7"}, {"value": "2001:db8::/32"}, {"value": "::ffff:10.0.0.1"}]},
+    {"kind": "country", "items": [{"value": "BR"}, {"value": "PT"}]},
+    {"kind": "string", "items": [{"value": "BadBot/1.0"}, {"value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]},
+    {"kind": "ip", "items": []}
+  ],
+  "unparseable": [
+    {"kind": "ip", "items": "10.0.0.1"},
+    {"kind": 1, "items": []},
+    {"kind": "ip", "items": [{"value": 1}]},
+    {"kind": "ip", "items": [{"value": "10.0.0.1", "comment": 3}]}
+  ],
+  "unusable": [
+    {"kind": "ip", "items": [{"value": "not-an-ip"}]},
+    {"kind": "ip", "items": [{"value": "10.0.0.0/33"}]},
+    {"kind": "ip", "items": [{"value": "10.0.0.0/08"}]},
+    {"kind": "ip", "items": [{"value": "10.0.0.0/+8"}]},
+    {"kind": "ip", "items": [{"value": "010.0.0.1"}]},
+    {"kind": "ip", "items": [{"value": "fe80::1%eth0"}]},
+    {"kind": "country", "items": [{"value": "br"}]},
+    {"kind": "country", "items": [{"value": "BRA"}]},
+    {"kind": "string", "items": [{"value": " "}]},
+    {"kind": "string", "items": [{"value": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"}]},
+    {"kind": "colour", "items": []}
+  ]
+}

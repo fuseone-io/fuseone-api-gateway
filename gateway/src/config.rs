@@ -38,6 +38,32 @@ pub struct Snapshot {
     /// Web application firewall profiles, bound to routes, services and
     /// platform flows by their `waf` entry (see `waf`).
     pub waf_profiles: Vec<WafProfile>,
+    /// Named lists (IPs, countries, strings) plugin settings reference as
+    /// `$list://<id>` (see `lists`).
+    pub lists: Vec<NamedList>,
+}
+
+/// A named list: values plugin settings reference as `$list://<id>`, so a
+/// set of addresses (or countries, or strings) is kept in one place. Not an
+/// APISIX resource.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NamedList {
+    #[serde(deserialize_with = "id_string")]
+    pub id: String,
+    pub name: Option<String>,
+    pub desc: Option<String>,
+    /// `ip` (addresses and CIDR networks), `country` (ISO 3166 codes) or
+    /// `string`.
+    pub kind: String,
+    pub items: Vec<ListItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ListItem {
+    pub value: String,
+    pub comment: Option<String>,
 }
 
 /// How the web application firewall inspects the requests bound to it: the
@@ -526,6 +552,31 @@ mod tests {
         }
         for flow in contract["unparseable"].as_array().unwrap() {
             assert!(parse(flow).is_err(), "parsed {flow}");
+        }
+    }
+
+    /// The console validates lists with the same examples
+    /// (backend/internal/handler/list_test.go): accepted lists parse and
+    /// expand, unusable ones parse but their references are refused.
+    #[test]
+    fn list_contract() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../tests/contract/lists.json")).unwrap();
+        let parse = |list: &Value| {
+            let mut list = list.clone();
+            list["id"] = Value::from("l");
+            Snapshot::from_json(&serde_json::json!({ "lists": [list] }).to_string())
+        };
+        for list in contract["accepted"].as_array().unwrap() {
+            let mut s = parse(list).unwrap_or_else(|e| panic!("refused {list}: {e}"));
+            assert!(crate::lists::expand(&mut s).is_empty(), "unusable {list}");
+        }
+        for list in contract["unparseable"].as_array().unwrap() {
+            assert!(parse(list).is_err(), "parsed {list}");
+        }
+        for list in contract["unusable"].as_array().unwrap() {
+            let mut s = parse(list).unwrap_or_else(|e| panic!("refused {list}: {e}"));
+            assert_eq!(crate::lists::expand(&mut s).len(), 1, "usable {list}");
         }
     }
 

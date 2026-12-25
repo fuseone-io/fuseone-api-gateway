@@ -132,6 +132,9 @@ func planRuleFlows(r repository.Reader, rules []repository.Entry, removeRules bo
 		if err != nil {
 			return nil, err
 		}
+		if err := listsExist(flow, r); err != nil {
+			return nil, err
+		}
 		writes = append(writes, repository.Write{Kind: "platform_flows", ID: id, Value: flow})
 		if removeRules {
 			writes = append(writes, repository.Write{Kind: "global_rules", ID: e.ID, Delete: true})
