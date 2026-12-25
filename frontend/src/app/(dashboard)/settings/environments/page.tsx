@@ -22,6 +22,9 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Separator } from "@/components/ui/separator"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
+import { canSaveEnvironment, engineOf, ENGINES, usesAdminApi } from "@/lib/environments"
+import type { EnvironmentEngine } from "@/types/environment"
 import {
   Sheet,
   SheetContent,
@@ -86,6 +89,7 @@ export default function EnvironmentsContent() {
   const [apiKey, setApiKey] = useState("")
   const [controlUrl, setControlUrl] = useState("")
   const [metricsUrl, setMetricsUrl] = useState("")
+  const [engine, setEngine] = useState<EnvironmentEngine>("fuseone-gw")
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -111,6 +115,7 @@ export default function EnvironmentsContent() {
     setApiKey("")
     setControlUrl("")
     setMetricsUrl("")
+    setEngine("fuseone-gw")
     setDialogOpen(true)
   }
 
@@ -125,6 +130,7 @@ export default function EnvironmentsContent() {
     setApiKey("")
     setControlUrl(env.control_url)
     setMetricsUrl(env.metrics_url)
+    setEngine(engineOf(env))
     setDialogOpen(true)
   }
 
@@ -140,6 +146,7 @@ export default function EnvironmentsContent() {
           admin_url: adminUrl,
           control_url: controlUrl,
           metrics_url: metricsUrl,
+          engine,
         }
         if (apiKey) data.api_key = apiKey
         await api.updateEnvironment(editing.id, data)
@@ -153,6 +160,7 @@ export default function EnvironmentsContent() {
           api_key: apiKey,
           control_url: controlUrl,
           metrics_url: metricsUrl,
+          engine,
         }
         await api.createEnvironment(data)
       }
@@ -244,7 +252,7 @@ export default function EnvironmentsContent() {
                   )}
                 </div>
                 <p className="text-xs text-muted-foreground truncate mt-0.5">
-                  {env.admin_url}
+                  {usesAdminApi(engineOf(env)) ? env.admin_url : t("engineFuseone")}
                 </p>
               </div>
 
@@ -388,10 +396,30 @@ export default function EnvironmentsContent() {
             </div>
             <Separator />
             <div className="grid gap-2">
+              <Label htmlFor="env-engine">{t("engine")}</Label>
+              <Select value={engine} onValueChange={(v) => setEngine(v as EnvironmentEngine)}>
+                <SelectTrigger id="env-engine">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {ENGINES.map((e) => (
+                    <SelectItem key={e.value} value={e.value}>
+                      {t(e.label)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                {t(ENGINES.find((e) => e.value === engine)?.hint ?? "engineFuseoneHint")}
+              </p>
+            </div>
+            {usesAdminApi(engine) && (
+            <>
+            <div className="grid gap-2">
               <Label htmlFor="env-admin-url">{t("adminUrl")}</Label>
               <Input
                 id="env-admin-url"
-                placeholder="http://apisix:9180"
+                placeholder="http://gateway:9180"
                 value={adminUrl}
                 onChange={(e) => setAdminUrl(e.target.value)}
               />
@@ -412,16 +440,18 @@ export default function EnvironmentsContent() {
               <Label htmlFor="env-control-url">{t("controlUrl")}</Label>
               <Input
                 id="env-control-url"
-                placeholder="http://apisix:9090"
+                placeholder="http://gateway:9090"
                 value={controlUrl}
                 onChange={(e) => setControlUrl(e.target.value)}
               />
             </div>
+            </>
+            )}
             <div className="grid gap-2">
               <Label htmlFor="env-metrics-url">{t("metricsUrl")}</Label>
               <Input
                 id="env-metrics-url"
-                placeholder="http://apisix:9091"
+                placeholder="http://gateway:9091"
                 value={metricsUrl}
                 onChange={(e) => setMetricsUrl(e.target.value)}
               />
@@ -431,7 +461,7 @@ export default function EnvironmentsContent() {
             <Button variant="outline" onClick={() => setDialogOpen(false)}>
               {tc("cancel")}
             </Button>
-            <Button onClick={handleSave} disabled={saving || !name || !adminUrl}>
+            <Button onClick={handleSave} disabled={saving || !canSaveEnvironment({ name, engine, adminUrl })}>
               {saving && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
               {editing ? tc("saveChanges") : t("createEnvironment")}
             </Button>

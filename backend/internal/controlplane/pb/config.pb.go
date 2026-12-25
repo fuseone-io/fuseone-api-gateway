@@ -1,3 +1,6 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
 // Control plane <-> data plane contract.
 //
 // A fuseone-gw data plane opens one Watch stream to the control plane, over
@@ -173,8 +176,12 @@ type ApplyReport struct {
 	Serving uint64 `protobuf:"varint,1,opt,name=serving,proto3" json:"serving,omitempty"`
 	// A revision it received and could not serve, 0 if none: it goes on
 	// serving the previous one. Why, in error.
-	Refused       uint64 `protobuf:"varint,2,opt,name=refused,proto3" json:"refused,omitempty"`
-	Error         string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	Refused uint64 `protobuf:"varint,2,opt,name=refused,proto3" json:"refused,omitempty"`
+	Error   string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
+	// What of the revision served could not be built, one line each, "route
+	// r1: script: ..." (the first 50): those resources answer 503 or are left
+	// out, the rest is served. Empty when all of it was built.
+	Errors        []string `protobuf:"bytes,4,rep,name=errors,proto3" json:"errors,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -230,6 +237,13 @@ func (x *ApplyReport) GetError() string {
 	return ""
 }
 
+func (x *ApplyReport) GetErrors() []string {
+	if x != nil {
+		return x.Errors
+	}
+	return nil
+}
+
 type ApplyAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -279,11 +293,12 @@ const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06config\x18\x03 \x01(\fR\x06config\"W\n" +
+	"\x06config\x18\x03 \x01(\fR\x06config\"o\n" +
 	"\vApplyReport\x12\x18\n" +
 	"\aserving\x18\x01 \x01(\x04R\aserving\x12\x18\n" +
 	"\arefused\x18\x02 \x01(\x04R\arefused\x12\x14\n" +
-	"\x05error\x18\x03 \x01(\tR\x05error\"\n" +
+	"\x05error\x18\x03 \x01(\tR\x05error\x12\x16\n" +
+	"\x06errors\x18\x04 \x03(\tR\x06errors\"\n" +
 	"\n" +
 	"\bApplyAck2\xbf\x01\n" +
 	"\x0fConfigDiscovery\x12Y\n" +

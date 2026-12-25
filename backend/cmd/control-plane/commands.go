@@ -228,6 +228,7 @@ func importConfig(ctx context.Context, args []string, out io.Writer) error {
 	fs := flags("import")
 	db := dbFlag(fs)
 	envSlug := fs.String("env", "", "the environment (slug) whose APISIX to copy")
+	force := fs.Bool("force", false, "import into an environment on fuseone-gw, replacing its configuration")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -242,6 +243,10 @@ func importConfig(ctx context.Context, args []string, out io.Writer) error {
 	}
 	if env.AdminURL == "" {
 		return fmt.Errorf("environment %s has no admin URL", env.Slug)
+	}
+	if env.Engine == service.EngineFuseoneGW && !*force {
+		return fmt.Errorf("environment %s is on fuseone-gw: its configuration is kept here, and an import "+
+			"from APISIX would replace it (--force to do so)", env.Slug)
 	}
 	client := service.NewAPISIXClient(&config.APISIXConfig{AdminURL: env.AdminURL, APIKey: env.APIKey}, newLogger())
 	rev, counts, err := service.ImportGatewayConfig(ctx, client, repository.NewGatewayConfigRepository(pool), env.ID)

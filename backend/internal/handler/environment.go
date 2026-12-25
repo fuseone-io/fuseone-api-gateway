@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -77,16 +78,38 @@ type createEnvironmentRequest struct {
 	Description string `json:"description"`
 	Color       string `json:"color"`
 	SortOrder   int    `json:"sort_order"`
-	AdminURL    string `json:"admin_url" binding:"required"`
+	AdminURL    string `json:"admin_url"`
 	APIKey      string `json:"api_key"`
 	ControlURL  string `json:"control_url"`
 	MetricsURL  string `json:"metrics_url"`
+	Engine      string `json:"engine"`
+}
+
+// environmentEngine is the engine an environment is saved with ("" is
+// apisix): APISIX needs its Admin API; fuseone-gw needs none.
+func environmentEngine(engine, adminURL string) (string, error) {
+	switch engine {
+	case "", service.EngineAPISIX:
+		if adminURL == "" {
+			return "", errors.New("admin_url is required for an environment on APISIX")
+		}
+		return service.EngineAPISIX, nil
+	case service.EngineFuseoneGW:
+		return engine, nil
+	}
+	return "", errors.New("engine must be apisix or fuseone-gw")
 }
 
 // Create creates a new environment.
 func (h *EnvironmentHandler) Create(c *gin.Context) {
 	var req createEnvironmentRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
+	engine, err := environmentEngine(req.Engine, req.AdminURL)
+	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -111,6 +134,7 @@ func (h *EnvironmentHandler) Create(c *gin.Context) {
 		APIKey:      req.APIKey,
 		ControlURL:  req.ControlURL,
 		MetricsURL:  req.MetricsURL,
+		Engine:      engine,
 		CreatedBy:   createdBy,
 	}
 
@@ -135,6 +159,7 @@ type updateEnvironmentRequest struct {
 	APIKey      *string `json:"api_key"`
 	ControlURL  *string `json:"control_url"`
 	MetricsURL  *string `json:"metrics_url"`
+	Engine      *string `json:"engine"`
 }
 
 // Update updates an environment.
@@ -187,6 +212,14 @@ func (h *EnvironmentHandler) Update(c *gin.Context) {
 	}
 	if req.MetricsURL != nil {
 		existing.MetricsURL = *req.MetricsURL
+	}
+	engine := existing.Engine
+	if req.Engine != nil {
+		engine = *req.Engine
+	}
+	if existing.Engine, err = environmentEngine(engine, existing.AdminURL); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
 	}
 
 	if err := h.repo.Update(c.Request.Context(), existing); err != nil {
@@ -263,6 +296,17 @@ func (h *EnvironmentHandler) TestConnection(c *gin.Context) {
 	}
 	if env == nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "environment not found"}})
+		return
+	}
+
+	// On fuseone-gw the configuration is in Postgres: nothing to connect to
+	// (the data planes' status says what they apply).
+	if env.Engine == service.EngineFuseoneGW {
+		c.JSON(http.StatusOK, gin.H{"data": gin.H{
+			"success":    true,
+			"message":    "Configuration kept by the control plane; see the data planes for what they apply",
+			"latency_ms": 0,
+		}})
 		return
 	}
 

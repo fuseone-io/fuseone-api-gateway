@@ -56,6 +56,10 @@ message ApplyReport {
   // serving the previous one. Why, in error.
   uint64 refused = 2;
   string error = 3;
+  // What of the revision served could not be built, one line each, "route
+  // r1: script: ..." (the first 50): those resources answer 503 or are left
+  // out, the rest is served. Empty when all of it was built.
+  repeated string errors = 4;
 }
 
 message ApplyAck {}

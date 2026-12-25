@@ -205,3 +205,18 @@ describe("GatewayTab", () => {
     view.unmount()
   })
 })
+
+it("counts only connected data planes as serving with errors, and keeps showing what they reported", async () => {
+  const reported = plane({ apply_errors: ["route b: script: timeout_ms"] })
+  vi.mocked(api.listDataPlanes)
+    .mockResolvedValueOnce({ revision: 77, data_planes: [reported] })
+    .mockRejectedValue(new Error("connection down"))
+  const view = show()
+  await tick(0)
+  expect(view.container.textContent).toContain("1 serving with errors")
+  await tick(5 * 60_000)
+  expect(view.container.textContent).toContain("Disconnected")
+  expect(view.container.textContent).toContain("route b: script: timeout_ms")
+  expect(view.container.textContent).not.toContain("1 serving with errors")
+  view.unmount()
+})

@@ -48,7 +48,8 @@ export function DataPlaneTrafficBadge({ traffic }: { traffic: DataPlaneTraffic }
   return <Badge className={TRAFFIC_STYLE[traffic]}>{t(`traffic.${traffic}`)}</Badge>
 }
 
-/** The revision it serves against the environment's, and a revision it refused. */
+/** The revision it serves against the environment's, what of it could not
+ * be built, and a revision it refused. */
 export function DataPlaneRevision({ dp, status, revision }: { dp: DataPlane; status: DataPlaneStatus; revision: number }) {
   const t = useTranslations("dataPlanes")
   const locale = useLocale()
@@ -69,6 +70,17 @@ export function DataPlaneRevision({ dp, status, revision }: { dp: DataPlane; sta
       {dp.applied_at && (
         <div className="text-xs text-muted-foreground">
           {t("confirmed", { when: relativeTime(dp.applied_at, locale, "") })}
+        </div>
+      )}
+      {status.errors.length > 0 && (
+        <div
+          className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-400"
+          title={status.errors.join("\n")}
+        >
+          <TriangleAlert className="h-3 w-3 shrink-0" />
+          <span className="truncate max-w-[260px]">
+            {t("servedWithErrors", { n: status.errors.length, first: status.errors[0] })}
+          </span>
         </div>
       )}
       {status.refused && (

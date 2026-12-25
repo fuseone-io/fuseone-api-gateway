@@ -31,7 +31,7 @@ func NewEnvironmentRepository(pool *pgxpool.Pool) *EnvironmentRepository {
 
 func (r *EnvironmentRepository) List(ctx context.Context) ([]model.Environment, error) {
 	query := `SELECT id, name, slug, description, color, sort_order, is_default,
-		admin_url, api_key, control_url, metrics_url, created_by, created_at, updated_at
+		admin_url, api_key, control_url, metrics_url, engine, created_by, created_at, updated_at
 		FROM environments ORDER BY sort_order, name`
 
 	rows, err := r.pool.Query(ctx, query)
@@ -45,7 +45,7 @@ func (r *EnvironmentRepository) List(ctx context.Context) ([]model.Environment, 
 		var e model.Environment
 		if err := rows.Scan(
 			&e.ID, &e.Name, &e.Slug, &e.Description, &e.Color, &e.SortOrder, &e.IsDefault,
-			&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
+			&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.Engine, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -56,13 +56,13 @@ func (r *EnvironmentRepository) List(ctx context.Context) ([]model.Environment, 
 
 func (r *EnvironmentRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.Environment, error) {
 	query := `SELECT id, name, slug, description, color, sort_order, is_default,
-		admin_url, api_key, control_url, metrics_url, created_by, created_at, updated_at
+		admin_url, api_key, control_url, metrics_url, engine, created_by, created_at, updated_at
 		FROM environments WHERE id = $1`
 
 	var e model.Environment
 	err := r.pool.QueryRow(ctx, query, id).Scan(
 		&e.ID, &e.Name, &e.Slug, &e.Description, &e.Color, &e.SortOrder, &e.IsDefault,
-		&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
+		&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.Engine, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -75,13 +75,13 @@ func (r *EnvironmentRepository) GetByID(ctx context.Context, id uuid.UUID) (*mod
 
 func (r *EnvironmentRepository) GetDefault(ctx context.Context) (*model.Environment, error) {
 	query := `SELECT id, name, slug, description, color, sort_order, is_default,
-		admin_url, api_key, control_url, metrics_url, created_by, created_at, updated_at
+		admin_url, api_key, control_url, metrics_url, engine, created_by, created_at, updated_at
 		FROM environments WHERE is_default = TRUE LIMIT 1`
 
 	var e model.Environment
 	err := r.pool.QueryRow(ctx, query).Scan(
 		&e.ID, &e.Name, &e.Slug, &e.Description, &e.Color, &e.SortOrder, &e.IsDefault,
-		&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
+		&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.Engine, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -94,13 +94,13 @@ func (r *EnvironmentRepository) GetDefault(ctx context.Context) (*model.Environm
 
 func (r *EnvironmentRepository) GetBySlug(ctx context.Context, slug string) (*model.Environment, error) {
 	query := `SELECT id, name, slug, description, color, sort_order, is_default,
-		admin_url, api_key, control_url, metrics_url, created_by, created_at, updated_at
+		admin_url, api_key, control_url, metrics_url, engine, created_by, created_at, updated_at
 		FROM environments WHERE slug = $1`
 
 	var e model.Environment
 	err := r.pool.QueryRow(ctx, query, slug).Scan(
 		&e.ID, &e.Name, &e.Slug, &e.Description, &e.Color, &e.SortOrder, &e.IsDefault,
-		&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
+		&e.AdminURL, &e.APIKey, &e.ControlURL, &e.MetricsURL, &e.Engine, &e.CreatedBy, &e.CreatedAt, &e.UpdatedAt,
 	)
 	if err != nil {
 		if err == pgx.ErrNoRows {
@@ -113,24 +113,25 @@ func (r *EnvironmentRepository) GetBySlug(ctx context.Context, slug string) (*mo
 
 func (r *EnvironmentRepository) Create(ctx context.Context, env *model.Environment) error {
 	query := `INSERT INTO environments (name, slug, description, color, sort_order, is_default,
-		admin_url, api_key, control_url, metrics_url, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-		RETURNING id, created_at, updated_at`
+		admin_url, api_key, control_url, metrics_url, created_by, engine)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE(NULLIF($12, ''), 'apisix'))
+		RETURNING id, engine, created_at, updated_at`
 
 	return r.pool.QueryRow(ctx, query,
 		env.Name, env.Slug, env.Description, env.Color, env.SortOrder, env.IsDefault,
-		env.AdminURL, env.APIKey, env.ControlURL, env.MetricsURL, env.CreatedBy,
-	).Scan(&env.ID, &env.CreatedAt, &env.UpdatedAt)
+		env.AdminURL, env.APIKey, env.ControlURL, env.MetricsURL, env.CreatedBy, env.Engine,
+	).Scan(&env.ID, &env.Engine, &env.CreatedAt, &env.UpdatedAt)
 }
 
 func (r *EnvironmentRepository) Update(ctx context.Context, env *model.Environment) error {
 	query := `UPDATE environments SET name=$1, slug=$2, description=$3, color=$4, sort_order=$5,
-		admin_url=$6, api_key=$7, control_url=$8, metrics_url=$9, updated_at=NOW()
+		admin_url=$6, api_key=$7, control_url=$8, metrics_url=$9,
+		engine=COALESCE(NULLIF($11, ''), engine), updated_at=NOW()
 		WHERE id=$10`
 
 	_, err := r.pool.Exec(ctx, query,
 		env.Name, env.Slug, env.Description, env.Color, env.SortOrder,
-		env.AdminURL, env.APIKey, env.ControlURL, env.MetricsURL, env.ID,
+		env.AdminURL, env.APIKey, env.ControlURL, env.MetricsURL, env.ID, env.Engine,
 	)
 	return err
 }

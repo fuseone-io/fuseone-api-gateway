@@ -1,6 +1,10 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+/** The gateway an environment's configuration is written to: an Admin API,
+ * or the FuseOne Gateway's control plane alone. */
+export type EnvironmentEngine = "apisix" | "fuseone-gw"
+
 export interface Environment {
   id: string
   name: string
@@ -12,6 +16,7 @@ export interface Environment {
   admin_url: string
   control_url: string
   metrics_url: string
+  engine?: EnvironmentEngine
   created_by?: string
   created_at: string
   updated_at: string
@@ -22,10 +27,11 @@ export interface CreateEnvironmentRequest {
   slug: string
   description?: string
   color?: string
-  admin_url: string
+  admin_url?: string
   api_key?: string
   control_url?: string
   metrics_url?: string
+  engine?: EnvironmentEngine
 }
 
 export interface UpdateEnvironmentRequest {
@@ -37,6 +43,7 @@ export interface UpdateEnvironmentRequest {
   api_key?: string
   control_url?: string
   metrics_url?: string
+  engine?: EnvironmentEngine
 }
 
 export interface TestConnectionResult {
