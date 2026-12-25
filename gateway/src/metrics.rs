@@ -38,6 +38,7 @@ pub struct Metrics {
     pub callout_seconds: HistogramVec,
     pub scripts: IntCounterVec,
     pub script_seconds: HistogramVec,
+    pub client_ip_allowlist: IntCounterVec,
     pub hmac_signatures: IntCounterVec,
 }
 
@@ -203,6 +204,14 @@ pub fn metrics() -> &'static Metrics {
             "script plugin calls, by route, phase and outcome: ok, responded, \
              error, timeout or memory",
             &["route", "phase", "outcome"]
+        )
+        .unwrap(),
+        client_ip_allowlist: register_int_counter_vec!(
+            "fuseone_gw_client_ip_allowlist_total",
+            "client-ip-allowlist checks, by route and outcome: ok, unknown_allowed, \
+             preflight, forbidden, unknown_client, mismatch, no_client_id, \
+             unsupported_grant, invalid_request or too_large",
+            &["route", "outcome"]
         )
         .unwrap(),
         script_seconds: register_histogram_vec!(
