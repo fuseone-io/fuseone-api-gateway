@@ -5,7 +5,7 @@
 
 import { useCallback, useEffect, useState, useMemo } from "react"
 import { useTranslations } from "next-intl"
-import { savedSecrets } from "@/lib/analytics-secrets"
+import { apiSlot, savedSecrets, slotConnections } from "@/lib/analytics-secrets"
 import {
   Activity,
   BarChart3,
@@ -34,7 +34,7 @@ import { Slider } from "@/components/ui/slider"
 import { Switch } from "@/components/ui/switch"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { useSearchParams, useRouter } from "next/navigation"
-import { api } from "@/lib/api-client"
+import { api, ApiError } from "@/lib/api-client"
 import type { TracingStatus, AnalyticsBackendType, MetricsBackendType, BackendConfig } from "@/types/trace"
 import { toast } from "sonner"
 
@@ -66,6 +66,8 @@ export default function TracingContent() {
   const t = useTranslations("settings.tracing")
   // credentials are never read back: which are saved (kept when left empty)
   const [saved, setSaved] = useState(() => savedSecrets(null))
+  // the stored backends, without credentials: each tab shows its own
+  const [backendSettings, setBackendSettings] = useState<Record<string, unknown> | null>(null)
   const tc = useTranslations("common")
   const searchParams = useSearchParams()
   const router = useRouter()
@@ -131,7 +133,7 @@ export default function TracingContent() {
 
   const fetchStatus = useCallback(async () => {
     try {
-      const [tracingData, backendStatus, backendSettings] = await Promise.all([
+      const [tracingData, backendStatus, storedSettings] = await Promise.all([
         api.getTracingStatus().catch(() => null),
         api.getAnalyticsBackendStatus().catch(() => null),
         (api.getSetting("analytics_backend") as Promise<Record<string, unknown> | null>).catch(() => null),
@@ -150,38 +152,38 @@ export default function TracingContent() {
         setActiveMetricsBackend(metricsType)
         setSelectedMetricsBackend(metricsType)
       }
-      if (backendSettings) {
-        setSaved(savedSecrets(backendSettings))
-        const tb = backendSettings.trace_backend as Record<string, unknown> | undefined
-        const mb = backendSettings.metrics_backend as Record<string, unknown> | undefined
-        const chConfig = (tb?.clickhouse || mb?.clickhouse || backendSettings.clickhouse) as Record<string, string> | undefined
-        const esConfig = (tb?.elasticsearch || mb?.elasticsearch || backendSettings.elasticsearch) as Record<string, unknown> | undefined
-        const promConfig = (mb?.prometheus) as Record<string, string> | undefined
-        if (chConfig) {
-          setChAddr(chConfig.addr || "localhost:9000")
-          setChDatabase(chConfig.database || "fuseone_analytics")
-          setChUser(chConfig.user || "fuseone")
-          setChPassword("")
-        }
-        if (esConfig) {
-          setEsAddresses((esConfig.addresses as string[])?.join(", ") || "http://localhost:9200")
-          setEsUsername((esConfig.username as string) || "")
-          setEsPassword("")
-          setEsApiKey("")
-          setEsIndexPrefix((esConfig.index_prefix as string) || "fuseone")
-        }
-        if (promConfig) {
-          setPromUrl(promConfig.url || "http://localhost:9090")
-          setPromUsername(promConfig.username || "")
-          setPromPassword("")
-        }
-      }
+      if (storedSettings) setBackendSettings(storedSettings)
     } finally {
       setLoading(false)
     }
   }, [])
 
   useEffect(() => { fetchStatus() }, [fetchStatus])
+
+  // the connection fields show the saved ones of the tab open
+  useEffect(() => {
+    if (!backendSettings) return
+    setSaved(savedSecrets(backendSettings, activeSubtab))
+    const { clickhouse: chConfig, elasticsearch: esConfig, prometheus: promConfig } = slotConnections(backendSettings, activeSubtab)
+    if (chConfig) {
+      setChAddr((chConfig.addr as string) || "localhost:9000")
+      setChDatabase((chConfig.database as string) || "fuseone_analytics")
+      setChUser((chConfig.user as string) || "fuseone")
+      setChPassword("")
+    }
+    if (esConfig) {
+      setEsAddresses((esConfig.addresses as string[])?.join(", ") || "http://localhost:9200")
+      setEsUsername((esConfig.username as string) || "")
+      setEsPassword("")
+      setEsApiKey("")
+      setEsIndexPrefix((esConfig.index_prefix as string) || "fuseone")
+    }
+    if (promConfig) {
+      setPromUrl((promConfig.url as string) || "http://localhost:9090")
+      setPromUsername((promConfig.username as string) || "")
+      setPromPassword("")
+    }
+  }, [backendSettings, activeSubtab])
 
   const hasTracingChanges =
     enabled !== original.enabled ||
@@ -206,6 +208,7 @@ export default function TracingContent() {
     try {
       const result = await api.testClickHouseConnection({
         addr: chAddr.trim(), database: chDatabase.trim(), user: chUser.trim(), password: chPassword,
+        slot: apiSlot(activeSubtab),
       })
       setChTestResult(result)
       result.ok ? toast.success(t("connectionSuccessful")) : toast.error(result.message)
@@ -221,6 +224,7 @@ export default function TracingContent() {
       const result = await api.testElasticsearchConnection({
         addresses: esAddresses.split(",").map((a) => a.trim()).filter(Boolean),
         username: esUsername.trim(), password: esPassword, api_key: esApiKey.trim(),
+        slot: apiSlot(activeSubtab),
       })
       setEsTestResult(result)
       result.ok ? toast.success(t("connectionSuccessful")) : toast.error(result.message)
@@ -260,13 +264,24 @@ export default function TracingContent() {
     return config
   }
 
+  // the stored backends again, after a switch stored them (or another
+  // instance's did, a conflict): the fields show what is saved now
+  const reloadStored = () => {
+    (api.getSetting("analytics_backend") as Promise<Record<string, unknown> | null>)
+      .then((stored) => { if (stored) setBackendSettings(stored) })
+      .catch(() => {})
+  }
+  const conflicted = (err: unknown) => err instanceof ApiError && err.status === 409
+
   const handleSwitchTraceBackend = async () => {
     setTraceSaving(true)
     try {
       await api.switchTraceBackend(buildBackendConfig(selectedTraceBackend))
       setActiveTraceBackend(selectedTraceBackend)
+      reloadStored()
       toast.success(t("traceSwitchedTo", { backend: TRACE_BACKEND_KEYS.find((o) => o.value === selectedTraceBackend)?.label || "" }))
     } catch (err) {
+      if (conflicted(err)) reloadStored()
       toast.error(err instanceof Error ? err.message : t("failedToSwitchBackend"))
     } finally { setTraceSaving(false) }
   }
@@ -276,8 +291,10 @@ export default function TracingContent() {
     try {
       await api.switchMetricsBackend(buildBackendConfig(selectedMetricsBackend))
       setActiveMetricsBackend(selectedMetricsBackend)
+      reloadStored()
       toast.success(t("metricsSwitchedTo", { backend: METRICS_BACKEND_KEYS.find((o) => o.value === selectedMetricsBackend)?.label || "" }))
     } catch (err) {
+      if (conflicted(err)) reloadStored()
       toast.error(err instanceof Error ? err.message : t("failedToSwitchBackend"))
     } finally { setMetricsSaving(false) }
   }

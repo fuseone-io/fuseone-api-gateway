@@ -114,204 +114,179 @@ func (p *AnalyticsProxy) IsExternalMetrics() bool {
 	return t == BackendPrometheus || t == BackendVictoriaMetrics
 }
 
-// ---------- Switch BOTH (backward compat) ----------
+// ---------- Candidates: connected, then published ----------
+
+// BackendTarget is a backend to connect to: the fields of its Type.
+type BackendTarget struct {
+	Type AnalyticsBackendType
+	// ClickHouse
+	Addr, Database string
+	// Elasticsearch
+	Addresses           []string
+	APIKey, IndexPrefix string
+	// Prometheus, VictoriaMetrics
+	URL      string
+	Resolver RouteIDResolver
+	// ClickHouse, Elasticsearch, Prometheus
+	User, Password string
+}
+
+// Candidate is a backend connected and checked, not in use yet: Publish
+// puts it in use, Discard lets it go.
+type Candidate struct {
+	trace   *TraceBackendInfo
+	metrics *MetricsBackendInfo
+	discard func()
+	target  BackendTarget
+}
+
+// Discard closes what c connected (nothing once it is published).
+func (c *Candidate) Discard() {
+	if c != nil && c.discard != nil {
+		c.discard()
+		c.discard = nil
+	}
+}
+
+// ConnectTrace connects t as a trace backend.
+func (p *AnalyticsProxy) ConnectTrace(ctx context.Context, t BackendTarget) (*Candidate, error) {
+	return p.connect(ctx, t, true, false)
+}
+
+// ConnectMetrics connects t as a metrics backend.
+func (p *AnalyticsProxy) ConnectMetrics(ctx context.Context, t BackendTarget) (*Candidate, error) {
+	return p.connect(ctx, t, false, true)
+}
+
+// ConnectBoth connects t as the trace and the metrics backend.
+func (p *AnalyticsProxy) ConnectBoth(ctx context.Context, t BackendTarget) (*Candidate, error) {
+	return p.connect(ctx, t, true, true)
+}
+
+func (p *AnalyticsProxy) connect(ctx context.Context, t BackendTarget, trace, metrics bool) (*Candidate, error) {
+	c := &Candidate{target: t, discard: func() {}}
+	switch t.Type {
+	case BackendPostgreSQL:
+		if trace {
+			c.trace = &TraceBackendInfo{Type: t.Type, Querier: NewTraceRepository(p.pgPool), closeFn: func() {}}
+		}
+		if metrics {
+			c.metrics = &MetricsBackendInfo{Type: t.Type, Querier: NewMetricsRepository(p.pgPool), closeFn: func() {}}
+		}
+
+	case BackendClickHouse:
+		conn, err := NewClickHouseConn(t.Addr, t.Database, t.User, t.Password)
+		if err != nil {
+			return nil, fmt.Errorf("clickhouse connect: %w", err)
+		}
+		if err := conn.Ping(ctx); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("clickhouse ping: %w", err)
+		}
+		if err := EnsureClickHouseSchema(ctx, conn); err != nil {
+			conn.Close()
+			return nil, fmt.Errorf("clickhouse schema: %w", err)
+		}
+		// the connection is closed once every backend using it is replaced
+		var users atomic.Int32
+		release := func() {
+			if users.Add(-1) == 0 {
+				conn.Close()
+			}
+		}
+		if trace {
+			users.Add(1)
+			c.trace = &TraceBackendInfo{Type: t.Type, Querier: NewClickHouseTraceRepository(conn), closeFn: release}
+		}
+		if metrics {
+			users.Add(1)
+			c.metrics = &MetricsBackendInfo{Type: t.Type, Querier: NewClickHouseMetricsRepository(conn), closeFn: release}
+		}
+		c.discard = func() { conn.Close() }
+
+	case BackendElasticsearch:
+		client, err := NewElasticsearchClient(t.Addresses, t.User, t.Password, t.APIKey)
+		if err != nil {
+			return nil, fmt.Errorf("elasticsearch connect: %w", err)
+		}
+		if err := PingElasticsearch(client); err != nil {
+			return nil, fmt.Errorf("elasticsearch ping: %w", err)
+		}
+		prefix := t.IndexPrefix
+		if prefix == "" {
+			prefix = "fuseone"
+		}
+		if err := EnsureElasticsearchSchema(ctx, client, prefix); err != nil {
+			return nil, fmt.Errorf("elasticsearch schema: %w", err)
+		}
+		if trace {
+			c.trace = &TraceBackendInfo{Type: t.Type, Querier: NewESTraceRepository(client, prefix), closeFn: func() {}}
+		}
+		if metrics {
+			c.metrics = &MetricsBackendInfo{Type: t.Type, Querier: NewESMetricsRepository(client, prefix), closeFn: func() {}}
+		}
+
+	case BackendPrometheus, BackendVictoriaMetrics:
+		if trace {
+			return nil, fmt.Errorf("invalid trace backend type: %s", t.Type)
+		}
+		client := NewPrometheusClient(t.URL, t.User, t.Password)
+		if err := client.TestConnection(ctx); err != nil {
+			return nil, fmt.Errorf("prometheus connect: %w", err)
+		}
+		c.metrics = &MetricsBackendInfo{Type: t.Type, Querier: NewPrometheusMetricsRepository(client, t.Resolver), closeFn: func() {}}
+
+	default:
+		return nil, fmt.Errorf("invalid backend type: %s", t.Type)
+	}
+	return c, nil
+}
+
+// Publish puts c in use, in place of the backends it replaces.
+func (p *AnalyticsProxy) Publish(c *Candidate) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if c.trace != nil {
+		p.switchTraceLocked(c.trace.Type, c.trace.Querier, c.trace.closeFn)
+	}
+	if c.metrics != nil {
+		p.switchMetricsLocked(c.metrics.Type, c.metrics.Querier, c.metrics.closeFn)
+	}
+	c.discard = nil
+	p.logger.Info("analytics backend switched", zap.String("type", string(c.target.Type)),
+		zap.Bool("trace", c.trace != nil), zap.Bool("metrics", c.metrics != nil))
+}
+
+// connectAndPublish connects t and puts it in use.
+func (p *AnalyticsProxy) connectAndPublish(ctx context.Context, t BackendTarget, trace, metrics bool) error {
+	c, err := p.connect(ctx, t, trace, metrics)
+	if err != nil {
+		return err
+	}
+	p.Publish(c)
+	return nil
+}
+
+// ---------- Switch at once (connect and publish) ----------
 
 // SwitchToPostgreSQL reverts both backends to the built-in PostgreSQL.
 func (p *AnalyticsProxy) SwitchToPostgreSQL() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	p.switchTraceLocked(BackendPostgreSQL, NewTraceRepository(p.pgPool), func() {})
-	p.switchMetricsLocked(BackendPostgreSQL, NewMetricsRepository(p.pgPool), func() {})
-	p.logger.Info("analytics backend switched to PostgreSQL (both)")
+	_ = p.connectAndPublish(context.Background(), BackendTarget{Type: BackendPostgreSQL}, true, true)
 }
 
 // SwitchToClickHouse connects to ClickHouse and swaps both backends.
 func (p *AnalyticsProxy) SwitchToClickHouse(ctx context.Context, addr, database, user, password string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	conn, err := NewClickHouseConn(addr, database, user, password)
-	if err != nil {
-		return fmt.Errorf("clickhouse connect: %w", err)
-	}
-	if err := conn.Ping(ctx); err != nil {
-		conn.Close()
-		return fmt.Errorf("clickhouse ping: %w", err)
-	}
-	if err := EnsureClickHouseSchema(ctx, conn); err != nil {
-		conn.Close()
-		return fmt.Errorf("clickhouse schema: %w", err)
-	}
-
-	// closeFn is shared — only close once when both are replaced
-	closed := false
-	closeFn := func() {
-		if !closed {
-			closed = true
-			conn.Close()
-		}
-	}
-
-	p.switchTraceLocked(BackendClickHouse, NewClickHouseTraceRepository(conn), closeFn)
-	p.switchMetricsLocked(BackendClickHouse, NewClickHouseMetricsRepository(conn), func() {})
-	p.logger.Info("analytics backend switched to ClickHouse (both)", zap.String("addr", addr))
-	return nil
+	return p.connectAndPublish(ctx, BackendTarget{Type: BackendClickHouse, Addr: addr, Database: database, User: user, Password: password}, true, true)
 }
-
-// SwitchToElasticsearch connects to ES and swaps both backends.
-func (p *AnalyticsProxy) SwitchToElasticsearch(ctx context.Context, addresses []string, username, password, apiKey, indexPrefix string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	client, err := NewElasticsearchClient(addresses, username, password, apiKey)
-	if err != nil {
-		return fmt.Errorf("elasticsearch connect: %w", err)
-	}
-	if err := PingElasticsearch(client); err != nil {
-		return fmt.Errorf("elasticsearch ping: %w", err)
-	}
-	if indexPrefix == "" {
-		indexPrefix = "fuseone"
-	}
-	if err := EnsureElasticsearchSchema(ctx, client, indexPrefix); err != nil {
-		return fmt.Errorf("elasticsearch schema: %w", err)
-	}
-
-	p.switchTraceLocked(BackendElasticsearch, NewESTraceRepository(client, indexPrefix), func() {})
-	p.switchMetricsLocked(BackendElasticsearch, NewESMetricsRepository(client, indexPrefix), func() {})
-	p.logger.Info("analytics backend switched to Elasticsearch (both)", zap.Strings("addresses", addresses))
-	return nil
-}
-
-// ---------- Switch Trace only ----------
-
-// SwitchTraceToPostgreSQL switches only the trace backend to PostgreSQL.
-func (p *AnalyticsProxy) SwitchTraceToPostgreSQL() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.switchTraceLocked(BackendPostgreSQL, NewTraceRepository(p.pgPool), func() {})
-	p.logger.Info("trace backend switched to PostgreSQL")
-}
-
-// SwitchTraceToClickHouse switches only the trace backend to ClickHouse.
-func (p *AnalyticsProxy) SwitchTraceToClickHouse(ctx context.Context, addr, database, user, password string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	conn, err := NewClickHouseConn(addr, database, user, password)
-	if err != nil {
-		return fmt.Errorf("clickhouse connect: %w", err)
-	}
-	if err := conn.Ping(ctx); err != nil {
-		conn.Close()
-		return fmt.Errorf("clickhouse ping: %w", err)
-	}
-	if err := EnsureClickHouseSchema(ctx, conn); err != nil {
-		conn.Close()
-		return fmt.Errorf("clickhouse schema: %w", err)
-	}
-
-	p.switchTraceLocked(BackendClickHouse, NewClickHouseTraceRepository(conn), func() { conn.Close() })
-	p.logger.Info("trace backend switched to ClickHouse", zap.String("addr", addr))
-	return nil
-}
-
-// SwitchTraceToElasticsearch switches only the trace backend to Elasticsearch.
-func (p *AnalyticsProxy) SwitchTraceToElasticsearch(ctx context.Context, addresses []string, username, password, apiKey, indexPrefix string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	client, err := NewElasticsearchClient(addresses, username, password, apiKey)
-	if err != nil {
-		return fmt.Errorf("elasticsearch connect: %w", err)
-	}
-	if err := PingElasticsearch(client); err != nil {
-		return fmt.Errorf("elasticsearch ping: %w", err)
-	}
-	if indexPrefix == "" {
-		indexPrefix = "fuseone"
-	}
-	if err := EnsureElasticsearchSchema(ctx, client, indexPrefix); err != nil {
-		return fmt.Errorf("elasticsearch schema: %w", err)
-	}
-
-	p.switchTraceLocked(BackendElasticsearch, NewESTraceRepository(client, indexPrefix), func() {})
-	p.logger.Info("trace backend switched to Elasticsearch", zap.Strings("addresses", addresses))
-	return nil
-}
-
-// ---------- Switch Metrics only ----------
 
 // SwitchMetricsToPostgreSQL switches only the metrics backend to PostgreSQL.
 func (p *AnalyticsProxy) SwitchMetricsToPostgreSQL() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.switchMetricsLocked(BackendPostgreSQL, NewMetricsRepository(p.pgPool), func() {})
-	p.logger.Info("metrics backend switched to PostgreSQL")
-}
-
-// SwitchMetricsToClickHouse switches only the metrics backend to ClickHouse.
-func (p *AnalyticsProxy) SwitchMetricsToClickHouse(ctx context.Context, addr, database, user, password string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	conn, err := NewClickHouseConn(addr, database, user, password)
-	if err != nil {
-		return fmt.Errorf("clickhouse connect: %w", err)
-	}
-	if err := conn.Ping(ctx); err != nil {
-		conn.Close()
-		return fmt.Errorf("clickhouse ping: %w", err)
-	}
-	if err := EnsureClickHouseSchema(ctx, conn); err != nil {
-		conn.Close()
-		return fmt.Errorf("clickhouse schema: %w", err)
-	}
-
-	p.switchMetricsLocked(BackendClickHouse, NewClickHouseMetricsRepository(conn), func() { conn.Close() })
-	p.logger.Info("metrics backend switched to ClickHouse", zap.String("addr", addr))
-	return nil
-}
-
-// SwitchMetricsToElasticsearch switches only the metrics backend to Elasticsearch.
-func (p *AnalyticsProxy) SwitchMetricsToElasticsearch(ctx context.Context, addresses []string, username, password, apiKey, indexPrefix string) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	client, err := NewElasticsearchClient(addresses, username, password, apiKey)
-	if err != nil {
-		return fmt.Errorf("elasticsearch connect: %w", err)
-	}
-	if err := PingElasticsearch(client); err != nil {
-		return fmt.Errorf("elasticsearch ping: %w", err)
-	}
-	if indexPrefix == "" {
-		indexPrefix = "fuseone"
-	}
-	if err := EnsureElasticsearchSchema(ctx, client, indexPrefix); err != nil {
-		return fmt.Errorf("elasticsearch schema: %w", err)
-	}
-
-	p.switchMetricsLocked(BackendElasticsearch, NewESMetricsRepository(client, indexPrefix), func() {})
-	p.logger.Info("metrics backend switched to Elasticsearch", zap.Strings("addresses", addresses))
-	return nil
+	_ = p.connectAndPublish(context.Background(), BackendTarget{Type: BackendPostgreSQL}, false, true)
 }
 
 // SwitchMetricsToPrometheus switches metrics to an external Prometheus/VictoriaMetrics.
 func (p *AnalyticsProxy) SwitchMetricsToPrometheus(ctx context.Context, backendType AnalyticsBackendType, baseURL, username, password string, resolver RouteIDResolver) error {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	client := NewPrometheusClient(baseURL, username, password)
-	if err := client.TestConnection(ctx); err != nil {
-		return fmt.Errorf("prometheus connect: %w", err)
-	}
-
-	repo := NewPrometheusMetricsRepository(client, resolver)
-	p.switchMetricsLocked(backendType, repo, func() {})
-	p.logger.Info("metrics backend switched to external", zap.String("type", string(backendType)), zap.String("url", baseURL))
-	return nil
+	return p.connectAndPublish(ctx, BackendTarget{Type: backendType, URL: baseURL, User: username, Password: password, Resolver: resolver}, false, true)
 }
 
 // ---------- Internal swap helpers ----------

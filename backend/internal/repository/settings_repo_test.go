@@ -13,7 +13,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
-func TestASettingCanBeDeleted(t *testing.T) {
+func TestASwapWritesOnlyOverWhatWasRead(t *testing.T) {
 	ctx := context.Background()
 	pool, _ := testdb.Pool(t)
 	var user uuid.UUID
@@ -21,17 +21,45 @@ func TestASettingCanBeDeleted(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo := NewSettingsRepository(pool)
-	if err := repo.Upsert(ctx, "deleted_setting", json.RawMessage(`{"a":1}`), user); err != nil {
+	get := func(key string) string {
+		raw, err := repo.Get(ctx, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(raw)
+	}
+	// none stored: written only while still none
+	if ok, err := repo.Swap(ctx, "swapped", nil, json.RawMessage(`{"v": 1}`), user); err != nil || !ok {
+		t.Fatalf("first swap: %t %v", ok, err)
+	}
+	if ok, err := repo.Swap(ctx, "swapped", nil, json.RawMessage(`{"v": 2}`), user); err != nil || ok {
+		t.Fatalf("a second first write: %t %v", ok, err)
+	}
+	// over a value: written only while it is the one read
+	read := json.RawMessage(get("swapped"))
+	if ok, err := repo.Swap(ctx, "swapped", json.RawMessage(`{"v": 0}`), json.RawMessage(`{"v": 3}`), user); err != nil || ok {
+		t.Fatalf("over a value not read: %t %v", ok, err)
+	}
+	if got := get("swapped"); got != `{"v": 1}` {
+		t.Fatalf("stored %s", got)
+	}
+	// the keys dropped go in the same write, and only when it is done
+	if err := repo.Upsert(ctx, "old_copy", json.RawMessage(`{"secret": "x"}`), user); err != nil {
 		t.Fatal(err)
 	}
-	if err := repo.Delete(ctx, "deleted_setting"); err != nil {
-		t.Fatal(err)
+	if ok, _ := repo.Swap(ctx, "swapped", nil, json.RawMessage(`{"v": 4}`), user, "old_copy"); ok {
+		t.Fatal("a refused swap was written")
 	}
-	if raw, err := repo.Get(ctx, "deleted_setting"); err != nil || raw != nil {
-		t.Errorf("after delete: %s, %v", raw, err)
+	if get("old_copy") == "" {
+		t.Fatal("a refused swap dropped a key")
 	}
-	// deleting what is not there is no error
-	if err := repo.Delete(ctx, "deleted_setting"); err != nil {
-		t.Error(err)
+	if ok, err := repo.Swap(ctx, "swapped", read, json.RawMessage(`{"v": 5}`), user, "old_copy"); err != nil || !ok {
+		t.Fatalf("over the value read: %t %v", ok, err)
+	}
+	if got := get("swapped"); got != `{"v": 5}` {
+		t.Errorf("stored %s", got)
+	}
+	if got := get("old_copy"); got != "" {
+		t.Errorf("dropped key still stored: %s", got)
 	}
 }
