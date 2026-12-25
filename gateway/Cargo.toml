@@ -26,6 +26,7 @@ env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 arc-swap = "1"
+maxminddb = "0.34"
 rand = "0.8"
 flate2 = "1"
 regex = "1"

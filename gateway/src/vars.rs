@@ -28,6 +28,9 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
             .find(|(k, _)| k == v)
             .map(|(_, v)| b(v.as_str()));
     }
+    if let Some(g) = name.strip_prefix("geoip_") {
+        return ctx.geo(req)?.var(g).map(Cow::Owned);
+    }
     if let Some(p) = name.strip_prefix("uri_param_") {
         return ctx
             .uri_params

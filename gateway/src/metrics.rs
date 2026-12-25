@@ -38,6 +38,8 @@ pub struct Metrics {
     pub callout_seconds: HistogramVec,
     pub scripts: IntCounterVec,
     pub script_seconds: HistogramVec,
+    pub geoip: IntCounterVec,
+    pub geoip_reloads: IntCounterVec,
     pub client_ip_allowlist: IntCounterVec,
     pub hmac_signatures: IntCounterVec,
 }
@@ -212,6 +214,19 @@ pub fn metrics() -> &'static Metrics {
              preflight, forbidden, unknown_client, mismatch, no_client_id, \
              unsupported_grant, invalid_request or too_large",
             &["route", "outcome"]
+        )
+        .unwrap(),
+        geoip: register_int_counter_vec!(
+            "fuseone_gw_geoip_restriction_total",
+            "geoip-restriction checks, by route and outcome: ok, unknown_allowed, \
+             unknown or denied",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        geoip_reloads: register_int_counter_vec!(
+            "fuseone_gw_geoip_reload_total",
+            "GeoIP database reloads after its file changed, by outcome: ok or failed",
+            &["outcome"]
         )
         .unwrap(),
         script_seconds: register_histogram_vec!(

@@ -719,6 +719,7 @@ not set it.
 | request-id | ✅ | uuid, uuidv7, nanoid, ksuid, range_id; header to upstream and client |
 | cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
 | ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist, CIDR, IPv6, rejected_code/msg |
+| geoip-restriction | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's GeoIP filtering: allow and deny rules by country, continent or distance from a point, from a MaxMind database (`--geoip-database`); unknown clients refused or let through; `geoip_*` variables for every plugin (see below) |
 | uri-blocker | ✅ | block_rules (Rust regex), case_insensitive, rejected_code/msg |
 | redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
 | mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
@@ -785,6 +786,47 @@ Plugins that read the request body (request-validation with a `body_schema`, hma
 up to the plugin's own limit (a body declared larger is not read: the plugin decides, and
 what it lets through is proxied as it arrives). Upstream failures answer nginx's
 error pages (502, 504) and run the response phases, as in APISIX.
+
+### geoip-restriction
+
+Who may call by where they are (ported from Gravitee's GeoIP filtering). The gateway
+reads a MaxMind database given with `--geoip-database` (`FUSEONE_GW_GEOIP_DATABASE`):
+GeoLite2 or GeoIP2, City or Country. None ships with the gateway: download it under
+MaxMind's licence (`geoipupdate` keeps it current). The file is held in memory and read
+again when it changes (its modification time, size, inode or change time), checked every
+minute. A file that cannot be read keeps the one in use and is tried again each minute
+until a good one replaces it (`fuseone_gw_geoip_reload_total{outcome}`).
+
+```json
+{"geoip-restriction": {
+  "allow": [{"country": "BR"}, {"continent": "EU"},
+            {"latitude": -23.55, "longitude": -46.63, "distance": 50000}],
+  "deny": [{"country": "PT"}],
+  "fail_on_unknown": true
+}}
+```
+
+- A rule is a `country` (ISO 3166 alpha-2), a `continent` (`AF`, `AN`, `AS`, `EU`,
+  `NA`, `OC`, `SA`) or a circle: `latitude`, `longitude` and `distance` in meters
+  (haversine). Records without a location (Country databases) are in no circle.
+- A client in a `deny` rule is refused; with `allow` rules, so is a client in none of
+  them. At least one list is needed.
+- Clients the database does not know, private addresses among them, are refused
+  (`GEOIP_FILTERING_UNKNOWN`) unless `fail_on_unknown` is false.
+- Refusals answer `rejected_code` (403) with `{"message": rejected_msg, "error_key":
+  "GEOIP_FILTERING_INVALID" | "GEOIP_FILTERING_UNKNOWN"}`, are logged (target
+  `fuseone_gw::geoip_restriction`) and counted in `fuseone_gw_geoip_restriction_total`.
+- The address is the client's as the gateway sees it, `remote_addr` after real-ip
+  (behind a load balancer or CDN, put real-ip on the route). IPv4-mapped addresses are
+  looked up as IPv4.
+- A route with the plugin on a gateway without a database is not served (503).
+
+With a database, every plugin that takes variables can read `$geoip_country_code`,
+`$geoip_country_name`, `$geoip_continent_code`, `$geoip_continent_name`,
+`$geoip_region_code`, `$geoip_region_name`, `$geoip_city_name`, `$geoip_postal_code`,
+`$geoip_time_zone`, `$geoip_latitude` and `$geoip_longitude` (names in English), looked up
+once per request: in headers (response-rewrite), log formats, limit-count keys or
+traffic-split matches.
 
 ### http-callout
 
