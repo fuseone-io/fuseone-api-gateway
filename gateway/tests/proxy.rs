@@ -5253,3 +5253,142 @@ fn forwarding_a_trusted_proxys_rfc7239_list_keeps_both_lines() {
         "for=203.0.113.9;proto=https, for=198.51.100.4"
     );
 }
+
+// ---- WebSocket ----------------------------------------------------------
+
+/// A WebSocket upstream: answers the upgrade with 101 and then echoes every
+/// byte back. The request head it got is sent on `heads`.
+fn start_websocket_upstream() -> (u16, std::sync::mpsc::Receiver<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (tx, heads) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line.to_ascii_lowercase());
+                }
+                let upgrade = head.contains("\r\nupgrade: websocket\r\n");
+                let _ = tx.send(head);
+                if !upgrade {
+                    let _ = out
+                        .write_all(b"HTTP/1.1 426 Upgrade Required\r\ncontent-length: 0\r\n\r\n");
+                    return;
+                }
+                out.write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
+                      Connection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+                )
+                .unwrap();
+                // the server speaks first, then echoes
+                out.write_all(b"hello").unwrap();
+                let mut buf = [0u8; 1024];
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => {
+                            if out.write_all(&buf[..n]).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    (port, heads)
+}
+
+/// Sends a WebSocket upgrade for `path` and returns the connection and the
+/// status line and headers of the answer.
+fn websocket_upgrade(gw: &Gateway, path: &str) -> (TcpStream, String) {
+    let addr = gw.base.trim_start_matches("http://");
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(
+        s,
+        "GET {path} HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    .unwrap();
+    // read the answer's head byte by byte: what follows is the tunnel's
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if s.read(&mut byte).unwrap_or(0) == 0 {
+            break;
+        }
+        head.push(byte[0]);
+    }
+    (s, String::from_utf8_lossy(&head).to_ascii_lowercase())
+}
+
+fn websocket_config(upstream: u16) -> Value {
+    let up = json!({"nodes": {format!("127.0.0.1:{upstream}"): 1}});
+    json!({
+        "routes": [
+            {"id": "ws", "uri": "/ws", "enable_websocket": true, "upstream": up},
+            {"id": "plain", "uri": "/plain", "upstream": up},
+            {"id": "by-service", "uri": "/svc", "service_id": "s1"},
+            {"id": "off", "uri": "/off", "service_id": "s1", "enable_websocket": false},
+            {"id": "rewritten", "uri": "/rewritten", "upstream": up, "plugins": {
+                "proxy-rewrite": {"headers": {"set": {"Upgrade": "websocket", "Connection": "Upgrade"}}}
+            }}
+        ],
+        "services": [{"id": "s1", "enable_websocket": true, "upstream": up}]
+    })
+}
+
+#[test]
+fn websocket_routes_tunnel_both_ways_after_the_upgrade() {
+    let (port, heads) = start_websocket_upstream();
+    let gw = start_gateway(websocket_config(port));
+    for path in ["/ws", "/svc"] {
+        let (mut s, head) = websocket_upgrade(&gw, path);
+        assert!(head.starts_with("http/1.1 101"), "{path}: {head}");
+        assert!(head.contains("upgrade: websocket"), "{path}: {head}");
+        let sent = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            sent.contains("sec-websocket-key: dghlihnhbxbszsbub25jzq=="),
+            "{sent}"
+        );
+        let mut buf = [0u8; 5];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hello", "{path}: the server's first frame");
+        for msg in [
+            &b"ping-1"[..],
+            &[0x81, 0x02, b'h', b'i'][..],
+            &[7u8; 700][..],
+        ] {
+            s.write_all(msg).unwrap();
+            let mut back = vec![0u8; msg.len()];
+            s.read_exact(&mut back).unwrap();
+            assert_eq!(back, msg, "{path}");
+        }
+    }
+}
+
+#[test]
+fn without_enable_websocket_the_upgrade_does_not_reach_the_upstream() {
+    let (port, heads) = start_websocket_upstream();
+    let gw = start_gateway(websocket_config(port));
+    // a plugin putting the headers back does not open the tunnel either
+    for path in ["/plain", "/off", "/rewritten"] {
+        let (_s, head) = websocket_upgrade(&gw, path);
+        assert!(head.starts_with("http/1.1 426"), "{path}: {head}");
+        let sent = heads.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(!sent.contains("\r\nupgrade:"), "{path}: {sent}");
+        assert!(!sent.contains("connection: upgrade"), "{path}: {sent}");
+    }
+}

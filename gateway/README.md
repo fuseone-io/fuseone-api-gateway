@@ -458,6 +458,18 @@ too, with the variables of a connection (`remote_addr`, `server_port`...,
 One checker runs per upstream (by id, or per route or service for inline upstreams), and
 keeps its counts while the configuration changes elsewhere.
 
+### WebSocket
+
+A route with `enable_websocket: true` (or a route without the field whose service has
+it) passes an HTTP/1.1 upgrade on: after the upstream's `101`, the connection is a tunnel
+both ways until either side closes it, whatever the frames. Elsewhere, as in APISIX, the
+upstream gets the request without `Upgrade` (and without a `Connection` naming it), so a
+WebSocket server answers it as a plain request, usually `426` or `400`.
+
+```json
+{"id": "chat", "uri": "/chat/ws", "enable_websocket": true, "upstream_id": "chat"}
+```
+
 ### gRPC
 
 `scheme: grpc` proxies over HTTP/2 without TLS (h2c) and `scheme: grpcs` over HTTP/2 with
