@@ -5,6 +5,7 @@ package controlplane
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/google/uuid"
@@ -37,8 +38,16 @@ func Listen(ctx context.Context, dsn string, hub *Hub, resync time.Duration, log
 	}
 }
 
+// listenerName names the listener's connection in Postgres.
+const listenerName = "fuseone-config-listener"
+
 func listenOnce(ctx context.Context, dsn string, hub *Hub, resync time.Duration, ready *chan<- struct{}) error {
-	conn, err := pgx.Connect(ctx, dsn)
+	cfg, err := pgx.ParseConfig(dsn)
+	if err != nil {
+		return err
+	}
+	cfg.RuntimeParams["application_name"] = listenerName
+	conn, err := pgx.ConnectConfig(ctx, cfg)
 	if err != nil {
 		return err
 	}
@@ -53,23 +62,30 @@ func listenOnce(ctx context.Context, dsn string, hub *Hub, resync time.Duration,
 		*ready = nil
 	}
 	hub.RefreshAll(ctx)
-	for {
-		wctx, cancel := context.WithTimeout(ctx, resync)
+	// the periodic reload keeps its own deadline: notifications do not
+	// postpone it
+	next := time.Now().Add(resync)
+	for ctx.Err() == nil {
+		if !time.Now().Before(next) {
+			hub.RefreshAll(ctx)
+			next = time.Now().Add(resync)
+		}
+		wctx, cancel := context.WithDeadline(ctx, next)
 		n, err := conn.WaitForNotification(wctx)
 		cancel()
 		switch {
-		case err == nil && n.Channel == repository.RevokedChannel:
-			hub.Kick([]string{n.Payload})
-		case err == nil:
-			if env, perr := uuid.Parse(n.Payload); perr == nil {
-				_ = hub.Changed(ctx, env)
-			}
 		case ctx.Err() != nil:
 			return nil
-		case wctx.Err() != nil: // resync period without notification
-			hub.RefreshAll(ctx)
-		default:
-			return err
+		case errors.Is(err, context.DeadlineExceeded):
+			continue // the periodic reload is due
+		case err != nil:
+			return err // the connection is lost: reconnect
+		}
+		if n.Channel == repository.RevokedChannel {
+			hub.Kick([]string{n.Payload})
+		} else if env, perr := uuid.Parse(n.Payload); perr == nil {
+			_ = hub.Changed(ctx, env)
 		}
 	}
+	return nil
 }
