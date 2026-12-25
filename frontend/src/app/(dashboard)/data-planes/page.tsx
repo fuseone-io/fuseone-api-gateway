@@ -62,7 +62,7 @@ export default function DataPlanesPage() {
   const tc = useTranslations("common")
   const locale = useLocale()
   const { dataPlanes, revision, loading, fetchDataPlanes, revoke } = useDataPlaneStore()
-  const geoip = useGeoipStore((s) => s.view)
+  const geoip = useGeoipStore((s) => s.comparisonUnavailable ? null : s.view)
   const fetchGeoip = useGeoipStore((s) => s.fetch)
   // Local UI state: the data plane pending revocation.
   const [revokeName, setRevokeName] = useState<string | null>(null)

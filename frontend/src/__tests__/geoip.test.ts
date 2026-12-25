@@ -66,4 +66,29 @@ describe("useGeoipStore", () => {
     await slow
     expect(useGeoipStore.getState().view).toEqual(newer)
   })
+
+  it("keeps loading until the latest poll settles", async () => {
+    const view = { database: db } as GeoipView
+    let answer!: (v: GeoipView) => void
+    vi.mocked(api.getGeoip).mockResolvedValueOnce(view).mockReturnValueOnce(new Promise((r) => { answer = r }))
+    const older = useGeoipStore.getState().fetch()
+    const newer = useGeoipStore.getState().fetch()
+    await older
+    expect(useGeoipStore.getState().loading).toBe(true)
+    answer(view)
+    await newer
+    expect(useGeoipStore.getState().loading).toBe(false)
+  })
+
+  it("ignores a late failure after a successful poll", async () => {
+    const view = { database: db } as GeoipView
+    let fail!: (e: Error) => void
+    vi.mocked(api.getGeoip).mockReturnValueOnce(new Promise((_, reject) => { fail = reject })).mockResolvedValueOnce(view)
+    const slow = useGeoipStore.getState().fetch()
+    await useGeoipStore.getState().fetch()
+    fail(new Error("late"))
+    await expect(slow).rejects.toThrow("late")
+    expect(useGeoipStore.getState()).not.toMatchObject({ comparisonUnavailable: true })
+    expect(useGeoipStore.getState().view).toEqual(view)
+  })
 })
