@@ -4377,3 +4377,67 @@ fn active_checks_run_before_the_first_request() {
         probes.load(Ordering::SeqCst) > 0
     });
 }
+
+/// As APISIX 3.21 with `trusted_addresses`: a trusted proxy's own forwarding
+/// headers reach the plugins and the upstream (redirect's http_to_https
+/// behind a TLS-terminating ingress no longer loops); from any other peer
+/// the gateway's replace them and its X-Forwarded-For is dropped; Forwarded
+/// is dropped unless a trusted proxy sent it.
+#[test]
+fn a_trusted_proxys_forwarding_headers_are_kept() {
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["routes"].as_array_mut().unwrap().push(json!({
+        "id": "secure-only", "uri": "/only-https", "upstream_id": "u1",
+        "plugins": {"redirect": {"http_to_https": true}}
+    }));
+    let c = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let send = |gw: &Gateway, path: &str| {
+        c.get(format!("{}{path}", gw.base))
+            .header("host", "api.internal:9080")
+            .header("x-forwarded-proto", "https")
+            .header("x-forwarded-host", "api.example.com")
+            .header("x-forwarded-port", "443")
+            .header("forwarded", "for=203.0.113.9;proto=https")
+            .header("x-forwarded-for", "203.0.113.9")
+            .send()
+            .unwrap()
+    };
+    let headers =
+        |gw: &Gateway| -> Value { send(gw, "/get").json::<Value>().unwrap()["headers"].clone() };
+
+    let trusted = start_gateway_with(cfg.clone(), &["--trusted-addresses", "127.0.0.1"]);
+    assert_eq!(
+        send(&trusted, "/only-https").status(),
+        200,
+        "no redirect loop"
+    );
+    let h = headers(&trusted);
+    assert_eq!(h["x-forwarded-proto"], "https");
+    assert_eq!(h["x-forwarded-host"], "api.example.com");
+    assert_eq!(h["x-forwarded-port"], "443");
+    assert_eq!(h["forwarded"], "for=203.0.113.9;proto=https");
+    assert_eq!(h["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+
+    let untrusted = start_gateway_with(cfg.clone(), &["--trusted-addresses", "10.0.0.1"]);
+    assert_eq!(send(&untrusted, "/only-https").status(), 301);
+    let h = headers(&untrusted);
+    assert_eq!(h["x-forwarded-proto"], "http");
+    assert_eq!(h["x-forwarded-host"], "api.internal:9080");
+    assert_eq!(h["x-forwarded-port"], "9080");
+    assert!(h.get("forwarded").is_none(), "{h}");
+    assert_eq!(
+        h["x-forwarded-for"], "127.0.0.1",
+        "an untrusted chain is dropped"
+    );
+
+    // no trust boundary: the chain is kept, the rest replaced
+    let none = start_gateway(cfg);
+    let h = headers(&none);
+    assert_eq!(h["x-forwarded-proto"], "http");
+    assert!(h.get("forwarded").is_none(), "{h}");
+    assert_eq!(h["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+}

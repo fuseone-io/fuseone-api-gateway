@@ -127,8 +127,14 @@ async fn waf_stopped(session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
     Ok(true)
 }
 
-/// The forwarding headers the gateway sets in place of the client's.
-const FORWARDED: [&str; 3] = ["x-forwarded-proto", "x-forwarded-host", "x-forwarded-port"];
+/// The forwarding headers the gateway sets in place of the client's
+/// (`Forwarded` it drops).
+const FORWARDED: [&str; 4] = [
+    "x-forwarded-proto",
+    "x-forwarded-host",
+    "x-forwarded-port",
+    "forwarded",
+];
 
 /// What the WAF found in a request.
 struct WafOutcome {
@@ -383,12 +389,37 @@ fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
 /// X-Forwarded-Proto, -Host and -Port, as APISIX 3.21 sets them before any
 /// plugin runs when no peer is trusted (its nginx.conf): the scheme, the Host
 /// header as sent (with its port), and the Host header's port or else the
-/// listener's. What the client sent under those names is replaced.
+/// listener's. What the client sent under those names is replaced, and its
+/// `Forwarded` dropped.
+///
+/// With `--trusted-addresses`, as APISIX 3.21 then: a trusted peer's own
+/// values (those it sent, not empty) are kept, for the upstream and the
+/// plugins (redirect's `http_to_https` behind a TLS-terminating proxy); any
+/// other peer's X-Forwarded-For is dropped, so the upstream sees only the
+/// connection's address in it.
 fn set_forwarded_headers(
     req: &mut RequestHeader,
     https: bool,
     server: Option<std::net::SocketAddr>,
+    peer: &str,
 ) -> Result<()> {
+    let trusted = crate::plugins::redirect::TRUSTED_ADDRESSES
+        .get()
+        .map(|t| t.matches(peer));
+    let kept: Vec<(&str, http::HeaderValue)> = match trusted {
+        Some(true) => FORWARDED
+            .iter()
+            .filter_map(|n| {
+                let v = req.headers.get(*n).filter(|v| !v.is_empty())?;
+                Some((*n, v.clone()))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if trusted == Some(false) {
+        req.remove_header("x-forwarded-for");
+    }
+    req.remove_header("forwarded");
     let host = req
         .headers
         .get("host")
@@ -414,6 +445,9 @@ fn set_forwarded_headers(
         None => {
             req.remove_header("x-forwarded-port");
         }
+    }
+    for (name, value) in kept {
+        req.insert_header(name, value)?;
     }
     Ok(())
 }
@@ -757,7 +791,17 @@ impl ProxyHttp for Gateway {
             .cfg
             .has_waf
             .then(|| FORWARDED.map(|name| (name, session.req_header().headers.get(name).cloned())));
-        set_forwarded_headers(session.req_header_mut(), ctx.https, ctx.plugin.server_addr)?;
+        let peer = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|a| a.ip().to_string())
+            .unwrap_or_default();
+        set_forwarded_headers(
+            session.req_header_mut(),
+            ctx.https,
+            ctx.plugin.server_addr,
+            &peer,
+        )?;
         let req = session.req_header();
         let Some(normalized) = crate::uri::normalize(req.uri.path()) else {
             send_reply(session, Reply::status_page(400), ctx).await?;
@@ -1102,13 +1146,8 @@ impl ProxyHttp for Gateway {
             };
             up.insert_header("x-forwarded-for", xff)?;
             up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
-            up.insert_header(
-                "x-forwarded-proto",
-                if ctx.https { "https" } else { "http" },
-            )?;
-            if !ctx.host.is_empty() {
-                up.insert_header("x-forwarded-host", ctx.host.as_str())?;
-            }
+            // X-Forwarded-Proto, -Host and -Port go as set_forwarded_headers
+            // left them in the request (a trusted proxy's kept)
         }
 
         // Never trust a consumer identity sent by the client. (APISIX only
