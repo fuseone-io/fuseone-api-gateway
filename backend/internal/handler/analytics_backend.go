@@ -67,8 +67,12 @@ type AnalyticsBackendHandler struct {
 	settings      *repository.SettingsRepository
 	routeResolver repository.RouteIDResolver
 	sealer        *sealing.Sealer
-	// one switch at a time: each reads, stores and applies the settings
-	mu      sync.Mutex
+	// one switch (or reconciliation) at a time: each reads, stores and
+	// applies the settings
+	mu sync.Mutex
+	// the stored trace and metrics backends in use, as stored (see
+	// fingerprint): a reconciliation connects only those that changed
+	applied struct{ trace, metrics string }
 	auditor *middleware.AuditLogger
 	logger  *zap.Logger
 }
@@ -443,6 +447,18 @@ func (h *AnalyticsBackendHandler) switchSlots(c *gin.Context, req *BackendConfig
 	}
 
 	h.proxy.Publish(candidate)
+	// in use as stored; the slot not switched stays as it was in use (the
+	// same backend, sealed now maybe)
+	if trace {
+		h.applied.trace = fingerprint(next.TraceBackend)
+	} else if h.applied.trace == fingerprint(storedTrace) {
+		h.applied.trace = fingerprint(next.TraceBackend)
+	}
+	if metrics {
+		h.applied.metrics = fingerprint(next.MetricsBackend)
+	} else if h.applied.metrics == fingerprint(storedMetrics) {
+		h.applied.metrics = fingerprint(next.MetricsBackend)
+	}
 	h.auditor.LogSuccess(c, "update", audited, nil, "")
 	h.logger.Info("analytics backend switched", zap.String("which", audited), zap.String("type", req.Type))
 	c.JSON(http.StatusOK, model.NewDataResponse(answer))
@@ -497,32 +513,63 @@ func (h *AnalyticsBackendHandler) GetStatus(c *gin.Context) {
 // InitFromSettings puts in use the stored backends (any format); one that
 // cannot be connected leaves PostgreSQL in its place.
 func (h *AnalyticsBackendHandler) InitFromSettings(ctx context.Context) {
+	h.Reconcile(ctx)
+}
+
+// fingerprint is a stored backend as it is stored ("" for none): two
+// equal are the same backend.
+func fingerprint(cfg *BackendConfig) string {
+	if cfg == nil {
+		return ""
+	}
+	data, _ := json.Marshal(cfg)
+	return string(data)
+}
+
+// Reconcile puts in use the stored backends that are not in use yet: those
+// another instance switched to, or that could not be connected before. One
+// that cannot be connected now leaves the one in use, and is tried again
+// at the next reconciliation; none stored is PostgreSQL.
+func (h *AnalyticsBackendHandler) Reconcile(ctx context.Context) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	existing, _, err := h.load(ctx)
 	if err != nil {
 		h.logger.Warn("failed to read the analytics backends", zap.Error(err))
 		return
 	}
-	use := func(cfg *BackendConfig, trace, metrics bool, which string) {
+	trace, metrics := slots(existing)
+	traceFP, metricsFP := fingerprint(trace), fingerprint(metrics)
+	use := func(cfg *BackendConfig, forTrace, forMetrics bool, which string) bool {
 		if cfg == nil {
-			return
+			cfg = &BackendConfig{Type: "postgresql"}
 		}
 		opened, err := openConfig(h.sealer, cfg)
 		var candidate *repository.Candidate
 		if err == nil {
-			candidate, err = h.connect(ctx, opened, trace, metrics)
+			candidate, err = h.connect(ctx, opened, forTrace, forMetrics)
 		}
 		if err != nil {
-			h.logger.Warn("failed to init "+which+" backend", zap.String("type", cfg.Type), zap.Error(err))
-			return
+			h.logger.Warn("failed to connect the "+which+" backend stored, the one in use is kept",
+				zap.String("type", cfg.Type), zap.Error(err))
+			return false
 		}
 		h.proxy.Publish(candidate)
+		return true
 	}
-	// the legacy single backend: one connection for both
-	if existing.TraceBackend == nil && existing.MetricsBackend == nil {
-		use(legacyConfig(existing), true, true, "analytics")
+	traceChanged, metricsChanged := traceFP != h.applied.trace, metricsFP != h.applied.metrics
+	// one backend for both (the legacy single one): one connection
+	if traceChanged && metricsChanged && traceFP == metricsFP && trace != nil {
+		if use(trace, true, true, "analytics") {
+			h.applied.trace, h.applied.metrics = traceFP, metricsFP
+		}
 		return
 	}
-	trace, metrics := slots(existing)
-	use(trace, true, false, "trace")
-	use(metrics, false, true, "metrics")
+	if traceChanged && use(trace, true, false, "trace") {
+		h.applied.trace = traceFP
+	}
+	if metricsChanged && use(metrics, false, true, "metrics") {
+		h.applied.metrics = metricsFP
+	}
 }

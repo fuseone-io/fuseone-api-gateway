@@ -7,8 +7,10 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/fuseone/api-gateway/internal/testdb"
 )
@@ -61,5 +63,54 @@ func TestASwapWritesOnlyOverWhatWasRead(t *testing.T) {
 	}
 	if got := get("old_copy"); got != "" {
 		t.Errorf("dropped key still stored: %s", got)
+	}
+}
+
+// A setting written is announced, with its key, once committed; a swap
+// refused is not.
+func TestSettingChangesAreNotified(t *testing.T) {
+	ctx := context.Background()
+	pool, dsn := testdb.Pool(t)
+	var user uuid.UUID
+	if err := pool.QueryRow(ctx, "SELECT id FROM users LIMIT 1").Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	repo := NewSettingsRepository(pool)
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if _, err := conn.Exec(ctx, "LISTEN "+SettingsChannel); err != nil {
+		t.Fatal(err)
+	}
+	next := func() string {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		n, err := conn.WaitForNotification(wctx)
+		if err != nil {
+			return ""
+		}
+		return n.Payload
+	}
+
+	if ok, err := repo.Swap(ctx, "notified", nil, json.RawMessage(`{"v": 1}`), user); err != nil || !ok {
+		t.Fatalf("swap: %t %v", ok, err)
+	}
+	if got := next(); got != "notified" {
+		t.Fatalf("after a swap: %q", got)
+	}
+	if ok, _ := repo.Swap(ctx, "notified", nil, json.RawMessage(`{"v": 2}`), user); ok {
+		t.Fatal("a second first write")
+	}
+	if got := next(); got != "" {
+		t.Fatalf("a refused swap announced %q", got)
+	}
+	if err := repo.Upsert(ctx, "upserted", json.RawMessage(`{}`), user); err != nil {
+		t.Fatal(err)
+	}
+	if got := next(); got != "upserted" {
+		t.Fatalf("after an upsert: %q", got)
 	}
 }

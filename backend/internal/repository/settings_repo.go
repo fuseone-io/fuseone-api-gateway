@@ -35,18 +35,38 @@ func (r *SettingsRepository) Get(ctx context.Context, key string) (json.RawMessa
 	return value, nil
 }
 
+// SettingsChannel is the LISTEN/NOTIFY channel announcing a setting
+// written, its key as payload, once committed.
+const SettingsChannel = "system_settings"
+
 // Upsert inserts or updates a setting.
 func (r *SettingsRepository) Upsert(ctx context.Context, key string, value json.RawMessage, updatedBy uuid.UUID) error {
-	_, err := r.pool.Exec(ctx,
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return fmt.Errorf("upserting setting %s: %w", key, err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx,
 		`INSERT INTO system_settings (key, value, updated_by, updated_at)
 		 VALUES ($1, $2, $3, NOW())
 		 ON CONFLICT (key) DO UPDATE
 		 SET value = $2, updated_by = $3, updated_at = NOW()`,
-		key, value, updatedBy)
-	if err != nil {
+		key, value, updatedBy); err != nil {
+		return fmt.Errorf("upserting setting %s: %w", key, err)
+	}
+	if err := notifySetting(ctx, tx, key); err != nil {
+		return fmt.Errorf("upserting setting %s: %w", key, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("upserting setting %s: %w", key, err)
 	}
 	return nil
+}
+
+// notifySetting announces key on SettingsChannel when tx commits.
+func notifySetting(ctx context.Context, tx pgx.Tx, key string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_notify($1, $2)`, SettingsChannel, key)
+	return err
 }
 
 // Swap stores value at key only while the stored value is still old (nil:
@@ -82,6 +102,9 @@ func (r *SettingsRepository) Swap(ctx context.Context, key string, old, value js
 		if _, err := tx.Exec(ctx, "DELETE FROM system_settings WHERE key = ANY($1)", drop); err != nil {
 			return false, fmt.Errorf("swapping setting %s: %w", key, err)
 		}
+	}
+	if err := notifySetting(ctx, tx, key); err != nil {
+		return false, fmt.Errorf("swapping setting %s: %w", key, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, fmt.Errorf("swapping setting %s: %w", key, err)
