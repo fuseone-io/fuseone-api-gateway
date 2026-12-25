@@ -6,7 +6,6 @@ package service
 import (
 	"encoding/json"
 	"net/http"
-	"slices"
 	"strings"
 
 	"github.com/fuseone/api-gateway/internal/repository"
@@ -19,11 +18,14 @@ const ListPrefix = "$list://"
 // ListReferences are the ids of the lists a resource refers to, each once,
 // in the order they first appear.
 func ListReferences(value json.RawMessage) []string {
-	var v any
-	if json.Unmarshal(value, &v) != nil {
+	var resource struct {
+		Plugins map[string]any `json:"plugins"`
+	}
+	if json.Unmarshal(value, &resource) != nil {
 		return nil
 	}
 	var out []string
+	seen := make(map[string]bool)
 	var walk func(any, bool)
 	walk = func(v any, inArray bool) {
 		switch x := v.(type) {
@@ -36,12 +38,13 @@ func ListReferences(value json.RawMessage) []string {
 				walk(item, true)
 			}
 		case string:
-			if id, ok := strings.CutPrefix(x, ListPrefix); ok && inArray && !slices.Contains(out, id) {
+			if id, ok := strings.CutPrefix(x, ListPrefix); ok && inArray && !seen[id] {
+				seen[id] = true
 				out = append(out, id)
 			}
 		}
 	}
-	walk(v, false)
+	walk(resource.Plugins, false)
 	return out
 }
 

@@ -481,6 +481,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .map(|svc| (svc.id.as_str(), svc))
         .collect();
     let plugin_configs = by_id(&s.plugin_configs);
+    let lists = crate::lists::Catalog::new(s, &mut warnings);
     let profiles = crate::waf::compile_profiles(&s.waf_profiles);
     let bindings = WafBindings::new(s);
 
@@ -537,6 +538,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             );
         }
         let waf = bindings.of(&r.id, r.service_id.as_deref(), &profiles, &mut errors);
+        lists.apply(&mut merged);
         let chain = build_chain(&merged, owner, |_| false, &upstreams, &mut errors);
 
         // Upstream: route inline, route reference, service inline, service reference.
@@ -642,7 +644,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         let mut errors = Vec::new();
         let owner = |_: &str| format!("global_rule:{}", rule.id);
         global.extend(build_chain(
-            &rule.plugins,
+            &lists.with_expanded(&rule.plugins),
             owner,
             |_| false,
             &upstreams,
@@ -657,11 +659,11 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     warnings.extend(global_errors.iter().cloned());
     let global_error = (!global_errors.is_empty()).then(|| global_errors.join("; "));
 
-    let (flows, flow_index) = compile_flows(s, &upstreams, &profiles, &mut warnings);
+    let (flows, flow_index) = compile_flows(s, &upstreams, &profiles, &lists, &mut warnings);
     for (id, e) in profiles.errors() {
         warnings.push(format!("waf profile {id}: {e}"));
     }
-    let consumers = compile_consumers(s, &upstreams, &mut warnings);
+    let consumers = compile_consumers(s, &upstreams, &lists, &mut warnings);
 
     // Which routes read the request body: their own plugins, global rules,
     // and, behind an auth plugin, any consumer's. Platform flows add theirs
@@ -685,7 +687,14 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
     }
     let tls = CertStore::compile(&s.ssls, &mut warnings);
     let protos = plugins::transform::grpc_transcode::proto::compile_all(&s.protos, &mut warnings);
-    let stream = crate::stream::compile(s, &upstreams, &services, &mut warnings);
+    let stream = crate::stream::compile_with_lists(
+        s,
+        &upstreams,
+        &services,
+        crate::stream::modes(),
+        &lists,
+        &mut warnings,
+    );
 
     Compiled {
         has_waf: routes.iter().any(|r| r.waf.is_some()) || flows.iter().any(|f| f.waf.is_some()),
@@ -730,6 +739,7 @@ fn compile_flows(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
     profiles: &Profiles<'_>,
+    lists: &crate::lists::Catalog,
     warnings: &mut Vec<String>,
 ) -> (Vec<CompiledFlow>, FlowIndex) {
     let mut enabled: Vec<_> = s.platform_flows.iter().filter(|f| f.enabled()).collect();
@@ -753,6 +763,7 @@ fn compile_flows(
             };
             let owner = |_: &str| format!("platform_flow:{}", f.id);
             let mut set = f.plugins.clone();
+            lists.apply(&mut set);
             let waf = waf_entry(set.remove("waf"), profiles, &mut errors);
             let plugins = build_chain(&set, owner, |_| false, upstreams, &mut errors);
             let router = router_uris(f, &any).map(|uris| {
@@ -797,6 +808,7 @@ fn compile_flows(
 fn compile_consumers(
     s: &Snapshot,
     upstreams: &plugins::Upstreams,
+    lists: &crate::lists::Catalog,
     warnings: &mut Vec<String>,
 ) -> Consumers {
     let groups = by_id(&s.consumer_groups);
@@ -818,6 +830,7 @@ fn compile_consumers(
             Some(g) if !c.plugins.contains_key(name) => format!("consumer_group:{g}"),
             _ => format!("consumer:{}", c.username),
         };
+        lists.apply(&mut merged);
         let plugins = build_chain(&merged, owner, is_auth, upstreams, &mut errors);
         let error = (!errors.is_empty()).then(|| errors.join("; "));
         if let Some(e) = &error {
@@ -832,7 +845,8 @@ fn compile_consumers(
             raw: c.raw.clone(),
         });
         index.by_name.insert(c.username.clone(), consumer.clone());
-        for (name, conf) in c.plugins.iter().filter(|(n, _)| is_auth(n)) {
+        for name in c.plugins.keys().filter(|n| is_auth(n)) {
+            let conf = &merged[name];
             if let Err(e) = plugins::index_credential(name, conf, &consumer, &mut index) {
                 warnings.push(format!("consumer {}: {e}", c.username));
             }

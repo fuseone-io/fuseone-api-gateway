@@ -37,7 +37,7 @@ function ipv6(s: string): boolean {
   // an IPv4 address may end it, as two groups
   const last = all[all.length - 1]
   if (last !== undefined && last.includes(".")) {
-    if (!ipv4(last)) return false
+    if (!s.endsWith(last) || !ipv4(last)) return false
     all.pop()
     count += 1
   }
@@ -70,6 +70,20 @@ export function parseEntries(text: string): ListItem[] {
   for (const line of text.split(/\r?\n/)) {
     const trimmed = line.trim()
     if (trimmed === "" || trimmed.startsWith("#")) continue
+    // Only the editor's explicit, JSON-encoded entry uses this syntax.
+    // Never unescape backslashes in ordinary values (often regexes).
+    if (trimmed.startsWith("@item {")) {
+      try {
+        const item = JSON.parse(trimmed.slice(6)) as ListItem
+        if (typeof item.value === "string" &&
+            (item.comment === undefined || typeof item.comment === "string")) {
+          out.push(item.comment ? { value: item.value, comment: item.comment } : { value: item.value })
+          continue
+        }
+      } catch {
+        // A plain string may also start with @item.
+      }
+    }
     const at = trimmed.search(/\s#/)
     const value = (at < 0 ? trimmed : trimmed.slice(0, at)).trim()
     const comment = at < 0 ? "" : trimmed.slice(at).replace(/^\s*#/, "").trim()
@@ -80,7 +94,13 @@ export function parseEntries(text: string): ListItem[] {
 
 /** The entries as text, as parseEntries reads them. */
 export const formatEntries = (items: ListItem[]) =>
-  items.map((i) => (i.comment ? `${i.value} # ${i.comment}` : i.value)).join("\n")
+  items.map((i) => {
+    if (/^#|^@item |\s#|[\r\n]/.test(i.value) ||
+        (i.comment && (/[\r\n]/.test(i.comment) || i.comment.trim() !== i.comment))) {
+      return `@item ${JSON.stringify(i)}`
+    }
+    return i.comment ? `${i.value} # ${i.comment}` : i.value
+  }).join("\n")
 
 export interface ListForm {
   id: string
@@ -88,6 +108,7 @@ export interface ListForm {
   desc: string
   kind: ListKind
   entries: string
+  originalItems?: ListItem[]
 }
 
 export const emptyListForm = (): ListForm => ({ id: "", name: "", desc: "", kind: "ip", entries: "" })
@@ -98,6 +119,7 @@ export const formFromList = (l: NamedList): ListForm => ({
   desc: l.desc ?? "",
   kind: l.kind,
   entries: formatEntries(l.items),
+  originalItems: l.items,
 })
 
 export type ListFormResult =
@@ -121,7 +143,9 @@ export function listFromForm(form: ListForm): ListFormResult {
     items.push(item)
   }
   if (items.length > MAX_ENTRIES) return { ok: false, field: "entries" }
-  const list: NamedList = { id, kind: form.kind, items }
+  // Preserve duplicate values and their distinct comments on metadata edits.
+  const unchanged = form.originalItems && form.entries === formatEntries(form.originalItems)
+  const list: NamedList = { id, kind: form.kind, items: unchanged ? form.originalItems! : items }
   if (form.name.trim()) list.name = form.name.trim()
   if (form.desc.trim()) list.desc = form.desc.trim()
   return { ok: true, list }

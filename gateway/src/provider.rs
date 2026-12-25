@@ -138,7 +138,7 @@ impl Compose {
             snapshot.ssls.extend(ssls);
         }
         snapshot.remove_plugins(&self.skip_plugins);
-        for problem in crate::lists::expand(&mut snapshot) {
+        for problem in crate::lists::before_secrets(&mut snapshot) {
             warn!("{problem}: its references are refused");
         }
         self.secrets.resolve(&mut snapshot).await;

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -101,14 +102,14 @@ func listIP(v string) bool {
 // listInUse names a resource that refers to the list, if any: fuseone-gw
 // would refuse its policies.
 func listInUse(list repository.Lister, id string) (string, error) {
-	needle := []byte(`"` + service.ListPrefix + id + `"`)
+
 	for _, kind := range append(append([]string{}, repository.ConfigKinds...), platformFlowKind) {
 		values, err := list(kind)
 		if err != nil {
 			return "", err
 		}
 		for _, raw := range values {
-			if !bytes.Contains(raw, needle) {
+			if !bytes.Contains(raw, []byte(service.ListPrefix)) || !slices.Contains(service.ListReferences(raw), id) {
 				continue
 			}
 			var r struct {

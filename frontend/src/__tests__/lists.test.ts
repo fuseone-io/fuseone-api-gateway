@@ -102,3 +102,18 @@ describe("useListStore", () => {
     expect(useListStore.getState().lists.map((l) => l.id)).toEqual(["b"])
   })
 })
+
+it("preserves string values and comments on a name-only edit", () => {
+  const list: NamedList = {
+    id: "words", kind: "string", items: [
+      { value: "#tag" }, { value: "Bot #1" }, { value: "ok", comment: "line 1\nline 2" },
+    ],
+  }
+  expect(listFromForm({ ...formFromList(list), name: "renamed" })).toEqual({
+    ok: true, list: { ...list, name: "renamed" },
+  })
+})
+
+it("an embedded IPv4 address must end its IPv6 address", () => {
+  expect(validEntry("ip", "192.0.2.1::")).toBe(false)
+})

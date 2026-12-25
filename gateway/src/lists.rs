@@ -10,7 +10,7 @@
 //! {"ip-restriction": {"whitelist": ["$list://offices", "10.9.0.1"]}}
 //! ```
 //!
-//! References are expanded when a snapshot is composed, in every plugin
+//! References are expanded while building each plugin, in every plugin
 //! setting (routes, services, consumers, consumer groups, plugin configs,
 //! global rules, platform flows, stream routes). A reference that cannot be
 //! expanded (no such list, or a list with an invalid item) is left as it is,
@@ -123,12 +123,73 @@ pub fn expand(s: &mut Snapshot) -> Vec<String> {
     problems
 }
 
+// Keep the order of expansion and secret resolution when a list can
+// itself supply secret references. Plain lists can stay compact until
+// their individual plugin settings are built.
+fn needs_early_expansion(s: &Snapshot) -> bool {
+    s.lists
+        .iter()
+        .any(|l| l.kind == "string" && l.items.iter().any(|i| i.value.contains('$')))
+}
+
+pub(crate) fn before_secrets(s: &mut Snapshot) -> Vec<String> {
+    if needs_early_expansion(s) {
+        expand(s)
+    } else {
+        Vec::new()
+    }
+}
+
+/// One checked copy per list for the lifetime of the compilation. Expanded
+/// settings are local to the resource being built, never the served snapshot.
+#[derive(Default)]
+pub(crate) struct Catalog<'a>(HashMap<&'a str, Vec<Value>>);
+
+impl<'a> Catalog<'a> {
+    pub(crate) fn new(s: &'a Snapshot, warnings: &mut Vec<String>) -> Self {
+        let mut by_id = HashMap::new();
+        if !needs_early_expansion(s) {
+            for l in &s.lists {
+                match values(l) {
+                    Ok(v) => {
+                        by_id.insert(l.id.as_str(), v);
+                    }
+                    Err(e) => warnings.push(format!("list {}: {e}", l.id)),
+                }
+            }
+        }
+        Self(by_id)
+    }
+    pub(crate) fn apply(&self, set: &mut Map<String, Value>) {
+        if !self.0.is_empty() {
+            for v in set.values_mut() {
+                if unresolved(v).is_some() {
+                    expand_value(v, &self.0);
+                }
+            }
+        }
+    }
+    pub(crate) fn with_expanded<'b>(
+        &self,
+        set: &'b Map<String, Value>,
+    ) -> std::borrow::Cow<'b, Map<String, Value>> {
+        if self.0.is_empty() || !set.values().any(|v| unresolved(v).is_some()) {
+            return std::borrow::Cow::Borrowed(set);
+        }
+        let mut copy = set.clone();
+        self.apply(&mut copy);
+        std::borrow::Cow::Owned(copy)
+    }
+}
+
 /// The first list reference left in a plugin's settings: one that could
 /// not be expanded.
 pub fn unresolved(conf: &Value) -> Option<&str> {
     match conf {
-        Value::String(s) => s.strip_prefix(LIST_PREFIX),
-        Value::Array(l) => l.iter().find_map(unresolved),
+        Value::Array(l) => l.iter().find_map(|v| match v {
+            Value::String(s) => s.strip_prefix(LIST_PREFIX),
+            _ => unresolved(v),
+        }),
         Value::Object(m) => m.values().find_map(unresolved),
         _ => None,
     }
@@ -213,5 +274,58 @@ mod tests {
             "{:?}",
             c.warnings
         );
+    }
+
+    #[test]
+    fn a_scalar_is_text_and_an_array_item_a_reference() {
+        let mut s = snapshot(json!({
+            "routes": [{"id":"r","uri":"/","plugins":{"ip-restriction":{
+                "message":"$list://offices", "blacklist":["192.0.2.1"]
+            }}}]
+        }));
+        assert!(expand(&mut s).is_empty());
+        let compiled = crate::engine::compile(&s, 1);
+        assert!(
+            !compiled
+                .warnings
+                .iter()
+                .any(|w| w.contains("no usable list")),
+            "{:?}",
+            compiled.warnings
+        );
+        assert_eq!(
+            unresolved(&json!({"nested":[["$list://offices"]]})),
+            Some("offices")
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_lists_stay_compact_until_compilation() {
+        let input = snapshot(json!({
+            "lists":[{"id":"office","kind":"ip","items":[{"value":"192.0.2.1"}]}],
+            "routes":[{"id":"r","uri":"/","plugins":{"ip-restriction":{"whitelist":["$list://office"]}}}],
+            "platform_flows":[{"id":"global-t","plugins":{"ip-restriction":{"blacklist":["$list://office"]}}}],
+            "consumer_groups":[{"id":"team","plugins":{"ip-restriction":{"whitelist":["$list://office"]}}}],
+            "consumers":[{"username":"u","group_id":"team","plugins":{}}],
+            "global_rules":[{"id":"g","plugins":{"ip-restriction":{"whitelist":["$list://office"]}}}]
+        }));
+        let compose = crate::provider::Compose {
+            cert_dir: None,
+            skip_plugins: vec![],
+            secrets: Default::default(),
+        };
+        let serving = compose.apply(input.clone()).await.unwrap();
+        assert_eq!(serving.routes[0].plugins, input.routes[0].plugins);
+        let c = crate::engine::compile(&serving, 1);
+        assert!(
+            !c.warnings
+                .iter()
+                .any(|w| w.contains("list office") || w.contains("invalid ip")),
+            "{:?}",
+            c.warnings
+        );
+        assert_eq!(c.routes[0].plugins.len(), 1);
+        assert_eq!(c.global.len(), 1);
+        assert_eq!(c.consumers.by_name["u"].plugins.len(), 1);
     }
 }
