@@ -365,6 +365,12 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 				return nil, err
 			}
 		}
+		if t.kind == "secrets" && a.sealer != nil {
+			// credentials are stored sealed; the control plane opens them
+			if raw, err = a.sealer.SealSecretCredentials(stored, raw); err != nil {
+				return nil, err
+			}
+		}
 		return raw, nil
 	}
 	w := repository.Write{Kind: t.kind, ID: stored, Create: create, Prepare: prepare}

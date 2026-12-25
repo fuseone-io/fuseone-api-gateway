@@ -78,7 +78,10 @@ console ──► gateway-api ──► APISIX Admin API (environments on apisix
   given the same value, opens it just before streaming the snapshot over mTLS; Postgres
   and backups only ever hold sealed keys. Without the key, or if it cannot open one, the
   certificate is streamed without its key and data planes skip it (with a warning).
-  The cache file (`--control-plane-cache`) holds the keys, so it is written mode 0600.
+  The optional `--control-plane-cache` file keeps TLS private keys so the gateway
+  can serve HTTPS after an offline restart. It is written with mode 0600.
+  Restrict access to the directory and protect the volume and its backups.
+  The gateway omits inline secret manager credentials (see Secrets).
   `--tls-cert-dir` still adds certificates of its own.
 
 Setting it up, with the gateway-api's database:
@@ -86,9 +89,10 @@ Setting it up, with the gateway-api's database:
 ```bash
 control-plane ca init                            # pki/ca.crt, pki/ca.key (keep it offline)
 control-plane server-cert --hosts cp.example.com
+# Supply the same GATEWAY_CONFIG_KEY as the gateway-api to both import and serve.
 control-plane import --env prod                  # first copy of the environment from APISIX
 control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.crt
-GATEWAY_CONFIG_KEY=... control-plane serve       # :9443, same key as the gateway-api
+control-plane serve                              # :9443
 ```
 
 ## Request paths
@@ -183,6 +187,27 @@ only, so such a value reaches the provider as written there.
 A manager's credentials can themselves be `$env://` references, so that
 neither etcd nor Postgres holds them. With the control plane, Postgres keeps
 the references and each data plane resolves them.
+
+Set `GATEWAY_CONFIG_KEY` on the gateway-api, `control-plane import` and
+`control-plane serve`. With this key, the gateway-api and the import command
+seal the Vault `token`, AWS `secret_access_key` and `session_token`, and GCP
+`auth_config.private_key` before writing them to Postgres. The API masks
+these values on reads. The gateway-api also migrates existing plaintext
+credentials on startup. Without the key, the gateway-api and import command
+warn and store new credentials as received. Earlier backups may still hold
+plaintext values.
+
+The control plane opens the credentials before streaming a snapshot over
+mTLS. If any credential cannot be opened, it reports the affected field
+and omits that manager from the snapshot.
+
+The data plane keeps inline credentials in memory. It omits them and fetched
+values from the optional cache and records which managers must wait for a
+live snapshot. Managers using only `$env://` references can still work offline.
+The first offline start after an upgrade also migrates legacy caches. If
+the file cannot be replaced, the data plane logs a warning and uses the
+sanitized configuration in memory. Check the cache directory permissions
+and replace the legacy file after restoring write access.
 
 References are resolved when a configuration is composed, so plugins only see
 values. Values are kept 300 seconds, a missing one 60 (APISIX's defaults). A

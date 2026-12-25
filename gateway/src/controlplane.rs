@@ -11,7 +11,8 @@
 //!
 //! The last snapshot received can be kept in a cache file, so that a data
 //! plane restarted while the control plane is unreachable still serves its
-//! last configuration.
+//! last configuration. The credentials of secret managers are never written
+//! to it: they live in memory only.
 
 use crate::config::Snapshot;
 use crate::engine::compile;
@@ -26,6 +27,7 @@ use openssl::x509::X509;
 use pb::config_discovery_client::ConfigDiscoveryClient;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::mpsc::SyncSender;
@@ -153,12 +155,15 @@ impl ControlPlane {
     }
 }
 
-/// The cache file: the last snapshot received, as received.
+/// The last snapshot without inline manager credentials.
 #[derive(Serialize, Deserialize)]
 struct Cached {
     revision: u64,
     environment: String,
     config: Box<RawValue>,
+    // References and file-backed managers are still usable offline.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unavailable_managers: BTreeSet<String>,
 }
 
 /// Follows the control plane: what it sent last, and what is served.
@@ -223,7 +228,7 @@ impl Follower {
         revision: u64,
         environment: &str,
         config: &[u8],
-        from_cache: bool,
+        cached_omissions: Option<&BTreeSet<String>>,
     ) -> Result<(), String> {
         let text =
             std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
@@ -251,11 +256,11 @@ impl Follower {
                 skipped.join(", ")
             );
         }
-        if !from_cache {
-            if let Some(path) = &self.cache {
-                if let Err(e) = write_cache(path, revision, environment, text).await {
-                    warn!("writing the config cache {}: {e}", path.display());
-                }
+        if let Some(omitted) = cached_omissions {
+            snapshot.secrets.retain(|m| !omitted.contains(&m.id));
+        } else if let Some(path) = &self.cache {
+            if let Err(e) = write_cache(path, revision, environment, text).await {
+                warn!("writing the config cache {}: {e}", path.display());
             }
         }
         info!("control plane revision {revision} of environment {environment}");
@@ -309,32 +314,111 @@ impl Follower {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let cached: Cached =
+        let mut cached: Cached =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        // Older data planes wrote inline credentials. Migrate the file even
+        // when the control plane is unavailable on the first start after upgrade.
+        if cached.strip_credentials()? {
+            if let Err(e) = persist_cache(&path, &cached).await {
+                warn!(
+                    "could not migrate {}: {e}. The old cache may still contain credentials",
+                    path.display()
+                );
+            }
+        }
+        if !cached.unavailable_managers.is_empty() {
+            warn!(
+                "serving cached revision {} with {} secret managers unavailable until the control plane returns",
+                cached.revision, cached.unavailable_managers.len()
+            );
+        }
         self.accept(
             cached.revision,
             &cached.environment,
             cached.config.get().as_bytes(),
-            true,
+            Some(&cached.unavailable_managers),
         )
         .await?;
         Ok(true)
     }
 }
 
-/// Writes the cache atomically: a crash never leaves half a file.
+/// The credential fields of each secret manager type (a manager's id is
+/// `<type>/<name>`), as the control plane seals them in Postgres.
+const MANAGER_CREDENTIALS: &[(&str, &[&[&str]])] = &[
+    ("vault", &[&["token"]]),
+    ("aws", &[&["secret_access_key"], &["session_token"]]),
+    ("gcp", &[&["auth_config", "private_key"]]),
+];
+
+impl Cached {
+    /// Keep references and non-sensitive settings. Remember exactly which
+    /// managers must wait for a full snapshot before they can fetch again.
+    fn strip_credentials(&mut self) -> Result<bool, String> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let Some(managers) = v.get_mut("secrets").and_then(|s| s.as_array_mut()) else {
+            return Ok(false);
+        };
+        let mut changed = false;
+        for m in managers {
+            let Some(id) = m.get("id").and_then(|i| i.as_str()) else {
+                continue;
+            };
+            let Some((kind, _)) = id.split_once('/') else {
+                continue;
+            };
+            let Some((_, paths)) = MANAGER_CREDENTIALS.iter().find(|(k, _)| *k == kind) else {
+                continue;
+            };
+            let id = id.to_owned();
+            for path in *paths {
+                let (last, parents) = path.split_last().expect("a path has a field");
+                let holder = parents
+                    .iter()
+                    .try_fold(&mut *m, |cur, p| cur.get_mut(*p))
+                    .and_then(|h| h.as_object_mut());
+                if let Some(holder) = holder {
+                    let reference = holder
+                        .get(*last)
+                        .and_then(|x| x.as_str())
+                        .is_some_and(crate::secrets::is_ref);
+                    if !reference && holder.remove(*last).is_some() {
+                        self.unavailable_managers.insert(id.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
+        }
+        Ok(changed)
+    }
+}
+
+/// Writes the cache atomically: a crash never leaves half a file. The
+/// credentials of secret managers are left out: a data plane restarted
+/// while the control plane is away serves the cache, but its managers
+/// fetch nothing until the control plane sends them again.
 async fn write_cache(
     path: &std::path::Path,
     revision: u64,
     environment: &str,
     config: &str,
 ) -> Result<(), String> {
-    let cached = Cached {
+    let mut cached = Cached {
         revision,
         environment: environment.to_string(),
-        config: RawValue::from_string(config.to_string()).map_err(|e| e.to_string())?,
+        config: RawValue::from_string(config.to_owned()).map_err(|e| e.to_string())?,
+        unavailable_managers: BTreeSet::new(),
     };
-    let body = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
+    cached.strip_credentials()?;
+    persist_cache(path, &cached).await
+}
+
+async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), String> {
+    let body = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     // It holds certificate keys: readable by this user only.
     let _ = tokio::fs::remove_file(&tmp).await;
@@ -408,7 +492,7 @@ async fn watch(
             msg = stream.message() => match msg {
                 Ok(Some(snap)) => {
                     got = true;
-                    match f.accept(snap.revision, &snap.environment, &snap.config, false).await {
+                    match f.accept(snap.revision, &snap.environment, &snap.config, None).await {
                         Ok(()) => {
                             if let Some(s) = startup.take() {
                                 let _ = s.ready.send(Ok(()));
@@ -627,6 +711,45 @@ pub(crate) fn start(
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn the_cache_never_holds_secret_manager_credentials() {
+        let dir = std::env::temp_dir().join(format!("fogw-cache-creds-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cache.json");
+        let snapshot = serde_json::json!({
+            "routes": [],
+            "secrets": [
+                {"id": "vault/1", "uri": "https://v", "prefix": "kv", "token": "hvs.PLAIN"},
+                {"id": "aws/1", "region": "r", "access_key_id": "AK",
+                 "secret_access_key": "SK.PLAIN", "session_token": "ST.PLAIN"},
+                {"id": "gcp/1", "auth_config": {"client_email": "e", "private_key": "PK.PLAIN", "project_id": "p"}},
+                {"id": "vault/env", "uri": "https://v", "prefix": "kv", "token": "$env://VAULT_TOKEN"}
+            ]
+        })
+        .to_string();
+        write_cache(&path, 3, "default", &snapshot).await.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        for secret in ["hvs.PLAIN", "SK.PLAIN", "ST.PLAIN", "PK.PLAIN"] {
+            assert!(
+                !text.contains(secret),
+                "{secret} written to the cache: {text}"
+            );
+        }
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        let config: serde_json::Value = serde_json::from_str(cached.config.get()).unwrap();
+        let managers = config["secrets"].as_array().unwrap();
+        assert_eq!(managers[0]["uri"], "https://v");
+        assert_eq!(managers[1]["access_key_id"], "AK");
+        assert_eq!(managers[2]["auth_config"]["client_email"], "e");
+        // a reference is no secret: it stays, and works from the cache
+        assert_eq!(managers[3]["token"], "$env://VAULT_TOKEN");
+        assert_eq!(
+            cached.unavailable_managers,
+            BTreeSet::from(["vault/1".into(), "aws/1".into(), "gcp/1".into()])
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[tokio::test]
     async fn the_cache_is_readable_by_its_owner_only() {
@@ -1283,6 +1406,146 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_offline_scrubs_the_previous_versions_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&routes(7, &["a"]).config).unwrap();
+        config["secrets"] = serde_json::json!([
+            {"id": "vault/old", "uri": "http://vault", "prefix": "kv", "token": "fixture-token"},
+            {"id": "aws/old", "secret_access_key": "fixture-aws", "session_token": "fixture-session"},
+            {"id": "gcp/old", "auth_config": {"private_key": "fixture-gcp"}},
+            {"id": "vault/ref", "token": "$env://TOKEN"}
+        ]);
+        let old = serde_json::json!({"revision": 7, "environment":"prod", "config":config});
+        std::fs::write(&path, old.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let down = pki.data_plane(&closed_port(), Duration::from_millis(500));
+        let store = start_dp(down).unwrap();
+        assert_eq!(served(&store), ["a"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("fixture-"),
+            "legacy cache not migrated on offline start"
+        );
+        assert!(text.contains("$env://TOKEN"));
+        let saved: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.revision, 7);
+        assert_eq!(saved.unavailable_managers.len(), 3);
+        assert!(!saved.unavailable_managers.contains("vault/ref"));
+        assert_eq!(saved.environment, "prod");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn offline_cache_does_not_contact_a_manager_missing_its_token() {
+        let pki = Pki::new(None);
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.set_nonblocking(true).unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&routes(9, &["a"]).config).unwrap();
+        config["secrets"] = serde_json::json!([{
+            "id": "vault/1", "prefix": "kv", "token": "fixture-token",
+            "uri": format!("http://{}", probe.local_addr().unwrap()), "timeout": 0.1
+        }]);
+        config["routes"][0]["plugins"] = serde_json::json!({
+            "response-rewrite": {"headers": {"X-Example": "$secret://vault/1/path/field"}}
+        });
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(write_cache(
+                &pki.path("cache.json"),
+                9,
+                "prod",
+                &config.to_string(),
+            ))
+            .unwrap();
+        let down = pki.data_plane(&closed_port(), Duration::from_millis(500));
+        let _store = start_dp(down).unwrap();
+        assert!(
+            matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a manager with its credentials omitted tried to fetch"
+        );
+    }
+
+    #[test]
+    fn managers_recover_on_the_same_revision_after_an_offline_start() {
+        use std::io::{BufRead, BufReader, Write};
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = std::thread::spawn(move || {
+            for (path, token, field) in [
+                ("local", "env-fixture", "from-ref"),
+                ("remote", "inline-fixture", "from-snapshot"),
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let headers: Vec<_> = BufReader::new(&s)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert!(headers[0].starts_with(&format!("GET /v1/kv/{path} ")));
+                assert!(headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&format!("X-Vault-Token: {token}"))));
+                let body = serde_json::json!({"data":{"key":field}}).to_string();
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        std::env::set_var("FOGW_TEST_CP_RESTORE_TOKEN", "env-fixture");
+        let mut snap = routes(19, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["secrets"] = serde_json::json!([
+            {"id": "vault/local", "uri":uri, "prefix":"kv", "token":"$env://FOGW_TEST_CP_RESTORE_TOKEN"},
+            {"id": "vault/remote", "uri":uri, "prefix":"kv", "token":"inline-fixture"}
+        ]);
+        config["consumers"] = serde_json::json!([
+            {"username":"env-user","plugins":{"key-auth":{"key":"$secret://vault/local/local/key"}}},
+            {"username":"cp-user","plugins":{"key-auth":{"key":"$secret://vault/remote/remote/key"}}}
+        ]);
+        snap.config = serde_json::to_vec(&config).unwrap();
+        let path = pki.path("cache.json");
+        cp.rt
+            .block_on(write_cache(&path, 19, "prod", &config.to_string()))
+            .unwrap();
+
+        // No snapshot arrives on the first stream. Only the reference works offline.
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(1))).unwrap();
+        assert!(store.load().consumers.by_api_key.contains_key("from-ref"));
+        assert!(!store
+            .load()
+            .consumers
+            .by_api_key
+            .contains_key("from-snapshot"));
+        let first = cp.next_call();
+        let call = if first.req.known_revision == 0 {
+            cp.next_call()
+        } else {
+            first
+        };
+        assert_eq!(call.req.known_revision, 19);
+        cp.push(&call, snap);
+        assert_eq!(cp.next_report().serving, 19);
+        let live = store.load();
+        assert!(live.consumers.by_api_key.contains_key("from-ref"));
+        assert!(live.consumers.by_api_key.contains_key("from-snapshot"));
+        fixture.join().unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        for value in ["inline-fixture", "env-fixture", "from-ref", "from-snapshot"] {
+            assert!(!text.contains(value));
+        }
+        assert!(text.contains("$env://FOGW_TEST_CP_RESTORE_TOKEN"));
+    }
+
+    #[test]
     fn without_a_cache_an_unreachable_control_plane_fails_the_start() {
         let pki = Pki::new(None);
         let started = Instant::now();
@@ -1301,6 +1564,35 @@ mod tests {
             .err()
             .expect("started");
         assert!(err.contains("certificate verify failed"), "{err}");
+    }
+
+    #[test]
+    fn offline_restart_keeps_the_tls_certificate_without_the_manager_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let pki = Pki::new(None);
+        let (cert, key) = crate::tls::testcert::self_signed(&["offline.example.com"]);
+        let mut snap = routes(11, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["ssls"] = serde_json::json!([
+            {"id":"offline", "cert":cert, "key":key, "snis":["offline.example.com"]}
+        ]);
+        config["secrets"] = serde_json::json!([
+            {"id":"vault/1","uri":"http://vault","prefix":"kv","token":"fixture-vault-inline"}
+        ]);
+        snap.config = serde_json::to_vec(&config).unwrap();
+        let cp = Server::start(&pki, Some(snap));
+        let online = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert!(online.load().tls.lookup("offline.example.com").is_some());
+        let path = pki.path("cache.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("fixture-vault-inline"));
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let offline = start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500))).unwrap();
+        assert!(offline.load().tls.lookup("offline.example.com").is_some());
+        assert_eq!(served(&offline), ["a"]);
     }
 
     #[test]

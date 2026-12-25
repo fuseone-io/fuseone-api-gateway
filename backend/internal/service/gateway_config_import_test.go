@@ -7,12 +7,14 @@ import (
 	"context"
 	"encoding/json"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 type fakeReplacer struct {
@@ -120,5 +122,29 @@ func TestImportKeepsTheRecordedCertificateKeys(t *testing.T) {
 	}
 	if _, has := s2["key"]; has {
 		t.Fatalf("s2 kept a key for another certificate: %v", s2)
+	}
+}
+
+func TestImportSealsSecretManagerCredentials(t *testing.T) {
+	admin := &fakeAdmin{objs: map[string]map[string]any{
+		"secrets/vault/1": {"id": "vault/1", "uri": "http://v", "prefix": "kv", "token": "hvs.PLAIN"},
+	}}
+	srv := httptest.NewServer(admin)
+	defer srv.Close()
+	c := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	sealer := sealing.New("config-key")
+	c.SetSealer(sealer)
+	store := &fakeReplacer{have: map[string]json.RawMessage{}}
+	if _, _, err := ImportGatewayConfig(context.Background(), c, store, uuid.New()); err != nil {
+		t.Fatal(err)
+	}
+	raw := store.all["secrets"]["vault/1"]
+	if strings.Contains(string(raw), "hvs.PLAIN") {
+		t.Fatalf("imported in clear: %s", raw)
+	}
+	var v map[string]any
+	_ = json.Unmarshal(raw, &v)
+	if plain, err := sealer.Open(v["token"].(string)); err != nil || plain != "hvs.PLAIN" {
+		t.Fatalf("imported token %v (%v)", v["token"], err)
 	}
 }

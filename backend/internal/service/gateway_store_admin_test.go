@@ -632,3 +632,63 @@ func value(t *testing.T, c *APISIXClient, kind, id string) map[string]any {
 }
 
 func raw(s string) json.RawMessage { return json.RawMessage(s) }
+
+func TestStoreAdminSealsSecretManagerCredentials(t *testing.T) {
+	sealer := sealing.New("test-passphrase-for-the-store-admin")
+	c, store := storeClient(t, sealer)
+	ctx := context.Background()
+	if _, err := c.CreateWithID(ctx, "secrets/vault", "1", json.RawMessage(`{"uri":"http://v","prefix":"kv","token":"hvs.PLAIN"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.CreateWithID(ctx, "secrets/aws", "1", json.RawMessage(`{"region":"r","access_key_id":"AK","secret_access_key":"$env://AWS_SECRET"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(store.kinds["secrets"]["vault/1"]), "hvs.PLAIN") {
+		t.Fatalf("a credential is stored in clear: %s", store.kinds["secrets"]["vault/1"])
+	}
+	token, _ := obj(t, store.kinds["secrets"]["vault/1"])["token"].(string)
+	if opened, err := sealer.Open(token); err != nil || opened != "hvs.PLAIN" {
+		t.Fatalf("opened %q %v", opened, err)
+	}
+	// a reference is not a secret: it stays as it is
+	if obj(t, store.kinds["secrets"]["aws/1"])["secret_access_key"] != "$env://AWS_SECRET" {
+		t.Fatalf("reference %s", store.kinds["secrets"]["aws/1"])
+	}
+
+	// what is read back is sealed, never the credential
+	body, err := c.Get(ctx, "secrets/vault", "1")
+	if err != nil || strings.Contains(string(body), "hvs.PLAIN") {
+		t.Fatalf("read back %s %v", body, err)
+	}
+	list, err := c.List(ctx, "secrets/vault")
+	if err != nil || strings.Contains(string(list.List[0].Value), "hvs.PLAIN") {
+		t.Fatalf("listed %+v %v", list, err)
+	}
+
+	// a write that sends the sealed value back keeps it; a new one is sealed
+	read := obj(t, body)["value"].(map[string]any)
+	read["prefix"] = "kv2"
+	again, _ := json.Marshal(read)
+	if _, err := c.CreateWithID(ctx, "secrets/vault", "1", again); err != nil {
+		t.Fatal(err)
+	}
+	if obj(t, store.kinds["secrets"]["vault/1"])["token"] != token {
+		t.Fatal("the sealed credential sent back was not kept")
+	}
+	if _, err := c.Patch(ctx, "secrets/vault", "1", json.RawMessage(`{"token":"hvs.NEW"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(store.kinds["secrets"]["vault/1"]), "hvs.NEW") {
+		t.Fatal("a patched credential is stored in clear")
+	}
+
+	// without a sealer the credential is kept as it was sent (the gateway-api
+	// warns at start that GATEWAY_CONFIG_KEY is not set)
+	plain, plainStore := storeClient(t, nil)
+	if _, err := plain.CreateWithID(ctx, "secrets/vault", "1", json.RawMessage(`{"uri":"http://v","prefix":"kv","token":"t"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if obj(t, plainStore.kinds["secrets"]["vault/1"])["token"] != "t" {
+		t.Fatal("without a sealer the credential must be kept")
+	}
+}
