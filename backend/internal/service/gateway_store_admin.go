@@ -543,6 +543,9 @@ func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, bo
 		return 0, nil, refuse(http.StatusBadRequest, "wrong resource id")
 	}
 	if _, err := a.store.Batch(ctx, a.env, func(r repository.BatchReader) ([]repository.Write, error) {
+		if err := listsExist(flow, r); err != nil {
+			return nil, err
+		}
 		create := method == http.MethodPost || t.id == ""
 		if err := checkFlowTarget(r, id, create); err != nil {
 			return nil, err

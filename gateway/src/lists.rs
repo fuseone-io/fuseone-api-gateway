@@ -103,10 +103,14 @@ fn plugin_maps(s: &mut Snapshot) -> impl Iterator<Item = &mut Map<String, Value>
 /// Expands the list references of `s` in place; the problems of its lists
 /// (whose references are then refused), one per list.
 pub fn expand(s: &mut Snapshot) -> Vec<String> {
+    expand_matching(s, |_| true)
+}
+
+fn expand_matching(s: &mut Snapshot, include: impl Fn(&NamedList) -> bool) -> Vec<String> {
     let mut problems = Vec::new();
     let lists = std::mem::take(&mut s.lists);
     let mut by_id: HashMap<&str, Vec<Value>> = HashMap::new();
-    for l in &lists {
+    for l in lists.iter().filter(|l| include(l)) {
         match values(l) {
             Ok(v) => {
                 by_id.insert(&l.id, v);
@@ -123,21 +127,22 @@ pub fn expand(s: &mut Snapshot) -> Vec<String> {
     problems
 }
 
-// Keep the order of expansion and secret resolution when a list can
-// itself supply secret references. Plain lists can stay compact until
-// their individual plugin settings are built.
-fn needs_early_expansion(s: &Snapshot) -> bool {
-    s.lists
-        .iter()
-        .any(|l| l.kind == "string" && l.items.iter().any(|i| i.value.contains('$')))
+// Only lists that supply secret references need to reach the resolver.
+// Leave nested list references for one pass at compile time, so they
+// remain unresolved and the plugin is refused as before.
+fn needs_early_expansion(l: &NamedList) -> bool {
+    l.kind == "string"
+        && l.items
+            .iter()
+            .any(|i| crate::secrets::contains_reference(i.value.trim()))
+        && !l
+            .items
+            .iter()
+            .any(|i| i.value.trim().starts_with(LIST_PREFIX))
 }
 
 pub(crate) fn before_secrets(s: &mut Snapshot) -> Vec<String> {
-    if needs_early_expansion(s) {
-        expand(s)
-    } else {
-        Vec::new()
-    }
+    expand_matching(s, needs_early_expansion)
 }
 
 /// One checked copy per list for the lifetime of the compilation. Expanded
@@ -148,14 +153,12 @@ pub(crate) struct Catalog<'a>(HashMap<&'a str, Vec<Value>>);
 impl<'a> Catalog<'a> {
     pub(crate) fn new(s: &'a Snapshot, warnings: &mut Vec<String>) -> Self {
         let mut by_id = HashMap::new();
-        if !needs_early_expansion(s) {
-            for l in &s.lists {
-                match values(l) {
-                    Ok(v) => {
-                        by_id.insert(l.id.as_str(), v);
-                    }
-                    Err(e) => warnings.push(format!("list {}: {e}", l.id)),
+        for l in s.lists.iter().filter(|l| !needs_early_expansion(l)) {
+            match values(l) {
+                Ok(v) => {
+                    by_id.insert(l.id.as_str(), v);
                 }
+                Err(e) => warnings.push(format!("list {}: {e}", l.id)),
             }
         }
         Self(by_id)
@@ -327,5 +330,60 @@ mod tests {
         assert_eq!(c.routes[0].plugins.len(), 1);
         assert_eq!(c.global.len(), 1);
         assert_eq!(c.consumers.by_name["u"].plugins.len(), 1);
+    }
+
+    #[test]
+    fn a_regex_does_not_expand_unrelated_lists_during_composition() {
+        let mut s = snapshot(json!({
+            "lists":[
+                {"id":"office","kind":"ip","items":[{"value":"192.0.2.1"}]},
+                {"id":"bots","kind":"string","items":[{"value":"Bot$"}]}
+            ],
+            "routes":[{"id":"r","uri":"/","plugins":{"ip-restriction":{"whitelist":["$list://office"]}}}]
+        }));
+        assert!(before_secrets(&mut s).is_empty());
+        assert_eq!(
+            s.routes[0].plugins["ip-restriction"]["whitelist"],
+            json!(["$list://office"])
+        );
+        let mut plugins = s.routes[0].plugins.clone();
+        Catalog::new(&s, &mut vec![]).apply(&mut plugins);
+        assert_eq!(plugins["ip-restriction"]["whitelist"], json!(["192.0.2.1"]));
+    }
+
+    #[test]
+    fn only_lists_with_secret_references_expand_before_resolution() {
+        let mut s = snapshot(json!({
+            "lists":[
+                {"id":"static","kind":"string","items":[{"value":"Bot$"}]},
+                {"id":"env","kind":"string","items":[{"value":"$ENV://FOGW_TEST_VAR"}]},
+                {"id":"token","kind":"string","items":[{"value":"Bearer $secret://vault/1/app/key"}]},
+                {"id":"nested","kind":"string","items":[{"value":"$list://static"},{"value":"$env://FOGW_TEST_VAR"}]}
+            ],
+            "routes":[{"id":"r","uri":"/","plugins":{"example":{
+                "items":["$list://env","$list://static","$list://token"],
+                "invalid":["$list://nested"]
+            }}}]
+        }));
+        assert!(before_secrets(&mut s).is_empty());
+        let mut plugins = s.routes[0].plugins.clone();
+        assert_eq!(
+            plugins["example"]["items"],
+            json!([
+                "$ENV://FOGW_TEST_VAR",
+                "$list://static",
+                "Bearer $secret://vault/1/app/key"
+            ])
+        );
+        Catalog::new(&s, &mut vec![]).apply(&mut plugins);
+        assert_eq!(
+            plugins["example"]["items"],
+            json!([
+                "$ENV://FOGW_TEST_VAR",
+                "Bot$",
+                "Bearer $secret://vault/1/app/key"
+            ])
+        );
+        assert!(unresolved(&plugins["example"]["invalid"]).is_some());
     }
 }
