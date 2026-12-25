@@ -39,7 +39,7 @@ type DashboardSummary struct {
 
 func (h *DashboardHandler) Summary(c *gin.Context) {
 	ctx := c.Request.Context()
-	summary := DashboardSummary{APISIXStatus: "healthy"}
+	summary := DashboardSummary{}
 
 	client, err := h.registry.GetClient(ctx, middleware.GetEnvironmentID(c))
 	if err != nil {
@@ -79,9 +79,7 @@ func (h *DashboardHandler) Summary(c *gin.Context) {
 
 	wg.Wait()
 
-	if err := client.HealthCheck(ctx); err != nil {
-		summary.APISIXStatus = "unhealthy"
-	}
+	summary.APISIXStatus = client.GatewayStatus(ctx)
 
 	// Firing alerts count (best-effort)
 	if h.alertRepo != nil {

@@ -32,17 +32,29 @@ func (h *HealthHandler) Ready(c *gin.Context) {
 		return
 	}
 
-	apisixStatus := "ok"
-	client, err := h.registry.GetClient(c.Request.Context(), uuid.Nil)
-	if err != nil {
-		apisixStatus = "unavailable"
-	} else if err := client.HealthCheck(c.Request.Context()); err != nil {
-		apisixStatus = "unavailable"
+	// The default environment's gateway: on APISIX whether it answers, on
+	// the FuseOne Gateway how its data planes are. The gateway-api is ready
+	// either way: the console works while the gateway is down.
+	gateway := "unhealthy"
+	if client, err := h.registry.GetClient(c.Request.Context(), uuid.Nil); err == nil {
+		gateway = client.GatewayStatus(c.Request.Context())
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	c.JSON(http.StatusOK, readyBody(gateway))
+}
+
+// readyBody is /health/ready's answer once the database is up. "apisix"
+// is the field it told before "gateway" (ok or unavailable), kept while
+// probes and scripts move to "gateway".
+func readyBody(gateway string) gin.H {
+	legacy := "ok"
+	if gateway == "unhealthy" {
+		legacy = "unavailable"
+	}
+	return gin.H{
 		"status":   "ok",
 		"database": "ok",
-		"apisix":   apisixStatus,
-	})
+		"gateway":  gateway,
+		"apisix":   legacy,
+	}
 }

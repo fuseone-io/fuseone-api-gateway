@@ -106,6 +106,8 @@ type storeAdmin struct {
 	env    uuid.UUID
 	sealer *sealing.Sealer
 	now    func() time.Time
+	// the environment's data planes, to tell the gateway's status by
+	planes DataPlaneLister
 }
 
 type adminError struct {

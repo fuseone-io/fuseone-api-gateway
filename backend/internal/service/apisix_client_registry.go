@@ -26,6 +26,7 @@ type APISIXClientRegistry struct {
 	logger   *zap.Logger
 	recorder ConfigRecorder
 	sealer   *sealing.Sealer
+	planes   DataPlaneLister
 }
 
 // SetRecorder makes the clients record the gateway resources they write (see
@@ -55,10 +56,21 @@ func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
 			return nil
 		}
 		r.mu.RLock()
-		sealer := r.sealer
+		sealer, planes := r.sealer, r.planes
 		r.mu.RUnlock()
-		return newStoreAdmin(store, env.ID, sealer)
+		a := newStoreAdmin(store, env.ID, sealer)
+		a.planes = planes
+		return a
 	}
+}
+
+// SetDataPlanes gives environments on fuseone-gw their gateway status
+// (GatewayStatus): their data planes.
+func (r *APISIXClientRegistry) SetDataPlanes(p DataPlaneLister) {
+	r.mu.Lock()
+	r.planes = p
+	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.mu.Unlock()
 }
 
 // SetSealer makes the clients record certificate keys, sealed (see
@@ -123,6 +135,7 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 	r.mu.Lock()
 	if store, ok := r.recorder.(AdminStore); ok && env.Engine == EngineFuseoneGW {
 		client := NewStoreAdminClient(store, envID, r.sealer, r.logger)
+		client.store.planes = r.planes
 		r.clients[envID] = client
 		r.mu.Unlock()
 		return client, nil
