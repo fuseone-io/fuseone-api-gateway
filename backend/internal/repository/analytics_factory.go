@@ -99,8 +99,10 @@ func (p *AnalyticsProxy) CurrentType() AnalyticsBackendType {
 
 // IsExternalMetrics returns true if the metrics backend is Prometheus or VictoriaMetrics.
 // OnMetricsSwitch tells f of each switch of the metrics backend, with
-// whether the new one is external (Prometheus, VictoriaMetrics). f must not
-// call the proxy back: it runs while the switch holds the proxy.
+// whether the new one is external (Prometheus, VictoriaMetrics): before the
+// switch to an external one (a stop writes its last batch to the backend
+// it collected for), after it otherwise. f runs while the switch holds the
+// proxy: it may write metrics through it, not switch it.
 func (p *AnalyticsProxy) OnMetricsSwitch(f func(external bool)) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -327,9 +329,15 @@ func (p *AnalyticsProxy) switchTraceLocked(t AnalyticsBackendType, q TraceQuerie
 
 func (p *AnalyticsProxy) switchMetricsLocked(t AnalyticsBackendType, q MetricsQuerier, closeFn func()) {
 	old := p.metricsInfo()
+	external := t == BackendPrometheus || t == BackendVictoriaMetrics
+	// to an external backend: the collection stops first, its last batch
+	// written to the backend it collected for; else it starts on the new one
+	if p.onMetrics != nil && external {
+		p.onMetrics(true)
+	}
 	p.metricsBackend.Store(&MetricsBackendInfo{Type: t, Querier: q, closeFn: closeFn})
-	if p.onMetrics != nil {
-		p.onMetrics(t == BackendPrometheus || t == BackendVictoriaMetrics)
+	if p.onMetrics != nil && !external {
+		p.onMetrics(false)
 	}
 	if old.Type != BackendPostgreSQL && old.closeFn != nil {
 		go func() {

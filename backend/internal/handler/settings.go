@@ -53,6 +53,14 @@ func (h *SettingsHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// the analytics backends' settings hold credentials, sealed by their
+	// own endpoints: never written here in the clear
+	if credentialSettings[key] {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST",
+			key+" is set through the analytics backend endpoints"))
+		return
+	}
+
 	var req struct {
 		Value json.RawMessage `json:"value" binding:"required"`
 	}
@@ -74,5 +82,8 @@ func (h *SettingsHandler) Update(c *gin.Context) {
 
 	h.auditor.LogSuccess(c, "update", "setting", &key, "")
 
-	c.JSON(http.StatusOK, model.NewDataResponse(json.RawMessage(req.Value)))
+	c.JSON(http.StatusOK, model.NewDataResponse(withoutSecrets(req.Value)))
 }
+
+// credentialSettings are the settings only their own endpoints write.
+var credentialSettings = map[string]bool{"analytics_backend": true, "clickhouse": true}

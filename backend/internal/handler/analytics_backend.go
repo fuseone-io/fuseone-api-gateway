@@ -112,6 +112,28 @@ func (h *AnalyticsBackendHandler) prepare(req, stored *BackendConfig) (plain, se
 	return plain, sealed, nil
 }
 
+// withSaved is cfg (a connection being tested) with the secrets it leaves
+// empty taken, opened, from the saved backends on the same connection.
+func (h *AnalyticsBackendHandler) withSaved(ctx context.Context, cfg *BackendConfig) *BackendConfig {
+	stored := h.stored(ctx)
+	for _, slot := range []*BackendConfig{stored.TraceBackend, stored.MetricsBackend, legacyConfig(stored)} {
+		keepStored(cfg, slot)
+	}
+	if opened, err := openConfig(h.sealer, cfg); err == nil {
+		return opened
+	}
+	return cfg
+}
+
+// legacyConfig is the stored settings' legacy single backend, nil when
+// there is none.
+func legacyConfig(s AnalyticsBackendSettings) *BackendConfig {
+	if s.ClickHouse == nil && s.Elasticsearch == nil {
+		return nil
+	}
+	return &BackendConfig{Type: s.Type, ClickHouse: s.ClickHouse, Elasticsearch: s.Elasticsearch}
+}
+
 // SetRouteResolver sets the RouteIDResolver for Prometheus queries.
 // Called after the route resolver is created in main.go.
 func (h *AnalyticsBackendHandler) SetRouteResolver(resolver repository.RouteIDResolver) {
@@ -134,7 +156,9 @@ func (h *AnalyticsBackendHandler) TestClickHouse(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	if err := repository.TestClickHouseConnection(ctx, req.Addr, req.Database, req.User, req.Password); err != nil {
+	ch := h.withSaved(ctx, &BackendConfig{ClickHouse: &ClickHouseSettingsPayload{Addr: req.Addr,
+		Database: req.Database, User: req.User, Password: req.Password}}).ClickHouse
+	if err := repository.TestClickHouseConnection(ctx, ch.Addr, ch.Database, ch.User, ch.Password); err != nil {
 		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
 			"ok":      false,
 			"message": err.Error(),
@@ -161,7 +185,9 @@ func (h *AnalyticsBackendHandler) TestElasticsearch(c *gin.Context) {
 		return
 	}
 
-	if err := repository.TestElasticsearchConnection(req.Addresses, req.Username, req.Password, req.APIKey); err != nil {
+	es := h.withSaved(c.Request.Context(), &BackendConfig{Elasticsearch: &ESSettingsPayload{Addresses: req.Addresses,
+		Username: req.Username, Password: req.Password, APIKey: req.APIKey}}).Elasticsearch
+	if err := repository.TestElasticsearchConnection(es.Addresses, es.Username, es.Password, es.APIKey); err != nil {
 		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
 			"ok":      false,
 			"message": err.Error(),
@@ -190,7 +216,9 @@ func (h *AnalyticsBackendHandler) TestPrometheus(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
 	defer cancel()
 
-	if err := repository.TestPrometheusConnection(ctx, req.URL, req.Username, req.Password); err != nil {
+	p := h.withSaved(ctx, &BackendConfig{Prometheus: &PrometheusSettingsPayload{URL: req.URL,
+		Username: req.Username, Password: req.Password}}).Prometheus
+	if err := repository.TestPrometheusConnection(ctx, p.URL, p.Username, p.Password); err != nil {
 		c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
 			"ok":      false,
 			"message": err.Error(),
@@ -507,6 +535,17 @@ func (h *AnalyticsBackendHandler) persistCurrentSettings(ctx context.Context, c 
 		json.Unmarshal(raw, &existing)
 	}
 
+	// the legacy single backend becomes both slots (each keeps it unless
+	// switched now), and its fields go
+	if legacy := legacyConfig(existing); legacy != nil {
+		if existing.TraceBackend == nil {
+			existing.TraceBackend = copyConfig(legacy)
+		}
+		if existing.MetricsBackend == nil {
+			existing.MetricsBackend = copyConfig(legacy)
+		}
+	}
+	existing.ClickHouse, existing.Elasticsearch = nil, nil
 	if trace != nil {
 		cfg := *trace
 		existing.TraceBackend = &cfg
@@ -527,6 +566,14 @@ func (h *AnalyticsBackendHandler) persistCurrentSettings(ctx context.Context, c 
 
 	// Clear legacy fields
 	existing.Type = ""
+
+	// what was stored in the clear (before sealing) is sealed now; without
+	// the key it stays as it was
+	for _, slot := range []**BackendConfig{&existing.TraceBackend, &existing.MetricsBackend} {
+		if sealed, err := sealConfig(h.sealer, *slot); err == nil {
+			*slot = sealed
+		}
+	}
 
 	data, _ := json.Marshal(existing)
 	userID, _ := middleware.GetUserID(c)

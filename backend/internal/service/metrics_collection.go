@@ -18,6 +18,7 @@ type MetricsCollection struct {
 
 	mu     sync.Mutex
 	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 // NewMetricsCollection runs `run` (blocking until its ctx ends) when Set
@@ -27,18 +28,24 @@ func NewMetricsCollection(parent context.Context, run func(ctx context.Context))
 }
 
 // Set starts the collection for a backend that is not external, or stops it
-// for one that is. Each start is a fresh run.
+// for one that is. Each start is a fresh run. A stop waits for the run to
+// end: its last batch is written before Set returns.
 func (c *MetricsCollection) Set(external bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	switch {
 	case !external && c.cancel == nil:
 		ctx, cancel := context.WithCancel(c.parent)
-		c.cancel = cancel
-		go c.run(ctx)
+		done := make(chan struct{})
+		c.cancel, c.done = cancel, done
+		go func() {
+			defer close(done)
+			c.run(ctx)
+		}()
 	case external && c.cancel != nil:
 		c.cancel()
-		c.cancel = nil
+		<-c.done
+		c.cancel, c.done = nil, nil
 	}
 }
 

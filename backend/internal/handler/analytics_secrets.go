@@ -20,6 +20,8 @@ var errNoSealer = errors.New("backend credentials are kept sealed: set GATEWAY_C
 type credential struct {
 	value *string
 	conn  string
+	// another way to authenticate was chosen: the stored one is not kept
+	replaced bool
 }
 
 func (b *BackendConfig) credentials() []credential {
@@ -28,15 +30,18 @@ func (b *BackendConfig) credentials() []credential {
 	}
 	var out []credential
 	if ch := b.ClickHouse; ch != nil {
-		out = append(out, credential{&ch.Password, "clickhouse|" + ch.Addr + "|" + ch.User})
+		out = append(out, credential{value: &ch.Password, conn: "clickhouse|" + ch.Addr + "|" + ch.User})
 	}
 	if es := b.Elasticsearch; es != nil {
 		addrs := strings.Join(es.Addresses, ",")
-		out = append(out, credential{&es.Password, "elasticsearch|" + addrs + "|" + es.Username},
-			credential{&es.APIKey, "elasticsearch-key|" + addrs})
+		// a user and password, or an API key (which the client prefers):
+		// giving one drops the other
+		out = append(out,
+			credential{value: &es.Password, conn: "elasticsearch|" + addrs + "|" + es.Username, replaced: es.APIKey != ""},
+			credential{value: &es.APIKey, conn: "elasticsearch-key|" + addrs, replaced: es.Username != "" || es.Password != ""})
 	}
 	if p := b.Prometheus; p != nil {
-		out = append(out, credential{&p.Password, "prometheus|" + p.URL + "|" + p.Username})
+		out = append(out, credential{value: &p.Password, conn: "prometheus|" + p.URL + "|" + p.Username})
 	}
 	return out
 }
@@ -62,7 +67,7 @@ func keepStored(b, stored *BackendConfig) {
 		}
 	}
 	for _, c := range b.credentials() {
-		if *c.value == "" {
+		if *c.value == "" && !c.replaced {
 			*c.value = kept[c.conn]
 		}
 	}
