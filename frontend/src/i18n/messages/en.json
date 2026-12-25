@@ -570,7 +570,9 @@
           "loadedFile": "Loaded {name}",
           "failedLoad": "Failed to load API"
         }
-      }
+      },
+      "partlyHealthy": "Partly healthy",
+      "partlyHealthyCount": "{count} partly healthy"
     }
   },
   "monitoring": {
@@ -607,7 +609,8 @@
       "statusHealthy": "Healthy",
       "statusUnhealthy": "Unhealthy",
       "statusDegraded": "Partly healthy",
-      "dataPlanesHealthy": "{healthy}/{total} data planes healthy"
+      "dataPlanesHealthy": "{healthy}/{total} data planes healthy",
+      "partlyHealthyCount": "{count} partly healthy"
     },
     "analytics": {
       "autoRefresh30s": "Auto-refresh (30s)",

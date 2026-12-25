@@ -168,10 +168,26 @@ type healthChecker struct {
 	Nodes []healthNode `json:"nodes"`
 }
 
+// healthNode is a node of the Control API's /v1/healthcheck: by ip (host
+// in older answers), healthy, unhealthy, mostly_healthy or mostly_unhealthy.
 type healthNode struct {
+	IP     string `json:"ip"`
 	Host   string `json:"host"`
 	Port   int    `json:"port"`
-	Status string `json:"status"` // healthy, unhealthy
+	Status string `json:"status"`
+}
+
+// meshStatus is a node's health in the mesh, by whether it takes traffic:
+// a mostly healthy node does, a mostly unhealthy one does not.
+func meshStatus(status string) string {
+	switch status {
+	case "healthy", "mostly_healthy":
+		return "healthy"
+	case "unhealthy", "mostly_unhealthy":
+		return "unhealthy"
+	default:
+		return "unknown"
+	}
 }
 
 // ----- Public methods -----
@@ -671,11 +687,11 @@ func (s *MeshService) applyHealthStatus(nodes []model.ServiceNode, healthMap map
 		return
 	}
 
-	// Health checker keys may be /apisix/routes/{id} or /apisix/upstreams/{id}
-	// We try several key patterns.
+	// Health checker keys are /apisix/upstreams/{id} (or routes/, services/
+	// for inline upstreams): the id is the last segment.
 	var healthNodes []healthNode
 	for key, hn := range healthMap {
-		if strings.Contains(key, "/"+upstreamID) {
+		if strings.HasSuffix(key, "/"+upstreamID) {
 			healthNodes = append(healthNodes, hn...)
 		}
 	}
@@ -687,8 +703,11 @@ func (s *MeshService) applyHealthStatus(nodes []model.ServiceNode, healthMap map
 	// Build a lookup: "host:port" -> status
 	statusLookup := make(map[string]string, len(healthNodes))
 	for _, hn := range healthNodes {
-		key := fmt.Sprintf("%s:%d", hn.Host, hn.Port)
-		statusLookup[key] = hn.Status
+		host := hn.IP
+		if host == "" {
+			host = hn.Host
+		}
+		statusLookup[fmt.Sprintf("%s:%d", host, hn.Port)] = meshStatus(hn.Status)
 	}
 
 	for i := range nodes {

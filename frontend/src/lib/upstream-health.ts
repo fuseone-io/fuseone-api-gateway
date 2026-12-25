@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import type { UpstreamHealthNode, UpstreamHealthStatus } from "@/types/apisix"
+import type { UpstreamHealthChecker, UpstreamHealthNode, UpstreamHealthStatus } from "@/types/apisix"
 
 export type HealthTone = "healthy" | "degraded" | "unhealthy"
 
@@ -25,4 +25,17 @@ export function dataPlaneSummary(node: UpstreamHealthNode): { healthy: number; t
     total: planes.length,
     detail: planes.map((p) => `${p.name}: ${p.status}`).join(" · "),
   }
+}
+
+/** The nodes of `checkers` by tone. A checker without checked nodes comes
+ * with `{}` for nodes (APISIX's Control API). */
+export function countNodes(checkers: UpstreamHealthChecker[]) {
+  const out = { total: 0, healthy: 0, degraded: 0, unhealthy: 0 }
+  for (const checker of checkers) {
+    for (const node of Array.isArray(checker.nodes) ? checker.nodes : []) {
+      out.total++
+      out[healthTone(node.status)]++
+    }
+  }
+  return out
 }

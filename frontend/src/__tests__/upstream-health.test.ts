@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest"
-import { dataPlaneSummary, healthTone } from "@/lib/upstream-health"
+import { countNodes, dataPlaneSummary, healthTone } from "@/lib/upstream-health"
 import type { UpstreamHealthNode } from "@/types/apisix"
 
 const node = (extra: Partial<UpstreamHealthNode>): UpstreamHealthNode => ({
@@ -35,5 +35,18 @@ describe("dataPlaneSummary", () => {
   it("says nothing for one data plane or the API Gateway's own checks", () => {
     expect(dataPlaneSummary(node({ data_planes: [{ name: "edge-1", status: "healthy" }] }))).toBeNull()
     expect(dataPlaneSummary(node({}))).toBeNull()
+  })
+})
+
+describe("countNodes", () => {
+  it("keeps partly healthy nodes apart from healthy and unhealthy ones", () => {
+    const checkers = [
+      { name: "/apisix/upstreams/1", type: "http" as const, nodes: [
+        node({ status: "healthy" }), node({ status: "mostly_healthy" }),
+        node({ status: "mostly_unhealthy" }), node({ status: "unhealthy" }),
+      ] },
+      { name: "/apisix/upstreams/2", type: "http" as const, nodes: {} },
+    ]
+    expect(countNodes(checkers)).toEqual({ total: 4, healthy: 1, degraded: 2, unhealthy: 1 })
   })
 })
