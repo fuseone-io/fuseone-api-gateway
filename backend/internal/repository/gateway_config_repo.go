@@ -174,11 +174,28 @@ func (r txReader) Get(kind, id string) (json.RawMessage, bool, error) {
 	return getIn(r.ctx, r.tx, r.env, kind, id)
 }
 
+// referenceFields name another resource (an upstream, a service...); each
+// has an index (migration 000047), so finding a referrer is a lookup.
+var referenceFields = []string{"upstream_id", "service_id", "plugin_config_id", "group_id"}
+
+// referrerQuery finds a resource of kind ($2) whose field names id ($3).
+// The field is in the SQL, not a parameter, for its index to serve; it is
+// one of referenceFields, else the query scans (with a parameter).
+func referrerQuery(field string) string {
+	const pick = `SELECT resource_id FROM gateway_resources WHERE environment_id = $1 AND kind = $2 AND `
+	if slices.Contains(referenceFields, field) {
+		return pick + `value ? '` + field + `' AND value->>'` + field + `' = $3 ORDER BY resource_id LIMIT 1`
+	}
+	return pick + `value->>$4 = $3 ORDER BY resource_id LIMIT 1`
+}
+
 func (r txReader) Referrer(kind, field, id string) (string, error) {
 	var ref string
-	err := r.tx.QueryRow(r.ctx, `SELECT resource_id FROM gateway_resources
-		WHERE environment_id = $1 AND kind = $2 AND value->>$3 = $4
-		ORDER BY resource_id LIMIT 1`, r.env, kind, field, id).Scan(&ref)
+	args := []any{r.env, kind, id}
+	if !slices.Contains(referenceFields, field) {
+		args = append(args, field)
+	}
+	err := r.tx.QueryRow(r.ctx, referrerQuery(field), args...).Scan(&ref)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
