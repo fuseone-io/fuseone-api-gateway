@@ -92,6 +92,7 @@ type env struct {
 	dps    *fakeDataPlanes
 	envID  uuid.UUID
 	caPool *x509.CertPool
+	geoip  *GeoipHub
 }
 
 func start(t *testing.T) *env { return startWith(t, 0) }
@@ -119,6 +120,8 @@ func startWith(t *testing.T, heartbeat time.Duration) *env {
 	e.caPool.AddCert(ca.Cert)
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConf)))
 	server := NewServer(e.hub, e.dps, zap.NewNop())
+	e.geoip = NewGeoipHub(&fakeGeoipSource{}, zap.NewNop())
+	server.Geoip = e.geoip
 	if heartbeat > 0 {
 		server.Heartbeat = heartbeat
 	}

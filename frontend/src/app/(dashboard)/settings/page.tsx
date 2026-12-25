@@ -16,6 +16,7 @@ import {
   KeyRound,
   Bell,
   Database,
+  Globe2,
   Layers,
   Settings,
 } from "lucide-react"
@@ -33,6 +34,7 @@ import TracingContent from "./tracing/page"
 import BackupContent from "./backup/page"
 import ProfileContent from "./profile/page"
 import AIProvidersContent from "./ai-providers/page"
+import GeoipSettingsContent from "./geoip/page"
 
 interface SettingsSection {
   id: string
@@ -51,6 +53,7 @@ const settingsSections: SettingsSection[] = [
   { id: "oauth", titleKey: "oauth", icon: Globe, ready: true },
   { id: "notifications", titleKey: "notifications", icon: Bell, ready: true },
   { id: "tracing", titleKey: "tracing", icon: Activity, ready: true },
+  { id: "geoip", titleKey: "geoip", icon: Globe2, ready: true },
   { id: "backup", titleKey: "backup", icon: Database, ready: true },
   { id: "ai-providers", titleKey: "aiProviders", icon: Bot, ready: true },
 ]
@@ -111,6 +114,7 @@ export default function SettingsPage() {
           <TabsContent value="notifications"><NotificationsContent /></TabsContent>
           <TabsContent value="oauth"><OAuthContent /></TabsContent>
           <TabsContent value="tracing"><TracingContent /></TabsContent>
+          <TabsContent value="geoip"><GeoipSettingsContent /></TabsContent>
           <TabsContent value="backup"><BackupContent /></TabsContent>
           <TabsContent value="ai-providers"><AIProvidersContent /></TabsContent>
         </div>

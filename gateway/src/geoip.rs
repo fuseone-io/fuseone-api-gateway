@@ -109,6 +109,16 @@ struct Record<'a> {
 /// A database in memory.
 pub struct Database {
     reader: Reader<Vec<u8>>,
+    sha256: String,
+}
+
+/// What database is in use: its metadata's type and build time, and the
+/// file's SHA-256 (hex). Data planes report it to the control plane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InUse {
+    pub database_type: String,
+    pub build_epoch: u64,
+    pub sha256: String,
 }
 
 impl Database {
@@ -118,8 +128,22 @@ impl Database {
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Result<Database, String> {
+        let sha256 = hex_sha256(&bytes);
         let reader = Reader::from_source(bytes).map_err(|e| e.to_string())?;
-        Ok(Database { reader })
+        Ok(Database { reader, sha256 })
+    }
+
+    /// The file's SHA-256 (hex).
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn in_use(&self) -> InUse {
+        InUse {
+            database_type: self.kind().to_string(),
+            build_epoch: self.reader.metadata().build_epoch,
+            sha256: self.sha256.clone(),
+        }
     }
 
     /// The kind of database (`GeoLite2-City`).
@@ -186,6 +210,19 @@ fn current() -> Option<Arc<Database>> {
 /// Makes `db` the database lookups use.
 pub fn install(db: Database) {
     DB.store(Some(Arc::new(db)));
+}
+
+/// The database in use, if any.
+pub fn in_use() -> Option<InUse> {
+    current().map(|db| db.in_use())
+}
+
+/// The SHA-256 of `bytes`, in hex.
+pub fn hex_sha256(bytes: &[u8]) -> String {
+    openssl::sha::sha256(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// A database is installed.

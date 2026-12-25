@@ -32,6 +32,9 @@ export interface DataPlane {
    * ("route r1: script: ..."): those resources answer 503 or are left out,
    * the rest is served. Absent from control planes that predate it. */
   apply_errors?: string[]
+  /** The GeoIP database it reports it uses (empty: none). Absent from
+   * control planes that predate it. */
+  geoip?: import("./geoip").GeoipInUse
 }
 
 export interface DataPlaneList {

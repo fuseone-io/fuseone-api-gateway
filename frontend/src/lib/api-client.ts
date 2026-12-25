@@ -209,6 +209,19 @@ export const api = {
     }),
 
   // fuseone-gw data planes (issued with the control plane CLI)
+  // GeoIP database the control plane streams
+  getGeoip: () => request<{ data: import("@/types/geoip").GeoipView }>("/api/geoip").then((r) => r.data),
+
+  saveGeoip: (input: import("@/types/geoip").GeoipSettingsInput) =>
+    request<{ data: import("@/types/geoip").GeoipView }>("/api/geoip", {
+      method: "PUT",
+      body: JSON.stringify(input),
+    }).then((r) => r.data),
+
+  /** Downloads now if MaxMind has a newer database; can take a minute. */
+  refreshGeoip: () =>
+    request<{ data: import("@/types/geoip").GeoipView }>("/api/geoip/refresh", { method: "POST" }).then((r) => r.data),
+
   listDataPlanes: () =>
     request<{ data: import("@/types/data-plane").DataPlaneList }>("/api/data-planes").then((r) => r.data),
 

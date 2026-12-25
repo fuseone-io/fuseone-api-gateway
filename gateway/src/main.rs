@@ -155,7 +155,8 @@ struct Args {
 
     /// A MaxMind database (`.mmdb`: GeoLite2 or GeoIP2, City or Country) for
     /// the geoip-restriction plugin and the `geoip_*` variables. It is read
-    /// again when the file changes (checked every minute).
+    /// again when the file changes (checked every minute). With
+    /// --control-plane and without this, the database is the control plane's.
     #[arg(long, env = "FUSEONE_GW_GEOIP_DATABASE")]
     geoip_database: Option<PathBuf>,
 
@@ -590,6 +591,8 @@ fn main() {
             groups: args.tls_groups.clone(),
             cache: args.control_plane_cache.clone(),
             startup_timeout: Duration::from_secs(args.control_plane_startup_timeout_secs),
+            // a file of its own wins over the control plane's database
+            geoip: args.geoip_database.is_none(),
         }),
         _ => {
             eprintln!(

@@ -30,8 +30,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ConfigDiscovery_Watch_FullMethodName  = "/fuseone.controlplane.v1.ConfigDiscovery/Watch"
-	ConfigDiscovery_Report_FullMethodName = "/fuseone.controlplane.v1.ConfigDiscovery/Report"
+	ConfigDiscovery_Watch_FullMethodName      = "/fuseone.controlplane.v1.ConfigDiscovery/Watch"
+	ConfigDiscovery_Report_FullMethodName     = "/fuseone.controlplane.v1.ConfigDiscovery/Report"
+	ConfigDiscovery_WatchGeoip_FullMethodName = "/fuseone.controlplane.v1.ConfigDiscovery/WatchGeoip"
 )
 
 // ConfigDiscoveryClient is the client API for ConfigDiscovery service.
@@ -47,6 +48,12 @@ type ConfigDiscoveryClient interface {
 	// not only the revision sent. A control plane without it answers
 	// UNIMPLEMENTED, which the data plane ignores.
 	Report(ctx context.Context, in *ApplyReport, opts ...grpc.CallOption) (*ApplyAck, error)
+	// The GeoIP database the control plane keeps for its data planes (it
+	// downloads it from MaxMind), unless the data plane already has it
+	// (known_sha256), then each new one, until the stream ends. A database
+	// comes in chunks; the stream stays quiet while there is none. A control
+	// plane without it answers UNIMPLEMENTED.
+	WatchGeoip(ctx context.Context, in *GeoipRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GeoipChunk], error)
 }
 
 type configDiscoveryClient struct {
@@ -86,6 +93,25 @@ func (c *configDiscoveryClient) Report(ctx context.Context, in *ApplyReport, opt
 	return out, nil
 }
 
+func (c *configDiscoveryClient) WatchGeoip(ctx context.Context, in *GeoipRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GeoipChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &ConfigDiscovery_ServiceDesc.Streams[1], ConfigDiscovery_WatchGeoip_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GeoipRequest, GeoipChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ConfigDiscovery_WatchGeoipClient = grpc.ServerStreamingClient[GeoipChunk]
+
 // ConfigDiscoveryServer is the server API for ConfigDiscovery service.
 // All implementations must embed UnimplementedConfigDiscoveryServer
 // for forward compatibility.
@@ -99,6 +125,12 @@ type ConfigDiscoveryServer interface {
 	// not only the revision sent. A control plane without it answers
 	// UNIMPLEMENTED, which the data plane ignores.
 	Report(context.Context, *ApplyReport) (*ApplyAck, error)
+	// The GeoIP database the control plane keeps for its data planes (it
+	// downloads it from MaxMind), unless the data plane already has it
+	// (known_sha256), then each new one, until the stream ends. A database
+	// comes in chunks; the stream stays quiet while there is none. A control
+	// plane without it answers UNIMPLEMENTED.
+	WatchGeoip(*GeoipRequest, grpc.ServerStreamingServer[GeoipChunk]) error
 	mustEmbedUnimplementedConfigDiscoveryServer()
 }
 
@@ -114,6 +146,9 @@ func (UnimplementedConfigDiscoveryServer) Watch(*WatchRequest, grpc.ServerStream
 }
 func (UnimplementedConfigDiscoveryServer) Report(context.Context, *ApplyReport) (*ApplyAck, error) {
 	return nil, status.Errorf(codes.Unimplemented, "method Report not implemented")
+}
+func (UnimplementedConfigDiscoveryServer) WatchGeoip(*GeoipRequest, grpc.ServerStreamingServer[GeoipChunk]) error {
+	return status.Errorf(codes.Unimplemented, "method WatchGeoip not implemented")
 }
 func (UnimplementedConfigDiscoveryServer) mustEmbedUnimplementedConfigDiscoveryServer() {}
 func (UnimplementedConfigDiscoveryServer) testEmbeddedByValue()                         {}
@@ -165,6 +200,17 @@ func _ConfigDiscovery_Report_Handler(srv interface{}, ctx context.Context, dec f
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ConfigDiscovery_WatchGeoip_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GeoipRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(ConfigDiscoveryServer).WatchGeoip(m, &grpc.GenericServerStream[GeoipRequest, GeoipChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type ConfigDiscovery_WatchGeoipServer = grpc.ServerStreamingServer[GeoipChunk]
+
 // ConfigDiscovery_ServiceDesc is the grpc.ServiceDesc for ConfigDiscovery service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -181,6 +227,11 @@ var ConfigDiscovery_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "Watch",
 			Handler:       _ConfigDiscovery_Watch_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "WatchGeoip",
+			Handler:       _ConfigDiscovery_WatchGeoip_Handler,
 			ServerStreams: true,
 		},
 	},

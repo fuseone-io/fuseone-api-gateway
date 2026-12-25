@@ -64,6 +64,9 @@ type Server struct {
 	logger *zap.Logger
 	// Heartbeat is how often a live stream's contact is recorded.
 	Heartbeat time.Duration
+	// Geoip, when set, is the GeoIP database WatchGeoip streams; without
+	// it the stream stays quiet.
+	Geoip *GeoipHub
 }
 
 func NewServer(hub *Hub, dps DataPlanes, logger *zap.Logger) *Server {
@@ -173,6 +176,14 @@ const maxApplyError = 2048
 // maxApplyErrors: the lines of a report's errors kept, each cut as an error.
 const maxApplyErrors = 50
 
+// clipped is s cut to at most n bytes, on a character boundary.
+func clipped(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "")
+}
+
 func applyErrors(in []string) []string {
 	out := []string{}
 	for _, e := range in {
@@ -200,6 +211,10 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	}
 	a := repository.Applied{Serving: int64(req.Serving), Refused: int64(req.Refused), Error: why,
 		Errors: applyErrors(req.Errors)}
+	if g := req.Geoip; g != nil {
+		a.Geoip = repository.GeoipInUse{Type: clipped(g.DatabaseType, 128), BuildEpoch: int64(min(g.BuildEpoch, 1<<62)),
+			SHA256: clipped(g.Sha256, 64)}
+	}
 	taken, err := s.dps.Applied(ctx, dp.ID, addr, a)
 	if err != nil {
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))

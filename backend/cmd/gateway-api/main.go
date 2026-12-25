@@ -92,8 +92,9 @@ func main() {
 	registry.SetRecorder(gatewayConfigRepo)
 	// Certificates are recorded with their keys, and secret managers with
 	// their credentials, sealed for the control plane.
+	var sealer *sealing.Sealer
 	if cfg.Secrets.GatewayConfigKey != "" {
-		sealer := sealing.New(cfg.Secrets.GatewayConfigKey)
+		sealer = sealing.New(cfg.Secrets.GatewayConfigKey)
 		registry.SetSealer(sealer)
 		sealStoredSecretCredentials(ctx, envRepo, gatewayConfigRepo, sealer, logger)
 	} else {
@@ -231,6 +232,14 @@ func main() {
 	// they name and by platform flows.
 	wafProfileHandler := handler.NewWafProfileHandler(gatewayConfigRepo, envOf, auditLogger)
 	// fuseone-gw data planes: listed and revoked here, issued with the CLI.
+	// The GeoIP database the control plane streams: set up here, downloaded
+	// by the control plane (or at once, by "update now").
+	geoipRepo := repository.NewGeoipRepository(pool)
+	geoipUpdater := service.NewGeoipUpdater(geoipRepo, sealer, logger)
+	if u := os.Getenv("GEOIP_DOWNLOAD_URL"); u != "" {
+		geoipUpdater.BaseURL = u
+	}
+	geoipHandler := handler.NewGeoipHandler(geoipRepo, geoipUpdater, sealer, auditLogger)
 	dataPlaneHandler := handler.NewDataPlaneHandler(repository.NewDataPlaneRepository(pool),
 		gatewayConfigRepo, envOf, auditLogger)
 
@@ -429,6 +438,9 @@ func main() {
 		// Data planes: anyone who sees monitoring sees them; revoking is an admin's.
 		api.GET("/data-planes", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.List)
 		api.POST("/data-planes/:name/revoke", middleware.RequirePermission("settings:write"), dataPlaneHandler.Revoke)
+		api.GET("/geoip", middleware.RequirePermission("settings:read"), geoipHandler.Get)
+		api.PUT("/geoip", middleware.RequirePermission("settings:write"), geoipHandler.Update)
+		api.POST("/geoip/refresh", middleware.RequirePermission("settings:write"), geoipHandler.Refresh)
 
 		// Platform flows run around every route, like global rules: same permissions.
 		flows := api.Group("/platform-flows")

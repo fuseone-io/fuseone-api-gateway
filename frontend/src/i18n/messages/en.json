@@ -1105,7 +1105,8 @@
       "notifications": "Notifications",
       "tracing": "Request Monitoring",
       "backup": "Backup & Restore",
-      "aiProviders": "AI Providers"
+      "aiProviders": "AI Providers",
+      "geoip": "GeoIP Database"
     },
     "general": {
       "title": "General",
@@ -1490,6 +1491,34 @@
       "configured": "configured",
       "configuredProviders": "Configured Providers",
       "usageUnlimited": "{today} calls today (unlimited)"
+    },
+    "geoip": {
+      "title": "GeoIP database",
+      "description": "The control plane downloads a MaxMind database and streams it to every data plane, for geoip-restriction and the geoip_* variables. Data planes started with --geoip-database keep their own file instead.",
+      "inUse": "Database streamed to the data planes",
+      "fetched": "downloaded {when} · {size} MiB",
+      "noDatabase": "None yet: set up the MaxMind account below and update.",
+      "lastCheck": "Last check: {when}",
+      "never": "never",
+      "updateNow": "Update now",
+      "updated": "A newer database was downloaded; the data planes take it within a minute",
+      "upToDate": "The database is up to date",
+      "refreshFailed": "The download failed",
+      "noSealing": "GATEWAY_CONFIG_KEY is not set: the license key cannot be kept. Set the same key on the gateway-api and the control plane.",
+      "enabled": "Download the database from MaxMind",
+      "edition": "Edition",
+      "editionHint": "GeoLite2 is free with a MaxMind account; GeoIP2 needs a subscription. City editions add regions, cities and coordinates.",
+      "refreshHours": "Check every (hours)",
+      "invalidHours": "1 to 720 hours",
+      "accountId": "MaxMind account ID",
+      "invalidAccount": "The account ID is a number",
+      "licenseKey": "License key",
+      "keySet": "kept",
+      "keepKey": "Leave empty to keep the current key",
+      "howItWorks": "The license key is stored sealed and never shown again. The control plane checks MaxMind's checksum, keeps the database in its store and sends it only to data planes that lack it; each data plane checks it again, keeps it on disk beside its configuration cache and goes on with the previous one if the new one fails.",
+      "save": "Save",
+      "saved": "GeoIP settings saved",
+      "saveFailed": "Could not save the GeoIP settings"
     }
   },
   "profile": {
@@ -2724,7 +2753,13 @@
       "unknown": "Not reported",
       "stale": "Not confirmed now"
     },
-    "confirmed": "confirmed {when}"
+    "confirmed": "confirmed {when}",
+    "geoip": {
+      "title": "GeoIP",
+      "current": "current · built {built}",
+      "outdated": "outdated · built {built}",
+      "own": "own file · built {built}"
+    }
   },
   "protos": {
     "title": "gRPC Protos",
