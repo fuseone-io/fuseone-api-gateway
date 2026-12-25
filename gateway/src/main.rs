@@ -184,11 +184,26 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_HTTP2", default_value_t = true, action = clap::ArgAction::Set)]
     http2: bool,
 
-    /// Proxies (addresses or CIDRs, comma-separated) whose X-Forwarded-Proto
-    /// is believed, e.g. a TLS-terminating load balancer. As APISIX's
-    /// `apisix.trusted_addresses`; by default no client is trusted.
+    /// Proxies (addresses or CIDRs, comma-separated) in front of the gateway,
+    /// e.g. a TLS-terminating load balancer, an ingress, a CDN: their
+    /// X-Forwarded-Proto is believed (as APISIX's `apisix.trusted_addresses`),
+    /// and with --real-ip-header the client they name. By default no client
+    /// is trusted.
     #[arg(long, env = "FUSEONE_GW_TRUSTED_ADDRESSES", value_delimiter = ',')]
     trusted_addresses: Vec<String>,
+
+    /// The header in which the --trusted-addresses name the client
+    /// (X-Forwarded-For, X-Real-IP, CF-Connecting-IP, True-Client-IP...). It
+    /// becomes the client address as the request comes in, before the route
+    /// is chosen: routes' `remote_addrs` and `vars`, platform flows, the WAF,
+    /// plugins and logs see it. X-Forwarded-For is read right to left, past
+    /// the trusted proxies. Not set: the connection's address.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_REAL_IP_HEADER",
+        requires = "trusted_addresses"
+    )]
+    real_ip_header: Option<String>,
 
     /// Plugins (comma-separated) to drop from the configuration before it is
     /// compiled, wherever they appear. For a shadow gateway that reads the
@@ -661,7 +676,20 @@ fn main() {
     if !args.trusted_addresses.is_empty() {
         match fuseone_gw::ipmatch::IpMatcher::new(&args.trusted_addresses) {
             Ok(m) => {
-                let _ = fuseone_gw::plugins::redirect::TRUSTED_ADDRESSES.set(m);
+                let _ = fuseone_gw::plugins::redirect::TRUSTED_ADDRESSES.set(m.clone());
+                if let Some(header) = &args.real_ip_header {
+                    match fuseone_gw::realip::RealIp::new(header, m) {
+                        Ok(r) => {
+                            log::info!(
+                                "client address: {} from {}",
+                                r.header(),
+                                args.trusted_addresses.join(", ")
+                            );
+                            let _ = fuseone_gw::realip::REAL_IP.set(r);
+                        }
+                        Err(e) => fail(&format!("--real-ip-header: {e}")),
+                    }
+                }
             }
             Err(e) => fail(&format!("--trusted-addresses: {e}")),
         }

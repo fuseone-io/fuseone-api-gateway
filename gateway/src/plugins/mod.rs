@@ -200,6 +200,9 @@ pub struct PluginCtx {
     /// Client address set by real-ip, replacing the connection's address for
     /// later plugins and the upstream request.
     pub client_ip: Option<String>,
+    /// The connection's address, when the listener took the client's from
+    /// a trusted proxy's header (`--real-ip-header`): `realip_remote_addr`.
+    pub peer_ip: Option<String>,
     /// Time to wait before answering or proxying (limit-req, limit-conn,
     /// fault-injection, mocking).
     pub delay: Duration,

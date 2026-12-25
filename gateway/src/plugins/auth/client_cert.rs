@@ -248,7 +248,8 @@ impl ClientCert {
                     return Ok(None);
                 };
                 // the peer itself, not an address a header claims
-                if trusted.as_ref().is_some_and(|t| !t.matches(req.client_ip)) {
+                let peer = ctx.peer_ip.as_deref().unwrap_or(req.client_ip);
+                if trusted.as_ref().is_some_and(|t| !t.matches(peer)) {
                     return Err(Refusal::UntrustedSource);
                 }
                 decode(raw).map(Some).ok_or(Refusal::Invalid)

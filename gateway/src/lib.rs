@@ -23,6 +23,7 @@ pub mod pipeline;
 pub mod plugins;
 pub mod provider;
 pub mod proxy;
+pub mod realip;
 pub mod redis;
 pub mod router;
 pub mod secrets;

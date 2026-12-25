@@ -381,6 +381,24 @@ fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
     h
 }
 
+/// The address X-Forwarded-For gets: the connection's, the hop the request
+/// came through. When real-ip (the plugin) replaced the client, the client
+/// as APISIX does.
+fn hop(ctx: &Ctx) -> &str {
+    ctx.plugin.peer_ip.as_deref().unwrap_or(&ctx.client_ip)
+}
+
+/// The client the WAF sees (`REMOTE_ADDR`): the one taken from a trusted
+/// proxy's header, with the connection's port.
+fn client_for_waf(
+    client_ip: &str,
+    conn: Option<std::net::SocketAddr>,
+) -> Option<std::net::SocketAddr> {
+    let conn = conn?;
+    let ip = client_ip.parse().unwrap_or(conn.ip());
+    Some(std::net::SocketAddr::new(ip, conn.port()))
+}
+
 /// APISIX's client certificate checks of an HTTPS request: 400 when the
 /// connection's certificate entry checks clients and this one has no valid
 /// certificate (unless `skip_mtls_uri_regex` lets its path through); 421
@@ -780,6 +798,15 @@ impl ProxyHttp for Gateway {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
+        // Behind trusted proxies, the client they name is the client of
+        // everything from here on: the route, the platform flows, the WAF,
+        // the plugins and the logs
+        if let Some(real) = crate::realip::REAL_IP.get() {
+            if let Some(ip) = real.client(&ctx.client_ip, &session.req_header().headers) {
+                let peer = std::mem::replace(&mut ctx.client_ip, ip.to_string());
+                ctx.plugin.peer_ip = Some(peer);
+            }
+        }
         ctx.plugin.server_addr = session.server_addr().and_then(|a| a.as_inet()).copied();
         ctx.plugin.remote_port = session
             .client_addr()
@@ -868,7 +895,7 @@ impl ProxyHttp for Gateway {
                 version: req.version,
                 headers: &req.headers,
                 replaced: replaced.as_ref().map_or(&[], |r| &r[..]),
-                client: inet(session.client_addr()),
+                client: client_for_waf(&ctx.client_ip, inet(session.client_addr())),
                 server: inet(session.server_addr()),
             });
             ctx.waf = Some(inspection);
@@ -1142,14 +1169,20 @@ impl ProxyHttp for Gateway {
             up.insert_header("content-type", "application/grpc")?;
             up.insert_header("te", "trailers")?;
         } else {
-            let xff = match up
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-            {
-                Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
-                _ => ctx.client_ip.clone(),
-            };
+            let mut xff = String::new();
+            for part in up.headers.get_all("x-forwarded-for") {
+                if let Ok(value) = part.to_str() {
+                    if !value.is_empty() {
+                        xff.push_str(value);
+                        xff.push_str(", ");
+                    }
+                }
+                // without --real-ip-header, the first line only, as before
+                if crate::realip::REAL_IP.get().is_none() {
+                    break;
+                }
+            }
+            xff.push_str(hop(ctx));
             up.insert_header("x-forwarded-for", xff)?;
             up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
             up.insert_header(

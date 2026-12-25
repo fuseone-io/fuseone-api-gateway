@@ -4889,3 +4889,184 @@ fn active_checks_run_before_the_first_request() {
         probes.load(Ordering::SeqCst) > 0
     });
 }
+
+#[test]
+fn client_cert_behind_an_ingress_checks_the_ingress_not_the_client_it_names() {
+    let root = testcert::ca("Test CA");
+    let (pem, _) = testcert::client("alice", &root, 30, 5);
+    let header = url::form_urlencoded::byte_serialize(pem.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["routes"][0]["plugins"] = json!({
+        "client-cert": {"source":"header", "ca": root.0, "trusted_addresses":["127.0.0.1"]},
+        "response-rewrite": {"headers":{"set":{
+            "X-Client":"$remote_addr", "X-Peer":"$realip_remote_addr", "X-CN":"$ctx_client_cert_cn"
+        }}}
+    });
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let c = client();
+    let req = || {
+        c.get(format!("{}/get", gw.base))
+            .header("ssl-client-cert", &header)
+    };
+    let direct = req().send().unwrap();
+    assert_eq!(
+        direct.status(),
+        200,
+        "certificate without the listener resolving the client"
+    );
+    let forwarded = req()
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(
+        forwarded.status(),
+        200,
+        "same certificate with the listener resolving the client"
+    );
+    assert_eq!(forwarded.headers()["x-client"], "203.0.113.9");
+    assert_eq!(forwarded.headers()["x-peer"], "127.0.0.1");
+    assert_eq!(forwarded.headers()["x-cn"], "alice");
+}
+
+/// With --real-ip-header, the client a trusted proxy names is the client of
+/// everything: route matching, the WAF, the upstream's X-Real-IP; the hop
+/// is what X-Forwarded-For gets.
+#[test]
+fn the_listener_takes_the_client_from_trusted_proxies_before_the_route() {
+    let up = start_echo_upstream();
+    let mut config = base_config(up);
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "partners", "uri": "/partners", "upstream_id": "u1",
+        "remote_addrs": ["203.0.113.0/24"]
+    }));
+    config["waf_profiles"] = json!([{"id": "strict", "mode": "block", "routes": ["open"]}]);
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(
+        &rules,
+        r#"SecRule REMOTE_ADDR "@ipMatch 203.0.113.66" "id:2001,phase:1,deny,status:403""#,
+    )
+    .unwrap();
+    let gw = start_gateway_with(
+        config,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+            "--waf-rules",
+            rules.to_str().unwrap(),
+        ],
+    );
+    let c = client();
+    let get = |path: &str, xff: Option<&str>| {
+        let mut r = c.get(format!("{}{path}", gw.base));
+        if let Some(v) = xff {
+            r = r.header("x-forwarded-for", v);
+        }
+        r.send().unwrap()
+    };
+    // the route's remote_addrs see the client
+    let r = get("/partners", Some("203.0.113.9"));
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(echo["headers"]["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+    assert_eq!(get("/partners", None).status(), 404);
+    // read right to left: a client cannot pass for another on the left
+    assert_eq!(
+        get("/partners", Some("203.0.113.9, 198.51.100.7")).status(),
+        404
+    );
+    // the WAF sees the client too
+    assert_eq!(get("/get", Some("203.0.113.66")).status(), 403);
+    assert_eq!(get("/get", Some("203.0.113.67")).status(), 200);
+}
+
+#[test]
+fn the_upstream_gets_every_x_forwarded_for_line_and_the_hop() {
+    let cfg = base_config(start_echo_upstream());
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1,10.1.2.3",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let response = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-forwarded-for", "10.1.2.3")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let echo: Value = response.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(
+        echo["headers"]["x-forwarded-for"],
+        "203.0.113.9, 10.1.2.3, 127.0.0.1"
+    );
+}
+
+#[test]
+fn the_client_a_trusted_proxy_names_is_the_one_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(
+        &store.url,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "CF-Connecting-IP",
+        ],
+    );
+    let gw = start_gateway_with(base_config(start_echo_upstream()), &strs(&flags));
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("cf-connecting-ip", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    eventually("request uploaded", || {
+        !log_store_records(&store.bucket).is_empty()
+    });
+    assert_eq!(log_store_records(&store.bucket)[0].client_ip, "203.0.113.9");
+}
+
+#[test]
+fn the_client_a_trusted_proxy_names_scopes_platform_flows() {
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["platform_flows"] = json!([{
+        "id":"stamp", "stage":"post", "vars":[["remote_addr","==","203.0.113.9"]],
+        "plugins":{"response-rewrite":{"headers":{"set":{"X-Flow-Client":"$remote_addr"}}}}
+    }]);
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-flow-client"], "203.0.113.9");
+}
