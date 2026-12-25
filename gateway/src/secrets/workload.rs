@@ -18,8 +18,10 @@
 use crate::cloud::{amz_date, now_secs, sigv4};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 
 pub(super) const WORKLOAD_IDENTITY: &str = "workload_identity";
 
@@ -99,17 +101,51 @@ const METADATA_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) struct Workload {
     env: Env,
-    aws: Mutex<HashMap<String, AwsCreds>>,
-    gcp: Mutex<HashMap<String, Bearer>>,
-    vault: Mutex<HashMap<String, Bearer>>,
+    aws: IdentityCache<AwsCreds>,
+    gcp: IdentityCache<Bearer>,
+    project: IdentityCache<String>,
+    vault: IdentityCache<Bearer>,
 }
 
-fn fresh<T: Clone>(
-    map: &Mutex<HashMap<String, T>>,
-    key: &str,
-    ok: impl Fn(&T) -> bool,
-) -> Option<T> {
-    map.lock().unwrap().get(key).filter(|v| ok(v)).cloned()
+// The resolver fetches distinct secrets concurrently. Publish one pending
+// exchange per identity, releasing the map lock before any network I/O.
+// Waiters share failures too, but a subsequent call can retry.
+type Exchange<T> = Arc<OnceCell<Result<T, String>>>;
+struct IdentityCache<T>(Mutex<HashMap<String, Exchange<T>>>);
+
+impl<T: Clone> IdentityCache<T> {
+    fn new() -> Self {
+        Self(Mutex::default())
+    }
+
+    async fn get<F: Future<Output = Result<T, String>>>(
+        &self,
+        key: &str,
+        valid: impl Fn(&T) -> bool,
+        fetch: impl FnOnce() -> F,
+    ) -> Result<T, String> {
+        let exchange = {
+            let mut entries = self.0.lock().unwrap();
+            let slot = entries.entry(key.to_owned()).or_default();
+            if let Some(value) = slot.get() {
+                match value {
+                    Ok(v) if valid(v) => return Ok(v.clone()),
+                    _ => *slot = Exchange::default(),
+                }
+            }
+            Arc::clone(slot)
+        };
+        exchange.get_or_init(fetch).await.clone()
+    }
+
+    fn remove_if(&self, key: &str, matches: impl FnOnce(&T) -> bool) {
+        let mut entries = self.0.lock().unwrap();
+        if let Some(Ok(v)) = entries.get(key).and_then(|slot| slot.get()) {
+            if matches(v) {
+                entries.remove(key);
+            }
+        }
+    }
 }
 
 fn text<'a>(conf: &'a Map<String, Value>, k: &str) -> Option<&'a str> {
@@ -123,9 +159,10 @@ impl Workload {
     pub(super) fn new(env: Env) -> Self {
         Workload {
             env,
-            aws: Mutex::default(),
-            gcp: Mutex::default(),
-            vault: Mutex::default(),
+            aws: IdentityCache::new(),
+            gcp: IdentityCache::new(),
+            project: IdentityCache::new(),
+            vault: IdentityCache::new(),
         }
     }
 
@@ -138,23 +175,17 @@ impl Workload {
         region: &str,
     ) -> Result<AwsCreds, String> {
         let usable = |c: &AwsCreds| c.expires == 0 || now_secs() < c.expires - AWS_MARGIN;
-        let base = match fresh(&self.aws, "", usable) {
-            Some(c) => c,
-            None => {
-                let c = self.aws_workload(http, region).await?;
-                self.aws.lock().unwrap().insert(String::new(), c.clone());
-                c
-            }
-        };
+        let source = || self.aws.get("", usable, || self.aws_workload(http, region));
         let Some(role) = text(conf, "role_arn") else {
-            return Ok(base);
+            return source().await;
         };
-        if let Some(c) = fresh(&self.aws, role, usable) {
-            return Ok(c);
-        }
-        let c = self.assume_role(http, &base, role, region).await?;
-        self.aws.lock().unwrap().insert(role.to_string(), c.clone());
-        Ok(c)
+        // The role may still be usable when its source needs refreshing.
+        self.aws
+            .get(role, usable, || async {
+                let base = source().await?;
+                self.assume_role(http, &base, role, region).await
+            })
+            .await
     }
 
     async fn aws_workload(&self, http: &reqwest::Client, region: &str) -> Result<AwsCreds, String> {
@@ -162,8 +193,8 @@ impl Workload {
         if let (Some(file), Some(role)) = (&e.aws_web_identity_token_file, &e.aws_role_arn) {
             return self.web_identity(http, file, role, region).await;
         }
-        if e.aws_container_full_uri.is_some() || e.aws_container_relative_uri.is_some() {
-            return self.container(http).await;
+        if let Some(url) = self.container_uri() {
+            return self.container(http, &url).await;
         }
         if !e.aws_imds_disabled {
             return self.imds(http).await;
@@ -276,14 +307,18 @@ impl Workload {
         sts_credentials(resp, "AssumeRole").await
     }
 
-    /// The ECS (or EKS Pod Identity) container credentials endpoint.
-    async fn container(&self, http: &reqwest::Client) -> Result<AwsCreds, String> {
+    // AWS uses the full URI only if the relative URI is absent.
+    fn container_uri(&self) -> Option<String> {
         let e = &self.env;
-        let url = match (&e.aws_container_full_uri, &e.aws_container_relative_uri) {
-            (Some(full), _) => full.clone(),
-            (None, Some(rel)) => format!("http://169.254.170.2{rel}"),
-            (None, None) => unreachable!("checked by the caller"),
-        };
+        e.aws_container_relative_uri
+            .as_ref()
+            .map(|rel| format!("http://169.254.170.2{rel}"))
+            .or_else(|| e.aws_container_full_uri.clone())
+    }
+
+    /// The ECS (or EKS Pod Identity) container credentials endpoint.
+    async fn container(&self, http: &reqwest::Client, url: &str) -> Result<AwsCreds, String> {
+        let e = &self.env;
         let token = match &e.aws_container_token_file {
             Some(f) => Some(
                 tokio::fs::read_to_string(f)
@@ -294,7 +329,7 @@ impl Workload {
             ),
             None => e.aws_container_token.clone(),
         };
-        let mut req = http.get(&url).timeout(METADATA_TIMEOUT);
+        let mut req = http.get(url).timeout(METADATA_TIMEOUT);
         if let Some(t) = token {
             req = req.header("Authorization", t);
         }
@@ -362,44 +397,62 @@ impl Workload {
         };
         let project = match text(conf, "project_id") {
             Some(p) => p.to_string(),
-            None => get("project/project-id".into())
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                .map_err(|e| fail(e.to_string()))?
-                .text()
-                .await
-                .map_err(|e| fail(e.to_string()))?
-                .trim()
-                .to_string(),
+            None => {
+                self.project
+                    .get(
+                        host,
+                        |_| true,
+                        || async {
+                            let project = get("project/project-id".into())
+                                .await
+                                .and_then(reqwest::Response::error_for_status)
+                                .map_err(|e| fail(e.to_string()))?
+                                .text()
+                                .await
+                                .map_err(|e| fail(e.to_string()))?;
+                            if project.trim().is_empty() {
+                                return Err(fail("empty project id".into()));
+                            }
+                            Ok(project.trim().to_string())
+                        },
+                    )
+                    .await?
+            }
         };
         let account = text(conf, "service_account").unwrap_or("default");
-        if let Some(b) = fresh(&self.gcp, account, |b| now_secs() < b.renew) {
-            return Ok((b, project));
-        }
-        let path = format!(
-            "instance/service-accounts/{}/token",
-            url::form_urlencoded::byte_serialize(account.as_bytes()).collect::<String>()
-        );
-        let resp = get(path).await.map_err(|e| fail(e.to_string()))?;
-        let ok = resp.status().is_success();
-        let body: Value = resp.json().await.unwrap_or(Value::Null);
-        let (Some(token), true) = (body.get("access_token").and_then(Value::as_str), ok) else {
-            return Err(fail(format!("no access token for {account}")));
-        };
-        let expires_in = body.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
-        let b = Bearer {
-            token: token.to_string(),
-            kind: body
-                .get("token_type")
-                .and_then(Value::as_str)
-                .unwrap_or("Bearer")
-                .to_string(),
-            renew: now_secs() + expires_in - 60,
-        };
-        self.gcp
-            .lock()
-            .unwrap()
-            .insert(account.to_string(), b.clone());
+        let b = self
+            .gcp
+            .get(
+                account,
+                |b| now_secs() < b.renew,
+                || async {
+                    let path = format!(
+                        "instance/service-accounts/{}/token",
+                        url::form_urlencoded::byte_serialize(account.as_bytes())
+                            .collect::<String>()
+                    );
+                    let resp = get(path).await.map_err(|e| fail(e.to_string()))?;
+                    let ok = resp.status().is_success();
+                    let body: Value = resp.json().await.unwrap_or(Value::Null);
+                    let (Some(token), true) =
+                        (body.get("access_token").and_then(Value::as_str), ok)
+                    else {
+                        return Err(fail(format!("no access token for {account}")));
+                    };
+                    let expires_in = body.get("expires_in").and_then(Value::as_i64).unwrap_or(0);
+                    let b = Bearer {
+                        token: token.to_string(),
+                        kind: body
+                            .get("token_type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("Bearer")
+                            .to_string(),
+                        renew: now_secs() + expires_in - 60,
+                    };
+                    Ok(b)
+                },
+            )
+            .await?;
         Ok((b, project))
     }
 
@@ -422,9 +475,21 @@ impl Workload {
         conf: &Map<String, Value>,
     ) -> Result<String, String> {
         let key = Self::vault_key(conf);
-        if let Some(b) = fresh(&self.vault, &key, |b| now_secs() < b.renew) {
-            return Ok(b.token);
-        }
+        self.vault
+            .get(
+                &key,
+                |b| now_secs() < b.renew,
+                || self.vault_login(http, conf),
+            )
+            .await
+            .map(|b| b.token)
+    }
+
+    async fn vault_login(
+        &self,
+        http: &reqwest::Client,
+        conf: &Map<String, Value>,
+    ) -> Result<Bearer, String> {
         let fail = |e: String| format!("vault kubernetes login: {e}");
         let role = text(conf, "role").ok_or_else(|| fail("no role".into()))?;
         let mount = text(conf, "auth_mount")
@@ -460,13 +525,14 @@ impl Workload {
             kind: String::new(),
             renew: now_secs() + lease * 4 / 5,
         };
-        self.vault.lock().unwrap().insert(key, b);
-        Ok(token.to_string())
+        Ok(b)
     }
 
     /// Drops a Vault token the server refused, so the next fetch logs in.
-    pub(super) fn forget_vault(&self, conf: &Map<String, Value>) {
-        self.vault.lock().unwrap().remove(&Self::vault_key(conf));
+    pub(super) fn forget_vault(&self, conf: &Map<String, Value>, refused: &str) {
+        // A delayed 403 from a previous login must not evict its replacement.
+        self.vault
+            .remove_if(&Self::vault_key(conf), |b| b.token == refused);
     }
 }
 
@@ -680,6 +746,18 @@ mod tests {
         assert!(!reqs.iter().any(|r| r.contains("AssumeRoleWithWebIdentity")));
     }
 
+    #[test]
+    fn aws_relative_container_uri_takes_precedence() {
+        let mut e = env();
+        e.aws_container_full_uri = Some("http://127.0.0.1/other".into());
+        e.aws_container_relative_uri = Some("/v2/credentials/task".into());
+        let w = Workload::new(e);
+        assert_eq!(
+            w.container_uri().as_deref(),
+            Some("http://169.254.170.2/v2/credentials/task")
+        );
+    }
+
     #[tokio::test]
     async fn aws_container_credentials_then_an_assumed_role() {
         let (uri, mut seen) = server(|req| {
@@ -865,6 +943,158 @@ mod tests {
         assert!(reqs
             .iter()
             .all(|r| !r.contains("pod-sa-jwt") || r.contains("/login ")));
+    }
+
+    // Each reference needs its own read. All of them share an identity.
+    async fn resolve_many(r: &Resolver, manager: Value, suffix: &str, expected: &str) {
+        let id = manager["id"].as_str().unwrap();
+        let keys: Vec<_> = (0..32)
+            .map(|n| format!("$secret://{id}/item{n}{suffix}"))
+            .collect();
+        let mut s = snapshot(json!({"secrets": [manager],
+            "routes": [{"id":"r","uri":"/","plugins":{"p":{"keys":keys}}}]}));
+        r.resolve(&mut s).await;
+        assert_eq!(s.routes[0].plugins["p"]["keys"], json!(vec![expected; 32]));
+    }
+
+    #[tokio::test]
+    async fn aws_concurrent_secrets_share_both_sts_exchanges() {
+        let (uri, mut seen) = server(aws_answer).await;
+        let (_dir, token) = file("sa-jwt");
+        let mut e = env();
+        e.aws_web_identity_token_file = Some(token);
+        e.aws_role_arn = Some("arn:aws:iam::1:role/gw".into());
+        e.aws_sts_endpoint = Some(uri.clone());
+        let m = aws_manager(&uri, json!({"role_arn":"arn:aws:iam::1:role/reader"}));
+        resolve_many(&resolver(e), m, "", "value").await;
+        let reqs = requests(&mut seen).await;
+        let count = |s: &str| reqs.iter().filter(|r| r.contains(s)).count();
+        assert_eq!(
+            (
+                count("Action=AssumeRoleWithWebIdentity"),
+                count("Action=AssumeRole&"),
+                reqs.len()
+            ),
+            (1, 1, 34)
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_concurrent_secrets_share_one_login() {
+        let (uri, mut seen) = server(|req| {
+            if req.starts_with("POST /v1/auth/kubernetes/login ") {
+                (
+                    200,
+                    r#"{"auth":{"client_token":"vt","lease_duration":3600}}"#.into(),
+                )
+            } else if req.starts_with("GET /v1/kv/item") {
+                (200, r#"{"data":{"key":"ok"}}"#.into())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let (_dir, jwt) = file("sa-jwt");
+        let mut e = env();
+        e.k8s_token_file = jwt;
+        let m = json!({"id":"vault/wi","auth_method":"workload_identity","uri":uri,"prefix":"kv","role":"gw"});
+        resolve_many(&resolver(e), m, "/key", "ok").await;
+        let reqs = requests(&mut seen).await;
+        assert_eq!(reqs.iter().filter(|r| r.starts_with("POST ")).count(), 1);
+        assert_eq!(reqs.len(), 33);
+    }
+
+    #[tokio::test]
+    async fn gcp_concurrent_secrets_share_project_lookup_and_token() {
+        let (uri, mut seen) = server(|req| {
+            if req.starts_with("GET /computeMetadata/v1/project/project-id ") {
+                (200, "test-project".into())
+            } else if req
+                .starts_with("GET /computeMetadata/v1/instance/service-accounts/default/token ")
+            {
+                (200, r#"{"access_token":"md","expires_in":3599}"#.into())
+            } else if req.starts_with("GET /v1/projects/test-project/secrets/item") {
+                (200, r#"{"payload":{"data":"b2s="}}"#.into())
+            } else {
+                (404, "{}".into())
+            }
+        })
+        .await;
+        let mut e = env();
+        e.gce_metadata_host = uri.trim_start_matches("http://").into();
+        let r = resolver(e);
+        let m = json!({"id":"gcp/wi","auth_method":"workload_identity","entries_uri":format!("{uri}/v1")});
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            r.clear_cache();
+            resolve_many(&r, m.clone(), "", "ok").await;
+            let reqs = requests(&mut seen).await;
+            let count = |s: &str| reqs.iter().filter(|r| r.contains(s)).count();
+            counts.push((
+                count("project/project-id "),
+                count("default/token "),
+                reqs.len(),
+            ));
+        }
+        assert_eq!(counts, [(1, 1, 34), (0, 0, 32)]);
+    }
+
+    #[tokio::test]
+    async fn aws_uses_a_fresh_assumed_role_even_if_the_source_needs_refreshing() {
+        // The source has two minutes left, the assumed role has its own lifetime.
+        let (uri, mut seen) = server(|req| {
+            if req.contains("Action=AssumeRoleWithWebIdentity") {
+                let (y, m, d, h, i, s) = crate::plugins::observability::civil(now_secs() + 120);
+                let soon = format!("{y:04}-{m:02}-{d:02}T{h:02}:{i:02}:{s:02}Z");
+                (200, STS_OK.replace("2999-01-01T00:00:00Z", &soon))
+            } else {
+                aws_answer(req)
+            }
+        })
+        .await;
+        let (_dir, token) = file("sa-jwt");
+        let mut e = env();
+        e.aws_web_identity_token_file = Some(token.clone());
+        e.aws_role_arn = Some("arn:aws:iam::1:role/gw".into());
+        e.aws_sts_endpoint = Some(uri.clone());
+        let m = aws_manager(&uri, json!({"role_arn":"arn:aws:iam::1:role/reader"}));
+        let w = Workload::new(e);
+        let http = reqwest::Client::new();
+        let role = || w.aws(&http, m.as_object().unwrap(), "eu-west-1");
+        assert_eq!(role().await.unwrap().access, "ASIAROLE");
+        std::fs::remove_file(token).unwrap();
+        assert_eq!(role().await.unwrap().access, "ASIAROLE");
+        assert_eq!(requests(&mut seen).await.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn refresh_shares_a_failure_and_retries_afterwards() {
+        let cache = IdentityCache::<u32>::new();
+        let first = cache.get(
+            "one",
+            |_| true,
+            || async {
+                tokio::task::yield_now().await;
+                Err("unavailable".into())
+            },
+        );
+        let waiter = cache.get("one", |_| true, || async { panic!("duplicate refresh") });
+        let (a, b) = tokio::join!(biased; first, waiter);
+        assert_eq!(a, Err("unavailable".into()));
+        assert_eq!(a, b);
+        assert_eq!(cache.get("one", |_| true, || async { Ok(1) }).await, Ok(1));
+        assert_eq!(cache.get("one", |_| false, || async { Ok(2) }).await, Ok(2));
+        cache.remove_if("one", |value| *value == 1);
+        assert_eq!(
+            cache
+                .get(
+                    "one",
+                    |_| true,
+                    || async { panic!("late refusal evicted new value") }
+                )
+                .await,
+            Ok(2)
+        );
     }
 
     #[test]

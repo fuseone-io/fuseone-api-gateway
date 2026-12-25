@@ -367,3 +367,26 @@ func TestWorkloadIdentityManagersCarryNoCredentials(t *testing.T) {
 		t.Fatalf("static without a secret: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestManagerRejectsAmbiguousAuthMethodBeforeReplacingCredentials(t *testing.T) {
+	for _, method := range []string{`" workload_identity "`, `true`, `["workload_identity"]`} {
+		t.Run(method, func(t *testing.T) {
+			r, admin, _ := secretManagerRouter(t)
+			const path = "/secret-managers/aws/prod"
+			if w := call(r, "PUT", path, `{"config":{"region":"us-east-1","access_key_id":"AK","secret_access_key":"test"}}`); w.Code != http.StatusOK {
+				t.Fatal(w.Code)
+			}
+			body := `{"config":{"auth_method":` + method + `,"region":"us-east-1"`
+			if method != `" workload_identity "` {
+				body += `,"access_key_id":"AK"`
+			}
+			if w := call(r, "PUT", path, body+"}}"); w.Code != http.StatusBadRequest {
+				t.Errorf("invalid auth_method accepted: %d", w.Code)
+			}
+			got := admin.objs["aws/prod"]
+			if got["secret_access_key"] != "test" || got["auth_method"] != nil {
+				t.Error("invalid edit replaced the stored manager")
+			}
+		})
+	}
+}

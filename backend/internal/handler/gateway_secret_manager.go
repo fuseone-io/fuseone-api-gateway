@@ -127,7 +127,7 @@ func str(m map[string]any, k string) string {
 const workloadIdentity = "workload_identity"
 
 func usesWorkloadIdentity(conf map[string]any) bool {
-	return str(conf, "auth_method") == workloadIdentity
+	return conf["auth_method"] == workloadIdentity
 }
 
 func need(m map[string]any, keys ...string) error {
@@ -149,8 +149,9 @@ func validVaultURI(conf map[string]any) error {
 
 // validateManager checks the settings of a manager of type typ.
 func validateManager(typ string, conf map[string]any) error {
-	switch str(conf, "auth_method") {
-	case "":
+	// The gateway and the console match this wire value exactly.
+	switch conf["auth_method"] {
+	case nil, "":
 	case workloadIdentity:
 		return validateWorkloadManager(typ, conf)
 	default:

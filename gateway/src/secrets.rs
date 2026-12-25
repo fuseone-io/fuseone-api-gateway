@@ -229,7 +229,7 @@ impl Fetcher {
             .http
             .get(url)
             .timeout(Duration::from_secs_f64(timeout.max(0.001)))
-            .header("X-Vault-Token", token);
+            .header("X-Vault-Token", token.as_str());
         if let Some(ns) = conf.get("namespace").and_then(Value::as_str) {
             req = req.header("X-Vault-Namespace", ns);
         }
@@ -239,7 +239,7 @@ impl Fetcher {
             .map_err(|e| format!("failed to retrtive data from vault kv engine: {e}"))?;
         if workload && resp.status() == reqwest::StatusCode::FORBIDDEN {
             // revoked or expired early: log in again next time
-            self.workload.forget_vault(conf);
+            self.workload.forget_vault(conf, &token);
             return Err(format!(
                 "vault refused the token of role {}",
                 conf.get("role").and_then(Value::as_str).unwrap_or_default()
