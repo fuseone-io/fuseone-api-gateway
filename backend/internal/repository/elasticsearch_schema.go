@@ -22,18 +22,18 @@ var tracesTemplate = map[string]interface{}{
 		},
 		"mappings": map[string]interface{}{
 			"properties": map[string]interface{}{
-				"trace_id":      map[string]string{"type": "keyword"},
-				"root_span_id":  map[string]string{"type": "keyword"},
-				"service_name":  map[string]string{"type": "keyword"},
-				"route_id":      map[string]string{"type": "keyword"},
-				"route_name":    map[string]string{"type": "keyword"},
-				"method":        map[string]string{"type": "keyword"},
-				"uri":           map[string]interface{}{"type": "text", "fields": map[string]interface{}{"keyword": map[string]string{"type": "keyword"}}},
-				"status_code":   map[string]string{"type": "integer"},
-				"duration_ns":   map[string]string{"type": "long"},
-				"spans":         map[string]interface{}{"type": "object", "enabled": false},
-				"attributes":    map[string]interface{}{"type": "object", "enabled": false},
-				"created_at":    map[string]string{"type": "date"},
+				"trace_id":     map[string]string{"type": "keyword"},
+				"root_span_id": map[string]string{"type": "keyword"},
+				"service_name": map[string]string{"type": "keyword"},
+				"route_id":     map[string]string{"type": "keyword"},
+				"route_name":   map[string]string{"type": "keyword"},
+				"method":       map[string]string{"type": "keyword"},
+				"uri":          map[string]interface{}{"type": "text", "fields": map[string]interface{}{"keyword": map[string]string{"type": "keyword"}}},
+				"status_code":  map[string]string{"type": "integer"},
+				"duration_ns":  map[string]string{"type": "long"},
+				"spans":        map[string]interface{}{"type": "object", "enabled": false},
+				"attributes":   map[string]interface{}{"type": "object", "enabled": false},
+				"created_at":   map[string]string{"type": "date"},
 			},
 		},
 	},
@@ -72,7 +72,7 @@ var metricsTemplate = map[string]interface{}{
 }
 
 // EnsureElasticsearchSchema creates index templates for traces and metrics.
-func EnsureElasticsearchSchema(_ context.Context, client *elasticsearch.Client, prefix string) error {
+func EnsureElasticsearchSchema(ctx context.Context, client *elasticsearch.Client, prefix string) error {
 	templates := map[string]map[string]interface{}{
 		prefix + "-traces-tpl":  tracesTemplate,
 		prefix + "-metrics-tpl": metricsTemplate,
@@ -88,7 +88,8 @@ func EnsureElasticsearchSchema(_ context.Context, client *elasticsearch.Client, 
 			return fmt.Errorf("marshal template %s: %w", name, err)
 		}
 
-		res, err := client.Indices.PutIndexTemplate(name, bytes.NewReader(bodyBytes))
+		res, err := client.Indices.PutIndexTemplate(name, bytes.NewReader(bodyBytes),
+			client.Indices.PutIndexTemplate.WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("put index template %s: %w", name, err)
 		}

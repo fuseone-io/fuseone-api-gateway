@@ -209,7 +209,10 @@ func (p *AnalyticsProxy) connect(ctx context.Context, t BackendTarget, trace, me
 		if err != nil {
 			return nil, fmt.Errorf("elasticsearch connect: %w", err)
 		}
-		if err := PingElasticsearch(client); err != nil {
+		// A stalled candidate must not hold a reconciliation or switch indefinitely.
+		ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		if err := PingElasticsearch(ctx, client); err != nil {
 			return nil, fmt.Errorf("elasticsearch ping: %w", err)
 		}
 		prefix := t.IndexPrefix

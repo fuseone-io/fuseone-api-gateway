@@ -809,6 +809,14 @@ func main() {
 		go aiScraper.StartRollup(bgCtx)
 	}
 
+	// The analytics backends switched on another instance of the API (or
+	// that could not be connected at start) are followed: notified by
+	// Postgres, and reconciled every 30s besides. After the metrics
+	// collection follows the switches, so it is told of these too.
+	go service.FollowSettings(bgCtx, cfg.Database.DSN(),
+		map[string]func(context.Context){"analytics_backend": analyticsHandler.Reconcile},
+		30*time.Second, logger, nil)
+
 	// Start alert evaluator (background)
 	if cfg.Alerts.Enabled {
 		alertEvaluator := service.NewAlertEvaluator(alertRepo, analyticsProxy, aiMetricsRepo, alertNotifier, logger, cfg.Alerts.EvalIntervalSec)
