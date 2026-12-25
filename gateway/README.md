@@ -1261,8 +1261,6 @@ body (most of it QuickJS's JSON parse and stringify).
   account token is kept per token endpoint and client, as APISIX's `access-tokens` cache.
   A non-JSON answer's 503 text says `JSON decoding failed: invalid JSON` (APISIX gives
   cjson's message).
-- X-Forwarded-Proto/Host/Port are set at the start of each request, replacing the
-  client's, as APISIX's nginx.conf does.
 - openid-connect: only `bearer_only: true` is supported. The browser login
   (authorization code flow, session cookie, logout, PKCE, PAR, DPoP) is on the
   roadmap; routes that ask for it answer 503, as do `proxy_opts` and introspection
@@ -1299,7 +1297,8 @@ body (most of it QuickJS's JSON parse and stringify).
 - Forwarding headers, as APISIX 3.21 with `apisix.trusted_addresses`
   (`--trusted-addresses`): the gateway sets `X-Forwarded-Proto`, `-Host` and `-Port` and
   drops `Forwarded`; a trusted proxy's own values (those it sent) are kept, for the plugins
-  and the upstream; another peer's `X-Forwarded-For` is dropped (without
+  and the upstream. The WAF sees the original headers, including repeated fields.
+  Another peer's `X-Forwarded-For` is dropped (without
   `--trusted-addresses` it is kept and the connection's address added). Behind a
   TLS-terminating load balancer, list it there or redirect `http_to_https` loops.
 - Not supported: route `filter_func`, cors `allow_origins_by_metadata`, mocking XML

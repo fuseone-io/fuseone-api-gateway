@@ -128,9 +128,9 @@ async fn waf_stopped(session: &mut Session, ctx: &mut Ctx) -> Result<bool> {
     Ok(true)
 }
 
-/// The forwarding headers the gateway sets in place of the client's
-/// (`Forwarded` it drops).
-const FORWARDED: [&str; 4] = [
+/// Headers the gateway can replace or remove after receipt.
+const FORWARDED: [&str; 5] = [
+    "x-forwarded-for",
     "x-forwarded-proto",
     "x-forwarded-host",
     "x-forwarded-port",
@@ -460,20 +460,24 @@ fn set_forwarded_headers(
     let trusted = crate::plugins::redirect::TRUSTED_ADDRESSES
         .get()
         .map(|t| t.matches(peer));
-    let kept: Vec<(&str, http::HeaderValue)> = match trusted {
-        Some(true) => FORWARDED
-            .iter()
-            .filter_map(|n| {
-                let v = req.headers.get(*n).filter(|v| !v.is_empty())?;
-                Some((*n, v.clone()))
-            })
-            .collect(),
-        _ => Vec::new(),
+    let keep = |req: &RequestHeader, name: &'static str| {
+        trusted == Some(true) && req.headers.get(name).is_some_and(|v| !v.is_empty())
     };
     if trusted == Some(false) {
         req.remove_header("x-forwarded-for");
     }
-    req.remove_header("forwarded");
+    // RFC 7239 allows the list to span multiple header fields.
+    if !keep(req, "forwarded") {
+        req.remove_header("forwarded");
+    }
+    if !keep(req, "x-forwarded-proto") {
+        req.insert_header("x-forwarded-proto", if https { "https" } else { "http" })?;
+    }
+    let keep_host = keep(req, "x-forwarded-host");
+    let keep_port = keep(req, "x-forwarded-port");
+    if keep_host && keep_port {
+        return Ok(());
+    }
     let host = req
         .headers
         .get("host")
@@ -488,20 +492,20 @@ fn set_forwarded_headers(
         .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
         .map(str::to_string)
         .or_else(|| server.map(|a| a.port().to_string()));
-    req.insert_header("x-forwarded-proto", if https { "https" } else { "http" })?;
-    if host.is_empty() {
-        req.remove_header("x-forwarded-host");
-    } else {
-        req.insert_header("x-forwarded-host", host)?;
-    }
-    match port {
-        Some(p) => req.insert_header("x-forwarded-port", p)?,
-        None => {
-            req.remove_header("x-forwarded-port");
+    if !keep_host {
+        if host.is_empty() {
+            req.remove_header("x-forwarded-host");
+        } else {
+            req.insert_header("x-forwarded-host", host)?;
         }
     }
-    for (name, value) in kept {
-        req.insert_header(name, value)?;
+    if !keep_port {
+        match port {
+            Some(p) => req.insert_header("x-forwarded-port", p)?,
+            None => {
+                req.remove_header("x-forwarded-port");
+            }
+        }
     }
     Ok(())
 }
@@ -850,20 +854,29 @@ impl ProxyHttp for Gateway {
         let host = normalize_host(host_header);
         ctx.norm_host = host.to_string();
         // the client's, for the WAF, before the gateway sets its own
-        let replaced = ctx
+        let first = ctx
             .cfg
             .has_waf
             .then(|| FORWARDED.map(|name| (name, session.req_header().headers.get(name).cloned())));
-        let peer = session
-            .client_addr()
-            .and_then(|a| a.as_inet())
-            .map(|a| a.ip().to_string())
-            .unwrap_or_default();
+        // Keep the usual single values on the stack. Preserve any additional
+        // lines in arrival order for each header.
+        let replaced = first.as_ref().map(|values| {
+            let mut originals = std::borrow::Cow::Borrowed(&values[..]);
+            let headers = &session.req_header().headers;
+            for (name, value) in values {
+                if value.is_some() {
+                    for v in headers.get_all(*name).iter().skip(1) {
+                        originals.to_mut().push((*name, Some(v.clone())));
+                    }
+                }
+            }
+            originals
+        });
         set_forwarded_headers(
             session.req_header_mut(),
             ctx.https,
             ctx.plugin.server_addr,
-            &peer,
+            hop(ctx),
         )?;
         let req = session.req_header();
         let Some(normalized) = crate::uri::normalize(req.uri.path()) else {
@@ -938,7 +951,7 @@ impl ProxyHttp for Gateway {
                 uri: &req.uri.to_string(),
                 version: req.version,
                 headers: &req.headers,
-                replaced: replaced.as_ref().map_or(&[], |r| &r[..]),
+                replaced: replaced.as_deref().unwrap_or_default(),
                 client: client_for_waf(&ctx.client_ip, inet(session.client_addr())),
                 server: inet(session.server_addr()),
             });
