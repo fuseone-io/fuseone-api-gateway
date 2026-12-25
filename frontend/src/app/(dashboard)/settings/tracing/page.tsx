@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useState, useMemo } from "react"
 import { useTranslations } from "next-intl"
+import { savedSecrets } from "@/lib/analytics-secrets"
 import {
   Activity,
   BarChart3,
@@ -63,6 +64,8 @@ const VALID_SUBTABS = new Set(["traces", "metrics"])
 
 export default function TracingContent() {
   const t = useTranslations("settings.tracing")
+  // credentials are never read back: which are saved (kept when left empty)
+  const [saved, setSaved] = useState(() => savedSecrets(null))
   const tc = useTranslations("common")
   const searchParams = useSearchParams()
   const router = useRouter()
@@ -148,6 +151,7 @@ export default function TracingContent() {
         setSelectedMetricsBackend(metricsType)
       }
       if (backendSettings) {
+        setSaved(savedSecrets(backendSettings))
         const tb = backendSettings.trace_backend as Record<string, unknown> | undefined
         const mb = backendSettings.metrics_backend as Record<string, unknown> | undefined
         const chConfig = (tb?.clickhouse || mb?.clickhouse || backendSettings.clickhouse) as Record<string, string> | undefined
@@ -157,19 +161,19 @@ export default function TracingContent() {
           setChAddr(chConfig.addr || "localhost:9000")
           setChDatabase(chConfig.database || "fuseone_analytics")
           setChUser(chConfig.user || "fuseone")
-          setChPassword(chConfig.password || "")
+          setChPassword("")
         }
         if (esConfig) {
           setEsAddresses((esConfig.addresses as string[])?.join(", ") || "http://localhost:9200")
           setEsUsername((esConfig.username as string) || "")
-          setEsPassword((esConfig.password as string) || "")
-          setEsApiKey((esConfig.api_key as string) || "")
+          setEsPassword("")
+          setEsApiKey("")
           setEsIndexPrefix((esConfig.index_prefix as string) || "fuseone")
         }
         if (promConfig) {
           setPromUrl(promConfig.url || "http://localhost:9090")
           setPromUsername(promConfig.username || "")
-          setPromPassword(promConfig.password || "")
+          setPromPassword("")
         }
       }
     } finally {
@@ -316,7 +320,7 @@ export default function TracingContent() {
         </div>
         <div className="space-y-2">
           <Label>{tc("password")}</Label>
-          <Input type="password" value={chPassword} onChange={(e) => setChPassword(e.target.value)} placeholder={t("leaveEmptyIfNone")} />
+          <Input type="password" value={chPassword} onChange={(e) => setChPassword(e.target.value)} placeholder={saved.clickhouse ? t("savedKeepEmpty") : t("leaveEmptyIfNone")} />
         </div>
       </div>
       <div className="flex items-center gap-3">
@@ -348,13 +352,13 @@ export default function TracingContent() {
         </div>
         <div className="space-y-2">
           <Label>{tc("password")}</Label>
-          <Input type="password" value={esPassword} onChange={(e) => setEsPassword(e.target.value)} placeholder={tc("optional")} />
+          <Input type="password" value={esPassword} onChange={(e) => setEsPassword(e.target.value)} placeholder={saved.elasticsearch ? t("savedKeepEmpty") : tc("optional")} />
         </div>
       </div>
       <div className="grid grid-cols-2 gap-4">
         <div className="space-y-2">
           <Label>{t("apiKey")}</Label>
-          <Input type="password" value={esApiKey} onChange={(e) => setEsApiKey(e.target.value)} placeholder={t("alternativeToUserPassword")} />
+          <Input type="password" value={esApiKey} onChange={(e) => setEsApiKey(e.target.value)} placeholder={saved.elasticsearchKey ? t("savedKeepEmpty") : t("alternativeToUserPassword")} />
         </div>
         <div className="space-y-2">
           <Label>{t("indexPrefix")}</Label>
@@ -392,7 +396,7 @@ export default function TracingContent() {
         </div>
         <div className="space-y-2">
           <Label>{tc("password")}</Label>
-          <Input type="password" value={promPassword} onChange={(e) => setPromPassword(e.target.value)} placeholder={tc("optional")} />
+          <Input type="password" value={promPassword} onChange={(e) => setPromPassword(e.target.value)} placeholder={saved.prometheus ? t("savedKeepEmpty") : tc("optional")} />
         </div>
       </div>
       <div className="flex items-center gap-3">

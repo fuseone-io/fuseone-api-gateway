@@ -41,7 +41,8 @@ func (h *SettingsHandler) Get(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, model.NewDataResponse(json.RawMessage(value)))
+	// read with settings:read, viewers too: credentials stay out
+	c.JSON(http.StatusOK, model.NewDataResponse(withoutSecrets(value)))
 }
 
 // Update updates a setting by key.

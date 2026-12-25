@@ -49,6 +49,8 @@ type AnalyticsProxy struct {
 	pgPool         *pgxpool.Pool
 	mu             sync.Mutex
 	logger         *zap.Logger
+	// told each metrics switch, with whether the new backend is external
+	onMetrics func(external bool)
 }
 
 // NewAnalyticsProxy creates a proxy defaulting to PostgreSQL for both trace and metrics.
@@ -96,6 +98,15 @@ func (p *AnalyticsProxy) CurrentType() AnalyticsBackendType {
 }
 
 // IsExternalMetrics returns true if the metrics backend is Prometheus or VictoriaMetrics.
+// OnMetricsSwitch tells f of each switch of the metrics backend, with
+// whether the new one is external (Prometheus, VictoriaMetrics). f must not
+// call the proxy back: it runs while the switch holds the proxy.
+func (p *AnalyticsProxy) OnMetricsSwitch(f func(external bool)) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.onMetrics = f
+}
+
 func (p *AnalyticsProxy) IsExternalMetrics() bool {
 	t := p.CurrentMetricsType()
 	return t == BackendPrometheus || t == BackendVictoriaMetrics
@@ -317,6 +328,9 @@ func (p *AnalyticsProxy) switchTraceLocked(t AnalyticsBackendType, q TraceQuerie
 func (p *AnalyticsProxy) switchMetricsLocked(t AnalyticsBackendType, q MetricsQuerier, closeFn func()) {
 	old := p.metricsInfo()
 	p.metricsBackend.Store(&MetricsBackendInfo{Type: t, Querier: q, closeFn: closeFn})
+	if p.onMetrics != nil {
+		p.onMetrics(t == BackendPrometheus || t == BackendVictoriaMetrics)
+	}
 	if old.Type != BackendPostgreSQL && old.closeFn != nil {
 		go func() {
 			time.Sleep(30 * time.Second)

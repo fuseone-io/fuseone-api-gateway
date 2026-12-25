@@ -16,6 +16,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 // AnalyticsBackendSettings is the JSON shape stored in system_settings.
@@ -64,6 +65,7 @@ type AnalyticsBackendHandler struct {
 	proxy         *repository.AnalyticsProxy
 	settings      *repository.SettingsRepository
 	routeResolver repository.RouteIDResolver
+	sealer        *sealing.Sealer
 	auditor       *middleware.AuditLogger
 	logger        *zap.Logger
 }
@@ -80,6 +82,34 @@ func NewAnalyticsBackendHandler(
 		auditor:  auditor,
 		logger:   logger,
 	}
+}
+
+// SetSealer seals the backends' credentials where they are stored (nil:
+// none is stored).
+func (h *AnalyticsBackendHandler) SetSealer(s *sealing.Sealer) {
+	h.sealer = s
+}
+
+// stored is the stored settings (empty when none).
+func (h *AnalyticsBackendHandler) stored(ctx context.Context) AnalyticsBackendSettings {
+	var existing AnalyticsBackendSettings
+	if raw, _ := h.settings.Get(ctx, "analytics_backend"); raw != nil {
+		_ = json.Unmarshal(raw, &existing)
+	}
+	return existing
+}
+
+// prepare is req with the secrets it leaves empty kept from stored on the
+// same connection, to connect with (opened) and to store (sealed).
+func (h *AnalyticsBackendHandler) prepare(req, stored *BackendConfig) (plain, sealed *BackendConfig, err error) {
+	keepStored(req, stored)
+	if sealed, err = sealConfig(h.sealer, req); err != nil {
+		return nil, nil, err
+	}
+	if plain, err = openConfig(h.sealer, req); err != nil {
+		return nil, nil, err
+	}
+	return plain, sealed, nil
 }
 
 // SetRouteResolver sets the RouteIDResolver for Prometheus queries.
@@ -184,6 +214,16 @@ func (h *AnalyticsBackendHandler) SwitchBackend(c *gin.Context) {
 
 	ctx := c.Request.Context()
 
+	// credentials kept from the stored ones on the same connection, sealed
+	// to store
+	plain, sealed, err := h.prepare(&BackendConfig{Type: req.Type, ClickHouse: req.ClickHouse,
+		Elasticsearch: req.Elasticsearch}, h.stored(ctx).TraceBackend)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
+		return
+	}
+	req.ClickHouse, req.Elasticsearch = plain.ClickHouse, plain.Elasticsearch
+
 	switch req.Type {
 	case "postgresql":
 		h.proxy.SwitchToPostgreSQL()
@@ -224,7 +264,8 @@ func (h *AnalyticsBackendHandler) SwitchBackend(c *gin.Context) {
 	}
 
 	// Persist as split format
-	h.persistSplitSettings(ctx, c, req.Type, req.Type, &req)
+	h.persistSplitSettings(ctx, c, req.Type, req.Type,
+		&AnalyticsBackendSettings{ClickHouse: sealed.ClickHouse, Elasticsearch: sealed.Elasticsearch})
 
 	h.auditor.LogSuccess(c, "update", "analytics_backend", nil, "")
 	h.logger.Info("analytics backend switched", zap.String("type", req.Type))
@@ -246,12 +287,17 @@ func (h *AnalyticsBackendHandler) SwitchTraceBackend(c *gin.Context) {
 
 	ctx := c.Request.Context()
 
-	if err := h.applyTraceBackend(ctx, &req); err != nil {
+	plain, sealed, err := h.prepare(&req, h.stored(ctx).TraceBackend)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
+		return
+	}
+	if err := h.applyTraceBackend(ctx, plain); err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", err.Error()))
 		return
 	}
 
-	h.persistCurrentSettings(ctx, c, &req, nil)
+	h.persistCurrentSettings(ctx, c, sealed, nil)
 	h.auditor.LogSuccess(c, "update", "trace_backend", nil, "")
 
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
@@ -270,12 +316,17 @@ func (h *AnalyticsBackendHandler) SwitchMetricsBackend(c *gin.Context) {
 
 	ctx := c.Request.Context()
 
-	if err := h.applyMetricsBackend(ctx, &req); err != nil {
+	plain, sealed, err := h.prepare(&req, h.stored(ctx).MetricsBackend)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
+		return
+	}
+	if err := h.applyMetricsBackend(ctx, plain); err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("SWITCH_FAILED", err.Error()))
 		return
 	}
 
-	h.persistCurrentSettings(ctx, c, nil, &req)
+	h.persistCurrentSettings(ctx, c, nil, sealed)
 	h.auditor.LogSuccess(c, "update", "metrics_backend", nil, "")
 
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
@@ -309,12 +360,20 @@ func (h *AnalyticsBackendHandler) InitFromSettings(ctx context.Context) {
 	// New split format
 	if settings.TraceBackend != nil || settings.MetricsBackend != nil {
 		if settings.TraceBackend != nil {
-			if err := h.applyTraceBackend(ctx, settings.TraceBackend); err != nil {
+			cfg, err := openConfig(h.sealer, settings.TraceBackend)
+			if err == nil {
+				err = h.applyTraceBackend(ctx, cfg)
+			}
+			if err != nil {
 				h.logger.Warn("failed to init trace backend", zap.String("type", settings.TraceBackend.Type), zap.Error(err))
 			}
 		}
 		if settings.MetricsBackend != nil {
-			if err := h.applyMetricsBackend(ctx, settings.MetricsBackend); err != nil {
+			cfg, err := openConfig(h.sealer, settings.MetricsBackend)
+			if err == nil {
+				err = h.applyMetricsBackend(ctx, cfg)
+			}
+			if err != nil {
 				h.logger.Warn("failed to init metrics backend", zap.String("type", settings.MetricsBackend.Type), zap.Error(err))
 			}
 		}

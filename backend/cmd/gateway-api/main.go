@@ -132,6 +132,7 @@ func main() {
 	// by its own loop below whether or not the internal scraper runs
 	routeResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
 	analyticsHandler.SetRouteResolver(routeResolver)
+	analyticsHandler.SetSealer(sealer)
 	analyticsHandler.InitFromSettings(context.Background())
 
 	upstreamHealthHandler := handler.NewUpstreamHealthHandler(registry, apiDefRepo)
@@ -789,16 +790,17 @@ func main() {
 
 	if cfg.Metrics.Enabled {
 
-		// Only start the built-in scraper/rollup if metrics backend is NOT external (Prometheus/VM)
-		if !analyticsProxy.IsExternalMetrics() {
-			metricsScraper := service.NewMetricsScraper(&cfg.Metrics, analyticsProxy, registry.Fallback(), logger)
-			metricsRollup := service.NewMetricsRollup(analyticsProxy, &cfg.Metrics, logger)
-			go metricsScraper.Start(bgCtx)
-			go metricsRollup.Start(bgCtx)
-		} else {
-			logger.Info("metrics scraper/rollup skipped — external metrics backend active",
+		// The built-in scraper/rollup run while the metrics backend is not
+		// external (Prometheus/VM scrape the gateway themselves), switches
+		// made in the console included: each start is a fresh scraper.
+		collection := service.NewMetricsCollection(bgCtx, func(ctx context.Context) {
+			logger.Info("metrics scraper/rollup started",
 				zap.String("type", string(analyticsProxy.CurrentMetricsType())))
-		}
+			go service.NewMetricsRollup(analyticsProxy, &cfg.Metrics, logger).Start(ctx)
+			service.NewMetricsScraper(&cfg.Metrics, analyticsProxy, registry.Fallback(), logger).Start(ctx)
+		})
+		analyticsProxy.OnMetricsSwitch(collection.Set)
+		collection.Set(analyticsProxy.IsExternalMetrics())
 
 		// AI token metrics scraper (shares same Prometheus endpoint)
 		aiRouteResolver := service.NewRouteNameResolver(registry.Fallback(), logger)

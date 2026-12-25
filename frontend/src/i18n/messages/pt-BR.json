@@ -1383,7 +1383,8 @@
       "prometheusDesc": "Conecte a um servidor Prometheus externo",
       "victoriaMetricsDesc": "Conecte a um servidor VictoriaMetrics externo",
       "newDataNotice": "Novos dados serão gravados no motor selecionado. Dados existentes permanecem no backend anterior.",
-      "externalMetricsNotice": "Ao usar um servidor {name} externo, o scraper de métricas integrado é desativado. Certifique-se de que sua instância {name} está configurada para coletar do endpoint /apisix/prometheus/metrics do API Gateway."
+      "externalMetricsNotice": "Ao usar um servidor {name} externo, o scraper de métricas integrado é desativado. Certifique-se de que sua instância {name} está configurada para coletar do endpoint /apisix/prometheus/metrics do API Gateway.",
+      "savedKeepEmpty": "Salva — deixe vazio para manter"
     },
     "backup": {
       "title": "Backup e Restauração",
