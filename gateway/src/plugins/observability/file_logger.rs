@@ -10,6 +10,7 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
 use log::error;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -24,7 +25,15 @@ const NAME: &str = "file-logger";
 /// How often a writer checks whether its file was moved away.
 const ROTATION_CHECK: Duration = Duration::from_secs(1);
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema: its own fields and the logger's.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::merged([
+        crate::plugins::schema::of::<Conf>(),
+        super::logger::schema(),
+    ])
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     path: String,
     #[serde(rename = "match")]

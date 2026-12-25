@@ -16,6 +16,7 @@ use openssl::hash::MessageDigest;
 use openssl::pkey::PKey;
 use openssl::sign::Signer;
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -42,7 +43,12 @@ fn default_max() -> i64 {
     64 << 20
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "default_algorithms")]
     allowed_algorithms: Vec<String>,

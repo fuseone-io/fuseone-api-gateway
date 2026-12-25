@@ -5,10 +5,11 @@
 //! route or service. Compatible with the APISIX 3.21 plugin.
 
 use crate::plugins::{BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo};
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 enum Kind {
     #[default]
@@ -18,14 +19,19 @@ enum Kind {
     ConsumerGroupId,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct MethodRule {
     #[serde(default)]
     user: Option<String>,
     methods: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default, rename = "type")]
     kind: Kind,

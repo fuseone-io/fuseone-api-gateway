@@ -25,6 +25,7 @@ use crate::plugins::{
 };
 use crate::redis::{self, Client, Endpoint, Script};
 use crate::vars::Template;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -117,36 +118,49 @@ fn no_sync() -> f64 {
     NO_DELAYED_SYNC
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct RuleConf {
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     count: Value,
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     time_window: Value,
     key: String,
     header_prefix: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct SentinelConf {
     host: String,
     port: u16,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     count: Option<Value>,
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     time_window: Option<Value>,
     #[serde(default = "fixed")]
+    #[schemars(extend("enum" = ["fixed", "sliding"]))]
     window_type: String,
     rules: Option<Vec<RuleConf>>,
     group: Option<String>,
     #[serde(default = "remote_addr")]
     key: String,
     #[serde(default = "var")]
+    #[schemars(extend("enum" = ["var", "var_combination", "constant"]))]
     key_type: String,
     #[serde(default = "code_503")]
+    #[schemars(range(min = 200, max = 599))]
     rejected_code: u16,
     rejected_msg: Option<String>,
     #[serde(default = "local")]
+    #[schemars(extend("enum" = ["local", "redis", "redis-cluster", "redis-sentinel"]))]
     policy: String,
     #[serde(default)]
     allow_degradation: bool,
@@ -178,6 +192,7 @@ struct Conf {
 
     redis_sentinels: Option<Vec<SentinelConf>>,
     redis_master_name: Option<String>,
+    #[schemars(extend("enum" = ["master", "slave"], "default" = "master"))]
     redis_role: Option<String>,
     redis_connect_timeout: Option<u64>,
     redis_read_timeout: Option<u64>,

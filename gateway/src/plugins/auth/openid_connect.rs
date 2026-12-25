@@ -21,6 +21,7 @@ use crate::plugins::{
 };
 use base64::Engine;
 use jsonwebtoken::{Algorithm, DecodingKey};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -60,7 +61,12 @@ fn aud() -> String {
     "aud".into()
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     client_id: String,
     client_secret: Option<String>,
@@ -73,6 +79,7 @@ struct Conf {
     #[serde(default = "client_secret_basic")]
     introspection_endpoint_auth_method: String,
     #[serde(default)]
+    #[schemars(extend("enum" = [true], "default" = true))]
     bearer_only: bool,
     #[serde(default = "apisix")]
     realm: String,
@@ -88,6 +95,7 @@ struct Conf {
     access_token_in_authorization_header: bool,
     #[serde(default = "yes")]
     set_userinfo_header: bool,
+    #[schemars(skip)]
     proxy_opts: Option<Value>,
     #[serde(default = "slack")]
     iat_slack: i64,
@@ -104,18 +112,18 @@ struct Conf {
     upstream_headers: Option<Vec<UpstreamHeader>>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, JsonSchema)]
 struct ClaimValidator {
     issuer: Option<Issuer>,
     audience: Option<Audience>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Issuer {
     valid_issuers: Option<Vec<String>>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Audience {
     #[serde(default = "aud")]
     claim: String,
@@ -125,7 +133,7 @@ struct Audience {
     match_with_client_id: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct UpstreamHeader {
     header: String,
     path: Vec<String>,

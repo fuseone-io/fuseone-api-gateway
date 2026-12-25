@@ -12,6 +12,7 @@ use super::batch::{Backlog, BatchConf, Batcher, Sink, SinkFuture};
 use super::logger::Logger;
 use super::{civil, var_text, BatchedLogger};
 use crate::plugins::{invalid, parse, BuildError, PluginCtx, RequestInfo};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::Write;
@@ -24,7 +25,17 @@ static BACKLOG: Backlog = Backlog::new();
 /// Facility SYSLOG (5) and severity INFO (6).
 const PRI: u32 = 5 * 8 + 6;
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema: its own fields, the logger's and
+/// the batch's.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::merged([
+        crate::plugins::schema::of::<Conf>(),
+        super::logger::schema(),
+        super::batch::schema(),
+    ])
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     host: String,
     port: i64,

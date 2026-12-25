@@ -15,6 +15,7 @@ use crate::plugins::{
 };
 use base64::Engine;
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -35,7 +36,12 @@ fn cn() -> String {
     "cn".into()
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     base_dn: String,
     ldap_uri: String,

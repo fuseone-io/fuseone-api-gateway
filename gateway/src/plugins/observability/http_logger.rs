@@ -8,6 +8,7 @@ use super::batch::{Backlog, BatchConf, Batcher, Sink, SinkFuture};
 use super::logger::Logger;
 use super::{object_or_array, BatchedLogger};
 use crate::plugins::{invalid, parse, BuildError};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
@@ -16,11 +17,22 @@ use std::time::Duration;
 const NAME: &str = "http-logger";
 static BACKLOG: Backlog = Backlog::new();
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema: its own fields, the logger's and
+/// the batch's.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::merged([
+        crate::plugins::schema::of::<Conf>(),
+        super::logger::schema(),
+        super::batch::schema(),
+    ])
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     uri: String,
     auth_header: Option<String>,
     timeout: Option<i64>,
+    #[schemars(extend("enum" = ["json", "new_line"], "default" = "json"))]
     concat_method: Option<String>,
     #[serde(default)]
     ssl_verify: bool,

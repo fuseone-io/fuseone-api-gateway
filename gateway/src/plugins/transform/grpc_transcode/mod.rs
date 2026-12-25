@@ -17,6 +17,7 @@ use bytes::Bytes;
 use luapb::{Fail, Lua, Options};
 use pingora::http::ResponseHeader;
 use prost_reflect::MessageDescriptor;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::{Arc, LazyLock};
@@ -34,8 +35,14 @@ const DEFAULT_OPTIONS: &[&str] = &[
     "disable_hooks",
 ];
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     proto_id: Value,
     service: String,
     method: String,

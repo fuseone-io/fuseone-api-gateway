@@ -8,14 +8,22 @@ use super::{action, query, Action};
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 const NAME: &str = "graphql-depth-limit";
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(range(min = 1, max = 100), extend("default" = 10))]
     max_depth: Option<i64>,
+    #[schemars(extend("enum" = ["reject", "log"], "default" = "reject"))]
     action: Option<String>,
 }
 

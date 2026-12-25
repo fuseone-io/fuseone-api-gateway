@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/pluginschemas"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/testdb"
@@ -354,8 +356,8 @@ func TestStoreAdminConsumersSecretsAndPlugins(t *testing.T) {
 	if err := json.Unmarshal(names, &got); err != nil || !contains(got, "script") || !contains(got, "key-auth") {
 		t.Fatalf("plugins %s %v", names, err)
 	}
-	if _, err := c.GetPluginSchema(ctx, "key-auth"); err == nil {
-		t.Fatal("schemas are the console's")
+	if _, err := c.GetPluginSchema(ctx, "key-auth"); err != nil {
+		t.Fatalf("key-auth schema: %v", err)
 	}
 	if err := c.HealthCheck(ctx); err != nil {
 		t.Fatalf("health: %v", err)
@@ -413,6 +415,32 @@ func TestStoreAdminSealsCertificateKeysAndNeverReturnsThem(t *testing.T) {
 }
 
 // Every plugin fuseone-gw builds is listed (the list is kept by hand).
+// The plugin list is the plugins the gateway has schemas for, and an
+// environment on the gateway answers a plugin's schema from the artifact,
+// with every data plane offline.
+func TestPluginSchemasOnTheGatewayComeFromItsArtifact(t *testing.T) {
+	names := pluginschemas.Names()
+	if strings.Join(names, ",") != strings.Join(FuseoneGatewayPlugins, ",") {
+		t.Errorf("schemas %v\nplugins %v", names, FuseoneGatewayPlugins)
+	}
+	client := NewStoreAdminClient(newMemStore(uuid.Nil), uuid.Nil, nil, zap.NewNop())
+	ctx := context.Background()
+	raw, err := client.GetPluginSchema(ctx, "cors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, _ := pluginschemas.Schema("cors")
+	var got, exp any
+	_ = json.Unmarshal(raw, &got)
+	_ = json.Unmarshal(want, &exp)
+	if !reflect.DeepEqual(got, exp) {
+		t.Errorf("cors: %s", raw)
+	}
+	if _, err := client.GetPluginSchema(ctx, "no-such-plugin"); err == nil {
+		t.Error("unknown plugin: no error")
+	}
+}
+
 func TestFuseoneGatewayPluginsListEveryPluginTheGatewayBuilds(t *testing.T) {
 	src, err := os.ReadFile("../../../gateway/src/plugins/mod.rs")
 	if err != nil {

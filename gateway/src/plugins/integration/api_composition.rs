@@ -22,6 +22,7 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::sync::LazyLock;
@@ -47,33 +48,42 @@ fn three_seconds() -> i64 {
     3000
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct ExtractConf {
     source: String,
     target: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct StepConf {
     id: String,
     uri: String,
+    #[schemars(extend("enum" = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"], "default" = "GET"))]
     method: Option<String>,
     #[serde(default)]
     headers: Map<String, Value>,
     #[serde(default)]
     body: String,
     #[serde(default = "three_seconds")]
+    #[schemars(range(min = 100, max = 60000))]
     timeout: i64,
     #[serde(default)]
     extract: Vec<ExtractConf>,
+    #[schemars(extend("enum" = ["skip", "abort", "fallback"], "default" = "skip"))]
     on_error: Option<String>,
     #[serde(default)]
     fallback_value: String,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     steps: Vec<StepConf>,
+    #[schemars(extend("enum" = ["sequential", "parallel"], "default" = "sequential"))]
     execution: Option<String>,
     #[serde(default)]
     response_template: String,

@@ -11,6 +11,7 @@ use crate::plugins::{
     parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -24,7 +25,12 @@ fn five() -> i64 {
     5
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "star")]
     allow_origins: String,
@@ -38,6 +44,7 @@ struct Conf {
     #[serde(default)]
     allow_credential: bool,
     allow_origins_by_regex: Option<Vec<String>>,
+    #[schemars(skip)]
     allow_origins_by_metadata: Option<Value>,
     timing_allow_origins: Option<String>,
     timing_allow_origins_by_regex: Option<Vec<String>>,

@@ -132,3 +132,24 @@ func TestListPlugins_Success(t *testing.T) {
 		t.Errorf("expected 200, got %d", w.Code)
 	}
 }
+
+// A plugin the gateway has no schema for is a 404 (the console then knows
+// there is none); a gateway failing is still a 502 (worth asking again).
+func TestGetPluginSchema_NotFoundIsA404(t *testing.T) {
+	status := http.StatusNotFound
+	handler, server := setupPluginTest(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(`{"error_msg":"plugin not found"}`))
+	})
+	defer server.Close()
+	r := gin.New()
+	r.GET("/plugins/:name", handler.GetPluginSchema)
+	for want, got := range map[int]int{http.StatusNotFound: http.StatusNotFound, http.StatusInternalServerError: http.StatusBadGateway} {
+		status = want
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/plugins/nope", nil))
+		if w.Code != got {
+			t.Errorf("gateway %d: answered %d, want %d", want, w.Code, got)
+		}
+	}
+}

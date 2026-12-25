@@ -12,17 +12,19 @@ use crate::vars::Template;
 use base64::Engine;
 use log::warn;
 use regex::bytes::{Regex, RegexBuilder};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::io::Read;
 
 const NAME: &str = "response-rewrite";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct FilterConf {
     regex: String,
     replace: String,
     #[serde(default = "default_scope")]
+    #[schemars(extend("enum" = ["once", "global"]))]
     scope: String,
     #[serde(default = "default_options")]
     options: String,
@@ -38,7 +40,12 @@ fn default_max() -> usize {
     64 << 20
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "default_max")]
     max_resp_body_size: usize,
@@ -46,6 +53,7 @@ struct Conf {
     body: Option<String>,
     #[serde(default)]
     body_base64: bool,
+    #[schemars(range(min = 200, max = 598))]
     status_code: Option<u16>,
     vars: Option<Value>,
     filters: Option<Vec<FilterConf>>,

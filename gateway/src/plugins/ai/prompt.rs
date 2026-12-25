@@ -21,6 +21,7 @@ use crate::plugins::{
     invalid, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestBody,
     RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -162,7 +163,7 @@ fn fail_skip() -> String {
     "skip".into()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct GuardConf {
     #[serde(default = "max_body")]
     max_req_body_size: usize,
@@ -175,6 +176,7 @@ struct GuardConf {
     #[serde(default)]
     deny_patterns: Vec<String>,
     #[serde(default = "fail_skip")]
+    #[schemars(extend("enum" = ["skip", "warn", "error"]))]
     fail_mode: String,
 }
 
@@ -189,6 +191,11 @@ pub struct PromptGuard {
 }
 
 impl PromptGuard {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<GuardConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: GuardConf = crate::plugins::parse(GUARD, conf)?;
         if c.max_req_body_size == 0 {
@@ -285,13 +292,14 @@ impl Plugin for PromptGuard {
     }
 }
 
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize, Clone, JsonSchema)]
 pub(crate) struct Prompt {
+    #[schemars(extend("enum" = ["system", "user", "assistant"]))]
     pub role: String,
     pub content: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct DecoratorConf {
     #[serde(default = "max_body")]
     max_req_body_size: usize,
@@ -319,6 +327,11 @@ pub struct PromptDecorator {
 }
 
 impl PromptDecorator {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<DecoratorConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: DecoratorConf = crate::plugins::parse(DECORATOR, conf)?;
         if c.prepend.is_none() && c.append.is_none() {
@@ -679,14 +692,14 @@ fn render(parts: &[Part], body: &Value) -> Result<String, String> {
     Ok(out)
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct TemplateConf {
     #[serde(default = "max_body")]
     max_req_body_size: usize,
     templates: Vec<NamedTemplate>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct NamedTemplate {
     name: String,
     template: Map<String, Value>,
@@ -699,6 +712,11 @@ pub struct PromptTemplate {
 }
 
 impl PromptTemplate {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<TemplateConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: TemplateConf = crate::plugins::parse(TEMPLATE, conf)?;
         if c.templates.is_empty() {

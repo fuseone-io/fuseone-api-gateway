@@ -10,6 +10,7 @@ use crate::plugins::{
     parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -39,7 +40,7 @@ fn non_empty<T>(plugin: &str, list: &Option<Vec<T>>) -> Result<(), BuildError> {
 
 // ---- ip-restriction ----
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct IpConf {
     whitelist: Option<Vec<String>>,
     blacklist: Option<Vec<String>>,
@@ -56,6 +57,11 @@ pub struct IpRestriction {
 }
 
 impl IpRestriction {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<IpConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         const NAME: &str = "ip-restriction";
         let c: IpConf = parse(NAME, conf)?;
@@ -104,7 +110,7 @@ impl Plugin for IpRestriction {
 
 // ---- ua-restriction ----
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct UaConf {
     #[serde(default)]
     bypass_missing: bool,
@@ -122,6 +128,11 @@ pub struct UaRestriction {
 }
 
 impl UaRestriction {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<UaConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         const NAME: &str = "ua-restriction";
         let c: UaConf = parse(NAME, conf)?;
@@ -174,7 +185,7 @@ impl Plugin for UaRestriction {
 
 // ---- referer-restriction ----
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct RefererConf {
     #[serde(default)]
     bypass_missing: bool,
@@ -204,6 +215,11 @@ fn referer_host(referer: &str) -> Option<&str> {
 }
 
 impl RefererRestriction {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<RefererConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         const NAME: &str = "referer-restriction";
         let c: RefererConf = parse(NAME, conf)?;
@@ -255,7 +271,7 @@ impl Plugin for RefererRestriction {
 
 // ---- uri-blocker ----
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct UriConf {
     block_rules: Vec<String>,
     rejected_code: Option<u16>,
@@ -272,6 +288,11 @@ pub struct UriBlocker {
 }
 
 impl UriBlocker {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<UriConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         const NAME: &str = "uri-blocker";
         let c: UriConf = parse(NAME, conf)?;

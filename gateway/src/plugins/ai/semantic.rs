@@ -83,6 +83,35 @@ fn number(v: Option<&Value>, what: &str) -> Result<Option<f64>, String> {
     }
 }
 
+/// What `semantic_opts` takes (ai-proxy-multi's semantic balancer).
+pub(crate) fn schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let strings = serde_json::json!({"type": "object", "additionalProperties": {"type": "string"}});
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "embeddings": {
+                "type": "object",
+                "properties": {
+                    "provider": {"type": "string", "enum": ["openai", "azure-openai"]},
+                    "model": {"type": "string", "minLength": 1},
+                    "auth": {
+                        "type": "object",
+                        "properties": {"header": strings, "query": strings},
+                        "additionalProperties": false
+                    },
+                    "timeout": {"type": "integer", "minimum": 1, "default": 3000},
+                    "ssl_verify": {"type": "boolean", "default": true},
+                    "endpoint": {"type": "string"}
+                },
+                "required": ["provider", "model", "auth"]
+            },
+            "threshold": {"type": "number", "minimum": -1, "maximum": 1, "default": 0},
+            "debugging": {"type": "boolean", "default": false},
+            "fallback": {"type": "string", "minLength": 1}
+        }
+    })
+}
+
 impl Semantic {
     /// From `semantic_opts` and the raw instances (their `examples` and
     /// `threshold`), with APISIX's checks and messages.

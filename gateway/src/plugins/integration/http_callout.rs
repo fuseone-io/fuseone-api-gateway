@@ -25,6 +25,7 @@ use crate::plugins::{
     RequestInfo, ResponseFuture, ResponseHeader,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cell::OnceCell;
@@ -61,31 +62,41 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Extract {
     source: String,
     target_header: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Variable {
     name: String,
     source: String,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     uri: String,
+    #[schemars(extend("enum" = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD"], "default" = "GET"))]
     method: Option<String>,
     #[serde(default)]
     headers: serde_json::Map<String, Value>,
     body: Option<String>,
     #[serde(default = "three_seconds")]
+    #[schemars(range(min = 100, max = 30000))]
     connect_timeout: i64,
     #[serde(default = "three_seconds")]
+    #[schemars(range(min = 100, max = 60000))]
     read_timeout: i64,
     #[serde(default = "three_seconds")]
+    #[schemars(range(min = 100, max = 30000))]
     send_timeout: i64,
+    #[schemars(range(min = 100, max = 60000))]
     timeout: Option<i64>,
     #[serde(default = "yes")]
     ssl_verify: bool,
@@ -97,6 +108,7 @@ struct Conf {
     exit_on_error: bool,
     #[serde(default)]
     exit_on_status: Vec<i64>,
+    #[schemars(range(min = 400, max = 599), extend("default" = 503))]
     error_status: Option<i64>,
     error_message: Option<String>,
     #[serde(default)]
@@ -108,8 +120,10 @@ struct Conf {
     ignore_timeouts: bool,
     #[serde(default)]
     variables: Vec<Variable>,
+    #[schemars(extend("enum" = ["request", "response", "log"], "default" = "request"))]
     phase: Option<String>,
     #[serde(default = "body_size")]
+    #[schemars(range(min = 1, max = 10485760))]
     max_body_size: i64,
 }
 

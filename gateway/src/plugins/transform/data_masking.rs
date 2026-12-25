@@ -15,6 +15,7 @@ use crate::plugins::transform::response_rewrite::decode;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -27,9 +28,10 @@ fn four() -> i64 {
     4
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct RuleConf {
     path: String,
+    #[schemars(extend("enum" = ["full", "partial", "hash", "email", "phone"], "default" = "full"))]
     strategy: Option<String>,
     #[serde(default = "stars")]
     replacement: String,
@@ -37,7 +39,12 @@ struct RuleConf {
     visible_chars: i64,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     rules: Vec<RuleConf>,
     content_types: Option<Vec<String>>,

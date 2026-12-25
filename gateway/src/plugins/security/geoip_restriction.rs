@@ -13,12 +13,13 @@ use crate::metrics::metrics;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 const NAME: &str = "geoip-restriction";
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct RuleConf {
     country: Option<String>,
@@ -47,7 +48,23 @@ impl<'de> Deserialize<'de> for RuleEntry {
     }
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+/// A bare string is a country code.
+impl JsonSchema for RuleEntry {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "RuleEntry".into()
+    }
+
+    fn json_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({"anyOf": [{"type": "string"}, g.subschema_for::<RuleConf>()]})
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Conf {
     allow: Option<Vec<RuleEntry>>,

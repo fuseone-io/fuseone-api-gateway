@@ -10,6 +10,7 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
     Upstreams,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,8 +18,9 @@ use std::sync::Arc;
 
 const NAME: &str = "traffic-split";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct MatchConf {
+    #[schemars(with = "Option<Vec<Value>>")]
     vars: Option<Value>,
 }
 
@@ -26,22 +28,29 @@ fn default_weight() -> u32 {
     1
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct WeightedConf {
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     upstream_id: Option<Value>,
+    #[schemars(with = "Option<serde_json::Map<String, Value>>")]
     upstream: Option<Value>,
     #[serde(default = "default_weight")]
     weight: u32,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct RuleConf {
     #[serde(rename = "match")]
     matches: Option<Vec<MatchConf>>,
     weighted_upstreams: Option<Vec<WeightedConf>>,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default)]
     rules: Vec<RuleConf>,

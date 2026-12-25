@@ -9,6 +9,7 @@ use crate::plugins::{
     parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -23,12 +24,18 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "yes")]
     block_introspection: bool,
     #[serde(default)]
     allowed_operation_names: Vec<String>,
+    #[schemars(extend("enum" = ["reject", "log"], "default" = "reject"))]
     action: Option<String>,
 }
 

@@ -20,6 +20,7 @@ use crate::plugins::security::request_validation::decode_form;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -34,7 +35,12 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "default_body")]
     max_req_body_size: i64,
@@ -44,6 +50,7 @@ struct Conf {
     client_id: String,
     client_secret: Option<String>,
     grant_type: Option<String>,
+    #[schemars(extend("enum" = ["ENFORCING", "PERMISSIVE"], "default" = "ENFORCING"))]
     policy_enforcement_mode: Option<String>,
     #[serde(default)]
     permissions: Vec<String>,

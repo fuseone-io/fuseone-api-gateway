@@ -17,6 +17,7 @@ use crate::plugins::{
 use base64::Engine;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -25,7 +26,12 @@ const NAME: &str = "grpc-web";
 const DEFAULT_CORS_ALLOW_HEADERS: &str = "content-type,x-grpc-web,x-user-agent";
 const CORS_EXPOSE_HEADERS: &str = "grpc-message,grpc-status";
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(default)]
 struct Conf {
     max_req_body_size: u64,

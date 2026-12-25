@@ -14,6 +14,7 @@ use super::Protocol;
 use crate::plugins::{
     invalid, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::sync::Arc;
@@ -45,28 +46,32 @@ fn ten_seconds() -> u64 {
 }
 
 /// What both plugins take.
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct CommonConf {
     #[serde(default = "yes")]
     check_request: bool,
     #[serde(default)]
     check_response: bool,
     request_check_roles: Option<Vec<String>>,
+    #[schemars(extend("enum" = ["last", "all"]))]
     request_check_mode: Option<String>,
     request_check_length_limit: Option<i64>,
     response_check_length_limit: Option<i64>,
     #[serde(default = "final_packet")]
+    #[schemars(extend("enum" = ["realtime", "final_packet"]))]
     stream_check_mode: String,
     #[serde(default = "cache_size")]
     stream_check_cache_size: i64,
     #[serde(default = "interval")]
     stream_check_interval: f64,
     #[serde(default = "ok")]
+    #[schemars(range(min = 200, max = 599))]
     deny_code: i64,
     deny_message: Option<String>,
     #[serde(default = "ten_seconds")]
     timeout: u64,
     #[serde(default = "skip")]
+    #[schemars(extend("enum" = ["skip", "warn", "error"]))]
     fail_mode: String,
     #[serde(default = "yes")]
     ssl_verify: bool,
@@ -346,19 +351,23 @@ impl Batch {
 
 // ---------------------------------------------------------------- AWS
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Comprehend {
+    #[schemars(required)]
     access_key_id: Option<String>,
+    #[schemars(required)]
     secret_access_key: Option<String>,
     session_token: Option<String>,
+    #[schemars(required)]
     region: Option<String>,
     endpoint: Option<String>,
     #[serde(default = "yes")]
     ssl_verify: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct AwsConf {
+    #[schemars(required)]
     comprehend: Option<Comprehend>,
     moderation_categories: Option<Map<String, Value>>,
     #[serde(default = "half")]
@@ -405,6 +414,11 @@ struct AwsShared {
 }
 
 impl AwsModeration {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<AwsConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: AwsConf = crate::plugins::parse(AWS, conf)?;
         let Some(cp) = c.comprehend else {
@@ -794,14 +808,21 @@ impl ResponseGuard for AwsResponse {
 
 // ---------------------------------------------------------------- Aliyun
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct AliyunConf {
+    #[schemars(required, length(min = 1))]
     endpoint: Option<String>,
+    #[schemars(required, length(min = 1))]
     region_id: Option<String>,
+    #[schemars(required, length(min = 1))]
     access_key_id: Option<String>,
+    #[schemars(required, length(min = 1))]
     access_key_secret: Option<String>,
+    #[schemars(length(min = 1))]
     request_check_service: Option<String>,
+    #[schemars(length(min = 1))]
     response_check_service: Option<String>,
+    #[schemars(extend("enum" = ["none", "low", "medium", "high", "max"], "default" = "high"))]
     risk_level_bar: Option<String>,
     #[serde(flatten)]
     common: CommonConf,
@@ -838,6 +859,11 @@ struct AliyunShared {
 const DEFAULT_DENY: &str = "Your request violate our content policy.";
 
 impl AliyunModeration {
+    /// The configuration's JSON Schema.
+    pub(crate) fn schema() -> Value {
+        crate::plugins::schema::of::<AliyunConf>()
+    }
+
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let c: AliyunConf = crate::plugins::parse(ALIYUN, conf)?;
         let need = |v: Option<String>, what: &str| match v {

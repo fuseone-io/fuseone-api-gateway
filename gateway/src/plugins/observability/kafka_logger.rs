@@ -252,6 +252,62 @@ fn port(v: &Value) -> Option<u16> {
         .filter(|p| *p >= 1)
 }
 
+/// The configuration's JSON Schema: its own fields, the logger's and the
+/// batch's.
+pub(crate) fn schema() -> Value {
+    let port = serde_json::json!({"type": "integer", "minimum": 1, "maximum": 65535});
+    let own = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "brokers": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "host": {"type": "string"},
+                        "port": port,
+                        "sasl_config": {
+                            "type": "object",
+                            "properties": {
+                                "mechanism": {
+                                    "type": "string",
+                                    "enum": ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"],
+                                    "default": "PLAIN"
+                                },
+                                "user": {"type": "string"},
+                                "password": {"type": "string"}
+                            },
+                            "required": ["user", "password"]
+                        }
+                    },
+                    "required": ["host", "port"]
+                }
+            },
+            "broker_list": {"type": "object", "minProperties": 1, "additionalProperties": port},
+            "kafka_topic": {"type": "string"},
+            "key": {"type": "string"},
+            "timeout": {"type": "integer", "minimum": 1, "default": 3},
+            "meta_refresh_interval": {"type": "integer", "minimum": 1, "default": 30},
+            "cluster_name": {"type": "integer", "minimum": 1, "default": 1},
+            "producer_batch_num": {"type": "integer", "minimum": 1, "default": 200},
+            "producer_batch_size": {"type": "integer", "minimum": 0, "default": 1048576},
+            "producer_max_buffering": {"type": "integer", "minimum": 1, "default": 50000},
+            "producer_time_linger": {"type": "integer", "minimum": 1, "default": 1},
+            "required_acks": {"type": "integer", "enum": [1, -1], "default": 1},
+            "api_version": {"type": "integer", "minimum": 0, "maximum": 2, "default": 1},
+            "producer_type": {"type": "string", "enum": ["async", "sync"], "default": "async"},
+            "meta_format": {"type": "string", "enum": ["default", "origin"], "default": "default"},
+            "tls": {
+                "type": "object",
+                "properties": {"verify": {"type": "boolean", "default": false}}
+            }
+        },
+        "required": ["kafka_topic"]
+    });
+    crate::plugins::schema::merged([own, super::logger::schema(), super::batch::schema()])
+}
+
 pub struct KafkaLogger;
 
 impl KafkaLogger {

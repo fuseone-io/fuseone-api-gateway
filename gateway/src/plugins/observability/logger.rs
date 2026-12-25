@@ -142,6 +142,25 @@ fn text(body: &[u8], max: usize) -> Option<Value> {
         .then(|| Value::from(String::from_utf8_lossy(&body[..body.len().min(max)]).into_owned()))
 }
 
+/// The fields every logger reads: what it logs, and when.
+pub(crate) fn schema() -> Value {
+    let exprs = serde_json::json!({"type": "array", "items": {"type": "array"}, "minItems": 1});
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "log_format": {"type": "object"},
+            "log_format_extra": {"type": "object"},
+            "include_req_body": {"type": "boolean", "default": false},
+            "include_req_body_expr": exprs,
+            "include_resp_body": {"type": "boolean", "default": false},
+            "include_resp_body_expr": exprs,
+            "max_req_body_bytes": {"type": "integer", "minimum": 1, "default": MAX_BODY},
+            "max_resp_body_bytes": {"type": "integer", "minimum": 1, "default": MAX_BODY},
+            "match": {"type": "array", "items": {"type": "array"}}
+        }
+    })
+}
+
 impl Logger {
     pub fn from_conf(plugin: &str, conf: &Value) -> Result<Self, BuildError> {
         let matches = match conf.get("match") {

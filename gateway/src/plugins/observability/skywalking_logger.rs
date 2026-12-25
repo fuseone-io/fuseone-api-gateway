@@ -15,6 +15,7 @@ use super::logger::Logger;
 use super::{hostname, var_text, BatchedLogger};
 use crate::plugins::{invalid, parse, BuildError, PluginCtx, RequestInfo};
 use base64::Engine;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -23,7 +24,17 @@ use std::time::Duration;
 const NAME: &str = "skywalking-logger";
 static BACKLOG: Backlog = Backlog::new();
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema: its own fields, the logger's and
+/// the batch's.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::merged([
+        crate::plugins::schema::of::<Conf>(),
+        super::logger::schema(),
+        super::batch::schema(),
+    ])
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     endpoint_addr: String,
     service_name: Option<String>,

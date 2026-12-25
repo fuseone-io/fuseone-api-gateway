@@ -20,6 +20,7 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/fuseone/api-gateway/internal/pluginschemas"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
@@ -34,8 +35,8 @@ const (
 )
 
 // FuseoneGatewayPlugins are the plugins fuseone-gw builds (the plugin list
-// of an environment on fuseone-gw). A test checks it against the gateway's
-// source.
+// of an environment on fuseone-gw). Tests check it against the gateway's
+// source and its plugin schemas (pluginschemas).
 var FuseoneGatewayPlugins = []string{
 	"ai-aliyun-content-moderation", "ai-aws-content-moderation", "ai-cache", "ai-lakera-guard",
 	"ai-prompt-decorator", "ai-prompt-guard", "ai-prompt-template", "ai-proxy", "ai-proxy-multi",
@@ -194,9 +195,15 @@ func (a *storeAdmin) serve(ctx context.Context, method, path string, body []byte
 		return http.StatusOK, FuseoneGatewayPlugins, nil
 	case path == "plugins/reload" && method == http.MethodPut:
 		return http.StatusOK, map[string]string{"message": "nothing to reload"}, nil
+	case strings.HasPrefix(path, "schema/plugins/") && method == http.MethodGet:
+		// as the gateway's build derives them: no data plane is asked
+		name := strings.TrimPrefix(path, "schema/plugins/")
+		if schema, ok := pluginschemas.Schema(name); ok {
+			return http.StatusOK, schema, nil
+		}
+		return 0, nil, refuse(http.StatusNotFound, "plugin not found: %s", name)
 	case strings.HasPrefix(path, "plugins/"):
-		return 0, nil, refuse(http.StatusNotFound,
-			"plugin schemas are the console's on the FuseOne Gateway")
+		return 0, nil, refuse(http.StatusNotFound, "resource not found: %s", path)
 	}
 	t, err := parseTarget(path)
 	if err != nil {

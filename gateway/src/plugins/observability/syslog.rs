@@ -23,6 +23,7 @@ use super::logger::Logger;
 use super::{civil, BatchedLogger};
 use crate::plugins::{invalid, parse, BuildError, PluginCtx, RequestInfo};
 use log::error;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -56,7 +57,17 @@ fn default_pool_size() -> i64 {
     5
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema: its own fields, the logger's and
+/// the batch's.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::merged([
+        crate::plugins::schema::of::<Conf>(),
+        super::logger::schema(),
+        super::batch::schema(),
+    ])
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     host: String,
     port: i64,
@@ -67,6 +78,7 @@ struct Conf {
     #[serde(default = "default_timeout")]
     timeout: i64,
     #[serde(default = "default_sock_type")]
+    #[schemars(extend("enum" = ["tcp", "udp"]))]
     sock_type: String,
     #[serde(default = "default_pool_size")]
     pool_size: i64,

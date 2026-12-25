@@ -22,7 +22,8 @@ use crate::plugins::{
     invalid, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo,
 };
 use log::{error, warn};
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex};
@@ -197,34 +198,41 @@ impl Sampler {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, JsonSchema)]
 struct FractionConf {
     #[serde(default)]
     fraction: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct RootConf {
+    #[schemars(extend("enum" = ["always_on", "always_off", "trace_id_ratio"], "default" = "always_off"))]
     name: Option<String>,
     #[serde(default)]
     options: FractionConf,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, JsonSchema)]
 struct OptionsConf {
     #[serde(default)]
     fraction: f64,
     root: Option<RootConf>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, JsonSchema)]
 struct SamplerConf {
+    #[schemars(extend("enum" = ["always_on", "always_off", "trace_id_ratio", "parent_base"], "default" = "always_off"))]
     name: Option<String>,
     #[serde(default)]
     options: OptionsConf,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default)]
     sampler: SamplerConf,

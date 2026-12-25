@@ -8,11 +8,17 @@ use crate::plugins::auth;
 use crate::plugins::{
     BuildError, Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(default)]
 struct Conf {
     header: String,

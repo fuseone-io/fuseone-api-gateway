@@ -9,25 +9,33 @@ use super::query;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 
 const NAME: &str = "graphql-allowlist";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Entry {
     #[allow(dead_code)]
     name: Option<String>,
     hash: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default)]
     enforce: bool,
     #[serde(default)]
     allowed_queries: Vec<Entry>,
+    // accepted, but the hash is always MD5: not offered
+    #[schemars(skip)]
     hash_algorithm: Option<String>,
 }
 

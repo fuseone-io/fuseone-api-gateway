@@ -47,6 +47,21 @@ fn int(plugin: &str, conf: &Value, key: &str, min: i64, default: i64) -> Result<
     }
 }
 
+/// The batch fields every batched logger reads.
+pub(crate) fn schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "name": {"type": "string"},
+            "max_retry_count": {"type": "integer", "minimum": 0, "default": 0},
+            "retry_delay": {"type": "integer", "minimum": 0, "default": 1},
+            "buffer_duration": {"type": "integer", "minimum": 1, "default": 60},
+            "inactive_timeout": {"type": "integer", "minimum": 1, "default": 5},
+            "batch_max_size": {"type": "integer", "minimum": 1, "default": 1000}
+        }
+    })
+}
+
 impl BatchConf {
     pub fn from_conf(plugin: &str, default_name: &str, conf: &Value) -> Result<Self, BuildError> {
         let secs = |key, min, default| {
