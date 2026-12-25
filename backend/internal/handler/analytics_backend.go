@@ -251,7 +251,7 @@ func (h *AnalyticsBackendHandler) SwitchTraceBackend(c *gin.Context) {
 		return
 	}
 
-	h.persistCurrentSettings(ctx, c)
+	h.persistCurrentSettings(ctx, c, &req, nil)
 	h.auditor.LogSuccess(c, "update", "trace_backend", nil, "")
 
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
@@ -275,7 +275,7 @@ func (h *AnalyticsBackendHandler) SwitchMetricsBackend(c *gin.Context) {
 		return
 	}
 
-	h.persistCurrentSettings(ctx, c)
+	h.persistCurrentSettings(ctx, c, nil, &req)
 	h.auditor.LogSuccess(c, "update", "metrics_backend", nil, "")
 
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
@@ -437,7 +437,10 @@ func (h *AnalyticsBackendHandler) persistSplitSettings(ctx context.Context, c *g
 	}
 }
 
-func (h *AnalyticsBackendHandler) persistCurrentSettings(ctx context.Context, c *gin.Context) {
+// persistCurrentSettings stores the backends in use: the one just switched
+// to (trace or metrics, the other nil) with the connection it was given,
+// the other as stored.
+func (h *AnalyticsBackendHandler) persistCurrentSettings(ctx context.Context, c *gin.Context, trace, metrics *BackendConfig) {
 	// Read current stored settings to preserve config for each backend
 	raw, _ := h.settings.Get(ctx, "analytics_backend")
 	var existing AnalyticsBackendSettings
@@ -445,6 +448,14 @@ func (h *AnalyticsBackendHandler) persistCurrentSettings(ctx context.Context, c 
 		json.Unmarshal(raw, &existing)
 	}
 
+	if trace != nil {
+		cfg := *trace
+		existing.TraceBackend = &cfg
+	}
+	if metrics != nil {
+		cfg := *metrics
+		existing.MetricsBackend = &cfg
+	}
 	if existing.TraceBackend == nil {
 		existing.TraceBackend = &BackendConfig{}
 	}

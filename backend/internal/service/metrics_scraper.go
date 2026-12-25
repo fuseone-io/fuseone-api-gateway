@@ -60,6 +60,23 @@ func NewRouteNameResolver(apisix *APISIXClient, logger *zap.Logger) *RouteNameRe
 	}
 }
 
+// Run refreshes the map at once and then every interval until ctx ends:
+// for the users of the resolver with no scraper refreshing it (the
+// Prometheus backend).
+func (r *RouteNameResolver) Run(ctx context.Context, every time.Duration) {
+	r.Refresh(ctx)
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			r.Refresh(ctx)
+		}
+	}
+}
+
 // Refresh fetches all routes from APISIX Admin API and rebuilds the name→id mapping.
 func (r *RouteNameResolver) Refresh(ctx context.Context) {
 	if r.apisix == nil {

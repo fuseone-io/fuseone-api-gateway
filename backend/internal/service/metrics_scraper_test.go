@@ -7,8 +7,12 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -685,4 +689,33 @@ func TestRouteNameResolver_TellsTheGatewayEngine(t *testing.T) {
 	if got := NewRouteNameResolver(gw, zap.NewNop()).GatewayEngine(ctx); got != EngineFuseoneGW {
 		t.Errorf("gateway: %s", got)
 	}
+}
+
+// Run keeps the map current on its own (the Prometheus backend has no
+// scraper refreshing it): at once, then every interval, until cancelled.
+func TestRouteNameResolver_RunRefreshesOnItsOwn(t *testing.T) {
+	var name atomic.Value
+	name.Store("Orders")
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintf(w, `{"total":1,"list":[{"key":"/apisix/routes/r1","value":{"id":"r1","name":%q}}]}`, name.Load())
+	}))
+	defer admin.Close()
+	r := NewRouteNameResolver(NewAPISIXClient(&config.APISIXConfig{AdminURL: admin.URL}, zap.NewNop()), zap.NewNop())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { r.Run(ctx, 10*time.Millisecond); close(done) }()
+	waitFor := func(want string) {
+		deadline := time.Now().Add(2 * time.Second)
+		for r.ReverseLookup("r1") != want {
+			if time.Now().After(deadline) {
+				t.Fatalf("r1: %q, want %q", r.ReverseLookup("r1"), want)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	waitFor("Orders")
+	name.Store("Orders v2")
+	waitFor("Orders v2")
+	cancel()
+	<-done
 }

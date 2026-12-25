@@ -127,6 +127,11 @@ func main() {
 	// Analytics proxy (pluggable backend: PostgreSQL / ClickHouse / Elasticsearch)
 	analyticsProxy := repository.NewAnalyticsProxy(pool, logger)
 	analyticsHandler := handler.NewAnalyticsBackendHandler(analyticsProxy, settingsRepo, auditLogger, logger)
+	// Route names and the gateway's engine for the Prometheus backend: set
+	// before the stored backend is opened (it keeps the resolver), refreshed
+	// by its own loop below whether or not the internal scraper runs
+	routeResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
+	analyticsHandler.SetRouteResolver(routeResolver)
 	analyticsHandler.InitFromSettings(context.Background())
 
 	upstreamHealthHandler := handler.NewUpstreamHealthHandler(registry, apiDefRepo)
@@ -780,10 +785,9 @@ func main() {
 	var bgCtx context.Context
 	bgCtx, bgCancel = context.WithCancel(context.Background())
 
+	go routeResolver.Run(bgCtx, time.Minute)
+
 	if cfg.Metrics.Enabled {
-		// Route name resolver (shared with scraper and Prometheus backend)
-		routeResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
-		analyticsHandler.SetRouteResolver(routeResolver)
 
 		// Only start the built-in scraper/rollup if metrics backend is NOT external (Prometheus/VM)
 		if !analyticsProxy.IsExternalMetrics() {
