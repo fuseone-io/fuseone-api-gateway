@@ -4,6 +4,7 @@
 package repository
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/elastic/go-elasticsearch/v8"
@@ -29,8 +30,8 @@ func NewElasticsearchClient(addresses []string, username, password, apiKey strin
 }
 
 // PingElasticsearch tests connectivity to Elasticsearch.
-func PingElasticsearch(client *elasticsearch.Client) error {
-	res, err := client.Ping()
+func PingElasticsearch(ctx context.Context, client *elasticsearch.Client) error {
+	res, err := client.Ping(client.Ping.WithContext(ctx))
 	if err != nil {
 		return fmt.Errorf("es ping: %w", err)
 	}
@@ -42,10 +43,10 @@ func PingElasticsearch(client *elasticsearch.Client) error {
 }
 
 // TestElasticsearchConnection creates a temporary client and pings.
-func TestElasticsearchConnection(addresses []string, username, password, apiKey string) error {
+func TestElasticsearchConnection(ctx context.Context, addresses []string, username, password, apiKey string) error {
 	client, err := NewElasticsearchClient(addresses, username, password, apiKey)
 	if err != nil {
 		return err
 	}
-	return PingElasticsearch(client)
+	return PingElasticsearch(ctx, client)
 }

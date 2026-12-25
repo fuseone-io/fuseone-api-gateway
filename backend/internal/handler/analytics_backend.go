@@ -295,11 +295,14 @@ func (h *AnalyticsBackendHandler) TestElasticsearch(c *gin.Context) {
 		return
 	}
 
-	cfg, err := h.withSaved(c.Request.Context(), &BackendConfig{Elasticsearch: &ESSettingsPayload{Addresses: req.Addresses,
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	defer cancel()
+
+	cfg, err := h.withSaved(ctx, &BackendConfig{Elasticsearch: &ESSettingsPayload{Addresses: req.Addresses,
 		Username: req.Username, Password: req.Password, APIKey: req.APIKey}}, req.Slot)
 	if err == nil {
 		es := cfg.Elasticsearch
-		err = repository.TestElasticsearchConnection(es.Addresses, es.Username, es.Password, es.APIKey)
+		err = repository.TestElasticsearchConnection(ctx, es.Addresses, es.Username, es.Password, es.APIKey)
 	}
 	testResult(c, cfg, err)
 }

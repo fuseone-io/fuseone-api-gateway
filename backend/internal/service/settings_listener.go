@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -63,21 +64,27 @@ func followOnce(ctx context.Context, dsn string, follow map[string]func(context.
 		}
 	}
 	all()
-	for {
-		wctx, cancel := context.WithTimeout(ctx, resync)
+	next := time.Now().Add(resync)
+	for ctx.Err() == nil {
+		// Notifications for other keys must not postpone the full refresh.
+		if !time.Now().Before(next) {
+			all()
+			next = time.Now().Add(resync)
+		}
+		wctx, cancel := context.WithDeadline(ctx, next)
 		n, err := conn.WaitForNotification(wctx)
 		cancel()
 		switch {
-		case err == nil:
-			if reconcile, ok := follow[n.Payload]; ok {
-				reconcile(ctx)
-			}
 		case ctx.Err() != nil:
 			return nil
-		case wctx.Err() != nil: // resync period without notification
-			all()
-		default:
-			return err
+		case errors.Is(err, context.DeadlineExceeded):
+			continue // the full refresh is due
+		case err != nil:
+			return err // reconnect, even if the wait context was cancelled
+		}
+		if reconcile, ok := follow[n.Payload]; ok {
+			reconcile(ctx)
 		}
 	}
+	return nil
 }
