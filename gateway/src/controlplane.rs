@@ -1474,6 +1474,78 @@ mod tests {
     }
 
     #[test]
+    fn managers_recover_on_the_same_revision_after_an_offline_start() {
+        use std::io::{BufRead, BufReader, Write};
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, None);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let uri = format!("http://{}", listener.local_addr().unwrap());
+        let fixture = std::thread::spawn(move || {
+            for (path, token, field) in [
+                ("local", "env-fixture", "from-ref"),
+                ("remote", "inline-fixture", "from-snapshot"),
+            ] {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let headers: Vec<_> = BufReader::new(&s)
+                    .lines()
+                    .map_while(Result::ok)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert!(headers[0].starts_with(&format!("GET /v1/kv/{path} ")));
+                assert!(headers
+                    .iter()
+                    .any(|h| h.eq_ignore_ascii_case(&format!("X-Vault-Token: {token}"))));
+                let body = serde_json::json!({"data":{"key":field}}).to_string();
+                write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        std::env::set_var("FOGW_TEST_CP_RESTORE_TOKEN", "env-fixture");
+        let mut snap = routes(19, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["secrets"] = serde_json::json!([
+            {"id": "vault/local", "uri":uri, "prefix":"kv", "token":"$env://FOGW_TEST_CP_RESTORE_TOKEN"},
+            {"id": "vault/remote", "uri":uri, "prefix":"kv", "token":"inline-fixture"}
+        ]);
+        config["consumers"] = serde_json::json!([
+            {"username":"env-user","plugins":{"key-auth":{"key":"$secret://vault/local/local/key"}}},
+            {"username":"cp-user","plugins":{"key-auth":{"key":"$secret://vault/remote/remote/key"}}}
+        ]);
+        snap.config = serde_json::to_vec(&config).unwrap();
+        let path = pki.path("cache.json");
+        cp.rt
+            .block_on(write_cache(&path, 19, "prod", &config.to_string()))
+            .unwrap();
+
+        // No snapshot arrives on the first stream. Only the reference works offline.
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(1))).unwrap();
+        assert!(store.load().consumers.by_api_key.contains_key("from-ref"));
+        assert!(!store
+            .load()
+            .consumers
+            .by_api_key
+            .contains_key("from-snapshot"));
+        let first = cp.next_call();
+        let call = if first.req.known_revision == 0 {
+            cp.next_call()
+        } else {
+            first
+        };
+        assert_eq!(call.req.known_revision, 19);
+        cp.push(&call, snap);
+        assert_eq!(cp.next_report().serving, 19);
+        let live = store.load();
+        assert!(live.consumers.by_api_key.contains_key("from-ref"));
+        assert!(live.consumers.by_api_key.contains_key("from-snapshot"));
+        fixture.join().unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        for value in ["inline-fixture", "env-fixture", "from-ref", "from-snapshot"] {
+            assert!(!text.contains(value));
+        }
+        assert!(text.contains("$env://FOGW_TEST_CP_RESTORE_TOKEN"));
+    }
+
+    #[test]
     fn without_a_cache_an_unreachable_control_plane_fails_the_start() {
         let pki = Pki::new(None);
         let started = Instant::now();
