@@ -1728,7 +1728,20 @@
       "endpoint_url": "URL do endpoint",
       "serviceAccount": "Service account (JSON)",
       "gcpSource": "Credenciais",
-      "authFile": "Caminho do arquivo de chave"
+      "authFile": "Caminho do arquivo de chave",
+      "auth": "Autenticação",
+      "role": "Role do auth Kubernetes",
+      "auth_mount": "Caminho do auth mount",
+      "role_arn": "Role a assumir (ARN)",
+      "project_id": "ID do projeto",
+      "service_account": "Service account"
+    },
+    "authStatic": "Credenciais",
+    "authWorkload": "Workload identity",
+    "workloadHint": {
+      "vault": "Cada data plane faz login pelo método de auth Kubernetes do Vault, com o token da service account do pod. Nenhum token fica armazenado aqui.",
+      "aws": "Cada data plane usa a identidade com que roda: IRSA no EKS, a task role do ECS ou a instance role do EC2. Com um ARN de role, ele assume essa role. Nenhuma chave fica armazenada aqui.",
+      "gcp": "Cada data plane obtém um token do metadata server (workload identity do GKE ou a service account da VM). Sem projeto, usa o do próprio data plane. Nenhuma chave fica armazenada aqui."
     }
   },
   "audit": {

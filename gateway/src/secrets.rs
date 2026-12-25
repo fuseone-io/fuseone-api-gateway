@@ -6,6 +6,8 @@
 //! `$secret://<manager>/<id>/<key>`, the manager's settings being the
 //! `secrets` resource `<manager>/<id>`: HashiCorp Vault (KV), AWS Secrets
 //! Manager and GCP Secret Manager.
+//! A manager may also authenticate with the identity of the workload the
+//! data plane runs as instead of credentials (see `workload`).
 //!
 //! References are resolved in plugin settings (routes, services, consumers,
 //! plugin configs, global rules, consumer groups) and certificates, when a
@@ -25,6 +27,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+mod workload;
 
 const SECRET_PREFIX: &str = "$secret://";
 const ENV_PREFIX: &str = "$ENV://";
@@ -152,12 +156,17 @@ struct Fetcher {
     http: reqwest::Client,
     insecure: reqwest::Client,
     gcp_tokens: Arc<Mutex<HashMap<String, GcpToken>>>,
+    workload: Arc<workload::Workload>,
 }
 
 type Fetched = Result<Option<Value>, String>;
 
 impl Fetcher {
     fn new() -> Self {
+        Self::with_env(workload::Env::from_process())
+    }
+
+    fn with_env(env: workload::Env) -> Self {
         let build = |insecure: bool| {
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -169,6 +178,7 @@ impl Fetcher {
             http: build(false),
             insecure: build(true),
             gcp_tokens: Arc::default(),
+            workload: Arc::new(workload::Workload::new(env)),
         }
     }
 
@@ -209,24 +219,33 @@ impl Fetcher {
             .unwrap_or_default();
         let url = format!("{uri}{}", normpath(&format!("/v1/{prefix}/{main}")));
         let timeout = conf.get("timeout").and_then(Value::as_f64).unwrap_or(5.0);
+        let workload = workload::enabled(conf);
+        let token = if workload {
+            self.workload.vault(&self.http, conf).await?
+        } else {
+            env_or(conf.get("token")).unwrap_or_default()
+        };
         let mut req = self
             .http
             .get(url)
             .timeout(Duration::from_secs_f64(timeout.max(0.001)))
-            .header(
-                "X-Vault-Token",
-                env_or(conf.get("token")).unwrap_or_default(),
-            );
+            .header("X-Vault-Token", token);
         if let Some(ns) = conf.get("namespace").and_then(Value::as_str) {
             req = req.header("X-Vault-Namespace", ns);
         }
-        let body = req
+        let resp = req
             .send()
             .await
-            .map_err(|e| format!("failed to retrtive data from vault kv engine: {e}"))?
-            .text()
-            .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("failed to retrtive data from vault kv engine: {e}"))?;
+        if workload && resp.status() == reqwest::StatusCode::FORBIDDEN {
+            // revoked or expired early: log in again next time
+            self.workload.forget_vault(conf);
+            return Err(format!(
+                "vault refused the token of role {}",
+                conf.get("role").and_then(Value::as_str).unwrap_or_default()
+            ));
+        }
+        let body = resp.text().await.map_err(|e| e.to_string())?;
         let ret: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         let data = ret
             .get("data")
@@ -303,9 +322,20 @@ impl Fetcher {
             Some(p) => format!("{}:{p}", url.host_str().unwrap_or_default()),
             None => url.host_str().unwrap_or_default().to_string(),
         };
-        let access = env_or(conf.get("access_key_id")).unwrap_or_default();
-        let secret = env_or(conf.get("secret_access_key")).unwrap_or_default();
-        let token = env_or(conf.get("session_token"));
+        let (access, secret, token) = if workload::enabled(conf) {
+            let c = self
+                .workload
+                .aws(&self.http, conf, region)
+                .await
+                .map_err(|e| (e, false))?;
+            (c.access, c.secret, c.token)
+        } else {
+            (
+                env_or(conf.get("access_key_id")).unwrap_or_default(),
+                env_or(conf.get("secret_access_key")).unwrap_or_default(),
+                env_or(conf.get("session_token")),
+            )
+        };
         let body = json!({"SecretId": id, "VersionStage": "AWSCURRENT"}).to_string();
         let date = amz_date(now_secs());
         let mut headers = vec![
@@ -364,68 +394,29 @@ impl Fetcher {
             return Err(format!("can't find main key, key: {key}"));
         }
         let fail = |e: String| format!("failed to retrtive data from gcp secret manager: {e}");
-        let auth = match (conf.get("auth_config"), conf.get("auth_file")) {
-            (Some(Value::Object(a)), _) => a.clone(),
-            (_, Some(Value::String(f))) => {
-                let text = tokio::fs::read_to_string(f).await.map_err(|e| {
-                    fail(format!("failed to read configuration, file: {f}, err: {e}"))
-                })?;
-                serde_json::from_str(&text)
-                    .map_err(|e| fail(format!("config parse failure, file: {f}, err: {e}")))?
-            }
-            _ => return Err(fail("no auth_config or auth_file".into())),
-        };
-        let text = |k: &str| auth.get(k).and_then(Value::as_str).unwrap_or_default();
-        let (email, project) = (text("client_email"), text("project_id"));
-        let token_uri = auth
-            .get("token_uri")
-            .and_then(Value::as_str)
-            .unwrap_or("https://oauth2.googleapis.com/token");
-        let entries_uri = auth
-            .get("entries_uri")
-            .and_then(Value::as_str)
-            .unwrap_or("https://secretmanager.googleapis.com/v1");
-        let scope = match auth.get("scope") {
-            Some(Value::String(s)) => s.clone(),
-            Some(Value::Array(l)) => l
-                .iter()
-                .filter_map(Value::as_str)
-                .collect::<Vec<_>>()
-                .join(" "),
-            _ => "https://www.googleapis.com/auth/cloud-platform".into(),
-        };
         let verify = conf
             .get("ssl_verify")
             .and_then(Value::as_bool)
             .unwrap_or(true);
         let http = if verify { &self.http } else { &self.insecure };
-
-        let cache_key = format!("{email}#{project}");
-        let cached = self
-            .gcp_tokens
-            .lock()
-            .unwrap()
-            .get(&cache_key)
-            .filter(|t| now_secs() <= t.expires - 60)
-            .cloned();
-        let token = match cached {
-            Some(t) => t,
-            None => {
-                let now = now_secs();
-                let t = google_token(http, email, text("private_key"), token_uri, &scope)
-                    .await
-                    .map_err(fail)?;
-                let token = GcpToken {
-                    token: t.token,
-                    kind: t.kind,
-                    expires: now + t.expires_in,
-                };
-                self.gcp_tokens
-                    .lock()
-                    .unwrap()
-                    .insert(cache_key, token.clone());
-                token
-            }
+        let (token, project, entries_uri) = if workload::enabled(conf) {
+            let (b, project) = self.workload.gcp(&self.http, conf).await.map_err(fail)?;
+            let entries_uri = conf
+                .get("entries_uri")
+                .and_then(Value::as_str)
+                .unwrap_or("https://secretmanager.googleapis.com/v1")
+                .to_string();
+            (
+                GcpToken {
+                    token: b.token,
+                    kind: b.kind,
+                    expires: 0,
+                },
+                project,
+                entries_uri,
+            )
+        } else {
+            self.gcp_key_token(http, conf).await.map_err(fail)?
         };
         let url = format!("{entries_uri}/projects/{project}/secrets/{main}/versions/latest:access");
         let resp = http
@@ -457,6 +448,71 @@ impl Fetcher {
             .map_err(|e| format!("failed to decode result, err: {e}"))?;
         Ok(data.get(sub).filter(|v| !v.is_null()).cloned())
     }
+
+    /// An access token of a service account's key (`auth_config`, or the
+    /// JSON file `auth_file`), its project and the API's address.
+    async fn gcp_key_token(
+        &self,
+        http: &reqwest::Client,
+        conf: &Map<String, Value>,
+    ) -> Result<(GcpToken, String, String), String> {
+        let auth: Map<String, Value> = match (conf.get("auth_config"), conf.get("auth_file")) {
+            (Some(Value::Object(a)), _) => a.clone(),
+            (_, Some(Value::String(f))) => {
+                let text = tokio::fs::read_to_string(f)
+                    .await
+                    .map_err(|e| format!("failed to read configuration, file: {f}, err: {e}"))?;
+                serde_json::from_str(&text)
+                    .map_err(|e| format!("config parse failure, file: {f}, err: {e}"))?
+            }
+            _ => return Err("no auth_config or auth_file".into()),
+        };
+        let text = |k: &str| auth.get(k).and_then(Value::as_str).unwrap_or_default();
+        let (email, project) = (text("client_email"), text("project_id"));
+        let token_uri = auth
+            .get("token_uri")
+            .and_then(Value::as_str)
+            .unwrap_or("https://oauth2.googleapis.com/token");
+        let entries_uri = auth
+            .get("entries_uri")
+            .and_then(Value::as_str)
+            .unwrap_or("https://secretmanager.googleapis.com/v1");
+        let scope = match auth.get("scope") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(l)) => l
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => "https://www.googleapis.com/auth/cloud-platform".into(),
+        };
+        let cache_key = format!("{email}#{project}");
+        let cached = self
+            .gcp_tokens
+            .lock()
+            .unwrap()
+            .get(&cache_key)
+            .filter(|t| now_secs() <= t.expires - 60)
+            .cloned();
+        let token = match cached {
+            Some(t) => t,
+            None => {
+                let now = now_secs();
+                let t = google_token(http, email, text("private_key"), token_uri, &scope).await?;
+                let token = GcpToken {
+                    token: t.token,
+                    kind: t.kind,
+                    expires: now + t.expires_in,
+                };
+                self.gcp_tokens
+                    .lock()
+                    .unwrap()
+                    .insert(cache_key, token.clone());
+                token
+            }
+        };
+        Ok((token, project.to_string(), entries_uri.to_string()))
+    }
 }
 
 struct Entry {
@@ -478,6 +534,21 @@ impl Default for Resolver {
             fetcher: Fetcher::new(),
             cache: Mutex::default(),
         }
+    }
+}
+
+#[cfg(test)]
+impl Resolver {
+    fn with_fetcher(fetcher: Fetcher) -> Self {
+        Resolver {
+            fetcher,
+            cache: Mutex::default(),
+        }
+    }
+
+    /// Forgets the values, as their time to live had passed.
+    fn clear_cache(&self) {
+        self.cache.lock().unwrap().clear();
     }
 }
 
@@ -801,7 +872,7 @@ mod tests {
 
     /// An HTTP server answering each request with `answer(request line,
     /// headers and body)`: (status, body).
-    async fn server(
+    pub(super) async fn server(
         answer: impl Fn(&str) -> (u16, String) + Send + Sync + 'static,
     ) -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -847,7 +918,7 @@ mod tests {
         (addr, rx)
     }
 
-    fn snapshot(v: Value) -> Snapshot {
+    pub(super) fn snapshot(v: Value) -> Snapshot {
         Snapshot::from_json(&v.to_string()).unwrap()
     }
 

@@ -267,3 +267,78 @@ describe("manager types", () => {
     expect(Object.keys(MANAGER_TYPE_LABELS).sort()).toEqual(Object.keys(MANAGER_FIELDS).sort())
   })
 })
+
+describe("workload identity", () => {
+  it("builds managers that carry no credentials", () => {
+    const vault = managerRequest({
+      ...emptyManagerForm(),
+      auth: "workload",
+      name: "k8s",
+      fields: { uri: "https://vault.example.com", prefix: "kv", role: "gw", auth_mount: "", token: "left over" },
+    })
+    expect(vault).toEqual({
+      ok: true,
+      type: "vault",
+      name: "k8s",
+      body: {
+        desc: "",
+        config: { auth_method: "workload_identity", uri: "https://vault.example.com", prefix: "kv", role: "gw" },
+      },
+    })
+    const aws = managerRequest({
+      ...emptyManagerForm(),
+      type: "aws",
+      auth: "workload",
+      name: "irsa",
+      fields: { region: "us-east-1", role_arn: "arn:aws:iam::1:role/r" },
+    })
+    expect(aws).toMatchObject({
+      ok: true,
+      body: { config: { auth_method: "workload_identity", region: "us-east-1", role_arn: "arn:aws:iam::1:role/r" } },
+    })
+    const gcp = managerRequest({ ...emptyManagerForm(), type: "gcp", auth: "workload", name: "gke", serviceAccount: "{}" })
+    expect(gcp).toEqual({
+      ok: true,
+      type: "gcp",
+      name: "gke",
+      body: { desc: "", config: { auth_method: "workload_identity" } },
+    })
+  })
+
+  it("needs a Vault role", () => {
+    const r = managerRequest({
+      ...emptyManagerForm(),
+      auth: "workload",
+      name: "k8s",
+      fields: { uri: "https://v", prefix: "kv" },
+    })
+    expect(r).toEqual({ ok: false, field: "role" })
+  })
+
+  it("reads the method back, and switching drops what the other method used", () => {
+    const wi: GatewaySecretManager = {
+      id: "aws/irsa",
+      type: "aws",
+      name: "irsa",
+      config: { auth_method: "workload_identity", region: "us-east-1", role_arn: "arn:r", timeout: 3 },
+      secrets_set: [],
+    }
+    const form = formFromManager(wi)
+    expect(form.auth).toBe("workload")
+    expect(form.fields.role_arn).toBe("arn:r")
+    // to credentials: they are needed, and the method goes
+    expect(managerRequest({ ...form, auth: "static" })).toEqual({ ok: false, field: "access_key_id" })
+    const r = managerRequest({ ...form, auth: "static", fields: { ...form.fields, access_key_id: "AK", secret_access_key: "S" } })
+    expect(r.ok && r.body.config).toEqual({ region: "us-east-1", access_key_id: "AK", secret_access_key: "S", timeout: 3 })
+
+    const gcp: GatewaySecretManager = {
+      id: "gcp/main",
+      type: "gcp",
+      name: "main",
+      config: { auth_config: { client_email: "sa@p", project_id: "p" }, ssl_verify: false },
+      secrets_set: ["auth_config.private_key"],
+    }
+    const moved = managerRequest({ ...formFromManager(gcp), auth: "workload" })
+    expect(moved.ok && moved.body.config).toEqual({ auth_method: "workload_identity", ssl_verify: false })
+  })
+})
