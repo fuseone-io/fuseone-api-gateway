@@ -40,6 +40,10 @@ pub struct Metrics {
     pub script_seconds: HistogramVec,
     pub client_certs: IntCounterVec,
     pub revocation_fetches: IntCounterVec,
+    pub geoip: IntCounterVec,
+    pub geoip_reloads: IntCounterVec,
+    pub client_ip_allowlist: IntCounterVec,
+    pub hmac_signatures: IntCounterVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -192,11 +196,18 @@ pub fn metrics() -> &'static Metrics {
             &["route", "outcome"]
         )
         .unwrap(),
+        hmac_signatures: register_int_counter_vec!(
+            "fuseone_gw_hmac_signature_total",
+            "hmac-signature checks, by route and outcome: ok, missing, \
+             malformed, invalid, stale or too_large",
+            &["route", "outcome"]
+        )
+        .unwrap(),
         client_certs: register_int_counter_vec!(
             "fuseone_gw_client_cert_total",
             "client-cert checks, by route and outcome: ok, missing, invalid, \
              untrusted_source, untrusted, expired, blocked, mismatch, revoked, \
-             revocation_unavailable or unbound",
+             revocation_unavailable, unbound or too_large",
             &["route", "outcome"]
         )
         .unwrap(),
@@ -212,6 +223,27 @@ pub fn metrics() -> &'static Metrics {
             "script plugin calls, by route, phase and outcome: ok, responded, \
              error, timeout or memory",
             &["route", "phase", "outcome"]
+        )
+        .unwrap(),
+        client_ip_allowlist: register_int_counter_vec!(
+            "fuseone_gw_client_ip_allowlist_total",
+            "client-ip-allowlist checks, by route and outcome: ok, unknown_allowed, \
+             preflight, forbidden, unknown_client, mismatch, no_client_id, \
+             unsupported_grant, invalid_request or too_large",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        geoip: register_int_counter_vec!(
+            "fuseone_gw_geoip_restriction_total",
+            "geoip-restriction checks, by route and outcome: ok, unknown_allowed, \
+             unknown or denied",
+            &["route", "outcome"]
+        )
+        .unwrap(),
+        geoip_reloads: register_int_counter_vec!(
+            "fuseone_gw_geoip_reload_total",
+            "GeoIP database reloads after its file changed, by outcome: ok or failed",
+            &["outcome"]
         )
         .unwrap(),
         script_seconds: register_histogram_vec!(

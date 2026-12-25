@@ -9,6 +9,7 @@ pub mod basic_auth;
 pub mod client_cert;
 pub mod forward_auth;
 pub mod hmac_auth;
+pub mod hmac_signature;
 pub mod jwt_auth;
 pub mod key_auth;
 pub mod ldap_auth;

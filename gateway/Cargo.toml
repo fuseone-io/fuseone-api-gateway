@@ -28,6 +28,7 @@ serde_json = { version = "1", features = ["unbounded_depth", "raw_value"] }
 arc-swap = "1"
 # client-cert revocation cache (already in the tree through pingora).
 lru = "0.18"
+maxminddb = "0.34"
 rand = "0.8"
 flate2 = "1"
 regex = "1"

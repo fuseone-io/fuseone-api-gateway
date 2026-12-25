@@ -712,10 +712,23 @@ impl OidcJwt {
                 return Outcome::Reply(Reply::message(503, "Unable to verify the JWT token"))
             }
         };
-        let consumer: Option<Arc<Consumer>> = self
-            .client_id(&claims)
+        let ids = self.client_id(&claims);
+        let matched = ids
             .iter()
-            .find_map(|id| consumers.by_oidc_client.get(*id).cloned());
+            .find_map(|id| Some((*id, consumers.by_oidc_client.get(*id)?.clone())));
+        // The client of the token (client-ip-allowlist's `oauth` source):
+        // the id that named the consumer, else the claim's only value.
+        let client = match &matched {
+            Some((id, _)) => Some(*id),
+            None => (ids.len() == 1).then(|| ids[0]),
+        };
+        if let Some(id) = client {
+            ctx.vars.push((
+                crate::plugins::security::client_ip_allowlist::OAUTH_CLIENT_ID_VAR.into(),
+                id.to_string(),
+            ));
+        }
+        let consumer: Option<Arc<Consumer>> = matched.map(|(_, c)| c);
         match consumer {
             Some(c) => ctx.consumer = Some(c),
             None if self.consumer_required => return fail(ctx, "Invalid consumer"),
@@ -1046,7 +1059,9 @@ mod tests {
             let p = kc(&conf).unwrap();
             let mut ctx = PluginCtx::default();
             let out = run(&p, &bearer(&token(&c, None)), &mut ctx);
-            (out, ctx.consumer.map(|c| c.username.clone()))
+            let client = crate::vars::get("ctx_oauth_client_id", &Req::get("/").info(), &ctx)
+                .map(|v| v.into_owned());
+            (out, ctx.consumer.map(|c| c.username.clone()), client)
         };
         // no azp: a single aud, then client_id
         let mut c = claims(&iss);
@@ -1055,6 +1070,20 @@ mod tests {
         assert_eq!(
             run_with(json!({}), c.clone()).1.as_deref(),
             Some("fuse-app")
+        );
+        assert_eq!(run_with(json!({}), c.clone()).2.as_deref(), Some("fuse"));
+        // several audiences: the one of the consumer is the client
+        c["aud"] = json!(["account", "fuse"]);
+        assert_eq!(run_with(json!({}), c.clone()).2.as_deref(), Some("fuse"));
+        assert_eq!(
+            run_with(json!({"consumer_required": false}), {
+                let mut o = c.clone();
+                o["aud"] = json!(["account", "other"]);
+                o
+            })
+            .2,
+            None,
+            "no consumer and two audiences: no client"
         );
         c["aud"] = json!(["account"]);
         c["client_id"] = json!("fuse");
@@ -1068,9 +1097,14 @@ mod tests {
         // without consumers
         let mut other = claims(&iss);
         other["azp"] = json!("web");
-        let (out, consumer) = run_with(json!({"consumer_required": false}), other);
+        let (out, consumer, client) = run_with(json!({"consumer_required": false}), other);
         assert!(matches!(out, Outcome::Continue));
         assert_eq!(consumer, None);
+        assert_eq!(
+            client.as_deref(),
+            Some("web"),
+            "the client without a consumer"
+        );
     }
 
     #[test]

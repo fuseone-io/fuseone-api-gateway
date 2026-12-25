@@ -150,6 +150,9 @@ pub struct RequestBody {
 /// State that plugins hand to later phases of the same request.
 #[derive(Default)]
 pub struct PluginCtx {
+    /// Where the client is (the address it was looked up for, and what the
+    /// GeoIP database said), once a plugin or variable asked.
+    pub geo: std::sync::OnceLock<(String, Option<Arc<crate::geoip::Geo>>)>,
     /// Answers in place of the upstream, when a plugin takes the request over.
     pub origin: Option<Arc<dyn Origin>>,
     /// What the AI plugins learned of the request (instance, tokens).
@@ -326,6 +329,21 @@ impl PluginCtx {
     /// The client address: real-ip's when set, else the connection's.
     pub fn client_ip<'a>(&'a self, req: &'a RequestInfo) -> &'a str {
         self.client_ip.as_deref().unwrap_or(req.client_ip)
+    }
+
+    /// Where the client is, from the GeoIP database: looked up once per
+    /// request (again if real-ip changed the address since).
+    pub fn geo(&self, req: &RequestInfo) -> Option<Arc<crate::geoip::Geo>> {
+        let ip = self.client_ip(req);
+        match self.geo.get() {
+            Some((seen, geo)) if seen == ip => geo.clone(),
+            Some(_) => crate::geoip::lookup(ip).map(Arc::new),
+            None => {
+                let geo = crate::geoip::lookup(ip).map(Arc::new);
+                let _ = self.geo.set((ip.to_string(), geo.clone()));
+                geo
+            }
+        }
     }
 }
 
@@ -714,6 +732,12 @@ pub fn build(
         )?))),
         "real-ip" => Ok(Some(Box::new(real_ip::RealIp::from_conf(conf)?))),
         "request-id" => Ok(Some(Box::new(request_id::RequestId::from_conf(conf)?))),
+        "geoip-restriction" => Ok(Some(Box::new(
+            security::geoip_restriction::GeoipRestriction::from_conf(conf)?,
+        ))),
+        "client-ip-allowlist" => Ok(Some(Box::new(
+            security::client_ip_allowlist::ClientIpAllowlist::from_conf(conf)?,
+        ))),
         "ip-restriction" => Ok(Some(Box::new(restrictions::IpRestriction::from_conf(
             conf,
         )?))),
@@ -728,6 +752,9 @@ pub fn build(
         "traffic-split" => Ok(Some(Box::new(traffic_split::TrafficSplit::from_conf(
             conf, upstreams,
         )?))),
+        "client-cert" => Ok(Some(Box::new(
+            auth::client_cert::ClientCert::from_conf(conf).map_err(BuildError::Invalid)?,
+        ))),
         "client-control" => Ok(Some(Box::new(client_control::ClientControl::from_conf(
             conf,
         )?))),
@@ -748,8 +775,8 @@ pub fn build(
         "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
         "ldap-auth" => Ok(Some(Box::new(ldap_auth::LdapAuth::from_conf(conf)?))),
         "oidc-jwt" => Ok(Some(Box::new(oidc_jwt::OidcJwt::from_conf(conf)?))),
-        "client-cert" => Ok(Some(Box::new(
-            auth::client_cert::ClientCert::from_conf(conf).map_err(BuildError::Invalid)?,
+        "hmac-signature" => Ok(Some(Box::new(
+            auth::hmac_signature::HmacSignature::from_conf(conf).map_err(BuildError::Invalid)?,
         ))),
         "authz-keycloak" => Ok(Some(Box::new(authz_keycloak::AuthzKeycloak::from_conf(
             conf,
