@@ -4,10 +4,9 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -68,33 +67,38 @@ func (h *UpstreamHealthHandler) GetHealthForAPI(c *gin.Context) {
 		return
 	}
 
-	// Collect APISIX IDs to match against health checker names
-	matchIDs := make(map[string]bool)
+	// The API's resources, by type and id: its service, its routes, and the
+	// upstreams they name (checkers are /apisix/{type}/{id})
+	var services, routes []string
 	if apiDef.APISIXServiceID != nil && *apiDef.APISIXServiceID != "" {
-		matchIDs[*apiDef.APISIXServiceID] = true
+		services = append(services, *apiDef.APISIXServiceID)
 	}
 	if apiDef.APISIXRouteIDs != nil {
-		var routeIDs []string
-		if err := json.Unmarshal(apiDef.APISIXRouteIDs, &routeIDs); err == nil {
-			for _, rid := range routeIDs {
-				matchIDs[rid] = true
-			}
-		}
+		_ = json.Unmarshal(apiDef.APISIXRouteIDs, &routes)
 	}
-
-	// If API has no APISIX resources, return empty
-	if len(matchIDs) == 0 {
+	if len(services) == 0 && len(routes) == 0 {
 		c.JSON(http.StatusOK, model.NewDataResponse([]interface{}{}))
 		return
 	}
 
-	client, err := h.registry.GetClient(c.Request.Context(), middleware.GetEnvironmentID(c))
+	ctx := c.Request.Context()
+	client, err := h.registry.GetClient(ctx, middleware.GetEnvironmentID(c))
 	if err != nil {
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
-	body, err := client.GetUpstreamHealth(c.Request.Context())
+	names := make(map[string]bool)
+	for kind, ids := range map[string][]string{"services": services, "routes": routes} {
+		for _, id := range ids {
+			names["/apisix/"+kind+"/"+id] = true
+			if up := upstreamIDOf(ctx, client, kind, id); up != "" {
+				names["/apisix/upstreams/"+up] = true
+			}
+		}
+	}
+
+	body, err := client.GetUpstreamHealth(ctx)
 	if err != nil {
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("CONTROL_API_ERROR", err.Error()))
 		return
@@ -116,7 +120,7 @@ func (h *UpstreamHealthHandler) GetHealthForAPI(c *gin.Context) {
 		if err := json.Unmarshal(raw, &checker); err != nil {
 			continue
 		}
-		if matchesAPIResource(checker.Name, matchIDs) {
+		if names[checker.Name] {
 			filtered = append(filtered, raw)
 		}
 	}
@@ -127,22 +131,24 @@ func (h *UpstreamHealthHandler) GetHealthForAPI(c *gin.Context) {
 	c.JSON(http.StatusOK, model.NewDataResponse(filtered))
 }
 
-// matchesAPIResource checks if a health checker name like "/apisix/routes/123"
-// or "/apisix/services/456" matches any of the given APISIX resource IDs.
-func matchesAPIResource(checkerName string, ids map[string]bool) bool {
-	// Health checker names follow pattern: /apisix/{resource_type}/{id}
-	parts := strings.Split(checkerName, "/")
-	if len(parts) >= 4 {
-		resourceID := parts[len(parts)-1]
-		if ids[resourceID] {
-			return true
-		}
+// upstreamIDOf is the upstream_id a service or route names, "" when it
+// names none or cannot be read (its checker then is its own).
+func upstreamIDOf(ctx context.Context, client *service.APISIXClient, kind, id string) string {
+	raw, err := client.Get(ctx, kind, id)
+	if err != nil {
+		return ""
 	}
-	// Also check if any ID appears as substring (for nested patterns)
-	for id := range ids {
-		if strings.Contains(checkerName, fmt.Sprintf("/%s", id)) {
-			return true
-		}
+	var r struct {
+		UpstreamID string `json:"upstream_id"`
+		Value      struct {
+			UpstreamID string `json:"upstream_id"`
+		} `json:"value"`
 	}
-	return false
+	if json.Unmarshal(raw, &r) != nil {
+		return ""
+	}
+	if r.Value.UpstreamID != "" {
+		return r.Value.UpstreamID
+	}
+	return r.UpstreamID
 }
