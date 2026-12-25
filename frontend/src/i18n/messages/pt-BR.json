@@ -1107,7 +1107,8 @@
       "notifications": "Notificações",
       "tracing": "Monitoramento de Requisições",
       "backup": "Backup e Restauração",
-      "aiProviders": "Provedores de IA"
+      "aiProviders": "Provedores de IA",
+      "geoip": "Base GeoIP"
     },
     "general": {
       "title": "Geral",
@@ -1492,6 +1493,34 @@
       "configured": "configurado",
       "configuredProviders": "Provedores Configurados",
       "usageUnlimited": "{today} chamadas hoje (ilimitado)"
+    },
+    "geoip": {
+      "title": "Base GeoIP",
+      "description": "O control plane baixa uma base do MaxMind e a envia a cada data plane, para o geoip-restriction e as variáveis geoip_*. Data planes iniciados com --geoip-database usam o próprio arquivo.",
+      "inUse": "Base enviada aos data planes",
+      "fetched": "baixada {when} · {size} MiB",
+      "noDatabase": "Nenhuma ainda: configure a conta MaxMind abaixo e atualize.",
+      "lastCheck": "Última verificação: {when}",
+      "never": "nunca",
+      "updateNow": "Atualizar agora",
+      "updated": "Uma base mais nova foi baixada; os data planes a recebem em até um minuto",
+      "upToDate": "A base está atualizada",
+      "refreshFailed": "O download falhou",
+      "noSealing": "GATEWAY_CONFIG_KEY não está definida: a license key não pode ser guardada. Defina a mesma chave no gateway-api e no control plane.",
+      "enabled": "Baixar a base do MaxMind",
+      "edition": "Edição",
+      "editionHint": "GeoLite2 é gratuita com uma conta MaxMind; GeoIP2 exige assinatura. As edições City incluem regiões, cidades e coordenadas.",
+      "refreshHours": "Verificar a cada (horas)",
+      "invalidHours": "De 1 a 720 horas",
+      "accountId": "ID da conta MaxMind",
+      "invalidAccount": "O ID da conta é um número",
+      "licenseKey": "License key",
+      "keySet": "guardada",
+      "keepKey": "Deixe vazio para manter a chave atual",
+      "howItWorks": "A license key é guardada selada e nunca mais exibida. O control plane confere o checksum do MaxMind, guarda a base no seu banco e a envia só aos data planes que não a têm; cada data plane confere de novo, guarda em disco ao lado do cache de configuração e segue com a anterior se a nova falhar.",
+      "save": "Salvar",
+      "saved": "Configurações de GeoIP salvas",
+      "saveFailed": "Não foi possível salvar as configurações de GeoIP"
     }
   },
   "profile": {
@@ -2732,7 +2761,13 @@
       "unknown": "Não informado",
       "stale": "Sem confirmação atual"
     },
-    "confirmed": "confirmada {when}"
+    "confirmed": "confirmada {when}",
+    "geoip": {
+      "title": "GeoIP",
+      "current": "atual · gerada em {built}",
+      "outdated": "base diferente · gerada em {built}",
+      "own": "sem comparação · gerada em {built}"
+    }
   },
   "protos": {
     "title": "gRPC Protos",

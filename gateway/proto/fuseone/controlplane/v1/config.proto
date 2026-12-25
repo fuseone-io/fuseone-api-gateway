@@ -24,6 +24,12 @@ service ConfigDiscovery {
   // not only the revision sent. A control plane without it answers
   // UNIMPLEMENTED, which the data plane ignores.
   rpc Report(ApplyReport) returns (ApplyAck);
+  // The GeoIP database the control plane keeps for its data planes (it
+  // downloads it from MaxMind), unless the data plane already has it
+  // (known_sha256), then each new one, until the stream ends. A database
+  // comes in chunks; the stream stays quiet while there is none. A control
+  // plane without it answers UNIMPLEMENTED.
+  rpc WatchGeoip(GeoipRequest) returns (stream GeoipChunk);
 }
 
 message WatchRequest {
@@ -60,6 +66,35 @@ message ApplyReport {
   // r1: script: ..." (the first 50): those resources answer 503 or are left
   // out, the rest is served. Empty when all of it was built.
   repeated string errors = 4;
+  // The GeoIP database it uses, none if absent: the console tells data
+  // planes with an outdated database by it.
+  GeoipDatabase geoip = 5;
 }
 
 message ApplyAck {}
+
+message GeoipRequest {
+  // The SHA-256 (hex) of the database the data plane has, empty if none.
+  string known_sha256 = 1;
+}
+
+// A piece of a GeoIP database (MaxMind DB format). The first of each
+// database says what it is; the data of the pieces, in order, is the file.
+message GeoipChunk {
+  // The whole file's SHA-256 (hex), edition (GeoLite2-City) and size in
+  // bytes: in the first chunk only.
+  string sha256 = 1;
+  string edition = 2;
+  uint64 size = 3;
+  bytes data = 4;
+  // The database's last chunk.
+  bool last = 5;
+}
+
+message GeoipDatabase {
+  // From the database's metadata (GeoLite2-City, its build time in seconds
+  // since the epoch), and the file's SHA-256 (hex).
+  string database_type = 1;
+  uint64 build_epoch = 2;
+  string sha256 = 3;
+}

@@ -959,12 +959,30 @@ error pages (502, 504) and run the response phases, as in APISIX.
 ### geoip-restriction
 
 Who may call by where they are (ported from Gravitee's GeoIP filtering). The gateway
-reads a MaxMind database given with `--geoip-database` (`FUSEONE_GW_GEOIP_DATABASE`):
-GeoLite2 or GeoIP2, City or Country. None ships with the gateway: download it under
-MaxMind's licence (`geoipupdate` keeps it current). The file is held in memory and read
-again when it changes (its modification time, size, inode or change time), checked every
-minute. A file that cannot be read keeps the one in use and is tried again each minute
-until a good one replaces it (`fuseone_gw_geoip_reload_total{outcome}`).
+reads a MaxMind database (GeoLite2 or GeoIP2, City or Country) from one of two places.
+None ships with the gateway: it is downloaded under MaxMind's licence.
+
+- **From the control plane** (default with `--control-plane`). Under **Settings → GeoIP
+  database**, the console stores a MaxMind account ID and license key (sealed with
+  `GATEWAY_CONFIG_KEY`), an edition and how often to check. The control plane checks
+  MaxMind on that schedule (one replica per interval). It downloads the archive only when
+  MaxMind has a new release, verifies MaxMind's SHA-256, and keeps the `.mmdb` in
+  Postgres. Data planes get it over a `WatchGeoip` stream, in 1 MiB chunks, and only when
+  they lack it. Each data plane checks the size, the SHA-256 and that the file opens,
+  installs it, and keeps it beside the config cache (`cache.json` → `cache.geoip.mmdb`)
+  so a restart without the control plane still has it. A database that fails any check
+  is refused; the one in use stays. Data planes report the database they use (type,
+  build time, SHA-256), and the console's data planes page shows which ones are behind.
+  Routes with `geoip-restriction` are built again when the first database arrives. The
+  control plane's `serve` takes `--geoip-download-url` (`GEOIP_DOWNLOAD_URL`, for a
+  mirror) and `--geoip-check-every` (10m).
+- **A file of its own**: `--geoip-database` (`FUSEONE_GW_GEOIP_DATABASE`), which wins
+  over the control plane's (`geoipupdate` keeps it current). The file is held in memory
+  and read again when it changes (its modification time, size, inode or change time),
+  checked every minute. A file that cannot be read keeps the one in use and is tried
+  again each minute until a good one replaces it.
+
+Reloads, from either place, are counted in `fuseone_gw_geoip_reload_total{outcome}`.
 
 ```json
 {"geoip-restriction": {

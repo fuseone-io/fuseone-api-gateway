@@ -13,6 +13,11 @@
 //! plane restarted while the control plane is unreachable still serves its
 //! last configuration. The credentials of secret managers are never written
 //! to it: they live in memory only.
+//!
+//! The control plane also streams the GeoIP database it keeps (`WatchGeoip`),
+//! unless the gateway reads its own file (`--geoip-database`): it is checked,
+//! installed and kept beside the cache, for a restart without the control
+//! plane.
 
 use crate::config::Snapshot;
 use crate::engine::compile;
@@ -59,10 +64,14 @@ pub struct ControlPlane {
     /// How long to wait for the control plane at startup before falling back
     /// to the cache.
     pub startup_timeout: Duration,
+    /// Take the GeoIP database from the control plane.
+    pub geoip: bool,
 }
 
 /// Snapshots up to this size are accepted (tonic's default is 4 MiB).
 const MAX_SNAPSHOT: usize = 256 << 20;
+/// GeoIP databases up to this size are accepted.
+const MAX_GEOIP: u64 = 512 << 20;
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 const TIMED_OUT: &str = "timed out";
 
@@ -186,6 +195,8 @@ struct Follower {
     errors: Vec<String>,
     /// The certificates of the revision received left out for want of a key.
     skipped: Vec<String>,
+    /// Whether a GeoIP database was installed when the served one was built.
+    geoip_built: bool,
 }
 
 /// What a data plane tells the control plane it serves.
@@ -194,6 +205,8 @@ struct Report {
     serving: u64,
     refused: Option<(u64, String)>,
     errors: Vec<String>,
+    /// The GeoIP database in use.
+    geoip: Option<crate::geoip::InUse>,
 }
 
 /// The errors a report carries, and the length of each: enough to say which
@@ -219,6 +232,7 @@ impl Follower {
             serving: self.serving,
             refused: self.refused.clone(),
             errors: self.errors.clone(),
+            geoip: crate::geoip::in_use(),
         }
     }
 
@@ -285,11 +299,15 @@ impl Follower {
         if self.refused.as_ref().is_some_and(|(r, _)| *r <= self.known) {
             self.refused = None;
         }
-        if self.served.as_ref() != Some(&snapshot) {
+        // geoip-restriction is built only with a database: the first one
+        // from the control plane may come after the configuration
+        let geoip = crate::geoip::installed();
+        if self.served.as_ref() != Some(&snapshot) || geoip != self.geoip_built {
             self.revision += 1;
             publish(&self.store, &snapshot, self.revision);
             metrics().config_reloads.with_label_values(&["ok"]).inc();
             self.served = Some(snapshot);
+            self.geoip_built = geoip;
         }
         // The certificates left out change on their own, without a new
         // build: what is reported is made again each time
@@ -564,6 +582,11 @@ async fn report_loop(
             refused,
             error,
             errors: now.errors.clone(),
+            geoip: now.geoip.as_ref().map(|g| pb::GeoipDatabase {
+                database_type: g.database_type.clone(),
+                build_epoch: g.build_epoch,
+                sha256: g.sha256.clone(),
+            }),
         };
         match tokio::time::timeout(REPORT_TIMEOUT, client.report(req)).await {
             Ok(Ok(_)) => {
@@ -667,6 +690,176 @@ async fn follow(
     }
 }
 
+/// Where the GeoIP database from the control plane is kept: beside the
+/// config cache (`cache.json`: `cache.geoip.mmdb`).
+pub fn geoip_cache(cache: &std::path::Path) -> PathBuf {
+    cache.with_extension("geoip.mmdb")
+}
+
+/// Takes a GeoIP database received and checked, with its file.
+type GeoipSink = Arc<dyn Fn(crate::geoip::Database, Vec<u8>) + Send + Sync>;
+
+/// How a WatchGeoip stream ended.
+#[derive(Debug, PartialEq)]
+enum GeoipEnd {
+    /// The control plane streams no database: nothing more to ask.
+    Unimplemented,
+    /// Ended, why, and whether a database came on it.
+    Ended { got: bool, why: String },
+}
+
+/// The databases on one WatchGeoip stream, until it ends.
+async fn geoip_stream(channel: Channel, known: String, sink: &GeoipSink) -> GeoipEnd {
+    let mut client = ConfigDiscoveryClient::new(channel).max_decoding_message_size(MAX_SNAPSHOT);
+    let mut got = false;
+    let end = |got: bool, why: String| GeoipEnd::Ended { got, why };
+    let mut stream = match client
+        .watch_geoip(pb::GeoipRequest {
+            known_sha256: known,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(e) if e.code() == tonic::Code::Unimplemented => return GeoipEnd::Unimplemented,
+        Err(e) => return end(false, describe(&e)),
+    };
+    // The database coming: its SHA-256, size, and the data so far.
+    let mut pending: Option<(String, u64, Vec<u8>)> = None;
+    loop {
+        let chunk = match stream.message().await {
+            Ok(Some(c)) => c,
+            Ok(None) => return end(got, "the control plane ended the stream".into()),
+            Err(e) if e.code() == tonic::Code::Unimplemented => return GeoipEnd::Unimplemented,
+            Err(e) => return end(got, describe(&e)),
+        };
+        if !chunk.sha256.is_empty() {
+            if chunk.size > MAX_GEOIP {
+                return end(got, format!("a GeoIP database of {} bytes", chunk.size));
+            }
+            pending = Some((
+                chunk.sha256,
+                chunk.size,
+                Vec::with_capacity(chunk.size as usize),
+            ));
+        }
+        let Some((_, size, data)) = pending.as_mut() else {
+            return end(got, "GeoIP data without its header".into());
+        };
+        data.extend_from_slice(&chunk.data);
+        if data.len() as u64 > *size {
+            return end(got, "more GeoIP data than announced".into());
+        }
+        if !chunk.last {
+            continue;
+        }
+        let (sha, size, data) = pending.take().expect("pending");
+        let sink = sink.clone();
+        // hashing and opening tens of MiB: off the runtime
+        let opened = tokio::task::spawn_blocking(move || {
+            if data.len() as u64 != size {
+                return Err(format!("{} bytes of GeoIP data, not {size}", data.len()));
+            }
+            let db = crate::geoip::Database::from_bytes(data.clone())
+                .map_err(|e| format!("the GeoIP database does not open: {e}"))?;
+            if db.sha256() != sha {
+                return Err(format!(
+                    "the GeoIP database is not the one announced ({sha})"
+                ));
+            }
+            sink(db, data);
+            Ok(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+        let outcome = if opened.is_ok() { "ok" } else { "failed" };
+        metrics().geoip_reloads.with_label_values(&[outcome]).inc();
+        match opened {
+            Ok(()) => got = true,
+            // the stream is dropped: the next one starts from the database in use
+            Err(e) => return end(got, e),
+        }
+    }
+}
+
+/// Follows the GeoIP database of the control plane: `known` is the SHA-256
+/// of the one in use. Returns when the control plane streams none.
+async fn geoip_follow(
+    cp: ControlPlane,
+    connector: Arc<SslConnector>,
+    known: impl Fn() -> String,
+    sink: GeoipSink,
+) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let why = match cp.channel(connector.clone()) {
+            Ok(channel) => match geoip_stream(channel, known(), &sink).await {
+                GeoipEnd::Unimplemented => {
+                    info!("control plane {} streams no GeoIP database", cp.endpoint);
+                    return;
+                }
+                GeoipEnd::Ended { got, why } => {
+                    if got {
+                        backoff = Duration::from_secs(1);
+                    }
+                    why
+                }
+            },
+            Err(e) => e,
+        };
+        warn!(
+            "GeoIP database from control plane {}: {why}; again in {backoff:?}",
+            cp.endpoint
+        );
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
+/// Writes `data` to `path` atomically: a crash never leaves half a file.
+fn write_file_atomically(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("mmdb.tmp");
+    let mut f = std::fs::File::create(&tmp)?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    std::fs::rename(&tmp, path)
+}
+
+/// Installs each database from the control plane and keeps it at `cache`.
+fn geoip_installer(cache: Option<PathBuf>) -> GeoipSink {
+    Arc::new(move |db, data| {
+        info!(
+            "geoip: database from the control plane ({}, sha256 {})",
+            db.kind(),
+            db.sha256()
+        );
+        crate::geoip::install(db);
+        if let Some(path) = &cache {
+            if let Err(e) = write_file_atomically(path, &data) {
+                warn!("geoip: keeping the database at {}: {e}", path.display());
+            }
+        }
+    })
+}
+
+/// The GeoIP database kept from the control plane, installed at startup.
+fn install_geoip_cache(path: &std::path::Path) {
+    if !path.exists() {
+        return;
+    }
+    match crate::geoip::Database::open(path) {
+        Ok(db) => {
+            info!(
+                "geoip: {} kept from the control plane ({})",
+                path.display(),
+                db.kind()
+            );
+            crate::geoip::install(db);
+        }
+        Err(e) => warn!("geoip: the kept database is unusable, waiting for the control plane: {e}"),
+    }
+}
+
 pub(crate) fn start(
     cp: ControlPlane,
     compose: Compose,
@@ -687,6 +880,7 @@ pub(crate) fn start(
         refused: None,
         errors: Vec::new(),
         skipped: Vec::new(),
+        geoip_built: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -700,7 +894,22 @@ pub(crate) fn start(
                 ready,
                 deadline: Instant::now() + cp.startup_timeout,
             };
-            rt.block_on(follow(cp, connector, follower, interval, Some(startup)));
+            rt.block_on(async move {
+                if cp.geoip {
+                    let cache = cp.cache.as_deref().map(geoip_cache);
+                    if let Some(path) = &cache {
+                        install_geoip_cache(path);
+                    }
+                    let known = || crate::geoip::in_use().map(|g| g.sha256).unwrap_or_default();
+                    tokio::spawn(geoip_follow(
+                        cp.clone(),
+                        connector.clone(),
+                        known,
+                        geoip_installer(cache),
+                    ));
+                }
+                follow(cp, connector, follower, interval, Some(startup)).await
+            });
         })
         .map_err(|e| e.to_string())?;
     started
@@ -774,7 +983,9 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
     use super::pb::config_discovery_server::{ConfigDiscovery, ConfigDiscoveryServer};
-    use super::pb::{ApplyAck, ApplyReport, ConfigSnapshot, WatchRequest};
+    use super::pb::{
+        ApplyAck, ApplyReport, ConfigSnapshot, GeoipChunk, GeoipRequest, WatchRequest,
+    };
     use super::*;
     use crate::provider::{self, Source};
     use openssl::asn1::Asn1Time;
@@ -917,6 +1128,7 @@ mod tests {
                 groups: crate::tls::DEFAULT_GROUPS.into(),
                 cache: Some(self.path("cache.json")),
                 startup_timeout: timeout,
+                geoip: false,
             }
         }
     }
@@ -981,11 +1193,45 @@ mod tests {
         /// notified: a slow control plane.
         hold: Arc<Mutex<Option<u64>>>,
         release: Arc<tokio::sync::Notify>,
+        geoip: GeoipFake,
+    }
+
+    type GeoipTx = mpsc::Sender<Result<GeoipChunk, Status>>;
+
+    /// What WatchGeoip answers: these chunks on each stream (None:
+    /// unimplemented), and the SHA-256 each stream was opened with.
+    #[derive(Clone, Default)]
+    struct GeoipFake {
+        chunks: Arc<Mutex<Option<Vec<GeoipChunk>>>>,
+        known: Arc<Mutex<Vec<String>>>,
+        // the open streams, kept open
+        open: Arc<Mutex<Vec<GeoipTx>>>,
     }
 
     #[tonic::async_trait]
     impl ConfigDiscovery for Fake {
         type WatchStream = ReceiverStream<Result<ConfigSnapshot, Status>>;
+        type WatchGeoipStream = ReceiverStream<Result<GeoipChunk, Status>>;
+
+        async fn watch_geoip(
+            &self,
+            req: Request<GeoipRequest>,
+        ) -> Result<Response<Self::WatchGeoipStream>, Status> {
+            let Some(chunks) = self.geoip.chunks.lock().unwrap().clone() else {
+                return Err(Status::unimplemented("WatchGeoip"));
+            };
+            self.geoip
+                .known
+                .lock()
+                .unwrap()
+                .push(req.into_inner().known_sha256);
+            let (tx, rx) = mpsc::channel(chunks.len().max(1));
+            for c in chunks {
+                tx.send(Ok(c)).await.unwrap();
+            }
+            self.geoip.open.lock().unwrap().push(tx);
+            Ok(Response::new(ReceiverStream::new(rx)))
+        }
 
         async fn watch(
             &self,
@@ -1033,6 +1279,7 @@ mod tests {
         reports: mpsc::UnboundedReceiver<ApplyReport>,
         hold: Arc<Mutex<Option<u64>>>,
         release: Arc<tokio::sync::Notify>,
+        geoip: GeoipFake,
     }
 
     impl Server {
@@ -1100,6 +1347,7 @@ mod tests {
             let (reports_tx, reports) = mpsc::unbounded_channel();
             let hold = Arc::new(Mutex::new(None));
             let release = Arc::new(tokio::sync::Notify::new());
+            let geoip = GeoipFake::default();
             let fake = Fake {
                 current: current.clone(),
                 calls: calls_tx,
@@ -1107,6 +1355,7 @@ mod tests {
                 no_reports,
                 hold: hold.clone(),
                 release: release.clone(),
+                geoip: geoip.clone(),
             };
             rt.spawn(
                 tonic::transport::Server::builder()
@@ -1121,6 +1370,7 @@ mod tests {
                 reports,
                 hold,
                 release,
+                geoip,
             }
         }
 
@@ -1192,6 +1442,143 @@ mod tests {
             vec![],
             Duration::from_millis(100),
         )
+    }
+
+    /// `data` as WatchGeoip sends it, announced as `sha`, in three chunks.
+    fn geoip_chunks(data: &[u8], sha: &str) -> Vec<GeoipChunk> {
+        let third = data.len() / 3 + 1;
+        let pieces: Vec<_> = data.chunks(third).collect();
+        pieces
+            .iter()
+            .enumerate()
+            .map(|(i, p)| GeoipChunk {
+                sha256: if i == 0 { sha.into() } else { String::new() },
+                edition: if i == 0 {
+                    "GeoLite2-City".into()
+                } else {
+                    String::new()
+                },
+                size: if i == 0 { data.len() as u64 } else { 0 },
+                data: p.to_vec(),
+                last: i == pieces.len() - 1,
+            })
+            .collect()
+    }
+
+    /// Follows the server's GeoIP stream for `for_`: the SHA-256 of each
+    /// database handed over, and whether the follower returned.
+    fn follow_geoip(pki: &Pki, server: &Server, for_: Duration) -> (Vec<String>, bool) {
+        let cp = pki.data_plane(&server.addr, Duration::from_secs(5));
+        let connector = Arc::new(cp.connector().unwrap());
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let sink: GeoipSink = {
+            let got = got.clone();
+            Arc::new(move |db, data| {
+                assert_eq!(crate::geoip::hex_sha256(&data), db.sha256());
+                got.lock().unwrap().push(db.sha256().to_string());
+            })
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let returned = rt
+            .block_on(async {
+                tokio::time::timeout(for_, geoip_follow(cp, connector, String::new, sink)).await
+            })
+            .is_ok();
+        let got = got.lock().unwrap().clone();
+        (got, returned)
+    }
+
+    #[test]
+    fn the_geoip_database_of_the_control_plane_is_checked_then_installed() {
+        let pki = Pki::new(None);
+        let server = Server::start(&pki, None);
+        let db = crate::geoip::testdb::sample();
+        let sha = crate::geoip::hex_sha256(&db);
+        *server.geoip.chunks.lock().unwrap() = Some(geoip_chunks(&db, &sha));
+        let (got, returned) = follow_geoip(&pki, &server, Duration::from_secs(2));
+        assert_eq!(got, vec![sha]);
+        assert!(!returned, "the stream stays open for the next database");
+        assert_eq!(*server.geoip.known.lock().unwrap(), vec![String::new()]);
+    }
+
+    #[test]
+    fn a_geoip_database_that_is_not_the_one_announced_is_refused() {
+        let pki = Pki::new(None);
+        let server = Server::start(&pki, None);
+        let db = crate::geoip::testdb::sample();
+        let wrong = "0".repeat(64);
+        *server.geoip.chunks.lock().unwrap() = Some(geoip_chunks(&db, &wrong));
+        let (got, _) = follow_geoip(&pki, &server, Duration::from_millis(2500));
+        assert!(got.is_empty(), "installed {got:?}");
+        // refused, then asked again after a while
+        assert!(server.geoip.known.lock().unwrap().len() >= 2);
+        // so is what does not open as a database
+        let junk = b"not a database".to_vec();
+        *server.geoip.chunks.lock().unwrap() =
+            Some(geoip_chunks(&junk, &crate::geoip::hex_sha256(&junk)));
+        let (got, _) = follow_geoip(&pki, &server, Duration::from_millis(500));
+        assert!(got.is_empty(), "installed {got:?}");
+    }
+
+    #[test]
+    fn a_control_plane_without_geoip_is_asked_no_more() {
+        let pki = Pki::new(None);
+        let server = Server::start(&pki, None);
+        let (got, returned) = follow_geoip(&pki, &server, Duration::from_secs(5));
+        assert!(got.is_empty() && returned);
+    }
+
+    #[test]
+    fn geoip_restriction_is_built_once_the_first_database_comes() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store: Store = Arc::new(ArcSwap::from_pointee(compile(&Snapshot::default(), 0)));
+        let mut f = Follower {
+            compose: Compose {
+                cert_dir: None,
+                skip_plugins: Vec::new(),
+                secrets: crate::secrets::Resolver::default(),
+            },
+            store: store.clone(),
+            cache: None,
+            known: 0,
+            environment: String::new(),
+            received: None,
+            served: None,
+            revision: 0,
+            serving: 0,
+            refused: None,
+            errors: Vec::new(),
+            skipped: Vec::new(),
+            geoip_built: false,
+        };
+        let config = serde_json::json!({"routes": [{"id": "r", "uri": "/",
+            "plugins": {"geoip-restriction": {"allow": [{"country": "BR"}]}},
+            "upstream": {"type": "roundrobin", "nodes": {"127.0.0.1:1": 1}}}]});
+        crate::geoip::use_none();
+        rt.block_on(f.accept(
+            1,
+            "prod",
+            config.to_string().as_bytes(),
+            Some(&BTreeSet::new()),
+        ))
+        .unwrap();
+        assert!(
+            !store.load().warnings.is_empty(),
+            "built without a database"
+        );
+        crate::geoip::use_sample();
+        rt.block_on(f.refresh()).unwrap();
+        assert!(
+            store.load().warnings.is_empty(),
+            "{:?}",
+            store.load().warnings
+        );
     }
 
     fn closed_port() -> String {

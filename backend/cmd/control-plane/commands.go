@@ -282,6 +282,10 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	resync := fs.Duration("resync", 5*time.Minute, "reload every watched environment this often besides notifications")
 	configKey := fs.String("config-key", os.Getenv("GATEWAY_CONFIG_KEY"),
 		"passphrase the backend seals certificate keys and secret manager credentials with (GATEWAY_CONFIG_KEY); without it certificates reach the data planes without keys and sealed credentials are left out")
+	geoipURL := fs.String("geoip-download-url", envOr("GEOIP_DOWNLOAD_URL", service.MaxMindDownloads),
+		"where MaxMind serves its databases (GEOIP_DOWNLOAD_URL)")
+	geoipEvery := fs.Duration("geoip-check-every", 10*time.Minute,
+		"how often to see whether the GeoIP database is due (the console sets how often it is downloaded)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -325,7 +329,14 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: time.Minute, Timeout: 20 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
 	)
-	pb.RegisterConfigDiscoveryServer(srv, controlplane.NewServer(hub, repository.NewDataPlaneRepository(pool), logger))
+	server := controlplane.NewServer(hub, repository.NewDataPlaneRepository(pool), logger)
+	// The GeoIP database: downloaded from MaxMind as the console set it up,
+	// kept in Postgres, streamed to every data plane.
+	geoipRepo := repository.NewGeoipRepository(pool)
+	updater := service.NewGeoipUpdater(geoipRepo, sealer, logger)
+	updater.BaseURL = *geoipURL
+	server.Geoip = controlplane.NewGeoipHub(geoipRepo, logger)
+	pb.RegisterConfigDiscoveryServer(srv, server)
 
 	lis, err := net.Listen("tcp", *listen)
 	if err != nil {
@@ -333,6 +344,8 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	go updater.Run(ctx, *geoipEvery)
+	go server.Geoip.Run(ctx, 30*time.Second)
 	listening := make(chan struct{})
 	go func() {
 		defer close(listening)

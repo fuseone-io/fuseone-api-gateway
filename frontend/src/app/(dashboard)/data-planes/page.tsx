@@ -3,7 +3,7 @@
 
 "use client"
 
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useState } from "react"
 import { useLocale, useTranslations } from "next-intl"
 import { toast } from "sonner"
 import { Server, MoreHorizontal, Ban, RefreshCw, TriangleAlert } from "lucide-react"
@@ -37,21 +37,49 @@ import { PageHeader } from "@/components/page-header"
 import { useDataPlaneStore } from "@/stores/data-plane-store"
 import { dataPlaneStatus } from "@/lib/data-planes"
 import { DataPlaneRevision, DataPlaneStateBadge, relativeTime } from "@/components/data-plane-status"
+import { useGeoipStore } from "@/stores/geoip-store"
+import { geoipBuildDate, geoipOf } from "@/lib/geoip"
+import type { DataPlane } from "@/types/data-plane"
+import type { GeoipDatabase } from "@/types/geoip"
+
+/** The GeoIP database a data plane uses, against the control plane's. */
+function GeoipCell({ dp, current }: { dp: DataPlane; current: GeoipDatabase | null }) {
+  const t = useTranslations("dataPlanes.geoip")
+  const state = geoipOf(dp.geoip, current)
+  if (state === "none" || !dp.geoip) return <span className="text-muted-foreground">–</span>
+  return (
+    <div className="text-xs" title={dp.geoip.sha256}>
+      <div>{dp.geoip.type}</div>
+      <div className={state === "outdated" ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground"}>
+        {t(state, { built: geoipBuildDate(dp.geoip.build_epoch) })}
+      </div>
+    </div>
+  )
+}
 
 export default function DataPlanesPage() {
   const t = useTranslations("dataPlanes")
   const tc = useTranslations("common")
   const locale = useLocale()
   const { dataPlanes, revision, loading, fetchDataPlanes, revoke } = useDataPlaneStore()
+  const geoip = useGeoipStore((s) => s.comparisonUnavailable ? null : s.view)
+  const fetchGeoip = useGeoipStore((s) => s.fetch)
   // Local UI state: the data plane pending revocation.
   const [revokeName, setRevokeName] = useState<string | null>(null)
 
+  // The database to compare with is reloaded with the data planes: it
+  // changes as the control plane downloads a newer one. Without
+  // settings:read there is none to compare with.
+  const load = useCallback(() => {
+    fetchDataPlanes().catch((err) => toast.error(err.message))
+    fetchGeoip().catch(() => {})
+  }, [fetchDataPlanes, fetchGeoip])
+
   useEffect(() => {
-    const load = () => fetchDataPlanes().catch((err) => toast.error(err.message))
     load()
     const timer = setInterval(load, 30_000)
     return () => clearInterval(timer)
-  }, [fetchDataPlanes])
+  }, [load])
 
   const handleRevoke = async () => {
     if (!revokeName) return
@@ -72,7 +100,7 @@ export default function DataPlanesPage() {
         description={t("description")}
         icon={<Server className="h-6 w-6" />}
         actions={
-          <Button variant="outline" onClick={() => fetchDataPlanes().catch((e) => toast.error(e.message))}>
+          <Button variant="outline" onClick={load}>
             <RefreshCw className={`mr-2 h-4 w-4 ${loading ? "animate-spin" : ""}`} />
             {t("refresh")}
           </Button>
@@ -101,6 +129,7 @@ export default function DataPlanesPage() {
               <TableHead title={t("revisionHint")}>{t("revision")}</TableHead>
               <TableHead>{t("lastSeen")}</TableHead>
               <TableHead>{t("version")}</TableHead>
+              <TableHead>{t("geoip.title")}</TableHead>
               <TableHead>{t("certificate")}</TableHead>
               <TableHead className="w-[70px]" />
             </TableRow>
@@ -109,7 +138,7 @@ export default function DataPlanesPage() {
             {loading && dataPlanes.length === 0 ? (
               Array.from({ length: 3 }).map((_, i) => (
                 <TableRow key={i}>
-                  {Array.from({ length: 7 }).map((_, j) => (
+                  {Array.from({ length: 8 }).map((_, j) => (
                     <TableCell key={j}>
                       <Skeleton className="h-4 w-full" />
                     </TableCell>
@@ -118,7 +147,7 @@ export default function DataPlanesPage() {
               ))
             ) : dataPlanes.length === 0 ? (
               <TableRow>
-                <TableCell colSpan={7} className="py-12 text-center">
+                <TableCell colSpan={8} className="py-12 text-center">
                   <div className="flex flex-col items-center gap-2">
                     <Server className="h-8 w-8 text-muted-foreground" />
                     <p className="text-muted-foreground">{t("empty")}</p>
@@ -151,6 +180,9 @@ export default function DataPlanesPage() {
                           {t("streamPorts", { ports: dp.stream_ports })}
                         </div>
                       )}
+                    </TableCell>
+                    <TableCell>
+                      <GeoipCell dp={dp} current={geoip?.database ?? null} />
                     </TableCell>
                     <TableCell className="text-sm">
                       <span className={s.expiresSoon ? "inline-flex items-center gap-1 text-amber-600 dark:text-amber-400" : undefined}>

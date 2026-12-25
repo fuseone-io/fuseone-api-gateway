@@ -181,7 +181,10 @@ type ApplyReport struct {
 	// What of the revision served could not be built, one line each, "route
 	// r1: script: ..." (the first 50): those resources answer 503 or are left
 	// out, the rest is served. Empty when all of it was built.
-	Errors        []string `protobuf:"bytes,4,rep,name=errors,proto3" json:"errors,omitempty"`
+	Errors []string `protobuf:"bytes,4,rep,name=errors,proto3" json:"errors,omitempty"`
+	// The GeoIP database it uses, none if absent: the console tells data
+	// planes with an outdated database by it.
+	Geoip         *GeoipDatabase `protobuf:"bytes,5,opt,name=geoip,proto3" json:"geoip,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -244,6 +247,13 @@ func (x *ApplyReport) GetErrors() []string {
 	return nil
 }
 
+func (x *ApplyReport) GetGeoip() *GeoipDatabase {
+	if x != nil {
+		return x.Geoip
+	}
+	return nil
+}
+
 type ApplyAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -280,6 +290,194 @@ func (*ApplyAck) Descriptor() ([]byte, []int) {
 	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{3}
 }
 
+type GeoipRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The SHA-256 (hex) of the database the data plane has, empty if none.
+	KnownSha256   string `protobuf:"bytes,1,opt,name=known_sha256,json=knownSha256,proto3" json:"known_sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GeoipRequest) Reset() {
+	*x = GeoipRequest{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[4]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GeoipRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GeoipRequest) ProtoMessage() {}
+
+func (x *GeoipRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[4]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GeoipRequest.ProtoReflect.Descriptor instead.
+func (*GeoipRequest) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{4}
+}
+
+func (x *GeoipRequest) GetKnownSha256() string {
+	if x != nil {
+		return x.KnownSha256
+	}
+	return ""
+}
+
+// A piece of a GeoIP database (MaxMind DB format). The first of each
+// database says what it is; the data of the pieces, in order, is the file.
+type GeoipChunk struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The whole file's SHA-256 (hex), edition (GeoLite2-City) and size in
+	// bytes: in the first chunk only.
+	Sha256  string `protobuf:"bytes,1,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	Edition string `protobuf:"bytes,2,opt,name=edition,proto3" json:"edition,omitempty"`
+	Size    uint64 `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	Data    []byte `protobuf:"bytes,4,opt,name=data,proto3" json:"data,omitempty"`
+	// The database's last chunk.
+	Last          bool `protobuf:"varint,5,opt,name=last,proto3" json:"last,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GeoipChunk) Reset() {
+	*x = GeoipChunk{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GeoipChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GeoipChunk) ProtoMessage() {}
+
+func (x *GeoipChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GeoipChunk.ProtoReflect.Descriptor instead.
+func (*GeoipChunk) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *GeoipChunk) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
+func (x *GeoipChunk) GetEdition() string {
+	if x != nil {
+		return x.Edition
+	}
+	return ""
+}
+
+func (x *GeoipChunk) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *GeoipChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+func (x *GeoipChunk) GetLast() bool {
+	if x != nil {
+		return x.Last
+	}
+	return false
+}
+
+type GeoipDatabase struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// From the database's metadata (GeoLite2-City, its build time in seconds
+	// since the epoch), and the file's SHA-256 (hex).
+	DatabaseType  string `protobuf:"bytes,1,opt,name=database_type,json=databaseType,proto3" json:"database_type,omitempty"`
+	BuildEpoch    uint64 `protobuf:"varint,2,opt,name=build_epoch,json=buildEpoch,proto3" json:"build_epoch,omitempty"`
+	Sha256        string `protobuf:"bytes,3,opt,name=sha256,proto3" json:"sha256,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *GeoipDatabase) Reset() {
+	*x = GeoipDatabase{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *GeoipDatabase) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*GeoipDatabase) ProtoMessage() {}
+
+func (x *GeoipDatabase) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use GeoipDatabase.ProtoReflect.Descriptor instead.
+func (*GeoipDatabase) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *GeoipDatabase) GetDatabaseType() string {
+	if x != nil {
+		return x.DatabaseType
+	}
+	return ""
+}
+
+func (x *GeoipDatabase) GetBuildEpoch() uint64 {
+	if x != nil {
+		return x.BuildEpoch
+	}
+	return 0
+}
+
+func (x *GeoipDatabase) GetSha256() string {
+	if x != nil {
+		return x.Sha256
+	}
+	return ""
+}
+
 var File_fuseone_controlplane_v1_config_proto protoreflect.FileDescriptor
 
 const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
@@ -293,17 +491,34 @@ const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06config\x18\x03 \x01(\fR\x06config\"o\n" +
+	"\x06config\x18\x03 \x01(\fR\x06config\"\xad\x01\n" +
 	"\vApplyReport\x12\x18\n" +
 	"\aserving\x18\x01 \x01(\x04R\aserving\x12\x18\n" +
 	"\arefused\x18\x02 \x01(\x04R\arefused\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x16\n" +
-	"\x06errors\x18\x04 \x03(\tR\x06errors\"\n" +
+	"\x06errors\x18\x04 \x03(\tR\x06errors\x12<\n" +
+	"\x05geoip\x18\x05 \x01(\v2&.fuseone.controlplane.v1.GeoipDatabaseR\x05geoip\"\n" +
 	"\n" +
-	"\bApplyAck2\xbf\x01\n" +
+	"\bApplyAck\"1\n" +
+	"\fGeoipRequest\x12!\n" +
+	"\fknown_sha256\x18\x01 \x01(\tR\vknownSha256\"z\n" +
+	"\n" +
+	"GeoipChunk\x12\x16\n" +
+	"\x06sha256\x18\x01 \x01(\tR\x06sha256\x12\x18\n" +
+	"\aedition\x18\x02 \x01(\tR\aedition\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x04R\x04size\x12\x12\n" +
+	"\x04data\x18\x04 \x01(\fR\x04data\x12\x12\n" +
+	"\x04last\x18\x05 \x01(\bR\x04last\"m\n" +
+	"\rGeoipDatabase\x12#\n" +
+	"\rdatabase_type\x18\x01 \x01(\tR\fdatabaseType\x12\x1f\n" +
+	"\vbuild_epoch\x18\x02 \x01(\x04R\n" +
+	"buildEpoch\x12\x16\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha2562\x9b\x02\n" +
 	"\x0fConfigDiscovery\x12Y\n" +
 	"\x05Watch\x12%.fuseone.controlplane.v1.WatchRequest\x1a'.fuseone.controlplane.v1.ConfigSnapshot0\x01\x12Q\n" +
-	"\x06Report\x12$.fuseone.controlplane.v1.ApplyReport\x1a!.fuseone.controlplane.v1.ApplyAckB<Z:github.com/fuseone/api-gateway/internal/controlplane/pb;pbb\x06proto3"
+	"\x06Report\x12$.fuseone.controlplane.v1.ApplyReport\x1a!.fuseone.controlplane.v1.ApplyAck\x12Z\n" +
+	"\n" +
+	"WatchGeoip\x12%.fuseone.controlplane.v1.GeoipRequest\x1a#.fuseone.controlplane.v1.GeoipChunk0\x01B<Z:github.com/fuseone/api-gateway/internal/controlplane/pb;pbb\x06proto3"
 
 var (
 	file_fuseone_controlplane_v1_config_proto_rawDescOnce sync.Once
@@ -317,23 +532,29 @@ func file_fuseone_controlplane_v1_config_proto_rawDescGZIP() []byte {
 	return file_fuseone_controlplane_v1_config_proto_rawDescData
 }
 
-var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
+var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_fuseone_controlplane_v1_config_proto_goTypes = []any{
 	(*WatchRequest)(nil),   // 0: fuseone.controlplane.v1.WatchRequest
 	(*ConfigSnapshot)(nil), // 1: fuseone.controlplane.v1.ConfigSnapshot
 	(*ApplyReport)(nil),    // 2: fuseone.controlplane.v1.ApplyReport
 	(*ApplyAck)(nil),       // 3: fuseone.controlplane.v1.ApplyAck
+	(*GeoipRequest)(nil),   // 4: fuseone.controlplane.v1.GeoipRequest
+	(*GeoipChunk)(nil),     // 5: fuseone.controlplane.v1.GeoipChunk
+	(*GeoipDatabase)(nil),  // 6: fuseone.controlplane.v1.GeoipDatabase
 }
 var file_fuseone_controlplane_v1_config_proto_depIdxs = []int32{
-	0, // 0: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
-	2, // 1: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
-	1, // 2: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
-	3, // 3: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
-	2, // [2:4] is the sub-list for method output_type
-	0, // [0:2] is the sub-list for method input_type
-	0, // [0:0] is the sub-list for extension type_name
-	0, // [0:0] is the sub-list for extension extendee
-	0, // [0:0] is the sub-list for field type_name
+	6, // 0: fuseone.controlplane.v1.ApplyReport.geoip:type_name -> fuseone.controlplane.v1.GeoipDatabase
+	0, // 1: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
+	2, // 2: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
+	4, // 3: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:input_type -> fuseone.controlplane.v1.GeoipRequest
+	1, // 4: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
+	3, // 5: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
+	5, // 6: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:output_type -> fuseone.controlplane.v1.GeoipChunk
+	4, // [4:7] is the sub-list for method output_type
+	1, // [1:4] is the sub-list for method input_type
+	1, // [1:1] is the sub-list for extension type_name
+	1, // [1:1] is the sub-list for extension extendee
+	0, // [0:1] is the sub-list for field type_name
 }
 
 func init() { file_fuseone_controlplane_v1_config_proto_init() }
@@ -347,7 +568,7 @@ func file_fuseone_controlplane_v1_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fuseone_controlplane_v1_config_proto_rawDesc), len(file_fuseone_controlplane_v1_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   4,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

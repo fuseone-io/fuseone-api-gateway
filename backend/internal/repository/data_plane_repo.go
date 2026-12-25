@@ -40,6 +40,16 @@ type DataPlane struct {
 	// What of the revision it serves it could not build, one line each:
 	// those resources answer 503 or are left out, the rest is served.
 	ApplyErrors []string `json:"apply_errors"`
+	// The GeoIP database it reports it uses (zero: none, or not told).
+	Geoip GeoipInUse `json:"geoip"`
+}
+
+// GeoipInUse is the GeoIP database a data plane uses: its metadata's type
+// and build time, and the file's SHA-256.
+type GeoipInUse struct {
+	Type       string `json:"type"`
+	BuildEpoch int64  `json:"build_epoch"`
+	SHA256     string `json:"sha256"`
 }
 
 // Applied is what a data plane reports it serves.
@@ -48,6 +58,7 @@ type Applied struct {
 	Error            string
 	// What of the revision served could not be built.
 	Errors []string
+	Geoip  GeoipInUse
 }
 
 // Contact is what a data plane told on its last contact.
@@ -72,14 +83,16 @@ func NewDataPlaneRepository(pool *pgxpool.Pool) *DataPlaneRepository {
 
 const dataPlaneColumns = `d.id, d.environment_id, e.slug, d.name, d.cert_serial, d.cert_expires_at,
 	d.created_at, d.revoked_at, d.last_seen_at, d.last_revision, d.last_addr, d.version, d.hostname, d.stream_ports,
-	d.applied_revision, d.applied_at, d.refused_revision, d.apply_error, d.apply_errors`
+	d.applied_revision, d.applied_at, d.refused_revision, d.apply_error, d.apply_errors,
+	d.geoip_type, d.geoip_build_epoch, d.geoip_sha256`
 
 func scanDataPlane(row pgx.Row) (*DataPlane, error) {
 	var d DataPlane
 	err := row.Scan(&d.ID, &d.EnvironmentID, &d.EnvironmentSlug, &d.Name, &d.CertSerial,
 		&d.CertExpiresAt, &d.CreatedAt, &d.RevokedAt, &d.LastSeenAt, &d.LastRevision,
 		&d.LastAddr, &d.Version, &d.Hostname, &d.StreamPorts,
-		&d.AppliedRevision, &d.AppliedAt, &d.RefusedRevision, &d.ApplyError, &d.ApplyErrors)
+		&d.AppliedRevision, &d.AppliedAt, &d.RefusedRevision, &d.ApplyError, &d.ApplyErrors,
+		&d.Geoip.Type, &d.Geoip.BuildEpoch, &d.Geoip.SHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -162,8 +175,9 @@ func (r *DataPlaneRepository) Opened(ctx context.Context, id uuid.UUID, c Contac
 // from the connection of its current stream (addr); returns whether it did.
 func (r *DataPlaneRepository) Applied(ctx context.Context, id uuid.UUID, addr string, a Applied) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `UPDATE data_planes SET applied_revision = $3, applied_at = NOW(),
-		refused_revision = $4, apply_error = $5, apply_errors = $6 WHERE id = $1 AND stream_addr = $2`,
-		id, addr, a.Serving, a.Refused, a.Error, nonNil(a.Errors))
+		refused_revision = $4, apply_error = $5, apply_errors = $6,
+		geoip_type = $7, geoip_build_epoch = $8, geoip_sha256 = $9 WHERE id = $1 AND stream_addr = $2`,
+		id, addr, a.Serving, a.Refused, a.Error, nonNil(a.Errors), a.Geoip.Type, a.Geoip.BuildEpoch, a.Geoip.SHA256)
 	if err != nil {
 		return false, err
 	}
