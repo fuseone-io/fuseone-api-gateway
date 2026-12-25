@@ -103,7 +103,8 @@
     "documentation": "Documentação",
     "grpcProtos": "gRPC Protos",
     "logs": "Logs",
-    "waf": "WAF"
+    "waf": "WAF",
+    "lists": "Listas"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
@@ -136,7 +137,8 @@
     "tracing": "Rastreamento",
     "protos": "gRPC Protos",
     "logs": "Logs",
-    "waf": "WAF"
+    "waf": "WAF",
+    "lists": "Listas"
   },
   "navUser": {
     "profile": "Perfil",
@@ -2951,5 +2953,51 @@
       "notConfiguredHint": "Os eventos do WAF ficam no log engine do ambiente, junto com os logs de acesso. Configure um para vê-los aqui.",
       "exceptionHint": "Uma requisição legítima foi pega? Adicione uma exceção ao perfil: a regra em Regras removidas, ou uma diretiva SecRuleUpdateTargetById para o campo que ela pegou."
     }
+  },
+  "lists": {
+    "title": "Listas",
+    "description": "Conjuntos nomeados de endereços, países ou textos que suas políticas compartilham",
+    "explanation": "Uma lista guarda valores que várias políticas usam: redes dos escritórios, faixas de parceiros, países bloqueados, user agents indesejados. Onde uma política recebe uma lista de valores, coloque $list://escritorios (o id da lista depois de $list://) como um deles e o gateway usa as entradas da lista no lugar. Edite a lista uma vez e todas as políticas que a citam acompanham. Uma política que cita uma lista ausente ou inválida é recusada, e a rota responde 503 em vez de deixar o tráfego passar.",
+    "newList": "Nova lista",
+    "editList": "Editar lista",
+    "editorDescription": "Uma entrada por linha; o texto depois de \" #\" é um comentário.",
+    "empty": "Nenhuma lista ainda",
+    "createFirst": "Criar a primeira lista",
+    "name": "Nome",
+    "descriptionField": "Descrição",
+    "kindLabel": "Tipo",
+    "kind": {
+      "ip": "Endereços IP",
+      "country": "Países",
+      "string": "Textos"
+    },
+    "kindLong": {
+      "ip": "Endereços IP e faixas CIDR (IPv4 e IPv6)",
+      "country": "Códigos de país (ISO 3166, ex.: BR)",
+      "string": "Textos (user agents, hosts, nomes)"
+    },
+    "entries": "Entradas",
+    "entriesHint": {
+      "ip": "Um endereço (192.0.2.7, 2001:db8::1) ou uma faixa (10.0.0.0/8). Use no whitelist ou blacklist do ip-restriction.",
+      "country": "Duas letras maiúsculas, conforme ISO 3166-1 alfa-2: BR, PT, US.",
+      "string": "Qualquer texto de até 512 bytes, ex.: user agents para o ua-restriction."
+    },
+    "reference": "Referência",
+    "copyReference": "Copiar a referência para usar numa política",
+    "copied": "Referência copiada",
+    "importFile": "Importar arquivo",
+    "imported": "{count} entradas adicionadas do arquivo",
+    "useIt": "Use numa política como {reference}.",
+    "invalidId": "O id deve ter de 1 a 64 letras, dígitos, '.', '_' ou '-'.",
+    "idInUse": "Já existe uma lista com este id.",
+    "invalidEntry": "Linha {line}: \"{value}\" não é válido numa lista de {kind}.",
+    "tooMany": "Uma lista comporta no máximo {max} entradas.",
+    "saving": "Salvando...",
+    "saved": "Lista salva",
+    "saveFailed": "Não foi possível salvar a lista",
+    "deleted": "Lista excluída",
+    "deleteFailed": "Não foi possível excluir a lista",
+    "deleteTitle": "Excluir esta lista?",
+    "deleteConfirm": "Listas que uma política ainda cita não podem ser excluídas: remova a referência antes."
   }
 }

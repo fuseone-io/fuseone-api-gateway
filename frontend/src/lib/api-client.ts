@@ -286,6 +286,29 @@ export const api = {
       method: "DELETE",
     }).then(() => undefined),
 
+  // Lists
+  listLists: () =>
+    request<{ data: import("@/types/list").NamedListList }>("/api/lists").then((r) => r.data),
+
+  saveList: (list: import("@/types/list").NamedList) =>
+    request<{ data: import("@/types/list").NamedList }>(`/api/lists/${encodeURIComponent(list.id)}`, {
+      method: "PUT",
+      body: JSON.stringify(list),
+    }).then((r) => r.data),
+
+  /** Creates a list; refused (409) if its id is in use. */
+  createList: (list: import("@/types/list").NamedList) =>
+    request<{ data: import("@/types/list").NamedList }>("/api/lists", {
+      method: "POST",
+      body: JSON.stringify(list),
+    }).then((r) => r.data),
+
+  /** Refused (409) while a policy refers to the list. */
+  deleteList: (id: string) =>
+    request<{ data: unknown }>(`/api/lists/${encodeURIComponent(id)}`, { method: "DELETE" }).then(
+      () => undefined,
+    ),
+
   // Plugins
   listPlugins: () =>
     request<{ data: unknown }>("/api/apisix/plugins").then((r) => r.data),

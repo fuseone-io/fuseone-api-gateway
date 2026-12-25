@@ -360,6 +360,9 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 		if err != nil {
 			return nil, err
 		}
+		if err := listsExist(raw, r); err != nil {
+			return nil, err
+		}
 		if t.kind == "ssls" {
 			if raw, err = a.sealKeys(raw, body, previous); err != nil {
 				return nil, err

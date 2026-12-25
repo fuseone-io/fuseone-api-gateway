@@ -15,6 +15,7 @@ pub mod inject;
 pub mod ipmatch;
 pub mod jsonschema;
 pub mod lb;
+pub mod lists;
 pub mod logstore;
 pub mod lua;
 pub mod metrics;

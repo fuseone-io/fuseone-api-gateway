@@ -21,6 +21,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/service"
 )
 
 // platformFlowKind is the gateway resource kind of platform flows.
@@ -86,7 +87,38 @@ type PlatformFlowHandler = GatewayOnlyHandler
 func NewPlatformFlowHandler(store FlowStore, envOf func(context.Context, uuid.UUID) (uuid.UUID, error), audit Auditor) *PlatformFlowHandler {
 	return &GatewayOnlyHandler{store: store, envOf: envOf, audit: audit,
 		kind: platformFlowKind, noun: "platform flow", validate: validateFlow,
-		conflict: flowProfileExists}
+		conflict: flowReferencesExist}
+}
+
+// flowReferencesExist refuses a flow binding a WAF profile or a list that
+// is not there.
+func flowReferencesExist(list repository.Lister, id string, value json.RawMessage) error {
+	if err := flowProfileExists(list, id, value); err != nil {
+		return err
+	}
+	refs := service.ListReferences(value)
+	if len(refs) == 0 {
+		return nil
+	}
+	lists, err := list(listKind)
+	if err != nil {
+		return err
+	}
+	have := map[string]bool{}
+	for _, raw := range lists {
+		var l struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(raw, &l) == nil {
+			have[l.ID] = true
+		}
+	}
+	for _, ref := range refs {
+		if !have[ref] {
+			return invalid("list %s does not exist", ref)
+		}
+	}
+	return nil
 }
 
 // flowProfileExists refuses a flow binding a WAF profile that is not there:

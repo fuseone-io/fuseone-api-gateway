@@ -441,6 +441,12 @@ pub(crate) fn build_chain_with(
         if skip(name) || disabled(conf) {
             continue;
         }
+        // never as if the list were empty: an allow list would let no one
+        // in, a deny list everyone
+        if let Some(list) = crate::lists::unresolved(conf) {
+            errors.push(format!("plugin {name}: no usable list {list}"));
+            continue;
+        }
         match build(name, conf, &owner(name)) {
             Ok(Some(p)) => match plugins::meta_filter::wrap(p.into(), conf) {
                 Ok(p) => chain.push(p),
