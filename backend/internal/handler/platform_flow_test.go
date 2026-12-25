@@ -324,3 +324,31 @@ func TestAFlowBindsAnExistingWafProfile(t *testing.T) {
 		t.Fatalf("existing profile: %d %s", w.Code, w.Body)
 	}
 }
+
+// The platform's flow (request id, metrics, tracing) is the platform's:
+// read, never written nor deleted here; no other flow can pass for it.
+func TestThePlatformsFlowIsReadOnly(t *testing.T) {
+	r, store, _ := flowRouter(t)
+	store.items["fuseone_platform"] = json.RawMessage(`{"id":"fuseone_platform","system":true,"plugins":{"request-id":{}}}`)
+	for _, c := range []struct{ method, path, body string }{
+		{"PUT", "/platform-flows/fuseone_platform", `{"plugins":{}}`},
+		{"DELETE", "/platform-flows/fuseone_platform", ``},
+		{"POST", "/platform-flows", `{"id":"fuseone_platform","plugins":{}}`},
+	} {
+		if w := call(r, c.method, c.path, c.body); w.Code != http.StatusForbidden {
+			t.Errorf("%s %s: %d %s", c.method, c.path, w.Code, w.Body)
+		}
+	}
+	if w := call(r, "GET", "/platform-flows/fuseone_platform", ""); w.Code != http.StatusOK {
+		t.Fatalf("get: %d", w.Code)
+	}
+	if !strings.Contains(string(store.items["fuseone_platform"]), "request-id") {
+		t.Fatal("the platform's flow changed")
+	}
+	if w := call(r, "PUT", "/platform-flows/mine", `{"system":true,"plugins":{}}`); w.Code != http.StatusOK {
+		t.Fatalf("put: %d", w.Code)
+	}
+	if strings.Contains(string(store.items["mine"]), "system") {
+		t.Fatalf("a flow made itself a system one: %s", store.items["mine"])
+	}
+}

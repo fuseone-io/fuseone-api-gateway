@@ -62,6 +62,8 @@ import {
   executionOrder,
   flowFromForm,
   formFromFlow,
+  isSystemFlow,
+  GLOBAL_POLICY_PRIORITY,
   type FlowField,
   type FlowForm,
 } from "@/lib/platform-flows"
@@ -148,13 +150,20 @@ export default function PlatformFlowsPage() {
         <TableCell>
           <div className="font-medium">{f.name || f.id}</div>
           {f.name && <div className="font-mono text-xs text-muted-foreground">{f.id}</div>}
+          {isSystemFlow(f) && (
+            <Badge variant="outline" className="mt-1 text-[10px]">
+              {t("systemFlow")}
+            </Badge>
+          )}
         </TableCell>
         <TableCell>
           <Badge variant={f.stage === "post" ? "outline" : "secondary"}>
             {f.stage === "post" ? t("stagePost") : t("stagePre")}
           </Badge>
         </TableCell>
-        <TableCell className="tabular-nums">{f.priority ?? 0}</TableCell>
+        <TableCell className="tabular-nums">
+          {(f.priority ?? 0) >= GLOBAL_POLICY_PRIORITY ? t("priorityFirst") : (f.priority ?? 0)}
+        </TableCell>
         <TableCell>
           <div className="flex flex-wrap gap-1">
             {conditions(f, t("anyRoute")).map((c) => (
@@ -187,6 +196,9 @@ export default function PlatformFlowsPage() {
           )}
         </TableCell>
         <TableCell>
+          {isSystemFlow(f) ? (
+            <span className="text-xs text-muted-foreground">{t("managedByPlatform")}</span>
+          ) : (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button variant="ghost" size="icon" className="h-8 w-8">
@@ -204,6 +216,7 @@ export default function PlatformFlowsPage() {
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+          )}
         </TableCell>
       </TableRow>
     )

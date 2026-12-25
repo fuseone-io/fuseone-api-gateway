@@ -142,3 +142,12 @@ describe("usePlatformFlowStore", () => {
     expect(usePlatformFlowStore.getState().flows.map((f) => f.id)).toEqual(["b"])
   })
 })
+
+describe("the platform's flow", () => {
+  it("is told by its mark", async () => {
+    const { isSystemFlow } = await import("@/lib/platform-flows")
+    expect(isSystemFlow({ id: "fuseone_platform", system: true, plugins: {} })).toBe(true)
+    expect(isSystemFlow({ id: "global-1", plugins: {} })).toBe(false)
+    expect(isSystemFlow({ id: "mine", system: false, plugins: {} })).toBe(false)
+  })
+})

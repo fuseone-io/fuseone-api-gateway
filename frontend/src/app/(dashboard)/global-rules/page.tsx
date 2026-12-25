@@ -46,9 +46,33 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { api } from "@/lib/api-client"
+import { globalPoliciesAreFlows } from "@/lib/environments"
+import { useEnvironmentStore } from "@/stores/environment-store"
 import type { APISIXGlobalRule } from "@/types/apisix"
 
 export default function GlobalRulesPage() {
+  const env = useEnvironmentStore((s) => s.environments.find((e) => e.id === s.activeEnvironmentId))
+  return globalPoliciesAreFlows(env) ? <GlobalPoliciesAreFlows /> : <GlobalRulesList />
+}
+
+/** On the FuseOne Gateway there are no global rules to list: they are flows. */
+function GlobalPoliciesAreFlows() {
+  const t = useTranslations("globalRules")
+  return (
+    <div className="space-y-6">
+      <PageHeader title={t("title")} description={t("description")} />
+      <div className="rounded-lg border bg-muted/30 p-6 space-y-3">
+        <h3 className="font-semibold">{t("areFlowsTitle")}</h3>
+        <p className="text-sm text-muted-foreground">{t("areFlowsBody")}</p>
+        <Button asChild>
+          <Link href="/platform-flows">{t("openFlows")}</Link>
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+function GlobalRulesList() {
   const t = useTranslations("globalRules")
   const tc = useTranslations("common")
   const [rules, setRules] = useState<APISIXGlobalRule[]>([])

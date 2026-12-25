@@ -221,25 +221,74 @@ func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Wr
 				return false, err
 			}
 		}
-		var (
-			tag pgconn.CommandTag
-			err error
-		)
-		switch {
-		case w.Delete:
-			tag, err = tx.Exec(ctx, `DELETE FROM gateway_resources
-				WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, w.Kind, w.ID)
-		case w.Create:
-			tag, err = tx.Exec(ctx, `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
-				VALUES ($1, $2, $3, $4, $5) ON CONFLICT (environment_id, kind, resource_id) DO NOTHING`,
-				env, w.Kind, w.ID, w.Value, next)
-			if err == nil && tag.RowsAffected() == 0 {
-				err = ErrExists
-			}
-		default:
-			tag, err = tx.Exec(ctx, upsertResource, env, w.Kind, w.ID, w.Value, next)
+		return applyWrite(ctx, tx, env, next, w)
+	})
+}
+
+// applyWrite stores or deletes one resource in tx: whether it changed.
+func applyWrite(ctx context.Context, tx pgx.Tx, env uuid.UUID, next int64, w Write) (bool, error) {
+	var (
+		tag pgconn.CommandTag
+		err error
+	)
+	switch {
+	case w.Delete:
+		tag, err = tx.Exec(ctx, `DELETE FROM gateway_resources
+			WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, w.Kind, w.ID)
+	case w.Create:
+		tag, err = tx.Exec(ctx, `INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+			VALUES ($1, $2, $3, $4, $5) ON CONFLICT (environment_id, kind, resource_id) DO NOTHING`,
+			env, w.Kind, w.ID, w.Value, next)
+		if err == nil && tag.RowsAffected() == 0 {
+			err = ErrExists
 		}
-		return err == nil && tag.RowsAffected() > 0, err
+	default:
+		tag, err = tx.Exec(ctx, upsertResource, env, w.Kind, w.ID, w.Value, next)
+	}
+	return err == nil && tag.RowsAffected() > 0, err
+}
+
+// BatchReader reads the environment's resources while a batch is planned,
+// under its revision lock.
+type BatchReader interface {
+	Reader
+	Entries(kind string) ([]Entry, error)
+}
+
+type txBatchReader struct{ txReader }
+
+func (r txBatchReader) Entries(kind string) ([]Entry, error) {
+	if err := checkKind(kind); err != nil {
+		return nil, err
+	}
+	return entriesIn(r.ctx, r.tx, r.env, kind)
+}
+
+// Batch applies the writes plan makes from what is stored, as one revision:
+// all of them or, on any error, none. plan runs under the environment's
+// revision lock; its writes are values or deletes (no Prepare or Check).
+// The revision moves only if something changed.
+func (r *GatewayConfigRepository) Batch(ctx context.Context, env uuid.UUID, plan func(BatchReader) ([]Write, error)) (int64, error) {
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		writes, err := plan(txBatchReader{txReader{ctx, tx, env}})
+		if err != nil {
+			return false, err
+		}
+		changed := false
+		for _, w := range writes {
+			if err := checkKind(w.Kind); err != nil {
+				return false, err
+			}
+			if w.Prepare != nil || w.Check != nil {
+				return false, fmt.Errorf("a batch write is a value or a delete")
+			}
+			c, err := applyWrite(ctx, tx, env, next, w)
+			if err != nil {
+				return false, err
+			}
+			changed = changed || c
+		}
+		return changed, nil
 	})
 }
 
@@ -259,6 +308,12 @@ func (r *GatewayConfigRepository) Delete(ctx context.Context, env uuid.UUID, kin
 // `all` (kind -> id -> value), in one revision; nothing moves if they already
 // were. Kinds absent from `all` are left alone.
 func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error) {
+	return r.ReplaceAllWith(ctx, env, all, nil)
+}
+
+// ReplaceAllWith includes writes to other kinds in the import transaction.
+// The plan observes existing resources under the same revision lock.
+func (r *GatewayConfigRepository) ReplaceAllWith(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage, plan func(BatchReader) ([]Write, error)) (int64, error) {
 	for kind := range all {
 		if err := checkKind(kind); err != nil {
 			return 0, err
@@ -266,6 +321,25 @@ func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID,
 	}
 	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		changed := false
+		if plan != nil {
+			extra, err := plan(txBatchReader{txReader{ctx, tx, env}})
+			if err != nil {
+				return false, err
+			}
+			for _, w := range extra {
+				if err := checkKind(w.Kind); err != nil {
+					return false, err
+				}
+				if _, replaced := all[w.Kind]; replaced || w.Prepare != nil || w.Check != nil {
+					return false, fmt.Errorf("expected a separate value or delete for %s", w.Kind)
+				}
+				wrote, err := applyWrite(ctx, tx, env, next, w)
+				if err != nil {
+					return false, err
+				}
+				changed = changed || wrote
+			}
+		}
 		for kind, byID := range all {
 			for id, value := range byID {
 				tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)
@@ -425,7 +499,11 @@ func (r *GatewayConfigRepository) Entries(ctx context.Context, env uuid.UUID, ki
 	if err := checkKind(kind); err != nil {
 		return nil, err
 	}
-	rows, err := r.pool.Query(ctx, `SELECT resource_id, value FROM gateway_resources
+	return entriesIn(ctx, r.pool, env, kind)
+}
+
+func entriesIn(ctx context.Context, q querier, env uuid.UUID, kind string) ([]Entry, error) {
+	rows, err := q.Query(ctx, `SELECT resource_id, value FROM gateway_resources
 		WHERE environment_id = $1 AND kind = $2 ORDER BY resource_id`, env, kind)
 	if err != nil {
 		return nil, err

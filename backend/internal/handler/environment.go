@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"time"
@@ -25,6 +26,19 @@ type EnvironmentHandler struct {
 	logger  *zap.Logger
 	// registry is set after the handler is created (avoids circular dep in main.go)
 	registry *service.APISIXClientRegistry
+	// toGateway runs when an environment moves to the FuseOne Gateway
+	// (its global rules become platform flows).
+	toGateway func(ctx context.Context, env uuid.UUID) error
+}
+
+// OnMoveToGateway sets what runs when an environment moves to the FuseOne
+// Gateway.
+func (h *EnvironmentHandler) OnMoveToGateway(f func(ctx context.Context, env uuid.UUID) error) {
+	h.toGateway = f
+}
+
+func movedToGateway(before, after string) bool {
+	return before != service.EngineFuseoneGW && after == service.EngineFuseoneGW
 }
 
 func NewEnvironmentHandler(
@@ -213,7 +227,7 @@ func (h *EnvironmentHandler) Update(c *gin.Context) {
 	if req.MetricsURL != nil {
 		existing.MetricsURL = *req.MetricsURL
 	}
-	engine := existing.Engine
+	engine, before := existing.Engine, existing.Engine
 	if req.Engine != nil {
 		engine = *req.Engine
 	}
@@ -230,6 +244,11 @@ func (h *EnvironmentHandler) Update(c *gin.Context) {
 	// Invalidate cached APISIX client for this environment
 	if h.registry != nil {
 		h.registry.Invalidate(id)
+	}
+	if h.toGateway != nil && movedToGateway(before, existing.Engine) {
+		if err := h.toGateway(c.Request.Context(), id); err != nil {
+			h.logger.Error("converting global rules to platform flows", zap.String("environment", id.String()), zap.Error(err))
+		}
 	}
 
 	idStr := id.String()

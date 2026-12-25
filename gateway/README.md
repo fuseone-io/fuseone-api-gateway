@@ -359,6 +359,17 @@ APISIX Admin API source has none.
 | `status` | `0` turns the flow off. |
 | `plugins` | Any plugin, configured as on a route (`_meta.filter` included). |
 
+On an environment served by fuseone-gw, global policies are platform flows: a `pre`
+flow with no condition runs exactly where a global rule does (before the route's
+plugins, phase by phase, on every route). The console converts an environment's
+global rules when it moves to fuseone-gw (and when the gateway-api starts), in one
+revision so no data plane runs a rule and its flow together: rule `<id>` becomes the
+flow `global-<id>` at priority 2^53-2, after the platform's own flow `fuseone_platform`
+(request id, metrics, tracing; priority 2^53-1, read-only, set from the tracing
+settings) and before every other flow. A global rule written to such an environment
+afterwards (a restore, a promotion, a script) is stored as its flow. fuseone-gw still
+runs any `global_rules` a snapshot carries.
+
 - **Order**, in each phase: global rules → `pre` flows → route (merged with the
   consumer's plugins once known) → `post` flows. The response phases (header, body, log)
   run in the same order.

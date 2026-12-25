@@ -35,3 +35,13 @@ describe("environment engines", () => {
     }
   })
 })
+
+describe("global policies", () => {
+  it("are platform flows on the FuseOne Gateway", async () => {
+    const { globalPoliciesAreFlows } = await import("@/lib/environments")
+    expect(globalPoliciesAreFlows({ engine: "fuseone-gw" })).toBe(true)
+    expect(globalPoliciesAreFlows({ engine: "apisix" })).toBe(false)
+    expect(globalPoliciesAreFlows({})).toBe(false)
+    expect(globalPoliciesAreFlows(undefined)).toBe(false)
+  })
+})

@@ -503,6 +503,53 @@ func BenchmarkSnapshotSince(b *testing.B) {
 	}
 }
 
+func TestGatewayConfigBatchIsOneRevisionPlannedUnderTheLock(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	_, _ = repo.Put(ctx, env, "global_rules", "1", raw(`{"id":"1","plugins":{}}`))
+	_, _ = repo.Put(ctx, env, "global_rules", "2", raw(`{"id":"2","plugins":{}}`))
+	move := func(r BatchReader) ([]Write, error) {
+		rules, err := r.Entries("global_rules")
+		if err != nil {
+			return nil, err
+		}
+		var ws []Write
+		for _, e := range rules {
+			ws = append(ws,
+				Write{Kind: "platform_flows", ID: "global-" + e.ID, Value: raw(`{"id":"global-` + e.ID + `"}`)},
+				Write{Kind: "global_rules", ID: e.ID, Delete: true})
+		}
+		return ws, nil
+	}
+	rev, err := repo.Batch(ctx, env, move)
+	if err != nil || rev != 3 {
+		t.Fatalf("batch: rev %d, err %v", rev, err)
+	}
+	snap, _ := repo.Snapshot(ctx, env)
+	var got map[string][]map[string]any
+	_ = json.Unmarshal(snap.JSON, &got)
+	if len(got["global_rules"]) != 0 || len(got["platform_flows"]) != 2 {
+		t.Fatalf("after the batch: %s", snap.JSON)
+	}
+	// nothing left to do: no new revision
+	if rev, err = repo.Batch(ctx, env, move); err != nil || rev != 3 {
+		t.Fatalf("empty batch: rev %d, err %v", rev, err)
+	}
+	// an error leaves everything as it was
+	_, _ = repo.Put(ctx, env, "global_rules", "3", raw(`{"id":"3"}`))
+	_, err = repo.Batch(ctx, env, func(r BatchReader) ([]Write, error) {
+		return []Write{{Kind: "global_rules", ID: "3", Delete: true}, {Kind: "nope", ID: "x"}}, nil
+	})
+	if err == nil {
+		t.Fatal("a write of an unknown kind went through")
+	}
+	if _, found, _ := repo.Get(ctx, env, "global_rules", "3"); !found {
+		t.Fatal("a failed batch deleted a resource")
+	}
+}
+
 // The referrer lookup of a DELETE (is this upstream still used?) is an
 // index lookup, not a scan of the environment's resources of that kind.
 func TestReferrerLookupsUseAnIndex(t *testing.T) {
