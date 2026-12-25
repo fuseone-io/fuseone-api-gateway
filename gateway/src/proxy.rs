@@ -181,6 +181,25 @@ const CONSUMER_HEADERS: [&str; 3] = [
     "x-consumer-custom-id",
 ];
 
+/// The request without a WebSocket (or other) upgrade, as APISIX sends it
+/// on a route without `enable_websocket`: no `Upgrade`, and no `Connection`
+/// naming it.
+fn without_upgrade(up: &mut RequestHeader) {
+    if up.remove_header(&http::header::UPGRADE).is_none() {
+        return;
+    }
+    let names_upgrade = up
+        .headers
+        .get_all(http::header::CONNECTION)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("upgrade"));
+    if names_upgrade {
+        up.remove_header(&http::header::CONNECTION);
+    }
+}
+
 /// `uri` without the query arguments named in `drop`.
 fn without_query_args(uri: &str, drop: &[String]) -> String {
     let Some((path, query)) = uri.split_once('?') else {
@@ -1179,6 +1198,9 @@ impl ProxyHttp for Gateway {
         let route = &ctx.cfg.routes[ctx.route.expect("routed")];
         let balancer = ctx.balancer.as_ref().expect("set in upstream_peer");
         let p = &ctx.plugin;
+        if !route.websocket {
+            without_upgrade(up);
+        }
 
         if let Some(m) = &p.upstream_method {
             if let Ok(method) = m.parse() {

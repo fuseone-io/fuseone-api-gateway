@@ -61,6 +61,10 @@ pub struct CompiledRoute {
     pub body_limit: Option<usize>,
     /// The WAF profile naming the route, else its service.
     pub waf: Option<Arc<crate::waf::Waf>>,
+    /// Whether a WebSocket upgrade is passed on: the route's
+    /// `enable_websocket`, else its service's. Otherwise the upstream gets
+    /// the request without `Upgrade`, as from APISIX.
+    pub websocket: bool,
     /// Set when the route cannot be served safely. The route stays in the
     /// router and answers 503, so its traffic never falls through to a
     /// broader route that lacks its plugins.
@@ -633,6 +637,10 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             balancer,
             body_limit: None,
             waf,
+            websocket: r
+                .enable_websocket
+                .or(service.and_then(|s| s.enable_websocket))
+                .unwrap_or(false),
             error,
         });
     }
@@ -888,6 +896,28 @@ mod tests {
             Ok(()) => 0,
             Err(reply) => reply.status,
         }
+    }
+
+    #[test]
+    fn enable_websocket_is_the_routes_else_its_services() {
+        let c = compile(
+            &snapshot(json!({
+                "routes": [
+                    {"id": "a", "uri": "/a", "upstream_id": "u", "enable_websocket": true},
+                    {"id": "b", "uri": "/b", "upstream_id": "u"},
+                    {"id": "c", "uri": "/c", "service_id": "s"},
+                    {"id": "d", "uri": "/d", "service_id": "s", "enable_websocket": false}
+                ],
+                "services": [{"id": "s", "upstream_id": "u", "enable_websocket": true}],
+                "upstreams": [{"id": "u", "nodes": {"up:80": 1}}]
+            })),
+            1,
+        );
+        let ws: Vec<bool> = ["/a", "/b", "/c", "/d"]
+            .iter()
+            .map(|p| route(&c, p).websocket)
+            .collect();
+        assert_eq!(ws, [true, false, true, false]);
     }
 
     fn limited(extra_route: Option<Value>, count: u64) -> Snapshot {

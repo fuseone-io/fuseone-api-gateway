@@ -265,6 +265,9 @@ pub struct Route {
     pub remote_addrs: Vec<String>,
     /// A Lua function: not supported, the route fails closed.
     pub filter_func: Option<String>,
+    /// Whether a WebSocket upgrade reaches the upstream; unset takes the
+    /// service's, and neither set means no.
+    pub enable_websocket: Option<bool>,
 }
 
 impl Route {
@@ -301,6 +304,8 @@ pub struct Service {
     pub upstream: Option<Upstream>,
     pub plugins: Map<String, Value>,
     pub hosts: Vec<String>,
+    /// The default of its routes' `enable_websocket`.
+    pub enable_websocket: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, PartialEq)]
