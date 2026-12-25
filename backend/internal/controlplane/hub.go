@@ -29,6 +29,15 @@ type Hub struct {
 	src  Snapshots
 	mu   sync.Mutex
 	envs map[uuid.UUID]*envState
+	// revoked, if set, tells the certificates no longer active: their
+	// subscriptions end at a refresh (a revocation notified while the
+	// listener was away is not missed)
+	revoked Revocations
+}
+
+// Revocations tells, of some certificate serials, those no longer active.
+type Revocations interface {
+	InactiveSerials(ctx context.Context, serials []string) ([]string, error)
 }
 
 type envState struct {
@@ -52,7 +61,14 @@ func (s *Sub) Updates() <-chan repository.ConfigSnapshot { return s.updates }
 // Kicked is closed when the subscription's certificate was revoked.
 func (s *Sub) Kicked() <-chan struct{} { return s.kicked }
 
+// deliver hands snap, unless the subscription was ended (revoked): it
+// gets no configuration after.
 func (s *Sub) deliver(snap repository.ConfigSnapshot) {
+	select {
+	case <-s.kicked:
+		return
+	default:
+	}
 	select {
 	case <-s.updates: // drop the one not taken yet
 	default:
@@ -62,6 +78,14 @@ func (s *Sub) deliver(snap repository.ConfigSnapshot) {
 
 func NewHub(src Snapshots) *Hub {
 	return &Hub{src: src, envs: map[uuid.UUID]*envState{}}
+}
+
+// WatchRevocations makes each refresh end, first, the subscriptions whose
+// certificate is no longer active, as r tells.
+func (h *Hub) WatchRevocations(r Revocations) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.revoked = r
 }
 
 // Subscribe registers a data plane (by certificate serial) on env and
@@ -149,14 +173,27 @@ func (h *Hub) Changed(ctx context.Context, env uuid.UUID) error {
 }
 
 // RefreshAll reloads every watched environment, for changes whose
-// notification was missed (listener reconnecting, periodic check).
+// notification was missed (listener reconnecting, periodic check); with
+// WatchRevocations, the subscriptions of certificates revoked meanwhile
+// end first, before any new configuration reaches them.
 func (h *Hub) RefreshAll(ctx context.Context) {
 	h.mu.Lock()
 	envs := make([]uuid.UUID, 0, len(h.envs))
-	for env := range h.envs {
+	var serials []string
+	for env, st := range h.envs {
 		envs = append(envs, env)
+		for sub := range st.subs {
+			serials = append(serials, sub.serial)
+		}
 	}
+	revoked := h.revoked
 	h.mu.Unlock()
+	if revoked != nil && len(serials) > 0 {
+		slices.Sort(serials)
+		if inactive, err := revoked.InactiveSerials(ctx, slices.Compact(serials)); err == nil && len(inactive) > 0 {
+			h.Kick(inactive)
+		}
+	}
 	for _, env := range envs {
 		_ = h.Changed(ctx, env)
 	}

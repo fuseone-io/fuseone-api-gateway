@@ -160,6 +160,13 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		case <-sub.Kicked():
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
 		case snap := <-sub.Updates():
+			// revoked meanwhile (both ready, select picks either): no
+			// configuration is sent after
+			select {
+			case <-sub.Kicked():
+				return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
+			default:
+			}
 			if snap.Revision <= sent {
 				continue
 			}

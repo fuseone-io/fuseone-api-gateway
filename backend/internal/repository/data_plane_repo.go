@@ -148,6 +148,20 @@ func (r *DataPlaneRepository) Revoke(ctx context.Context, env uuid.UUID, name st
 	return serials, tx.Commit(ctx)
 }
 
+// InactiveSerials is, of serials, those with no active certificate:
+// revoked, or not known (gone with their environment). One query.
+func (r *DataPlaneRepository) InactiveSerials(ctx context.Context, serials []string) ([]string, error) {
+	if len(serials) == 0 {
+		return nil, nil
+	}
+	rows, err := r.pool.Query(ctx, `SELECT s FROM unnest($1::text[]) AS s
+		WHERE NOT EXISTS (SELECT 1 FROM data_planes WHERE cert_serial = s AND revoked_at IS NULL)`, serials)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // Seen records a contact on the data plane's current stream: the revision
 // sent, the peer address and what the data plane reported about itself. A
 // contact on an older stream, not yet gone, is ignored.
