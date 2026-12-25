@@ -738,7 +738,7 @@ not set it.
 | opa | ✅ | Open Policy Agent decisions: APISIX's input (request with its current headers, var, route/service/consumer), status_code, reason and headers of a refusal, send_headers_upstream |
 | ldap-auth | ✅ | HTTP Basic checked with an LDAP simple bind (own client, kept connections, ldaps with use_tls/tls_verify), consumer by `user_dn`, hide_credentials |
 | authz-keycloak | ✅ | UMA ticket with `response_mode=permissions` and the granted scopes checked; static permissions or lazy_load_paths (service account token kept and refreshed), discovery, http_method_as_scope, PERMISSIVE, access_denied_redirect_uri, password grant URI |
-| oidc-jwt | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's JWT plan: access tokens of Keycloak, Okta, Auth0, Entra ID or any OIDC provider verified with the provider's JWKS; iss, aud, exp/nbf, Keycloak's typ; the client claim names the consumer (`{"client_id": ...}` credential); required roles, Keycloak client roles and scopes (403); Entra `{tenantid}` issuers and allowed_tenants; claims_to_headers |
+| oidc-jwt | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's JWT plan: access tokens of Keycloak, Okta, Auth0, Entra ID or any OIDC provider verified with the provider's JWKS; iss, aud, exp/nbf, Keycloak's typ; the client claim names the consumer (`{"client_id": ...}` credential); required roles, Keycloak client roles and scopes (403); Entra `{tenantid}` issuers and allowed_tenants; claims_to_headers; the token's client in `$ctx_oauth_client_id` |
 | http-logger | ✅ | full log or `log_format`/`log_format_extra` (`$var`, nested), request/response bodies with expressions, `match`, json or new_line batches, auth_header; APISIX's batch processor (size, inactive_timeout, buffer_duration, retries, 8192 pending) |
 | tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name) |
 | syslog | ✅ | RFC 5424 lines (`<46>1 time host apisix pid - - json`), TCP (one connection kept) or UDP; the entries buffered until `flush_limit` bytes (4096: set 1 to send each batch), `drop_limit`, retries as lua-resty-logger-socket; on stream routes too |
@@ -752,8 +752,10 @@ not set it.
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
+| hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
 | script | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's Groovy/JavaScript policies: JavaScript (QuickJS) run on the request, the answer's headers, its body and after it; reads the gateway's variables, sets headers, path, status and `$ctx_` variables, or answers; time, memory and stack limits, no I/O; fails closed (see below) |
+| client-ip-allowlist | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's client IP allowlist: the source IPs and networks each OAuth2 client may call from; the client from oidc-jwt's token, the consumer, a variable, or the token request itself on an authorization server's `/token` route (Basic, form `client_id` and `client_assertion` must agree; ambiguous requests refused); unknown clients denied or allowed (see below) |
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
 | opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
 | fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
@@ -872,6 +874,105 @@ record (`callouts`, and the `callout` query), to one JSON line each on the
 `fuseone_gw_callout_total{route,outcome}` and
 `fuseone_gw_callout_duration_seconds{route}`. A call in the background is counted and
 logged when it ends.
+
+### client-ip-allowlist
+
+The source addresses each OAuth2 client may call from (ported from FuseOne's
+Gravitee policy). The address is the client's as the gateway sees it, `remote_addr`
+after real-ip: put real-ip on the route to read a load balancer's header, never the
+header itself. An IPv4-mapped address (`::ffff:10.0.0.1`) matches IPv4 rules.
+
+```json
+{"client-ip-allowlist": {
+  "client_id_source": "oauth",
+  "rules": [
+    {"client_id": "app-a", "ips": "10.0.0.1, 200.10.0.0/24, 2001:db8::/32"},
+    {"client_id": "app-b", "ips": ["172.16.0.0/12"]}
+  ],
+  "unknown_client_action": "deny"
+}}
+```
+
+| Setting | Default | |
+| --- | --- | --- |
+| `client_id_source` | `oauth` | `oauth`: the client id oidc-jwt read from the token it validated (`$ctx_oauth_client_id`: the id that named the consumer, else the claim's only value); `consumer`: the consumer's username; `var`: the variable `client_id_var`; `token_request`: see below |
+| `client_id_var` | | for `var`, e.g. `http_x_client_id` or `ctx_tenant` |
+| `rules[]` | | `client_id` and `ips`: a list, or one string separated by commas, semicolons or spaces |
+| `unknown_client_action` | `deny` | `deny`: only registered clients pass; `allow`: the rules bind only the registered ones |
+| `rejected_code` | `403` | for forbidden, unknown and mismatched clients |
+| `max_body_size` | `16384` | `token_request` only: larger bodies answer 413 |
+
+Rows of the same client add up. A client with no address is denied everything; an entry
+that is not an address or network refuses the configuration (Gravitee ignored it and
+logged). Registered ids are trimmed; request ids never are, and case matters.
+
+With `token_request` the plugin goes on the route of the authorization server's token
+endpoint (Keycloak's `/realms/<realm>/protocol/openid-connect/token`), and only there:
+every request without a supported grant answers 400, so a route that also covers
+introspection, revocation or logout would break them. The client id is read from
+`Authorization: Basic`, the form's `client_id` and the `iss` and `sub` of a
+`client_assertion` (its signature is the server's to check), and the request passes only
+when the server cannot read it as another client:
+
+- grants: `client_credentials`, `authorization_code`, `refresh_token`, `password`,
+  token-exchange, device_code and CIBA. Others, or none, answer 400 (Keycloak's
+  `uma-ticket` names the client by the Bearer, and would ignore the form's `client_id`);
+- Basic, form and assertion naming different clients: `CLIENT_ID_MISMATCH`;
+- a Basic client id with `%` or `+` (Keycloak versions differ on decoding it), a Basic
+  without `:` or not base64, more than one Authorization header, a repeated
+  `client_id`, `client_assertion` or `grant_type`, a bad `%` escape, an unreadable
+  assertion, or a client parameter (`client_id`, `client_secret`, `client_assertion*`,
+  `grant_type`) in the query string: 400. Field names are decoded (`client%5Fid` is
+  `client_id`);
+- `OPTIONS` (the CORS preflight) goes on.
+
+Refusals answer `{"message": ..., "error_key": ...}`:
+
+| `error_key` | Status | When |
+| --- | --- | --- |
+| `CLIENT_IP_ALLOWLIST_FORBIDDEN` | `rejected_code` | a registered client from an address not in its rule |
+| `CLIENT_IP_ALLOWLIST_UNKNOWN_CLIENT` | `rejected_code` | an unregistered client, with `deny` |
+| `CLIENT_IP_ALLOWLIST_CLIENT_ID_MISMATCH` | `rejected_code` | a token request naming two clients |
+| `CLIENT_IP_ALLOWLIST_NO_CLIENT_ID` | 401 | no client id (with `oauth`: the plugin without oidc-jwt before it) |
+| `CLIENT_IP_ALLOWLIST_UNSUPPORTED_GRANT` | 400 | a token request without a supported grant |
+| `CLIENT_IP_ALLOWLIST_INVALID_REQUEST` | 400 | an ambiguous token request |
+| `CLIENT_IP_ALLOWLIST_BODY_TOO_LARGE` | 413 | a token request over `max_body_size` |
+
+The client is left in `$ctx_client_ip_allowlist_client_id` and its address in
+`$ctx_client_ip_allowlist_client_ip`; each refusal is logged (target
+`fuseone_gw::client_ip_allowlist`) and counted in `fuseone_gw_client_ip_allowlist_total`
+by route and outcome. The rules are compiled once per configuration: a request costs a
+map lookup and a few comparisons, and nothing is ever resolved by DNS.
+### hmac-signature
+
+Checks a webhook's signature: the HMAC its sender computed over the body with a secret
+both share. Ported from FuseOne's Gravitee policy, with the common senders' schemes:
+
+| `scheme` | Header (default) | Signed | Signature |
+|---|---|---|---|
+| `plain` | `x-signature` | the body | `prefix` + `encoding` of the `algorithm` HMAC |
+| `github` | `x-hub-signature-256` | the body | `sha256=<hex>`, SHA-256 |
+| `stripe` | `stripe-signature` | `<t>.<body>` | `t=<unix>,v1=<hex>` (several `v1` while Stripe rolls a secret), SHA-256 |
+| `slack` | `x-slack-signature` | `v0:<timestamp>:<body>` | `v0=<hex>`, SHA-256; the timestamp in `x-slack-request-timestamp` |
+| `shopify` | `x-shopify-hmac-sha256` | the body | base64, SHA-256 |
+
+| Setting | |
+|---|---|
+| `secret`, `secrets` | the shared secret, or several (a new and an old one while it is rotated): any of them signs. `$secret://` and `$env://` references work as elsewhere; one that could not be resolved makes the route fail to load (never a key) |
+| `header` | the scheme's |
+| `algorithm` | `plain` only: `sha1`, `sha256` (default), `sha384`, `sha512` |
+| `encoding` | `plain` only: `hex` (default, any case), `base64`, `base64url` |
+| `prefix` | `plain` only: text before the signature (`sha1=`) |
+| `tolerance` | 300: seconds a Stripe or Slack timestamp may be from now (0: not checked) |
+| `max_body_size` | 1 MiB: a larger body is answered 413, not signed in part |
+| `rejected_code`, `rejected_msg` | 401, `Invalid signature` |
+
+Gravitee's defaults were `X-Front-Signature`, SHA-1 and base64:
+`{"secret": "...", "header": "X-Front-Signature", "algorithm": "sha1", "encoding": "base64"}`.
+Signatures are compared in constant time, every secret against every signature given.
+Priority 2540, with the auth plugins. Refusals log a JSON line at warn on
+`fuseone_gw::hmac_signature`; `fuseone_gw_hmac_signature_total{route,outcome}` counts
+`ok`, `missing`, `malformed`, `invalid`, `stale` and `too_large`.
 
 ### script
 

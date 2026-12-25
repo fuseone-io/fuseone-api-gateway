@@ -1781,6 +1781,109 @@ fn http_callout_runs_on_the_response_and_after_it() {
 }
 
 #[test]
+fn hmac_signature_checks_webhook_bodies() {
+    use openssl::{hash::MessageDigest, pkey::PKey, sign::Signer};
+    let mut config = base_config(start_echo_upstream());
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "hook", "uri": "/hook", "upstream_id": "u1",
+        "plugins": {"hmac-signature": {"scheme": "github", "secret": "gh-secret"}}
+    }));
+    let gw = start_gateway(config);
+    let body = r#"{"action":"opened","number":7}"#;
+    let key = PKey::hmac(b"gh-secret").unwrap();
+    let mut s = Signer::new(MessageDigest::sha256(), &key).unwrap();
+    s.update(body.as_bytes()).unwrap();
+    let sig: String = s
+        .sign_to_vec()
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let post = |sig: &str, body: &str| {
+        client()
+            .post(format!("{}/hook", gw.base))
+            .header("x-hub-signature-256", format!("sha256={sig}"))
+            .body(body.to_string())
+            .send()
+            .unwrap()
+    };
+    let ok = post(&sig, body);
+    assert_eq!(ok.status(), 200);
+    let echo: Value = ok.json().unwrap();
+    assert_eq!(echo["body"], body, "the body goes on unchanged");
+    assert_eq!(
+        post(&sig, r#"{"action":"closed","number":7}"#).status(),
+        401
+    );
+    let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+    for outcome in ["ok", "invalid"] {
+        let line =
+            format!("fuseone_gw_hmac_signature_total{{outcome=\"{outcome}\",route=\"hook\"}} 1");
+        assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn client_ip_allowlist_checks_token_requests() {
+    let mut config = base_config(start_echo_upstream());
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "kc-token", "uri": "/realms/r/protocol/openid-connect/token", "upstream_id": "u1",
+        "plugins": {"client-ip-allowlist": {
+            "client_id_source": "token_request", "max_body_size": 256,
+            "rules": [{"client_id": "app-a", "ips": "127.0.0.1"},
+                      {"client_id": "app-b", "ips": "10.0.0.0/8"}]}}
+    }));
+    let gw = start_gateway(config);
+    let url = format!("{}/realms/r/protocol/openid-connect/token", gw.base);
+    let post = |body: &str| {
+        client()
+            .post(&url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body.to_string())
+            .send()
+            .unwrap()
+    };
+    let ok = post("grant_type=client_credentials&client_id=app-a&client_secret=s");
+    assert_eq!(ok.status(), 200);
+    let echo: Value = ok.json().unwrap();
+    assert_eq!(
+        echo["body"], "grant_type=client_credentials&client_id=app-a&client_secret=s",
+        "the form goes on unchanged"
+    );
+    let refused = post("grant_type=client_credentials&client_id=app-b");
+    assert_eq!(refused.status(), 403);
+    let v: Value = refused.json().unwrap();
+    assert_eq!(v["error_key"], "CLIENT_IP_ALLOWLIST_FORBIDDEN");
+    assert_eq!(
+        post("grant_type=urn:ietf:params:oauth:grant-type:uma-ticket&client_id=app-a").status(),
+        400
+    );
+    let big = format!(
+        "grant_type=client_credentials&client_id=app-a&pad={}",
+        "x".repeat(400)
+    );
+    assert_eq!(post(&big).status(), 413);
+    let preflight = client()
+        .request(reqwest::Method::OPTIONS, &url)
+        .send()
+        .unwrap();
+    assert_eq!(preflight.status(), 200);
+    let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+    for outcome in [
+        "ok",
+        "forbidden",
+        "unsupported_grant",
+        "too_large",
+        "preflight",
+    ] {
+        let line = format!(
+            "fuseone_gw_client_ip_allowlist_total{{outcome=\"{outcome}\",route=\"kc-token\"}} 1"
+        );
+        assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+#[test]
 fn geoip_restriction_filters_clients_by_where_they_are() {
     let mut config = base_config(start_echo_upstream());
     config["routes"].as_array_mut().unwrap().push(json!({

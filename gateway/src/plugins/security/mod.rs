@@ -3,6 +3,7 @@
 
 //! Plugins that refuse requests: CORS, CSRF, allow/deny lists, validation.
 
+pub mod client_ip_allowlist;
 pub mod consumer_restriction;
 pub mod cors;
 pub mod csrf;

@@ -108,22 +108,24 @@ export function PluginFormRenderer({
   onChange,
   readOnly,
 }: PluginFormRendererProps) {
+  const displayed = formDef.displayConfig?.(config) ?? config
   const setField = useCallback(
     (key: string, value: unknown) => {
-      onChange(setNestedValue(config, key, value))
+      const next = setNestedValue(config, key, value)
+      onChange(formDef.afterEdit?.(next, key) ?? next)
     },
-    [config, onChange]
+    [config, onChange, formDef]
   )
 
   return (
     <div className="space-y-4">
       {formDef.groups
-        .filter((g) => isVisible(g.visibleWhen, config))
+        .filter((g) => isVisible(g.visibleWhen, displayed))
         .map((group) => (
           <FieldGroupRenderer
             key={group.title}
             group={group}
-            config={config}
+            config={displayed}
             setField={setField}
             readOnly={readOnly}
           />

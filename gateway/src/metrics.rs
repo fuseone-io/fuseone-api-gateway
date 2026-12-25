@@ -40,6 +40,8 @@ pub struct Metrics {
     pub script_seconds: HistogramVec,
     pub geoip: IntCounterVec,
     pub geoip_reloads: IntCounterVec,
+    pub client_ip_allowlist: IntCounterVec,
+    pub hmac_signatures: IntCounterVec,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -192,11 +194,26 @@ pub fn metrics() -> &'static Metrics {
             &["route", "outcome"]
         )
         .unwrap(),
+        hmac_signatures: register_int_counter_vec!(
+            "fuseone_gw_hmac_signature_total",
+            "hmac-signature checks, by route and outcome: ok, missing, \
+             malformed, invalid, stale or too_large",
+            &["route", "outcome"]
+        )
+        .unwrap(),
         scripts: register_int_counter_vec!(
             "fuseone_gw_script_total",
             "script plugin calls, by route, phase and outcome: ok, responded, \
              error, timeout or memory",
             &["route", "phase", "outcome"]
+        )
+        .unwrap(),
+        client_ip_allowlist: register_int_counter_vec!(
+            "fuseone_gw_client_ip_allowlist_total",
+            "client-ip-allowlist checks, by route and outcome: ok, unknown_allowed, \
+             preflight, forbidden, unknown_client, mismatch, no_client_id, \
+             unsupported_grant, invalid_request or too_large",
+            &["route", "outcome"]
         )
         .unwrap(),
         geoip: register_int_counter_vec!(

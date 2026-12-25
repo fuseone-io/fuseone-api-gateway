@@ -733,6 +733,9 @@ pub fn build(
         "geoip-restriction" => Ok(Some(Box::new(
             security::geoip_restriction::GeoipRestriction::from_conf(conf)?,
         ))),
+        "client-ip-allowlist" => Ok(Some(Box::new(
+            security::client_ip_allowlist::ClientIpAllowlist::from_conf(conf)?,
+        ))),
         "ip-restriction" => Ok(Some(Box::new(restrictions::IpRestriction::from_conf(
             conf,
         )?))),
@@ -767,6 +770,9 @@ pub fn build(
         "opa" => Ok(Some(Box::new(opa::Opa::from_conf(conf)?))),
         "ldap-auth" => Ok(Some(Box::new(ldap_auth::LdapAuth::from_conf(conf)?))),
         "oidc-jwt" => Ok(Some(Box::new(oidc_jwt::OidcJwt::from_conf(conf)?))),
+        "hmac-signature" => Ok(Some(Box::new(
+            auth::hmac_signature::HmacSignature::from_conf(conf).map_err(BuildError::Invalid)?,
+        ))),
         "authz-keycloak" => Ok(Some(Box::new(authz_keycloak::AuthzKeycloak::from_conf(
             conf,
         )?))),

@@ -2684,6 +2684,264 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   // ─── FuseOne Custom Plugins ─────────────────────────────────
 
+  // ─── FuseOne Gateway only ─────────────────────────────────────
+
+  "script": {
+    "overview": "Script runs JavaScript inside the gateway for the logic a setting cannot express. The script declares the phases it needs as functions: request(r) before proxying, response(r) once the upstream answered, body(r, text) on the whole answer body, and log(r) after the answer was sent. It reads any gateway variable, sets headers, the path, the status and $ctx_ variables, or answers on its own. Each call is bounded in time and memory and has no network or file access. Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Reject requests a combination of headers, claims and variables does not allow",
+      "Set a tier or tenant variable for rate limits, routing and logs",
+      "Remove internal fields from JSON answers or reshape them for a client",
+      "Log a line only for the requests that matter"
+    ],
+    "bestPractices": [
+      "Keep scripts short and stateless: globals are per worker thread and are not shared",
+      "Prefer a plugin setting when one exists; use the script for what is left",
+      "Keep on_error on fail for checks, so a broken script refuses rather than lets through",
+      "Raise max_body_size only on routes whose answers need the body phase"
+    ],
+    "cautions": [
+      "The body phase runs after the status and headers were sent: it can change the body only",
+      "A script past its time or memory limit is stopped, and the request answers 500 with on_error: fail",
+      "Runs on the FuseOne Gateway only: environments on the Admin API engine do not have it"
+    ],
+    "examples": [
+      {
+        "title": "Require a tenant",
+        "description": "Refuse requests without X-Tenant and tag the rest",
+        "config": {
+          "source": "function request(r) {\n  if (r.header(\"x-tenant\") === undefined) return r.respond(400, { error: \"tenant\" })\n  r.setVar(\"tier\", r.consumer === \"acme\" ? \"gold\" : \"free\")\n}"
+        }
+      },
+      {
+        "title": "Hide internal fields",
+        "description": "Drop a field from JSON answers",
+        "config": {
+          "source": "function body(r, text) {\n  const o = JSON.parse(text)\n  delete o.internal\n  return JSON.stringify(o)\n}",
+          "max_body_size": 262144
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "http-callout",
+      "response-rewrite",
+      "proxy-rewrite"
+    ]
+  },
+
+  "client-cert": {
+    "overview": "Client Certificate checks the certificate a client presents, per route: that it chains to your authorities, is within its validity dates, has an allowed common name, is not revoked (CRL or OCSP, cached), and, with token binding, that the access token was issued to that certificate (RFC 8705). The certificate can come from the TLS handshake (mTLS on the certificate entry) or from a proxy in front that ends TLS: ingress-nginx, Cloudflare and Envoy headers are read, from the trusted proxies only. Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Let only devices or partners with certificates from your CA call an API",
+      "Refuse revoked certificates with your CA's CRL or OCSP responder",
+      "Bind OAuth2 access tokens to the client's certificate so stolen tokens cannot be replayed",
+      "Check certificates forwarded by Cloudflare, an ingress or a load balancer that ends TLS"
+    ],
+    "bestPractices": [
+      "With a proxy's header, always set the trusted proxies: anyone reaching the gateway past the proxy could send the header",
+      "Bound revocation calls with allowed hosts, and keep the cache on",
+      "Put an authentication plugin on the route with token binding: the token itself is verified there"
+    ],
+    "cautions": [
+      "With on_unavailable: pass, a CRL or OCSP outage lets certificates through without a revocation check",
+      "Runs on the FuseOne Gateway only: environments on the Admin API engine do not have it"
+    ],
+    "examples": [
+      {
+        "title": "Partners behind Cloudflare",
+        "description": "Cloudflare's forwarded certificate, from its ranges only",
+        "config": {
+          "source": "header",
+          "header": "cf-client-cert-der-base64",
+          "trusted_addresses": [
+            "173.245.48.0/20"
+          ],
+          "ca": "-----BEGIN CERTIFICATE-----...",
+          "allowed_cn": [
+            "acme",
+            "globex"
+          ]
+        }
+      },
+      {
+        "title": "mTLS with OCSP and bound tokens",
+        "description": "The handshake's certificate, checked with OCSP, bound to the access token",
+        "config": {
+          "revocation": {
+            "mode": "ocsp",
+            "allowed_hosts": [
+              "pki.example.com"
+            ]
+          },
+          "token_binding": {
+            "header": "authorization"
+          }
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "oidc-jwt",
+      "client-ip-allowlist",
+      "ip-restriction"
+    ]
+  },
+
+  "hmac-signature": {
+    "overview": "Webhook Signature checks the HMAC a webhook's sender computed over the body with a secret you share. Presets for GitHub, Stripe, Slack and Shopify know each sender's header, format and signed payload, including Stripe's and Slack's timestamps; the custom scheme takes any algorithm, encoding and prefix. Several secrets can be accepted while one is rotated, and signatures are compared in constant time. Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Accept GitHub, Stripe, Slack or Shopify webhooks only when they are signed",
+      "Check signatures of your own services' callbacks",
+      "Rotate a webhook secret without dropping deliveries"
+    ],
+    "bestPractices": [
+      "Keep secrets in a secret manager and reference them ($secret://)",
+      "Keep the timestamp tolerance for Stripe and Slack to refuse replays",
+      "Set max_body_size above your largest webhook: larger bodies are refused, never signed in part"
+    ],
+    "cautions": [
+      "The signature covers the body as sent: plugins that rewrite the request body must run after it",
+      "Runs on the FuseOne Gateway only: environments on the Admin API engine do not have it"
+    ],
+    "examples": [
+      {
+        "title": "GitHub",
+        "description": "X-Hub-Signature-256 of the body",
+        "config": {
+          "scheme": "github",
+          "secret": "$secret://vault/1/github-webhook"
+        }
+      },
+      {
+        "title": "Stripe with a rotated secret",
+        "description": "Two secrets while the old one is retired",
+        "config": {
+          "scheme": "stripe",
+          "secrets": [
+            "whsec_new",
+            "whsec_old"
+          ],
+          "tolerance": 300
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "hmac-auth",
+      "request-validation",
+      "ip-restriction"
+    ]
+  },
+
+  "client-ip-allowlist": {
+    "overview": "Client IP Allowlist restricts, per OAuth2 client, the source addresses it may call from. The client is read from the token oidc-jwt validated, from the application, from a variable, or from the token request itself on the authorization server's /token route, where Basic credentials, the form's client_id and a client_assertion must agree and ambiguous requests are refused. Unknown clients are denied, or let through when only the registered ones are bound. Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Let a partner's client call only from its data centers' addresses",
+      "Refuse token requests for a client from addresses it never uses",
+      "Bind internal clients to private networks while public clients stay open"
+    ],
+    "bestPractices": [
+      "Put one instance on the API routes (after oidc-jwt) and one on the /token route (token request source)",
+      "On the token route, apply it to /token only: other endpoints have no grant and are refused",
+      "Behind a load balancer, put real-ip on the route so the client's address is the one checked"
+    ],
+    "cautions": [
+      "A client with no address in its rule is denied everything",
+      "Client ids are compared exactly: case and spaces matter on requests",
+      "Runs on the FuseOne Gateway only: environments on the Admin API engine do not have it"
+    ],
+    "examples": [
+      {
+        "title": "API calls",
+        "description": "The client of the validated token, from its addresses only",
+        "config": {
+          "client_id_source": "oauth",
+          "rules": [
+            {
+              "client_id": "partner-a",
+              "ips": "200.10.0.0/24"
+            },
+            {
+              "client_id": "batch",
+              "ips": [
+                "10.0.0.0/8"
+              ]
+            }
+          ]
+        }
+      },
+      {
+        "title": "Token endpoint",
+        "description": "On Keycloak's /token route",
+        "config": {
+          "client_id_source": "token_request",
+          "rules": [
+            {
+              "client_id": "partner-a",
+              "ips": "200.10.0.0/24"
+            }
+          ],
+          "unknown_client_action": "allow"
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "oidc-jwt",
+      "real-ip",
+      "ip-restriction"
+    ]
+  },
+
+  "geoip-restriction": {
+    "overview": "GeoIP Restriction allows or denies clients by where they are: their country, their continent, or a distance from a point. The location comes from a MaxMind database (GeoLite2 or GeoIP2) the gateway loads and reloads when it changes. Deny rules win; with allow rules, clients in none of them are refused. Every plugin can also read the client's geoip_* variables (country, region, city, coordinates). Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Serve an API only in the countries where your service is offered",
+      "Block countries a compliance rule names",
+      "Allow an internal tool only near your offices",
+      "Tag logs or route traffic by the client's country with $geoip_country_code"
+    ],
+    "bestPractices": [
+      "Behind a CDN or load balancer, put real-ip on the route so the client's address is located",
+      "Keep the database current (geoipupdate): the gateway reloads it by itself",
+      "Turn fail_on_unknown off on routes that private networks call"
+    ],
+    "cautions": [
+      "The gateway needs a GeoIP database (--geoip-database): without one, routes with this plugin are not served",
+      "GeoIP is approximate: VPNs and proxies place clients elsewhere",
+      "Runs on the FuseOne Gateway only: environments on the Admin API engine do not have it"
+    ],
+    "examples": [
+      {
+        "title": "South America only",
+        "description": "Clients of the continent, private addresses let through",
+        "config": {
+          "allow": [
+            {
+              "continent": "SA"
+            }
+          ],
+          "fail_on_unknown": false
+        }
+      },
+      {
+        "title": "Near the office",
+        "description": "Within 50 km of São Paulo",
+        "config": {
+          "allow": [
+            {
+              "latitude": -23.55,
+              "longitude": -46.63,
+              "distance": 50000
+            }
+          ]
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "ip-restriction",
+      "real-ip",
+      "client-ip-allowlist"
+    ]
+  },
+
   "http-callout": {
     overview:
       "HTTP Callout makes HTTP(S) calls to external services during API request processing. This enables request enrichment (adding user metadata from a profile service), external authorization (calling a custom auth endpoint), data validation (verifying input against a business rules engine), and webhook notifications (fire-and-forget calls to notification services). The callout response can be cached and fields can be extracted via JSONPath and injected into the upstream request headers. Built-in SSRF protection blocks callouts to private IP ranges.",
