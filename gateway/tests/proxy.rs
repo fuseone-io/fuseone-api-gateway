@@ -723,6 +723,343 @@ fn tls_negotiates_post_quantum_key_exchange() {
     assert!(pq.ends_with(" 2"), "two PQ handshakes: {pq}");
 }
 
+// ---- mTLS ---------------------------------------------------------------
+
+use fuseone_gw::tls::testcert;
+
+type Pair = (String, String);
+
+struct MtlsGateway {
+    _gw: Gateway,
+    port: u16,
+    ca: Pair,
+}
+
+/// HTTPS on `mtls.test` (certificate required), `open.mtls.test` (required
+/// but for `/public/`), `deep.mtls.test` (depth 0) and `api.test` (none).
+fn start_mtls_gateway() -> MtlsGateway {
+    let ca = testcert::ca("Test CA");
+    let up = start_echo_upstream();
+    let mut config = base_config(up);
+    let server = |sni: &str, client: Value| {
+        let (cert, key) = self_signed(&[sni]);
+        let mut s = json!({"id": sni, "snis": [sni], "cert": cert, "key": key});
+        if !client.is_null() {
+            s["client"] = client;
+        }
+        s
+    };
+    config["ssls"] = json!([
+        server("mtls.test", json!({"ca": ca.0})),
+        server(
+            "open.mtls.test",
+            json!({"ca": ca.0, "skip_mtls_uri_regex": ["^/public/"]})
+        ),
+        server("deep.mtls.test", json!({"ca": ca.0, "depth": 0})),
+        server("api.test", Value::Null),
+    ]);
+    let headers = json!({"set": {
+        "X-Client-DN": "$ssl_client_s_dn",
+        "X-Client-Verify": "$ssl_client_verify",
+        "X-Client-Serial": "$ssl_client_serial",
+        "X-SNI": "$ssl_server_name"
+    }});
+    let routes = config["routes"].as_array_mut().unwrap();
+    routes.push(json!({"id": "who", "uri": "/who", "upstream_id": "u1",
+                       "plugins": {"response-rewrite": {"headers": headers}}}));
+    routes.push(
+        json!({"id": "named", "uri": "/public/named", "upstream_id": "u1",
+        "plugins": {
+            "client-cert": {"allowed_cn": ["alice"], "rejected_code": 403},
+            "response-rewrite": {"headers": {"set": {"X-CN": "$ctx_client_cert_cn"}}}
+        }}),
+    );
+    routes.push(json!({"id": "public", "uri": "/public/*", "upstream_id": "u1"}));
+    let port = free_port();
+    let listen = format!("127.0.0.1:{port}");
+    let gw = start_gateway_with(config, &["--listen-tls", listen.as_str()]);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while mtls_get(port, "api.test", "api.test", "/get", None).is_err() {
+        assert!(Instant::now() < deadline, "TLS listener did not start");
+        thread::sleep(Duration::from_millis(50));
+    }
+    MtlsGateway { _gw: gw, port, ca }
+}
+
+/// GET `path` with `host`, over TLS to `sni`, with a client certificate
+/// (key, certificate and the chain after it) or none. The status (0 when
+/// the gateway closed the connection without an answer) and the whole answer.
+fn mtls_get(
+    port: u16,
+    sni: &str,
+    host: &str,
+    path: &str,
+    client: Option<(&Pair, &[&str])>,
+) -> Result<(u16, String), String> {
+    let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+    b.set_verify(SslVerifyMode::NONE);
+    if let Some(((cert, key), chain)) = client {
+        b.set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        b.set_private_key(&openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+        for c in chain {
+            b.add_extra_chain_cert(openssl::x509::X509::from_pem(c.as_bytes()).unwrap())
+                .unwrap();
+        }
+    }
+    let connector = b.build();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut cfg = connector.configure().unwrap();
+    cfg.set_verify_hostname(false);
+    let mut tls = cfg.connect(sni, tcp).map_err(|e| e.to_string())?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    if tls.write_all(request.as_bytes()).is_err() {
+        return Ok((0, String::new()));
+    }
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw);
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok((status, raw.into_owned()))
+}
+
+fn tls_status(r: Result<(u16, String), String>) -> u16 {
+    r.map_or(0, |(s, _)| s)
+}
+
+#[test]
+fn mtls_requires_a_certificate_of_the_ca_in_the_handshake() {
+    let t = start_mtls_gateway();
+    let alice = testcert::client("alice", &t.ca, 30, 0x2a);
+    let (code, raw) = mtls_get(
+        t.port,
+        "mtls.test",
+        "mtls.test",
+        "/who",
+        Some((&alice, &[])),
+    )
+    .unwrap();
+    assert_eq!(code, 200, "{raw}");
+    let raw = raw.to_ascii_lowercase();
+    for line in [
+        "x-client-dn: cn=alice,o=fuseone test,c=br\r\n",
+        "x-client-verify: success\r\n",
+        "x-client-serial: 2a\r\n",
+        "x-sni: mtls.test\r\n",
+    ] {
+        assert!(raw.contains(line), "{line:?} in {raw}");
+    }
+
+    // no certificate, another CA's, an expired one: no answer
+    let other = testcert::ca("Other CA");
+    let mallory = testcert::client("mallory", &other, 30, 3);
+    let expired = testcert::client("alice", &t.ca, -2, 4);
+    for client in [None, Some((&mallory, &[][..])), Some((&expired, &[][..]))] {
+        let r = mtls_get(t.port, "mtls.test", "mtls.test", "/who", client);
+        assert_eq!(tls_status(r), 0, "refused in the handshake");
+    }
+    // an entry without the check answers without a certificate
+    assert_eq!(
+        tls_status(mtls_get(t.port, "api.test", "api.test", "/get", None)),
+        200
+    );
+}
+
+#[test]
+fn mtls_skip_uri_regex_lets_some_paths_through() {
+    let t = start_mtls_gateway();
+    let get = |path: &str, client| {
+        tls_status(mtls_get(
+            t.port,
+            "open.mtls.test",
+            "open.mtls.test",
+            path,
+            client,
+        ))
+    };
+    assert_eq!(get("/public/a", None), 200);
+    assert_eq!(get("/get", None), 400, "no certificate");
+    // an encoded slash is still checked against the pattern
+    assert_eq!(get("/public%2Fa", None), 400);
+    let other = testcert::ca("Other CA");
+    let mallory = testcert::client("mallory", &other, 30, 3);
+    assert_eq!(get("/get", Some((&mallory, &[]))), 400, "not of the CA");
+    let alice = testcert::client("alice", &t.ca, 30, 5);
+    assert_eq!(get("/get", Some((&alice, &[]))), 200);
+    let (_, body) = mtls_get(
+        t.port,
+        "open.mtls.test",
+        "open.mtls.test",
+        "/who",
+        Some((&mallory, &[])),
+    )
+    .unwrap();
+    assert!(body.contains("400"), "{body}");
+}
+
+#[test]
+fn client_cert_plugin_checks_the_handshake_certificate_per_route() {
+    let t = start_mtls_gateway();
+    // the entry lets /public/ through without a certificate; the route wants one
+    let get = |client| {
+        mtls_get(
+            t.port,
+            "open.mtls.test",
+            "open.mtls.test",
+            "/public/named",
+            client,
+        )
+    };
+    assert_eq!(tls_status(get(None)), 403);
+    let bob = testcert::client("bob", &t.ca, 30, 10);
+    assert_eq!(tls_status(get(Some((&bob, &[])))), 403, "not an allowed CN");
+    let other = testcert::client("alice", &testcert::ca("Other CA"), 30, 11);
+    assert_eq!(
+        tls_status(get(Some((&other, &[])))),
+        403,
+        "unverified in the handshake"
+    );
+    let alice = testcert::client("alice", &t.ca, 30, 12);
+    let (code, raw) = get(Some((&alice, &[]))).unwrap();
+    assert_eq!(code, 200);
+    assert!(
+        raw.to_ascii_lowercase().contains("x-cn: alice\r\n"),
+        "{raw}"
+    );
+    let metrics = client().get(&t._gw.metrics).send().unwrap().text().unwrap();
+    for outcome in ["ok", "missing", "blocked", "untrusted"] {
+        let line =
+            format!("fuseone_gw_client_cert_total{{outcome=\"{outcome}\",route=\"named\"}} 1");
+        assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn mtls_host_must_be_the_server_name_of_the_handshake() {
+    let t = start_mtls_gateway();
+    // a connection made for an entry without the check cannot reach one with it
+    assert_eq!(
+        tls_status(mtls_get(t.port, "api.test", "mtls.test", "/get", None)),
+        421
+    );
+    let alice = testcert::client("alice", &t.ca, 30, 6);
+    let r = mtls_get(
+        t.port,
+        "open.mtls.test",
+        "mtls.test:443",
+        "/public/a",
+        Some((&alice, &[])),
+    );
+    assert_eq!(tls_status(r), 421, "another entry's verified certificate");
+    let r = mtls_get(
+        t.port,
+        "mtls.test",
+        "MTLS.test",
+        "/get",
+        Some((&alice, &[])),
+    );
+    assert_eq!(tls_status(r), 200, "the host is compared as a server name");
+}
+
+/// GET `/get` over TLS to `sni` with `client`, resuming `session`: the
+/// status, whether the session was resumed, and the session to resume later.
+fn mtls_resume(
+    port: u16,
+    sni: &str,
+    client: Option<&Pair>,
+    session: Option<&openssl::ssl::SslSession>,
+) -> (u16, bool, Option<openssl::ssl::SslSession>) {
+    let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
+    b.set_verify(SslVerifyMode::NONE);
+    if let Some((cert, key)) = client {
+        b.set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        b.set_private_key(&openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+    }
+    let connector = b.build();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    let mut cfg = connector.configure().unwrap();
+    cfg.set_verify_hostname(false);
+    if let Some(s) = session {
+        // SAFETY: the session comes from a connection to the same server
+        unsafe { cfg.set_session(s).unwrap() };
+    }
+    let Ok(mut tls) = cfg.connect(sni, tcp) else {
+        return (0, false, None);
+    };
+    let request = format!("GET /get HTTP/1.1\r\nHost: {sni}\r\nConnection: close\r\n\r\n");
+    let _ = tls.write_all(request.as_bytes());
+    let mut raw = Vec::new();
+    let _ = tls.read_to_end(&mut raw);
+    let raw = String::from_utf8_lossy(&raw);
+    let status = raw
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let reused = tls.ssl().session_reused();
+    (status, reused, tls.ssl().session().map(|s| s.to_owned()))
+}
+
+/// The listener resumes no sessions today; should it, a session of another
+/// server name must not carry its check over (APISIX's session hostname check).
+#[test]
+fn mtls_session_of_another_server_name_is_not_trusted() {
+    let t = start_mtls_gateway();
+    let alice = testcert::client("alice", &t.ca, 30, 9);
+    // a session of an entry without the check, offered to one with it
+    let (code, _, plain) = mtls_resume(t.port, "api.test", None, None);
+    assert_eq!(code, 200);
+    let (code, reused, _) = mtls_resume(t.port, "mtls.test", None, Some(&plain.unwrap()));
+    assert_ne!(code, 200, "resumed: {reused}");
+    // a verified session of another entry with the same CA
+    let (code, _, open) = mtls_resume(t.port, "open.mtls.test", Some(&alice), None);
+    assert_eq!(code, 200);
+    let (code, reused, _) = mtls_resume(t.port, "mtls.test", None, Some(&open.unwrap()));
+    assert_ne!(code, 200, "resumed: {reused}");
+}
+
+#[test]
+fn mtls_depth_bounds_the_intermediates() {
+    let t = start_mtls_gateway();
+    let inter = testcert::intermediate("Issuing CA", &t.ca);
+    let bob = testcert::client("bob", &inter, 30, 7);
+    let chain = [inter.0.as_str()];
+    let r = mtls_get(
+        t.port,
+        "mtls.test",
+        "mtls.test",
+        "/who",
+        Some((&bob, &chain)),
+    );
+    assert_eq!(tls_status(r), 200, "depth 1: one intermediate");
+    let r = mtls_get(
+        t.port,
+        "deep.mtls.test",
+        "deep.mtls.test",
+        "/get",
+        Some((&bob, &chain)),
+    );
+    assert_eq!(tls_status(r), 0, "depth 0: none");
+    let alice = testcert::client("alice", &t.ca, 30, 8);
+    let r = mtls_get(
+        t.port,
+        "deep.mtls.test",
+        "deep.mtls.test",
+        "/get",
+        Some((&alice, &[])),
+    );
+    assert_eq!(tls_status(r), 200);
+}
+
 #[test]
 fn tls_groups_option_controls_key_exchange() {
     let t = start_tls_gateway(&["--tls-groups", "X25519"]);
@@ -1819,6 +2156,120 @@ fn hmac_signature_checks_webhook_bodies() {
     for outcome in ["ok", "invalid"] {
         let line =
             format!("fuseone_gw_hmac_signature_total{{outcome=\"{outcome}\",route=\"hook\"}} 1");
+        assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn client_ip_allowlist_checks_token_requests() {
+    let mut config = base_config(start_echo_upstream());
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "kc-token", "uri": "/realms/r/protocol/openid-connect/token", "upstream_id": "u1",
+        "plugins": {"client-ip-allowlist": {
+            "client_id_source": "token_request", "max_body_size": 256,
+            "rules": [{"client_id": "app-a", "ips": "127.0.0.1"},
+                      {"client_id": "app-b", "ips": "10.0.0.0/8"}]}}
+    }));
+    let gw = start_gateway(config);
+    let url = format!("{}/realms/r/protocol/openid-connect/token", gw.base);
+    let post = |body: &str| {
+        client()
+            .post(&url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(body.to_string())
+            .send()
+            .unwrap()
+    };
+    let ok = post("grant_type=client_credentials&client_id=app-a&client_secret=s");
+    assert_eq!(ok.status(), 200);
+    let echo: Value = ok.json().unwrap();
+    assert_eq!(
+        echo["body"], "grant_type=client_credentials&client_id=app-a&client_secret=s",
+        "the form goes on unchanged"
+    );
+    let refused = post("grant_type=client_credentials&client_id=app-b");
+    assert_eq!(refused.status(), 403);
+    let v: Value = refused.json().unwrap();
+    assert_eq!(v["error_key"], "CLIENT_IP_ALLOWLIST_FORBIDDEN");
+    assert_eq!(
+        post("grant_type=urn:ietf:params:oauth:grant-type:uma-ticket&client_id=app-a").status(),
+        400
+    );
+    let big = format!(
+        "grant_type=client_credentials&client_id=app-a&pad={}",
+        "x".repeat(400)
+    );
+    assert_eq!(post(&big).status(), 413);
+    let preflight = client()
+        .request(reqwest::Method::OPTIONS, &url)
+        .send()
+        .unwrap();
+    assert_eq!(preflight.status(), 200);
+    let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+    for outcome in [
+        "ok",
+        "forbidden",
+        "unsupported_grant",
+        "too_large",
+        "preflight",
+    ] {
+        let line = format!(
+            "fuseone_gw_client_ip_allowlist_total{{outcome=\"{outcome}\",route=\"kc-token\"}} 1"
+        );
+        assert!(metrics.contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn geoip_restriction_filters_clients_by_where_they_are() {
+    let mut config = base_config(start_echo_upstream());
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "geo", "uri": "/geo/*", "upstream_id": "u1",
+        "plugins": {
+            "real-ip": {"source": "http_x_real_ip", "trusted_addresses": ["127.0.0.0/8"]},
+            "geoip-restriction": {"allow": [{"country": "BR"}, {"continent": "AS"}]},
+            "response-rewrite": {"headers": {"set": {
+                "x-country": "$geoip_country_code", "x-city": "$geoip_city_name"}}}
+        }
+    }));
+    // without a database the route is not served
+    let bare = start_gateway(config.clone());
+    assert_eq!(
+        client()
+            .get(format!("{}/geo/x", bare.base))
+            .send()
+            .unwrap()
+            .status(),
+        503
+    );
+    drop(bare);
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("geo.mmdb");
+    std::fs::write(&db, fuseone_gw::geoip::testdb::sample()).unwrap();
+    let gw = start_gateway_with(config, &["--geoip-database", db.to_str().unwrap()]);
+    let get = |ip: &str| {
+        client()
+            .get(format!("{}/geo/x", gw.base))
+            .header("x-real-ip", ip)
+            .send()
+            .unwrap()
+    };
+    let br = get("200.1.2.3");
+    assert_eq!(br.status(), 200);
+    assert_eq!(br.headers()["x-country"], "BR");
+    assert_eq!(br.headers()["x-city"], "Sao Paulo");
+    assert_eq!(get("2001:db8::1").status(), 200, "Asia");
+    let pt = get("85.1.2.3");
+    assert_eq!(pt.status(), 403);
+    let v: Value = pt.json().unwrap();
+    assert_eq!(v["error_key"], "GEOIP_FILTERING_INVALID");
+    assert_eq!(get("8.8.8.8").status(), 403, "unknown");
+    let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+    for (outcome, n) in [("ok", 2), ("denied", 1), ("unknown", 1)] {
+        let line = format!(
+            "fuseone_gw_geoip_restriction_total{{outcome=\"{outcome}\",route=\"geo\"}} {n}"
+        );
         assert!(metrics.contains(&line), "{line}");
     }
 }
@@ -3083,11 +3534,26 @@ fn stream_tls(
     port: u16,
     sni: &str,
 ) -> Result<(String, openssl::ssl::SslStream<TcpStream>), String> {
+    stream_tls_as(port, sni, None)
+}
+
+/// As stream_tls, with a client certificate (certificate and key).
+fn stream_tls_as(
+    port: u16,
+    sni: &str,
+    client: Option<&Pair>,
+) -> Result<(String, openssl::ssl::SslStream<TcpStream>), String> {
     use openssl::ssl::{SslConnector, SslMethod, SslVerifyMode};
     let tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     let mut b = SslConnector::builder(SslMethod::tls()).unwrap();
     b.set_verify(SslVerifyMode::NONE);
+    if let Some((cert, key)) = client {
+        b.set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        b.set_private_key(&openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+    }
     let s = b
         .build()
         .configure()
@@ -3179,6 +3645,47 @@ fn stream_ports_terminate_or_pass_tls_through_by_server_name() {
     let (name, mut s) = stream_tls(mixed, "db.test").unwrap();
     assert_eq!(name, "db.test");
     assert_eq!(tls_line(&mut s, "x"), "mixed:x");
+    drop(gw);
+}
+
+#[test]
+fn stream_tls_ports_check_client_certificates_in_the_handshake() {
+    let ca = testcert::ca("Test CA");
+    let (cert, key) = self_signed(&["db.test"]);
+    let echo = json!({"nodes": {format!("127.0.0.1:{}", start_tcp_echo("db")): 1}});
+    let port = free_port();
+    let gw = start_gateway_with(
+        json!({
+            "ssls": [{"id": "db", "snis": ["db.test"], "cert": cert, "key": key,
+                      // the stream proxy checks in the handshake, URIs or not
+                      "client": {"ca": ca.0, "skip_mtls_uri_regex": ["^/"]}}],
+            "stream_routes": [{"id": "db", "server_port": port, "upstream": echo}]
+        }),
+        &[
+            "--stream-ports",
+            &port.to_string(),
+            "--stream-tls-ports",
+            &port.to_string(),
+            "--stream-bind",
+            "127.0.0.1",
+        ],
+    );
+    eventually("port open", || {
+        TcpStream::connect(("127.0.0.1", port)).is_ok()
+    });
+    let alice = testcert::client("alice", &ca, 30, 1);
+    let (_, mut s) = stream_tls_as(port, "db.test", Some(&alice)).unwrap();
+    assert_eq!(tls_line(&mut s, "hi"), "db:hi");
+    let other = testcert::client("mallory", &testcert::ca("Other CA"), 30, 2);
+    for client in [None, Some(&other)] {
+        // TLS 1.3: the client hears of the refusal once it reads
+        let answer =
+            stream_tls_as(port, "db.test", client).map(|(_, mut s)| tls_line(&mut s, "hi"));
+        assert!(
+            answer.as_deref().unwrap_or_default().is_empty(),
+            "{answer:?}"
+        );
+    }
     drop(gw);
 }
 
@@ -3391,9 +3898,11 @@ fn mqtt_proxy_sends_each_client_to_its_broker() {
     eventually("port of mqtt opens", || {
         TcpStream::connect(("127.0.0.1", p1)).is_ok()
     });
-    // each client id keeps its broker; the ids spread over both
+    // each client id keeps its broker; the ids spread over both. How evenly
+    // depends on the brokers' ports (resty.chash's chained CRC32 points can
+    // give one node most of the ring), so ids are tried until both answered
     let mut seen = std::collections::HashSet::new();
-    for i in 0..12 {
+    for i in 0..200 {
         let id = format!("sensor-{i}");
         let first = mqtt_call(p1, &mqtt_connect(4, &id));
         assert!(first == "a" || first == "b", "{id}: {first}");
@@ -3401,6 +3910,9 @@ fn mqtt_proxy_sends_each_client_to_its_broker() {
             assert_eq!(mqtt_call(p1, &mqtt_connect(4, &id)), first, "{id}");
         }
         seen.insert(first);
+        if seen.len() == 2 && i >= 11 {
+            break;
+        }
     }
     assert_eq!(seen.len(), 2, "both brokers get clients");
     // no client id: the client's address is hashed, so one broker
@@ -4376,6 +4888,187 @@ fn active_checks_run_before_the_first_request() {
     eventually("a probe without traffic", || {
         probes.load(Ordering::SeqCst) > 0
     });
+}
+
+#[test]
+fn client_cert_behind_an_ingress_checks_the_ingress_not_the_client_it_names() {
+    let root = testcert::ca("Test CA");
+    let (pem, _) = testcert::client("alice", &root, 30, 5);
+    let header = url::form_urlencoded::byte_serialize(pem.as_bytes())
+        .collect::<String>()
+        .replace('+', "%20");
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["routes"][0]["plugins"] = json!({
+        "client-cert": {"source":"header", "ca": root.0, "trusted_addresses":["127.0.0.1"]},
+        "response-rewrite": {"headers":{"set":{
+            "X-Client":"$remote_addr", "X-Peer":"$realip_remote_addr", "X-CN":"$ctx_client_cert_cn"
+        }}}
+    });
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let c = client();
+    let req = || {
+        c.get(format!("{}/get", gw.base))
+            .header("ssl-client-cert", &header)
+    };
+    let direct = req().send().unwrap();
+    assert_eq!(
+        direct.status(),
+        200,
+        "certificate without the listener resolving the client"
+    );
+    let forwarded = req()
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(
+        forwarded.status(),
+        200,
+        "same certificate with the listener resolving the client"
+    );
+    assert_eq!(forwarded.headers()["x-client"], "203.0.113.9");
+    assert_eq!(forwarded.headers()["x-peer"], "127.0.0.1");
+    assert_eq!(forwarded.headers()["x-cn"], "alice");
+}
+
+/// With --real-ip-header, the client a trusted proxy names is the client of
+/// everything: route matching, the WAF, the upstream's X-Real-IP; the hop
+/// is what X-Forwarded-For gets.
+#[test]
+fn the_listener_takes_the_client_from_trusted_proxies_before_the_route() {
+    let up = start_echo_upstream();
+    let mut config = base_config(up);
+    config["routes"].as_array_mut().unwrap().push(json!({
+        "id": "partners", "uri": "/partners", "upstream_id": "u1",
+        "remote_addrs": ["203.0.113.0/24"]
+    }));
+    config["waf_profiles"] = json!([{"id": "strict", "mode": "block", "routes": ["open"]}]);
+    let dir = tempfile::tempdir().unwrap();
+    let rules = dir.path().join("rules.conf");
+    std::fs::write(
+        &rules,
+        r#"SecRule REMOTE_ADDR "@ipMatch 203.0.113.66" "id:2001,phase:1,deny,status:403""#,
+    )
+    .unwrap();
+    let gw = start_gateway_with(
+        config,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+            "--waf-rules",
+            rules.to_str().unwrap(),
+        ],
+    );
+    let c = client();
+    let get = |path: &str, xff: Option<&str>| {
+        let mut r = c.get(format!("{}{path}", gw.base));
+        if let Some(v) = xff {
+            r = r.header("x-forwarded-for", v);
+        }
+        r.send().unwrap()
+    };
+    // the route's remote_addrs see the client
+    let r = get("/partners", Some("203.0.113.9"));
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(echo["headers"]["x-forwarded-for"], "203.0.113.9, 127.0.0.1");
+    assert_eq!(get("/partners", None).status(), 404);
+    // read right to left: a client cannot pass for another on the left
+    assert_eq!(
+        get("/partners", Some("203.0.113.9, 198.51.100.7")).status(),
+        404
+    );
+    // the WAF sees the client too
+    assert_eq!(get("/get", Some("203.0.113.66")).status(), 403);
+    assert_eq!(get("/get", Some("203.0.113.67")).status(), 200);
+}
+
+#[test]
+fn the_upstream_gets_every_x_forwarded_for_line_and_the_hop() {
+    let cfg = base_config(start_echo_upstream());
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1,10.1.2.3",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let response = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .header("x-forwarded-for", "10.1.2.3")
+        .send()
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let echo: Value = response.json().unwrap();
+    assert_eq!(echo["headers"]["x-real-ip"], "203.0.113.9");
+    assert_eq!(
+        echo["headers"]["x-forwarded-for"],
+        "203.0.113.9, 10.1.2.3, 127.0.0.1"
+    );
+}
+
+#[test]
+fn the_client_a_trusted_proxy_names_is_the_one_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(
+        &store.url,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "CF-Connecting-IP",
+        ],
+    );
+    let gw = start_gateway_with(base_config(start_echo_upstream()), &strs(&flags));
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("cf-connecting-ip", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    eventually("request uploaded", || {
+        !log_store_records(&store.bucket).is_empty()
+    });
+    assert_eq!(log_store_records(&store.bucket)[0].client_ip, "203.0.113.9");
+}
+
+#[test]
+fn the_client_a_trusted_proxy_names_scopes_platform_flows() {
+    let mut cfg = base_config(start_echo_upstream());
+    cfg["platform_flows"] = json!([{
+        "id":"stamp", "stage":"post", "vars":[["remote_addr","==","203.0.113.9"]],
+        "plugins":{"response-rewrite":{"headers":{"set":{"X-Flow-Client":"$remote_addr"}}}}
+    }]);
+    let gw = start_gateway_with(
+        cfg,
+        &[
+            "--trusted-addresses",
+            "127.0.0.1",
+            "--real-ip-header",
+            "X-Forwarded-For",
+        ],
+    );
+    let r = client()
+        .get(format!("{}/get", gw.base))
+        .header("x-forwarded-for", "203.0.113.9")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["x-flow-client"], "203.0.113.9");
 }
 
 /// As APISIX 3.21 with `trusted_addresses`: a trusted proxy's own forwarding

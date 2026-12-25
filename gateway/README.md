@@ -31,11 +31,24 @@ The configuration lives in Postgres, next to the console's data. The backend's
 no port to it and hold no database credentials.
 
 ```
-console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
-                 │ write-through
+console ──► gateway-api ──► APISIX Admin API (environments on apisix)
+                 │ write-through, or the only write (environments on fuseone-gw)
                  ▼
              Postgres ──NOTIFY──► control-plane ══gRPC, mTLS══► fuseone-gw × N
 ```
+
+- **Engine.** Each environment says where the console writes (Settings > Environments):
+  `apisix` writes through its Admin API and records each change in Postgres;
+  `fuseone-gw` writes Postgres alone and needs no APISIX. The gateway-api answers the
+  Admin API requests of a `fuseone-gw` environment itself, as APISIX does: ids for new
+  resources, `create_time`/`update_time`, PATCH as a merge, references that must exist
+  (`upstream_id`, `service_id`, `plugin_config_id`, `group_id`) and resources that cannot be
+  deleted while used, certificate keys sealed and never read back. Plugins only fuseone-gw
+  has (`script`, `client-cert`, `hmac-signature`, `client-ip-allowlist`,
+  `geoip-restriction`, `oidc-jwt`...) are saved there. Plugin settings are checked by the
+  data planes as they build each revision, and reported (see *Changes*).
+  Since `apisix` environments are recorded too, moving one to `fuseone-gw` keeps its
+  configuration; `control-plane import` then refuses to overwrite it without `--force`.
 
 - **Identity.** Each data plane has its own client certificate from the control plane's CA
   (`control-plane dp issue --env prod --name edge-1`). The certificate's serial says
@@ -48,10 +61,14 @@ console ──► gateway-api ──► APISIX Admin API (while APISIX runs)
 - **Changes.** Each environment has a revision that grows with every change; a change
   reaches the data planes in milliseconds (Postgres `NOTIFY`), with a periodic resync behind it.
   A slow data plane gets only the latest revision. After each snapshot it tells the control
-  plane what it serves (`Report`): the revision applied, or one it refused and why, while it
-  goes on serving the previous one. The console shows the revision applied, not the one
-  sent (Monitoring > Gateway, Data Planes); `fuseone_gw_control_plane_revision` says the
-  same in the metrics.
+  plane what it serves (`Report`). A revision it cannot read at all is refused, and why,
+  while it goes on serving the previous one. A revision it reads is served even when some
+  of it cannot be built (an invalid plugin setting, a missing GeoIP database): those
+  resources answer 503 or are left out, the others are served, and the report names each
+  of them with why (the first 50), so one bad route does not hold back the others. The
+  console shows the revision applied, not the one sent, and what of it is not built
+  (Monitoring > Gateway, Data Planes); `fuseone_gw_control_plane_revision` says the
+  revision in the metrics.
 - **Outages.** Data planes keep serving their last revision while the control plane is
   away, and reconnect by themselves. With `--control-plane-cache`, a data plane restarted
   during an outage serves the cached revision (after `--control-plane-startup-timeout-secs`).
@@ -117,6 +134,35 @@ and fuseone-gw refuses (400): header names with characters outside the
 token set (nginx drops those headers), the absolute form
 (`GET http://host/path`), HTTP/0.9.
 
+### The client's address behind proxies
+
+Behind an ingress, a load balancer or a CDN, the connection comes from the last proxy.
+With `--real-ip-header` the gateway takes the client from the header those proxies set,
+as nginx's `set_real_ip_from` / `real_ip_header` or Envoy's trusted hops, but only on
+connections from `--trusted-addresses`:
+
+```sh
+fuseone-gw --trusted-addresses 10.0.0.0/8 --real-ip-header X-Forwarded-For       # ingress
+fuseone-gw --trusted-addresses 173.245.48.0/20,... --real-ip-header CF-Connecting-IP  # Cloudflare
+```
+
+(`FUSEONE_GW_TRUSTED_ADDRESSES`, `FUSEONE_GW_REAL_IP_HEADER`.) It is a setting of the
+deployment, not of an API: the address is taken as the request comes in, before the route
+is chosen, so routes' `remote_addrs` and `vars`, platform flows, the WAF (`REMOTE_ADDR`),
+every plugin (`remote_addr`), the logs and the upstream's `X-Real-IP` see the client.
+
+- `X-Forwarded-For`, all its headers in order, is read right to left: the first address
+  that is not a trusted proxy is the client, so what a client writes on the left is not
+  believed. An address that cannot be read ends the search (the request keeps the
+  connection's address); when every address is trusted, the leftmost.
+- Another header (`X-Real-IP`, `CF-Connecting-IP`, `True-Client-IP`...) is one address,
+  sent once: sent twice, or not an address, the connection's address stays.
+- The upstream's `X-Forwarded-For` is what was sent (every line, in order) and then the
+  proxy the request came through; `$realip_remote_addr` is that proxy's address.
+- The `real-ip` plugin still works (APISIX's) and runs later, in the rewrite phase: route
+  matching, flows and the WAF do not see what it sets. Prefer the flags.
+- Stream routes (TCP, UDP) keep the connection's address.
+
 ## Secrets
 
 Plugin settings and certificates can name a secret instead of holding it, as in
@@ -170,6 +216,35 @@ authenticates anyone.
 - Certificates themselves are still classical (ECDSA/RSA): browsers do not accept
   ML-DSA certificates yet. Key exchange is what protects today's traffic against
   "harvest now, decrypt later".
+
+### Client certificates (mTLS)
+
+An `ssls` entry with APISIX's `client` asks clients for a certificate and checks it:
+
+```json
+{"id": "partners", "snis": ["api.partner.example"], "cert": "...", "key": "...",
+ "client": {"ca": "-----BEGIN CERTIFICATE-----...", "depth": 1,
+            "skip_mtls_uri_regex": ["^/health$"]}}
+```
+
+- `ca`: the authorities client certificates must chain to (PEM, several allowed).
+  `depth` (1): the most intermediates between the client certificate and them.
+- Without `skip_mtls_uri_regex`, the handshake fails without a valid certificate. With
+  it, the handshake asks for one without requiring it; then a request to a path the
+  patterns do not match, without a valid certificate, is answered 400. On the stream
+  proxy the check is always in the handshake, as in APISIX.
+- A request whose `Host` names an entry with `client` must come on a connection made for
+  that server name: otherwise 421, so a connection to another name (without the check,
+  or with another CA) cannot reach it. A session resumed from another server name does
+  not carry its check over.
+- nginx's variables, for the plugins and `log_format`: `$ssl_server_name`,
+  `$ssl_client_verify` (`SUCCESS`, `FAILED:<reason>`, `NONE`), `$ssl_client_s_dn` and
+  `$ssl_client_i_dn` (RFC 2253), `$ssl_client_serial`, `$ssl_client_fingerprint` (SHA-1),
+  `$ssl_client_raw_cert`, `$ssl_client_cert`, `$ssl_client_escaped_cert`,
+  `$ssl_client_v_start`, `$ssl_client_v_end` and `$ssl_client_v_remain`.
+
+Per-route checks (revocation, subjects, tokens bound to the certificate, a certificate
+sent by a proxy in front) are the [client-cert](#client-cert) plugin's.
 
 ## Execution model
 
@@ -715,10 +790,11 @@ not set it.
 | limit-req | ✅ | local policy; leaky bucket, delay or reject, `var` and `var_combination` keys |
 | limit-conn | ✅ | local policy; single form and rules, delay or reject, allow_degradation |
 | proxy-rewrite | ✅ | uri, regex_uri, host, method, headers |
-| real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin |
+| real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin (behind proxies, prefer `--real-ip-header`) |
 | request-id | ✅ | uuid, uuidv7, nanoid, ksuid, range_id; header to upstream and client |
 | cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
 | ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist, CIDR, IPv6, rejected_code/msg |
+| geoip-restriction | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's GeoIP filtering: allow and deny rules by country, continent or distance from a point, from a MaxMind database (`--geoip-database`); unknown clients refused or let through; `geoip_*` variables for every plugin (see below) |
 | uri-blocker | ✅ | block_rules (Rust regex), case_insensitive, rejected_code/msg |
 | redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
 | mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
@@ -737,7 +813,7 @@ not set it.
 | opa | ✅ | Open Policy Agent decisions: APISIX's input (request with its current headers, var, route/service/consumer), status_code, reason and headers of a refusal, send_headers_upstream |
 | ldap-auth | ✅ | HTTP Basic checked with an LDAP simple bind (own client, kept connections, ldaps with use_tls/tls_verify), consumer by `user_dn`, hide_credentials |
 | authz-keycloak | ✅ | UMA ticket with `response_mode=permissions` and the granted scopes checked; static permissions or lazy_load_paths (service account token kept and refreshed), discovery, http_method_as_scope, PERMISSIVE, access_denied_redirect_uri, password grant URI |
-| oidc-jwt | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's JWT plan: access tokens of Keycloak, Okta, Auth0, Entra ID or any OIDC provider verified with the provider's JWKS; iss, aud, exp/nbf, Keycloak's typ; the client claim names the consumer (`{"client_id": ...}` credential); required roles, Keycloak client roles and scopes (403); Entra `{tenantid}` issuers and allowed_tenants; claims_to_headers |
+| oidc-jwt | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's JWT plan: access tokens of Keycloak, Okta, Auth0, Entra ID or any OIDC provider verified with the provider's JWKS; iss, aud, exp/nbf, Keycloak's typ; the client claim names the consumer (`{"client_id": ...}` credential); required roles, Keycloak client roles and scopes (403); Entra `{tenantid}` issuers and allowed_tenants; claims_to_headers; the token's client in `$ctx_oauth_client_id` |
 | http-logger | ✅ | full log or `log_format`/`log_format_extra` (`$var`, nested), request/response bodies with expressions, `match`, json or new_line batches, auth_header; APISIX's batch processor (size, inactive_timeout, buffer_duration, retries, 8192 pending) |
 | tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name) |
 | syslog | ✅ | RFC 5424 lines (`<46>1 time host apisix pid - - json`), TCP (one connection kept) or UDP; the entries buffered until `flush_limit` bytes (4096: set 1 to send each batch), `drop_limit`, retries as lua-resty-logger-socket; on stream routes too |
@@ -750,10 +826,12 @@ not set it.
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
+| client-cert | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's certificate policies: the client's certificate from the handshake, a proxy's header or the body, chained to `ca`, valid, allowed and blocked CNs, the CN matched with a variable or a body field, revocation by CRL or OCSP (cached), tokens bound to it (RFC 8705 `cnf.x5t#S256`); see below |
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
 | hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
 | script | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's Groovy/JavaScript policies: JavaScript (QuickJS) run on the request, the answer's headers, its body and after it; reads the gateway's variables, sets headers, path, status and `$ctx_` variables, or answers; time, memory and stack limits, no I/O; fails closed (see below) |
+| client-ip-allowlist | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's client IP allowlist: the source IPs and networks each OAuth2 client may call from; the client from oidc-jwt's token, the consumer, a variable, or the token request itself on an authorization server's `/token` route (Basic, form `client_id` and `client_assertion` must agree; ambiguous requests refused); unknown clients denied or allowed (see below) |
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; the Lua plugin's private-IPv4 SSRF check |
 | opentelemetry | ✅ | FuseOne's patched plugin: server span, W3C trace context in and upstream, the four samplers, `trace_id_source`, `set_ngx_var`, additional and header attributes, OTLP/HTTP export with the collector of the plugin's metadata; `fuseone.*` times |
 | fuseone-timing | ✅ | FuseOne's own (wave 2): phase and per-plugin times for opentelemetry's span (the backend's trace view) |
@@ -784,6 +862,47 @@ Plugins that read the request body (request-validation with a `body_schema`, hma
 up to the plugin's own limit (a body declared larger is not read: the plugin decides, and
 what it lets through is proxied as it arrives). Upstream failures answer nginx's
 error pages (502, 504) and run the response phases, as in APISIX.
+
+### geoip-restriction
+
+Who may call by where they are (ported from Gravitee's GeoIP filtering). The gateway
+reads a MaxMind database given with `--geoip-database` (`FUSEONE_GW_GEOIP_DATABASE`):
+GeoLite2 or GeoIP2, City or Country. None ships with the gateway: download it under
+MaxMind's licence (`geoipupdate` keeps it current). The file is held in memory and read
+again when it changes (its modification time, size, inode or change time), checked every
+minute. A file that cannot be read keeps the one in use and is tried again each minute
+until a good one replaces it (`fuseone_gw_geoip_reload_total{outcome}`).
+
+```json
+{"geoip-restriction": {
+  "allow": [{"country": "BR"}, {"continent": "EU"},
+            {"latitude": -23.55, "longitude": -46.63, "distance": 50000}],
+  "deny": [{"country": "PT"}],
+  "fail_on_unknown": true
+}}
+```
+
+- A rule is a `country` (ISO 3166 alpha-2), a `continent` (`AF`, `AN`, `AS`, `EU`,
+  `NA`, `OC`, `SA`) or a circle: `latitude`, `longitude` and `distance` in meters
+  (haversine). Records without a location (Country databases) are in no circle.
+- A client in a `deny` rule is refused; with `allow` rules, so is a client in none of
+  them. At least one list is needed.
+- Clients the database does not know, private addresses among them, are refused
+  (`GEOIP_FILTERING_UNKNOWN`) unless `fail_on_unknown` is false.
+- Refusals answer `rejected_code` (403) with `{"message": rejected_msg, "error_key":
+  "GEOIP_FILTERING_INVALID" | "GEOIP_FILTERING_UNKNOWN"}`, are logged (target
+  `fuseone_gw::geoip_restriction`) and counted in `fuseone_gw_geoip_restriction_total`.
+- The address is the client's as the gateway sees it, `remote_addr` after real-ip
+  (behind a load balancer or CDN, put real-ip on the route). IPv4-mapped addresses are
+  looked up as IPv4.
+- A route with the plugin on a gateway without a database is not served (503).
+
+With a database, every plugin that takes variables can read `$geoip_country_code`,
+`$geoip_country_name`, `$geoip_continent_code`, `$geoip_continent_name`,
+`$geoip_region_code`, `$geoip_region_name`, `$geoip_city_name`, `$geoip_postal_code`,
+`$geoip_time_zone`, `$geoip_latitude` and `$geoip_longitude` (names in English), looked up
+once per request: in headers (response-rewrite), log formats, limit-count keys or
+traffic-split matches.
 
 ### http-callout
 
@@ -832,6 +951,74 @@ record (`callouts`, and the `callout` query), to one JSON line each on the
 `fuseone_gw_callout_duration_seconds{route}`. A call in the background is counted and
 logged when it ends.
 
+### client-ip-allowlist
+
+The source addresses each OAuth2 client may call from (ported from FuseOne's
+Gravitee policy). The address is the client's as the gateway sees it, `remote_addr`
+after real-ip: put real-ip on the route to read a load balancer's header, never the
+header itself. An IPv4-mapped address (`::ffff:10.0.0.1`) matches IPv4 rules.
+
+```json
+{"client-ip-allowlist": {
+  "client_id_source": "oauth",
+  "rules": [
+    {"client_id": "app-a", "ips": "10.0.0.1, 200.10.0.0/24, 2001:db8::/32"},
+    {"client_id": "app-b", "ips": ["172.16.0.0/12"]}
+  ],
+  "unknown_client_action": "deny"
+}}
+```
+
+| Setting | Default | |
+| --- | --- | --- |
+| `client_id_source` | `oauth` | `oauth`: the client id oidc-jwt read from the token it validated (`$ctx_oauth_client_id`: the id that named the consumer, else the claim's only value); `consumer`: the consumer's username; `var`: the variable `client_id_var`; `token_request`: see below |
+| `client_id_var` | | for `var`, e.g. `http_x_client_id` or `ctx_tenant` |
+| `rules[]` | | `client_id` and `ips`: a list, or one string separated by commas, semicolons or spaces |
+| `unknown_client_action` | `deny` | `deny`: only registered clients pass; `allow`: the rules bind only the registered ones |
+| `rejected_code` | `403` | for forbidden, unknown and mismatched clients |
+| `max_body_size` | `16384` | `token_request` only: larger bodies answer 413 |
+
+Rows of the same client add up. A client with no address is denied everything; an entry
+that is not an address or network refuses the configuration (Gravitee ignored it and
+logged). Registered ids are trimmed; request ids never are, and case matters.
+
+With `token_request` the plugin goes on the route of the authorization server's token
+endpoint (Keycloak's `/realms/<realm>/protocol/openid-connect/token`), and only there:
+every request without a supported grant answers 400, so a route that also covers
+introspection, revocation or logout would break them. The client id is read from
+`Authorization: Basic`, the form's `client_id` and the `iss` and `sub` of a
+`client_assertion` (its signature is the server's to check), and the request passes only
+when the server cannot read it as another client:
+
+- grants: `client_credentials`, `authorization_code`, `refresh_token`, `password`,
+  token-exchange, device_code and CIBA. Others, or none, answer 400 (Keycloak's
+  `uma-ticket` names the client by the Bearer, and would ignore the form's `client_id`);
+- Basic, form and assertion naming different clients: `CLIENT_ID_MISMATCH`;
+- a Basic client id with `%` or `+` (Keycloak versions differ on decoding it), a Basic
+  without `:` or not base64, more than one Authorization header, a repeated
+  `client_id`, `client_assertion` or `grant_type`, a bad `%` escape, an unreadable
+  assertion, or a client parameter (`client_id`, `client_secret`, `client_assertion*`,
+  `grant_type`) in the query string: 400. Field names are decoded (`client%5Fid` is
+  `client_id`);
+- `OPTIONS` (the CORS preflight) goes on.
+
+Refusals answer `{"message": ..., "error_key": ...}`:
+
+| `error_key` | Status | When |
+| --- | --- | --- |
+| `CLIENT_IP_ALLOWLIST_FORBIDDEN` | `rejected_code` | a registered client from an address not in its rule |
+| `CLIENT_IP_ALLOWLIST_UNKNOWN_CLIENT` | `rejected_code` | an unregistered client, with `deny` |
+| `CLIENT_IP_ALLOWLIST_CLIENT_ID_MISMATCH` | `rejected_code` | a token request naming two clients |
+| `CLIENT_IP_ALLOWLIST_NO_CLIENT_ID` | 401 | no client id (with `oauth`: the plugin without oidc-jwt before it) |
+| `CLIENT_IP_ALLOWLIST_UNSUPPORTED_GRANT` | 400 | a token request without a supported grant |
+| `CLIENT_IP_ALLOWLIST_INVALID_REQUEST` | 400 | an ambiguous token request |
+| `CLIENT_IP_ALLOWLIST_BODY_TOO_LARGE` | 413 | a token request over `max_body_size` |
+
+The client is left in `$ctx_client_ip_allowlist_client_id` and its address in
+`$ctx_client_ip_allowlist_client_ip`; each refusal is logged (target
+`fuseone_gw::client_ip_allowlist`) and counted in `fuseone_gw_client_ip_allowlist_total`
+by route and outcome. The rules are compiled once per configuration: a request costs a
+map lookup and a few comparisons, and nothing is ever resolved by DNS.
 ### hmac-signature
 
 Checks a webhook's signature: the HMAC its sender computed over the body with a secret
@@ -862,6 +1049,60 @@ Signatures are compared in constant time, every secret against every signature g
 Priority 2540, with the auth plugins. Refusals log a JSON line at warn on
 `fuseone_gw::hmac_signature`; `fuseone_gw_hmac_signature_total{route,outcome}` counts
 `ok`, `missing`, `malformed`, `invalid`, `stale` and `too_large`.
+
+### client-cert
+
+Checks the client's certificate per route, ported from FuseOne's Gravitee policies
+(certificate authority, revocation, thumbprint) and joined into one plugin:
+
+```json
+"client-cert": {
+  "ca": "-----BEGIN CERTIFICATE-----...",
+  "allowed_cn": ["acme", "globex"],
+  "revocation": {"mode": "ocsp", "allowed_hosts": ["pki.example.com"]},
+  "token_binding": {}
+}
+```
+
+| Setting | |
+|---|---|
+| `source` | `tls` (the default): the handshake's certificate, which the `ssls` entry's `client` asked for. `header`: one a proxy in front sends (Cloudflare, a load balancer ending TLS). `body`: a string field of the JSON body |
+| `header` | `ssl-client-cert`, as ingress-nginx sends it (`auth-tls-pass-certificate-to-upstream`): URL-encoded PEM (nginx's `$ssl_client_escaped_cert`), PEM, base64 DER (Cloudflare's `cf-client-cert-der-base64`), or Envoy's `x-forwarded-client-cert` (the `Chain`, else `Cert`, of its last element); a PEM chain brings its intermediates |
+| `trusted_addresses` | with `header`: the peers (CIDRs) whose header is believed (the ingress pods, Cloudflare's ranges); others are refused. The direct peer, never an address real-ip took from a header. Set it: anyone reaching the gateway past the proxy could send the header |
+| `body_field` | with `body`: `certificate` |
+| `ca` | the authorities to chain to (PEM bundle). Required with `header` and `body`; with `tls`, left out, the handshake's check (and its CAs) is relied on |
+| `required` | true: no certificate is refused; false: requests without one go on, those with one are checked |
+| `check_validity` | true: expired and not yet valid certificates are refused |
+| `allowed_cn`, `blocked_cn` | CNs let through and refused |
+| `cn_first_label` | false: compare only the CN's first label (`acme` of `acme.devices.example`) |
+| `cn_match` | `{"var": "consumer_name"}` (any variable) or `{"body_field": "username"}`: the CN must equal it |
+| `revocation` | `mode` `crl` (default) or `ocsp`; `endpoints` tried first, then (`use_certificate_endpoints`, true) the certificate's CRL distribution points or OCSP responders; `allowed_hosts` (exact or parent domains) bounds what may be called; `connect_timeout_ms` 2000, `timeout_ms` 5000, `max_bytes` 16 MiB, `tls_verify` true; `cache_ttl` 3600 s (0: no cache); `on_unavailable` `fail` (default) or `pass` |
+| `token_binding` | `{"header": "authorization"}`: the access token (`Bearer` JWT) must carry the certificate's `cnf.x5t#S256` (RFC 8705), or a top-level `x5t#S256` |
+| `rejected_code`, `rejected_msg` | 401, `Client certificate refused` |
+| `max_body_size` | 65536: bytes of the body read for `body` and `cn_match.body_field`; a larger body answers 413 |
+
+- The CRL must be the issuer's, signed by it and before its `nextUpdate`; an OCSP answer
+  must be signed by the CA (or a responder it certified), name the certificate and be
+  current. Endpoints written in a certificate are only called once the certificate
+  chained to `ca`. Either is kept until the earlier of `cache_ttl` and its `nextUpdate`, in
+  a cache of the process (64 MiB; CRLs over 8 MiB are fetched each time), and concurrent
+  misses share one fetch. An OCSP answer without `nextUpdate` is not kept.
+- The token itself is not verified here: the route's auth plugin (jwt-auth, oidc-jwt,
+  openid-connect) does, so put one on the route with `token_binding`.
+- Accepted certificates leave `$ctx_client_cert_cn`, `$ctx_client_cert_dn`,
+  `$ctx_client_cert_serial` and `$ctx_client_cert_x5t_s256` for the plugins after it.
+- Priority 2620, before the auth plugins. Refusals log one JSON line at warn on
+  `fuseone_gw::client_cert` (route, outcome, CN, client address);
+  `fuseone_gw_client_cert_total{route,outcome}` counts `ok`, `missing`, `invalid`,
+  `untrusted_source`, `untrusted`, `expired`, `blocked`, `mismatch`, `revoked`,
+  `revocation_unavailable` and `unbound`, and
+  `fuseone_gw_revocation_fetch_total{mode,source}` the CRL and OCSP answers `fetched`,
+  `cached` or `failed`.
+
+Changes from the Gravitee policies: the whole chain is checked (they checked the
+signature of the bundle's first certificate only); the CRL signature is always checked;
+the token's thumbprint is read as base64url; blocked CNs are refused whether or not the
+body names a user.
 
 ### script
 
@@ -931,9 +1172,9 @@ body (most of it QuickJS's JSON parse and stringify).
 - Upstream TLS certificates are verified unless the upstream sets `tls.verify: false`.
   APISIX does not verify by default, so HTTPS upstreams with self-signed or internal-CA
   certificates need `tls.verify: false` (or a trusted CA) here.
-- TLS: client certificate verification (`ssls[].client`, mTLS) is not supported yet;
-  certificates that require it are not served rather than served without it.
-  `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
+- TLS: `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
+  `skip_mtls_uri_regex` patterns are Rust regexes, matched against the decoded path and
+  the path as sent; APISIX checks the second form only for encoded slashes.
 - Plugin answers in JSON (`{"message": ...}`, `{"error_msg": ...}`) are labeled
   `application/json`; APISIX labels them `text/plain`. nginx also appends
   `; charset=utf-8` to text types, including the upstream's; fuseone-gw passes the

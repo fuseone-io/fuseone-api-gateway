@@ -16,6 +16,7 @@ use crate::pipeline::{self, BodyFilters};
 use crate::plugins::{observability, PluginCtx, Reply, RequestBody, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
+use crate::tls::{normalize_sni, CertStore, ClientTls};
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::warn;
@@ -384,6 +385,59 @@ fn edited_headers(req: &http::HeaderMap, p: &PluginCtx) -> http::HeaderMap {
         }
     }
     h
+}
+
+/// The address X-Forwarded-For gets: the connection's, the hop the request
+/// came through. When real-ip (the plugin) replaced the client, the client
+/// as APISIX does.
+fn hop(ctx: &Ctx) -> &str {
+    ctx.plugin.peer_ip.as_deref().unwrap_or(&ctx.client_ip)
+}
+
+/// The client the WAF sees (`REMOTE_ADDR`): the one taken from a trusted
+/// proxy's header, with the connection's port.
+fn client_for_waf(
+    client_ip: &str,
+    conn: Option<std::net::SocketAddr>,
+) -> Option<std::net::SocketAddr> {
+    let conn = conn?;
+    let ip = client_ip.parse().unwrap_or(conn.ip());
+    Some(std::net::SocketAddr::new(ip, conn.port()))
+}
+
+/// APISIX's client certificate checks of an HTTPS request: 400 when the
+/// connection's certificate entry checks clients and this one has no valid
+/// certificate (unless `skip_mtls_uri_regex` lets its path through); 421
+/// when the host's entry checks clients but the handshake was for another
+/// server name (its certificate was not asked for that entry).
+fn mtls_refusal(
+    tls: Option<&ClientTls>,
+    certs: &CertStore,
+    host: &str,
+    path: &str,
+    raw_path: &str,
+) -> Option<u16> {
+    if let Some(t) = tls {
+        if let Some(client) = t.client() {
+            if !t.verified() && !client.skips(path, raw_path) {
+                match t.verify() {
+                    "NONE" => log::error!("client certificate was not present"),
+                    v => log::error!("client certificate verification is not passed: {v}"),
+                }
+                return Some(400);
+            }
+        }
+    }
+    let host = normalize_sni(host);
+    let checks = certs.lookup(&host).is_some_and(|c| c.client.is_some());
+    if checks && tls.and_then(ClientTls::sni) != Some(host.as_str()) {
+        log::error!(
+            "request SNI {} does not match host {host} for an mTLS-enabled SSL configuration",
+            tls.and_then(ClientTls::sni).unwrap_or_default()
+        );
+        return Some(421);
+    }
+    None
 }
 
 /// X-Forwarded-Proto, -Host and -Port, as APISIX 3.21 sets them before any
@@ -778,6 +832,15 @@ impl ProxyHttp for Gateway {
             .and_then(|a| a.as_inet())
             .map(|a| a.ip().to_string())
             .unwrap_or_default();
+        // Behind trusted proxies, the client they name is the client of
+        // everything from here on: the route, the platform flows, the WAF,
+        // the plugins and the logs
+        if let Some(real) = crate::realip::REAL_IP.get() {
+            if let Some(ip) = real.client(&ctx.client_ip, &session.req_header().headers) {
+                let peer = std::mem::replace(&mut ctx.client_ip, ip.to_string());
+                ctx.plugin.peer_ip = Some(peer);
+            }
+        }
         ctx.plugin.server_addr = session.server_addr().and_then(|a| a.as_inet()).copied();
         ctx.plugin.remote_port = session
             .client_addr()
@@ -809,6 +872,20 @@ impl ProxyHttp for Gateway {
         };
         ctx.path = normalized.uri;
         ctx.forward_path = normalized.forward;
+        if ctx.https {
+            ctx.plugin.tls = session
+                .digest()
+                .and_then(|d| d.ssl_digest.as_ref())
+                .and_then(|d| d.extension.get::<ClientTls>())
+                .cloned();
+            let raw = session.req_header().uri.path();
+            if let Some(status) =
+                mtls_refusal(ctx.plugin.tls.as_ref(), &ctx.cfg.tls, &host, &ctx.path, raw)
+            {
+                send_reply(session, Reply::status_page(status), ctx).await?;
+                return Ok(true);
+            }
+        }
         let req = session.req_header();
         let method = req.method.as_str();
         let path = ctx.path.as_str();
@@ -862,7 +939,7 @@ impl ProxyHttp for Gateway {
                 version: req.version,
                 headers: &req.headers,
                 replaced: replaced.as_ref().map_or(&[], |r| &r[..]),
-                client: inet(session.client_addr()),
+                client: client_for_waf(&ctx.client_ip, inet(session.client_addr())),
                 server: inet(session.server_addr()),
             });
             ctx.waf = Some(inspection);
@@ -1136,14 +1213,20 @@ impl ProxyHttp for Gateway {
             up.insert_header("content-type", "application/grpc")?;
             up.insert_header("te", "trailers")?;
         } else {
-            let xff = match up
-                .headers
-                .get("x-forwarded-for")
-                .and_then(|v| v.to_str().ok())
-            {
-                Some(prev) if !prev.is_empty() => format!("{prev}, {}", ctx.client_ip),
-                _ => ctx.client_ip.clone(),
-            };
+            let mut xff = String::new();
+            for part in up.headers.get_all("x-forwarded-for") {
+                if let Ok(value) = part.to_str() {
+                    if !value.is_empty() {
+                        xff.push_str(value);
+                        xff.push_str(", ");
+                    }
+                }
+                // without --real-ip-header, the first line only, as before
+                if crate::realip::REAL_IP.get().is_none() {
+                    break;
+                }
+            }
+            xff.push_str(hop(ctx));
             up.insert_header("x-forwarded-for", xff)?;
             up.insert_header("x-real-ip", ctx.client_ip.as_str())?;
             // X-Forwarded-Proto, -Host and -Port go as set_forwarded_headers

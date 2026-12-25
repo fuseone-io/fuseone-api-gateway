@@ -32,6 +32,7 @@ const dp = (patch: Partial<DataPlane>): DataPlane => ({
   applied_at: ago(10_000),
   refused_revision: 0,
   apply_error: "",
+  apply_errors: [],
   ...patch,
 })
 
@@ -67,6 +68,7 @@ describe("dataPlaneStatus", () => {
       applied: 42,
       traffic: "serving",
       refused: null,
+      errors: [],
       expiresSoon: false,
     })
   })
@@ -88,6 +90,15 @@ describe("dataPlaneStatus", () => {
     )
     expect(s).toMatchObject({ inSync: false, sync: "behind", applied: 41, traffic: "serving" })
     expect(s.refused).toEqual({ revision: 42, error: "route r1: bad uri" })
+  })
+
+  // Served is not all served: what could not be built answers 503.
+  it("tells what of the revision served could not be built", () => {
+    const errors = ["route r2: script: timeout_ms must be at least 1"]
+    const s = dataPlaneStatus(dp({ apply_errors: errors }), 42, now)
+    expect(s).toMatchObject({ inSync: true, traffic: "serving", refused: null, errors })
+    // a control plane from before the errors sends none
+    expect(dataPlaneStatus(dp({ apply_errors: undefined }), 42, now).errors).toEqual([])
   })
 
   it("does not claim sync for a data plane that does not report", () => {

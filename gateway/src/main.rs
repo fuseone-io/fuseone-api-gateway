@@ -153,6 +153,12 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_WAF_RULES")]
     waf_rules: Option<PathBuf>,
 
+    /// A MaxMind database (`.mmdb`: GeoLite2 or GeoIP2, City or Country) for
+    /// the geoip-restriction plugin and the `geoip_*` variables. It is read
+    /// again when the file changes (checked every minute).
+    #[arg(long, env = "FUSEONE_GW_GEOIP_DATABASE")]
+    geoip_database: Option<PathBuf>,
+
     /// File the WAF writes its error log to: one line per logged rule match,
     /// after the request's X-CRS-Test marker (for the CRS test runner).
     #[arg(long, env = "FUSEONE_GW_WAF_ERROR_LOG")]
@@ -178,11 +184,26 @@ struct Args {
     #[arg(long, env = "FUSEONE_GW_HTTP2", default_value_t = true, action = clap::ArgAction::Set)]
     http2: bool,
 
-    /// Proxies (addresses or CIDRs, comma-separated) whose X-Forwarded-Proto
-    /// is believed, e.g. a TLS-terminating load balancer. As APISIX's
-    /// `apisix.trusted_addresses`; by default no client is trusted.
+    /// Proxies (addresses or CIDRs, comma-separated) in front of the gateway,
+    /// e.g. a TLS-terminating load balancer, an ingress, a CDN: their
+    /// X-Forwarded-Proto is believed (as APISIX's `apisix.trusted_addresses`),
+    /// and with --real-ip-header the client they name. By default no client
+    /// is trusted.
     #[arg(long, env = "FUSEONE_GW_TRUSTED_ADDRESSES", value_delimiter = ',')]
     trusted_addresses: Vec<String>,
+
+    /// The header in which the --trusted-addresses name the client
+    /// (X-Forwarded-For, X-Real-IP, CF-Connecting-IP, True-Client-IP...). It
+    /// becomes the client address as the request comes in, before the route
+    /// is chosen: routes' `remote_addrs` and `vars`, platform flows, the WAF,
+    /// plugins and logs see it. X-Forwarded-For is read right to left, past
+    /// the trusted proxies. Not set: the connection's address.
+    #[arg(
+        long,
+        env = "FUSEONE_GW_REAL_IP_HEADER",
+        requires = "trusted_addresses"
+    )]
+    real_ip_header: Option<String>,
 
     /// Plugins (comma-separated) to drop from the configuration before it is
     /// compiled, wherever they appear. For a shadow gateway that reads the
@@ -620,6 +641,10 @@ fn main() {
             fail(&format!("--proxy-cache: {e}"));
         }
     }
+    if let Some(db) = &args.geoip_database {
+        fuseone_gw::geoip::watch(db.clone(), std::time::Duration::from_secs(60))
+            .unwrap_or_else(|e| fail(&format!("--geoip-database: {e}")));
+    }
     if let Some(rules) = &args.waf_rules {
         use fuseone_gw::waf;
         let options = waf::Options {
@@ -651,7 +676,20 @@ fn main() {
     if !args.trusted_addresses.is_empty() {
         match fuseone_gw::ipmatch::IpMatcher::new(&args.trusted_addresses) {
             Ok(m) => {
-                let _ = fuseone_gw::plugins::redirect::TRUSTED_ADDRESSES.set(m);
+                let _ = fuseone_gw::plugins::redirect::TRUSTED_ADDRESSES.set(m.clone());
+                if let Some(header) = &args.real_ip_header {
+                    match fuseone_gw::realip::RealIp::new(header, m) {
+                        Ok(r) => {
+                            log::info!(
+                                "client address: {} from {}",
+                                r.header(),
+                                args.trusted_addresses.join(", ")
+                            );
+                            let _ = fuseone_gw::realip::REAL_IP.set(r);
+                        }
+                        Err(e) => fail(&format!("--real-ip-header: {e}")),
+                    }
+                }
             }
             Err(e) => fail(&format!("--trusted-addresses: {e}")),
         }

@@ -30,6 +30,9 @@ export interface DataPlaneStatus {
   traffic: DataPlaneTraffic
   /** A revision it refused since, and why. */
   refused: { revision: number; error: string } | null
+  /** What of the revision it serves could not be built: those resources
+   * answer 503 or are left out, the rest is served. */
+  errors: string[]
   expiresSoon: boolean
 }
 
@@ -51,6 +54,7 @@ export function dataPlaneStatus(dp: DataPlane, revision: number, now: number = D
     applied,
     traffic,
     refused: dp.refused_revision > 0 ? { revision: dp.refused_revision, error: dp.apply_error } : null,
+    errors: dp.apply_errors ?? [],
     expiresSoon: state !== "revoked" && expires > now && expires - now < EXPIRES_SOON_MS,
   }
 }

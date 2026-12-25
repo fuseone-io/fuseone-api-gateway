@@ -6,6 +6,7 @@
 
 pub mod authz_keycloak;
 pub mod basic_auth;
+pub mod client_cert;
 pub mod forward_auth;
 pub mod hmac_auth;
 pub mod hmac_signature;

@@ -163,6 +163,17 @@ func TestImportCopiesTheEnvironmentsGatewayConfig(t *testing.T) {
 	if !strings.Contains(string(snap.JSON), `"uri": "/a"`) && !strings.Contains(string(snap.JSON), `"uri":"/a"`) {
 		t.Fatalf("snapshot: %s", snap.JSON)
 	}
+
+	// an environment on fuseone-gw keeps its configuration in Postgres: an
+	// import would replace it, so it takes --force
+	if _, err := pool.Exec(context.Background(), `UPDATE environments SET engine = 'fuseone-gw' WHERE id = $1`, env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli(t, "import", "--database-url", dsn, "--env", "prod"); err == nil ||
+		!strings.Contains(err.Error(), "--force") {
+		t.Fatalf("imported over an environment on fuseone-gw: %v", err)
+	}
+	must(t, "import", "--database-url", dsn, "--env", "prod", "--force")
 }
 
 func freeAddr(t *testing.T) string {

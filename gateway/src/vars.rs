@@ -28,6 +28,9 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
             .find(|(k, _)| k == v)
             .map(|(_, v)| b(v.as_str()));
     }
+    if let Some(g) = name.strip_prefix("geoip_") {
+        return ctx.geo(req)?.var(g).map(Cow::Owned);
+    }
     if let Some(p) = name.strip_prefix("uri_param_") {
         return ctx
             .uri_params
@@ -35,8 +38,14 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
             .find(|(k, _)| k == p)
             .map(|(_, v)| b(v.as_str()));
     }
+    if name.starts_with("ssl_") {
+        return ctx.tls.as_ref()?.var(name).map(Cow::Owned);
+    }
     match name {
         "remote_addr" => Some(b(ctx.client_ip(req))),
+        // nginx's: the address the connection came from, before the client's
+        // was taken from a trusted proxy's header
+        "realip_remote_addr" => Some(b(ctx.peer_ip.as_deref().unwrap_or(req.client_ip))),
         "remote_port" => ctx.remote_port.map(|p| Cow::Owned(p.to_string())),
         "server_addr" => ctx.server_addr.map(|a| Cow::Owned(a.ip().to_string())),
         "server_port" => ctx.server_addr.map(|a| Cow::Owned(a.port().to_string())),
@@ -387,6 +396,20 @@ mod tests {
         assert_eq!(
             var("remote_addr", &req, &ctx).as_deref(),
             Some("203.0.113.5")
+        );
+        // the connection's address: the request's, or the one the listener
+        // replaced with a trusted proxy's client
+        assert_eq!(
+            var("realip_remote_addr", &req, &ctx).as_deref(),
+            Some(req.client_ip.as_str())
+        );
+        let ctx = PluginCtx {
+            peer_ip: Some("10.0.0.2".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            var("realip_remote_addr", &req, &ctx).as_deref(),
+            Some("10.0.0.2")
         );
     }
 

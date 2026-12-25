@@ -42,3 +42,7 @@ docker-compose.override.yml
 
 # Compiled binaries
 /event-gateway/event-gateway
+
+# leftovers of patch(1)
+*.orig
+*.rej

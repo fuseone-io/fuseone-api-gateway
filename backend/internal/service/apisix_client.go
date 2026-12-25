@@ -32,6 +32,23 @@ type APISIXClient struct {
 	recorder ConfigRecorder
 	envOf    func(context.Context) (uuid.UUID, bool)
 	sealer   *sealing.Sealer
+
+	// store answers the requests of an environment on fuseone-gw, in place
+	// of APISIX (NewStoreAdminClient); storeFor picks it per request (the
+	// fallback client follows the default environment's engine).
+	store    *storeAdmin
+	storeFor func(context.Context) *storeAdmin
+}
+
+// admin is the store answering this request, nil when APISIX does.
+func (c *APISIXClient) admin(ctx context.Context) *storeAdmin {
+	if c.store != nil {
+		return c.store
+	}
+	if c.storeFor != nil {
+		return c.storeFor(ctx)
+	}
+	return nil
 }
 
 // ConfigRecorder keeps a copy of the gateway configuration (Postgres, read by
@@ -80,7 +97,7 @@ func (c *APISIXClient) recordPut(ctx context.Context, resource, id string, sent 
 		return
 	}
 	kind, recordedID, ok := recordable(resource, id)
-	if !ok || c.recorder == nil {
+	if !ok || c.recorder == nil || c.admin(ctx) != nil {
 		return
 	}
 	env, ok := c.envOf(ctx)
@@ -112,7 +129,7 @@ func (c *APISIXClient) recordPut(ctx context.Context, resource, id string, sent 
 
 func (c *APISIXClient) recordDelete(ctx context.Context, resource, id string) {
 	kind, recordedID, ok := recordable(resource, id)
-	if !ok || c.recorder == nil {
+	if !ok || c.recorder == nil || c.admin(ctx) != nil {
 		return
 	}
 	env, ok := c.envOf(ctx)
@@ -168,6 +185,13 @@ type APISIXErrorResponse struct {
 }
 
 func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
+	if admin := c.admin(ctx); admin != nil {
+		req, err := http.NewRequestWithContext(ctx, method, storeBase+"/apisix/admin"+path, body)
+		if err != nil {
+			return nil, fmt.Errorf("creating request: %w", err)
+		}
+		return admin.RoundTrip(req)
+	}
 	url := c.baseURL + "/apisix/admin" + path
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
@@ -194,7 +218,7 @@ type GatewayError struct {
 }
 
 func (e *GatewayError) Error() string {
-	return fmt.Sprintf("APISIX error (%d): %s", e.Status, e.Message)
+	return fmt.Sprintf("gateway error (%d): %s", e.Status, e.Message)
 }
 
 func (c *APISIXClient) readResponse(resp *http.Response) (json.RawMessage, error) {
@@ -322,8 +346,8 @@ func (c *APISIXClient) Delete(ctx context.Context, resource, id string) error {
 	}
 
 	if resp.StatusCode >= 400 {
-		body, _ := c.readResponse(resp)
-		return fmt.Errorf("delete failed: %s", string(body))
+		_, err := c.readResponse(resp)
+		return fmt.Errorf("delete failed: %w", err)
 	}
 
 	resp.Body.Close()

@@ -43,6 +43,22 @@ func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
 		}
 		return env.ID, true
 	})
+	// The fallback writes the default environment: to Postgres alone when
+	// it is on fuseone-gw.
+	r.fallback.storeFor = func(ctx context.Context) *storeAdmin {
+		store, ok := rec.(AdminStore)
+		if !ok {
+			return nil
+		}
+		env, err := r.envRepo.GetDefault(ctx)
+		if err != nil || env == nil || env.Engine != EngineFuseoneGW {
+			return nil
+		}
+		r.mu.RLock()
+		sealer := r.sealer
+		r.mu.RUnlock()
+		return newStoreAdmin(store, env.ID, sealer)
+	}
 }
 
 // SetSealer makes the clients record certificate keys, sealed (see
@@ -103,6 +119,15 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 	if env == nil {
 		return nil, fmt.Errorf("environment %s not found", envID)
 	}
+
+	r.mu.Lock()
+	if store, ok := r.recorder.(AdminStore); ok && env.Engine == EngineFuseoneGW {
+		client := NewStoreAdminClient(store, envID, r.sealer, r.logger)
+		r.clients[envID] = client
+		r.mu.Unlock()
+		return client, nil
+	}
+	r.mu.Unlock()
 
 	cfg := &config.APISIXConfig{
 		AdminURL:   env.AdminURL,

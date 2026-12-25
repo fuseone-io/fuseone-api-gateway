@@ -150,6 +150,9 @@ pub struct RequestBody {
 /// State that plugins hand to later phases of the same request.
 #[derive(Default)]
 pub struct PluginCtx {
+    /// Where the client is (the address it was looked up for, and what the
+    /// GeoIP database said), once a plugin or variable asked.
+    pub geo: std::sync::OnceLock<(String, Option<Arc<crate::geoip::Geo>>)>,
     /// Answers in place of the upstream, when a plugin takes the request over.
     pub origin: Option<Arc<dyn Origin>>,
     /// What the AI plugins learned of the request (instance, tokens).
@@ -197,6 +200,9 @@ pub struct PluginCtx {
     /// Client address set by real-ip, replacing the connection's address for
     /// later plugins and the upstream request.
     pub client_ip: Option<String>,
+    /// The connection's address, when the listener took the client's from
+    /// a trusted proxy's header (`--real-ip-header`): `realip_remote_addr`.
+    pub peer_ip: Option<String>,
     /// Time to wait before answering or proxying (limit-req, limit-conn,
     /// fault-injection, mocking).
     pub delay: Duration,
@@ -256,6 +262,8 @@ pub struct PluginCtx {
     /// Variables plugins set for the plugins after them (http-callout's
     /// `variables`), read as `$ctx_<name>`.
     pub vars: Vec<(String, String)>,
+    /// The TLS connection's server name and client certificate.
+    pub tls: Option<crate::tls::ClientTls>,
     /// What this request's http-callout calls did, for its log record.
     pub callouts: Vec<integration::http_callout::CalloutEvent>,
     /// The body an http-callout of the response phase answers with in
@@ -324,6 +332,21 @@ impl PluginCtx {
     /// The client address: real-ip's when set, else the connection's.
     pub fn client_ip<'a>(&'a self, req: &'a RequestInfo) -> &'a str {
         self.client_ip.as_deref().unwrap_or(req.client_ip)
+    }
+
+    /// Where the client is, from the GeoIP database: looked up once per
+    /// request (again if real-ip changed the address since).
+    pub fn geo(&self, req: &RequestInfo) -> Option<Arc<crate::geoip::Geo>> {
+        let ip = self.client_ip(req);
+        match self.geo.get() {
+            Some((seen, geo)) if seen == ip => geo.clone(),
+            Some(_) => crate::geoip::lookup(ip).map(Arc::new),
+            None => {
+                let geo = crate::geoip::lookup(ip).map(Arc::new);
+                let _ = self.geo.set((ip.to_string(), geo.clone()));
+                geo
+            }
+        }
     }
 }
 
@@ -712,6 +735,12 @@ pub fn build(
         )?))),
         "real-ip" => Ok(Some(Box::new(real_ip::RealIp::from_conf(conf)?))),
         "request-id" => Ok(Some(Box::new(request_id::RequestId::from_conf(conf)?))),
+        "geoip-restriction" => Ok(Some(Box::new(
+            security::geoip_restriction::GeoipRestriction::from_conf(conf)?,
+        ))),
+        "client-ip-allowlist" => Ok(Some(Box::new(
+            security::client_ip_allowlist::ClientIpAllowlist::from_conf(conf)?,
+        ))),
         "ip-restriction" => Ok(Some(Box::new(restrictions::IpRestriction::from_conf(
             conf,
         )?))),
@@ -726,6 +755,9 @@ pub fn build(
         "traffic-split" => Ok(Some(Box::new(traffic_split::TrafficSplit::from_conf(
             conf, upstreams,
         )?))),
+        "client-cert" => Ok(Some(Box::new(
+            auth::client_cert::ClientCert::from_conf(conf).map_err(BuildError::Invalid)?,
+        ))),
         "client-control" => Ok(Some(Box::new(client_control::ClientControl::from_conf(
             conf,
         )?))),

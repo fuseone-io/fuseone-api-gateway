@@ -170,6 +170,23 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 // it, and a data plane's error must not fill the registry.
 const maxApplyError = 2048
 
+// maxApplyErrors: the lines of a report's errors kept, each cut as an error.
+const maxApplyErrors = 50
+
+func applyErrors(in []string) []string {
+	out := []string{}
+	for _, e := range in {
+		if len(out) == maxApplyErrors {
+			break
+		}
+		if len(e) > maxApplyError {
+			e = strings.ToValidUTF8(e[:maxApplyError], "") + "…"
+		}
+		out = append(out, e)
+	}
+	return out
+}
+
 // Report records what the data plane serves: the console tells the
 // revision applied from the revision sent by it.
 func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck, error) {
@@ -181,7 +198,8 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	if len(why) > maxApplyError {
 		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
 	}
-	a := repository.Applied{Serving: int64(req.Serving), Refused: int64(req.Refused), Error: why}
+	a := repository.Applied{Serving: int64(req.Serving), Refused: int64(req.Refused), Error: why,
+		Errors: applyErrors(req.Errors)}
 	taken, err := s.dps.Applied(ctx, dp.ID, addr, a)
 	if err != nil {
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
