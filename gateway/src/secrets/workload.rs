@@ -1116,4 +1116,74 @@ mod tests {
         );
         assert_eq!(xml_tag("<a></a>", "Code"), None);
     }
+
+    #[tokio::test]
+    async fn cancelled_exchange_is_retried_without_blocking_other_identities() {
+        let cache = Arc::new(IdentityCache::<u32>::new());
+        let c = cache.clone();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let leader = tokio::spawn(async move {
+            c.get(
+                "a",
+                |_| true,
+                || async {
+                    started.send(()).unwrap();
+                    std::future::pending().await
+                },
+            )
+            .await
+        });
+        ready.await.unwrap();
+        let check = async {
+            let b = cache.get("b", |_| true, || async { Ok(11) }).await;
+            assert_eq!(b, Ok(11));
+            let waiter = cache.get("a", |_| true, || async { Ok(22) });
+            let cancel = async {
+                leader.abort();
+                assert!(leader.await.unwrap_err().is_cancelled());
+            };
+            let (v, _) = tokio::join!(biased; waiter, cancel);
+            assert_eq!(v, Ok(22));
+            assert_eq!(
+                cache.get("a", |_| true, || async { panic!() }).await,
+                Ok(22)
+            );
+        };
+        tokio::time::timeout(Duration::from_secs(3), check)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn vault_late_refusal_does_not_invalidate_second_login() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let (uri, mut seen) = server(move |req| {
+            if req.starts_with("POST /v1/auth/kubernetes/login ") {
+                let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                (
+                    200,
+                    json!({"auth":{"client_token":format!("issued-{n}"),"lease_duration":3600}})
+                        .to_string(),
+                )
+            } else {
+                (404, "{}".to_string())
+            }
+        })
+        .await;
+        let (_d, file) = file("fixture");
+        let mut e = env();
+        e.k8s_token_file = file;
+        let w = Workload::new(e);
+        let http = reqwest::Client::new();
+        let m = json!({"uri":uri,"role":"test","auth_method":"workload_identity"});
+        let conf = m.as_object().unwrap();
+        let first = w.vault(&http, conf).await.unwrap();
+        assert_eq!(first, "issued-1");
+        w.forget_vault(conf, &first);
+        let second = w.vault(&http, conf).await.unwrap();
+        assert_eq!(second, "issued-2");
+        w.forget_vault(conf, &first);
+        assert_eq!(w.vault(&http, conf).await.unwrap(), second);
+        assert_eq!(requests(&mut seen).await.len(), 2);
+    }
 }
