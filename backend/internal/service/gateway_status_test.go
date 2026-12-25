@@ -25,12 +25,21 @@ func (p planesOf) List(_ context.Context, env uuid.UUID) ([]repository.DataPlane
 }
 
 // On the FuseOne Gateway the gateway is as healthy as its data planes:
-// none online is unhealthy, some offline or refusing a revision degraded.
+// none serving a revision is unhealthy; some offline or not serving, one
+// refusing a revision or serving one only in part, degraded.
 func TestGatewayStatusOfAnEnvironmentOnTheGateway(t *testing.T) {
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	ago := func(d time.Duration) *time.Time { t := now.Add(-d); return &t }
 	valid := now.Add(time.Hour)
-	online := repository.DataPlane{Name: "a", CertExpiresAt: valid, LastSeenAt: ago(time.Minute)}
+	served := int64(5)
+	online := repository.DataPlane{Name: "a", CertExpiresAt: valid, LastSeenAt: ago(time.Minute), AppliedRevision: &served}
+	zero := int64(0)
+	notServing := online
+	notServing.AppliedRevision = &zero
+	notReporting := online
+	notReporting.AppliedRevision = nil
+	partial := online
+	partial.ApplyErrors = []string{"routes/r1: unknown plugin"}
 	offline := repository.DataPlane{Name: "b", CertExpiresAt: valid, LastSeenAt: ago(DataPlaneOnlineWithin + time.Second)}
 	never := repository.DataPlane{Name: "c", CertExpiresAt: valid}
 	revoked := offline
@@ -51,6 +60,12 @@ func TestGatewayStatusOfAnEnvironmentOnTheGateway(t *testing.T) {
 		{"one never connected", []repository.DataPlane{online, never}, "degraded"},
 		{"one refusing a revision", []repository.DataPlane{online, refusing}, "degraded"},
 		{"none online", []repository.DataPlane{offline, never}, "unhealthy"},
+		{"online but serving nothing", []repository.DataPlane{notServing}, "unhealthy"},
+		{"online but not telling what it serves", []repository.DataPlane{notReporting}, "unhealthy"},
+		{"one online serving nothing yet", []repository.DataPlane{online, notServing}, "degraded"},
+		{"one serving a revision in part", []repository.DataPlane{online, partial}, "degraded"},
+		{"the only one serving in part", []repository.DataPlane{partial}, "degraded"},
+		{"the only one refusing while it serves the previous one", []repository.DataPlane{refusing}, "degraded"},
 	} {
 		env := uuid.New()
 		client := NewStoreAdminClient(nil, env, nil, nil)
@@ -91,8 +106,8 @@ func TestRegistryStoreClientsTellTheGatewayStatus(t *testing.T) {
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{gw: {ID: gw, IsDefault: true, Engine: EngineFuseoneGW}}}
 	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{}, zap.NewNop())
 	reg.SetRecorder(newMemStore(gw))
-	seen := time.Now()
-	reg.SetDataPlanes(planesOf{gw: {{Name: "a", CertExpiresAt: seen.Add(time.Hour), LastSeenAt: &seen}}})
+	seen, served := time.Now(), int64(1)
+	reg.SetDataPlanes(planesOf{gw: {{Name: "a", CertExpiresAt: seen.Add(time.Hour), LastSeenAt: &seen, AppliedRevision: &served}}})
 	ctx := context.Background()
 	c, err := reg.GetClient(ctx, gw)
 	if err != nil {

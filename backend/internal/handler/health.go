@@ -40,9 +40,21 @@ func (h *HealthHandler) Ready(c *gin.Context) {
 		gateway = client.GatewayStatus(c.Request.Context())
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	c.JSON(http.StatusOK, readyBody(gateway))
+}
+
+// readyBody is /health/ready's answer once the database is up. "apisix"
+// is the field it told before "gateway" (ok or unavailable), kept while
+// probes and scripts move to "gateway".
+func readyBody(gateway string) gin.H {
+	legacy := "ok"
+	if gateway == "unhealthy" {
+		legacy = "unavailable"
+	}
+	return gin.H{
 		"status":   "ok",
 		"database": "ok",
 		"gateway":  gateway,
-	})
+		"apisix":   legacy,
+	}
 }
