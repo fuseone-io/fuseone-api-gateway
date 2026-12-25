@@ -10,6 +10,7 @@ use crate::plugins::{
     parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::OnceLock;
@@ -40,7 +41,12 @@ fn code_302() -> u16 {
     302
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "code_302")]
     ret_code: u16,

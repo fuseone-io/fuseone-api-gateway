@@ -12,6 +12,7 @@ use super::Protocol;
 use crate::plugins::{
     invalid, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -47,19 +48,28 @@ fn response_message() -> String {
     "Response blocked by Lakera Guard".into()
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(required, length(min = 1))]
     api_key: Option<String>,
     #[serde(default = "endpoint")]
     lakera_endpoint: String,
     project_id: Option<String>,
     #[serde(default = "input")]
+    #[schemars(extend("enum" = ["input", "output", "both"]))]
     direction: String,
     #[serde(default = "block")]
+    #[schemars(extend("enum" = ["block", "alert"]))]
     action: String,
     #[serde(default)]
     fail_open: bool,
     #[serde(default = "skip")]
+    #[schemars(extend("enum" = ["skip", "warn", "error"]))]
     fail_mode: String,
     #[serde(default = "timeout")]
     timeout: u64,
@@ -68,6 +78,7 @@ struct Conf {
     #[serde(default)]
     reveal_failure_categories: bool,
     #[serde(default = "ok")]
+    #[schemars(range(min = 200, max = 599))]
     deny_code: i64,
     #[serde(default = "request_message")]
     request_failure_message: String,

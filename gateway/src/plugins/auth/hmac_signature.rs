@@ -71,6 +71,34 @@ fn int(v: &Value, key: &str, default: i64, min: i64, max: i64) -> Result<i64, St
     }
 }
 
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "scheme": {
+                "type": "string",
+                "enum": ["plain", "github", "stripe", "slack", "shopify"],
+                "default": "plain"
+            },
+            "secret": {"type": "string", "minLength": 1},
+            "secrets": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "algorithm": {
+                "type": "string",
+                "enum": ["sha1", "sha256", "sha384", "sha512"],
+                "default": "sha256"
+            },
+            "encoding": {"type": "string", "enum": ["hex", "base64", "base64url"]},
+            "header": {"type": "string", "minLength": 1},
+            "prefix": {"type": "string", "default": ""},
+            "tolerance": {"type": "integer", "minimum": 0, "maximum": 86400, "default": 300},
+            "max_body_size": {"type": "integer", "minimum": 1, "maximum": 10485760, "default": 1048576},
+            "rejected_code": {"type": "integer", "minimum": 200, "maximum": 599, "default": 401},
+            "rejected_msg": {"type": "string", "default": "Invalid signature"}
+        }
+    })
+}
+
 impl HmacSignature {
     pub fn from_conf(conf: &Value) -> Result<HmacSignature, String> {
         let scheme = match text(conf, "scheme")?.unwrap_or("plain") {

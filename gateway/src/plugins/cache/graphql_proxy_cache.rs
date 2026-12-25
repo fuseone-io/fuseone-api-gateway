@@ -20,6 +20,7 @@ use crate::plugins::{
     ResponseHeader,
 };
 use crate::vars;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::any::Any;
@@ -31,10 +32,17 @@ const MAX_SIZE: usize = 1 << 20;
 const KEY_HEADER: &str = "APISIX-Cache-Key";
 pub const PURGE_PREFIX: &str = "/apisix/plugin/graphql-proxy-cache/";
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 #[serde(default)]
 struct Conf {
+    #[schemars(length(min = 1, max = 100))]
     cache_zone: String,
+    #[schemars(extend("enum" = ["disk", "memory"]))]
     cache_strategy: String,
     cache_ttl: i64,
     consumer_isolation: bool,

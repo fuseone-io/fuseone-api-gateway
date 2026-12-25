@@ -19,6 +19,7 @@ use crate::plugins::security::request_validation::{decode_form, headers};
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,7 +30,12 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     host: String,
     policy: String,

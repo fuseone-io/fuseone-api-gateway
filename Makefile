@@ -1,4 +1,4 @@
-.PHONY: dev stop backend frontend portal infra build clean test-plugins sync-plugins
+.PHONY: dev stop backend frontend portal infra build clean test-plugins sync-plugins plugin-schemas
 
 # Start infrastructure (APISIX + etcd + PostgreSQL)
 infra:
@@ -58,6 +58,12 @@ test-plugins:
 	@echo "Running backend tests..."
 	cd backend && go test ./internal/handler/ -run TestPlugin -v
 	cd backend && go test ./internal/handler/ -run TestReload -v
+
+# The gateway's plugin schemas: derived by its build into
+# gateway/schemas/plugins.json, embedded by the backend
+plugin-schemas:
+	cd gateway && UPDATE_PLUGIN_SCHEMAS=1 cargo test --lib plugins::schema::tests::the_artifact_is_current
+	cp gateway/schemas/plugins.json backend/internal/pluginschemas/fuseone-gw.json
 
 # Sync custom plugins to Helm chart files directory
 sync-plugins:

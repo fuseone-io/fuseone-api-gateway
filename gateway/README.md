@@ -885,6 +885,15 @@ not set it.
 
 ## Plugins
 
+Each plugin's JSON Schema is derived from the type its configuration is
+parsed into (`src/plugins/schema.rs`), so it lists the fields this gateway
+reads, with their types and defaults; fields it refuses are left out. The
+artifact `schemas/plugins.json` (`format` 1) holds them all. A test fails
+when it is stale (`UPDATE_PLUGIN_SCHEMAS=1 cargo test --lib plugins::schema`
+rewrites it). The backend embeds a copy (`make plugin-schemas`) and answers
+the console's plugin forms and JSON editor from it, with every data plane
+offline.
+
 | Plugin | Status | Notes |
 |---|---|---|
 | key-auth | ✅ | header/query, hide_credentials, realm, anonymous_consumer |

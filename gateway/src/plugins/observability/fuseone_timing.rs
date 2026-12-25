@@ -83,6 +83,11 @@ impl Timing {
     }
 }
 
+/// The configuration's JSON Schema: it takes no field.
+pub(crate) fn schema() -> Value {
+    serde_json::json!({"type": "object", "properties": {}, "additionalProperties": false})
+}
+
 pub struct FuseOneTiming;
 
 impl FuseOneTiming {

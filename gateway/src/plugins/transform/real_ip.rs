@@ -9,12 +9,18 @@
 use crate::ipmatch::IpMatcher;
 use crate::plugins::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use crate::realip::parse_ip;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 const NAME: &str = "real-ip";
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
     source: String,
     trusted_addresses: Option<Vec<String>>,

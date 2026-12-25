@@ -6,6 +6,7 @@
 
 use crate::plugins::{parse, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo};
 use rand::Rng;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -22,7 +23,7 @@ fn default_algorithm() -> String {
     "uuid".into()
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct RangeConf {
     #[serde(default = "default_length")]
     length: usize,
@@ -36,13 +37,19 @@ fn default_chars() -> String {
     RANGE_CHARS.into()
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "default_header")]
     header_name: String,
     #[serde(default = "default_true")]
     include_in_response: bool,
     #[serde(default = "default_algorithm")]
+    #[schemars(extend("enum" = ["uuid", "uuidv7", "nanoid", "ksuid", "range_id"]))]
     algorithm: String,
     range_id: Option<RangeConf>,
 }

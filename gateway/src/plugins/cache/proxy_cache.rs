@@ -25,6 +25,7 @@ use crate::plugins::{
 };
 use crate::vars;
 use bytes::Bytes;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -47,11 +48,18 @@ const HOP_BY_HOP: &[&str] = &[
     "apisix-cache-status",
 ];
 
-#[derive(Deserialize, Debug, Clone)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> serde_json::Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, Debug, Clone, JsonSchema)]
 #[serde(default)]
 struct Conf {
     max_resp_body_size: u64,
+    #[schemars(length(min = 1, max = 100))]
     cache_zone: String,
+    #[schemars(extend("enum" = ["disk", "memory"]))]
     cache_strategy: String,
     cache_key: Vec<String>,
     cache_http_status: Vec<i64>,

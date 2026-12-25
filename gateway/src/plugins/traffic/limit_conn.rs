@@ -11,6 +11,7 @@ use crate::plugins::{
     parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use crate::vars::Template;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -30,24 +31,36 @@ fn code_503() -> u16 {
     503
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct RuleConf {
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     conn: Value,
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     burst: Value,
     key: String,
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     conn: Option<Value>,
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     burst: Option<Value>,
     default_conn_delay: f64,
     key: Option<String>,
     #[serde(default = "var")]
+    #[schemars(extend("enum" = ["var", "var_combination"]))]
     key_type: String,
     #[serde(default = "local")]
+    #[schemars(extend("enum" = ["local"]))]
     policy: String,
     #[serde(default = "code_503")]
+    #[schemars(range(min = 200, max = 599))]
     rejected_code: u16,
     rejected_msg: Option<String>,
     #[serde(default)]

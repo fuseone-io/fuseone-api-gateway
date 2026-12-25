@@ -8,6 +8,7 @@
 use super::convert;
 use super::{canonical, Protocol, Request};
 use crate::plugins::{invalid, BuildError, PluginCtx, Reply, RequestInfo};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -187,7 +188,7 @@ impl Provider {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct OverrideConf {
     endpoint: Option<String>,
     llm_options: Option<LlmOptions>,
@@ -196,7 +197,7 @@ struct OverrideConf {
     request_body_force_override: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct LlmOptions {
     max_tokens: Option<u64>,
@@ -204,10 +205,30 @@ struct LlmOptions {
 
 /// What an instance is configured with (ai-proxy's top level, or one of
 /// ai-proxy-multi's `instances`).
-#[derive(Deserialize)]
+/// What `auth` takes: read by hand in [`Instance::from_conf`].
+fn auth_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let strings = json!({"type": "object", "additionalProperties": {"type": "string"}});
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "header": strings,
+            "query": strings,
+            "aws": g.subschema_for::<AwsAuth>(),
+            "gcp": g.subschema_for::<GcpAuth>()
+        },
+        "additionalProperties": false
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
 pub struct InstanceConf {
     pub name: Option<String>,
+    #[schemars(extend("enum" = [
+        "openai", "openai-compatible", "deepseek", "openrouter", "aimlapi",
+        "azure-openai", "anthropic", "gemini", "vertex-ai", "bedrock"
+    ]))]
     pub provider: String,
+    #[schemars(schema_with = "auth_schema")]
     pub auth: Option<Map<String, Value>>,
     pub options: Option<Map<String, Value>>,
     #[serde(rename = "override")]
@@ -220,14 +241,14 @@ pub struct InstanceConf {
 }
 
 /// `provider_conf`: where Vertex AI and Bedrock instances are.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
 pub struct ProviderConf {
     pub project_id: Option<String>,
     pub region: Option<String>,
 }
 
 /// `auth.aws`: credentials to sign Bedrock requests with.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 pub struct AwsAuth {
     pub access_key_id: String,
     pub secret_access_key: String,
@@ -235,7 +256,7 @@ pub struct AwsAuth {
 }
 
 /// `auth.gcp`: a service account whose tokens are sent to Vertex AI.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct GcpAuth {
     pub service_account_json: Option<String>,
     pub max_ttl: Option<u64>,

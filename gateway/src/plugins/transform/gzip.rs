@@ -7,23 +7,43 @@
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
 const NAME: &str = "gzip";
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(schema_with = "types_schema")]
     types: Option<Value>,
     min_length: Option<i64>,
+    #[schemars(range(min = 1, max = 9))]
     comp_level: Option<i64>,
+    #[schemars(extend("enum" = [1.1, 1.0]))]
     http_version: Option<f64>,
     buffers: Option<Buffers>,
     vary: Option<bool>,
 }
 
 /// nginx's gzip_buffers: checked, not used (the encoder grows as needed).
-#[derive(Deserialize)]
+/// `"*"` or a list of media types.
+fn types_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            {"type": "string", "enum": ["*"]},
+            {"type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1}
+        ],
+        "default": ["text/html"]
+    })
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Buffers {
     number: Option<i64>,
     size: Option<i64>,

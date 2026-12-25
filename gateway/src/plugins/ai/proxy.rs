@@ -29,6 +29,7 @@ use crate::plugins::{
     PluginCtx, Reply, RequestInfo, Streamed,
 };
 use bytes::Bytes;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::future::Future;
@@ -57,9 +58,10 @@ fn keepalive_pool() -> usize {
 }
 
 /// What both plugins configure about the call itself.
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct CallConf {
     #[serde(default = "timeout_default")]
+    #[schemars(range(min = 1, max = 600000))]
     timeout: u64,
     #[serde(default = "max_body")]
     max_req_body_size: usize,
@@ -780,7 +782,12 @@ pub struct AiProxy {
     inst: Arc<Instance>,
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<ProxyConf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct ProxyConf {
     #[serde(flatten)]
     call: CallConf,
@@ -1026,10 +1033,12 @@ impl Multi {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct BalancerConf {
+    #[schemars(extend("enum" = ["roundrobin", "chash", "semantic"]))]
     algorithm: Option<String>,
     #[serde(default = "vars")]
+    #[schemars(extend("enum" = ["vars", "header", "cookie", "consumer", "vars_combinations"]))]
     hash_on: String,
     key: Option<String>,
 }
@@ -1038,14 +1047,61 @@ fn vars() -> String {
     "vars".into()
 }
 
-#[derive(Deserialize)]
+/// Instances, with what the semantic balancer reads of each.
+fn instances_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut inst = g.subschema_for::<InstanceConf>();
+    if let Some(Value::Object(p)) = inst.ensure_object().get_mut("properties") {
+        p.insert(
+            "examples".into(),
+            serde_json::json!({
+                "type": "array",
+                "items": {"type": "string", "minLength": 1},
+                "minItems": 1,
+                "maxItems": 64
+            }),
+        );
+        p.insert(
+            "threshold".into(),
+            serde_json::json!({"type": "number", "minimum": -1, "maximum": 1}),
+        );
+    }
+    // ai-proxy-multi refuses an instance without them
+    if let Some(Value::Array(r)) = inst.ensure_object().get_mut("required") {
+        r.extend([Value::from("name"), Value::from("weight")]);
+    }
+    schemars::json_schema!({"type": "array", "items": inst, "minItems": 1})
+}
+
+/// One strategy's name, or a list of them.
+fn fallback_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "anyOf": [
+            {"type": "string", "enum": ["instance_health_and_rate_limiting", "http_429", "http_5xx"]},
+            {"type": "array", "items": {"type": "string", "enum": ["rate_limiting", "http_429", "http_5xx"]}}
+        ]
+    })
+}
+
+/// The configuration's JSON Schema.
+pub(crate) fn multi_schema() -> Value {
+    crate::plugins::schema::of::<MultiConf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct MultiConf {
     #[serde(flatten)]
     call: CallConf,
+    #[schemars(schema_with = "instances_schema")]
     instances: Vec<Value>,
     balancer: Option<BalancerConf>,
+    // default: absent, as for any Option; it keeps the field optional in the schema
+    #[serde(default)]
+    #[schemars(schema_with = "fallback_schema")]
     fallback_strategy: Option<Value>,
+    #[schemars(inner(range(min = 400, max = 599)))]
     fallback_http_statuses: Option<Vec<u16>>,
+    #[serde(default)]
+    #[schemars(schema_with = "super::semantic::schema")]
     semantic_opts: Option<Value>,
     max_retries: Option<u64>,
     retry_on_failure_within_ms: Option<u64>,

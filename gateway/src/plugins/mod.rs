@@ -12,6 +12,7 @@ pub mod graphql;
 pub mod integration;
 pub mod meta_filter;
 pub mod observability;
+pub mod schema;
 pub mod security;
 pub mod traffic;
 pub mod transform;

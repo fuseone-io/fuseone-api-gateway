@@ -14,6 +14,7 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -32,13 +33,19 @@ const KEYWORDS: [&str; 8] = [
     "null",
 ];
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     max_complexity: Option<i64>,
     default_field_cost: Option<i64>,
     #[serde(default)]
     field_costs: HashMap<String, i64>,
     list_size_argument: Option<String>,
+    #[schemars(extend("enum" = ["reject", "log"], "default" = "reject"))]
     action: Option<String>,
 }
 

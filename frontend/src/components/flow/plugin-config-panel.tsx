@@ -68,10 +68,10 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { ScrollArea } from "@/components/ui/scroll-area"
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs"
 import { getPluginDef, getCategoryMeta } from "@/lib/constants"
-import { PLUGIN_FORM_REGISTRY, type PluginFormDef } from "@/lib/plugin-forms"
+import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "./plugin-form-renderer"
-import { jsonSchemaToFormDef } from "./schema-to-form"
-import { api } from "@/lib/api-client"
+import { usePluginSchemaStore, schemaKey } from "@/stores/plugin-schema-store"
+import { useEnvironmentStore } from "@/stores/environment-store"
 import type { PolicyInstance } from "@/types/api"
 
 // --- Tier 0: Custom rich editors (lazy-loaded) ---
@@ -124,10 +124,6 @@ const CATEGORY_COLORS: Record<string, { bg: string; text: string }> = {
   "bg-green-500": { bg: "bg-green-500/15", text: "text-green-500" },
 }
 
-// --- Schema cache ---
-
-const schemaCache = new Map<string, PluginFormDef | null>()
-
 // --- Component ---
 
 interface PluginConfigPanelProps {
@@ -150,8 +146,11 @@ export function PluginConfigPanel({
 
   // 3-tier form resolution
   const customForm = PLUGIN_FORM_REGISTRY[policy.name] ?? null
-  const [schemaForm, setSchemaForm] = useState<PluginFormDef | null>(null)
-  const [schemaLoading, setSchemaLoading] = useState(false)
+  // per environment and engine (usePluginSchemaStore)
+  const key = useEnvironmentStore((s) => `${s.activeEnvironmentId}|${s.activeEnvironment()?.engine}|${policy.name}`)
+  const loadSchema = usePluginSchemaStore((s) => s.load)
+  const schemaForm = usePluginSchemaStore((s) => s.forms[schemaKey(policy.name)] ?? null)
+  const schemaLoading = usePluginSchemaStore((s) => Boolean(s.loading[schemaKey(policy.name)]))
 
   // JSON tab state
   const [jsonStr, setJsonStr] = useState(JSON.stringify(policy.config, null, 2))
@@ -170,26 +169,8 @@ export function PluginConfigPanel({
   // Fetch schema for auto-generation when no custom form exists
   useEffect(() => {
     if (customForm) return
-
-    if (schemaCache.has(policy.name)) {
-      setSchemaForm(schemaCache.get(policy.name) ?? null)
-      return
-    }
-
-    setSchemaLoading(true)
-    api
-      .getPluginSchema(policy.name)
-      .then((data) => {
-        const formDef = jsonSchemaToFormDef(policy.name, data)
-        schemaCache.set(policy.name, formDef)
-        setSchemaForm(formDef)
-      })
-      .catch(() => {
-        schemaCache.set(policy.name, null)
-        setSchemaForm(null)
-      })
-      .finally(() => setSchemaLoading(false))
-  }, [policy.name, customForm])
+    void loadSchema(policy.name)
+  }, [policy.name, customForm, key, loadSchema])
 
   const formDef = customForm || schemaForm
   const hasForm = formDef && formDef.groups.some((g) => g.fields.length > 0)

@@ -32,6 +32,7 @@ use crate::plugins::{
     ResponseHeader,
 };
 use rquickjs::{Context, Ctx, Function, Persistent, Runtime};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
@@ -112,17 +113,26 @@ fn one_mib() -> i64 {
     1 << 20
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     source: String,
     #[serde(default = "ten")]
+    #[schemars(range(min = 1, max = 1000))]
     timeout_ms: i64,
     #[serde(default = "sixteen")]
+    #[schemars(range(min = 1, max = 256))]
     memory_limit_mb: i64,
     #[serde(default = "one_mib")]
+    #[schemars(range(min = 1, max = 10485760))]
     max_body_size: i64,
     #[serde(default)]
     read_request_body: bool,
+    #[schemars(extend("enum" = ["fail", "continue"], "default" = "fail"))]
     on_error: Option<String>,
 }
 

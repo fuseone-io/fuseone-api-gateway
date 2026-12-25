@@ -10,6 +10,7 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Phase, Plugin, PluginCtx, RequestInfo,
 };
 use regex::Regex;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::LazyLock;
@@ -21,10 +22,16 @@ static HOST: LazyLock<Regex> = LazyLock::new(|| {
 });
 static PATH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^/[^?&]+$").unwrap());
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     host: String,
     path: Option<String>,
+    #[schemars(extend("enum" = ["replace", "prefix"], "default" = "replace"))]
     path_concat_mode: Option<String>,
     sample_ratio: Option<f64>,
 }

@@ -14,6 +14,7 @@ use crate::plugins::{
 };
 use crate::vars::Template;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 use std::time::Duration;
@@ -24,11 +25,17 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     uri: String,
     #[serde(default = "yes")]
     ssl_verify: bool,
+    #[schemars(extend("enum" = ["GET", "POST"], "default" = "GET"))]
     request_method: Option<String>,
     #[serde(default)]
     request_headers: Vec<String>,

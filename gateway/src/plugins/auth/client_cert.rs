@@ -142,6 +142,56 @@ fn text<'a>(v: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
     }
 }
 
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "source": {"type": "string", "enum": ["tls", "header", "body"], "default": "tls"},
+            "header": {"type": "string", "minLength": 1, "default": "ssl-client-cert"},
+            "trusted_addresses": {"type": "array", "items": {"type": "string"}},
+            "body_field": {"type": "string", "minLength": 1, "default": "certificate"},
+            "ca": {"type": "string", "minLength": 1},
+            "check_validity": {"type": "boolean", "default": true},
+            "required": {"type": "boolean", "default": true},
+            "allowed_cn": {"type": "array", "items": {"type": "string"}},
+            "blocked_cn": {"type": "array", "items": {"type": "string"}},
+            "cn_first_label": {"type": "boolean", "default": false},
+            "cn_match": {
+                "type": "object",
+                "properties": {
+                    "var": {"type": "string", "minLength": 1},
+                    "body_field": {"type": "string", "minLength": 1}
+                }
+            },
+            "revocation": {
+                "type": "object",
+                "properties": {
+                    "mode": {"type": "string", "enum": ["crl", "ocsp"], "default": "crl"},
+                    "endpoints": {"type": "array", "items": {"type": "string"}},
+                    "use_certificate_endpoints": {"type": "boolean", "default": true},
+                    "connect_timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000, "default": 2000},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 60000, "default": 5000},
+                    "tls_verify": {"type": "boolean", "default": true},
+                    "on_unavailable": {"type": "string", "enum": ["fail", "pass"], "default": "fail"},
+                    "allowed_hosts": {"type": "array", "items": {"type": "string"}},
+                    "max_bytes": {"type": "integer", "minimum": 1, "maximum": 67108864, "default": 16777216},
+                    "cache_ttl": {"type": "integer", "minimum": 0, "maximum": 604800, "default": 3600}
+                }
+            },
+            "token_binding": {
+                "type": "object",
+                "properties": {
+                    "header": {"type": "string", "minLength": 1, "default": "authorization"}
+                }
+            },
+            "rejected_code": {"type": "integer", "minimum": 200, "maximum": 599, "default": 401},
+            "rejected_msg": {"type": "string", "minLength": 1, "default": "Client certificate refused"},
+            "max_body_size": {"type": "integer", "minimum": 1, "maximum": 10485760, "default": 65536}
+        }
+    })
+}
+
 impl ClientCert {
     pub fn from_conf(conf: &Value) -> Result<ClientCert, String> {
         let source = match text(conf, "source")?.unwrap_or("tls") {

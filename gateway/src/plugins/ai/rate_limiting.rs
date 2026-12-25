@@ -19,6 +19,7 @@ use crate::plugins::limit_count::LimitCount;
 use crate::plugins::{
     invalid, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::any::Any;
@@ -29,10 +30,12 @@ pub const NAME: &str = "ai-rate-limiting";
 const GLOBAL_KEY: &str = "ai-rate-limiting#global";
 const REDIS_PREFIX: &str = "plugin-ai-rate-limiting";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct InstanceLimit {
     name: String,
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     limit: Value,
+    #[schemars(with = "crate::plugins::schema::IntegerOrString")]
     time_window: Value,
 }
 
@@ -40,11 +43,14 @@ fn total_tokens() -> String {
     "total_tokens".into()
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     limit: Option<Value>,
+    #[schemars(with = "Option<crate::plugins::schema::IntegerOrString>")]
     time_window: Option<Value>,
     #[serde(default = "total_tokens")]
+    #[schemars(extend("enum" = ["total_tokens", "prompt_tokens", "completion_tokens", "expression"]))]
     limit_strategy: String,
     cost_expr: Option<String>,
     instances: Option<Vec<InstanceLimit>>,
@@ -239,6 +245,21 @@ pub async fn instance_available(
 
 pub struct AiRateLimiting {
     limits: Arc<Limits>,
+}
+
+/// The configuration's JSON Schema: its own fields, limit-count's rules,
+/// and the limit-count fields it passes on (all but the single limit's).
+pub(crate) fn schema() -> Value {
+    let lc = crate::plugins::limit_count::schema();
+    let mut own = crate::plugins::schema::of::<Conf>();
+    own["properties"]["rules"] = lc["properties"]["rules"].clone();
+    let mut passed = lc;
+    if let Some(Value::Object(p)) = passed.get_mut("properties") {
+        for k in ["count", "time_window", "rules", "key", "key_type", "group"] {
+            p.remove(k);
+        }
+    }
+    crate::plugins::schema::merged([own, passed])
 }
 
 impl AiRateLimiting {

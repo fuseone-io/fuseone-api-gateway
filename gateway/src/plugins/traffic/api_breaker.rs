@@ -11,7 +11,8 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use crate::vars::Template;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,13 +25,13 @@ const SHARDS: usize = 16;
 /// them when it runs out of room instead).
 const IDLE_SECS: u64 = 3600;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct HeaderConf {
     key: String,
     value: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct Unhealthy {
     #[serde(default = "default_unhealthy_statuses")]
     http_statuses: Vec<u16>,
@@ -38,7 +39,7 @@ struct Unhealthy {
     failures: u64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct Healthy {
     #[serde(default = "default_healthy_statuses")]
     http_statuses: Vec<u16>,
@@ -71,7 +72,12 @@ fn default_healthy() -> Healthy {
     }
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     break_response_code: u16,
     break_response_body: Option<String>,

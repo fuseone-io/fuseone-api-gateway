@@ -417,6 +417,27 @@ impl Sink for RocketSink {
     }
 }
 
+/// The configuration's JSON Schema: its own fields, the logger's and the
+/// batch's.
+pub(crate) fn schema() -> Value {
+    let own = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "nameserver_list": {"type": "array", "items": {"type": "string"}, "minItems": 1},
+            "topic": {"type": "string"},
+            "key": {"type": "string"},
+            "tag": {"type": "string"},
+            "access_key": {"type": "string", "default": ""},
+            "secret_key": {"type": "string", "default": ""},
+            "timeout": {"type": "integer", "minimum": 1, "default": 3},
+            "use_tls": {"type": "boolean", "default": false},
+            "meta_format": {"type": "string", "enum": ["default", "origin"], "default": "default"}
+        },
+        "required": ["nameserver_list", "topic"]
+    });
+    crate::plugins::schema::merged([own, super::logger::schema(), super::batch::schema()])
+}
+
 pub struct RocketmqLogger;
 
 impl RocketmqLogger {

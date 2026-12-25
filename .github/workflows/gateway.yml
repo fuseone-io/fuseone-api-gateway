@@ -5,10 +5,10 @@ name: fuseone-gw
 on:
   push:
     branches: [main]
-    paths: ['gateway/**', '.github/workflows/gateway.yml']
+    paths: ['gateway/**', 'backend/internal/pluginschemas/**', '.github/workflows/gateway.yml']
   # every pull request, stacked ones included (their base is another branch)
   pull_request:
-    paths: ['gateway/**', '.github/workflows/gateway.yml']
+    paths: ['gateway/**', 'backend/internal/pluginschemas/**', '.github/workflows/gateway.yml']
 
 permissions:
   contents: read
@@ -44,6 +44,12 @@ jobs:
 
       - name: Tests
         run: cargo test --locked
+
+      # the tests checked schemas/plugins.json; the backend embeds a copy
+      - name: Plugin schemas embedded by the backend
+        run: |
+          cmp schemas/plugins.json ../backend/internal/pluginschemas/fuseone-gw.json \
+            || { echo "backend's copy is stale: run make plugin-schemas"; exit 1; }
 
   image:
     runs-on: ubuntu-latest

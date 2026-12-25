@@ -27,7 +27,8 @@ use crate::plugins::{
 };
 use crate::redis::{self, cmd, Endpoint, Node, Value as Rv};
 use pingora::http::ResponseHeader;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -74,12 +75,12 @@ pub fn capture(ctx: &mut PluginCtx, chunk: &[u8]) {
     }
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, JsonSchema)]
 struct ExactConf {
     ttl: Option<i64>,
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, JsonSchema)]
 struct KeyConf {
     #[serde(default)]
     share_across_routes: bool,
@@ -89,13 +90,13 @@ struct KeyConf {
     include_vars: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Bypass {
     header: String,
     equals: String,
 }
 
-#[derive(Deserialize, Default, Clone)]
+#[derive(Deserialize, Serialize, Default, Clone, JsonSchema)]
 struct MatchConf {
     message_countback: Option<i64>,
     ignore_system_prompts: Option<bool>,
@@ -103,7 +104,7 @@ struct MatchConf {
     ignore_tool_prompts: Option<bool>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct EmbeddingService {
     endpoint: Option<String>,
     model: Option<String>,
@@ -114,19 +115,55 @@ struct EmbeddingService {
     timeout: Option<u64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct SemanticConf {
     similarity_threshold: Option<f64>,
     top_k: Option<i64>,
+    #[schemars(extend("enum" = ["cosine"]))]
     distance_metric: Option<String>,
     ttl: Option<i64>,
     #[serde(rename = "match", default)]
     matching: MatchConf,
+    // default: absent, as for any Option; it keeps the field optional in the schema
+    #[serde(default)]
+    #[schemars(schema_with = "embedding_schema")]
     embedding: Option<Map<String, Value>>,
+    #[serde(default)]
+    #[schemars(schema_with = "vector_search_schema")]
     vector_search: Option<Value>,
 }
 
-#[derive(Deserialize)]
+/// `semantic.embedding`: one service, OpenAI or Azure OpenAI.
+fn embedding_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let service = g.subschema_for::<EmbeddingService>();
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {"openai": service, "azure_openai": service},
+        "minProperties": 1,
+        "maxProperties": 1
+    })
+}
+
+/// `semantic.vector_search`: the Redis index.
+fn vector_search_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "redis": {
+                "type": "object",
+                "properties": {"index": {"type": "string", "default": "ai-cache"}}
+            }
+        },
+        "required": ["redis"]
+    })
+}
+
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default)]
     exact: ExactConf,
@@ -136,12 +173,16 @@ struct Conf {
     #[serde(default = "yes")]
     cache_headers: bool,
     #[serde(default = "skip")]
+    #[schemars(extend("enum" = ["skip", "warn", "error"]))]
     fail_mode: String,
     bypass_on: Option<Vec<Bypass>>,
     #[serde(default = "redis_policy")]
+    #[schemars(extend("enum" = ["redis"]))]
     policy: String,
+    #[schemars(extend("items" = {"type": "string", "enum": ["exact", "semantic"]}, "default" = ["exact"]))]
     layers: Option<Vec<String>>,
     semantic: Option<SemanticConf>,
+    #[schemars(required)]
     redis_host: Option<String>,
     redis_port: Option<u16>,
     redis_username: Option<String>,

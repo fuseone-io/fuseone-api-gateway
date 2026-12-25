@@ -22,6 +22,38 @@ pub struct ProxyRewrite {
     remove_headers: Vec<String>,
 }
 
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    let pairs = serde_json::json!({
+        "type": "object",
+        "additionalProperties": {"type": ["string", "number"]}
+    });
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "uri": {"type": "string"},
+            "regex_uri": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 2,
+                "maxItems": 2
+            },
+            "host": {"type": "string"},
+            "method": {"type": "string"},
+            "headers": {
+                "description": "set, add and remove, or a flat map of the headers to set",
+                "type": "object",
+                "properties": {
+                    "set": pairs,
+                    "add": pairs,
+                    "remove": {"type": "array", "items": {"type": "string"}}
+                },
+                "additionalProperties": {"type": ["string", "number"]}
+            }
+        }
+    })
+}
+
 impl ProxyRewrite {
     pub fn from_conf(conf: &Value) -> Result<Self, BuildError> {
         let invalid = |m: String| BuildError::Invalid(format!("proxy-rewrite: {m}"));

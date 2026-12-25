@@ -15,7 +15,8 @@ use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
 use regex::bytes::RegexSet;
-use serde::Deserialize;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::LazyLock;
 
@@ -74,7 +75,7 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, JsonSchema)]
 struct JsonConf {
     max_depth: Option<i64>,
     max_array_length: Option<i64>,
@@ -83,7 +84,7 @@ struct JsonConf {
     max_body_size: Option<i64>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, JsonSchema)]
 struct InjectionConf {
     #[serde(default = "yes")]
     sql_injection: bool,
@@ -103,12 +104,18 @@ impl Default for InjectionConf {
     }
 }
 
-#[derive(Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default)]
     json: JsonConf,
     #[serde(default)]
     injection: InjectionConf,
+    #[schemars(extend("enum" = ["reject", "log"], "default" = "reject"))]
     action: Option<String>,
 }
 

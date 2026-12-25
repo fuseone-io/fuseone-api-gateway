@@ -13,22 +13,52 @@ use crate::lua::{cjson_decode, cjson_encode};
 use crate::plugins::{
     invalid, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 pub const NAME: &str = "ai-rag";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, JsonSchema)]
 struct Service {
     endpoint: Option<String>,
     api_key: Option<String>,
 }
 
-#[derive(Deserialize)]
+/// A provider map of one service, `name`.
+fn provider_map(g: &mut schemars::SchemaGenerator, name: &str) -> schemars::Schema {
+    let mut service = g.subschema_for::<Service>();
+    service.insert("required".into(), json!(["endpoint", "api_key"]));
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {name: service},
+        "required": [name],
+        "additionalProperties": false
+    })
+}
+
+/// `embeddings_provider`: Azure OpenAI.
+fn embeddings_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    provider_map(g, "azure_openai")
+}
+
+/// `vector_search_provider`: Azure AI Search.
+fn search_schema(g: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    provider_map(g, "azure_ai_search")
+}
+
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     #[serde(default = "yes")]
     ssl_verify: bool,
+    #[schemars(schema_with = "embeddings_schema")]
     embeddings_provider: Option<Map<String, Value>>,
+    #[schemars(schema_with = "search_schema")]
     vector_search_provider: Option<Map<String, Value>>,
 }
 

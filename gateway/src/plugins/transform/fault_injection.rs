@@ -10,13 +10,14 @@ use crate::plugins::{
 };
 use crate::vars::Template;
 use rand::Rng;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::time::Duration;
 
 const NAME: &str = "fault-injection";
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct AbortConf {
     http_status: u16,
     body: Option<String>,
@@ -25,14 +26,19 @@ struct AbortConf {
     vars: Option<Vec<Value>>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 struct DelayConf {
     duration: f64,
     percentage: Option<u8>,
     vars: Option<Vec<Value>>,
 }
 
-#[derive(Debug, Deserialize)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct Conf {
     abort: Option<AbortConf>,
     delay: Option<DelayConf>,

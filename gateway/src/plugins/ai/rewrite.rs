@@ -11,6 +11,7 @@ use super::{guard, Protocol};
 use crate::plugins::{
     invalid, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::time::Duration;
@@ -27,17 +28,46 @@ fn yes() -> bool {
     true
 }
 
-#[derive(Deserialize)]
+/// `auth`: the headers and query arguments sent to the provider.
+fn auth_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let strings = serde_json::json!({"type": "object", "additionalProperties": {"type": "string"}});
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {"header": strings, "query": strings},
+        "additionalProperties": false
+    })
+}
+
+/// `override`: only its endpoint is read.
+fn override_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type": "object", "properties": {"endpoint": {"type": "string"}}})
+}
+
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, JsonSchema)]
 struct Conf {
     prompt: String,
+    #[schemars(extend("enum" = [
+        "openai", "openai-compatible", "deepseek", "openrouter", "aimlapi",
+        "azure-openai", "anthropic", "gemini", "vertex-ai", "bedrock"
+    ]))]
     provider: String,
+    #[schemars(schema_with = "auth_schema")]
     auth: Map<String, Value>,
     options: Option<Map<String, Value>>,
     #[serde(rename = "override")]
+    // default: absent, as for any Option; it keeps the field optional in the schema
+    #[serde(default)]
+    #[schemars(schema_with = "override_schema")]
     over: Option<Map<String, Value>>,
     #[serde(default = "max_body")]
     max_req_body_size: usize,
     #[serde(default = "timeout")]
+    #[schemars(range(min = 1, max = 60000))]
     timeout: u64,
     #[serde(default = "yes")]
     ssl_verify: bool,

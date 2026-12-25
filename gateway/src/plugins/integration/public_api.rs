@@ -10,11 +10,17 @@ use crate::plugins::cache::graphql_proxy_cache::{purge, PURGE_PREFIX};
 use crate::plugins::{
     invalid, BuildError, Consumers, IoFuture, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
+use schemars::JsonSchema;
 use serde::Deserialize;
 
 pub const NAME: &str = "public-api";
 
-#[derive(Deserialize, Default)]
+/// The configuration's JSON Schema.
+pub(crate) fn schema() -> serde_json::Value {
+    crate::plugins::schema::of::<Conf>()
+}
+
+#[derive(Deserialize, Default, JsonSchema)]
 #[serde(default)]
 struct Conf {
     /// The API's URI, when it differs from the route's.
