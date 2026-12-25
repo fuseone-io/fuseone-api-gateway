@@ -48,3 +48,34 @@ func TestStoredSecretManagerCredentialsInClearAreSealed(t *testing.T) {
 		t.Fatalf("a second pass wrote %d (%v)", n, err)
 	}
 }
+
+func TestSealStoredCredentialsSkipsConcurrentChangesAndContinues(t *testing.T) {
+	for _, action := range []string{"delete", "seal"} {
+		t.Run(action, func(t *testing.T) {
+			env := uuid.New()
+			store := newMemStore(env)
+			sealer := sealing.New("test-key")
+			b := store.bucket(env, "secrets")
+			b["vault/a"] = json.RawMessage(`{"id":"vault/a","token":"fixture-a"}`)
+			b["vault/b"] = json.RawMessage(`{"id":"vault/b","token":"fixture-b"}`)
+			racing := &interleaved{AdminStore: store, before: func() {
+				if action == "delete" {
+					delete(b, "vault/a")
+					return
+				}
+				raw, err := sealer.SealSecretCredentials("vault/a", b["vault/a"])
+				if err != nil {
+					t.Fatal(err)
+				}
+				b["vault/a"] = raw
+			}}
+			n, err := SealStoredSecretCredentials(context.Background(), racing, []uuid.UUID{env}, sealer)
+			if err != nil || n != 1 || store.writes != 1 || sealing.HasPlainSecretCredentials("vault/b", b["vault/b"]) {
+				t.Fatalf("want only vault/b migrated; count=%d writes=%d err=%v", n, store.writes, err)
+			}
+			if action == "delete" && b["vault/a"] != nil {
+				t.Fatal("a deleted manager came back")
+			}
+		})
+	}
+}

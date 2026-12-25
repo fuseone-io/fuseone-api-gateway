@@ -301,3 +301,41 @@ func TestServeRefusesADatabaseAMigrationBehind(t *testing.T) {
 		t.Fatalf("err = %v, want the pending migration named", err)
 	}
 }
+
+func TestImportCommandSealsManagerCredentials(t *testing.T) {
+	t.Setenv("GATEWAY_CONFIG_KEY", "test-import-only")
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		list := []map[string]any{}
+		if strings.HasSuffix(r.URL.Path, "/secrets") {
+			list = append(list, map[string]any{
+				"key":   "/apisix/secrets/vault/1",
+				"value": map[string]any{"id": "vault/1", "uri": "http://v", "prefix": "kv", "token": "fixture-token"},
+			})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"total": len(list), "list": list})
+	}))
+	defer admin.Close()
+	pool, dsn := testdb.Pool(t)
+	env := testdb.Env(t, pool, "prod")
+	ctx := context.Background()
+	if _, err := pool.Exec(ctx, `UPDATE environments SET admin_url = $1 WHERE id = $2`, admin.URL, env); err != nil {
+		t.Fatal(err)
+	}
+	must(t, "import", "--database-url", dsn, "--env", "prod")
+	repo := repository.NewGatewayConfigRepository(pool)
+	raw, found, err := repo.Get(ctx, env, "secrets", "vault/1")
+	if err != nil || !found {
+		t.Fatalf("manager missing (found=%v, err=%v)", found, err)
+	}
+	var stored struct{ Token string }
+	if err := json.Unmarshal(raw, &stored); err != nil {
+		t.Fatal(err)
+	}
+	if !sealing.IsSealed(stored.Token) {
+		t.Fatal("control-plane import did not seal the Vault credential with GATEWAY_CONFIG_KEY")
+	}
+	opened, err := sealing.New("test-import-only").Open(stored.Token)
+	if err != nil || opened != "fixture-token" {
+		t.Fatal("imported credential did not round-trip")
+	}
+}

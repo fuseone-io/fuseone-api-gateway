@@ -229,6 +229,8 @@ func importConfig(ctx context.Context, args []string, out io.Writer) error {
 	db := dbFlag(fs)
 	envSlug := fs.String("env", "", "the environment (slug) whose APISIX to copy")
 	force := fs.Bool("force", false, "import into an environment on fuseone-gw, replacing its configuration")
+	configKey := fs.String("config-key", os.Getenv("GATEWAY_CONFIG_KEY"),
+		"passphrase the backend seals certificate keys and secret manager credentials with (GATEWAY_CONFIG_KEY); without it imported credentials are stored in clear")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -249,6 +251,11 @@ func importConfig(ctx context.Context, args []string, out io.Writer) error {
 			"from APISIX would replace it (--force to do so)", env.Slug)
 	}
 	client := service.NewAPISIXClient(&config.APISIXConfig{AdminURL: env.AdminURL, APIKey: env.APIKey}, newLogger())
+	if *configKey != "" {
+		client.SetSealer(sealing.New(*configKey))
+	} else {
+		fmt.Fprintln(out, "warning: no GATEWAY_CONFIG_KEY: secret manager credentials are stored in clear")
+	}
 	rev, counts, err := service.ImportGatewayConfig(ctx, client, repository.NewGatewayConfigRepository(pool), env.ID)
 	if err != nil {
 		return err

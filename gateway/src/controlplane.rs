@@ -27,6 +27,7 @@ use openssl::x509::X509;
 use pb::config_discovery_client::ConfigDiscoveryClient;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::mpsc::SyncSender;
@@ -154,12 +155,15 @@ impl ControlPlane {
     }
 }
 
-/// The cache file: the last snapshot received, as received.
+/// The last snapshot without inline manager credentials.
 #[derive(Serialize, Deserialize)]
 struct Cached {
     revision: u64,
     environment: String,
     config: Box<RawValue>,
+    // References and file-backed managers are still usable offline.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    unavailable_managers: BTreeSet<String>,
 }
 
 /// Follows the control plane: what it sent last, and what is served.
@@ -224,7 +228,7 @@ impl Follower {
         revision: u64,
         environment: &str,
         config: &[u8],
-        from_cache: bool,
+        cached_omissions: Option<&BTreeSet<String>>,
     ) -> Result<(), String> {
         let text =
             std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
@@ -252,11 +256,11 @@ impl Follower {
                 skipped.join(", ")
             );
         }
-        if !from_cache {
-            if let Some(path) = &self.cache {
-                if let Err(e) = write_cache(path, revision, environment, text).await {
-                    warn!("writing the config cache {}: {e}", path.display());
-                }
+        if let Some(omitted) = cached_omissions {
+            snapshot.secrets.retain(|m| !omitted.contains(&m.id));
+        } else if let Some(path) = &self.cache {
+            if let Err(e) = write_cache(path, revision, environment, text).await {
+                warn!("writing the config cache {}: {e}", path.display());
             }
         }
         info!("control plane revision {revision} of environment {environment}");
@@ -310,19 +314,29 @@ impl Follower {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        let cached: Cached =
+        let mut cached: Cached =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        if self.received.is_none() && has_managers(cached.config.get()) {
+        // Older data planes wrote inline credentials. Migrate the file even
+        // when the control plane is unavailable on the first start after upgrade.
+        if cached.strip_credentials()? {
+            if let Err(e) = persist_cache(&path, &cached).await {
+                warn!(
+                    "could not migrate {}: {e}. The old cache may still contain credentials",
+                    path.display()
+                );
+            }
+        }
+        if !cached.unavailable_managers.is_empty() {
             warn!(
-                "serving the cached revision {}: its secret managers have no credentials (they are never written to the cache) until the control plane is back",
-                cached.revision
+                "serving cached revision {} with {} secret managers unavailable until the control plane returns",
+                cached.revision, cached.unavailable_managers.len()
             );
         }
         self.accept(
             cached.revision,
             &cached.environment,
             cached.config.get().as_bytes(),
-            true,
+            Some(&cached.unavailable_managers),
         )
         .await?;
         Ok(true)
@@ -337,49 +351,50 @@ const MANAGER_CREDENTIALS: &[(&str, &[&[&str]])] = &[
     ("gcp", &[&["auth_config", "private_key"]]),
 ];
 
-/// `config` without the credentials of its secret managers, which are only
-/// ever held in memory. References (`$env://`) are no secrets: they stay.
-fn without_credentials(config: &str) -> Result<String, String> {
-    let mut v: serde_json::Value = serde_json::from_str(config).map_err(|e| e.to_string())?;
-    let Some(managers) = v.get_mut("secrets").and_then(|s| s.as_array_mut()) else {
-        return Ok(config.to_string());
-    };
-    for m in managers {
-        let kind = m
-            .get("id")
-            .and_then(|i| i.as_str())
-            .and_then(|i| i.split_once('/'))
-            .map(|(k, _)| k.to_string())
-            .unwrap_or_default();
-        let Some((_, paths)) = MANAGER_CREDENTIALS.iter().find(|(k, _)| *k == kind) else {
-            continue;
+impl Cached {
+    /// Keep references and non-sensitive settings. Remember exactly which
+    /// managers must wait for a full snapshot before they can fetch again.
+    fn strip_credentials(&mut self) -> Result<bool, String> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let Some(managers) = v.get_mut("secrets").and_then(|s| s.as_array_mut()) else {
+            return Ok(false);
         };
-        for path in *paths {
-            let (last, parents) = path.split_last().expect("a path has a field");
-            let holder = parents
-                .iter()
-                .try_fold(&mut *m, |cur, p| cur.get_mut(*p))
-                .and_then(|h| h.as_object_mut());
-            if let Some(holder) = holder {
-                let reference = holder
-                    .get(*last)
-                    .and_then(|x| x.as_str())
-                    .is_some_and(crate::secrets::is_ref);
-                if !reference {
-                    holder.remove(*last);
+        let mut changed = false;
+        for m in managers {
+            let Some(id) = m.get("id").and_then(|i| i.as_str()) else {
+                continue;
+            };
+            let Some((kind, _)) = id.split_once('/') else {
+                continue;
+            };
+            let Some((_, paths)) = MANAGER_CREDENTIALS.iter().find(|(k, _)| *k == kind) else {
+                continue;
+            };
+            let id = id.to_owned();
+            for path in *paths {
+                let (last, parents) = path.split_last().expect("a path has a field");
+                let holder = parents
+                    .iter()
+                    .try_fold(&mut *m, |cur, p| cur.get_mut(*p))
+                    .and_then(|h| h.as_object_mut());
+                if let Some(holder) = holder {
+                    let reference = holder
+                        .get(*last)
+                        .and_then(|x| x.as_str())
+                        .is_some_and(crate::secrets::is_ref);
+                    if !reference && holder.remove(*last).is_some() {
+                        self.unavailable_managers.insert(id.clone());
+                        changed = true;
+                    }
                 }
             }
         }
+        if changed {
+            self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
+        }
+        Ok(changed)
     }
-    Ok(v.to_string())
-}
-
-/// Whether a snapshot has secret managers.
-fn has_managers(config: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(config)
-        .ok()
-        .and_then(|v| v.get("secrets")?.as_array().map(|a| !a.is_empty()))
-        .unwrap_or(false)
 }
 
 /// Writes the cache atomically: a crash never leaves half a file. The
@@ -392,12 +407,18 @@ async fn write_cache(
     environment: &str,
     config: &str,
 ) -> Result<(), String> {
-    let cached = Cached {
+    let mut cached = Cached {
         revision,
         environment: environment.to_string(),
-        config: RawValue::from_string(without_credentials(config)?).map_err(|e| e.to_string())?,
+        config: RawValue::from_string(config.to_owned()).map_err(|e| e.to_string())?,
+        unavailable_managers: BTreeSet::new(),
     };
-    let body = serde_json::to_vec(&cached).map_err(|e| e.to_string())?;
+    cached.strip_credentials()?;
+    persist_cache(path, &cached).await
+}
+
+async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), String> {
+    let body = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     // It holds certificate keys: readable by this user only.
     let _ = tokio::fs::remove_file(&tmp).await;
@@ -471,7 +492,7 @@ async fn watch(
             msg = stream.message() => match msg {
                 Ok(Some(snap)) => {
                     got = true;
-                    match f.accept(snap.revision, &snap.environment, &snap.config, false).await {
+                    match f.accept(snap.revision, &snap.environment, &snap.config, None).await {
                         Ok(()) => {
                             if let Some(s) = startup.take() {
                                 let _ = s.ready.send(Ok(()));
@@ -723,6 +744,10 @@ mod tests {
         assert_eq!(managers[2]["auth_config"]["client_email"], "e");
         // a reference is no secret: it stays, and works from the cache
         assert_eq!(managers[3]["token"], "$env://VAULT_TOKEN");
+        assert_eq!(
+            cached.unavailable_managers,
+            BTreeSet::from(["vault/1".into(), "aws/1".into(), "gcp/1".into()])
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1381,6 +1406,74 @@ mod tests {
     }
 
     #[test]
+    fn upgrading_offline_scrubs_the_previous_versions_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&routes(7, &["a"]).config).unwrap();
+        config["secrets"] = serde_json::json!([
+            {"id": "vault/old", "uri": "http://vault", "prefix": "kv", "token": "fixture-token"},
+            {"id": "aws/old", "secret_access_key": "fixture-aws", "session_token": "fixture-session"},
+            {"id": "gcp/old", "auth_config": {"private_key": "fixture-gcp"}},
+            {"id": "vault/ref", "token": "$env://TOKEN"}
+        ]);
+        let old = serde_json::json!({"revision": 7, "environment":"prod", "config":config});
+        std::fs::write(&path, old.to_string()).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let down = pki.data_plane(&closed_port(), Duration::from_millis(500));
+        let store = start_dp(down).unwrap();
+        assert_eq!(served(&store), ["a"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("fixture-"),
+            "legacy cache not migrated on offline start"
+        );
+        assert!(text.contains("$env://TOKEN"));
+        let saved: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(saved.revision, 7);
+        assert_eq!(saved.unavailable_managers.len(), 3);
+        assert!(!saved.unavailable_managers.contains("vault/ref"));
+        assert_eq!(saved.environment, "prod");
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn offline_cache_does_not_contact_a_manager_missing_its_token() {
+        let pki = Pki::new(None);
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.set_nonblocking(true).unwrap();
+        let mut config: serde_json::Value =
+            serde_json::from_slice(&routes(9, &["a"]).config).unwrap();
+        config["secrets"] = serde_json::json!([{
+            "id": "vault/1", "prefix": "kv", "token": "fixture-token",
+            "uri": format!("http://{}", probe.local_addr().unwrap()), "timeout": 0.1
+        }]);
+        config["routes"][0]["plugins"] = serde_json::json!({
+            "response-rewrite": {"headers": {"X-Example": "$secret://vault/1/path/field"}}
+        });
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(write_cache(
+                &pki.path("cache.json"),
+                9,
+                "prod",
+                &config.to_string(),
+            ))
+            .unwrap();
+        let down = pki.data_plane(&closed_port(), Duration::from_millis(500));
+        let _store = start_dp(down).unwrap();
+        assert!(
+            matches!(probe.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock),
+            "a manager with its credentials omitted tried to fetch"
+        );
+    }
+
+    #[test]
     fn without_a_cache_an_unreachable_control_plane_fails_the_start() {
         let pki = Pki::new(None);
         let started = Instant::now();
@@ -1399,6 +1492,35 @@ mod tests {
             .err()
             .expect("started");
         assert!(err.contains("certificate verify failed"), "{err}");
+    }
+
+    #[test]
+    fn offline_restart_keeps_the_tls_certificate_without_the_manager_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let pki = Pki::new(None);
+        let (cert, key) = crate::tls::testcert::self_signed(&["offline.example.com"]);
+        let mut snap = routes(11, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["ssls"] = serde_json::json!([
+            {"id":"offline", "cert":cert, "key":key, "snis":["offline.example.com"]}
+        ]);
+        config["secrets"] = serde_json::json!([
+            {"id":"vault/1","uri":"http://vault","prefix":"kv","token":"fixture-vault-inline"}
+        ]);
+        snap.config = serde_json::to_vec(&config).unwrap();
+        let cp = Server::start(&pki, Some(snap));
+        let online = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert!(online.load().tls.lookup("offline.example.com").is_some());
+        let path = pki.path("cache.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("fixture-vault-inline"));
+        assert_eq!(
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let offline = start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500))).unwrap();
+        assert!(offline.load().tls.lookup("offline.example.com").is_some());
+        assert_eq!(served(&offline), ["a"]);
     }
 
     #[test]

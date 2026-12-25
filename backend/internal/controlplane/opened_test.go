@@ -64,3 +64,36 @@ func TestWithoutAKeySealedKeysAreDropped(t *testing.T) {
 		t.Fatalf("snapshot %s, warned %v", snap.JSON, warned)
 	}
 }
+
+func TestOpenedDropsTheManagerIfOnlyItsSessionTokenCannotBeOpened(t *testing.T) {
+	current := sealing.New("current-test-key")
+	good, err := current.Seal("fixture-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := sealing.New("retired-test-key").Seal("fixture-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := fixedSnapshots{Revision: 8, JSON: json.RawMessage(
+		`{"secrets":[{"id":"aws/temporary","secret_access_key":"` + good + `","session_token":"` + old +
+			`"},{"id":"vault/ok","token":"$env://VAULT_TOKEN"}]}`)}
+	var warnings []string
+	snap, changed, err := Opened(src, current, func(w string) { warnings = append(warnings, w) }).
+		SnapshotSince(context.Background(), uuid.New(), -1)
+	if err != nil || !changed || snap.Revision != 8 {
+		t.Fatalf("revision %d, changed=%v, err=%v", snap.Revision, changed, err)
+	}
+	var got struct {
+		Secrets []struct{ ID string }
+	}
+	if err := json.Unmarshal(snap.JSON, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "aws/temporary: session_token") {
+		t.Fatalf("missing credential diagnostic, got %d warnings", len(warnings))
+	}
+	if len(got.Secrets) != 1 || got.Secrets[0].ID != "vault/ok" {
+		t.Fatalf("expected only vault/ok, got %v", got.Secrets)
+	}
+}

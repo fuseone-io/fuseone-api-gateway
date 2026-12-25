@@ -195,13 +195,13 @@ func TestSnapshotsOpenSecretManagerCredentials(t *testing.T) {
 	if o.Secrets[0]["token"] != "T" || o.Secrets[1]["auth_config"].(map[string]any)["private_key"] != "PK" {
 		t.Fatalf("opened %v", o.Secrets)
 	}
-	if _, has := o.Secrets[2]["secret_access_key"]; has || o.Secrets[2]["access_key_id"] != "AK" {
-		t.Fatalf("an unreadable credential must be dropped, the rest kept: %v", o.Secrets[2])
+	if len(o.Secrets) != 3 || o.Secrets[2]["id"] != "vault/env" {
+		t.Fatal("an unreadable credential must leave its manager out")
 	}
 	if len(problems) != 1 || !strings.Contains(problems[0], "aws/bad") {
 		t.Fatalf("problems %v", problems)
 	}
-	if o.Secrets[3]["token"] != "$env://T" {
-		t.Fatalf("a reference must pass as it is: %v", o.Secrets[3])
+	if o.Secrets[2]["token"] != "$env://T" {
+		t.Fatal("a reference must pass as it is")
 	}
 }

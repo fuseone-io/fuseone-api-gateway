@@ -142,9 +142,9 @@ func KeepSSLKeys(current, previous json.RawMessage) json.RawMessage {
 
 // OpenSnapshot opens the sealed values of a snapshot: its certificates'
 // keys and its secret managers' credentials. A certificate whose keys cannot
-// be opened loses them (the data plane then skips it); a credential that
-// cannot be opened is dropped (the manager then fails to fetch). Each is
-// reported.
+// be opened loses them and is skipped by the data plane. Omit a manager if
+// any credential fails to open, including an optional session token.
+// Report each failure.
 func (s *Sealer) OpenSnapshot(snap json.RawMessage) (json.RawMessage, []string) {
 	var all map[string]json.RawMessage
 	if json.Unmarshal(snap, &all) != nil {
@@ -169,7 +169,9 @@ func (s *Sealer) OpenSnapshot(snap json.RawMessage) (json.RawMessage, []string) 
 	}
 	var managers []map[string]any
 	if json.Unmarshal(all["secrets"], &managers) == nil && len(managers) > 0 {
+		usable := managers[:0]
 		for _, m := range managers {
+			complete := true
 			id, _ := m["id"].(string)
 			for _, path := range credentialPaths(id) {
 				v, _ := lookup(m, path).(string)
@@ -178,14 +180,17 @@ func (s *Sealer) OpenSnapshot(snap json.RawMessage) (json.RawMessage, []string) 
 				}
 				plain, err := s.Open(v)
 				if err != nil {
-					remove(m, path)
+					complete = false
 					problems = append(problems, fmt.Sprintf("secret manager %s: %s: %v", id, strings.Join(path, "."), err))
 					continue
 				}
 				set(m, path, plain)
 			}
+			if complete {
+				usable = append(usable, m)
+			}
 		}
-		raw, err := json.Marshal(managers)
+		raw, err := json.Marshal(usable)
 		if err != nil {
 			return snap, []string{err.Error()}
 		}
@@ -293,12 +298,6 @@ func parent(m map[string]any, path []string) (map[string]any, bool) {
 func set(m map[string]any, path []string, v any) {
 	if p, ok := parent(m, path); ok {
 		p[path[len(path)-1]] = v
-	}
-}
-
-func remove(m map[string]any, path []string) {
-	if p, ok := parent(m, path); ok {
-		delete(p, path[len(path)-1])
 	}
 }
 
