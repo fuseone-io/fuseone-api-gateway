@@ -92,7 +92,10 @@ impl Plugin for RealIp {
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _: &Consumers) -> Outcome {
         if let Some(trusted) = &self.trusted {
-            if !trusted.matches(ctx.client_ip(req)) {
+            // the proxy the request came from: after --real-ip-header, the
+            // connection's, not the client it named
+            let peer = ctx.peer_ip.as_deref().unwrap_or(ctx.client_ip(req));
+            if !trusted.matches(peer) {
                 return Outcome::Continue;
             }
         }
@@ -108,6 +111,22 @@ mod tests {
     use super::*;
     use crate::plugins::testutil::Req;
     use serde_json::json;
+
+    #[test]
+    fn trusted_addresses_are_checked_against_the_connection_after_the_listener() {
+        // the listener took 203.0.113.9 from the ingress 10.0.0.5
+        let p = RealIp::from_conf(&json!({"source": "http_x_real_ip",
+            "trusted_addresses": ["10.0.0.0/8"]}))
+        .unwrap();
+        let mut req = Req::get("/").header("x-real-ip", "198.51.100.4");
+        req.client_ip = "203.0.113.9".into();
+        let mut ctx = PluginCtx {
+            peer_ip: Some("10.0.0.5".into()),
+            ..Default::default()
+        };
+        p.access(&req.info(), &mut ctx, &Consumers::default());
+        assert_eq!(ctx.client_ip.as_deref(), Some("198.51.100.4"));
+    }
 
     fn run(conf: Value, req: Req) -> Option<String> {
         let p = RealIp::from_conf(&conf).unwrap();

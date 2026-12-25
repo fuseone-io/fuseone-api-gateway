@@ -528,7 +528,6 @@ pub fn acceptor(
 ) -> Result<SslAcceptor, String> {
     use crate::tls::normalize_sni;
     use openssl::ssl::{NameType, SniError, SslMethod};
-    use pingora::tls::ext::{ssl_add_chain_cert, ssl_use_certificate, ssl_use_private_key};
     let mut b =
         SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).map_err(|e| e.to_string())?;
     b.set_groups_list(groups).map_err(|e| e.to_string())?;
@@ -548,17 +547,10 @@ pub fn acceptor(
         let Some(cert) = cfg.tls.lookup(&sni) else {
             return miss("unknown_sni");
         };
-        ssl_use_certificate(ssl, &cert.chain[0])
-            .and_then(|_| ssl_use_private_key(ssl, &cert.key))
-            .and_then(|_| {
-                cert.chain[1..]
-                    .iter()
-                    .try_for_each(|c| ssl_add_chain_cert(ssl, c))
-            })
-            .map_err(|e| {
-                error!("stream: TLS certificate for {sni}: {e}");
-                SniError::ALERT_FATAL
-            })
+        crate::tls::use_cert(ssl, cert, true).map_err(|e| {
+            error!("stream: TLS certificate for {sni}: {e}");
+            SniError::ALERT_FATAL
+        })
     });
     Ok(b.build())
 }
@@ -942,6 +934,17 @@ async fn terminate<S: AsyncRead + AsyncWrite + Unpin>(
                 .tls_handshakes
                 .with_label_values(&[s.ssl().version_str(), &group])
                 .inc();
+            // a session resumed from another server name skipped the check
+            let sni = servername(&s);
+            let named = sni.clone().or_else(|| shared.fallback_sni.clone());
+            let client = named.and_then(|n| shared.store.load().tls.lookup(&n)?.client.clone());
+            if client.is_some() {
+                let tls = crate::tls::ClientTls::of(s.ssl(), sni, client);
+                if !tls.verified() {
+                    debug!("stream: client certificate: {}", tls.verify());
+                    return None;
+                }
+            }
             Some(s)
         }
         Ok(Err(e)) => {

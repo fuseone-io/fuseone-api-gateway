@@ -262,6 +262,8 @@ pub struct PluginCtx {
     /// Variables plugins set for the plugins after them (http-callout's
     /// `variables`), read as `$ctx_<name>`.
     pub vars: Vec<(String, String)>,
+    /// The TLS connection's server name and client certificate.
+    pub tls: Option<crate::tls::ClientTls>,
     /// What this request's http-callout calls did, for its log record.
     pub callouts: Vec<integration::http_callout::CalloutEvent>,
     /// The body an http-callout of the response phase answers with in
@@ -753,6 +755,9 @@ pub fn build(
         "traffic-split" => Ok(Some(Box::new(traffic_split::TrafficSplit::from_conf(
             conf, upstreams,
         )?))),
+        "client-cert" => Ok(Some(Box::new(
+            auth::client_cert::ClientCert::from_conf(conf).map_err(BuildError::Invalid)?,
+        ))),
         "client-control" => Ok(Some(Box::new(client_control::ClientControl::from_conf(
             conf,
         )?))),
