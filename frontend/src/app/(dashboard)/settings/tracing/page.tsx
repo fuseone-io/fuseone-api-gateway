@@ -3,7 +3,7 @@
 
 "use client"
 
-import { useCallback, useEffect, useState, useMemo } from "react"
+import { useCallback, useEffect, useState, useMemo, useRef } from "react"
 import { useTranslations } from "next-intl"
 import { apiSlot, savedSecrets, slotConnections } from "@/lib/analytics-secrets"
 import {
@@ -160,6 +160,19 @@ export default function TracingContent() {
 
   useEffect(() => { fetchStatus() }, [fetchStatus])
 
+  // A test belongs to the tab and settings that started it. Ignore
+  // responses that arrive after the user changes tabs or reloads them.
+  const testGeneration = useRef(0)
+  useEffect(() => {
+    testGeneration.current += 1
+    setChTestResult(null)
+    setEsTestResult(null)
+    setPromTestResult(null)
+    setChTesting(false)
+    setEsTesting(false)
+    setPromTesting(false)
+  }, [activeSubtab, backendSettings])
+
   // the connection fields show the saved ones of the tab open
   useEffect(() => {
     if (!backendSettings) return
@@ -204,21 +217,27 @@ export default function TracingContent() {
   }
 
   const handleTestClickHouse = async () => {
+    const generation = testGeneration.current
     setChTesting(true); setChTestResult(null)
     try {
       const result = await api.testClickHouseConnection({
         addr: chAddr.trim(), database: chDatabase.trim(), user: chUser.trim(), password: chPassword,
         slot: apiSlot(activeSubtab),
       })
+      if (generation !== testGeneration.current) return
       setChTestResult(result)
       result.ok ? toast.success(t("connectionSuccessful")) : toast.error(result.message)
     } catch (err) {
+      if (generation !== testGeneration.current) return
       const msg = err instanceof Error ? err.message : t("connectionTestFailed")
       setChTestResult({ ok: false, message: msg }); toast.error(msg)
-    } finally { setChTesting(false) }
+    } finally {
+      if (generation === testGeneration.current) setChTesting(false)
+    }
   }
 
   const handleTestElasticsearch = async () => {
+    const generation = testGeneration.current
     setEsTesting(true); setEsTestResult(null)
     try {
       const result = await api.testElasticsearchConnection({
@@ -226,26 +245,35 @@ export default function TracingContent() {
         username: esUsername.trim(), password: esPassword, api_key: esApiKey.trim(),
         slot: apiSlot(activeSubtab),
       })
+      if (generation !== testGeneration.current) return
       setEsTestResult(result)
       result.ok ? toast.success(t("connectionSuccessful")) : toast.error(result.message)
     } catch (err) {
+      if (generation !== testGeneration.current) return
       const msg = err instanceof Error ? err.message : t("connectionTestFailed")
       setEsTestResult({ ok: false, message: msg }); toast.error(msg)
-    } finally { setEsTesting(false) }
+    } finally {
+      if (generation === testGeneration.current) setEsTesting(false)
+    }
   }
 
   const handleTestPrometheus = async () => {
+    const generation = testGeneration.current
     setPromTesting(true); setPromTestResult(null)
     try {
       const result = await api.testPrometheusConnection({
         url: promUrl.trim(), username: promUsername.trim(), password: promPassword,
       })
+      if (generation !== testGeneration.current) return
       setPromTestResult(result)
       result.ok ? toast.success(t("connectionSuccessful")) : toast.error(result.message)
     } catch (err) {
+      if (generation !== testGeneration.current) return
       const msg = err instanceof Error ? err.message : t("connectionTestFailed")
       setPromTestResult({ ok: false, message: msg }); toast.error(msg)
-    } finally { setPromTesting(false) }
+    } finally {
+      if (generation === testGeneration.current) setPromTesting(false)
+    }
   }
 
   const buildBackendConfig = (backendType: string): BackendConfig => {

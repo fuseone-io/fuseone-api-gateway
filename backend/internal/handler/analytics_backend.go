@@ -120,7 +120,13 @@ func (h *AnalyticsBackendHandler) load(ctx context.Context) (AnalyticsBackendSet
 		User     string `json:"user"`
 		Password string `json:"password"`
 	}
-	if legacy != nil && json.Unmarshal(legacy, &ch) == nil && ch.Enabled {
+	if legacy == nil {
+		return existing, nil, nil
+	}
+	if err := json.Unmarshal(legacy, &ch); err != nil {
+		return existing, nil, fmt.Errorf("reading the legacy ClickHouse setting: %w", err)
+	}
+	if ch.Enabled {
 		existing.Type = "clickhouse"
 		existing.ClickHouse = &ClickHouseSettingsPayload{Addr: ch.Addr, Database: ch.Database, User: ch.User, Password: ch.Password}
 	}
