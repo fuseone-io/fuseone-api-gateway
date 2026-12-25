@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -258,5 +259,78 @@ func TestGetHealthForAPI_NotFound(t *testing.T) {
 
 	if w.Code != http.StatusNotFound {
 		t.Errorf("expected 404, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+// An API's checkers are its service's and routes' (by type and id exactly)
+// and those of the upstreams they name; an upstream whose id is a route's
+// or service's is another resource.
+func TestGetHealthForAPI_MatchesResourcesByTypeAndID(t *testing.T) {
+	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/services/svc-123"):
+			w.Write([]byte(`{"key":"/apisix/services/svc-123","value":{"id":"svc-123","upstream_id":"ups-1"}}`))
+		case strings.HasSuffix(r.URL.Path, "/routes/route-a"):
+			w.Write([]byte(`{"key":"/apisix/routes/route-a","value":{"id":"route-a","upstream_id":"ups-2"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer admin.Close()
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`[
+			{"name":"/apisix/services/svc-123","nodes":[],"type":"http"},
+			{"name":"/apisix/routes/route-a","nodes":[],"type":"http"},
+			{"name":"/apisix/upstreams/ups-1","nodes":[],"type":"http"},
+			{"name":"/apisix/upstreams/ups-2","nodes":[],"type":"http"},
+			{"name":"/apisix/upstreams/svc-123","nodes":[],"type":"http"},
+			{"name":"/apisix/upstreams/route-a","nodes":[],"type":"http"},
+			{"name":"/apisix/routes/route-ab","nodes":[],"type":"http"}
+		]`))
+	}))
+	defer control.Close()
+	svcID := "svc-123"
+	apiDef := &model.ApiDefinition{ID: uuid.New(), APISIXServiceID: &svcID, APISIXRouteIDs: json.RawMessage(`["route-a"]`)}
+	cfg := &config.APISIXConfig{AdminURL: admin.URL, APIKey: "k", ControlURL: control.URL}
+	handler := NewUpstreamHealthHandler(fallbackRegistry(cfg), &mockApiDefReaderForHealth{result: apiDef})
+
+	r := gin.New()
+	r.GET("/api/apis/:id/health", handler.GetHealthForAPI)
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/api/apis/"+apiDef.ID.String()+"/health", nil)
+	r.ServeHTTP(w, req)
+	var resp struct {
+		Data []struct {
+			Name string `json:"name"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, c := range resp.Data {
+		names = append(names, c.Name)
+	}
+	want := "/apisix/services/svc-123,/apisix/routes/route-a,/apisix/upstreams/ups-1,/apisix/upstreams/ups-2"
+	if strings.Join(names, ",") != want {
+		t.Fatalf("checkers %v, want %s", names, want)
+	}
+}
+
+// The gateway takes an upstream_id as a string or a number, at the top of
+// the object or in the Admin API's value.
+func TestUpstreamIDIn_StringOrNumber(t *testing.T) {
+	for raw, want := range map[string]string{
+		`{"upstream_id":"7"}`:                           "7",
+		`{"upstream_id":7}`:                             "7",
+		`{"value":{"upstream_id":"7"}}`:                 "7",
+		`{"value":{"upstream_id":7}}`:                   "7",
+		`{"key":"/apisix/routes/r","value":{"id":"r"}}`: "",
+		`{"upstream_id":null}`:                          "",
+		`not json`:                                      "",
+	} {
+		if got := upstreamIDIn([]byte(raw)); got != want {
+			t.Errorf("%s: %q, want %q", raw, got, want)
+		}
 	}
 }

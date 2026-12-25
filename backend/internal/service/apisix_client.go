@@ -408,6 +408,9 @@ func (c *APISIXClient) ReloadPlugins(ctx context.Context) error {
 // Control API methods (port 9090, no auth required)
 
 func (c *APISIXClient) GetUpstreamHealth(ctx context.Context) (json.RawMessage, error) {
+	if a := c.admin(ctx); a != nil {
+		return a.upstreamHealth(ctx)
+	}
 	url := c.controlURL + "/v1/healthcheck"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {

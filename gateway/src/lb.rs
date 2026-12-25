@@ -91,15 +91,23 @@ impl Balancer {
     fn default_owner(up: &Upstream) -> String {
         match &up.id {
             Some(id) => format!("upstreams/{id}"),
-            None => format!(
-                "upstream:{}|{}",
-                serde_json::to_string(&up.checks).unwrap_or_default(),
-                up.nodes
-                    .iter()
-                    .map(|n| format!("{}:{}", n.host, n.port))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+            // An inline upstream (traffic-split's) is told by its checks and
+            // nodes, as a digest: the checks may carry credentials (probe
+            // headers), and the name is reported to the control plane.
+            None => {
+                let identity = format!(
+                    "{}|{}",
+                    serde_json::to_string(&up.checks).unwrap_or_default(),
+                    up.nodes
+                        .iter()
+                        .map(|n| format!("{}:{}", n.host, n.port))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                );
+                let digest = openssl::sha::sha256(identity.as_bytes());
+                let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+                format!("upstream:{hex}")
+            }
         }
     }
 
@@ -413,6 +421,34 @@ mod tests {
         assert!(b.tls);
         assert_eq!(b.pass_host, PassHost::Rewrite("internal".into()));
         assert_eq!(b.timeouts.connect, Some(Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn an_inline_upstreams_checker_is_named_without_its_checks() {
+        let up = upstream(json!({"nodes": {"10.7.0.1:80": 1},
+            "checks": {"active": {"req_headers": ["Authorization: Bearer s3cr3t-token"],
+                "healthy": {"interval": 3600}, "unhealthy": {"interval": 3600}}}}));
+        let b = Balancer::new(&up).unwrap();
+        let owners: Vec<String> = crate::health::states()
+            .into_iter()
+            .map(|s| s.owner)
+            .filter(|o| o.starts_with("upstream:"))
+            .collect();
+        assert!(!owners.is_empty());
+        assert!(
+            owners
+                .iter()
+                .all(|o| !o.contains("s3cr3t") && !o.contains("Authorization")),
+            "{owners:?}"
+        );
+        // the same upstream keeps its checker, another gets its own
+        assert_eq!(Balancer::default_owner(&up), Balancer::default_owner(&up));
+        let other = upstream(json!({"nodes": {"10.7.0.2:80": 1}, "checks": {"active": {}}}));
+        assert_ne!(
+            Balancer::default_owner(&up),
+            Balancer::default_owner(&other)
+        );
+        drop(b);
     }
 
     fn checked(v: serde_json::Value, owner: &str) -> Balancer {

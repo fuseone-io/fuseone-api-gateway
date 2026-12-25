@@ -6,6 +6,8 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { useParams } from "next/navigation"
 import { useTranslations } from "next-intl"
+import { countNodes } from "@/lib/upstream-health"
+import { UpstreamHealthBadge } from "@/components/upstream-health-badge"
 import {
   AlertTriangle,
   CheckCircle2,
@@ -45,19 +47,6 @@ function getNodes(checker: UpstreamHealthChecker): UpstreamHealthNode[] {
   return Array.isArray(checker.nodes) ? checker.nodes : []
 }
 
-function countNodes(checkers: UpstreamHealthChecker[]) {
-  let total = 0
-  let healthy = 0
-  let unhealthy = 0
-  for (const checker of checkers) {
-    for (const node of getNodes(checker)) {
-      total++
-      if (node.status === "healthy") healthy++
-      else unhealthy++
-    }
-  }
-  return { total, healthy, unhealthy }
-}
 
 export default function ApiHealthPage() {
   const t = useTranslations("apis")
@@ -67,19 +56,11 @@ export default function ApiHealthPage() {
   const apiId = params.id as string
 
   function StatusBadge({ status }: { status: UpstreamHealthNode["status"] }) {
-    if (status === "healthy") {
-      return (
-        <Badge variant="default" className="bg-emerald-600 hover:bg-emerald-700 gap-1">
-          <CheckCircle2 className="h-3 w-3" />
-          {t("detail.healthy")}
-        </Badge>
-      )
-    }
     return (
-      <Badge variant="destructive" className="gap-1">
-        <XCircle className="h-3 w-3" />
-        {t("detail.unhealthy")}
-      </Badge>
+      <UpstreamHealthBadge
+        status={status}
+        labels={{ healthy: t("detail.healthy"), degraded: t("detail.partlyHealthy"), unhealthy: t("detail.unhealthy") }}
+      />
     )
   }
 
@@ -141,7 +122,7 @@ export default function ApiHealthPage() {
     }
   }, [autoRefresh, fetchHealth, loadingApi])
 
-  const { total, healthy, unhealthy } = countNodes(checkers)
+  const { total, healthy, degraded, unhealthy } = countNodes(checkers)
   const isDraft = record?.sync_status === "draft"
 
   // Detect diagnostic patterns to help the operator
@@ -193,6 +174,9 @@ export default function ApiHealthPage() {
               <div>
                 <p className="text-xs font-medium text-muted-foreground">{t("detail.healthy")}</p>
                 <p className="text-2xl font-bold text-emerald-600 mt-1">{healthy}</p>
+                {degraded > 0 && (
+                  <p className="text-xs text-amber-600 mt-0.5">{t("detail.partlyHealthyCount", { count: degraded })}</p>
+                )}
               </div>
               <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-500/10">
                 <CheckCircle2 className="h-5 w-5 text-emerald-500" />
@@ -236,7 +220,7 @@ export default function ApiHealthPage() {
             buildPrompt={() => {
               const apiName = record?.name ?? "this API"
               const nodeDetails = allNodes.slice(0, 8).map((n) => `  - ${n.ip}:${n.port} → ${n.status} (http_fail:${n.counter?.http_failure ?? 0}, tcp_fail:${n.counter?.tcp_failure ?? 0})`).join("\n")
-              return `Analyze upstream health for API "${apiName}":\n- Total nodes: ${total}, Healthy: ${healthy}, Unhealthy: ${unhealthy}\n${hasActiveCheckFailures ? "- Active health check failures detected!\n" : ""}\nNode details:\n${nodeDetails || "  (no data)"}\n\nWhat is causing the unhealthy nodes and how can I fix them?`
+              return `Analyze upstream health for API "${apiName}":\n- Total nodes: ${total}, Healthy: ${healthy}, Partly healthy: ${degraded}, Unhealthy: ${unhealthy}\n${hasActiveCheckFailures ? "- Active health check failures detected!\n" : ""}\nNode details:\n${nodeDetails || "  (no data)"}\n\nWhat is causing the unhealthy nodes and how can I fix them?`
             }}
           />
           <Button variant="outline" size="sm" onClick={() => { setLoading(true); fetchHealth().then(() => toast.success(t("detail.healthRefreshed"))) }} disabled={loading}>

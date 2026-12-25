@@ -33,6 +33,8 @@ type DataPlanes interface {
 	// Applied records a report from addr; false when addr is not the
 	// current stream's (a late report of a previous one).
 	Applied(ctx context.Context, id uuid.UUID, addr string, a repository.Applied) (bool, error)
+	// RecordHealth replaces the data plane's health report.
+	RecordHealth(ctx context.Context, id uuid.UUID, checkers []repository.HealthChecker) error
 }
 
 // ServerTLS is the control plane's TLS: 1.3 only, the client certificate
@@ -194,6 +196,50 @@ func applyErrors(in []string) []string {
 			e = strings.ToValidUTF8(e[:maxApplyError], "") + "…"
 		}
 		out = append(out, e)
+	}
+	return out
+}
+
+// A health report keeps this many checkers, and nodes each; a host or owner
+// is cut at maxHealthField bytes.
+const (
+	maxHealthCheckers = 1000
+	maxHealthField    = 255
+)
+
+var healthStatuses = map[string]bool{"healthy": true, "unhealthy": true, "mostly_healthy": true, "mostly_unhealthy": true}
+
+// ReportHealth takes the health of the upstream nodes a data plane checks,
+// in place of its last report. It comes on a connection of its own, so,
+// unlike Report, any of the data plane's connections counts.
+func (s *Server) ReportHealth(ctx context.Context, req *pb.HealthReport) (*pb.ApplyAck, error) {
+	dp, _, err := s.dataPlane(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.dps.RecordHealth(ctx, dp.ID, healthCheckers(req.Checkers)); err != nil {
+		s.logger.Warn("recording a data plane's upstream health", zap.String("name", dp.Name), zap.Error(err))
+		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
+	}
+	return &pb.ApplyAck{}, nil
+}
+
+func healthCheckers(in []*pb.HealthChecker) []repository.HealthChecker {
+	out := make([]repository.HealthChecker, 0, min(len(in), maxHealthCheckers))
+	for _, c := range in[:min(len(in), maxHealthCheckers)] {
+		hc := repository.HealthChecker{Owner: clipped(c.Owner, maxHealthField), Type: clipped(c.Type, 16),
+			Nodes: make([]repository.HealthNode, 0, min(len(c.Nodes), maxHealthCheckers))}
+		for _, n := range c.Nodes[:min(len(c.Nodes), maxHealthCheckers)] {
+			st := n.Status
+			if !healthStatuses[st] {
+				st = "unhealthy"
+			}
+			hc.Nodes = append(hc.Nodes, repository.HealthNode{Host: clipped(n.Host, maxHealthField),
+				Port: int(min(n.Port, 65535)), Status: st, Success: int(min(n.Success, 255)),
+				HTTPFailure: int(min(n.HttpFailure, 255)), TCPFailure: int(min(n.TcpFailure, 255)),
+				TimeoutFailure: int(min(n.TimeoutFailure, 255))})
+		}
+		out = append(out, hc)
 	}
 	return out
 }

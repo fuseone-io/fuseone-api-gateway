@@ -49,6 +49,8 @@ import { TroubleshootingTab } from "./troubleshooting-tab"
 import { AlertsTab } from "./alerts-tab"
 import { TracesTab } from "./traces-tab"
 import { GatewayTab } from "./gateway-tab"
+import { countNodes, dataPlaneSummary } from "@/lib/upstream-health"
+import { UpstreamHealthBadge } from "@/components/upstream-health-badge"
 
 const AUTO_REFRESH_INTERVAL = 10_000
 
@@ -69,36 +71,18 @@ function formatUpstreamName(checkerName: string, nameMap: Record<string, string>
   return { label, id }
 }
 
-function countNodes(checkers: UpstreamHealthChecker[]) {
-  let total = 0
-  let healthy = 0
-  let unhealthy = 0
-  for (const checker of checkers) {
-    for (const node of getNodes(checker)) {
-      total++
-      if (node.status === "healthy") healthy++
-      else unhealthy++
-    }
-  }
-  return { total, healthy, unhealthy }
-}
 
 function StatusBadge({ status }: { status: UpstreamHealthNode["status"] }) {
   const t = useTranslations("monitoring")
-
-  if (status === "healthy") {
-    return (
-      <Badge variant="default" className="bg-emerald-600 hover:bg-emerald-700 gap-1">
-        <CheckCircle2 className="h-3 w-3" />
-        {t("upstreamHealth.statusHealthy")}
-      </Badge>
-    )
-  }
   return (
-    <Badge variant="destructive" className="gap-1">
-      <XCircle className="h-3 w-3" />
-      {t("upstreamHealth.statusUnhealthy")}
-    </Badge>
+    <UpstreamHealthBadge
+      status={status}
+      labels={{
+        healthy: t("upstreamHealth.statusHealthy"),
+        degraded: t("upstreamHealth.statusDegraded"),
+        unhealthy: t("upstreamHealth.statusUnhealthy"),
+      }}
+    />
   )
 }
 
@@ -166,7 +150,7 @@ function UpstreamHealthTab() {
     fetchHealth().then(() => toast.success(t("upstreamHealth.refreshed")))
   }
 
-  const { total, healthy, unhealthy } = countNodes(checkers)
+  const { total, healthy, degraded, unhealthy } = countNodes(checkers)
 
   if (loading && checkers.length === 0) {
     return (
@@ -229,6 +213,9 @@ function UpstreamHealthTab() {
               <div>
                 <p className="text-xs font-medium text-muted-foreground">{t("upstreamHealth.healthy")}</p>
                 <p className="text-2xl font-bold text-emerald-600 mt-1">{healthy}</p>
+                {degraded > 0 && (
+                  <p className="text-xs text-amber-600 mt-0.5">{t("upstreamHealth.partlyHealthyCount", { count: degraded })}</p>
+                )}
               </div>
               <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-emerald-500/10">
                 <CheckCircle2 className="h-5 w-5 text-emerald-500" />
@@ -322,6 +309,14 @@ function UpstreamHealthTab() {
                       </TableCell>
                       <TableCell>
                         <StatusBadge status={node.status} />
+                        {(() => {
+                          const planes = dataPlaneSummary(node)
+                          return planes && (
+                            <span className="block text-[10px] text-muted-foreground mt-0.5" title={planes.detail}>
+                              {t("upstreamHealth.dataPlanesHealthy", { healthy: planes.healthy, total: planes.total })}
+                            </span>
+                          )
+                        })()}
                       </TableCell>
                       <TableCell className="text-right font-mono text-emerald-600">
                         {node.counter.success}

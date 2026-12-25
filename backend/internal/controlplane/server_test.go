@@ -39,6 +39,17 @@ type fakeDataPlanes struct {
 	stream map[uuid.UUID]string
 	// Opened fails this many times.
 	failOpened int
+	health     map[uuid.UUID][]repository.HealthChecker
+}
+
+func (f *fakeDataPlanes) RecordHealth(_ context.Context, id uuid.UUID, checkers []repository.HealthChecker) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.health == nil {
+		f.health = map[uuid.UUID][]repository.HealthChecker{}
+	}
+	f.health[id] = checkers
+	return nil
 }
 
 type applied struct {
@@ -465,5 +476,40 @@ func TestAReportNotTakenIsNotAcknowledged(t *testing.T) {
 	_, err := c.Report(ctx, &pb.ApplyReport{Serving: 4})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("report without a stream: want FailedPrecondition, got %v", err)
+	}
+}
+
+// A data plane's health report replaces its last one, from any of its
+// connections; what does not fit is cut, and an unknown status reads as
+// unhealthy.
+func TestADataPlaneReportsTheHealthOfItsUpstreams(t *testing.T) {
+	e := start(t)
+	c, serial := e.dataPlane(t, "edge-1", true)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	nodes := []*pb.HealthNode{{Host: "10.0.0.1", Port: 80, Status: "healthy", Success: 2},
+		{Host: strings.Repeat("h", 400), Port: 70000, Status: "on fire", TcpFailure: 1}}
+	report := &pb.HealthReport{Checkers: []*pb.HealthChecker{{Owner: "upstreams/u1", Type: "http", Nodes: nodes}}}
+	for i := range maxHealthCheckers + 3 {
+		report.Checkers = append(report.Checkers, &pb.HealthChecker{Owner: fmt.Sprintf("routes/r%d", i), Type: "tcp"})
+	}
+	if _, err := c.ReportHealth(ctx, report); err != nil {
+		t.Fatal(err)
+	}
+	e.dps.mu.Lock()
+	got := e.dps.health[e.dps.dps[serial].ID]
+	e.dps.mu.Unlock()
+	if len(got) != maxHealthCheckers {
+		t.Fatalf("%d checkers kept", len(got))
+	}
+	want := repository.HealthChecker{Owner: "upstreams/u1", Type: "http", Nodes: []repository.HealthNode{
+		{Host: "10.0.0.1", Port: 80, Status: "healthy", Success: 2},
+		{Host: strings.Repeat("h", maxHealthField), Port: 65535, Status: "unhealthy", TCPFailure: 1}}}
+	if !reflect.DeepEqual(got[0], want) {
+		t.Fatalf("got %+v", got[0])
+	}
+	unknown, _ := e.dataPlane(t, "edge-9", false)
+	if _, err := unknown.ReportHealth(ctx, &pb.HealthReport{}); status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("unknown data plane: %v", err)
 	}
 }

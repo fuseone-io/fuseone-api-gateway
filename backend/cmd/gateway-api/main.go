@@ -93,6 +93,8 @@ func main() {
 	dataPlaneRepo := repository.NewDataPlaneRepository(pool)
 	// environments on fuseone-gw: the gateway's status from their data planes
 	registry.SetDataPlanes(dataPlaneRepo)
+	// environments on fuseone-gw: upstream health from their data planes
+	registry.SetHealth(dataPlaneRepo)
 	// Certificates are recorded with their keys, and secret managers with
 	// their credentials, sealed for the control plane.
 	var sealer *sealing.Sealer

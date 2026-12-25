@@ -210,3 +210,62 @@ func nonNil(s []string) []string {
 	}
 	return s
 }
+
+// HealthChecker is one health checker of a data plane: the nodes of an
+// upstream (route, service) and how it finds them.
+type HealthChecker struct {
+	// upstreams/u1, routes/r1...
+	Owner string       `json:"owner"`
+	Type  string       `json:"type"`
+	Nodes []HealthNode `json:"nodes"`
+}
+
+// HealthNode is a checked node: healthy, unhealthy, mostly_healthy or
+// mostly_unhealthy, and the counts toward its next change.
+type HealthNode struct {
+	Host           string `json:"host"`
+	Port           int    `json:"port"`
+	Status         string `json:"status"`
+	Success        int    `json:"success"`
+	HTTPFailure    int    `json:"http_failure"`
+	TCPFailure     int    `json:"tcp_failure"`
+	TimeoutFailure int    `json:"timeout_failure"`
+}
+
+// DataPlaneHealth is a data plane's last health report.
+type DataPlaneHealth struct {
+	Name       string
+	ReportedAt time.Time
+	Checkers   []HealthChecker
+}
+
+// RecordHealth replaces the data plane's health report.
+func (r *DataPlaneRepository) RecordHealth(ctx context.Context, id uuid.UUID, checkers []HealthChecker) error {
+	if checkers == nil {
+		checkers = []HealthChecker{}
+	}
+	_, err := r.pool.Exec(ctx, `UPDATE data_planes SET upstream_health = $2, health_reported_at = NOW()
+		WHERE id = $1`, id, checkers)
+	return err
+}
+
+// Health lists the last health report of each unrevoked data plane of env
+// that reported, by name.
+func (r *DataPlaneRepository) Health(ctx context.Context, env uuid.UUID) ([]DataPlaneHealth, error) {
+	rows, err := r.pool.Query(ctx, `SELECT name, health_reported_at, upstream_health FROM data_planes
+		WHERE environment_id = $1 AND revoked_at IS NULL AND health_reported_at IS NOT NULL
+		ORDER BY name`, env)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DataPlaneHealth{}
+	for rows.Next() {
+		var h DataPlaneHealth
+		if err := rows.Scan(&h.Name, &h.ReportedAt, &h.Checkers); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}

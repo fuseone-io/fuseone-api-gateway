@@ -860,6 +860,94 @@ fn install_geoip_cache(path: &std::path::Path) {
     }
 }
 
+/// Health reports carry at most this many checkers, and nodes each.
+const MAX_HEALTH: usize = 1000;
+/// A health report goes when a node's health changes (looked at this often)
+/// and at least this often otherwise.
+const HEALTH_POLL: Duration = Duration::from_secs(1);
+const HEALTH_EVERY: Duration = Duration::from_secs(30);
+
+/// The health of the checked nodes, as the control plane takes it.
+fn health_report(states: Vec<crate::health::CheckerState>) -> pb::HealthReport {
+    pb::HealthReport {
+        checkers: states
+            .into_iter()
+            .take(MAX_HEALTH)
+            .map(|c| pb::HealthChecker {
+                owner: c.owner,
+                r#type: c.kind.as_str().into(),
+                nodes: c
+                    .nodes
+                    .into_iter()
+                    .take(MAX_HEALTH)
+                    .map(|n| pb::HealthNode {
+                        host: n.host,
+                        port: n.port.into(),
+                        status: n.health.as_str().into(),
+                        success: n.success.into(),
+                        http_failure: n.http_failure.into(),
+                        tcp_failure: n.tcp_failure.into(),
+                        timeout_failure: n.timeout_failure.into(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+/// Tells the control plane the health of the checked nodes: when it
+/// changes (looked at every `poll`) and every `every` regardless, so a
+/// report that grows old tells the console this data plane stopped. A
+/// failed report is tried again, later each time; a control plane without
+/// health reports (UNIMPLEMENTED) is told nothing more.
+async fn health_follow(
+    cp: ControlPlane,
+    connector: Arc<SslConnector>,
+    poll: Duration,
+    every: Duration,
+) {
+    let mut client: Option<ConfigDiscoveryClient<Channel>> = None;
+    let mut sent: Option<(u64, Instant)> = None;
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let generation = crate::health::generation();
+        let due = sent.is_none_or(|(g, at)| g != generation || at.elapsed() >= every);
+        if !due {
+            tokio::time::sleep(poll).await;
+            continue;
+        }
+        let why = match &mut client {
+            Some(c) => {
+                let report = health_report(crate::health::states());
+                match tokio::time::timeout(REPORT_TIMEOUT, c.report_health(report)).await {
+                    Ok(Ok(_)) => {
+                        sent = Some((generation, Instant::now()));
+                        backoff = Duration::from_secs(1);
+                        tokio::time::sleep(poll).await;
+                        continue;
+                    }
+                    Ok(Err(e)) if e.code() == tonic::Code::Unimplemented => {
+                        info!("control plane {} takes no health reports", cp.endpoint);
+                        return;
+                    }
+                    Ok(Err(e)) => describe(&e),
+                    Err(_) => TIMED_OUT.into(),
+                }
+            }
+            None => match cp.channel(connector.clone()) {
+                Ok(channel) => {
+                    client = Some(ConfigDiscoveryClient::new(channel));
+                    continue;
+                }
+                Err(e) => e,
+            },
+        };
+        warn!("telling the control plane the health of the upstreams: {why}; again in {backoff:?}");
+        tokio::time::sleep(backoff).await;
+        backoff = (backoff * 2).min(MAX_BACKOFF);
+    }
+}
+
 pub(crate) fn start(
     cp: ControlPlane,
     compose: Compose,
@@ -908,6 +996,12 @@ pub(crate) fn start(
                         geoip_installer(cache),
                     ));
                 }
+                tokio::spawn(health_follow(
+                    cp.clone(),
+                    connector.clone(),
+                    HEALTH_POLL,
+                    HEALTH_EVERY,
+                ));
                 follow(cp, connector, follower, interval, Some(startup)).await
             });
         })
@@ -984,7 +1078,7 @@ mod tests {
     }
     use super::pb::config_discovery_server::{ConfigDiscovery, ConfigDiscoveryServer};
     use super::pb::{
-        ApplyAck, ApplyReport, ConfigSnapshot, GeoipChunk, GeoipRequest, WatchRequest,
+        ApplyAck, ApplyReport, ConfigSnapshot, GeoipChunk, GeoipRequest, HealthReport, WatchRequest,
     };
     use super::*;
     use crate::provider::{self, Source};
@@ -1194,6 +1288,14 @@ mod tests {
         hold: Arc<Mutex<Option<u64>>>,
         release: Arc<tokio::sync::Notify>,
         geoip: GeoipFake,
+        health: HealthFake,
+    }
+
+    /// What ReportHealth got, and whether it is unimplemented.
+    #[derive(Clone, Default)]
+    struct HealthFake {
+        reports: Arc<Mutex<Vec<HealthReport>>>,
+        unimplemented: Arc<std::sync::atomic::AtomicBool>,
     }
 
     type GeoipTx = mpsc::Sender<Result<GeoipChunk, Status>>;
@@ -1257,6 +1359,21 @@ mod tests {
             Ok(Response::new(ReceiverStream::new(rx)))
         }
 
+        async fn report_health(
+            &self,
+            req: Request<HealthReport>,
+        ) -> Result<Response<ApplyAck>, Status> {
+            if self
+                .health
+                .unimplemented
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(Status::unimplemented("ReportHealth"));
+            }
+            self.health.reports.lock().unwrap().push(req.into_inner());
+            Ok(Response::new(ApplyAck {}))
+        }
+
         async fn report(&self, req: Request<ApplyReport>) -> Result<Response<ApplyAck>, Status> {
             if self.no_reports {
                 return Err(Status::unimplemented("Report"));
@@ -1280,6 +1397,7 @@ mod tests {
         hold: Arc<Mutex<Option<u64>>>,
         release: Arc<tokio::sync::Notify>,
         geoip: GeoipFake,
+        health: HealthFake,
     }
 
     impl Server {
@@ -1348,6 +1466,7 @@ mod tests {
             let hold = Arc::new(Mutex::new(None));
             let release = Arc::new(tokio::sync::Notify::new());
             let geoip = GeoipFake::default();
+            let health = HealthFake::default();
             let fake = Fake {
                 current: current.clone(),
                 calls: calls_tx,
@@ -1356,6 +1475,7 @@ mod tests {
                 hold: hold.clone(),
                 release: release.clone(),
                 geoip: geoip.clone(),
+                health: health.clone(),
             };
             rt.spawn(
                 tonic::transport::Server::builder()
@@ -1371,6 +1491,7 @@ mod tests {
                 hold,
                 release,
                 geoip,
+                health,
             }
         }
 
@@ -1489,6 +1610,126 @@ mod tests {
             .is_ok();
         let got = got.lock().unwrap().clone();
         (got, returned)
+    }
+
+    /// Runs the health reporter against `server` for `for_` (polling every
+    /// 20 ms, a report at least every `every`) while `meanwhile` runs; whether
+    /// it returned.
+    fn follow_health(
+        pki: &Pki,
+        server: &Server,
+        every: Duration,
+        for_: Duration,
+        meanwhile: impl FnOnce() + Send + 'static,
+    ) -> bool {
+        let cp = pki.data_plane(&server.addr, Duration::from_secs(5));
+        let connector = Arc::new(cp.connector().unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let side = std::thread::spawn(meanwhile);
+        let returned = rt
+            .block_on(async {
+                tokio::time::timeout(
+                    for_,
+                    health_follow(cp, connector, Duration::from_millis(20), every),
+                )
+                .await
+            })
+            .is_ok();
+        side.join().unwrap();
+        returned
+    }
+
+    fn node_status(r: &HealthReport, owner: &str, port: u32) -> Option<String> {
+        r.checkers
+            .iter()
+            .find(|c| c.owner == owner)?
+            .nodes
+            .iter()
+            .find(|n| n.port == port)
+            .map(|n| n.status.clone())
+    }
+
+    #[test]
+    fn reports_the_health_of_its_nodes_when_it_changes_and_regularly() {
+        let pki = Pki::new(None);
+        let server = Server::start(&pki, None);
+        let source = serde_json::json!({"active": {"type": "tcp",
+            "healthy": {"interval": 3600}, "unhealthy": {"interval": 3600, "tcp_failures": 1}}});
+        let c = crate::health::checker(
+            "upstreams/cp-health-test",
+            &source,
+            vec![crate::health::TargetSpec {
+                host: "10.9.9.1".into(),
+                port: 7001,
+                host_header: None,
+            }],
+        )
+        .unwrap();
+        let c2 = c.clone();
+        let returned = follow_health(
+            &pki,
+            &server,
+            Duration::from_millis(400),
+            Duration::from_millis(1500),
+            move || {
+                std::thread::sleep(Duration::from_millis(300));
+                c2.report("10.9.9.1", 7001, crate::health::Outcome::TcpFailure, true);
+            },
+        );
+        assert!(!returned, "it goes on reporting");
+        let reports = server.health.reports.lock().unwrap().clone();
+        let seen: Vec<Option<String>> = reports
+            .iter()
+            .map(|r| node_status(r, "upstreams/cp-health-test", 7001))
+            .collect();
+        assert_eq!(seen.first(), Some(&Some("healthy".into())), "{seen:?}");
+        let i = seen
+            .iter()
+            .position(|s| s.as_deref() == Some("unhealthy"))
+            .expect("the change is reported");
+        // the change goes out at once, not at the next regular report
+        assert!(i <= 2, "{seen:?}");
+        // and the same state again, regularly
+        assert!(seen.len() > i + 1, "{seen:?}");
+        let tcp = &reports[i]
+            .checkers
+            .iter()
+            .find(|c| c.owner == "upstreams/cp-health-test");
+        assert_eq!(tcp.map(|c| c.r#type.as_str()), Some("tcp"));
+        drop(c);
+    }
+
+    #[test]
+    fn a_control_plane_without_health_reports_is_told_no_more() {
+        let pki = Pki::new(None);
+        let server = Server::start(&pki, None);
+        server
+            .health
+            .unimplemented
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let returned = follow_health(
+            &pki,
+            &server,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+            || {},
+        );
+        assert!(returned);
+    }
+
+    #[test]
+    fn health_reports_are_capped() {
+        let states = (0..MAX_HEALTH + 5)
+            .map(|i| crate::health::CheckerState {
+                owner: format!("upstreams/{i}"),
+                kind: crate::health::Kind::Http,
+                nodes: Vec::new(),
+            })
+            .collect();
+        assert_eq!(health_report(states).checkers.len(), MAX_HEALTH);
     }
 
     #[test]

@@ -478,6 +478,210 @@ func (x *GeoipDatabase) GetSha256() string {
 	return ""
 }
 
+type HealthReport struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// One per health checker, by owner. At most 1000, the first by owner.
+	Checkers      []*HealthChecker `protobuf:"bytes,1,rep,name=checkers,proto3" json:"checkers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthReport) Reset() {
+	*x = HealthReport{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthReport) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthReport) ProtoMessage() {}
+
+func (x *HealthReport) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthReport.ProtoReflect.Descriptor instead.
+func (*HealthReport) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *HealthReport) GetCheckers() []*HealthChecker {
+	if x != nil {
+		return x.Checkers
+	}
+	return nil
+}
+
+type HealthChecker struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// What the checks belong to, as APISIX's Control API names it without its
+	// "/apisix/" prefix: "upstreams/u1", "routes/r1", "services/s1".
+	Owner string `protobuf:"bytes,1,opt,name=owner,proto3" json:"owner,omitempty"`
+	// What the active checks probe: "http", "https" or "tcp".
+	Type string `protobuf:"bytes,2,opt,name=type,proto3" json:"type,omitempty"`
+	// At most 1000.
+	Nodes         []*HealthNode `protobuf:"bytes,3,rep,name=nodes,proto3" json:"nodes,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *HealthChecker) Reset() {
+	*x = HealthChecker{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthChecker) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthChecker) ProtoMessage() {}
+
+func (x *HealthChecker) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthChecker.ProtoReflect.Descriptor instead.
+func (*HealthChecker) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *HealthChecker) GetOwner() string {
+	if x != nil {
+		return x.Owner
+	}
+	return ""
+}
+
+func (x *HealthChecker) GetType() string {
+	if x != nil {
+		return x.Type
+	}
+	return ""
+}
+
+func (x *HealthChecker) GetNodes() []*HealthNode {
+	if x != nil {
+		return x.Nodes
+	}
+	return nil
+}
+
+type HealthNode struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The node as configured (a name or an address) and the port checked.
+	Host string `protobuf:"bytes,1,opt,name=host,proto3" json:"host,omitempty"`
+	Port uint32 `protobuf:"varint,2,opt,name=port,proto3" json:"port,omitempty"`
+	// "healthy", "unhealthy", "mostly_healthy" or "mostly_unhealthy".
+	Status string `protobuf:"bytes,3,opt,name=status,proto3" json:"status,omitempty"`
+	// The counts toward the next change of health, as APISIX shows them.
+	Success        uint32 `protobuf:"varint,4,opt,name=success,proto3" json:"success,omitempty"`
+	HttpFailure    uint32 `protobuf:"varint,5,opt,name=http_failure,json=httpFailure,proto3" json:"http_failure,omitempty"`
+	TcpFailure     uint32 `protobuf:"varint,6,opt,name=tcp_failure,json=tcpFailure,proto3" json:"tcp_failure,omitempty"`
+	TimeoutFailure uint32 `protobuf:"varint,7,opt,name=timeout_failure,json=timeoutFailure,proto3" json:"timeout_failure,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *HealthNode) Reset() {
+	*x = HealthNode{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[9]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HealthNode) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HealthNode) ProtoMessage() {}
+
+func (x *HealthNode) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[9]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HealthNode.ProtoReflect.Descriptor instead.
+func (*HealthNode) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{9}
+}
+
+func (x *HealthNode) GetHost() string {
+	if x != nil {
+		return x.Host
+	}
+	return ""
+}
+
+func (x *HealthNode) GetPort() uint32 {
+	if x != nil {
+		return x.Port
+	}
+	return 0
+}
+
+func (x *HealthNode) GetStatus() string {
+	if x != nil {
+		return x.Status
+	}
+	return ""
+}
+
+func (x *HealthNode) GetSuccess() uint32 {
+	if x != nil {
+		return x.Success
+	}
+	return 0
+}
+
+func (x *HealthNode) GetHttpFailure() uint32 {
+	if x != nil {
+		return x.HttpFailure
+	}
+	return 0
+}
+
+func (x *HealthNode) GetTcpFailure() uint32 {
+	if x != nil {
+		return x.TcpFailure
+	}
+	return 0
+}
+
+func (x *HealthNode) GetTimeoutFailure() uint32 {
+	if x != nil {
+		return x.TimeoutFailure
+	}
+	return 0
+}
+
 var File_fuseone_controlplane_v1_config_proto protoreflect.FileDescriptor
 
 const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
@@ -513,12 +717,29 @@ const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\rdatabase_type\x18\x01 \x01(\tR\fdatabaseType\x12\x1f\n" +
 	"\vbuild_epoch\x18\x02 \x01(\x04R\n" +
 	"buildEpoch\x12\x16\n" +
-	"\x06sha256\x18\x03 \x01(\tR\x06sha2562\x9b\x02\n" +
+	"\x06sha256\x18\x03 \x01(\tR\x06sha256\"R\n" +
+	"\fHealthReport\x12B\n" +
+	"\bcheckers\x18\x01 \x03(\v2&.fuseone.controlplane.v1.HealthCheckerR\bcheckers\"t\n" +
+	"\rHealthChecker\x12\x14\n" +
+	"\x05owner\x18\x01 \x01(\tR\x05owner\x12\x12\n" +
+	"\x04type\x18\x02 \x01(\tR\x04type\x129\n" +
+	"\x05nodes\x18\x03 \x03(\v2#.fuseone.controlplane.v1.HealthNodeR\x05nodes\"\xd3\x01\n" +
+	"\n" +
+	"HealthNode\x12\x12\n" +
+	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
+	"\x04port\x18\x02 \x01(\rR\x04port\x12\x16\n" +
+	"\x06status\x18\x03 \x01(\tR\x06status\x12\x18\n" +
+	"\asuccess\x18\x04 \x01(\rR\asuccess\x12!\n" +
+	"\fhttp_failure\x18\x05 \x01(\rR\vhttpFailure\x12\x1f\n" +
+	"\vtcp_failure\x18\x06 \x01(\rR\n" +
+	"tcpFailure\x12'\n" +
+	"\x0ftimeout_failure\x18\a \x01(\rR\x0etimeoutFailure2\xf5\x02\n" +
 	"\x0fConfigDiscovery\x12Y\n" +
 	"\x05Watch\x12%.fuseone.controlplane.v1.WatchRequest\x1a'.fuseone.controlplane.v1.ConfigSnapshot0\x01\x12Q\n" +
 	"\x06Report\x12$.fuseone.controlplane.v1.ApplyReport\x1a!.fuseone.controlplane.v1.ApplyAck\x12Z\n" +
 	"\n" +
-	"WatchGeoip\x12%.fuseone.controlplane.v1.GeoipRequest\x1a#.fuseone.controlplane.v1.GeoipChunk0\x01B<Z:github.com/fuseone/api-gateway/internal/controlplane/pb;pbb\x06proto3"
+	"WatchGeoip\x12%.fuseone.controlplane.v1.GeoipRequest\x1a#.fuseone.controlplane.v1.GeoipChunk0\x01\x12X\n" +
+	"\fReportHealth\x12%.fuseone.controlplane.v1.HealthReport\x1a!.fuseone.controlplane.v1.ApplyAckB<Z:github.com/fuseone/api-gateway/internal/controlplane/pb;pbb\x06proto3"
 
 var (
 	file_fuseone_controlplane_v1_config_proto_rawDescOnce sync.Once
@@ -532,7 +753,7 @@ func file_fuseone_controlplane_v1_config_proto_rawDescGZIP() []byte {
 	return file_fuseone_controlplane_v1_config_proto_rawDescData
 }
 
-var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
 var file_fuseone_controlplane_v1_config_proto_goTypes = []any{
 	(*WatchRequest)(nil),   // 0: fuseone.controlplane.v1.WatchRequest
 	(*ConfigSnapshot)(nil), // 1: fuseone.controlplane.v1.ConfigSnapshot
@@ -541,20 +762,27 @@ var file_fuseone_controlplane_v1_config_proto_goTypes = []any{
 	(*GeoipRequest)(nil),   // 4: fuseone.controlplane.v1.GeoipRequest
 	(*GeoipChunk)(nil),     // 5: fuseone.controlplane.v1.GeoipChunk
 	(*GeoipDatabase)(nil),  // 6: fuseone.controlplane.v1.GeoipDatabase
+	(*HealthReport)(nil),   // 7: fuseone.controlplane.v1.HealthReport
+	(*HealthChecker)(nil),  // 8: fuseone.controlplane.v1.HealthChecker
+	(*HealthNode)(nil),     // 9: fuseone.controlplane.v1.HealthNode
 }
 var file_fuseone_controlplane_v1_config_proto_depIdxs = []int32{
 	6, // 0: fuseone.controlplane.v1.ApplyReport.geoip:type_name -> fuseone.controlplane.v1.GeoipDatabase
-	0, // 1: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
-	2, // 2: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
-	4, // 3: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:input_type -> fuseone.controlplane.v1.GeoipRequest
-	1, // 4: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
-	3, // 5: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
-	5, // 6: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:output_type -> fuseone.controlplane.v1.GeoipChunk
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	8, // 1: fuseone.controlplane.v1.HealthReport.checkers:type_name -> fuseone.controlplane.v1.HealthChecker
+	9, // 2: fuseone.controlplane.v1.HealthChecker.nodes:type_name -> fuseone.controlplane.v1.HealthNode
+	0, // 3: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
+	2, // 4: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
+	4, // 5: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:input_type -> fuseone.controlplane.v1.GeoipRequest
+	7, // 6: fuseone.controlplane.v1.ConfigDiscovery.ReportHealth:input_type -> fuseone.controlplane.v1.HealthReport
+	1, // 7: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
+	3, // 8: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
+	5, // 9: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:output_type -> fuseone.controlplane.v1.GeoipChunk
+	3, // 10: fuseone.controlplane.v1.ConfigDiscovery.ReportHealth:output_type -> fuseone.controlplane.v1.ApplyAck
+	7, // [7:11] is the sub-list for method output_type
+	3, // [3:7] is the sub-list for method input_type
+	3, // [3:3] is the sub-list for extension type_name
+	3, // [3:3] is the sub-list for extension extendee
+	0, // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_fuseone_controlplane_v1_config_proto_init() }
@@ -568,7 +796,7 @@ func file_fuseone_controlplane_v1_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fuseone_controlplane_v1_config_proto_rawDesc), len(file_fuseone_controlplane_v1_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   7,
+			NumMessages:   10,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

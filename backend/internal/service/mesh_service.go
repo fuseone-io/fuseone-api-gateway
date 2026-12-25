@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -70,6 +71,70 @@ type apisixService struct {
 	Name       string          `json:"name,omitempty"`
 	UpstreamID string          `json:"upstream_id,omitempty"`
 	Upstream   json.RawMessage `json:"upstream,omitempty"`
+}
+
+// flexID is an id as the gateway takes it: a JSON string or number.
+type flexID string
+
+func (f *flexID) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*f = flexID(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*f = flexID(n.String())
+	return nil
+}
+
+// The gateway takes ids as strings or numbers: these read both.
+
+func (r *apisixRoute) UnmarshalJSON(b []byte) error {
+	type plain apisixRoute
+	var aux struct {
+		*plain
+		ID         flexID `json:"id"`
+		UpstreamID flexID `json:"upstream_id"`
+		ServiceID  flexID `json:"service_id"`
+	}
+	aux.plain = (*plain)(r)
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	r.ID, r.UpstreamID, r.ServiceID = string(aux.ID), string(aux.UpstreamID), string(aux.ServiceID)
+	return nil
+}
+
+func (s *apisixService) UnmarshalJSON(b []byte) error {
+	type plain apisixService
+	var aux struct {
+		*plain
+		ID         flexID `json:"id"`
+		UpstreamID flexID `json:"upstream_id"`
+	}
+	aux.plain = (*plain)(s)
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	s.ID, s.UpstreamID = string(aux.ID), string(aux.UpstreamID)
+	return nil
+}
+
+func (u *apisixUpstream) UnmarshalJSON(b []byte) error {
+	type plain apisixUpstream
+	var aux struct {
+		*plain
+		ID flexID `json:"id"`
+	}
+	aux.plain = (*plain)(u)
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	u.ID = string(aux.ID)
+	return nil
 }
 
 // ----- Fetch helpers -----
@@ -168,17 +233,36 @@ type healthChecker struct {
 	Nodes []healthNode `json:"nodes"`
 }
 
+// healthNode is a node of the Control API's /v1/healthcheck: by ip (host
+// in older answers), healthy, unhealthy, mostly_healthy or mostly_unhealthy.
 type healthNode struct {
+	IP     string `json:"ip"`
 	Host   string `json:"host"`
 	Port   int    `json:"port"`
-	Status string `json:"status"` // healthy, unhealthy
+	Status string `json:"status"`
+}
+
+// meshStatus is a node's health in the mesh, by whether it takes traffic:
+// a mostly healthy node does, a mostly unhealthy one does not.
+func meshStatus(status string) string {
+	switch status {
+	case "healthy", "mostly_healthy":
+		return "healthy"
+	case "unhealthy", "mostly_unhealthy":
+		return "unhealthy"
+	default:
+		return "unknown"
+	}
 }
 
 // ----- Public methods -----
 
 // GetOverview returns aggregate statistics about the service mesh.
-func (s *MeshService) GetOverview(ctx context.Context) (*model.MeshOverview, error) {
-	client := s.registry.Fallback()
+func (s *MeshService) GetOverview(ctx context.Context, env uuid.UUID) (*model.MeshOverview, error) {
+	client, err := s.registry.GetClient(ctx, env)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		upstreams []apisixUpstream
@@ -220,7 +304,7 @@ func (s *MeshService) GetOverview(ctx context.Context) (*model.MeshOverview, err
 
 	for _, u := range upstreams {
 		nodes := s.parseNodes(u)
-		s.applyHealthStatus(nodes, healthMap, u.ID)
+		s.applyHealthStatus(nodes, healthMap, u)
 
 		for _, n := range nodes {
 			switch n.Status {
@@ -260,8 +344,11 @@ func (s *MeshService) GetOverview(ctx context.Context) (*model.MeshOverview, err
 }
 
 // ListServices returns all upstreams with discovery info, nodes, and cross-referenced routes.
-func (s *MeshService) ListServices(ctx context.Context) ([]model.MeshService, error) {
-	client := s.registry.Fallback()
+func (s *MeshService) ListServices(ctx context.Context, env uuid.UUID) ([]model.MeshService, error) {
+	client, err := s.registry.GetClient(ctx, env)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		upstreams  []apisixUpstream
@@ -335,8 +422,11 @@ func (s *MeshService) ListServices(ctx context.Context) ([]model.MeshService, er
 }
 
 // GetService returns detailed information for a single upstream/service.
-func (s *MeshService) GetService(ctx context.Context, id string) (*model.MeshService, error) {
-	client := s.registry.Fallback()
+func (s *MeshService) GetService(ctx context.Context, env uuid.UUID, id string) (*model.MeshService, error) {
+	client, err := s.registry.GetClient(ctx, env)
+	if err != nil {
+		return nil, err
+	}
 
 	// Fetch the specific upstream
 	body, err := client.Get(ctx, "upstreams", id)
@@ -412,8 +502,11 @@ func (s *MeshService) GetService(ctx context.Context, id string) (*model.MeshSer
 }
 
 // GetTopology builds a dependency graph by scanning routes -> upstreams -> services.
-func (s *MeshService) GetTopology(ctx context.Context) (*model.MeshTopology, error) {
-	client := s.registry.Fallback()
+func (s *MeshService) GetTopology(ctx context.Context, env uuid.UUID) (*model.MeshTopology, error) {
+	client, err := s.registry.GetClient(ctx, env)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		upstreams  []apisixUpstream
@@ -491,8 +584,11 @@ func (s *MeshService) GetTopology(ctx context.Context) (*model.MeshTopology, err
 }
 
 // GetDiscoveryStatus returns the status of each discovery type found in the configured upstreams.
-func (s *MeshService) GetDiscoveryStatus(ctx context.Context) ([]model.DiscoveryStatus, error) {
-	client := s.registry.Fallback()
+func (s *MeshService) GetDiscoveryStatus(ctx context.Context, env uuid.UUID) ([]model.DiscoveryStatus, error) {
+	client, err := s.registry.GetClient(ctx, env)
+	if err != nil {
+		return nil, err
+	}
 
 	upstreams, err := s.fetchUpstreams(ctx, client)
 	if err != nil {
@@ -517,7 +613,7 @@ func (s *MeshService) GetDiscoveryStatus(ctx context.Context) ([]model.Discovery
 
 		// Check if any nodes are unhealthy — mark discovery status accordingly
 		nodes := s.parseNodes(u)
-		s.applyHealthStatus(nodes, healthMap, u.ID)
+		s.applyHealthStatus(nodes, healthMap, u)
 		for _, n := range nodes {
 			if n.Status == "unhealthy" {
 				ds.Status = "degraded"
@@ -543,7 +639,7 @@ func (s *MeshService) GetDiscoveryStatus(ctx context.Context) ([]model.Discovery
 // buildMeshService converts an APISIX upstream into a model.MeshService with nodes and route references.
 func (s *MeshService) buildMeshService(u apisixUpstream, routesByUpstream map[string][]string, healthMap map[string][]healthNode) model.MeshService {
 	nodes := s.parseNodes(u)
-	s.applyHealthStatus(nodes, healthMap, u.ID)
+	s.applyHealthStatus(nodes, healthMap, u)
 
 	healthy := 0
 	unhealthy := 0
@@ -666,37 +762,47 @@ func (s *MeshService) parseNodes(u apisixUpstream) []model.ServiceNode {
 }
 
 // applyHealthStatus overlays Control API health check data onto parsed nodes.
-func (s *MeshService) applyHealthStatus(nodes []model.ServiceNode, healthMap map[string][]healthNode, upstreamID string) {
-	if healthMap == nil {
-		return
-	}
-
-	// Health checker keys may be /apisix/routes/{id} or /apisix/upstreams/{id}
-	// We try several key patterns.
-	var healthNodes []healthNode
-	for key, hn := range healthMap {
-		if strings.Contains(key, "/"+upstreamID) {
-			healthNodes = append(healthNodes, hn...)
-		}
-	}
-
+// The upstream's checker is /apisix/upstreams/{id} exactly (a route's or
+// service's inline upstream is /apisix/routes/{id}, /apisix/services/{id}),
+// and it reports nodes on the active checks' port when one is set.
+func (s *MeshService) applyHealthStatus(nodes []model.ServiceNode, healthMap map[string][]healthNode, u apisixUpstream) {
+	healthNodes := healthMap["/apisix/upstreams/"+u.ID]
 	if len(healthNodes) == 0 {
 		return
 	}
 
-	// Build a lookup: "host:port" -> status
 	statusLookup := make(map[string]string, len(healthNodes))
 	for _, hn := range healthNodes {
-		key := fmt.Sprintf("%s:%d", hn.Host, hn.Port)
-		statusLookup[key] = hn.Status
+		host := hn.IP
+		if host == "" {
+			host = hn.Host
+		}
+		statusLookup[fmt.Sprintf("%s:%d", host, hn.Port)] = meshStatus(hn.Status)
 	}
 
+	checkPort := activeCheckPort(u.Checks)
 	for i := range nodes {
-		key := fmt.Sprintf("%s:%d", nodes[i].Host, nodes[i].Port)
-		if status, ok := statusLookup[key]; ok {
+		port := nodes[i].Port
+		if checkPort > 0 {
+			port = checkPort
+		}
+		if status, ok := statusLookup[fmt.Sprintf("%s:%d", nodes[i].Host, port)]; ok {
 			nodes[i].Status = status
 		}
 	}
+}
+
+// activeCheckPort is checks.active.port, 0 when unset.
+func activeCheckPort(checks json.RawMessage) int {
+	var c struct {
+		Active struct {
+			Port int `json:"port"`
+		} `json:"active"`
+	}
+	if len(checks) == 0 || json.Unmarshal(checks, &c) != nil {
+		return 0
+	}
+	return c.Active.Port
 }
 
 // detectDiscoveryType determines what discovery mechanism an upstream uses.
