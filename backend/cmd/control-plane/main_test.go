@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -184,6 +185,20 @@ func TestImportCopiesTheEnvironmentsGatewayConfig(t *testing.T) {
 	}
 	if _, found, _ := repo.Get(context.Background(), env, "platform_flows", "global-1"); !found {
 		t.Fatal("the global rule is not a platform flow")
+	}
+	// At this point global-1 exists. An identical import must not
+	// temporarily publish global_rules/1 alongside platform_flows/global-1.
+	before, err := repo.Revision(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	printed := must(t, "import", "--database-url", dsn, "--env", "prod", "--force")
+	after, err := repo.Revision(context.Background(), env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after != before || !strings.Contains(printed, fmt.Sprintf("revision %d\n", after)) {
+		t.Fatalf("identical import: before=%d, after=%d, output=%s", before, after, printed)
 	}
 }
 

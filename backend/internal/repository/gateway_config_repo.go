@@ -291,6 +291,12 @@ func (r *GatewayConfigRepository) Delete(ctx context.Context, env uuid.UUID, kin
 // `all` (kind -> id -> value), in one revision; nothing moves if they already
 // were. Kinds absent from `all` are left alone.
 func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error) {
+	return r.ReplaceAllWith(ctx, env, all, nil)
+}
+
+// ReplaceAllWith includes writes to other kinds in the import transaction.
+// The plan observes existing resources under the same revision lock.
+func (r *GatewayConfigRepository) ReplaceAllWith(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage, plan func(BatchReader) ([]Write, error)) (int64, error) {
 	for kind := range all {
 		if err := checkKind(kind); err != nil {
 			return 0, err
@@ -298,6 +304,25 @@ func (r *GatewayConfigRepository) ReplaceAll(ctx context.Context, env uuid.UUID,
 	}
 	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		changed := false
+		if plan != nil {
+			extra, err := plan(txBatchReader{txReader{ctx, tx, env}})
+			if err != nil {
+				return false, err
+			}
+			for _, w := range extra {
+				if err := checkKind(w.Kind); err != nil {
+					return false, err
+				}
+				if _, replaced := all[w.Kind]; replaced || w.Prepare != nil || w.Check != nil {
+					return false, fmt.Errorf("expected a separate value or delete for %s", w.Kind)
+				}
+				wrote, err := applyWrite(ctx, tx, env, next, w)
+				if err != nil {
+					return false, err
+				}
+				changed = changed || wrote
+			}
+		}
 		for kind, byID := range all {
 			for id, value := range byID {
 				tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)

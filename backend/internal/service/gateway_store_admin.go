@@ -489,6 +489,12 @@ func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, bo
 		flow := GlobalRuleFlowID(t.id)
 		found := false
 		_, err := a.store.Batch(ctx, a.env, func(r repository.BatchReader) ([]repository.Write, error) {
+			if t.id == "" {
+				return nil, refuse(http.StatusBadRequest, "DELETE needs an id")
+			}
+			if err := checkFlowTarget(r, t.id, false); err != nil {
+				return nil, err
+			}
 			_, isFlow, err := r.Get("platform_flows", flow)
 			if err != nil {
 				return nil, err
@@ -530,7 +536,21 @@ func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, bo
 	if err != nil {
 		return 0, nil, refuse(http.StatusBadRequest, "%v", err)
 	}
-	if _, err := a.store.Batch(ctx, a.env, func(repository.BatchReader) ([]repository.Write, error) {
+	if given, ok := sent["id"].(string); ok && given != "" && given != id {
+		return 0, nil, refuse(http.StatusBadRequest, "wrong resource id")
+	}
+	if _, err := a.store.Batch(ctx, a.env, func(r repository.BatchReader) ([]repository.Write, error) {
+		create := method == http.MethodPost || t.id == ""
+		if err := checkFlowTarget(r, id, create); err != nil {
+			return nil, err
+		}
+		if create {
+			if _, found, err := r.Get("global_rules", id); err != nil {
+				return nil, err
+			} else if found {
+				return nil, refuse(http.StatusConflict, "global rule %s exists", id)
+			}
+		}
 		return []repository.Write{
 			{Kind: "platform_flows", ID: GlobalRuleFlowID(id), Value: flow},
 			{Kind: "global_rules", ID: id, Delete: true},

@@ -207,6 +207,7 @@ func validateFlow(id string, body []byte) (json.RawMessage, error) {
 	}
 	// only the platform marks its own flow
 	delete(flow, "system")
+	delete(flow, "source_global_rule")
 	flow["id"] = id
 	return json.Marshal(flow)
 }
@@ -280,6 +281,27 @@ func (h *GatewayOnlyHandler) save(c *gin.Context, id, action string, status int)
 		return
 	}
 	w := repository.Write{Kind: h.kind, ID: id, Value: value, Create: action == "CREATE"}
+	if h.kind == platformFlowKind && !w.Create {
+		// Preserve only the provenance recorded by the conversion.
+		w.Prepare = func(r repository.Reader) (json.RawMessage, error) {
+			old, ok, err := r.Get(h.kind, id)
+			if err != nil || !ok {
+				return value, err
+			}
+			var m struct {
+				Rule string `json:"source_global_rule"`
+			}
+			if json.Unmarshal(old, &m) == nil && m.Rule != "" {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(value, &obj); err != nil {
+					return nil, err
+				}
+				obj["source_global_rule"], _ = json.Marshal(m.Rule)
+				return json.Marshal(obj)
+			}
+			return value, nil
+		}
+	}
 	if h.conflict != nil {
 		w.Check = func(list repository.Lister) error { return h.conflict(list, id, value) }
 	}

@@ -99,7 +99,10 @@ func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
 	var err error
 	if env, onGateway := sp.onGateway(ctx); onGateway {
 		// the flow and, in the same revision, the rule it replaces
-		_, err = sp.flows.Batch(ctx, env, func(repository.BatchReader) ([]repository.Write, error) {
+		_, err = sp.flows.Batch(ctx, env, func(r repository.BatchReader) ([]repository.Write, error) {
+			if err := checkFlowTarget(r, SystemGlobalRuleID, false); err != nil {
+				return nil, err
+			}
 			return []repository.Write{
 				{Kind: "platform_flows", ID: SystemFlowID, Value: SystemFlow(plugins)},
 				{Kind: "global_rules", ID: SystemGlobalRuleID, Delete: true},
