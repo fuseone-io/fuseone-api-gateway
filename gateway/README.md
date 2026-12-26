@@ -2,15 +2,16 @@
 
 Data plane of the FuseOne API Gateway, built on [Pingora](https://github.com/cloudflare/pingora).
 It reads APISIX-compatible configuration (routes, services, upstreams, consumers,
-consumer groups, plugin configs, global rules, plugin metadata, plus its own platform flows) from the FuseOne control plane,
-from a JSON file, or from the APISIX Admin API, so both gateways can run side by side during the migration.
+consumer groups, plugin configs, global rules, plugin metadata, plus its own platform flows) from the FuseOne
+control plane. A JSON file and the APISIX Admin API remain as sources for tests, the conformance bench
+(`bench/`) and migrating off APISIX.
 
 > [!IMPORTANT]
-> **In development, not ready for production.** APISIX remains the platform's default
-> gateway; fuseone-gw is opt-in (`make infra-gw`, fed by the control plane, see the
-> [main README](../README.md#fuseone-gw-experimental)).
+> fuseone-gw is the platform's gateway (`make infra-gw`, fed by the control plane, see the
+> [main README](../README.md#fuseone-gw)). Its operations side is not production-hardened yet,
+> and its image and Helm chart are not published.
 
-Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
+Status: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
 the control plane works, end to end.
 
 ```bash
