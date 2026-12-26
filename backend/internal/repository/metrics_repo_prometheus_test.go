@@ -46,7 +46,7 @@ func (p *promFake) all() string {
 	return strings.Join(p.queries, "\n")
 }
 
-// routesOn resolves route IDs and names both ways.
+// routesOn names route IDs.
 type routesOn struct {
 	names map[string]string // id -> name
 }
@@ -56,15 +56,6 @@ func (r routesOn) ReverseLookup(id string) string {
 		return n
 	}
 	return id
-}
-
-func (r routesOn) Resolve(name string) string {
-	for id, n := range r.names {
-		if n == name {
-			return id
-		}
-	}
-	return name
 }
 
 func queriesFor(t *testing.T, filter MetricsFilter) string {
