@@ -150,7 +150,7 @@ func main() {
 	promotionHandler := handler.NewPromotionHandler(promotionService, auditLogger)
 
 	// Subscription service + handler
-	subscriptionService := service.NewSubscriptionService(subRepo, registry, logger)
+	subscriptionService := service.NewSubscriptionService(subRepo, deployRepo, envRepo, registry, logger)
 	subscriptionHandler := handler.NewSubscriptionHandler(subscriptionService, auditLogger)
 
 	// User & Role management handlers
