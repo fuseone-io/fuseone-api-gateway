@@ -11,7 +11,7 @@
 //! masked but the country code and the last four). Masked values become
 //! strings; values are turned to text as Lua's `tostring` does.
 
-use crate::plugins::transform::response_rewrite::decode;
+use crate::plugins::transform::response_rewrite::{decodable, decode};
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
@@ -61,7 +61,8 @@ enum Strategy {
     Phone,
 }
 
-/// A path segment: a field, or a field holding an array (`field[*]`).
+/// A path segment: a field, or a field holding an array (`field[*]`). An
+/// empty field is the document itself (`$[*]`, a top-level array).
 #[derive(Debug, PartialEq)]
 struct Segment {
     field: String,
@@ -81,25 +82,35 @@ pub struct DataMasking {
     debug_bypass: bool,
 }
 
-/// `$.a.b[*].c` as segments (`$.` or `$` dropped, empty parts skipped).
+/// `$.a.b[*].c` as segments (`$.` or `$` dropped, empty parts skipped);
+/// `$[*]` starts at the elements of a top-level array.
 fn parse_path(path: &str) -> Vec<Segment> {
-    let cleaned = path
-        .strip_prefix("$.")
-        .or_else(|| path.strip_prefix('$'))
-        .unwrap_or(path);
-    cleaned
-        .split('.')
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.strip_suffix("[*]").filter(|f| !f.is_empty()) {
-            Some(field) => Segment {
-                field: field.to_string(),
-                wildcard: true,
-            },
-            None => Segment {
-                field: s.to_string(),
-                wildcard: false,
-            },
-        })
+    let root = path.strip_prefix("$[*]");
+    let cleaned = match root {
+        Some(rest) => rest,
+        None => path
+            .strip_prefix("$.")
+            .or_else(|| path.strip_prefix('$'))
+            .unwrap_or(path),
+    };
+    let elements = root.map(|_| Segment {
+        field: String::new(),
+        wildcard: true,
+    });
+    elements
+        .into_iter()
+        .chain(cleaned.split('.').filter(|s| !s.is_empty()).map(|s| {
+            match s.strip_suffix("[*]").filter(|f| !f.is_empty()) {
+                Some(field) => Segment {
+                    field: field.to_string(),
+                    wildcard: true,
+                },
+                None => Segment {
+                    field: s.to_string(),
+                    wildcard: false,
+                },
+            }
+        }))
         .collect()
 }
 
@@ -218,8 +229,13 @@ fn mask_at(data: &mut Value, segments: &[Segment], rule: &Rule) {
     let Some((seg, rest)) = segments.split_first() else {
         return;
     };
-    let Some(child) = data.as_object_mut().and_then(|o| o.get_mut(&seg.field)) else {
-        return;
+    let child = if seg.field.is_empty() {
+        data
+    } else {
+        match data.as_object_mut().and_then(|o| o.get_mut(&seg.field)) {
+            Some(child) => child,
+            None => return,
+        }
     };
     if seg.wildcard {
         let Value::Array(items) = child else { return };
@@ -292,6 +308,15 @@ impl Plugin for DataMasking {
             ctx.response_encoding.get_or_insert_with(|| enc.to_string());
             resp.remove_header("content-encoding");
         }
+        if ctx
+            .response_encoding
+            .as_deref()
+            .is_some_and(|e| !decodable(e))
+        {
+            // it cannot be masked: nothing of it is sent
+            log::warn!("{NAME}: cannot decode the response's content encoding: refused");
+            let _ = resp.set_status(502);
+        }
         // the whole body, as the Lua plugin buffers it
         Some(usize::MAX)
     }
@@ -300,7 +325,10 @@ impl Plugin for DataMasking {
             match decode(&enc, body) {
                 Some(plain) => *body = plain,
                 None => {
-                    log::warn!("{NAME}: cannot decode a {enc} body: not masked");
+                    // the headers are gone: send nothing rather than the
+                    // unmasked data
+                    log::warn!("{NAME}: cannot decode a {enc} body: not sent");
+                    body.clear();
                     return;
                 }
             }
@@ -343,6 +371,8 @@ mod tests {
         assert_eq!(parse_path("$a"), [seg("a", false)]);
         assert_eq!(parse_path("$"), []);
         assert_eq!(parse_path("$.[*]"), [seg("[*]", false)]);
+        assert_eq!(parse_path("$[*]"), [seg("", true)]);
+        assert_eq!(parse_path("$[*].a"), [seg("", true), seg("a", false)]);
     }
 
     #[test]
@@ -400,6 +430,37 @@ mod tests {
         assert_eq!(out["tags"], json!(["[x]", "[x]"]));
         assert_eq!(out["obj"], json!({}));
         assert_eq!(out["s"], "text");
+    }
+
+    /// header_filter then body_filter, as the proxy runs them.
+    fn served(p: &DataMasking, encoding: &str, body: &[u8]) -> (u16, Vec<u8>) {
+        let req = crate::plugins::testutil::Req::get("/");
+        let mut ctx = PluginCtx::default();
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "application/json")
+            .unwrap();
+        resp.insert_header("content-encoding", encoding).unwrap();
+        assert!(p.header_filter(&req.info(), &mut resp, &mut ctx).is_some());
+        assert!(!resp.headers.contains_key("content-encoding"));
+        let mut body = body.to_vec();
+        p.body_filter(&mut body, &mut ctx);
+        (resp.status.as_u16(), body)
+    }
+
+    #[test]
+    fn a_body_that_cannot_be_decoded_is_not_delivered() {
+        let p = DataMasking::from_conf(&json!({"rules": [{"path": "$.alias"}]})).unwrap();
+        // an encoding the gateway cannot decode: refused before the headers go
+        let (status, body) = served(&p, "compress", br#"{"alias":"example"}"#);
+        assert_eq!(status, 502);
+        assert!(body.is_empty(), "{body:?}");
+        // gzip that does not decode: the headers are gone, the data is not sent
+        let (status, body) = served(&p, "gzip", br#"{"alias":"example"}"#);
+        assert_eq!(status, 200);
+        assert!(body.is_empty(), "{body:?}");
+        // identity is no encoding
+        let (_, body) = served(&p, "identity", br#"{"alias":"example"}"#);
+        assert_eq!(body, br#"{"alias":"***"}"#);
     }
 
     #[test]

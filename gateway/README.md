@@ -978,7 +978,7 @@ and deny cases when an attribute is missing. The consumer object contains only
 | redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
 | mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
 | fault-injection | ✅ | abort and delay, percentage, vars |
-| response-rewrite | ✅ | status, headers (`$var`), body or base64 body, filters (gzip bodies decoded), response `vars` |
+| response-rewrite | ✅ | status, headers (`$var`), body or base64 body, filters (gzip, deflate and brotli bodies decoded), response `vars` |
 | api-breaker | ✅ | per host and URI, exponential break, healthy reset, break response body and headers |
 | csrf | ✅ | signed double-submit cookie; tokens interchangeable with APISIX's |
 | traffic-split | ✅ | rules with `vars` matches, weighted `upstream_id` or inline upstreams, route upstream by default |
@@ -1006,7 +1006,7 @@ and deny cases when an attribute is missing. The consumer object contains only
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
 | client-cert | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's certificate policies: the client's certificate from the handshake, a proxy's header or the body, chained to `ca`, valid, allowed and blocked CNs, the CN matched with a variable or a body field, revocation by CRL or OCSP (cached), tokens bound to it (RFC 8705 `cnf.x5t#S256`); see below |
-| data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip bodies decoded and masked |
+| data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths, `$[*]` / `$[*].c` for a top-level array; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip, deflate and brotli bodies decoded and masked, other encodings refused with 502, a body that fails to decode not sent |
 | hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
 | script | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's Groovy/JavaScript policies: JavaScript (QuickJS) run on the request, the answer's headers, its body and after it; reads the gateway's variables, sets headers, path, status and `$ctx_` variables, or answers; time, memory and stack limits, no I/O; fails closed (see below) |
@@ -1473,9 +1473,12 @@ body (most of it QuickJS's JSON parse and stringify).
   differ (Lua walks them in hash order).
 - data-masking re-encodes the masked JSON with serde: numbers stay exact (the Lua
   plugin's cjson keeps 14 significant digits and turns integers past 2^63 into
-  9.2233720368548e+18), keys come out sorted (Lua: hash order). Gzip responses are
-  decoded and masked; the Lua plugin drops their Content-Encoding and masks nothing.
-  Bodies are buffered whole, as in Lua.
+  9.2233720368548e+18), keys come out sorted (Lua: hash order). Gzip, deflate and
+  brotli responses are decoded and masked; the Lua plugin drops their
+  Content-Encoding and masks nothing. A response in another encoding is answered
+  with 502, and a body that fails to decode is not sent, since its headers are
+  already gone. `$[*]` reaches the elements of a top-level array (the Lua plugin
+  masks nothing there). Bodies are buffered whole, as in Lua.
 - opentelemetry: the resource and scope name fuseone-gw (APISIX: opentelemetry-lua),
   and the default `service.name`, used when the metadata has a `resource` without one,
   is fuseone-gw (APISIX: APISIX). Spans leave in batches as the loggers' entries do:

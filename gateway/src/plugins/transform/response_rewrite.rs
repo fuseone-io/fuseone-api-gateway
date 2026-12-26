@@ -357,12 +357,34 @@ impl Filter {
 pub(crate) fn decode(encoding: &str, body: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     match encoding.trim().to_ascii_lowercase().as_str() {
-        "gzip" => flate2::read::MultiGzDecoder::new(body)
+        "identity" => return Some(body.to_vec()),
+        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(body)
+            .read_to_end(&mut out)
+            .ok()?,
+        // zlib, as RFC 9110 has it, or the raw deflate some servers send
+        "deflate" => match flate2::read::ZlibDecoder::new(body).read_to_end(&mut out) {
+            Ok(n) => n,
+            Err(_) => {
+                out.clear();
+                flate2::read::DeflateDecoder::new(body)
+                    .read_to_end(&mut out)
+                    .ok()?
+            }
+        },
+        "br" => brotli::Decompressor::new(body, 4096)
             .read_to_end(&mut out)
             .ok()?,
         _ => return None,
     };
     Some(out)
+}
+
+/// Whether [`decode`] knows `encoding`.
+pub(crate) fn decodable(encoding: &str) -> bool {
+    matches!(
+        encoding.trim().to_ascii_lowercase().as_str(),
+        "identity" | "gzip" | "x-gzip" | "deflate" | "br"
+    )
 }
 
 impl Plugin for ResponseRewrite {
@@ -602,6 +624,34 @@ mod tests {
             b"token=xyz"
         );
         assert!(header(&resp, "content-encoding").is_empty());
+    }
+
+    #[test]
+    fn filters_see_brotli_and_deflate_bodies_decompressed() {
+        use flate2::{write::DeflateEncoder, write::ZlibEncoder, Compression};
+        use std::io::Write;
+        let p = plugin(json!({"filters": [{"regex": "abc", "replace": "xyz"}]}));
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(b"token=abc").unwrap();
+        // servers also send raw deflate under the same name
+        let mut raw = DeflateEncoder::new(Vec::new(), Compression::default());
+        raw.write_all(b"token=abc").unwrap();
+        let mut br = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+        br.write_all(b"token=abc").unwrap();
+        let br = br.into_inner();
+        for (enc, body) in [
+            ("deflate", zlib.finish().unwrap()),
+            ("deflate", raw.finish().unwrap()),
+            ("br", br),
+        ] {
+            let mut resp = upstream(200, &[("content-encoding", enc)]);
+            assert_eq!(
+                rewrite(&p, &Req::get("/"), &mut resp, &body),
+                b"token=xyz",
+                "{enc}"
+            );
+            assert!(header(&resp, "content-encoding").is_empty());
+        }
     }
 
     #[test]

@@ -2519,7 +2519,7 @@ const DATA_MASKING: PluginFormDef = {
       title: "Masking Rules",
       description: "Define fields to mask in the JSON response body. Each rule specifies a JSONPath and masking strategy.",
       fields: [
-        { key: "rules", label: "Rules (JSON)", type: "json", required: true, placeholder: "[\n  {\"path\": \"$.cpf\", \"strategy\": \"partial\", \"visible_chars\": 3},\n  {\"path\": \"$.data[*].email\", \"strategy\": \"email\"},\n  {\"path\": \"$.password\", \"strategy\": \"full\", \"replacement\": \"[REDACTED]\"}\n]", description: "JSON array of masking rules. Each rule needs a 'path' (JSONPath) and 'strategy' (full, partial, hash, email, phone). Optional: 'replacement' for full strategy, 'visible_chars' for partial strategy." },
+        { key: "rules", label: "Rules (JSON)", type: "json", required: true, placeholder: "[\n  {\"path\": \"$.cpf\", \"strategy\": \"partial\", \"visible_chars\": 3},\n  {\"path\": \"$.data[*].email\", \"strategy\": \"email\"},\n  {\"path\": \"$.password\", \"strategy\": \"full\", \"replacement\": \"[REDACTED]\"}\n]", description: "JSON array of masking rules. Each rule needs a 'path' (JSONPath: $.a.b, $.list[*].c, or $[*].c for a top-level array) and 'strategy' (full, partial, hash, email, phone). Optional: 'replacement' for full strategy, 'visible_chars' for partial strategy." },
       ],
     },
     {
