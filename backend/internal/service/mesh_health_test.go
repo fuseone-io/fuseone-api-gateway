@@ -89,7 +89,7 @@ func TestMeshNodesTakeOnlyTheirUpstreamsChecker(t *testing.T) {
 func TestMeshReadsTheSelectedEnvironment(t *testing.T) {
 	def, gw := uuid.New(), uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{
-		def: {ID: def, IsDefault: true, Engine: EngineFuseoneGW, AdminURL: "http://127.0.0.1:1"},
+		def: {ID: def, IsDefault: true, Engine: EngineFuseoneGW},
 		gw:  {ID: gw, Engine: EngineFuseoneGW},
 	}}
 	reg := NewAPISIXClientRegistry(envs, zap.NewNop())

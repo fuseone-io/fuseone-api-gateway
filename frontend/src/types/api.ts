@@ -210,8 +210,8 @@ export interface ApiDefRecord {
   description: string
   definition: ApiDefinition
   sync_status: "draft" | "synced" | "out_of_sync"
-  apisix_service_id?: string
-  apisix_route_ids?: string[]
+  service_id?: string
+  route_ids?: string[]
   deployed_at?: string
   created_by?: string
   created_at: string
@@ -229,8 +229,8 @@ export interface ApiDeployment {
   id: string
   api_definition_id: string
   environment_id: string
-  apisix_service_id?: string
-  apisix_route_ids?: string[]
+  service_id?: string
+  route_ids?: string[]
   sync_status: "pending" | "synced" | "out_of_sync" | "failed"
   deployed_at?: string
   deployed_by?: string

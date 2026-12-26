@@ -67,7 +67,7 @@ func TestReviewUnavailableAdminStore(t *testing.T) {
 	var calls atomic.Int32
 	fake := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls.Add(1) }))
 	defer fake.Close()
-	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{id: {ID: id, IsDefault: true, Engine: EngineFuseoneGW, AdminURL: fake.URL, ControlURL: fake.URL}}}
+	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{id: {ID: id, IsDefault: true, Engine: EngineFuseoneGW}}}
 	ctx := context.Background()
 	reg := NewAPISIXClientRegistry(envs, zap.NewNop())
 	reg.SetStore(reviewUnavailableStore{newMemStore(id)})

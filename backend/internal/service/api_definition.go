@@ -103,14 +103,14 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 	}
 
 	// If deployed, remove from APISIX (use default environment for now)
-	if existing.APISIXServiceID != nil && *existing.APISIXServiceID != "" {
+	if existing.ServiceID != nil && *existing.ServiceID != "" {
 		client, clientErr := s.getClient(ctx, uuid.Nil)
 		if clientErr != nil {
 			s.logger.Warn("failed to get APISIX client for delete", zap.Error(clientErr))
 		} else {
-			// Delete all routes tracked in apisix_route_ids
+			// Delete all routes tracked in route_ids
 			var routeIDs []string
-			if err := json.Unmarshal(existing.APISIXRouteIDs, &routeIDs); err == nil {
+			if err := json.Unmarshal(existing.RouteIDs, &routeIDs); err == nil {
 				for _, rid := range routeIDs {
 					if delErr := client.Delete(ctx, "routes", rid); delErr != nil {
 						s.logger.Warn("failed to delete APISIX route", zap.String("id", rid), zap.Error(delErr))
@@ -118,8 +118,8 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 				}
 			}
 			// Delete service
-			if delErr := client.Delete(ctx, "services", *existing.APISIXServiceID); delErr != nil {
-				s.logger.Warn("failed to delete APISIX service", zap.String("id", *existing.APISIXServiceID), zap.Error(delErr))
+			if delErr := client.Delete(ctx, "services", *existing.ServiceID); delErr != nil {
+				s.logger.Warn("failed to delete APISIX service", zap.String("id", *existing.ServiceID), zap.Error(delErr))
 			}
 		}
 	}
@@ -204,8 +204,8 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 
 	// Create or update APISIX Service
 	var serviceID string
-	if existing.APISIXServiceID != nil && *existing.APISIXServiceID != "" {
-		serviceID = *existing.APISIXServiceID
+	if existing.ServiceID != nil && *existing.ServiceID != "" {
+		serviceID = *existing.ServiceID
 		if _, err := client.Update(ctx, "services", serviceID, serviceJSON); err != nil {
 			return nil, fmt.Errorf("updating APISIX service: %w", err)
 		}
@@ -222,8 +222,8 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 
 	// Track existing route IDs for cleanup
 	var oldRouteIDs []string
-	if existing.APISIXRouteIDs != nil {
-		json.Unmarshal(existing.APISIXRouteIDs, &oldRouteIDs)
+	if existing.RouteIDs != nil {
+		json.Unmarshal(existing.RouteIDs, &oldRouteIDs)
 	}
 
 	// Create/update routes — each flow may generate multiple routes
@@ -710,7 +710,7 @@ func (s *ApiDefinitionService) Deprecate(ctx context.Context, id uuid.UUID, req 
 	}
 
 	// Inject deprecation headers via APISIX
-	if existing.APISIXServiceID != nil && *existing.APISIXServiceID != "" {
+	if existing.ServiceID != nil && *existing.ServiceID != "" {
 		if client, err := s.getClient(ctx, uuid.Nil); err == nil {
 			s.injectDeprecationHeaders(ctx, client, existing, req.SunsetDate)
 		}
@@ -737,7 +737,7 @@ func (s *ApiDefinitionService) Retire(ctx context.Context, id uuid.UUID) (*model
 	}
 
 	// Configure APISIX routes to return 410 Gone
-	if existing.APISIXServiceID != nil && *existing.APISIXServiceID != "" {
+	if existing.ServiceID != nil && *existing.ServiceID != "" {
 		if client, err := s.getClient(ctx, uuid.Nil); err == nil {
 			s.retireInAPISIX(ctx, client, existing)
 		}
@@ -764,7 +764,7 @@ func (s *ApiDefinitionService) Undeprecate(ctx context.Context, id uuid.UUID) (*
 	}
 
 	// Remove deprecation headers from APISIX routes
-	if existing.APISIXServiceID != nil && *existing.APISIXServiceID != "" {
+	if existing.ServiceID != nil && *existing.ServiceID != "" {
 		if client, err := s.getClient(ctx, uuid.Nil); err == nil {
 			s.removeDeprecationHeaders(ctx, client, existing)
 		}
@@ -815,7 +815,7 @@ func (s *ApiDefinitionService) ListDeployments(ctx context.Context, apiDefID uui
 
 func (s *ApiDefinitionService) injectDeprecationHeaders(ctx context.Context, client *APISIXClient, api *model.ApiDefinition, sunsetDate *time.Time) {
 	var routeIDs []string
-	if err := json.Unmarshal(api.APISIXRouteIDs, &routeIDs); err != nil {
+	if err := json.Unmarshal(api.RouteIDs, &routeIDs); err != nil {
 		return
 	}
 
@@ -848,7 +848,7 @@ func (s *ApiDefinitionService) injectDeprecationHeaders(ctx context.Context, cli
 
 func (s *ApiDefinitionService) removeDeprecationHeaders(ctx context.Context, client *APISIXClient, api *model.ApiDefinition) {
 	var routeIDs []string
-	if err := json.Unmarshal(api.APISIXRouteIDs, &routeIDs); err != nil {
+	if err := json.Unmarshal(api.RouteIDs, &routeIDs); err != nil {
 		return
 	}
 
@@ -869,7 +869,7 @@ func (s *ApiDefinitionService) removeDeprecationHeaders(ctx context.Context, cli
 
 func (s *ApiDefinitionService) retireInAPISIX(ctx context.Context, client *APISIXClient, api *model.ApiDefinition) {
 	var routeIDs []string
-	if err := json.Unmarshal(api.APISIXRouteIDs, &routeIDs); err != nil {
+	if err := json.Unmarshal(api.RouteIDs, &routeIDs); err != nil {
 		return
 	}
 

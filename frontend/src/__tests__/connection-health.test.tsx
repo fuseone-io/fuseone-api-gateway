@@ -104,4 +104,19 @@ describe("connection settings health", () => {
     expect(api.getEnvironmentHealth).toHaveBeenCalledTimes(1)
     view.unmount()
   })
+
+  // The active environment shows its metrics endpoint, none of the older
+  // gateway's connection fields.
+  it("shows no Admin API or control API of the active environment", async () => {
+    useEnvironmentStore.setState({
+      environments: [{ id: "prod", name: "Production", metrics_url: "http://gw:9091" } as Environment],
+    })
+    const view = show()
+    expect(await screen.findByText("http://gw:9091")).toBeTruthy()
+    const text = view.container.textContent ?? ""
+    for (const gone of ["Admin API", "Control API"]) {
+      expect(text).not.toContain(gone)
+    }
+    view.unmount()
+  })
 })

@@ -71,7 +71,7 @@ func Env(t testing.TB, pool *pgxpool.Pool, slug string) uuid.UUID {
 	t.Helper()
 	var id uuid.UUID
 	err := pool.QueryRow(context.Background(),
-		`INSERT INTO environments (name, slug, admin_url) VALUES ($1, $1, '') RETURNING id`, slug).Scan(&id)
+		`INSERT INTO environments (name, slug) VALUES ($1, $1) RETURNING id`, slug).Scan(&id)
 	if err != nil {
 		t.Fatal(err)
 	}

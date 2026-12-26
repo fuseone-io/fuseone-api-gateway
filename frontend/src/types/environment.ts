@@ -12,8 +12,6 @@ export interface Environment {
   color: string
   sort_order: number
   is_default: boolean
-  admin_url: string
-  control_url: string
   metrics_url: string
   engine?: EnvironmentEngine
   created_by?: string
@@ -26,9 +24,6 @@ export interface CreateEnvironmentRequest {
   slug: string
   description?: string
   color?: string
-  admin_url?: string
-  api_key?: string
-  control_url?: string
   metrics_url?: string
 }
 
@@ -37,9 +32,6 @@ export interface UpdateEnvironmentRequest {
   slug?: string
   description?: string
   color?: string
-  admin_url?: string
-  api_key?: string
-  control_url?: string
   metrics_url?: string
 }
 

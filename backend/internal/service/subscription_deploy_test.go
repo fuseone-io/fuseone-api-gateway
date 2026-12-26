@@ -140,10 +140,7 @@ func TestDeployHandsTheAPIOn(t *testing.T) {
 	pool, _ := testdb.Pool(t)
 	ctx := context.Background()
 	admin := permissiveAdmin(t)
-	if _, err := pool.Exec(ctx, `UPDATE environments SET admin_url = $1 WHERE is_default`, admin.URL); err != nil {
-		t.Fatal(err)
-	}
-	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()))
+	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()), admin.URL)
 	defs := repository.NewApiDefinitionRepository(pool)
 	svc := NewApiDefinitionService(defs, repository.NewApiDeploymentRepository(pool), registry, nil, zap.NewNop())
 	var deployed []uuid.UUID

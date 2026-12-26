@@ -14,8 +14,8 @@ export interface EventApi {
   websocket_enabled: boolean
   webhook_enabled: boolean
   context_path: string
-  apisix_route_ids: string[]
-  apisix_plugins: Record<string, unknown>
+  route_ids: string[]
+  plugins: Record<string, unknown>
   consumer_group_prefix: string
   auto_offset_reset: string
   schema_validation: boolean
@@ -39,7 +39,7 @@ export interface CreateEventApiRequest {
   websocket_enabled?: boolean
   webhook_enabled?: boolean
   context_path?: string
-  apisix_plugins?: Record<string, unknown>
+  plugins?: Record<string, unknown>
   consumer_group_prefix?: string
   auto_offset_reset?: string
 }
@@ -105,7 +105,7 @@ export interface UpdateEventApiRequest {
   websocket_enabled?: boolean
   webhook_enabled?: boolean
   context_path?: string
-  apisix_plugins?: Record<string, unknown>
+  plugins?: Record<string, unknown>
   consumer_group_prefix?: string
   auto_offset_reset?: string
   schema_validation?: boolean

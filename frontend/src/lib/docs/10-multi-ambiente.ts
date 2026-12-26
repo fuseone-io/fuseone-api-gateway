@@ -38,8 +38,7 @@ A separação em ambientes permite que você desenvolva e teste novas configura�
 
 - **Nome** — identificador único do ambiente (ex: \`dev\`, \`staging\`, \`prod\`).
 - **Descrição** — breve descrição do propósito do ambiente.
-- **URL do Admin API** — endereço da Admin API do API Gateway deste ambiente (ex: \`https://apisix-dev.internal:9180\`).
-- **Chave de API** — chave de autenticação para a Admin API do gateway.
+- **URL de métricas** — endereço \`/metrics\` dos data planes deste ambiente, separados por vírgula (ex: \`http://gw-dev:9091/metrics\`).
 - **Cor do Badge** — cor visual para identificar rapidamente o ambiente no dashboard.
 
 > **Dica:** Use nomes curtos e padronizados para os ambientes. Isso facilita a automação via CI/CD e scripts de promoção.
@@ -51,8 +50,7 @@ POST /api/environments
 {
   "name": "staging",
   "description": "Ambiente de homologação",
-  "admin_url": "https://apisix-staging.internal:9180",
-  "admin_key": "sua-chave-aqui",
+  "metrics_url": "http://gw-staging:9091/metrics",
   "color": "#f59e0b"
 }
 \`\`\``,

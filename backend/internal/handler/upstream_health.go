@@ -70,11 +70,11 @@ func (h *UpstreamHealthHandler) GetHealthForAPI(c *gin.Context) {
 	// The API's resources, by type and id: its service, its routes, and the
 	// upstreams they name (checkers are /apisix/{type}/{id})
 	var services, routes []string
-	if apiDef.APISIXServiceID != nil && *apiDef.APISIXServiceID != "" {
-		services = append(services, *apiDef.APISIXServiceID)
+	if apiDef.ServiceID != nil && *apiDef.ServiceID != "" {
+		services = append(services, *apiDef.ServiceID)
 	}
-	if apiDef.APISIXRouteIDs != nil {
-		_ = json.Unmarshal(apiDef.APISIXRouteIDs, &routes)
+	if apiDef.RouteIDs != nil {
+		_ = json.Unmarshal(apiDef.RouteIDs, &routes)
 	}
 	if len(services) == 0 && len(routes) == 0 {
 		c.JSON(http.StatusOK, model.NewDataResponse([]interface{}{}))

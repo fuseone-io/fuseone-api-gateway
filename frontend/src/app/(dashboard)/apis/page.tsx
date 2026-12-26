@@ -185,8 +185,8 @@ export default function ApisPage() {
   }
 
   const hasDebugActive = (record: ApiDefRecord): boolean => {
-    if (!record.apisix_route_ids || debugActiveRouteIds.size === 0) return false
-    return record.apisix_route_ids.some((rid) => debugActiveRouteIds.has(rid))
+    if (!record.route_ids || debugActiveRouteIds.size === 0) return false
+    return record.route_ids.some((rid) => debugActiveRouteIds.has(rid))
   }
 
   // Client-side status filter (status is inside the definition JSON)

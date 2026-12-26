@@ -1183,8 +1183,6 @@
       "activeEnvironment": "Ambiente Ativo",
       "noActiveEnvironment": "Nenhum ambiente ativo",
       "configureEnvironmentHint": "Configure um ambiente na aba Ambientes",
-      "adminApi": "API Admin",
-      "controlApi": "API de Controle",
       "metricsEndpoint": "Endpoint de Métricas",
       "notConfigured": "Não configurado",
       "allEnvironments": "Todos os Ambientes",

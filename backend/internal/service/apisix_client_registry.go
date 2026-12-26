@@ -6,7 +6,6 @@ package service
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 
 	"github.com/google/uuid"
@@ -176,7 +175,7 @@ func (r *APISIXClientRegistry) ClientFor(_ context.Context, env model.Environmen
 
 // clientKey is what a client for env is built from.
 func clientKey(env model.Environment) string {
-	return strings.Join([]string{env.Engine, env.AdminURL, env.APIKey, env.ControlURL}, "\x00")
+	return env.Engine
 }
 
 // build makes env's client and caches it.

@@ -61,22 +61,41 @@ func (h *EventApiHandler) Get(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": ea})
 }
 
+// Accept the old input spelling for one release. Only the canonical
+// plugins field is stored or sent back to clients.
+type eventPluginFields struct {
+	Plugins       json.RawMessage `json:"plugins"`
+	LegacyPlugins json.RawMessage `json:"apisix_plugins"`
+}
+
+func (p *eventPluginFields) normalizePlugins(c *gin.Context) bool {
+	if p.LegacyPlugins == nil {
+		return true
+	}
+	if p.Plugins != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "plugins and apisix_plugins cannot be supplied together"}})
+		return false
+	}
+	p.Plugins = p.LegacyPlugins
+	return true
+}
+
 type createEventApiRequest struct {
-	Name                string          `json:"name" binding:"required"`
-	Description         string          `json:"description"`
-	Slug                string          `json:"slug" binding:"required"`
-	KafkaConnectionID   uuid.UUID       `json:"kafka_connection_id" binding:"required"`
-	TopicName           string          `json:"topic_name" binding:"required"`
-	RestProduce         *bool           `json:"rest_produce"`
-	RestConsume         *bool           `json:"rest_consume"`
-	SSEEnabled          *bool           `json:"sse_enabled"`
-	WebsocketEnabled    *bool           `json:"websocket_enabled"`
-	WebhookEnabled      *bool           `json:"webhook_enabled"`
-	ContextPath         string          `json:"context_path"`
-	APISIXPlugins       json.RawMessage `json:"apisix_plugins"`
-	ConsumerGroupPrefix string          `json:"consumer_group_prefix"`
-	AutoOffsetReset     string          `json:"auto_offset_reset"`
-	SchemaValidation    *bool           `json:"schema_validation"`
+	Name              string    `json:"name" binding:"required"`
+	Description       string    `json:"description"`
+	Slug              string    `json:"slug" binding:"required"`
+	KafkaConnectionID uuid.UUID `json:"kafka_connection_id" binding:"required"`
+	TopicName         string    `json:"topic_name" binding:"required"`
+	RestProduce       *bool     `json:"rest_produce"`
+	RestConsume       *bool     `json:"rest_consume"`
+	SSEEnabled        *bool     `json:"sse_enabled"`
+	WebsocketEnabled  *bool     `json:"websocket_enabled"`
+	WebhookEnabled    *bool     `json:"webhook_enabled"`
+	ContextPath       string    `json:"context_path"`
+	eventPluginFields
+	ConsumerGroupPrefix string `json:"consumer_group_prefix"`
+	AutoOffsetReset     string `json:"auto_offset_reset"`
+	SchemaValidation    *bool  `json:"schema_validation"`
 }
 
 // Create creates a new Event API in draft status.
@@ -84,6 +103,10 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 	var req createEventApiRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
+	if !req.normalizePlugins(c) {
 		return
 	}
 
@@ -104,16 +127,14 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
-	plugins := req.APISIXPlugins
+	plugins := req.Plugins
 	if plugins == nil {
 		plugins = json.RawMessage(`{}`)
 	}
 
 	var createdBy *uuid.UUID
-	if uid, exists := c.Get("user_id"); exists {
-		if parsed, err := uuid.Parse(uid.(string)); err == nil {
-			createdBy = &parsed
-		}
+	if uid, ok := middleware.GetUserID(c); ok {
+		createdBy = &uid
 	}
 
 	ea := &model.EventApi{
@@ -128,7 +149,7 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		WebsocketEnabled:    boolDefault(req.WebsocketEnabled, false),
 		WebhookEnabled:      boolDefault(req.WebhookEnabled, false),
 		ContextPath:         contextPath,
-		APISIXPlugins:       plugins,
+		Plugins:             plugins,
 		ConsumerGroupPrefix: consumerGroupPrefix,
 		AutoOffsetReset:     autoOffsetReset,
 		SchemaValidation:    boolDefault(req.SchemaValidation, false),
@@ -147,21 +168,21 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 }
 
 type updateEventApiRequest struct {
-	Name                *string         `json:"name"`
-	Description         *string         `json:"description"`
-	Slug                *string         `json:"slug"`
-	KafkaConnectionID   *uuid.UUID      `json:"kafka_connection_id"`
-	TopicName           *string         `json:"topic_name"`
-	RestProduce         *bool           `json:"rest_produce"`
-	RestConsume         *bool           `json:"rest_consume"`
-	SSEEnabled          *bool           `json:"sse_enabled"`
-	WebsocketEnabled    *bool           `json:"websocket_enabled"`
-	WebhookEnabled      *bool           `json:"webhook_enabled"`
-	ContextPath         *string         `json:"context_path"`
-	APISIXPlugins       json.RawMessage `json:"apisix_plugins"`
-	ConsumerGroupPrefix *string         `json:"consumer_group_prefix"`
-	AutoOffsetReset     *string         `json:"auto_offset_reset"`
-	SchemaValidation    *bool           `json:"schema_validation"`
+	Name              *string    `json:"name"`
+	Description       *string    `json:"description"`
+	Slug              *string    `json:"slug"`
+	KafkaConnectionID *uuid.UUID `json:"kafka_connection_id"`
+	TopicName         *string    `json:"topic_name"`
+	RestProduce       *bool      `json:"rest_produce"`
+	RestConsume       *bool      `json:"rest_consume"`
+	SSEEnabled        *bool      `json:"sse_enabled"`
+	WebsocketEnabled  *bool      `json:"websocket_enabled"`
+	WebhookEnabled    *bool      `json:"webhook_enabled"`
+	ContextPath       *string    `json:"context_path"`
+	eventPluginFields
+	ConsumerGroupPrefix *string `json:"consumer_group_prefix"`
+	AutoOffsetReset     *string `json:"auto_offset_reset"`
+	SchemaValidation    *bool   `json:"schema_validation"`
 }
 
 // Update updates an existing Event API.
@@ -185,6 +206,10 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	var req updateEventApiRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
+	if !req.normalizePlugins(c) {
 		return
 	}
 
@@ -221,8 +246,8 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	if req.ContextPath != nil {
 		existing.ContextPath = *req.ContextPath
 	}
-	if req.APISIXPlugins != nil {
-		existing.APISIXPlugins = req.APISIXPlugins
+	if req.Plugins != nil {
+		existing.Plugins = req.Plugins
 	}
 	if req.ConsumerGroupPrefix != nil {
 		existing.ConsumerGroupPrefix = *req.ConsumerGroupPrefix
@@ -277,10 +302,8 @@ func (h *EventApiHandler) Deploy(c *gin.Context) {
 	envID := resolveEnvID(c)
 
 	var deployedBy *uuid.UUID
-	if uid, exists := c.Get("user_id"); exists {
-		if parsed, err := uuid.Parse(uid.(string)); err == nil {
-			deployedBy = &parsed
-		}
+	if uid, ok := middleware.GetUserID(c); ok {
+		deployedBy = &uid
 	}
 
 	ea, err := h.deployer.Deploy(c.Request.Context(), id, envID, deployedBy)

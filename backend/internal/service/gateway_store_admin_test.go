@@ -492,7 +492,7 @@ func TestRegistryServesEnvironmentsOnFuseoneGatewayFromTheStore(t *testing.T) {
 	gw, old := uuid.New(), uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{
 		gw:  {ID: gw, IsDefault: true, Engine: EngineFuseoneGW},
-		old: {ID: old, AdminURL: srv.URL, Engine: EngineFuseoneGW},
+		old: {ID: old, Engine: EngineFuseoneGW},
 	}}
 	reg := NewAPISIXClientRegistry(envs, zap.NewNop())
 	store := newMemStore(gw)

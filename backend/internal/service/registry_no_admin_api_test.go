@@ -5,9 +5,6 @@ package service
 
 import (
 	"context"
-	"net/http"
-	"net/http/httptest"
-	"sync/atomic"
 	"testing"
 
 	"github.com/google/uuid"
@@ -17,21 +14,12 @@ import (
 	"github.com/fuseone/api-gateway/internal/testadmin"
 )
 
-// The registry answers from the gateway store alone. An environment's
-// admin_url and control_url, left over from APISIX, are never dialled,
-// with or without a store, and nothing in the configuration names one.
+// The registry answers from the gateway store alone: without one, its
+// clients refuse, and nothing in the configuration names an Admin API.
 func TestRegistryNeverDialsAnAdminAPI(t *testing.T) {
-	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		_, _ = w.Write([]byte(`{"list":[],"total":0}`))
-	}))
-	defer srv.Close()
-
 	id := uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{id: {
 		ID: id, Slug: "default", IsDefault: true, Engine: EngineFuseoneGW,
-		AdminURL: srv.URL, ControlURL: srv.URL, APIKey: "k",
 	}}}
 	ctx := context.Background()
 
@@ -64,18 +52,13 @@ func TestRegistryNeverDialsAnAdminAPI(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
-
-	if n := calls.Load(); n != 0 {
-		t.Errorf("sent %d requests to the environment's admin or control URL", n)
-	}
 }
 
-// adminAPIs makes reg build each environment's client on a fake Admin API
-// at the environment's admin_url (and control_url), for tests that stand
-// one in without a store.
-func adminAPIs(reg *APISIXClientRegistry) *APISIXClientRegistry {
-	reg.SetClientFactory(func(env model.Environment) *APISIXClient {
-		return NewAPISIXClientWith(testadmin.Transport(env.AdminURL, env.ControlURL), zap.NewNop())
+// adminAPIs makes reg build each environment's client on the fake Admin
+// API at url, for tests that stand one in without a store.
+func adminAPIs(reg *APISIXClientRegistry, url string) *APISIXClientRegistry {
+	reg.SetClientFactory(func(model.Environment) *APISIXClient {
+		return NewAPISIXClientWith(testadmin.Transport(url, ""), zap.NewNop())
 	}, nil)
 	return reg
 }

@@ -44,7 +44,7 @@ func newRoutesEnv(t *testing.T, slug string, routes map[string]string, isDefault
 	admin := &routesAdmin{routes: routes}
 	srv := httptest.NewServer(admin)
 	t.Cleanup(srv.Close)
-	env := model.Environment{ID: uuid.New(), Slug: slug, Engine: EngineFuseoneGW, AdminURL: srv.URL, IsDefault: isDefault}
+	env := model.Environment{ID: uuid.New(), Slug: slug, Engine: EngineFuseoneGW, IsDefault: isDefault}
 	return env, admin, NewAPISIXClientWith(testadmin.Transport(srv.URL, ""), zap.NewNop())
 }
 
@@ -99,7 +99,7 @@ func TestRouteResolverUsesTheEnvironmentAsListed(t *testing.T) {
 	r := NewRouteNameResolver(nil, zap.NewNop())
 	r.SetEnvironments(policyEnvs{prod}, clients)
 	r.Refresh(context.Background())
-	if len(clients.seen) != 1 || clients.seen[0].AdminURL != prod.AdminURL {
+	if len(clients.seen) != 1 || clients.seen[0].ID != prod.ID || clients.seen[0].Slug != prod.Slug {
 		t.Errorf("clients asked for %v", clients.seen)
 	}
 }

@@ -24,8 +24,8 @@ type ApiDefinition struct {
 	Description     string           `db:"description" json:"description"`
 	Definition      json.RawMessage  `db:"definition" json:"definition"`
 	SyncStatus      string           `db:"sync_status" json:"sync_status"` // draft, synced, out_of_sync
-	APISIXServiceID *string          `db:"apisix_service_id" json:"apisix_service_id,omitempty"`
-	APISIXRouteIDs  json.RawMessage  `db:"apisix_route_ids" json:"apisix_route_ids"`
+	ServiceID       *string          `db:"service_id" json:"service_id,omitempty"`
+	RouteIDs        json.RawMessage  `db:"route_ids" json:"route_ids"`
 	CreatedBy       *uuid.UUID       `db:"created_by" json:"created_by,omitempty"`
 	CreatedAt       time.Time        `db:"created_at" json:"created_at"`
 	UpdatedAt       time.Time        `db:"updated_at" json:"updated_at"`

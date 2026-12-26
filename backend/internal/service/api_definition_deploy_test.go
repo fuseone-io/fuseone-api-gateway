@@ -64,11 +64,10 @@ func TestDeployWithoutAnEnvironmentIsRecordedOnTheDefault(t *testing.T) {
 	ctx := context.Background()
 	admin := permissiveAdmin(t)
 	var defaultEnv uuid.UUID
-	if err := pool.QueryRow(ctx, `UPDATE environments SET admin_url = $1 WHERE is_default RETURNING id`,
-		admin.URL).Scan(&defaultEnv); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT id FROM environments WHERE is_default`).Scan(&defaultEnv); err != nil {
 		t.Fatalf("default environment: %v", err)
 	}
-	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()))
+	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()), admin.URL)
 	defs := repository.NewApiDefinitionRepository(pool)
 	deployments := repository.NewApiDeploymentRepository(pool)
 	svc := NewApiDefinitionService(defs, deployments, registry, nil, zap.NewNop())
@@ -109,10 +108,7 @@ func TestADeploymentNotRecordedIsNotSynced(t *testing.T) {
 	ctx := context.Background()
 	created := map[string]int{}
 	admin := countingAdmin(t, created)
-	if _, err := pool.Exec(ctx, `UPDATE environments SET admin_url = $1 WHERE is_default`, admin.URL); err != nil {
-		t.Fatal(err)
-	}
-	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()))
+	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()), admin.URL)
 	defs := repository.NewApiDefinitionRepository(pool)
 	svc := NewApiDefinitionService(defs, repository.NewApiDeploymentRepository(pool), registry, nil, zap.NewNop())
 	def := &model.ApiDefinition{

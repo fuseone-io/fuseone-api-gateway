@@ -162,8 +162,8 @@ function CollapsibleCode({ title, badge, defaultOpen, variant = "default", child
 function LogDetailSheet({ log, open, onClose, apis, t }: { log: DebugLog | null; open: boolean; onClose: () => void; apis: ApiDefRecord[]; t: ReturnType<typeof useTranslations<"monitoring">> }) {
   if (!log) return null
 
-  const apiName = apis.find((a) => a.apisix_route_ids?.includes(log.route_id))?.name
-  const apiRecord = apis.find((a) => a.apisix_route_ids?.includes(log.route_id))
+  const apiName = apis.find((a) => a.route_ids?.includes(log.route_id))?.name
+  const apiRecord = apis.find((a) => a.route_ids?.includes(log.route_id))
 
   function buildLogPrompt() {
     const lines = [
@@ -548,7 +548,7 @@ export function TroubleshootingTab() {
                       {formatSize(log.resp_size)}
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground truncate max-w-[100px]" title={log.route_id}>
-                      {apis.find((a) => a.apisix_route_ids?.includes(log.route_id))?.name || log.route_id}
+                      {apis.find((a) => a.route_ids?.includes(log.route_id))?.name || log.route_id}
                     </TableCell>
                   </TableRow>
                 ))}
