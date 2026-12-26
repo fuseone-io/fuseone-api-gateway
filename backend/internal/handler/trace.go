@@ -87,7 +87,7 @@ func (h *TraceHandler) ListTraces(c *gin.Context) {
 		return
 	}
 
-	// If api_id is provided, resolve it to apisix_route_ids
+	// If api_id is provided, resolve it to route_ids
 	if params.ApiID != "" && h.apiDefRepo != nil {
 		apiUUID, err := uuid.Parse(params.ApiID)
 		if err != nil {
@@ -105,8 +105,8 @@ func (h *TraceHandler) ListTraces(c *gin.Context) {
 			return
 		}
 		var routeIDs []string
-		if len(apiDef.APISIXRouteIDs) > 0 {
-			json.Unmarshal(apiDef.APISIXRouteIDs, &routeIDs)
+		if len(apiDef.RouteIDs) > 0 {
+			json.Unmarshal(apiDef.RouteIDs, &routeIDs)
 		}
 		if len(routeIDs) == 0 {
 			// API has no deployed routes — return empty

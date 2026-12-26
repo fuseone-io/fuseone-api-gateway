@@ -53,8 +53,8 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 
 	// Clean up existing routes if any
 	var oldRouteIDs []string
-	if ea.APISIXRouteIDs != nil {
-		json.Unmarshal(ea.APISIXRouteIDs, &oldRouteIDs)
+	if ea.RouteIDs != nil {
+		json.Unmarshal(ea.RouteIDs, &oldRouteIDs)
 	}
 	for _, rid := range oldRouteIDs {
 		if delErr := client.Delete(ctx, "routes", rid); delErr != nil {
@@ -64,8 +64,8 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 
 	// Parse user-configured plugins (auth, rate-limit, etc.)
 	var userPlugins map[string]interface{}
-	if ea.APISIXPlugins != nil {
-		json.Unmarshal(ea.APISIXPlugins, &userPlugins)
+	if ea.Plugins != nil {
+		json.Unmarshal(ea.Plugins, &userPlugins)
 	}
 	if userPlugins == nil {
 		userPlugins = map[string]interface{}{}
@@ -210,8 +210,8 @@ func (d *EventApiDeployer) Undeploy(ctx context.Context, id uuid.UUID, envID uui
 
 	// Delete all APISIX routes
 	var routeIDs []string
-	if ea.APISIXRouteIDs != nil {
-		json.Unmarshal(ea.APISIXRouteIDs, &routeIDs)
+	if ea.RouteIDs != nil {
+		json.Unmarshal(ea.RouteIDs, &routeIDs)
 	}
 	for _, rid := range routeIDs {
 		if delErr := client.Delete(ctx, "routes", rid); delErr != nil {

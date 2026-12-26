@@ -510,8 +510,8 @@ func TestToggleApiDebug_EnablesAllRoutes(t *testing.T) {
 	routeIDsJSON, _ := json.Marshal([]string{"r1", "r2"})
 	mockDefs := &mockApiDefReader{
 		result: &model.ApiDefinition{
-			ID:             apiID,
-			APISIXRouteIDs: routeIDsJSON,
+			ID:       apiID,
+			RouteIDs: routeIDsJSON,
 		},
 	}
 
@@ -565,8 +565,8 @@ func TestApiDebugStatus(t *testing.T) {
 	routeIDsJSON, _ := json.Marshal([]string{"r1", "r2"})
 	mockDefs := &mockApiDefReader{
 		result: &model.ApiDefinition{
-			ID:             apiID,
-			APISIXRouteIDs: routeIDsJSON,
+			ID:       apiID,
+			RouteIDs: routeIDsJSON,
 		},
 	}
 
@@ -680,8 +680,8 @@ func TestApiDebugStatus_ReturnsCaptureOptions(t *testing.T) {
 	routeIDsJSON, _ := json.Marshal([]string{"r1"})
 	mockDefs := &mockApiDefReader{
 		result: &model.ApiDefinition{
-			ID:             apiID,
-			APISIXRouteIDs: routeIDsJSON,
+			ID:       apiID,
+			RouteIDs: routeIDsJSON,
 		},
 	}
 

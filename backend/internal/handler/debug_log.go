@@ -665,8 +665,8 @@ func (h *DebugLogHandler) resolveApiRouteIDs(ctx context.Context, apiIDStr strin
 	}
 
 	var routeIDs []string
-	if apiDef.APISIXRouteIDs != nil {
-		if err := json.Unmarshal(apiDef.APISIXRouteIDs, &routeIDs); err != nil {
+	if apiDef.RouteIDs != nil {
+		if err := json.Unmarshal(apiDef.RouteIDs, &routeIDs); err != nil {
 			return nil, fmt.Errorf("invalid route IDs in API definition: %w", err)
 		}
 	}

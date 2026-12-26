@@ -86,9 +86,6 @@ type createEnvironmentRequest struct {
 	Description string `json:"description"`
 	Color       string `json:"color"`
 	SortOrder   int    `json:"sort_order"`
-	AdminURL    string `json:"admin_url"`
-	APIKey      string `json:"api_key"`
-	ControlURL  string `json:"control_url"`
 	MetricsURL  string `json:"metrics_url"`
 	Engine      string `json:"engine"`
 }
@@ -133,9 +130,6 @@ func (h *EnvironmentHandler) Create(c *gin.Context) {
 		Description: req.Description,
 		Color:       color,
 		SortOrder:   req.SortOrder,
-		AdminURL:    req.AdminURL,
-		APIKey:      req.APIKey,
-		ControlURL:  req.ControlURL,
 		MetricsURL:  req.MetricsURL,
 		Engine:      engine,
 		CreatedBy:   createdBy,
@@ -162,9 +156,6 @@ type updateEnvironmentRequest struct {
 	Description *string `json:"description"`
 	Color       *string `json:"color"`
 	SortOrder   *int    `json:"sort_order"`
-	AdminURL    *string `json:"admin_url"`
-	APIKey      *string `json:"api_key"`
-	ControlURL  *string `json:"control_url"`
 	MetricsURL  *string `json:"metrics_url"`
 	Engine      *string `json:"engine"`
 }
@@ -207,15 +198,6 @@ func (h *EnvironmentHandler) Update(c *gin.Context) {
 	}
 	if req.SortOrder != nil {
 		existing.SortOrder = *req.SortOrder
-	}
-	if req.AdminURL != nil {
-		existing.AdminURL = *req.AdminURL
-	}
-	if req.APIKey != nil {
-		existing.APIKey = *req.APIKey
-	}
-	if req.ControlURL != nil {
-		existing.ControlURL = *req.ControlURL
 	}
 	if req.MetricsURL != nil {
 		existing.MetricsURL = *req.MetricsURL
@@ -321,8 +303,7 @@ func (h *EnvironmentHandler) TestConnection(c *gin.Context) {
 
 // GatewayHealth returns what the environment's gateways' metrics show: each
 // metrics URL (comma separated, one per gateway replica) read at once, a
-// few at a time, each within a timeout. fuseone-gw's own figures, or
-// APISIX's (connections, etcd, shared memory).
+// few at a time, each within a timeout: fuseone-gw's own figures.
 func (h *EnvironmentHandler) GatewayHealth(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {

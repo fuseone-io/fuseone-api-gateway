@@ -73,7 +73,7 @@ type createEventApiRequest struct {
 	WebsocketEnabled    *bool           `json:"websocket_enabled"`
 	WebhookEnabled      *bool           `json:"webhook_enabled"`
 	ContextPath         string          `json:"context_path"`
-	APISIXPlugins       json.RawMessage `json:"apisix_plugins"`
+	Plugins             json.RawMessage `json:"plugins"`
 	ConsumerGroupPrefix string          `json:"consumer_group_prefix"`
 	AutoOffsetReset     string          `json:"auto_offset_reset"`
 	SchemaValidation    *bool           `json:"schema_validation"`
@@ -104,7 +104,7 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
-	plugins := req.APISIXPlugins
+	plugins := req.Plugins
 	if plugins == nil {
 		plugins = json.RawMessage(`{}`)
 	}
@@ -128,7 +128,7 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		WebsocketEnabled:    boolDefault(req.WebsocketEnabled, false),
 		WebhookEnabled:      boolDefault(req.WebhookEnabled, false),
 		ContextPath:         contextPath,
-		APISIXPlugins:       plugins,
+		Plugins:             plugins,
 		ConsumerGroupPrefix: consumerGroupPrefix,
 		AutoOffsetReset:     autoOffsetReset,
 		SchemaValidation:    boolDefault(req.SchemaValidation, false),
@@ -158,7 +158,7 @@ type updateEventApiRequest struct {
 	WebsocketEnabled    *bool           `json:"websocket_enabled"`
 	WebhookEnabled      *bool           `json:"webhook_enabled"`
 	ContextPath         *string         `json:"context_path"`
-	APISIXPlugins       json.RawMessage `json:"apisix_plugins"`
+	Plugins             json.RawMessage `json:"plugins"`
 	ConsumerGroupPrefix *string         `json:"consumer_group_prefix"`
 	AutoOffsetReset     *string         `json:"auto_offset_reset"`
 	SchemaValidation    *bool           `json:"schema_validation"`
@@ -221,8 +221,8 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	if req.ContextPath != nil {
 		existing.ContextPath = *req.ContextPath
 	}
-	if req.APISIXPlugins != nil {
-		existing.APISIXPlugins = req.APISIXPlugins
+	if req.Plugins != nil {
+		existing.Plugins = req.Plugins
 	}
 	if req.ConsumerGroupPrefix != nil {
 		existing.ConsumerGroupPrefix = *req.ConsumerGroupPrefix

@@ -17,7 +17,7 @@ func TestEnvironmentEngine(t *testing.T) {
 	ctx := context.Background()
 	repo := NewEnvironmentRepository(pool)
 
-	old := &model.Environment{Name: "Old", Slug: "old", AdminURL: "http://apisix:9180"}
+	old := &model.Environment{Name: "Old", Slug: "old"}
 	if err := repo.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}

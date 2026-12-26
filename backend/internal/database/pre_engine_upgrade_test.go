@@ -25,7 +25,10 @@ func TestRefuseUpgradeBeforeEngineColumn(t *testing.T) {
 	if _, err := pool.Exec(ctx, "DROP TABLE IF EXISTS schema_fresh_install"); err != nil {
 		t.Fatal(err)
 	}
-	testdb.Env(t, pool, "staging")
+	// an environment as a release before 000054 made it
+	if _, err := pool.Exec(ctx, `INSERT INTO environments (name, slug, admin_url) VALUES ('staging', 'staging', '')`); err != nil {
+		t.Fatal(err)
+	}
 	err := database.RunMigrations(ctx, pool, zap.NewNop())
 	if err == nil || !strings.Contains(err.Error(), "default") || !strings.Contains(err.Error(), "staging") || !strings.Contains(err.Error(), "Moving off APISIX") {
 		t.Fatalf("expected a refusal with both slugs and instructions, got %v", err)

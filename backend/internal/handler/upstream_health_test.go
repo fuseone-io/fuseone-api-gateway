@@ -158,9 +158,9 @@ func TestGetHealthForAPI_FiltersByService(t *testing.T) {
 
 	svcID := "svc-123"
 	apiDef := &model.ApiDefinition{
-		ID:              uuid.New(),
-		APISIXServiceID: &svcID,
-		APISIXRouteIDs:  json.RawMessage(`["route-a"]`),
+		ID:        uuid.New(),
+		ServiceID: &svcID,
+		RouteIDs:  json.RawMessage(`["route-a"]`),
 	}
 
 	handler, server := setupHealthTestWithApiDefs(func(w http.ResponseWriter, r *http.Request) {
@@ -274,7 +274,7 @@ func TestGetHealthForAPI_MatchesResourcesByTypeAndID(t *testing.T) {
 	}))
 	defer control.Close()
 	svcID := "svc-123"
-	apiDef := &model.ApiDefinition{ID: uuid.New(), APISIXServiceID: &svcID, APISIXRouteIDs: json.RawMessage(`["route-a"]`)}
+	apiDef := &model.ApiDefinition{ID: uuid.New(), ServiceID: &svcID, RouteIDs: json.RawMessage(`["route-a"]`)}
 	handler := NewUpstreamHealthHandler(fallbackRegistry(admin.URL, control.URL), &mockApiDefReaderForHealth{result: apiDef})
 
 	r := gin.New()

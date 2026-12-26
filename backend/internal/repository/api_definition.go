@@ -16,8 +16,8 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-const apiDefColumns = `id, name, description, definition, sync_status, apisix_service_id,
-		apisix_route_ids, created_by, created_at, updated_at, deployed_at,
+const apiDefColumns = `id, name, description, definition, sync_status, service_id,
+		route_ids, created_by, created_at, updated_at, deployed_at,
 		version, api_group_id, cloned_from_id, lifecycle_status, sunset_date`
 
 type ApiDefinitionRepository struct {
@@ -31,7 +31,7 @@ func NewApiDefinitionRepository(pool *pgxpool.Pool) *ApiDefinitionRepository {
 func scanApiDef(row pgx.Row) (*model.ApiDefinition, error) {
 	var d model.ApiDefinition
 	err := row.Scan(&d.ID, &d.Name, &d.Description, &d.Definition, &d.SyncStatus,
-		&d.APISIXServiceID, &d.APISIXRouteIDs, &d.CreatedBy, &d.CreatedAt,
+		&d.ServiceID, &d.RouteIDs, &d.CreatedBy, &d.CreatedAt,
 		&d.UpdatedAt, &d.DeployedAt,
 		&d.Version, &d.ApiGroupID, &d.ClonedFromID, &d.LifecycleStatus, &d.SunsetDate)
 	return &d, err
@@ -42,7 +42,7 @@ func scanApiDefs(rows pgx.Rows) ([]model.ApiDefinition, error) {
 	for rows.Next() {
 		var d model.ApiDefinition
 		if err := rows.Scan(&d.ID, &d.Name, &d.Description, &d.Definition, &d.SyncStatus,
-			&d.APISIXServiceID, &d.APISIXRouteIDs, &d.CreatedBy, &d.CreatedAt,
+			&d.ServiceID, &d.RouteIDs, &d.CreatedBy, &d.CreatedAt,
 			&d.UpdatedAt, &d.DeployedAt,
 			&d.Version, &d.ApiGroupID, &d.ClonedFromID, &d.LifecycleStatus, &d.SunsetDate); err != nil {
 			return nil, fmt.Errorf("scanning api definition: %w", err)
@@ -156,7 +156,7 @@ func (r *ApiDefinitionRepository) Update(ctx context.Context, id uuid.UUID, name
 func (r *ApiDefinitionRepository) SetGatewayIDs(ctx context.Context, id uuid.UUID, serviceID string, routeIDs []string) error {
 	routeIDsJSON, _ := json.Marshal(routeIDs)
 	if _, err := r.pool.Exec(ctx,
-		`UPDATE api_definitions SET apisix_service_id = $2, apisix_route_ids = $3, updated_at = NOW() WHERE id = $1`,
+		`UPDATE api_definitions SET service_id = $2, route_ids = $3, updated_at = NOW() WHERE id = $1`,
 		id, serviceID, routeIDsJSON); err != nil {
 		return fmt.Errorf("setting api definition gateway ids: %w", err)
 	}
@@ -167,7 +167,7 @@ func (r *ApiDefinitionRepository) SetDeployed(ctx context.Context, id uuid.UUID,
 	routeIDsJSON, _ := json.Marshal(routeIDs)
 	_, err := r.pool.Exec(ctx,
 		`UPDATE api_definitions
-		 SET sync_status = 'synced', apisix_service_id = $2, apisix_route_ids = $3,
+		 SET sync_status = 'synced', service_id = $2, route_ids = $3,
 		     deployed_at = NOW(), updated_at = NOW()
 		 WHERE id = $1`,
 		id, serviceID, routeIDsJSON)

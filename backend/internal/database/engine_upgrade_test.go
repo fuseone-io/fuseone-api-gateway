@@ -79,7 +79,7 @@ func TestFreshInstallStartsOnFuseoneGW(t *testing.T) {
 		t.Errorf("%d fresh-install marks left, want it consumed", n)
 	}
 	var engine string
-	if err := pool.QueryRow(ctx, `INSERT INTO environments (name, slug, admin_url) VALUES ('s','s','') RETURNING engine`).Scan(&engine); err != nil || engine != "fuseone-gw" {
+	if err := pool.QueryRow(ctx, `INSERT INTO environments (name, slug) VALUES ('s','s') RETURNING engine`).Scan(&engine); err != nil || engine != "fuseone-gw" {
 		t.Errorf("a new environment: engine %q, %v; want fuseone-gw", engine, err)
 	}
 	if _, err := pool.Exec(ctx, `UPDATE environments SET engine = 'apisix'`); err == nil {

@@ -25,8 +25,8 @@ type EventApi struct {
 	WebsocketEnabled    bool            `json:"websocket_enabled"`
 	WebhookEnabled      bool            `json:"webhook_enabled"`
 	ContextPath         string          `json:"context_path"`
-	APISIXRouteIDs      json.RawMessage `json:"apisix_route_ids"`
-	APISIXPlugins       json.RawMessage `json:"apisix_plugins"`
+	RouteIDs            json.RawMessage `json:"route_ids"`
+	Plugins             json.RawMessage `json:"plugins"`
 	ConsumerGroupPrefix string          `json:"consumer_group_prefix"`
 	AutoOffsetReset     string          `json:"auto_offset_reset"`
 	SchemaValidation    bool            `json:"schema_validation"`
