@@ -51,6 +51,9 @@ func (r *EnvironmentRepository) List(ctx context.Context) ([]model.Environment, 
 		}
 		envs = append(envs, e)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return envs, nil
 }
 

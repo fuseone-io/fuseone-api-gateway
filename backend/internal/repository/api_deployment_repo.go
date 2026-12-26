@@ -46,6 +46,9 @@ func scanApiDeployments(rows pgx.Rows) ([]model.ApiDeployment, error) {
 		}
 		deployments = append(deployments, d)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return deployments, nil
 }
 

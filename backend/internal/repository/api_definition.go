@@ -49,6 +49,9 @@ func scanApiDefs(rows pgx.Rows) ([]model.ApiDefinition, error) {
 		}
 		defs = append(defs, d)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return defs, nil
 }
 

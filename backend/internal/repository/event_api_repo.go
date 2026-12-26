@@ -121,5 +121,8 @@ func (r *EventApiRepository) scanEventApis(ctx context.Context, query string, ar
 		}
 		items = append(items, ea)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return items, nil
 }

@@ -53,6 +53,12 @@ func (h *SettingsHandler) Update(c *gin.Context) {
 		return
 	}
 
+	// Migration 54 removes this setting and its legacy credentials.
+	if key == "apisix" {
+		c.JSON(http.StatusGone, model.NewErrorResponse("GONE", "the apisix setting has been retired"))
+		return
+	}
+
 	// the analytics backends' settings hold credentials, sealed by their
 	// own endpoints: never written here in the clear
 	if credentialSettings[key] {
