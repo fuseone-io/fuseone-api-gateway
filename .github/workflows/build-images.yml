@@ -285,6 +285,14 @@ jobs:
             --set postgresql.enabled=false \
             --debug > /dev/null
 
+      - name: Template test - fuseone-gw (control plane and data planes, no APISIX)
+        run: |
+          cd charts/fuseone
+          helm template fuseone . -f values-fuseone-gw.yaml \
+            --set controlPlane.pki.existingSecret=cp-pki \
+            --set gateway.certificate.existingSecret=gw-default \
+            --debug > /dev/null
+
       - name: Template test - console only
         run: |
           cd charts/fuseone
