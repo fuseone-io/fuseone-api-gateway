@@ -1,0 +1,19 @@
+{{- if and .Values.gateway.enabled (ne .Values.gateway.service.type "ClusterIP") }}
+# External gateway traffic and the internal Prometheus listener use
+# different Services. Do not inherit the load balancer's annotations.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "fuseone.gateway.metricsService" . }}
+  labels:
+    {{- include "fuseone.gateway.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ .Values.gateway.ports.metrics }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "fuseone.gateway.selectorLabels" . | nindent 4 }}
+{{- end }}

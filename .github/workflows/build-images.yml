@@ -287,3 +287,35 @@ jobs:
             --set controlPlane.enabled=false > /dev/null 2>&1; then
             echo "external control plane without an address rendered" >&2; exit 1
           fi
+
+      - name: Template test - keep gateway metrics on an internal Service
+        run: |
+          cd charts/fuseone
+          for mode in gateway-only fuseone-gw; do
+            for service in LoadBalancer NodePort; do
+              args=(edge . -f "values-$mode.yaml"
+                --set gateway.service.type="$service"
+                --set gateway.ports.metrics=9111
+                --set gateway.controlPlane.address=cp.example.com:9443
+                --set controlPlane.pki.existingSecret=cp-pki
+                --set gateway.certificate.existingSecret=dp-edge)
+              public=$(helm template "${args[@]}" -s templates/gateway/service.yaml)
+              grep -q "type: $service" <<<"$public"
+              grep -q 'targetPort: http$' <<<"$public"
+              if grep -qE 'targetPort: metrics|port: 9111' <<<"$public"; then
+                echo "$mode publishes metrics on its $service" >&2
+                exit 1
+              fi
+              internal=$(helm template "${args[@]}" -s templates/gateway/metrics-service.yaml)
+              grep -q 'type: ClusterIP' <<<"$internal"
+              grep -q 'name: edge-fuseone-gateway-metrics' <<<"$internal"
+              grep -q 'port: 9111' <<<"$internal"
+              grep -q 'targetPort: metrics' <<<"$internal"
+              pod=$(helm template "${args[@]}" -s templates/gateway/deployment.yaml)
+              grep -q 'prometheus.io/port: "9111"' <<<"$pod"
+              if [[ $mode == fuseone-gw ]]; then
+                config=$(helm template "${args[@]}" -s templates/backend/configmap.yaml)
+                grep -q 'METRICS_SCRAPE_URL: "http://edge-fuseone-gateway-metrics:9111/metrics"' <<<"$config"
+              fi
+            done
+          done

@@ -226,3 +226,13 @@ app.kubernetes.io/component: gateway
 {{ include "fuseone.selectorLabels" . }}
 app.kubernetes.io/component: gateway
 {{- end }}
+
+{{/* Keep the current scrape address for internal gateway Services. */}}
+{{- define "fuseone.gateway.metricsService" -}}
+{{- $name := printf "%s-gateway" (include "fuseone.fullname" .) -}}
+{{- if eq .Values.gateway.service.type "ClusterIP" -}}
+{{- $name -}}
+{{- else -}}
+{{- printf "%s-metrics" ($name | trunc 55 | trimSuffix "-") -}}
+{{- end -}}
+{{- end }}

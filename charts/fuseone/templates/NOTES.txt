@@ -53,10 +53,10 @@
 -----------------------------------------------------------------
   Deployment Modes:
     Console        : helm install fuseone charts/fuseone
-    fuseone-gw     : helm install fuseone charts/fuseone -f values-fuseone-gw.yaml \
+    fuseone-gw     : helm install fuseone charts/fuseone -f charts/fuseone/values-fuseone-gw.yaml \
                        --set controlPlane.pki.existingSecret=<secret> \
                        --set gateway.certificate.existingSecret=<secret>
-    Gateway Only   : helm install edge charts/fuseone -f values-gateway-only.yaml \
+    Gateway Only   : helm install edge charts/fuseone -f charts/fuseone/values-gateway-only.yaml \
                        --set gateway.certificate.existingSecret=<secret> \
                        --set gateway.controlPlane.address=<host:port>
 -----------------------------------------------------------------

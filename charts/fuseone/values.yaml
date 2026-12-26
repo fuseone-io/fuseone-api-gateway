@@ -315,7 +315,7 @@ gateway:
   # Prometheus scrapes each pod (an external Prometheus backend reads them)
   podAnnotations:
     prometheus.io/scrape: "true"
-    prometheus.io/port: "9091"
+    # prometheus.io/port defaults to gateway.ports.metrics.
     prometheus.io/path: /metrics
 
   # seconds in-flight requests get to finish on shutdown

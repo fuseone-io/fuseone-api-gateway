@@ -16,7 +16,7 @@ services:
     restart: on-failure
     # The data plane dials the Compose service directly on port 9443.
     environment:
-      DATABASE_URL: postgres://gateway:gateway@postgres:5432/fuseone_gateway?sslmode=disable
+      DATABASE_URL: postgres://gateway:${DB_PASSWORD:-gateway}@postgres:5432/fuseone_gateway?sslmode=disable
       GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY:-}
     volumes:
       - ./.dev/pki/ca.crt:/pki/ca.crt:ro
@@ -48,7 +48,7 @@ services:
     environment:
       POSTGRES_DB: fuseone_gateway
       POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: gateway
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-gateway}
     ports:
       - "5432:5432"
     volumes:
@@ -113,7 +113,7 @@ services:
       DB_PORT: 5432
       DB_NAME: fuseone_gateway
       DB_USER: gateway
-      DB_PASSWORD: gateway
+      DB_PASSWORD: ${DB_PASSWORD:-gateway}
       DB_SSLMODE: disable
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:8090/health"]
@@ -187,7 +187,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # --- Prometheus (optional, start with: docker compose --profile prometheus up) ---
+  # --- Prometheus (optional, start with: docker compose --profile fuseone-gw --profile prometheus up) ---
 
   prometheus:
     image: prom/prometheus:v2.51.0

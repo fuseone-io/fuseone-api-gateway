@@ -23,7 +23,7 @@ make backend  # uses air for hot reload
 make frontend  # pnpm dev
 ```
 
-Environment: copy `.env.example` to `.env` and configure.
+Create and review a local `.env` from `.env.example`. Export its settings in each development terminal as shown in the README.
 
 ## Conventions
 

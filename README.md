@@ -89,7 +89,7 @@ What is missing:
 To run it, start the platform with the `fuseone-gw` profile: the control plane streams the default environment's configuration from Postgres over mTLS, and fuseone-gw serves it on port **9081**. Prepare the certificates once, after the backend has applied its migrations (`make backend`); [`gateway/README.md`](gateway/README.md#control-plane) explains the control plane.
 
 ```bash
-make infra-gw          # scripts/dev-control-plane.sh, then docker compose --profile fuseone-gw up -d
+make infra-gw          # scripts/dev-control-plane.sh, then docker compose --profile fuseone-gw up -d --build
 curl http://localhost:9081/your/route
 ```
 
@@ -99,10 +99,10 @@ The console writes Postgres alone and the control plane streams the changes to t
 
 ## Moving off APISIX
 
-This release has no APISIX engine. Its migrations refuse to run while an environment is still on `apisix`, and they name each one. Move them on the previous release first:
+This release has no APISIX engine. Its migrations refuse to run while an environment is still on `apisix`, and they name each one. Move them first using a build that still supports both engines, such as [8d3f1ac](https://github.com/fuseone-io/fuseone-api-gateway/commit/8d3f1ac). Complete the switch before you upgrade the Helm chart. The database check cannot stop Helm from removing the APISIX and etcd workloads.
 
 1. Pause edits and back up Postgres, etcd and the configuration, including `GATEWAY_CONFIG_KEY`.
-2. For each environment still on `apisix`, check that the console's copy matches the live Admin API. If it does not, run the previous release's `control-plane import --env <slug>` with the same configuration key. The Admin API cannot return private keys, so check certificates separately.
+2. For each environment still on `apisix`, check that the console's copy matches the live Admin API. If it does not, use that dual-engine build to run `control-plane import --env <slug>` with the same configuration key. The Admin API cannot return private keys, so check certificates separately.
 3. Switch the environment to `fuseone-gw` in Settings > Environments, and verify the routes and the revision each data plane serves.
 4. Upgrade. A fresh install starts on `fuseone-gw` with nothing to move.
 
@@ -112,7 +112,7 @@ This release has no APISIX engine. Its migrations refuse to run while an environ
 
 ## Docker Images
 
-All images are published to Docker Hub under `devopsfuseone/`:
+The following images are published to Docker Hub under `devopsfuseone/`:
 
 | Image | Description |
 |---|---|
@@ -127,8 +127,9 @@ All images are published to Docker Hub under `devopsfuseone/`:
 
 ### Prerequisites
 
-- Docker 24+ and Docker Compose v2
-- 4 GB RAM minimum
+- Docker 24+ with Compose v2 and enough RAM for the Rust build
+- Go 1.24.1 or later, Node.js 22, pnpm and OpenSSL
+- Optional Air for Go hot reload
 
 ### 1. Clone and configure
 
@@ -136,30 +137,34 @@ All images are published to Docker Hub under `devopsfuseone/`:
 git clone https://github.com/fuseone-io/fuseone-api-gateway.git
 cd fuseone-api-gateway
 cp .env.example .env
+(cd frontend && pnpm install --frozen-lockfile)
+(cd developer-portal && pnpm install --frozen-lockfile)
 ```
 
-Edit `.env` and set at minimum:
-
-```env
-JWT_SECRET=your-secret-here
-DB_PASSWORD=your-db-password
-```
+Set different random values for `JWT_SECRET` and `GATEWAY_CONFIG_KEY` in your local `.env`. Use `openssl rand -hex 32` for each. Set `DB_PASSWORD` before the first start of PostgreSQL, using a URL-safe value such as another random hex string. For an existing volume, keep the database's current password. Keep the configuration key across restarts.
 
 ### 2. Start the platform
 
+In terminal 1, from the repository root, export the settings from the local file you just created and reviewed. The backend runs on the host and reads the process environment. Only source a file you trust.
+
 ```bash
-# Start PostgreSQL
-make infra
-
-# Start backend (hot reload via air)
-make backend
-
-# Start frontend
-make frontend
-
-# The gateway, once the backend has migrated the database
-make infra-gw
+set -a
+. ./.env
+set +a
+make dev
 ```
+
+Once the backend has migrated the database, open terminal 2 in the repository root and export the same settings before issuing the certificate. The first build can take several minutes.
+
+```bash
+set -a
+. ./.env
+set +a
+make infra-gw
+curl --retry 10 --retry-connrefused -fsS http://localhost:9095/metrics
+```
+
+The gateway serves HTTP on port 9081. To add external Prometheus, run `docker compose --profile fuseone-gw --profile prometheus up -d` after preparing the gateway.
 
 Access the dashboard at **http://localhost:3000** and log in with the default admin user (`admin` / `changeme`). Change this password right after the first login.
 
@@ -175,7 +180,7 @@ Access the dashboard at **http://localhost:3000** and log in with the default ad
 
 ## Local Development
 
-Requirements: Go 1.24+, Node.js 22, pnpm 12 and Docker.
+Follow the [quick start](#quick-start-docker-compose) to prepare your local `.env` and export its settings before starting the backend or control plane.
 
 ```bash
 # Backend only (requires infra running)
@@ -242,15 +247,20 @@ helm install fuseone charts/fuseone \
 | **fuseone-gw** (console, control plane and data planes) | `-f charts/fuseone/values-fuseone-gw.yaml --set controlPlane.pki.existingSecret=<secret> --set gateway.certificate.existingSecret=<secret>` |
 | **Gateway Only** (data planes of a control plane elsewhere) | `-f charts/fuseone/values-gateway-only.yaml --set gateway.certificate.existingSecret=<secret> --set gateway.controlPlane.address=<host:port>` |
 
-The data plane's certificate is issued for an environment that already exists, so install the fuseone-gw mode with `gateway.enabled=false` first; [`values-fuseone-gw.yaml`](charts/fuseone/values-fuseone-gw.yaml) has the steps.
+The data plane needs a certificate for an existing environment. Start with `gateway.enabled=false`, issue the certificate, then upgrade with the gateway enabled. See [values-fuseone-gw.yaml](charts/fuseone/values-fuseone-gw.yaml).
 
 ### Production values
+
+Set `DB_HOST` and `DB_PASS` for the `gateway` user of the `fuseone_gateway` database. The production profile requires TLS for PostgreSQL. Supply an existing TLS-enabled database with the schema privileges required by the application. The bundled PostgreSQL image starts without TLS by default.
 
 ```bash
 helm install fuseone charts/fuseone \
   -f charts/fuseone/values-production.yaml \
+  --set eventGateway.config.dbSSLMode=require \
+  --set postgresql.enabled=false \
+  --set postgresql.external.host="$DB_HOST" \
   --set backend.secrets.jwtSecret=$(openssl rand -hex 32) \
-  --set backend.secrets.dbPassword=<DB_PASS> \
+  --set-string backend.secrets.dbPassword="$DB_PASS" \
   --namespace fuseone --create-namespace
 ```
 
@@ -358,7 +368,7 @@ FuseOne uses OpenTelemetry with a custom per-phase timing overlay. Each trace pr
 
 ### Metrics
 
-fuseone-gw serves Prometheus metrics at `:9091/metrics` (the `--metrics-listen` address); the families follow APISIX's prometheus plugin. The console's analytics read each environment's metrics URLs; an external Prometheus can scrape the same endpoint.
+fuseone-gw serves Prometheus metrics at `:9091/metrics` (the `--metrics-listen` address); the families follow APISIX's prometheus plugin. Set `METRICS_SCRAPE_URL` on the backend to the comma-separated endpoints to scrape. List the same URLs in the corresponding environment's `metrics_url` to attribute the results. Unassigned samples appear in the default environment. External Prometheus can scrape the same endpoints.
 
 ---
 
@@ -380,7 +390,7 @@ GitHub Actions workflows:
 
 | Workflow | Trigger | Action |
 |---|---|---|
-| `build-images.yml` | push to `main`, tags, PRs | Build & push 5 Docker images + Helm lint |
+| `build-images.yml` | push to `main`, tags, PRs | Build & push 4 Docker images + Helm lint |
 | `gateway.yml` | changes under `gateway/` | fuseone-gw: format, clippy, tests and image build (not pushed) |
 | `helm-release.yml` | version tags (`v*`) | Package and upload Helm charts to GitHub Release |
 

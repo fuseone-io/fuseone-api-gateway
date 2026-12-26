@@ -43,6 +43,11 @@ cd ..
 
 # Wait for backend to be ready
 until curl -sf http://localhost:8080/health/live >/dev/null 2>&1; do
+    if ! kill -0 "$BACKEND_PID" 2>/dev/null; then
+        echo "Backend exited before becoming ready. Check its log and exported settings." >&2
+        BACKEND_PID=""
+        exit 1
+    fi
     sleep 1
 done
 echo "    Backend is ready."

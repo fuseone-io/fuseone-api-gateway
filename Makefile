@@ -8,7 +8,7 @@ infra:
 # migrations): certificates once, then the control plane and the gateway
 infra-gw:
 	scripts/dev-control-plane.sh
-	docker compose --profile fuseone-gw up -d
+	docker compose --profile fuseone-gw up -d --build
 
 infra-kafka:
 	docker compose --profile kafka up -d
