@@ -120,9 +120,18 @@ func (r *APISIXClientRegistry) Environment(ctx context.Context, envID uuid.UUID)
 // addresses, key) is followed: the cached client is kept only while it was
 // built from what the environment is now (ClientFor).
 func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (*APISIXClient, error) {
-	if envID = r.Environment(ctx, envID); envID == uuid.Nil {
-		// Fall back to config-based client
-		return r.fallback, nil
+	if envID == uuid.Nil {
+		env, err := r.envRepo.GetDefault(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("loading the default environment: %w", err)
+		}
+		if env == nil {
+			if r.fallback.storeFor != nil {
+				return nil, fmt.Errorf("no default environment")
+			}
+			return r.fallback, nil
+		}
+		return r.ClientFor(ctx, *env)
 	}
 	env, err := r.envRepo.GetByID(ctx, envID)
 	if err != nil {

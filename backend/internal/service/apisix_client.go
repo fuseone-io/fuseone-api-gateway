@@ -91,6 +91,9 @@ func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Read
 		}
 		return admin.RoundTrip(req)
 	}
+	if c.storeFor != nil {
+		return nil, fmt.Errorf("default gateway environment unavailable")
+	}
 	url := c.baseURL + "/apisix/admin" + path
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
@@ -192,10 +195,7 @@ func (c *APISIXClient) Create(ctx context.Context, resource string, data json.Ra
 		return nil, err
 	}
 
-	body, err := c.readResponse(resp)
-	if err == nil {
-	}
-	return body, err
+	return c.readResponse(resp)
 }
 
 func (c *APISIXClient) CreateWithID(ctx context.Context, resource, id string, data json.RawMessage) (json.RawMessage, error) {
@@ -204,10 +204,7 @@ func (c *APISIXClient) CreateWithID(ctx context.Context, resource, id string, da
 		return nil, err
 	}
 
-	body, err := c.readResponse(resp)
-	if err == nil {
-	}
-	return body, err
+	return c.readResponse(resp)
 }
 
 func (c *APISIXClient) Update(ctx context.Context, resource, id string, data json.RawMessage) (json.RawMessage, error) {
@@ -216,10 +213,7 @@ func (c *APISIXClient) Update(ctx context.Context, resource, id string, data jso
 		return nil, err
 	}
 
-	body, err := c.readResponse(resp)
-	if err == nil {
-	}
-	return body, err
+	return c.readResponse(resp)
 }
 
 func (c *APISIXClient) Patch(ctx context.Context, resource, id string, data json.RawMessage) (json.RawMessage, error) {
@@ -228,10 +222,7 @@ func (c *APISIXClient) Patch(ctx context.Context, resource, id string, data json
 		return nil, err
 	}
 
-	body, err := c.readResponse(resp)
-	if err == nil {
-	}
-	return body, err
+	return c.readResponse(resp)
 }
 
 func (c *APISIXClient) Delete(ctx context.Context, resource, id string) error {
@@ -301,6 +292,9 @@ func (c *APISIXClient) ReloadPlugins(ctx context.Context) error {
 func (c *APISIXClient) GetUpstreamHealth(ctx context.Context) (json.RawMessage, error) {
 	if a := c.admin(ctx); a != nil {
 		return a.upstreamHealth(ctx)
+	}
+	if c.storeFor != nil {
+		return nil, fmt.Errorf("default gateway environment unavailable")
 	}
 	url := c.controlURL + "/v1/healthcheck"
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)

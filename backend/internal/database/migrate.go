@@ -30,8 +30,8 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger) 
 // migrate applies the pending migrations sorted before `before` (all,
 // when empty). On a new database (no history and no tables of the
 // application) it first leaves a mark, schema_fresh_install, with the time
-// the install began: a later migration can tell the rows the install
-// itself seeded (000053 consumes it).
+// the install began. Only the transaction introducing the engine column
+// can consume this mark to set the seed's initial engine.
 func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before string) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
@@ -52,6 +52,13 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before
 		)
 	`); err != nil {
 		return fmt.Errorf("creating schema_migrations table: %w", err)
+	}
+	// Check before committing any pending migrations. In particular 52
+	// changes the conflict targets used by the metrics writer at 51.
+	if before == "" {
+		if err := checkRetiredEngine(ctx, conn.Conn()); err != nil {
+			return err
+		}
 	}
 	if err := markFreshInstall(ctx, conn.Conn()); err != nil {
 		return err
@@ -100,6 +107,16 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before
 			return fmt.Errorf("executing migration %s: %w", fileName, err)
 		}
 
+		// Only a fresh install introducing the column itself can select
+		// the initial engine. If an earlier binary applied 45, it may
+		// already have served APISIX without touching the seed row.
+		if fileName == "000045_environment_engine.up.sql" {
+			if _, err := tx.Exec(ctx, initializeSeedEngine); err != nil {
+				tx.Rollback(ctx)
+				return fmt.Errorf("initializing the gateway engine: %w", err)
+			}
+		}
+
 		if _, err := tx.Exec(ctx, "INSERT INTO schema_migrations (version) VALUES ($1)", fileName); err != nil {
 			tx.Rollback(ctx)
 			return fmt.Errorf("recording migration %s: %w", fileName, err)
@@ -114,6 +131,44 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before
 
 	return nil
 }
+
+// The engine is present on releases from 45 onwards. Never infer that
+// an existing APISIX environment is unused from its timestamps.
+func checkRetiredEngine(ctx context.Context, conn *pgx.Conn) error {
+	var hasEngine bool
+	if err := conn.QueryRow(ctx, `SELECT EXISTS (
+		SELECT FROM pg_attribute WHERE attrelid = to_regclass('environments')
+			AND attname = 'engine' AND NOT attisdropped)`).Scan(&hasEngine); err != nil {
+		return fmt.Errorf("checking for the environment engine: %w", err)
+	}
+	if !hasEngine {
+		return nil
+	}
+	var slugs string
+	if err := conn.QueryRow(ctx, `SELECT COALESCE(string_agg(quote_literal(slug), ', ' ORDER BY slug), '')
+		FROM environments WHERE engine = 'apisix'`).Scan(&slugs); err != nil {
+		return fmt.Errorf("checking APISIX environments: %w", err)
+	}
+	if slugs != "" {
+		return fmt.Errorf("environments still on the apisix engine: %s. Move them to fuseone-gw on the previous release (see Moving off APISIX in the README)", slugs)
+	}
+	return nil
+}
+
+// Executed in 45's transaction, before its version is recorded. The
+// originally published migration stays unchanged.
+const initializeSeedEngine = `
+DO $$
+BEGIN
+	IF to_regclass('schema_fresh_install') IS NOT NULL THEN
+		UPDATE environments SET engine = 'fuseone-gw', updated_at = now()
+		WHERE engine = 'apisix' AND slug = 'default' AND is_default
+			AND created_at >= (SELECT started_at FROM schema_fresh_install)
+			AND updated_at = created_at;
+		DROP TABLE schema_fresh_install;
+	END IF;
+END
+$$;`
 
 // markFreshInstall leaves the fresh-install mark on a new database: no
 // migration recorded and no table but the runner's own. A database with
