@@ -22,9 +22,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Badge } from "@/components/ui/badge"
 import { Separator } from "@/components/ui/separator"
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
-import { canSaveEnvironment, engineOf, ENGINES, usesAdminApi } from "@/lib/environments"
-import type { EnvironmentEngine } from "@/types/environment"
+import { canSaveEnvironment } from "@/lib/environments"
 import {
   Sheet,
   SheetContent,
@@ -85,11 +83,7 @@ export default function EnvironmentsContent() {
   const [slugTouched, setSlugTouched] = useState(false)
   const [description, setDescription] = useState("")
   const [color, setColor] = useState(ENV_COLORS[0])
-  const [adminUrl, setAdminUrl] = useState("")
-  const [apiKey, setApiKey] = useState("")
-  const [controlUrl, setControlUrl] = useState("")
   const [metricsUrl, setMetricsUrl] = useState("")
-  const [engine, setEngine] = useState<EnvironmentEngine>("fuseone-gw")
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -111,11 +105,7 @@ export default function EnvironmentsContent() {
     setSlugTouched(false)
     setDescription("")
     setColor(ENV_COLORS[Math.floor(Math.random() * ENV_COLORS.length)])
-    setAdminUrl("")
-    setApiKey("")
-    setControlUrl("")
     setMetricsUrl("")
-    setEngine("fuseone-gw")
     setDialogOpen(true)
   }
 
@@ -126,11 +116,7 @@ export default function EnvironmentsContent() {
     setSlugTouched(true)
     setDescription(env.description)
     setColor(env.color)
-    setAdminUrl(env.admin_url)
-    setApiKey("")
-    setControlUrl(env.control_url)
     setMetricsUrl(env.metrics_url)
-    setEngine(engineOf(env))
     setDialogOpen(true)
   }
 
@@ -143,12 +129,8 @@ export default function EnvironmentsContent() {
           slug,
           description,
           color,
-          admin_url: adminUrl,
-          control_url: controlUrl,
           metrics_url: metricsUrl,
-          engine,
         }
-        if (apiKey) data.api_key = apiKey
         await api.updateEnvironment(editing.id, data)
       } else {
         const data: CreateEnvironmentRequest = {
@@ -156,11 +138,7 @@ export default function EnvironmentsContent() {
           slug: slug || slugify(name),
           description,
           color,
-          admin_url: adminUrl,
-          api_key: apiKey,
-          control_url: controlUrl,
           metrics_url: metricsUrl,
-          engine,
         }
         await api.createEnvironment(data)
       }
@@ -252,7 +230,7 @@ export default function EnvironmentsContent() {
                   )}
                 </div>
                 <p className="text-xs text-muted-foreground truncate mt-0.5">
-                  {usesAdminApi(engineOf(env)) ? env.admin_url : t("engineFuseone")}
+                  {env.description}
                 </p>
               </div>
 
@@ -396,58 +374,6 @@ export default function EnvironmentsContent() {
             </div>
             <Separator />
             <div className="grid gap-2">
-              <Label htmlFor="env-engine">{t("engine")}</Label>
-              <Select value={engine} onValueChange={(v) => setEngine(v as EnvironmentEngine)}>
-                <SelectTrigger id="env-engine">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {ENGINES.map((e) => (
-                    <SelectItem key={e.value} value={e.value}>
-                      {t(e.label)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <p className="text-xs text-muted-foreground">
-                {t(ENGINES.find((e) => e.value === engine)?.hint ?? "engineFuseoneHint")}
-              </p>
-            </div>
-            {usesAdminApi(engine) && (
-            <>
-            <div className="grid gap-2">
-              <Label htmlFor="env-admin-url">{t("adminUrl")}</Label>
-              <Input
-                id="env-admin-url"
-                placeholder="http://gateway:9180"
-                value={adminUrl}
-                onChange={(e) => setAdminUrl(e.target.value)}
-              />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="env-api-key">
-                {t("apiKey")} {editing && <span className="text-muted-foreground">({t("leaveEmptyToKeep")})</span>}
-              </Label>
-              <Input
-                id="env-api-key"
-                type="password"
-                placeholder={editing ? "••••••••" : "edd1c9f034335f136f87ad84b625c8f1"}
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-              />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="env-control-url">{t("controlUrl")}</Label>
-              <Input
-                id="env-control-url"
-                placeholder="http://gateway:9090"
-                value={controlUrl}
-                onChange={(e) => setControlUrl(e.target.value)}
-              />
-            </div>
-            </>
-            )}
-            <div className="grid gap-2">
               <Label htmlFor="env-metrics-url">{t("metricsUrl")}</Label>
               <Input
                 id="env-metrics-url"
@@ -461,7 +387,7 @@ export default function EnvironmentsContent() {
             <Button variant="outline" onClick={() => setDialogOpen(false)}>
               {tc("cancel")}
             </Button>
-            <Button onClick={handleSave} disabled={saving || !canSaveEnvironment({ name, engine, adminUrl })}>
+            <Button onClick={handleSave} disabled={saving || !canSaveEnvironment({ name })}>
               {saving && <Loader2 className="h-4 w-4 mr-1 animate-spin" />}
               {editing ? tc("saveChanges") : t("createEnvironment")}
             </Button>
