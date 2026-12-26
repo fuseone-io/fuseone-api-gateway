@@ -22,6 +22,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/gatewaymetrics"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -46,10 +47,9 @@ type RouteNameResolver struct {
 	apisix *APISIXClient
 	logger *zap.Logger
 	// envs and clients, when set: the routes of every environment, each
-	// listed through its own client (byEnv keeps each one's last map)
+	// listed through its own client
 	envs    SystemPolicyEnvironments
 	clients SystemPolicyClients
-	byEnv   map[uuid.UUID]map[string]string
 
 	mu    sync.RWMutex
 	idMap map[string]string // route ID → route name (IDs with one name)
@@ -63,7 +63,7 @@ type RouteNameResolver struct {
 // before the first Refresh.
 func (r *RouteNameResolver) SetEnvironments(envs SystemPolicyEnvironments, clients SystemPolicyClients) {
 	r.envs, r.clients = envs, clients
-	r.byEnv = make(map[uuid.UUID]map[string]string)
+	r.envIDs = make(map[uuid.UUID]map[string]string)
 }
 
 func NewRouteNameResolver(apisix *APISIXClient, logger *zap.Logger) *RouteNameResolver {
@@ -118,16 +118,13 @@ func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
 		return
 	}
 	r.mu.RLock()
-	previous := r.byEnv
+	previous := r.envIDs
 	r.mu.RUnlock()
 	byEnv := make(map[uuid.UUID]map[string]string, len(envs))
 	sources := make(map[string]uuid.UUID)
 	for _, env := range envs {
-		for _, u := range strings.Split(env.MetricsURL, ",") {
-			u = strings.TrimSpace(u)
-			if u == "" {
-				continue
-			}
+		for _, raw := range gatewaymetrics.Sources(env.MetricsURL) {
+			u := gatewaymetrics.URL(raw)
 			if owner, exists := sources[u]; exists && owner != env.ID {
 				// Once ambiguous, further entries cannot restore an owner.
 				sources[u] = uuid.Nil
@@ -157,28 +154,23 @@ func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
 	// Names per environment, and across them for a source no environment
 	// owns: there an ID must have a single unambiguous name.
 	ids := make(map[string]string)
-	reverse := make(map[uuid.UUID]map[string]string, len(byEnv))
-	for env, names := range byEnv {
-		local := make(map[string]string, len(names))
-		for name, id := range names {
+	for _, names := range byEnv {
+		for id, name := range names {
 			if old, seen := ids[id]; seen && old != name {
 				ids[id] = ""
 			} else {
 				ids[id] = name
 			}
-			local[id] = name
 		}
-		reverse[env] = local
 	}
 	r.mu.Lock()
 	r.idMap = ids
-	r.envIDs, r.sources = reverse, sources
-	r.byEnv = byEnv
+	r.envIDs, r.sources = byEnv, sources
 	r.mu.Unlock()
 	r.logger.Debug("route name map refreshed", zap.Int("routes", len(ids)), zap.Int("environments", len(envs)))
 }
 
-// routeNames lists client's routes: name → id.
+// Keep each ID, including when several routes share a display name.
 func routeNames(ctx context.Context, client *APISIXClient) (map[string]string, error) {
 	list, err := client.List(ctx, "routes")
 	if err != nil {
@@ -193,19 +185,15 @@ func routeNames(ctx context.Context, client *APISIXClient) (map[string]string, e
 		if err := json.Unmarshal(node.Value, &val); err != nil {
 			continue
 		}
-		if val.Name != "" && val.ID != "" {
-			names[val.Name] = val.ID
+		if val.ID != "" {
+			names[val.ID] = val.Name
 		}
 	}
 	return names, nil
 }
 
-// setRoutes publishes the routes given as name → ID.
-func (r *RouteNameResolver) setRoutes(nameToID map[string]string) {
-	ids := make(map[string]string, len(nameToID))
-	for name, id := range nameToID {
-		ids[id] = name
-	}
+// setRoutes publishes an ID to name map, immutable after publication.
+func (r *RouteNameResolver) setRoutes(ids map[string]string) {
 	r.mu.Lock()
 	r.idMap = ids
 	r.mu.Unlock()
@@ -219,7 +207,7 @@ func (r *RouteNameResolver) SourceEnvironment(url string) uuid.UUID {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.sources[url]
+	return r.sources[gatewaymetrics.URL(url)]
 }
 
 // ReverseLookup returns a name only if the ID is unambiguous.
@@ -290,7 +278,7 @@ func (s *MetricsScraper) Start(ctx context.Context) {
 	defer scrapeTicker.Stop()
 	defer flushTicker.Stop()
 
-	// Initial route name→ID map refresh
+	// Initial route ID→name map refresh
 	s.routeResolver.Refresh(ctx)
 
 	s.logger.Info("metrics scraper started",
@@ -309,7 +297,7 @@ func (s *MetricsScraper) Start(ctx context.Context) {
 				s.logger.Warn("metrics scrape failed", zap.Error(err))
 			}
 		case <-flushTicker.C:
-			// Refresh route name→ID mapping before flushing so new routes are resolved
+			// Refresh route ID→name mapping before flushing so new routes are resolved
 			s.routeResolver.Refresh(ctx)
 			s.flush(ctx)
 		}
@@ -332,6 +320,9 @@ func scrapeOne(ctx context.Context, client *http.Client, url string) (map[string
 	families, err := parseFamilies(resp.Body)
 	if err != nil {
 		return nil, fmt.Errorf("parse metrics: %w", err)
+	}
+	if err := gatewaymetrics.Validate(families); err != nil {
+		return nil, err
 	}
 	return families, nil
 }

@@ -6,6 +6,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -71,7 +72,7 @@ func TestGatewayHealth_ReadsFuseoneGw(t *testing.T) {
 func TestGatewayHealth_OlderGatewayIsNotRead(t *testing.T) {
 	ax := metricsServer(t, "/apisix/prometheus/metrics", apisixMetrics)
 	h := gatewayHealth(context.Background(), http.DefaultClient, ax.URL+"/apisix/prometheus/metrics")
-	if h.Available || h.Engine != "" || h.TotalRequests != 0 || !strings.Contains(h.Message, olderGatewayMetrics) {
+	if h.Available || h.Engine != "" || h.TotalRequests != 0 || !strings.Contains(h.Message, "older gateway") || !strings.Contains(h.Message, "/metrics") {
 		t.Fatalf("older gateway: %+v", h)
 	}
 	raw, _ := json.Marshal(h)
@@ -150,7 +151,11 @@ func TestGatewayHealth_BoundedParallelism(t *testing.T) {
 		_, _ = w.Write([]byte(gwMetrics))
 	}))
 	defer s.Close()
-	urls := strings.TrimSuffix(strings.Repeat(s.URL+"/metrics,", 12), ",")
+	var sources []string
+	for i := 0; i < 12; i++ {
+		sources = append(sources, fmt.Sprintf("%s/metrics?dp=%d", s.URL, i))
+	}
+	urls := strings.Join(sources, ",")
 	h := gatewayHealth(context.Background(), http.DefaultClient, urls)
 	if len(h.Sources) != 12 || !h.Available {
 		t.Fatalf("health: %+v", h)
@@ -217,7 +222,7 @@ func TestGatewayHealth_OneDeadlineForAll(t *testing.T) {
 	defer close(release)
 	urls := []string{gw.URL + "/metrics"}
 	for i := 0; i < 8; i++ {
-		urls = append(urls, slow.URL+"/metrics")
+		urls = append(urls, fmt.Sprintf("%s/metrics?dp=%d", slow.URL, i))
 	}
 	start := time.Now()
 	h := gatewayHealth(context.Background(), &http.Client{Timeout: 5 * time.Second}, strings.Join(urls, ","))

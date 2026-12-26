@@ -468,7 +468,7 @@ fuseone_gw_http_status_total{code="200",route="api",service="",consumer="",node=
 // fuseone-gw exports its own families, labelled by route ID and in seconds.
 func TestProcessMetrics_FuseoneGw(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.setRoutes(map[string]string{"Orders API - List orders": "00000000000000000020"})
+	resolver.setRoutes(map[string]string{"00000000000000000020": "Orders API - List orders"})
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
 		routeResolver: resolver,
@@ -522,7 +522,7 @@ fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
 // a data plane exposes them, its older families are not counted again.
 func TestProcessMetrics_FuseoneGwHTTPFamilies(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.setRoutes(map[string]string{"Orders": "r1"})
+	resolver.setRoutes(map[string]string{"r1": "Orders"})
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
 		routeResolver: resolver,
@@ -657,7 +657,7 @@ func TestScraper_ForgetsSeriesThatAreGone(t *testing.T) {
 // Names are found by ID through an index, not by scanning the routes.
 func TestRouteNameResolver_ReverseLookup(t *testing.T) {
 	r := NewRouteNameResolver(nil, zap.NewNop())
-	r.setRoutes(map[string]string{"Orders": "1", "Payments": "2"})
+	r.setRoutes(map[string]string{"1": "Orders", "2": "Payments"})
 	if got := r.ReverseLookup("2"); got != "Payments" {
 		t.Errorf("2: got %q", got)
 	}

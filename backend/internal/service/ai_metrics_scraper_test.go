@@ -15,7 +15,7 @@ import (
 // and model; deltas between scrapes, per model.
 func TestProcessAIMetrics_FuseoneGw(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.setRoutes(map[string]string{"Chat": "00000000000000000030"})
+	resolver.setRoutes(map[string]string{"00000000000000000030": "Chat"})
 	s := NewAIMetricsScraper(nil, nil, nil, resolver, zap.NewNop())
 	scrape := func(prompt, completion, other int) {
 		families, err := parseFamilies(strings.NewReader(fmt.Sprintf(`# TYPE fuseone_gw_llm_prompt_tokens_total counter

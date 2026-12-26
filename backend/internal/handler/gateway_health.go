@@ -9,24 +9,20 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+
+	"github.com/fuseone/api-gateway/internal/gatewaymetrics"
 )
 
 const (
 	engineGw = "fuseone-gw"
 	// maxHealthScrapes is how many metrics endpoints are read at once.
 	maxHealthScrapes = 4
-	// noGatewayMetrics is said of an endpoint that answers without them.
-	noGatewayMetrics = "no gateway metrics at this URL"
-	// olderGatewayMetrics is said of an endpoint serving only the older
-	// gateway's metrics, which are no longer read.
-	olderGatewayMetrics = "this URL serves the older gateway's metrics, which are no longer read: point it at a data plane's /metrics"
 )
 
 // healthDeadline bounds a whole health read, whatever the number of
@@ -72,16 +68,6 @@ type GwHealth struct {
 	LogStorePending      int64  `json:"logstore_pending"`
 }
 
-// metricsURL adds the data plane's default path before any query string.
-func metricsURL(u string) string {
-	parsed, err := url.Parse(u)
-	if err != nil || (parsed.Path != "" && parsed.Path != "/") {
-		return u
-	}
-	parsed.Path = "/metrics"
-	return parsed.String()
-}
-
 type scrapedHealth struct {
 	source   HealthSource
 	families map[string]*dto.MetricFamily
@@ -92,12 +78,7 @@ type scrapedHealth struct {
 func gatewayHealth(ctx context.Context, client *http.Client, urls string) GatewayHealthReport {
 	ctx, cancel := context.WithTimeout(ctx, healthDeadline)
 	defer cancel()
-	var list []string
-	for _, u := range strings.Split(urls, ",") {
-		if u = strings.TrimSpace(u); u != "" {
-			list = append(list, u)
-		}
-	}
+	list := gatewaymetrics.Sources(urls)
 	got := make([]scrapedHealth, len(list))
 	// A few workers take the sources in the list's order.
 	next := make(chan int, len(list))
@@ -153,7 +134,7 @@ func scrapeHealth(ctx context.Context, client *http.Client, u string) scrapedHea
 		s.source.Message = fmt.Sprintf(format, args...)
 		return s
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metricsURL(u), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gatewaymetrics.URL(u), nil)
 	if err != nil {
 		return fail("Invalid metrics URL: %s", err)
 	}
@@ -173,21 +154,10 @@ func scrapeHealth(ctx context.Context, client *http.Client, u string) scrapedHea
 	if err != nil {
 		return fail("Failed to parse metrics: %s", err)
 	}
-	older := false
-	for name := range families {
-		if strings.HasPrefix(name, "fuseone_gw_") {
-			s.source.Engine = engineGw
-			break
-		}
-		older = older || strings.HasPrefix(name, "apisix_")
+	if err := gatewaymetrics.Validate(families); err != nil {
+		return fail("%s", err)
 	}
-	switch {
-	case s.source.Engine != "":
-	case older:
-		return fail(olderGatewayMetrics)
-	default:
-		return fail(noGatewayMetrics)
-	}
+	s.source.Engine = engineGw
 	s.families = families
 	s.source.Available = true
 	return s

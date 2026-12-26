@@ -108,7 +108,7 @@ func TestRouteResolverUsesTheEnvironmentAsListed(t *testing.T) {
 // analytics backend), not one of its own on the fallback client.
 func TestMetricsScraperUsesTheSharedResolver(t *testing.T) {
 	r := NewRouteNameResolver(nil, zap.NewNop())
-	r.setRoutes(map[string]string{"orders": "r-orders"})
+	r.setRoutes(map[string]string{"r-orders": "orders"})
 	s := NewMetricsScraper(&config.MetricsConfig{}, nil, nil, zap.NewNop())
 	s.UseResolver(r)
 	if got := s.routeResolver.ReverseLookup("r-orders"); got != "orders" {

@@ -11,6 +11,8 @@ import (
 	"strings"
 
 	dto "github.com/prometheus/client_model/go"
+
+	"github.com/fuseone/api-gateway/internal/gatewaymetrics"
 )
 
 // scraped is what one metrics endpoint showed, or why it could not be read.
@@ -26,12 +28,8 @@ type scraped struct {
 // a gateway and the one it mirrors traffic to: each would count them.
 func scrapeSources(ctx context.Context, client *http.Client, urls string) []scraped {
 	var out []scraped
-	for _, u := range strings.Split(urls, ",") {
-		u = strings.TrimSpace(u)
-		if u == "" {
-			continue
-		}
-		families, err := scrapeOne(ctx, client, u)
+	for _, u := range gatewaymetrics.Sources(urls) {
+		families, err := scrapeOne(ctx, client, gatewaymetrics.URL(u))
 		out = append(out, scraped{url: u, families: families, err: err})
 	}
 	return out

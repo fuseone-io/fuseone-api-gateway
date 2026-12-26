@@ -7,6 +7,8 @@ import (
 	"context"
 	"net/http"
 	"testing"
+
+	"github.com/fuseone/api-gateway/internal/gatewaymetrics"
 )
 
 func TestReviewGatewayMetricsPath(t *testing.T) {
@@ -22,7 +24,7 @@ func TestReviewGatewayMetricsPath(t *testing.T) {
 		"http://test:9091/?x=1":      "http://test:9091/metrics?x=1",
 		"http://test:9091/other?x=1": "http://test:9091/other?x=1",
 	} {
-		if got := metricsURL(from); got != want {
+		if got := gatewaymetrics.URL(from); got != want {
 			t.Errorf("metricsURL(%q)=%q, want %q", from, got, want)
 		}
 	}
