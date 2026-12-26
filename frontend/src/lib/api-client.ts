@@ -112,6 +112,15 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 }
 
 // Auth
+// subscriptionTransition posts a subscription's transition: the
+// subscription, and in how many environments its plan could not be synced.
+function subscriptionTransition(path: string, body?: string): Promise<import("@/types/subscription").SubscriptionTransition> {
+  return request<{ data: import("@/types/subscription").Subscription; plan_sync_failed?: number }>(path, {
+    method: "POST",
+    ...(body !== undefined ? { body } : {}),
+  }).then((r) => ({ subscription: r.data, planSyncFailed: r.plan_sync_failed ?? 0 }))
+}
+
 export const api = {
   login: (username: string, password: string, totp_code?: string) =>
     request<{ data: import("@/types/auth").TokenResponse }>("/api/auth/login", {
@@ -844,26 +853,14 @@ export const api = {
     }).then((r) => r.data),
 
   reviewSubscription: (id: string, data: import("@/types/subscription").ReviewSubscriptionRequest) =>
-    request<{ data: import("@/types/subscription").Subscription }>(`/api/subscriptions/${id}/review`, {
-      method: "POST",
-      body: JSON.stringify(data),
-    }).then((r) => r.data),
+    subscriptionTransition(`/api/subscriptions/${id}/review`, JSON.stringify(data)),
 
-  suspendSubscription: (id: string) =>
-    request<{ data: import("@/types/subscription").Subscription }>(`/api/subscriptions/${id}/suspend`, {
-      method: "POST",
-    }).then((r) => r.data),
+  suspendSubscription: (id: string) => subscriptionTransition(`/api/subscriptions/${id}/suspend`),
 
-  reactivateSubscription: (id: string) =>
-    request<{ data: import("@/types/subscription").Subscription }>(`/api/subscriptions/${id}/reactivate`, {
-      method: "POST",
-    }).then((r) => r.data),
+  reactivateSubscription: (id: string) => subscriptionTransition(`/api/subscriptions/${id}/reactivate`),
 
   revokeSubscription: (id: string, notes?: string) =>
-    request<{ data: import("@/types/subscription").Subscription }>(`/api/subscriptions/${id}/revoke`, {
-      method: "POST",
-      body: JSON.stringify({ notes: notes || "" }),
-    }).then((r) => r.data),
+    subscriptionTransition(`/api/subscriptions/${id}/revoke`, JSON.stringify({ notes: notes || "" })),
 
   // OAuth Providers (admin)
   listOAuthProviders: () =>

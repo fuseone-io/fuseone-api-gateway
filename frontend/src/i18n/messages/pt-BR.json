@@ -477,6 +477,7 @@
           "failedReject": "Falha ao rejeitar",
           "failedSuspend": "Falha ao suspender",
           "failedReactivate": "Falha ao reativar",
+          "planSyncFailed": "Não foi possível atualizar o plano em {count} ambiente(s); remoções são tentadas de novo",
           "failedRevoke": "Falha ao revogar",
           "failedLoadConsumers": "Falha ao carregar aplicações ou planos"
         }

@@ -4,20 +4,29 @@
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { api } from "@/lib/api-client"
 
-describe("subscription reactivation", () => {
+function answer(body: unknown) {
+  vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} })
+  const fetch = vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 200 }))
+  vi.stubGlobal("fetch", fetch)
+  return fetch
+}
+
+describe("subscription transitions", () => {
   afterEach(() => vi.unstubAllGlobals())
 
   it("reactivates a suspended subscription, not approves it", async () => {
-    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} })
-    const fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ data: { id: "s1", status: "active" } }), { status: 200 }),
-    )
-    vi.stubGlobal("fetch", fetch)
-    const sub = await api.reactivateSubscription("s1")
+    const fetch = answer({ data: { id: "s1", status: "active" } })
+    const result = await api.reactivateSubscription("s1")
     expect(fetch).toHaveBeenCalledWith(
       expect.stringContaining("/api/subscriptions/s1/reactivate"),
       expect.objectContaining({ method: "POST" }),
     )
-    expect(sub).toMatchObject({ id: "s1", status: "active" })
+    expect(result).toEqual({ subscription: { id: "s1", status: "active" }, planSyncFailed: 0 })
+  })
+
+  it("tells in how many environments the plan could not be synced", async () => {
+    answer({ data: { id: "s1", status: "revoked" }, plan_sync_failed: 2 })
+    const result = await api.revokeSubscription("s1")
+    expect(result).toEqual({ subscription: { id: "s1", status: "revoked" }, planSyncFailed: 2 })
   })
 })

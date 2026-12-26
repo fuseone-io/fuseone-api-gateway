@@ -477,6 +477,7 @@
           "failedReject": "Failed to reject",
           "failedSuspend": "Failed to suspend",
           "failedReactivate": "Failed to reactivate",
+          "planSyncFailed": "The plan could not be updated in {count} environment(s); removals are retried",
           "failedRevoke": "Failed to revoke",
           "failedLoadConsumers": "Failed to load consumers or plans"
         }

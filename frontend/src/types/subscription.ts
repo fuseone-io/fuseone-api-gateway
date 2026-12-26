@@ -28,3 +28,10 @@ export interface ReviewSubscriptionRequest {
   action: "approve" | "reject"
   notes?: string
 }
+
+// SubscriptionTransition is a transition's answer: the subscription, and in
+// how many environments its plan could not be given or taken away.
+export interface SubscriptionTransition {
+  subscription: Subscription
+  planSyncFailed: number
+}

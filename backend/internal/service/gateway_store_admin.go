@@ -582,3 +582,48 @@ func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, bo
 	}
 	return status, map[string]any{"key": "/apisix/global_rules/" + id, "value": sent}, nil
 }
+
+// errNoConsumer and errGroupUnchanged end setConsumerGroup's write
+// without writing.
+var (
+	errNoConsumer     = errors.New("no such consumer")
+	errGroupUnchanged = errors.New("group left as it is")
+)
+
+// setConsumerGroup sets the consumer's group_id to what change returns for
+// the one stored, when it says to: read, decided and written under the
+// revision lock, so an edit or a deletion made meanwhile is not undone.
+// errNoConsumer when the consumer is not there, errGroupUnchanged when
+// change kept the group.
+func (a *storeAdmin) setConsumerGroup(ctx context.Context, username string, change func(current string) (string, bool)) error {
+	prepare := func(r repository.Reader) (json.RawMessage, error) {
+		stored, found, err := r.Get("consumers", username)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errNoConsumer
+		}
+		var consumer map[string]any
+		if err := json.Unmarshal(stored, &consumer); err != nil {
+			return nil, err
+		}
+		current, _ := consumer["group_id"].(string)
+		group, ok := change(current)
+		if !ok {
+			return nil, errGroupUnchanged
+		}
+		if group != "" {
+			consumer["group_id"] = group
+		} else {
+			delete(consumer, "group_id")
+		}
+		consumer["update_time"] = a.now().Unix()
+		if err := references("consumers", consumer, r); err != nil {
+			return nil, err
+		}
+		return json.Marshal(consumer)
+	}
+	_, err := a.store.Write(ctx, a.env, repository.Write{Kind: "consumers", ID: username, Prepare: prepare})
+	return err
+}

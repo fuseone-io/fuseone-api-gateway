@@ -791,6 +791,8 @@ func main() {
 	bgCtx, bgCancel = context.WithCancel(context.Background())
 
 	go routeResolver.Run(bgCtx, time.Minute)
+	// plans of subscriptions no longer active whose release failed
+	subscriptionService.StartReleaseRetries(bgCtx, time.Minute)
 
 	if cfg.Metrics.Enabled {
 

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -76,8 +77,37 @@ func (s *SubscriptionService) Create(ctx context.Context, req *model.CreateSubsc
 	return sub, nil
 }
 
-// Approve activates a subscription and syncs the consumer's group_id in APISIX.
-func (s *SubscriptionService) Approve(ctx context.Context, id uuid.UUID, approvedBy uuid.UUID) (*model.Subscription, error) {
+// PlanSyncError: the subscription's status changed, but its plan could not
+// be given or taken away in Failed environments. A release left to make is
+// retried (RetryReleases, or the same transition again); a plan not given
+// is given again by a reactivation.
+type PlanSyncError struct {
+	Releasing bool
+	Failed    []uuid.UUID
+}
+
+func (e *PlanSyncError) Error() string {
+	what := "given"
+	if e.Releasing {
+		what = "taken away"
+	}
+	return fmt.Sprintf("the plan could not be %s in %d environment(s)", what, len(e.Failed))
+}
+
+// syncResult is the subscription after a transition, with the sync's error.
+func (s *SubscriptionService) syncResult(ctx context.Context, id uuid.UUID, failed []uuid.UUID, releasing bool) (*model.Subscription, error) {
+	sub, err := s.subRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(failed) > 0 {
+		return sub, &PlanSyncError{Releasing: releasing, Failed: failed}
+	}
+	return sub, nil
+}
+
+// load is the subscription id names.
+func (s *SubscriptionService) load(ctx context.Context, id uuid.UUID) (*model.Subscription, error) {
 	sub, err := s.subRepo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -85,83 +115,140 @@ func (s *SubscriptionService) Approve(ctx context.Context, id uuid.UUID, approve
 	if sub == nil {
 		return nil, fmt.Errorf("subscription not found")
 	}
+	return sub, nil
+}
+
+// transitionError tells a transition another one won.
+func transitionError(err error, want string) error {
+	if errors.Is(err, repository.ErrSubscriptionState) {
+		return fmt.Errorf("subscription is no longer %s: its status changed meanwhile", want)
+	}
+	return err
+}
+
+// Approve activates a pending subscription, giving its plan where the API
+// is deployed.
+func (s *SubscriptionService) Approve(ctx context.Context, id uuid.UUID, approvedBy uuid.UUID) (*model.Subscription, error) {
+	sub, err := s.load(ctx, id)
+	if err != nil {
+		return nil, err
+	}
 	if sub.Status != model.SubscriptionPending {
 		return nil, fmt.Errorf("subscription is not pending (current: %s)", sub.Status)
 	}
-
 	if err := s.subRepo.SetApproved(ctx, id, approvedBy); err != nil {
-		return nil, fmt.Errorf("approving subscription: %w", err)
+		return nil, transitionError(err, "pending")
 	}
-
-	// Give the consumer its plan where the API is deployed
-	s.applyPlan(ctx, sub)
-
-	return s.subRepo.GetByID(ctx, id)
+	return s.syncResult(ctx, id, s.applyPlan(ctx, sub), false)
 }
 
 // Reject revokes a pending subscription.
 func (s *SubscriptionService) Reject(ctx context.Context, id uuid.UUID, notes string) (*model.Subscription, error) {
-	sub, err := s.subRepo.GetByID(ctx, id)
+	sub, err := s.load(ctx, id)
 	if err != nil {
 		return nil, err
-	}
-	if sub == nil {
-		return nil, fmt.Errorf("subscription not found")
 	}
 	if sub.Status != model.SubscriptionPending {
 		return nil, fmt.Errorf("subscription is not pending (current: %s)", sub.Status)
 	}
-
-	if err := s.subRepo.SetRevoked(ctx, id, notes); err != nil {
-		return nil, fmt.Errorf("rejecting subscription: %w", err)
+	if err := s.subRepo.SetRevoked(ctx, id, notes, model.SubscriptionPending); err != nil {
+		return nil, transitionError(err, "pending")
 	}
 	return s.subRepo.GetByID(ctx, id)
 }
 
-// Suspend suspends an active subscription.
+// Suspend suspends an active subscription, taking its plan away where no
+// other active subscription gives it. On a suspended one it retries the
+// releases left to make.
 func (s *SubscriptionService) Suspend(ctx context.Context, id uuid.UUID) (*model.Subscription, error) {
-	sub, err := s.subRepo.GetByID(ctx, id)
+	sub, err := s.load(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if sub == nil {
-		return nil, fmt.Errorf("subscription not found")
-	}
-	if sub.Status != model.SubscriptionActive {
+	switch sub.Status {
+	case model.SubscriptionSuspended:
+	case model.SubscriptionActive:
+		if err := s.subRepo.SetSuspended(ctx, id); err != nil {
+			return nil, transitionError(err, "active")
+		}
+	default:
 		return nil, fmt.Errorf("subscription is not active (current: %s)", sub.Status)
 	}
-
-	if err := s.subRepo.SetSuspended(ctx, id); err != nil {
-		return nil, fmt.Errorf("suspending subscription: %w", err)
-	}
-
-	// Take the plan away where no other active subscription still gives it
-	s.releasePlan(ctx, sub)
-	return s.subRepo.GetByID(ctx, id)
+	return s.syncResult(ctx, id, s.releasePlan(ctx, sub), true)
 }
 
-// Revoke revokes an active or suspended subscription and optionally removes the consumer's group_id.
+// Revoke revokes an active or suspended subscription, taking its plan away
+// where no other active subscription gives it. On a revoked one it retries
+// the releases left to make.
 func (s *SubscriptionService) Revoke(ctx context.Context, id uuid.UUID, notes string) (*model.Subscription, error) {
-	sub, err := s.subRepo.GetByID(ctx, id)
+	sub, err := s.load(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if sub == nil {
-		return nil, fmt.Errorf("subscription not found")
-	}
-	if sub.Status != model.SubscriptionActive && sub.Status != model.SubscriptionSuspended {
+	switch sub.Status {
+	case model.SubscriptionRevoked:
+		granted, err := s.subRepo.GrantedEnvironments(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if len(granted) == 0 {
+			return nil, fmt.Errorf("subscription must be active or suspended to revoke (current: %s)", sub.Status)
+		}
+	case model.SubscriptionActive, model.SubscriptionSuspended:
+		if err := s.subRepo.SetRevoked(ctx, id, notes, model.SubscriptionActive, model.SubscriptionSuspended); err != nil {
+			return nil, transitionError(err, "active or suspended")
+		}
+	default:
 		return nil, fmt.Errorf("subscription must be active or suspended to revoke (current: %s)", sub.Status)
 	}
+	return s.syncResult(ctx, id, s.releasePlan(ctx, sub), true)
+}
 
-	if err := s.subRepo.SetRevoked(ctx, id, notes); err != nil {
-		return nil, fmt.Errorf("revoking subscription: %w", err)
+// Reactivate makes a suspended subscription active again, giving its plan
+// back where the API is deployed.
+func (s *SubscriptionService) Reactivate(ctx context.Context, id uuid.UUID) (*model.Subscription, error) {
+	sub, err := s.load(ctx, id)
+	if err != nil {
+		return nil, err
 	}
+	if sub.Status != model.SubscriptionSuspended {
+		return nil, fmt.Errorf("subscription is not suspended (current: %s)", sub.Status)
+	}
+	if err := s.subRepo.SetReactivated(ctx, id); err != nil {
+		return nil, transitionError(err, "suspended")
+	}
+	return s.syncResult(ctx, id, s.applyPlan(ctx, sub), false)
+}
 
-	// Take the plan away where no other active subscription of the
-	// consumer to it still needs it (a suspended one has none left)
-	s.releasePlan(ctx, sub)
+// RetryReleases takes away the plans of subscriptions no longer active
+// where a release failed before.
+func (s *SubscriptionService) RetryReleases(ctx context.Context) error {
+	pending, err := s.subRepo.PendingReleases(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range pending {
+		s.releaseGrant(ctx, &p.Subscription, p.Environment)
+	}
+	return nil
+}
 
-	return s.subRepo.GetByID(ctx, id)
+// StartReleaseRetries runs RetryReleases every interval until ctx ends.
+func (s *SubscriptionService) StartReleaseRetries(ctx context.Context, interval time.Duration) {
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				if err := s.RetryReleases(ctx); err != nil && ctx.Err() == nil {
+					s.logger.Warn("failed to retry plan releases", zap.Error(err))
+				}
+			}
+		}
+	}()
 }
 
 // List returns subscriptions with optional filters.
@@ -201,106 +288,135 @@ func (s *SubscriptionService) targets(ctx context.Context, apiDefID uuid.UUID) (
 }
 
 // applyPlan gives sub's plan to its consumer where the API is deployed,
-// recording where it did.
-func (s *SubscriptionService) applyPlan(ctx context.Context, sub *model.Subscription) {
+// recording a grant where it did: the environments it could not.
+func (s *SubscriptionService) applyPlan(ctx context.Context, sub *model.Subscription) (failed []uuid.UUID) {
 	if sub.PlanID == "" {
-		return
+		return nil
 	}
 	envs, err := s.targets(ctx, sub.ApiDefinitionID)
 	if err != nil {
-		s.logger.Warn("failed to find where the API is deployed", zap.Error(err))
-		return
+		s.logger.Warn("failed to find where the API is deployed", zap.String("subscription", sub.ID.String()), zap.Error(err))
+		return []uuid.UUID{uuid.Nil} // nowhere given, environments unknown
 	}
-	var granted []uuid.UUID
 	for _, env := range envs {
-		if s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) {
-			return sub.PlanID, group != sub.PlanID
-		}) == groupSet {
-			granted = append(granted, env)
-		}
-	}
-	if len(granted) > 0 {
-		if err := s.subRepo.AddGranted(ctx, sub.ID, granted); err != nil {
-			s.logger.Warn("failed to record where the plan was given", zap.Error(err))
-		}
-	}
-}
-
-// grants are the environments where sub's plan is, or may be, given: where
-// it was given, and where the API is deployed now.
-func (s *SubscriptionService) grants(ctx context.Context, sub *model.Subscription) ([]uuid.UUID, error) {
-	envs, err := s.targets(ctx, sub.ApiDefinitionID)
-	if err != nil {
-		return nil, err
-	}
-	granted, err := s.subRepo.GrantedEnvironments(ctx, sub.ID)
-	if err != nil {
-		return nil, err
-	}
-	for _, env := range granted {
-		if !slices.Contains(envs, env) {
-			envs = append(envs, env)
-		}
-	}
-	return envs, nil
-}
-
-// releasePlan takes sub's plan away from its consumer in each environment
-// where sub gave it and no other active subscription to the plan gives it.
-// Run again it changes nothing.
-func (s *SubscriptionService) releasePlan(ctx context.Context, sub *model.Subscription) {
-	if sub.PlanID == "" {
-		return
-	}
-	envs, err := s.grants(ctx, sub)
-	if err != nil {
-		s.logger.Warn("failed to find where the plan was given", zap.Error(err))
-		return
-	}
-	active, err := s.subRepo.List(ctx, sub.ConsumerUsername, nil, model.SubscriptionActive)
-	if err != nil {
-		s.logger.Warn("failed to list active subscriptions", zap.Error(err))
-		return
-	}
-	needed := map[uuid.UUID]bool{}
-	for _, other := range active {
-		if other.ID == sub.ID || other.PlanID != sub.PlanID {
-			continue
-		}
-		others, err := s.grants(ctx, &other)
+		active, err := s.applyIn(ctx, sub, env)
 		if err != nil {
-			s.logger.Warn("failed to find where the plan was given", zap.Error(err))
-			return // keep the plan rather than take it away wrongly
+			failed = append(failed, env)
 		}
-		for _, env := range others {
-			needed[env] = true
+		if !active {
+			break // another transition won: nothing more to give
 		}
 	}
-	var released []uuid.UUID
+	return failed
+}
+
+// applyIn gives sub's plan in env, one subscription of the consumer at a
+// time there: false when sub is no longer active.
+func (s *SubscriptionService) applyIn(ctx context.Context, sub *model.Subscription, env uuid.UUID) (bool, error) {
+	log := s.logger.With(zap.String("subscription", sub.ID.String()), zap.String("environment", env.String()))
+	unlock, err := s.subRepo.LockGrants(ctx, sub.ConsumerUsername, env)
+	if err != nil {
+		log.Warn("failed to lock the consumer's grants", zap.Error(err))
+		return true, err
+	}
+	defer unlock()
+	// recorded first: a release that follows finds it, and a subscription
+	// no longer active gives nothing
+	active, err := s.subRepo.GrantIfActive(ctx, sub.ID, env)
+	if err != nil {
+		log.Warn("failed to record the grant", zap.Error(err))
+		return true, err
+	}
+	if !active {
+		return false, nil
+	}
+	outcome, err := s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) {
+		return sub.PlanID, group != sub.PlanID
+	})
+	keep := false
+	switch outcome {
+	case groupWritten:
+		keep = true
+	case groupUnchanged:
+		// the plan's group is there: held with another subscription, or
+		// set by hand (not this subscription's to take away)
+		others, cerr := s.subRepo.OtherActiveGrants(ctx, sub.ConsumerUsername, sub.PlanID, env, sub.ID)
+		if cerr != nil {
+			err = cerr
+		}
+		keep = cerr == nil && others > 0
+	case groupNoConsumer:
+	case groupFailed:
+	}
+	if !keep {
+		if uerr := s.subRepo.Ungrant(ctx, sub.ID, env); uerr != nil {
+			log.Warn("failed to remove the grant", zap.Error(uerr))
+		}
+	}
+	return true, err
+}
+
+// releasePlan takes sub's plan away where its grants are: the environments
+// where it could not. Run again it changes nothing.
+func (s *SubscriptionService) releasePlan(ctx context.Context, sub *model.Subscription) (failed []uuid.UUID) {
+	if sub.PlanID == "" {
+		return nil
+	}
+	envs, err := s.subRepo.GrantedEnvironments(ctx, sub.ID)
+	if err != nil {
+		s.logger.Warn("failed to read the subscription's grants", zap.String("subscription", sub.ID.String()), zap.Error(err))
+		return []uuid.UUID{uuid.Nil}
+	}
 	for _, env := range envs {
-		if needed[env] {
-			continue // the other subscription keeps it given there
+		if err := s.releaseGrant(ctx, sub, env); err != nil {
+			failed = append(failed, env)
 		}
+	}
+	return failed
+}
+
+// releaseGrant ends sub's grant in env, taking the plan's group away from
+// the consumer when no other active subscription holds it there. A grant
+// whose release fails is kept, to retry.
+func (s *SubscriptionService) releaseGrant(ctx context.Context, sub *model.Subscription, env uuid.UUID) error {
+	log := s.logger.With(zap.String("subscription", sub.ID.String()), zap.String("environment", env.String()))
+	unlock, err := s.subRepo.LockGrants(ctx, sub.ConsumerUsername, env)
+	if err != nil {
+		log.Warn("failed to lock the consumer's grants", zap.Error(err))
+		return err
+	}
+	defer unlock()
+	status, err := s.subRepo.Status(ctx, sub.ID)
+	if err != nil {
+		return err
+	}
+	if status == model.SubscriptionActive {
+		return nil // reactivated meanwhile: the grant is its again
+	}
+	others, err := s.subRepo.OtherActiveGrants(ctx, sub.ConsumerUsername, sub.PlanID, env, sub.ID)
+	if err != nil {
+		return err
+	}
+	if others == 0 {
 		// a group from another plan is not this subscription's to remove
-		if s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) {
+		outcome, err := s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) {
 			return "", group == sub.PlanID
-		}) != groupFailed {
-			released = append(released, env)
+		})
+		if outcome == groupFailed {
+			return err
 		}
 	}
-	if len(released) > 0 {
-		if err := s.subRepo.RemoveGranted(ctx, sub.ID, released); err != nil {
-			s.logger.Warn("failed to record where the plan was taken away", zap.Error(err))
-		}
-	}
+	return s.subRepo.Ungrant(ctx, sub.ID, env)
 }
 
 // groupOutcome is what setGroup did.
 type groupOutcome int
 
 const (
-	// groupSet: the consumer's group_id is as asked.
-	groupSet groupOutcome = iota
+	// groupWritten: the consumer's group_id was changed.
+	groupWritten groupOutcome = iota
+	// groupUnchanged: it was already as asked.
+	groupUnchanged
 	// groupNoConsumer: the environment has no such consumer.
 	groupNoConsumer
 	// groupFailed: it could not be read or written.
@@ -308,91 +424,88 @@ const (
 )
 
 // setGroup sets the consumer's group_id in env to what change returns for
-// the current one, when it says to. An environment without the consumer is
-// left alone.
-func (s *SubscriptionService) setGroup(ctx context.Context, env uuid.UUID, username string, change func(string) (string, bool)) groupOutcome {
+// the current one, when it says to. On fuseone-gw the group is read,
+// decided and written in one store transaction; on APISIX, whose Admin
+// API has no conditional write for consumers, it is read and written back.
+// Errors are logged by operation and status only: the Admin API can repeat
+// the consumer, credentials included, in its answer.
+func (s *SubscriptionService) setGroup(ctx context.Context, env uuid.UUID, username string, change func(string) (string, bool)) (groupOutcome, error) {
 	log := s.logger.With(zap.String("environment", env.String()), zap.String("consumer", username))
-	if err := s.updateGroup(ctx, env, username, change); err != nil {
-		var ge *GatewayError
-		if errors.As(err, &ge) && ge.Status == http.StatusNotFound {
-			log.Info("consumer not in this environment, its group_id is left alone")
-			return groupNoConsumer
-		}
-		log.Warn("failed to sync consumer group_id", zap.Error(err))
-		return groupFailed
-	}
-	return groupSet
-}
-
-func (s *SubscriptionService) updateGroup(ctx context.Context, env uuid.UUID, username string, change func(string) (string, bool)) error {
 	client, err := s.clients.GetClient(ctx, env)
 	if err == nil && client == nil {
 		err = errors.New("no Admin API client")
 	}
 	if err != nil {
-		return fmt.Errorf("getting the Admin API client: %w", err)
+		log.Warn("failed to get the Admin API client", zap.String("reason", adminBackupError(err)))
+		return groupFailed, err
 	}
+	var outcome groupOutcome
+	var step string
+	if client.store != nil {
+		step = "write"
+		outcome, err = storeGroup(ctx, client.store, username, change)
+	} else {
+		outcome, step, err = adminGroup(ctx, client, username, change)
+	}
+	switch outcome {
+	case groupNoConsumer:
+		log.Info("consumer not in this environment, its group_id is left alone")
+	case groupFailed:
+		log.Warn("failed to sync consumer group_id", zap.String("step", step), zap.String("reason", adminBackupError(err)))
+	case groupWritten:
+		log.Info("synced consumer group_id")
+	}
+	return outcome, err
+}
 
-	consumerData, err := client.Get(ctx, "consumers", username)
+func storeGroup(ctx context.Context, store *storeAdmin, username string, change func(string) (string, bool)) (groupOutcome, error) {
+	err := store.setConsumerGroup(ctx, username, change)
+	switch {
+	case err == nil:
+		return groupWritten, nil
+	case errors.Is(err, errNoConsumer):
+		return groupNoConsumer, nil
+	case errors.Is(err, errGroupUnchanged):
+		return groupUnchanged, nil
+	}
+	return groupFailed, err
+}
+
+func adminGroup(ctx context.Context, client *APISIXClient, username string, change func(string) (string, bool)) (groupOutcome, string, error) {
+	data, err := client.Get(ctx, "consumers", username)
 	if err != nil {
-		return fmt.Errorf("getting consumer %s: %w", username, err)
+		var ge *GatewayError
+		if errors.As(err, &ge) && ge.Status == http.StatusNotFound {
+			return groupNoConsumer, "read", nil
+		}
+		return groupFailed, "read", err
 	}
 	// a read answers {"key", "value"}: the consumer is its value
 	var read struct {
 		Value map[string]any `json:"value"`
 	}
-	if err := json.Unmarshal(consumerData, &read); err != nil {
-		return fmt.Errorf("parsing consumer data: %w", err)
+	if err := json.Unmarshal(data, &read); err != nil || read.Value == nil {
+		return groupFailed, "read", errors.New("the Admin API answered no consumer")
 	}
 	consumer := read.Value
-	if consumer == nil {
-		return fmt.Errorf("consumer %s: the Admin API answered no value", username)
-	}
 	current, _ := consumer["group_id"].(string)
-	groupID, ok := change(current)
+	group, ok := change(current)
 	if !ok {
-		return nil
+		return groupUnchanged, "", nil
 	}
-	if groupID != "" {
-		consumer["group_id"] = groupID
+	if group != "" {
+		consumer["group_id"] = group
 	} else {
 		delete(consumer, "group_id")
 	}
-
-	// Remove read-only fields
 	delete(consumer, "create_time")
 	delete(consumer, "update_time")
-
-	updated, err := json.Marshal(consumer)
+	body, err := json.Marshal(consumer)
 	if err != nil {
-		return fmt.Errorf("marshaling consumer data: %w", err)
+		return groupFailed, "write", err
 	}
-	if _, err := client.Update(ctx, "consumers", username, updated); err != nil {
-		return fmt.Errorf("updating consumer %s: %w", username, err)
+	if _, err := client.Update(ctx, "consumers", username, body); err != nil {
+		return groupFailed, "write", err
 	}
-	s.logger.Info("synced consumer group_id",
-		zap.String("environment", env.String()),
-		zap.String("consumer", username),
-		zap.String("group_id", groupID))
-	return nil
-}
-
-// Reactivate makes a suspended subscription active again, giving its plan
-// back where the API is deployed.
-func (s *SubscriptionService) Reactivate(ctx context.Context, id uuid.UUID) (*model.Subscription, error) {
-	sub, err := s.subRepo.GetByID(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if sub == nil {
-		return nil, fmt.Errorf("subscription not found")
-	}
-	if sub.Status != model.SubscriptionSuspended {
-		return nil, fmt.Errorf("subscription is not suspended (current: %s)", sub.Status)
-	}
-	if err := s.subRepo.SetReactivated(ctx, id); err != nil {
-		return nil, fmt.Errorf("reactivating subscription: %w", err)
-	}
-	s.applyPlan(ctx, sub)
-	return s.subRepo.GetByID(ctx, id)
+	return groupWritten, "", nil
 }
