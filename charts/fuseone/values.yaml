@@ -2,9 +2,11 @@
 # FuseOne API Gateway Platform - Helm Values
 # =============================================================================
 # Deployment modes:
-#   1. Full Platform  : all enabled (default)
-#   2. Gateway Only   : backend/frontend/postgresql disabled, apisix+etcd enabled
-#   3. Console Only   : apisix+etcd disabled, point backend to remote gateway(s)
+#   1. Console (default)  : backend, frontend and PostgreSQL
+#   2. fuseone-gw         : the console plus the control plane and the
+#                           fuseone-gw data planes (values-fuseone-gw.yaml)
+#   3. Gateway only       : data planes of a control plane installed elsewhere
+#                           (values-gateway-only.yaml)
 # =============================================================================
 
 global:
@@ -62,22 +64,16 @@ backend:
     debugRetentionHours: "48"
     debugMaxRows: "50000"
     # Prometheus endpoints the analytics read, comma separated: one per
-    # gateway replica serving its own traffic, fuseone-gw's
-    # (http://<gw>:9091/metrics) or APISIX's
-    # (http://<apisix>:9091/apisix/prometheus/metrics). Their counts are
-    # added: never list two gateways that see the same requests (one
-    # mirroring to the other). Empty: the backend's default, APISIX on
-    # localhost.
+    # fuseone-gw replica serving its own traffic (http://<gw>:9091/metrics).
+    # Their counts are added: never list two gateways that see the same
+    # requests (one mirroring to the other). Empty: this release's gateway
+    # Service when gateway.enabled, else the backend's default.
     metricsScrapeURL: ""
-    # Override when apisix.enabled=false (console-only mode)
-    apisixAdminURL: ""
-    apisixControlURL: ""
 
   secrets:
     dbUser: "gateway"
     dbPassword: "gateway"
     jwtSecret: ""          # auto-generated if empty
-    apisixApiKey: "fuseone-gateway-admin-key"
     # GATEWAY_CONFIG_KEY (32 bytes, base64 or hex): seals certificate keys
     # and secret credentials in Postgres. The control plane uses the same
     # one to stream them; without it, certificates reach the data planes
@@ -319,7 +315,7 @@ gateway:
   # Prometheus scrapes each pod (an external Prometheus backend reads them)
   podAnnotations:
     prometheus.io/scrape: "true"
-    prometheus.io/port: "9091"
+    # prometheus.io/port defaults to gateway.ports.metrics.
     prometheus.io/path: /metrics
 
   # seconds in-flight requests get to finish on shutdown
@@ -435,190 +431,6 @@ logstore:
   affinity: {}
   extraEnv: []
   #  - {name: AWS_REGION, value: us-east-1}
-
-# =============================================================================
-# etcd — distributed key-value store for APISIX
-#
-# Uses the local charts/etcd chart (quay.io/coreos/etcd — NOT Bitnami).
-# The etcd Service name follows Helm standard convention:
-#   <release-name>-etcd  (e.g. "fuseone-etcd" when release = "fuseone")
-#
-# APISIX externalEtcd.host below must match this service.
-# If you install with a custom release name, override:
-#   --set apisix.externalEtcd.host[0]=http://MYRELEASE-etcd:2379
-# =============================================================================
-etcd:
-  enabled: true
-
-  replicaCount: 3
-
-  image:
-    repository: quay.io/coreos/etcd
-    tag: v3.5.21
-    pullPolicy: IfNotPresent
-
-  storage:
-    size: 25Gi
-    storageClassName: ""
-
-  resources:
-    requests:
-      cpu: 100m
-      memory: 256Mi
-    limits:
-      cpu: 500m
-      memory: 1Gi
-
-  affinity: {}
-  tolerations: []
-  nodeSelector: {}
-
-# =============================================================================
-# Apache APISIX (sub-chart: charts/fuseone/charts/apisix-2.13.0.tgz)
-#
-# The Bitnami etcd bundled inside the APISIX chart is DISABLED.
-# We use the independent etcd sub-chart above instead.
-# =============================================================================
-apisix:
-  enabled: true
-
-  # Disable the Bitnami etcd that ships inside the apisix chart
-  etcd:
-    enabled: false
-
-  # Connect APISIX to our etcd service
-  # Default: release name "fuseone" → service "fuseone-etcd"
-  externalEtcd:
-    host:
-      - http://fuseone-etcd:2379
-    user: ""
-    password: ""
-
-  apisix:
-    image:
-      repository: devopsfuseone/apisix
-      tag: "latest"
-      pullPolicy: IfNotPresent
-
-    admin:
-      enabled: true
-      credentials:
-        admin: "fuseone-gateway-admin-key"
-      allow:
-        ipList:
-          - 0.0.0.0/0
-
-    # Complete plugin list — mirrors apisix-config.yaml.
-    # FuseOne custom plugins are baked into devopsfuseone/apisix image.
-    plugins:
-      - real-ip
-      - client-control
-      - proxy-control
-      - request-id
-      - zipkin
-      - ext-plugin-pre-req
-      - fault-injection
-      - mocking
-      - serverless-pre-function
-      - cors
-      - ip-restriction
-      - ua-restriction
-      - referer-restriction
-      - csrf
-      - uri-blocker
-      - request-validation
-      - multi-auth
-      - openid-connect
-      - authz-keycloak
-      - authz-casdoor
-      - wolf-rbac
-      - ldap-auth
-      - hmac-auth
-      - basic-auth
-      - jwt-auth
-      - key-auth
-      - consumer-restriction
-      - forward-auth
-      - opa
-      - authz-casbin
-      - cas-auth
-      - limit-conn
-      - limit-count
-      - limit-req
-      - gzip
-      - server-info
-      - traffic-split
-      - redirect
-      - response-rewrite
-      - grpc-transcode
-      - grpc-web
-      - public-api
-      - prometheus
-      - datadog
-      - elasticsearch-logger
-      - echo
-      - loggly
-      - http-logger
-      - skywalking-logger
-      - google-cloud-logging
-      - sls-logger
-      - tcp-logger
-      - kafka-logger
-      - rocketmq-logger
-      - syslog
-      - udp-logger
-      - file-logger
-      - clickhouse-logger
-      - tencent-cloud-cls
-      - inspect
-      - example-plugin
-      - api-breaker
-      - proxy-mirror
-      - proxy-cache
-      - proxy-rewrite
-      - workflow
-      - opentelemetry
-      - body-transformer
-      - ext-plugin-post-req
-      - ext-plugin-post-resp
-      - serverless-post-function
-      - degraphql
-      - graphql-depth-limit
-      - graphql-complexity
-      - graphql-allowlist
-      - graphql-introspection-guard
-      # FuseOne custom plugins (baked into devopsfuseone/apisix image)
-      - http-callout
-      - data-masking
-      - threat-protection
-      - api-composition
-      - fuseone-timing
-
-    pluginAttrs:
-      prometheus:
-        export_addr:
-          ip: "0.0.0.0"
-          port: 9091
-      opentelemetry:
-        resource:
-          service.name: "fuseone-gateway"
-        batch_span_processor:
-          max_export_batch_size: 64
-          inactive_timeout: 2
-        trace_id_source: x-request-id
-        set_ngx_var: true
-        collector:
-          # Assumes release "fuseone"; update if using a different release name
-          address: "fuseone-backend:8080"
-          request_timeout: 3
-          request_headers:
-            Content-Type: application/x-protobuf
-
-    customPlugins:
-      enabled: false
-
-  service:
-    type: NodePort
 
 # =============================================================================
 # ClickHouse (Analytics) - Optional

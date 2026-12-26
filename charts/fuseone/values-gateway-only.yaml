@@ -1,7 +1,12 @@
 # =============================================================================
 # Gateway Only Mode
-# Deploy only APISIX + etcd (no management console)
-# Useful when using a centralized console to manage multiple gateways
+# fuseone-gw data planes of one environment, fed by a control plane
+# installed elsewhere (another release of this chart, for instance). No
+# console, no database here.
+#
+#   helm install edge . -f values-gateway-only.yaml \
+#     --set gateway.certificate.existingSecret=fuseone-gw-edge \
+#     --set gateway.controlPlane.address=cp.example.com:9443
 # =============================================================================
 
 backend:
@@ -13,16 +18,13 @@ frontend:
 postgresql:
   enabled: false
 
-migrations:
+controlPlane:
   enabled: false
 
-apisix:
+gateway:
   enabled: true
   service:
     type: LoadBalancer
-  etcd:
-    enabled: true
-    replicaCount: 3
 
 clickhouse:
   enabled: false

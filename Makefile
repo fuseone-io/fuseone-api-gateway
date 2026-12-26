@@ -1,6 +1,6 @@
-.PHONY: dev stop backend frontend portal infra infra-gw build clean test-plugins sync-plugins plugin-schemas
+.PHONY: dev stop backend frontend portal infra infra-gw build clean test-plugins plugin-schemas
 
-# Start infrastructure (APISIX + etcd + PostgreSQL)
+# Start infrastructure (PostgreSQL)
 infra:
 	docker compose up -d
 
@@ -8,7 +8,7 @@ infra:
 # migrations): certificates once, then the control plane and the gateway
 infra-gw:
 	scripts/dev-control-plane.sh
-	docker compose --profile fuseone-gw up -d
+	docker compose --profile fuseone-gw up -d --build
 
 infra-kafka:
 	docker compose --profile kafka up -d
@@ -70,17 +70,6 @@ test-plugins:
 plugin-schemas:
 	cd gateway && UPDATE_PLUGIN_SCHEMAS=1 cargo test --lib plugins::schema::tests::the_artifact_is_current
 	cp gateway/schemas/plugins.json backend/internal/pluginschemas/fuseone-gw.json
-
-# Sync custom plugins to Helm chart files directory
-sync-plugins:
-	@echo "Syncing custom plugins to Helm chart..."
-	cp custom-plugins/apisix/plugins/*.lua charts/apisix/files/
-	@echo "Done. Files synced to charts/apisix/files/"
-
-# Hot-reload plugins in running APISIX (dev mode)
-reload-plugins:
-	curl -s -X PUT http://localhost:9180/apisix/admin/plugins/reload \
-		-H "X-API-KEY: fuseone-gateway-admin-key" | jq .
 
 # Clean
 clean:

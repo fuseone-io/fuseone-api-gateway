@@ -22,10 +22,12 @@ spec:
       targetPort: https
       protocol: TCP
     {{- end }}
+    {{- if eq .Values.gateway.service.type "ClusterIP" }}
     - name: metrics
       port: {{ .Values.gateway.ports.metrics }}
       targetPort: metrics
       protocol: TCP
+    {{- end }}
   selector:
     {{- include "fuseone.gateway.selectorLabels" . | nindent 4 }}
 {{- end }}

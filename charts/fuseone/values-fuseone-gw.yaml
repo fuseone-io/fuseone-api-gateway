@@ -1,6 +1,6 @@
-# FuseOne API Gateway on fuseone-gw: console, control plane and data planes,
-# no APISIX and no etcd. Set each environment's engine to fuseone-gw in the
-# console (Settings > Environments): the console then writes Postgres alone.
+# FuseOne API Gateway with its gateway: console, control plane and
+# fuseone-gw data planes. The console writes Postgres, and the control plane
+# streams each environment's configuration to its data planes.
 #
 #   helm install fuseone . -f values-fuseone-gw.yaml \
 #     --set controlPlane.pki.existingSecret=fuseone-cp-pki \
@@ -9,14 +9,8 @@
 #
 # See controlPlane and gateway in values.yaml for making those Secrets.
 
-apisix:
-  enabled: false
-
-etcd:
-  enabled: false
-
 # For a new database install with gateway.enabled=false first, then
-# switch the environment, issue its certificate and upgrade with the
+# issue the environment's data plane certificate and upgrade with the
 # gateway enabled. Use the same gatewayConfigKey across upgrades.
 controlPlane:
   enabled: true

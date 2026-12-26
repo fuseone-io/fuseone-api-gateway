@@ -1,41 +1,4 @@
 services:
-  etcd:
-    image: bitnamilegacy/etcd:3.5
-    environment:
-      - ALLOW_NONE_AUTHENTICATION=yes
-      - ETCD_ADVERTISE_CLIENT_URLS=http://etcd:2379
-    volumes:
-      - etcd_data:/bitnami/etcd
-    healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-  apisix:
-    image: apache/apisix:3.21.0-debian
-    depends_on:
-      etcd:
-        condition: service_healthy
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
-    ports:
-      - "9080:9080"
-      - "9090:9090"
-      - "9091:9091"
-      - "9180:9180"
-      - "9443:9443"
-    volumes:
-      - ./apisix-config.yaml:/usr/local/apisix/conf/config.yaml:ro
-      - ./custom-plugins:/opt/custom-plugins:ro
-      - ./custom-plugins/apisix/plugins/opentelemetry.lua:/usr/local/apisix/apisix/plugins/opentelemetry.lua:ro
-    healthcheck:
-      # the image has no curl: the proxy port accepting connections is enough
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/9080"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
   # --- fuseone-gw (start with: docker compose --profile fuseone-gw up) ---
   # Our own data plane (Rust/Pingora, see gateway/README.md) on port 9081, fed
   # by the control plane, which streams the configuration in Postgres over
@@ -53,7 +16,7 @@ services:
     restart: on-failure
     # The data plane dials the Compose service directly on port 9443.
     environment:
-      DATABASE_URL: postgres://gateway:gateway@postgres:5432/fuseone_gateway?sslmode=disable
+      DATABASE_URL: postgres://gateway:${DB_PASSWORD:-gateway}@postgres:5432/fuseone_gateway?sslmode=disable
       GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY:-}
     volumes:
       - ./.dev/pki/ca.crt:/pki/ca.crt:ro
@@ -68,7 +31,7 @@ services:
       - "host.docker.internal:host-gateway"
     restart: on-failure
     ports:
-      - "9081:9080"   # HTTP (APISIX: 9080)
+      - "9081:9080"   # HTTP
       - "9095:9091"   # Prometheus metrics
     environment:
       FUSEONE_GW_CONTROL_PLANE: control-plane:9443
@@ -85,7 +48,7 @@ services:
     environment:
       POSTGRES_DB: fuseone_gateway
       POSTGRES_USER: gateway
-      POSTGRES_PASSWORD: gateway
+      POSTGRES_PASSWORD: ${DB_PASSWORD:-gateway}
     ports:
       - "5432:5432"
     volumes:
@@ -150,7 +113,7 @@ services:
       DB_PORT: 5432
       DB_NAME: fuseone_gateway
       DB_USER: gateway
-      DB_PASSWORD: gateway
+      DB_PASSWORD: ${DB_PASSWORD:-gateway}
       DB_SSLMODE: disable
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://localhost:8090/health"]
@@ -224,7 +187,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # --- Prometheus (optional, start with: docker compose --profile prometheus up) ---
+  # --- Prometheus (optional, start with: docker compose --profile fuseone-gw --profile prometheus up) ---
 
   prometheus:
     image: prom/prometheus:v2.51.0
@@ -244,7 +207,6 @@ services:
       retries: 5
 
 volumes:
-  etcd_data:
   pg_data:
   zk_data:
   kafka_data:

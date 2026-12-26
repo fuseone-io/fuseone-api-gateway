@@ -6,7 +6,7 @@ This guide describes a reference production setup for FuseOne API Gateway. It sp
   <img src="assets/security-zones.svg" alt="FuseOne secure deployment model: public, restricted and private zones" width="100%" />
 </p>
 
-> The default configuration in this repository (`docker-compose.yml`, `apisix-config.yaml`, `.env.example`) is for local development. Every item in the [hardening checklist](#hardening-checklist) applies before you expose a deployment to any network.
+> The default configuration in this repository (`docker-compose.yml`, `.env.example`) is for local development. Every item in the [hardening checklist](#hardening-checklist) applies before you expose a deployment to any network.
 
 ---
 
