@@ -38,44 +38,6 @@ const NAME: &str = "http-callout";
 /// Answers kept (Lua: a 512-entry LRU per nginx worker).
 const CACHE_SIZE: usize = 512;
 
-/// The cache key of a call: a digest of each part, length-prefixed so that
-/// no two different calls encode alike. Header names are compared without
-/// case, and their order does not matter.
-fn cache_key(
-    route: &str,
-    method: &str,
-    uri: &str,
-    headers: &[(String, String)],
-    body: Option<&str>,
-) -> [u8; 32] {
-    let mut sorted: Vec<(String, &str)> = headers
-        .iter()
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
-        .collect();
-    sorted.sort();
-    let mut h = openssl::sha::Sha256::new();
-    let mut part = |b: &[u8]| {
-        h.update(&(b.len() as u64).to_be_bytes());
-        h.update(b);
-    };
-    part(route.as_bytes());
-    part(method.as_bytes());
-    part(uri.as_bytes());
-    part(&(sorted.len() as u64).to_be_bytes());
-    for (k, v) in &sorted {
-        part(k.as_bytes());
-        part(v.as_bytes());
-    }
-    match body {
-        Some(b) => {
-            part(b"1");
-            part(b.as_bytes());
-        }
-        None => part(b"0"),
-    }
-    h.finish()
-}
-
 /// Characters of a rejecting answer's body kept in its event.
 const EVENT_BODY: usize = 256;
 
@@ -195,6 +157,7 @@ pub struct HttpCallout {
     error_message: String,
     fire_and_forget: bool,
     cache_ttl: Duration,
+    ssl_verify: bool,
     client: reqwest::Client,
     error_condition: Option<Expr>,
     ignore_timeouts: bool,
@@ -463,6 +426,7 @@ impl HttpCallout {
                 .unwrap_or_else(|| "External service unavailable".into()),
             fire_and_forget: c.fire_and_forget,
             cache_ttl: Duration::from_secs(c.cache_ttl as u64),
+            ssl_verify: c.ssl_verify,
             client,
             error_condition,
             ignore_timeouts: c.ignore_timeouts,
@@ -542,6 +506,44 @@ impl HttpCallout {
         call
     }
 
+    /// Cache the request as built, after HTTP header replacement. Keep the
+    /// order of values for each field, but ignore the order of field names.
+    fn cache_key(&self, route: &str, request: &reqwest::Request) -> Option<[u8; 32]> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
+        let mut sorted: Vec<_> = request
+            .headers()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_bytes()))
+            .collect();
+        sorted.sort_by_key(|&(name, _)| name);
+        let mut h = openssl::sha::Sha256::new();
+        let mut part = |b: &[u8]| {
+            h.update(&(b.len() as u64).to_be_bytes());
+            h.update(b);
+        };
+        part(route.as_bytes());
+        // A configuration reload can change these without changing the URL.
+        part(&self.cache_ttl.as_secs().to_be_bytes());
+        part(&[u8::from(self.ssl_verify)]);
+        part(request.method().as_str().as_bytes());
+        part(request.url().as_str().as_bytes());
+        part(&(sorted.len() as u64).to_be_bytes());
+        for (name, value) in sorted {
+            part(name.as_bytes());
+            part(value);
+        }
+        match request.body() {
+            Some(body) => {
+                part(b"1");
+                part(body.as_bytes()?);
+            }
+            None => part(b"0"),
+        }
+        Some(h.finish())
+    }
+
     /// The service's answer (and whether it came from the cache), or why
     /// there is none.
     async fn call(
@@ -563,15 +565,9 @@ impl HttpCallout {
             .map(|(k, v)| (k.clone(), fill(v, req, ctx, scope)))
             .collect();
         let body = self.body.as_deref().map(|b| fill(b, req, ctx, scope));
-        let caching = !self.cache_ttl.is_zero();
-        let key = cache_key(
-            req.route_id,
-            self.method.as_str(),
-            &uri,
-            &headers,
-            body.as_deref(),
-        );
-        if caching {
+        let request = self.request(&uri, &headers, body).build()?;
+        let key = self.cache_key(req.route_id, &request);
+        if let Some(key) = key {
             let cache = CACHE.lock().unwrap();
             if let Some((answer, until)) = cache.get(&key) {
                 if *until > Instant::now() {
@@ -579,7 +575,7 @@ impl HttpCallout {
                 }
             }
         }
-        let res = self.request(&uri, &headers, body).send().await?;
+        let res = self.client.execute(request).await?;
         let status = res.status().as_u16();
         let headers = res
             .headers()
@@ -595,7 +591,7 @@ impl HttpCallout {
             headers,
             body,
         });
-        if caching && (200..300).contains(&status) {
+        if let Some(key) = key.filter(|_| (200..300).contains(&status)) {
             let mut cache = CACHE.lock().unwrap();
             if cache.len() >= CACHE_SIZE {
                 let now = Instant::now();
@@ -1658,6 +1654,68 @@ mod tests {
             conf,
             Req::get("/").header("x-token", "t-1").header("x-id", "8"),
         );
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cache_uses_the_effective_header_value() {
+        // A legacy configuration may name the same HTTP field twice with
+        // different spelling. Compare each cached result with the service.
+        let (addr, _) = http_server(|raw| {
+            let text = raw.to_ascii_lowercase();
+            let palette = text
+                .lines()
+                .find_map(|line| line.strip_prefix("x-palette: "))
+                .unwrap_or("missing");
+            http_response(200, &[], &json!({"palette": palette}).to_string())
+        });
+        let compare = |ttl: u32, a: &str, b: &str| {
+            let conf = json!({
+                "uri": format!("{}/effective-fields", base(&addr)), "cache_ttl":ttl,
+                "headers":{"X-Palette":"$http_x_a", "x-palette":"$http_x_b"},
+                "extract":[{"source":"$.palette","target_header":"X-Result"}]
+            });
+            let (_, ctx) = run(conf, Req::get("/").header("x-a", a).header("x-b", b));
+            header(&ctx, "X-Result").unwrap()
+        };
+        let first = compare(0, "blue", "red");
+        let second = compare(0, "red", "blue");
+        assert_ne!(first, second);
+        assert_eq!(compare(60, "blue", "red"), first);
+        assert_eq!(compare(60, "red", "blue"), second);
+    }
+
+    #[test]
+    fn cache_keeps_equivalent_header_sets() {
+        let (addr, seen) = service();
+        for headers in [json!({"X-B":"2","X-A":"1"}), json!({"x-a":"1","x-b":"2"})] {
+            let conf = json!({"uri":format!("{}/same-fields",base(&addr)),
+                "cache_ttl":60, "headers":headers});
+            run(conf, Req::get("/"));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cache_rechecks_on_verification_change() {
+        // A plain loopback stub observes cache isolation across a policy
+        // reload. No certificates or external endpoints are involved.
+        let (addr, seen) = service();
+        for verify in [false, true, true] {
+            let conf = json!({"uri":format!("{}/policy",base(&addr)),
+                "cache_ttl":60, "ssl_verify":verify});
+            run(conf, Req::get("/"));
+        }
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cache_rechecks_on_ttl_change() {
+        let (addr, seen) = service();
+        for ttl in [600, 5, 5] {
+            let conf = json!({"uri":format!("{}/expiry",base(&addr)), "cache_ttl":ttl});
+            run(conf, Req::get("/"));
+        }
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }
