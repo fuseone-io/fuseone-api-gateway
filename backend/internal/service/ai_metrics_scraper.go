@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
 
@@ -21,6 +22,7 @@ import (
 
 // aiTokenAccumulator holds running token counters for a route+consumer+provider+model.
 type aiTokenAccumulator struct {
+	env              uuid.UUID // the environment of the source, or uuid.Nil
 	routeName        string
 	byID             bool // routeName holds the route ID (fuseone-gw)
 	consumerName     string
@@ -43,6 +45,7 @@ type AIMetricsScraper struct {
 	mu           sync.Mutex
 	accumulators map[string]*aiTokenAccumulator
 	counters     counters
+	env          uuid.UUID // the environment of the source being read
 	costModels   model.CostModels
 }
 
@@ -140,8 +143,10 @@ func (s *AIMetricsScraper) processSources(sources []scraped) {
 			continue
 		}
 		s.counters.source(src.url)
+		s.env = s.routeResolver.SourceEnvironment(src.url)
 		s.processFamilies(src.families)
 	}
+	s.env = uuid.Nil
 	s.counters.end(sources)
 }
 
@@ -250,10 +255,11 @@ func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFam
 }
 
 func (s *AIMetricsScraper) getOrCreateAccumulator(route, consumer, provider, modelName string) *aiTokenAccumulator {
-	key := fmt.Sprintf("%s|%s|%s|%s", route, consumer, provider, modelName)
+	key := fmt.Sprintf("%s|%s|%s|%s|%s", s.env, route, consumer, provider, modelName)
 	acc, ok := s.accumulators[key]
 	if !ok {
 		acc = &aiTokenAccumulator{
+			env:          s.env,
 			routeName:    route,
 			consumerName: consumer,
 			provider:     provider,
@@ -292,9 +298,9 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 			continue
 		}
 
-		resolvedID, routeName := s.routeResolver.Resolve(acc.routeName), acc.routeName
+		resolvedID, routeName := s.routeResolver.ResolveIn(acc.env, acc.routeName), acc.routeName
 		if acc.byID {
-			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookup(acc.routeName)
+			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookupIn(acc.env, acc.routeName)
 		}
 
 		cost := 0.0
@@ -304,6 +310,7 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 
 		rows = append(rows, model.AITokenRow{
 			Ts:               now,
+			EnvironmentID:    acc.env,
 			RouteID:          resolvedID,
 			RouteName:        routeName,
 			ConsumerName:     acc.consumerName,

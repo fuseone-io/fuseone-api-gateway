@@ -676,6 +676,10 @@ clickhouse:
 # =============================================================================
 # Database Migrations
 # =============================================================================
+# Off: gateway-api applies its migrations on startup. The Job runs
+# gateway-api --migrate-only, which the binary does not implement (it
+# starts the server, without JWT_SECRET it fails), so a release with it on
+# never completes its post-install hook.
 migrations:
-  enabled: true
+  enabled: false
   backoffLimit: 3

@@ -132,6 +132,9 @@ func main() {
 	// before the stored backend is opened (it keeps the resolver), refreshed
 	// by its own loop below whether or not the internal scraper runs
 	routeResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
+	// the routes of every environment, each through its own client: the
+	// metrics of any of them resolve (the scrapers share this resolver)
+	routeResolver.SetEnvironments(envRepo, registry)
 	analyticsHandler.SetRouteResolver(routeResolver)
 	analyticsHandler.SetSealer(sealer)
 	analyticsHandler.InitFromSettings(context.Background())
@@ -140,6 +143,10 @@ func main() {
 	metricsHandler := handler.NewMetricsHandler(analyticsProxy)
 	aiMetricsRepo := repository.NewAIMetricsRepository(pool)
 	aiMetricsHandler := handler.NewAIMetricsHandler(aiMetricsRepo)
+	// each environment's metrics (the default one's with those no
+	// environment claims)
+	metricsHandler.UseEnvironments(service.MetricsScope(envRepo))
+	aiMetricsHandler.UseEnvironments(service.MetricsScope(envRepo))
 	alertHandler := handler.NewAlertHandler(alertRepo, auditLogger)
 	alertNotifier := service.NewAlertNotifier(logger)
 	reportGenerator := service.NewReportGenerator(analyticsProxy)
@@ -831,14 +838,15 @@ func main() {
 			logger.Info("metrics scraper/rollup started",
 				zap.String("type", string(analyticsProxy.CurrentMetricsType())))
 			go service.NewMetricsRollup(analyticsProxy, &cfg.Metrics, logger).Start(ctx)
-			service.NewMetricsScraper(&cfg.Metrics, analyticsProxy, registry.Fallback(), logger).Start(ctx)
+			scraper := service.NewMetricsScraper(&cfg.Metrics, analyticsProxy, nil, logger)
+			scraper.UseResolver(routeResolver)
+			scraper.Start(ctx)
 		})
 		analyticsProxy.OnMetricsSwitch(collection.Set)
 		collection.Set(analyticsProxy.IsExternalMetrics())
 
 		// AI token metrics scraper (shares same Prometheus endpoint)
-		aiRouteResolver := service.NewRouteNameResolver(registry.Fallback(), logger)
-		aiScraper := service.NewAIMetricsScraper(&cfg.Metrics, aiMetricsRepo, settingsRepo, aiRouteResolver, logger)
+		aiScraper := service.NewAIMetricsScraper(&cfg.Metrics, aiMetricsRepo, settingsRepo, routeResolver, logger)
 		go aiScraper.Start(bgCtx)
 		go aiScraper.StartRollup(bgCtx)
 	}
