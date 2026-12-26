@@ -130,6 +130,20 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		return status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
 	send := func(snap repository.ConfigSnapshot) error {
+		// A revocation may have committed while opening the stream or
+		// reading this snapshot, before the listener could process it.
+		current, _, err := s.dataPlane(ctx)
+		if err != nil {
+			return err
+		}
+		if current.ID != dp.ID || current.EnvironmentID != dp.EnvironmentID {
+			return status.Error(codes.PermissionDenied, "data plane registration changed")
+		}
+		select {
+		case <-sub.Kicked():
+			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
+		default:
+		}
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
 			Environment: dp.EnvironmentSlug, Config: snap.JSON}); err != nil {
 			return err

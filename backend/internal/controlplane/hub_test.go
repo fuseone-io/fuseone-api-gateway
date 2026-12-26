@@ -378,3 +378,56 @@ func TestAChangeDuringTheFirstSubscriptionIsNotMissed(t *testing.T) {
 		t.Fatalf("revision %d, want 2", snap.Revision)
 	}
 }
+
+// revokedSerials is a Revocations of a fixed set.
+type revokedSerials []string
+
+func (r revokedSerials) InactiveSerials(_ context.Context, serials []string) ([]string, error) {
+	var out []string
+	for _, s := range serials {
+		for _, revoked := range r {
+			if s == revoked {
+				out = append(out, s)
+			}
+		}
+	}
+	return out, nil
+}
+
+// A refresh ends the subscriptions of certificates revoked meanwhile
+// before it hands a new revision: they get none.
+func TestARefreshEndsRevokedSubscriptionsBeforeUpdating(t *testing.T) {
+	ctx := context.Background()
+	src := &fakeSource{revs: map[uuid.UUID]int64{}}
+	env := uuid.New()
+	src.set(env, 1)
+	hub := NewHub(src)
+	hub.WatchRevocations(revokedSerials{"revoked"})
+	gone, _, _ := hub.Subscribe(ctx, env, "revoked")
+	kept, _, _ := hub.Subscribe(ctx, env, "active")
+	defer hub.Unsubscribe(gone)
+	defer hub.Unsubscribe(kept)
+
+	src.set(env, 2)
+	hub.RefreshAll(ctx)
+	select {
+	case <-gone.Kicked():
+	default:
+		t.Fatal("the revoked subscription was not ended")
+	}
+	select {
+	case snap := <-gone.Updates():
+		t.Fatalf("the revoked subscription got revision %d", snap.Revision)
+	default:
+	}
+	select {
+	case <-kept.Kicked():
+		t.Fatal("an active subscription was ended")
+	case snap := <-kept.Updates():
+		if snap.Revision != 2 {
+			t.Fatalf("revision %d", snap.Revision)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the active subscription got no update")
+	}
+}

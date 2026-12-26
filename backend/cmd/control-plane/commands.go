@@ -323,13 +323,17 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	}
 	snapshots := controlplane.Opened(repository.NewGatewayConfigRepository(pool), sealer,
 		func(m string) { logger.Warn("certificate key not streamed", zap.String("why", m)) })
+	dataPlanes := repository.NewDataPlaneRepository(pool)
 	hub := controlplane.NewHub(snapshots)
+	// a revocation notified while the listener was away still ends its
+	// streams, at the listener's next reload
+	hub.WatchRevocations(dataPlanes)
 	srv := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(tlsConf)),
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: time.Minute, Timeout: 20 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
 	)
-	server := controlplane.NewServer(hub, repository.NewDataPlaneRepository(pool), logger)
+	server := controlplane.NewServer(hub, dataPlanes, logger)
 	// The GeoIP database: downloaded from MaxMind as the console set it up,
 	// kept in Postgres, streamed to every data plane.
 	geoipRepo := repository.NewGeoipRepository(pool)

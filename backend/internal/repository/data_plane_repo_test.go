@@ -238,3 +238,32 @@ func TestAnOlderStreamsHeartbeatIsIgnored(t *testing.T) {
 	}
 	checkCurrent("after current heartbeat")
 }
+
+// Of some serials, those with no active certificate: revoked, or gone
+// (with their environment), in one query.
+func TestInactiveSerialsAreFoundAtOnce(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewDataPlaneRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "production")
+	exp := time.Now().Add(time.Hour)
+	for name, serial := range map[string]string{"edge-1": "a1", "edge-2": "a2"} {
+		if _, err := repo.Register(ctx, env, name, serial, exp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := repo.Revoke(ctx, env, "edge-2"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := repo.InactiveSerials(ctx, []string{"a1", "a2", "gone"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"a2", "gone"}) {
+		t.Fatalf("inactive %v, want [a2 gone]", got)
+	}
+	if got, err := repo.InactiveSerials(ctx, nil); err != nil || len(got) != 0 {
+		t.Fatalf("of none: %v %v", got, err)
+	}
+}
