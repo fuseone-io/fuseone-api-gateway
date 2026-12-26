@@ -51,8 +51,7 @@ services:
       postgres:
         condition: service_healthy
     restart: on-failure
-    ports:
-      - "9443:9443"
+    # The data plane dials the Compose service directly on port 9443.
     environment:
       DATABASE_URL: postgres://gateway:gateway@postgres:5432/fuseone_gateway?sslmode=disable
       GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY:-}
