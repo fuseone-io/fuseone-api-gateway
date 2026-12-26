@@ -38,6 +38,44 @@ const NAME: &str = "http-callout";
 /// Answers kept (Lua: a 512-entry LRU per nginx worker).
 const CACHE_SIZE: usize = 512;
 
+/// The cache key of a call: a digest of each part, length-prefixed so that
+/// no two different calls encode alike. Header names are compared without
+/// case, and their order does not matter.
+fn cache_key(
+    route: &str,
+    method: &str,
+    uri: &str,
+    headers: &[(String, String)],
+    body: Option<&str>,
+) -> [u8; 32] {
+    let mut sorted: Vec<(String, &str)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+        .collect();
+    sorted.sort();
+    let mut h = openssl::sha::Sha256::new();
+    let mut part = |b: &[u8]| {
+        h.update(&(b.len() as u64).to_be_bytes());
+        h.update(b);
+    };
+    part(route.as_bytes());
+    part(method.as_bytes());
+    part(uri.as_bytes());
+    part(&(sorted.len() as u64).to_be_bytes());
+    for (k, v) in &sorted {
+        part(k.as_bytes());
+        part(v.as_bytes());
+    }
+    match body {
+        Some(b) => {
+            part(b"1");
+            part(b.as_bytes());
+        }
+        None => part(b"0"),
+    }
+    h.finish()
+}
+
 /// Characters of a rejecting answer's body kept in its event.
 const EVENT_BODY: usize = 256;
 
@@ -51,8 +89,11 @@ static HOST: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"https?://([^/:]+)")
 static IPV4: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)").unwrap());
 
-/// Answers cached by method and URL, shared by every route.
-type Cached = HashMap<String, (Arc<Answer>, Instant)>;
+/// Answers cached per route and per call: the key is a digest of the route,
+/// the method, the URL and the headers and body as sent, so two requests
+/// share an answer only when the service got the same call from the same
+/// route.
+type Cached = HashMap<[u8; 32], (Arc<Answer>, Instant)>;
 static CACHE: LazyLock<Mutex<Cached>> = LazyLock::new(Default::default);
 
 fn three_seconds() -> i64 {
@@ -516,8 +557,20 @@ impl HttpCallout {
                 .to_string()
                 .into());
         }
-        let key = format!("{}:{uri}", self.method);
+        let headers: Vec<(String, String)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), fill(v, req, ctx, scope)))
+            .collect();
+        let body = self.body.as_deref().map(|b| fill(b, req, ctx, scope));
         let caching = !self.cache_ttl.is_zero();
+        let key = cache_key(
+            req.route_id,
+            self.method.as_str(),
+            &uri,
+            &headers,
+            body.as_deref(),
+        );
         if caching {
             let cache = CACHE.lock().unwrap();
             if let Some((answer, until)) = cache.get(&key) {
@@ -526,12 +579,6 @@ impl HttpCallout {
                 }
             }
         }
-        let headers: Vec<(String, String)> = self
-            .headers
-            .iter()
-            .map(|(k, v)| (k.clone(), fill(v, req, ctx, scope)))
-            .collect();
-        let body = self.body.as_deref().map(|b| fill(b, req, ctx, scope));
         let res = self.request(&uri, &headers, body).send().await?;
         let status = res.status().as_u16();
         let headers = res
@@ -555,11 +602,7 @@ impl HttpCallout {
                 cache.retain(|_, (_, until)| *until > now);
                 if cache.len() >= CACHE_SIZE {
                     // the entry closest to expiry makes room
-                    if let Some(k) = cache
-                        .iter()
-                        .min_by_key(|(_, (_, u))| *u)
-                        .map(|(k, _)| k.clone())
-                    {
+                    if let Some(k) = cache.iter().min_by_key(|(_, (_, u))| *u).map(|(k, _)| *k) {
                         cache.remove(&k);
                     }
                 }
@@ -1551,5 +1594,70 @@ mod tests {
             "error_condition": [["callout_status", ">=", 500]],
             "variables": [{"name": "a_1", "source": "$.a"}]})
         ));
+    }
+
+    #[test]
+    fn review_cache_isolates_request_variants() {
+        let (addr, seen) = http_server(|raw| {
+            let variant = if raw.to_lowercase().contains("x-variant: blue") {
+                "blue"
+            } else {
+                "red"
+            };
+            http_response(200, &[], &json!({"variant": variant}).to_string())
+        });
+        let conf = json!({"uri": format!("{}/palette", base(&addr)), "cache_ttl":60,
+            "headers":{"X-Variant":"$http_x_variant"}, "extract":[{"source":"$.variant","target_header":"X-Palette"}]});
+        let (_, first) = run(conf.clone(), Req::get("/").header("x-variant", "blue"));
+        let (_, second) = run(conf, Req::get("/").header("x-variant", "red"));
+        assert_eq!(header(&first, "X-Palette").as_deref(), Some("blue"));
+        let count = seen.lock().unwrap().len();
+        assert_eq!(
+            header(&second, "X-Palette").as_deref(),
+            Some("red"),
+            "calls to local stub: {count}"
+        );
+    }
+
+    #[test]
+    fn cache_is_per_route() {
+        let (addr, seen) = http_server(|raw| {
+            let n = raw.len() % 7;
+            http_response(200, &[], &json!({"n": n}).to_string())
+        });
+        let conf = json!({"uri": format!("{}/route-scope", base(&addr)), "cache_ttl": 60,
+            "extract": [{"source": "$.n", "target_header": "X-N"}]});
+        let mut one = Req::get("/");
+        one.route_id = "route-one".into();
+        let mut two = Req::get("/");
+        two.route_id = "route-two".into();
+        run(conf.clone(), one);
+        run(conf, two);
+        assert_eq!(
+            seen.lock().unwrap().len(),
+            2,
+            "each route calls the service itself"
+        );
+    }
+
+    #[test]
+    fn cache_answers_an_equivalent_call() {
+        let (addr, seen) = http_server(|_| http_response(200, &[], r#"{"tier":"gold"}"#));
+        let conf = json!({"uri": format!("{}/same", base(&addr)), "cache_ttl": 60,
+            "method": "POST", "body": "{\"id\":\"$http_x_id\"}",
+            "headers": {"X-Token": "$http_x_token"},
+            "extract": [{"source": "$.tier", "target_header": "X-Tier"}]});
+        let call = || Req::get("/").header("x-token", "t-1").header("x-id", "7");
+        let (_, first) = run(conf.clone(), call());
+        let (_, second) = run(conf.clone(), call());
+        assert_eq!(header(&first, "X-Tier").as_deref(), Some("gold"));
+        assert_eq!(header(&second, "X-Tier").as_deref(), Some("gold"));
+        assert_eq!(seen.lock().unwrap().len(), 1, "the second call is a hit");
+        // another body is another call
+        run(
+            conf,
+            Req::get("/").header("x-token", "t-1").header("x-id", "8"),
+        );
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 }

@@ -1448,7 +1448,9 @@ body (most of it QuickJS's JSON parse and stringify).
   Network errors are reported in lua-resty-http's and APISIX's words for timeouts,
   refused connections and unknown names; other errors in the Rust client's words.
 - http-callout: answers are cached per gateway process (Lua: per nginx worker, 512 per
-  worker). `send_timeout` bounds the whole call with the other two (Rust's client has
+  worker), keyed by the route and the whole call: method, URL, and the headers and body
+  as sent (the Lua plugin keyed by method and URL only).
+  `send_timeout` bounds the whole call with the other two (Rust's client has
   no per-send timeout). The service is called without a `User-Agent`. Extracted
   objects and arrays are sent as `table` (Lua: `table: 0x...`, an address).
 - Forwarding headers, as APISIX 3.21 with `apisix.trusted_addresses`
