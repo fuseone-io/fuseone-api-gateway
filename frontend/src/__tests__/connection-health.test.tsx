@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, it, expect, beforeEach, vi } from "vitest"
-import { render, screen } from "@testing-library/react"
+import { act, render, screen, waitFor } from "@testing-library/react"
 import { NextIntlClientProvider } from "next-intl"
 import messages from "@/i18n/messages/en.json"
 import type { Environment, GatewayHealth } from "@/types/environment"
@@ -13,6 +13,7 @@ vi.mock("@/lib/api-client", () => ({
 
 import { api } from "@/lib/api-client"
 import ConnectionContent from "@/app/(dashboard)/settings/connection/page"
+import { useGatewayHealthStore } from "@/stores/gateway-health-store"
 import { useEnvironmentStore } from "@/stores/environment-store"
 
 const gw: GatewayHealth = {
@@ -30,6 +31,7 @@ const gw: GatewayHealth = {
 }
 
 beforeEach(() => {
+  useGatewayHealthStore.setState({ byEnvironment: {} })
   useEnvironmentStore.setState({
     environments: [{ id: "prod", name: "Production" } as Environment],
     activeEnvironmentId: "prod",
@@ -59,6 +61,47 @@ describe("connection settings health", () => {
     for (const gone of ["etcd", "Memory", "Connections"]) {
       expect(text).not.toContain(gone)
     }
+    view.unmount()
+  })
+
+  it("shows the reason for a retired endpoint and marks partial totals", async () => {
+    const message = "Point this URL at a data plane's /metrics"
+    vi.mocked(api.getEnvironmentHealth)
+      .mockResolvedValueOnce({ available: false, message })
+      .mockResolvedValueOnce({
+        ...gw,
+        partial: true,
+        sources: [
+          { url: "http://a/metrics", available: true, latency_ms: 1 },
+          { url: "http://b/metrics", available: false, latency_ms: 1, message },
+        ],
+      })
+    const view = show()
+    expect(await screen.findByText(message)).toBeTruthy()
+    expect(screen.queryByText("1.2K")).toBeNull()
+    await act(async () => {
+      screen.getByRole("button", { name: "Refresh Health" }).click()
+    })
+    expect(await screen.findByText("1.2K")).toBeTruthy()
+    expect(screen.getByText(/Partial: 1 of 2/)).toBeTruthy()
+    view.unmount()
+  })
+
+  it("shares the pending health read with monitoring", async () => {
+    let finish!: (value: GatewayHealth) => void
+    const pending = new Promise<GatewayHealth>((resolve) => {
+      finish = resolve
+    })
+    vi.mocked(api.getEnvironmentHealth).mockReturnValue(pending)
+    const read = useGatewayHealthStore.getState().fetchHealth("prod")
+    const view = show()
+    await screen.findByRole("button", { name: "Refresh Health" })
+    await act(async () => {
+      finish(gw)
+      await read
+    })
+    await waitFor(() => expect(screen.getByText("1.2K")).toBeTruthy())
+    expect(api.getEnvironmentHealth).toHaveBeenCalledTimes(1)
     view.unmount()
   })
 })

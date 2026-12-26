@@ -30,7 +30,8 @@ import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api-client"
 import { formatNumber } from "@/lib/metrics-utils"
 import { useEnvironmentStore } from "@/stores/environment-store"
-import type { TestConnectionResult, GatewayHealth } from "@/types/environment"
+import { useGatewayHealthStore } from "@/stores/gateway-health-store"
+import type { TestConnectionResult } from "@/types/environment"
 import { toast } from "sonner"
 
 interface TestState {
@@ -38,18 +39,14 @@ interface TestState {
   result: TestConnectionResult | null
 }
 
-interface HealthState {
-  loading: boolean
-  data: GatewayHealth | null
-}
-
 export default function ConnectionContent() {
   const t = useTranslations("settings.connection")
   const tc = useTranslations("common")
+  const tm = useTranslations("monitoring.gateway")
   const { environments, activeEnvironmentId, fetchEnvironments } = useEnvironmentStore()
   const [loading, setLoading] = useState(true)
   const [testStates, setTestStates] = useState<Record<string, TestState>>({})
-  const [healthStates, setHealthStates] = useState<Record<string, HealthState>>({})
+  const { byEnvironment: healthStates, fetchHealth } = useGatewayHealthStore()
 
   const load = useCallback(async () => {
     try {
@@ -59,42 +56,18 @@ export default function ConnectionContent() {
     } finally {
       setLoading(false)
     }
-  }, [fetchEnvironments])
+  }, [fetchEnvironments, t])
 
   useEffect(() => {
     load()
   }, [load])
 
-  // Auto-fetch health for all environments on load
+  // Join any pending monitoring read. Restart after an environment
+  // switch, which cancels requests made under the old selection.
   useEffect(() => {
-    if (!loading && environments.length > 0) {
-      environments.forEach((env) => {
-        if (!healthStates[env.id]) {
-          fetchHealth(env.id)
-        }
-      })
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loading, environments.length])
-
-  const fetchHealth = async (envId: string) => {
-    setHealthStates((prev) => ({
-      ...prev,
-      [envId]: { loading: true, data: null },
-    }))
-    try {
-      const data = await api.getEnvironmentHealth(envId)
-      setHealthStates((prev) => ({
-        ...prev,
-        [envId]: { loading: false, data },
-      }))
-    } catch {
-      setHealthStates((prev) => ({
-        ...prev,
-        [envId]: { loading: false, data: { available: false, message: "Failed to fetch health" } },
-      }))
-    }
-  }
+    if (loading) return
+    for (const env of environments) void fetchHealth(env.id)
+  }, [loading, environments, activeEnvironmentId, fetchHealth])
 
   const handleTest = async (envId: string) => {
     setTestStates((prev) => ({
@@ -262,7 +235,7 @@ export default function ConnectionContent() {
                   <TableHead>{t("requests")}</TableHead>
                   <TableHead>{t("serverErrors")}</TableHead>
                   <TableHead>{t("controlPlaneRevision")}</TableHead>
-                  <TableHead>{tc("status")}</TableHead>
+                  <TableHead>{t("testConnection")}</TableHead>
                   <TableHead className="text-right">{tc("actions")}</TableHead>
                 </TableRow>
               </TableHeader>
@@ -291,6 +264,20 @@ export default function ConnectionContent() {
                             </Badge>
                           )}
                         </div>
+                        {!health?.loading && h && !h.available && (
+                          <div className="mt-1 text-xs text-muted-foreground">
+                            <p>{tm("metricsUnavailable")}</p>
+                            {h.message && <p className="max-w-sm whitespace-normal break-words">{h.message}</p>}
+                          </div>
+                        )}
+                        {!health?.loading && h?.partial && (
+                          <p className="mt-1 text-xs text-amber-700 dark:text-amber-400">
+                            {tm("partial", {
+                              ok: h.sources?.filter((source) => source.available).length ?? 0,
+                              total: h.sources?.length ?? 0,
+                            })}
+                          </p>
+                        )}
                       </TableCell>
                       <TableCell>
                         {health?.loading ? (
