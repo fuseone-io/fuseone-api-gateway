@@ -1,8 +1,14 @@
-.PHONY: dev stop backend frontend portal infra build clean test-plugins sync-plugins plugin-schemas
+.PHONY: dev stop backend frontend portal infra infra-gw build clean test-plugins sync-plugins plugin-schemas
 
 # Start infrastructure (APISIX + etcd + PostgreSQL)
 infra:
 	docker compose up -d
+
+# fuseone-gw fed by the control plane (after `make backend` applied the
+# migrations): certificates once, then the control plane and the gateway
+infra-gw:
+	scripts/dev-control-plane.sh
+	docker compose --profile fuseone-gw up -d
 
 infra-kafka:
 	docker compose --profile kafka up -d
