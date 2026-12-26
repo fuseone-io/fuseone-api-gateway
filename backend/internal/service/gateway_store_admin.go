@@ -583,19 +583,34 @@ func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, bo
 	return status, map[string]any{"key": "/apisix/global_rules/" + id, "value": sent}, nil
 }
 
-// errNoConsumer and errGroupUnchanged end setConsumerGroup's write
-// without writing.
+// errNoConsumer and errGroupChanged end setConsumerGroup's write without
+// writing.
 var (
-	errNoConsumer     = errors.New("no such consumer")
-	errGroupUnchanged = errors.New("group left as it is")
+	errNoConsumer   = errors.New("no such consumer")
+	errGroupChanged = errors.New("the consumer's group changed meanwhile")
 )
 
-// setConsumerGroup sets the consumer's group_id to what change returns for
-// the one stored, when it says to: read, decided and written under the
-// revision lock, so an edit or a deletion made meanwhile is not undone.
-// errNoConsumer when the consumer is not there, errGroupUnchanged when
-// change kept the group.
-func (a *storeAdmin) setConsumerGroup(ctx context.Context, username string, change func(current string) (string, bool)) error {
+// consumerGroup is the stored consumer's group_id: found false when there
+// is no such consumer.
+func (a *storeAdmin) consumerGroup(ctx context.Context, username string) (group string, found bool, err error) {
+	stored, found, err := a.store.Get(ctx, a.env, "consumers", username)
+	if err != nil || !found {
+		return "", found, err
+	}
+	var consumer map[string]any
+	if err := json.Unmarshal(stored, &consumer); err != nil {
+		return "", true, err
+	}
+	group, _ = consumer["group_id"].(string)
+	return group, true, nil
+}
+
+// setConsumerGroup sets the consumer's group_id to group ("" removes it)
+// when it is still expect: read, compared and written under the revision
+// lock, so an edit or a deletion made meanwhile is not undone.
+// errNoConsumer when the consumer is gone, errGroupChanged when its group
+// is no longer expect.
+func (a *storeAdmin) setConsumerGroup(ctx context.Context, username, expect, group string) error {
 	prepare := func(r repository.Reader) (json.RawMessage, error) {
 		stored, found, err := r.Get("consumers", username)
 		if err != nil {
@@ -608,10 +623,8 @@ func (a *storeAdmin) setConsumerGroup(ctx context.Context, username string, chan
 		if err := json.Unmarshal(stored, &consumer); err != nil {
 			return nil, err
 		}
-		current, _ := consumer["group_id"].(string)
-		group, ok := change(current)
-		if !ok {
-			return nil, errGroupUnchanged
+		if current, _ := consumer["group_id"].(string); current != expect {
+			return nil, errGroupChanged
 		}
 		if group != "" {
 			consumer["group_id"] = group

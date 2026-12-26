@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,10 @@ const subscriptionColumns = `id, consumer_username, api_definition_id, plan_id,
 
 type SubscriptionRepository struct {
 	pool *pgxpool.Pool
+
+	lockOnce sync.Once
+	locks    *pgxpool.Pool
+	lockErr  error
 }
 
 func NewSubscriptionRepository(pool *pgxpool.Pool) *SubscriptionRepository {
@@ -155,115 +160,147 @@ func (r *SubscriptionRepository) SetReactivated(ctx context.Context, id uuid.UUI
 		`UPDATE subscriptions SET status = 'active', updated_at = NOW() WHERE id = $1 AND status = 'suspended'`, id)
 }
 
-// Status is the subscription's status now.
-func (r *SubscriptionRepository) Status(ctx context.Context, id uuid.UUID) (string, error) {
-	var status string
-	err := r.pool.QueryRow(ctx, `SELECT status FROM subscriptions WHERE id = $1`, id).Scan(&status)
-	return status, err
+// DesiredPlan is the plan the consumer's group should be in env: that of
+// its latest approved active subscription whose API is deployed there (in
+// the default environment while it is deployed nowhere); "" for none.
+func (r *SubscriptionRepository) DesiredPlan(ctx context.Context, consumer string, env uuid.UUID) (string, error) {
+	var plan string
+	err := r.pool.QueryRow(ctx,
+		`SELECT s.plan_id FROM subscriptions s
+		 WHERE s.consumer_username = $1 AND s.status = 'active' AND s.plan_id <> ''
+		   AND (EXISTS (SELECT 1 FROM api_deployments d
+		                WHERE d.api_definition_id = s.api_definition_id AND d.environment_id = $2)
+		        OR (NOT EXISTS (SELECT 1 FROM api_deployments d WHERE d.api_definition_id = s.api_definition_id)
+		            AND EXISTS (SELECT 1 FROM environments e WHERE e.id = $2 AND e.is_default)))
+		 ORDER BY s.approved_at DESC NULLS LAST, s.id
+		 LIMIT 1`, consumer, env).Scan(&plan)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return plan, err
 }
 
-// GrantedEnvironments are the environments of the subscription's grants.
-func (r *SubscriptionRepository) GrantedEnvironments(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
+// PlanGrant is a consumer group a subscription manages: Plan is the group,
+// Pending a write intended or failed.
+type PlanGrant struct {
+	Plan    string
+	Pending bool
+}
+
+// Grant is the managed group of the consumer in env, nil for none.
+func (r *SubscriptionRepository) Grant(ctx context.Context, env uuid.UUID, consumer string) (*PlanGrant, error) {
+	var g PlanGrant
+	err := r.pool.QueryRow(ctx,
+		`SELECT plan_id, pending FROM consumer_plan_grants WHERE environment_id = $1 AND consumer_username = $2`,
+		env, consumer).Scan(&g.Plan, &g.Pending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &g, nil
+}
+
+// PutGrant records the consumer's managed group in env.
+func (r *SubscriptionRepository) PutGrant(ctx context.Context, env uuid.UUID, consumer, plan string, pending bool) error {
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO consumer_plan_grants (environment_id, consumer_username, plan_id, pending)
+		 VALUES ($1, $2, $3, $4)
+		 ON CONFLICT (environment_id, consumer_username)
+		 DO UPDATE SET plan_id = EXCLUDED.plan_id, pending = EXCLUDED.pending, updated_at = NOW()`,
+		env, consumer, plan, pending)
+	return err
+}
+
+// MarkGrantPending records that the consumer's managed group in env is
+// still to settle.
+func (r *SubscriptionRepository) MarkGrantPending(ctx context.Context, env uuid.UUID, consumer string) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE consumer_plan_grants SET pending = TRUE, updated_at = NOW()
+		 WHERE environment_id = $1 AND consumer_username = $2`, env, consumer)
+	return err
+}
+
+// DeleteGrant records that the consumer's group in env is no longer
+// managed.
+func (r *SubscriptionRepository) DeleteGrant(ctx context.Context, env uuid.UUID, consumer string) error {
+	_, err := r.pool.Exec(ctx,
+		`DELETE FROM consumer_plan_grants WHERE environment_id = $1 AND consumer_username = $2`, env, consumer)
+	return err
+}
+
+// GrantEnvironments are the environments where the consumer has a managed
+// group.
+func (r *SubscriptionRepository) GrantEnvironments(ctx context.Context, consumer string) ([]uuid.UUID, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT environment_id FROM subscription_grants WHERE subscription_id = $1 ORDER BY granted_at, environment_id`, id)
+		`SELECT environment_id FROM consumer_plan_grants WHERE consumer_username = $1 ORDER BY environment_id`, consumer)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
-// GrantIfActive records the subscription's grant in env while it is
-// active: false, and nothing recorded, when it is not. The subscription's
-// row is held meanwhile, so a transition out of active waits for the grant
-// and then finds it.
-func (r *SubscriptionRepository) GrantIfActive(ctx context.Context, id, env uuid.UUID) (bool, error) {
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(ctx)
-	var status string
-	if err := tx.QueryRow(ctx, `SELECT status FROM subscriptions WHERE id = $1 FOR SHARE`, id).Scan(&status); err != nil {
-		return false, err
-	}
-	if status != "active" {
-		return false, nil
-	}
-	if _, err := tx.Exec(ctx,
-		`INSERT INTO subscription_grants (subscription_id, environment_id) VALUES ($1, $2) ON CONFLICT DO NOTHING`,
-		id, env); err != nil {
-		return false, err
-	}
-	return true, tx.Commit(ctx)
-}
-
-// Ungrant removes the subscription's grant in env.
-func (r *SubscriptionRepository) Ungrant(ctx context.Context, id, env uuid.UUID) error {
-	_, err := r.pool.Exec(ctx,
-		`DELETE FROM subscription_grants WHERE subscription_id = $1 AND environment_id = $2`, id, env)
-	return err
-}
-
-// OtherActiveGrants counts the grants in env of the consumer's other
-// active subscriptions to the plan.
-func (r *SubscriptionRepository) OtherActiveGrants(ctx context.Context, consumer, plan string, env, exclude uuid.UUID) (int, error) {
-	var n int
-	err := r.pool.QueryRow(ctx,
-		`SELECT COUNT(*) FROM subscription_grants g JOIN subscriptions s ON s.id = g.subscription_id
-		 WHERE s.consumer_username = $1 AND s.plan_id = $2 AND g.environment_id = $3
-		   AND s.status = 'active' AND s.id <> $4`,
-		consumer, plan, env, exclude).Scan(&n)
-	return n, err
-}
-
-// PendingRelease is a grant of a subscription no longer active.
-type PendingRelease struct {
-	Subscription model.Subscription
-	Environment  uuid.UUID
-}
-
-// PendingReleases are the grants of subscriptions no longer active: plans
-// still to take away.
-func (r *SubscriptionRepository) PendingReleases(ctx context.Context) ([]PendingRelease, error) {
+// GrantedEnvironments are the environments where the subscription's
+// consumer has its plan's group managed.
+func (r *SubscriptionRepository) GrantedEnvironments(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT g.environment_id, s.id FROM subscription_grants g JOIN subscriptions s ON s.id = g.subscription_id
-		 WHERE s.status <> 'active' ORDER BY g.granted_at`)
+		`SELECT g.environment_id FROM consumer_plan_grants g
+		 JOIN subscriptions s ON s.consumer_username = g.consumer_username AND s.plan_id = g.plan_id
+		 WHERE s.id = $1 ORDER BY g.environment_id`, id)
 	if err != nil {
 		return nil, err
 	}
-	type pair struct {
-		env, sub uuid.UUID
-	}
-	pairs, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (pair, error) {
-		var p pair
-		return p, row.Scan(&p.env, &p.sub)
-	})
-	if err != nil {
-		return nil, err
-	}
-	var out []PendingRelease
-	for _, p := range pairs {
-		sub, err := r.GetByID(ctx, p.sub)
-		if err != nil {
-			return nil, err
-		}
-		if sub != nil {
-			out = append(out, PendingRelease{Subscription: *sub, Environment: p.env})
-		}
-	}
-	return out, nil
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
-// LockGrants holds, across replicas, the grants of the consumer in env:
-// a plan is given and taken away there one subscription at a time. unlock
-// lets them go.
+// PendingGrant names a consumer's managed group still to settle.
+type PendingGrant struct {
+	Environment uuid.UUID
+	Consumer    string
+}
+
+// PendingGrants are the managed groups still to settle.
+func (r *SubscriptionRepository) PendingGrants(ctx context.Context) ([]PendingGrant, error) {
+	rows, err := r.pool.Query(ctx,
+		`SELECT environment_id, consumer_username FROM consumer_plan_grants WHERE pending ORDER BY updated_at`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (PendingGrant, error) {
+		var p PendingGrant
+		return p, row.Scan(&p.Environment, &p.Consumer)
+	})
+}
+
+// lockPool holds the advisory locks: a waiter holds one of its few
+// connections, never one of the pool the holders work with, so a burst of
+// waiters cannot starve the holder of the connections it needs.
+func (r *SubscriptionRepository) lockPool(ctx context.Context) (*pgxpool.Pool, error) {
+	r.lockOnce.Do(func() {
+		cfg := r.pool.Config()
+		cfg.MaxConns = max(1, min(4, cfg.MaxConns/4))
+		cfg.MinConns = 0
+		r.locks, r.lockErr = pgxpool.NewWithConfig(context.WithoutCancel(ctx), cfg)
+	})
+	return r.locks, r.lockErr
+}
+
+// LockGrants holds, across replicas, the consumer's group in env: it is
+// reconciled there by one caller at a time. unlock lets it go.
 func (r *SubscriptionRepository) LockGrants(ctx context.Context, consumer string, env uuid.UUID) (unlock func(), err error) {
-	conn, err := r.pool.Acquire(ctx)
+	locks, err := r.lockPool(ctx)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := locks.Acquire(ctx)
 	if err != nil {
 		return nil, err
 	}
 	key := "subscription-grants:" + consumer + ":" + env.String()
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, key); err != nil {
+		// a wait cut short may still be queued: the connection goes with it
+		_ = conn.Conn().Close(context.WithoutCancel(ctx))
 		conn.Release()
 		return nil, err
 	}
