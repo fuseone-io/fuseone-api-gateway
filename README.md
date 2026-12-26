@@ -104,9 +104,20 @@ This release has no APISIX engine. Its migrations refuse to run while an environ
 1. Pause edits and back up Postgres, etcd and the configuration, including `GATEWAY_CONFIG_KEY`.
 2. For each environment still on `apisix`, check that the console's copy matches the live Admin API. If it does not, use that dual-engine build to run `control-plane import --env <slug>` with the same configuration key. The Admin API cannot return private keys, so check certificates separately.
 3. Switch the environment to `fuseone-gw` in Settings > Environments, and verify the routes and the revision each data plane serves.
-4. Upgrade. A fresh install starts on `fuseone-gw` with nothing to move.
+4. Follow the [migration 000054 upgrade procedure](#upgrading-across-migration-000054). A fresh install starts on `fuseone-gw` with nothing to move.
 
 [`deploy/demo/README.md`](deploy/demo/README.md#moving-an-existing-install-off-apisix) has the same steps for the demo kit.
+
+### Upgrading across migration 000054
+
+This is a one-time maintenance window for the management API. The first new `gateway-api` process migrates Postgres at startup. Older replicas may keep returning HTTP 200 from `/health/ready` while their queries fail. An old replica can even produce an empty backup.
+
+1. Finish the engine switch above if necessary. Pause configuration changes and backup jobs. Back up Postgres and retain the current `GATEWAY_CONFIG_KEY`.
+2. Stop **all** older `gateway-api` replicas sharing this database before starting a new one. With Helm, scale the backend Deployment to zero, wait for the old pods to terminate and prevent any autoscaler from restarting them. Skip the usual rolling update for this transition.
+3. Upgrade the backend and console together, using matching image versions. Restore the desired backend replica count. Verify that `GET /api/environments` returns the expected slugs and that deployed routes still have their IDs. Check the environment list in a new backup before resuming scheduled jobs.
+4. To roll back, stop the new backend replicas and restore the pre-upgrade database before starting the old version. A Helm rollback alone leaves the new schema in place. The down SQL reverses the ID and plugin renames but cannot recover the deleted connection values or the old `apisix` setting.
+
+Update clients to read `service_id`, `route_ids` and `plugins` in place of `apisix_service_id`, `apisix_route_ids` and `apisix_plugins`. For this release only, Event API creation and updates accept `apisix_plugins` as an input alias. Sending both spellings returns HTTP 400. Use `gateway` in readiness responses. Remove `admin_url`, `api_key` and `control_url` from environment payloads. Writes to `/api/settings/apisix` return HTTP 410.
 
 ---
 
