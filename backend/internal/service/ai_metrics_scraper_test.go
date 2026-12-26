@@ -15,7 +15,7 @@ import (
 // and model; deltas between scrapes, per model.
 func TestProcessAIMetrics_FuseoneGw(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.setRoutes(map[string]string{"Chat": "00000000000000000030"})
+	resolver.setRoutes(map[string]string{"00000000000000000030": "Chat"})
 	s := NewAIMetricsScraper(nil, nil, nil, resolver, zap.NewNop())
 	scrape := func(prompt, completion, other int) {
 		families, err := parseFamilies(strings.NewReader(fmt.Sprintf(`# TYPE fuseone_gw_llm_prompt_tokens_total counter
@@ -51,5 +51,27 @@ fuseone_gw_llm_completion_tokens_total{route="00000000000000000030",node="primar
 		default:
 			t.Errorf("model %q", r.Model)
 		}
+	}
+}
+
+// The older gateway's token families are no longer read: a source still
+// serving them counts nothing.
+func TestProcessAIMetrics_OlderGatewayIsNotRead(t *testing.T) {
+	s := NewAIMetricsScraper(nil, nil, nil, NewRouteNameResolver(nil, zap.NewNop()), zap.NewNop())
+	for _, n := range []int{5, 9} {
+		families, err := parseFamilies(strings.NewReader(fmt.Sprintf(`# TYPE apisix_ai_llm_prompt_tokens_total counter
+apisix_ai_llm_prompt_tokens_total{route="chat",ai_provider="openai",ai_model="gpt-x",consumer="alice"} %[1]d
+# TYPE apisix_ai_llm_completion_tokens_total counter
+apisix_ai_llm_completion_tokens_total{route="chat",ai_provider="openai",ai_model="gpt-x",consumer="alice"} %[1]d
+# TYPE apisix_ai_llm_requests_total counter
+apisix_ai_llm_requests_total{route="chat",ai_provider="openai",ai_model="gpt-x",consumer="alice"} %[1]d
+`, n)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processAIMetrics(families)
+	}
+	if rows := s.buildRows(); len(rows) != 0 {
+		t.Errorf("rows from the older gateway: %+v", rows)
 	}
 }

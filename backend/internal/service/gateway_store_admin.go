@@ -136,6 +136,9 @@ func (a *storeAdmin) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Body != nil {
 		defer req.Body.Close()
 	}
+	if a.store == nil {
+		return nil, errNoStore
+	}
 	path, ok := strings.CutPrefix(req.URL.Path, "/apisix/admin/")
 	if !ok {
 		return refuseTransport{}.RoundTrip(req)

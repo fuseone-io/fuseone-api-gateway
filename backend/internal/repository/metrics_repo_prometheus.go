@@ -16,17 +16,10 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-// RouteIDResolver resolves route UUIDs back to APISIX route names.
-// Used by PrometheusMetricsRepository to build PromQL label selectors
-// since APISIX exports route names (not IDs) in its Prometheus metrics.
+// RouteIDResolver names the route IDs the data planes label their
+// metrics with.
 type RouteIDResolver interface {
 	ReverseLookup(id string) string
-}
-
-// RouteNameResolver, when the resolver is one, turns the route names APISIX
-// labels its metrics with into route IDs.
-type RouteNameResolver interface {
-	Resolve(name string) string
 }
 
 // promFamilies are the metric families a gateway's HTTP traffic is read
@@ -34,14 +27,12 @@ type RouteNameResolver interface {
 type promFamilies struct {
 	status, bandwidth, latency, latencyType string
 	toMs                                    string
-	// whether routes are labelled by ID (else by name)
-	byID bool
 }
 
 var (
 	// fuseone-gw's: by route ID, the request's latency, in seconds
 	gwFamilies = promFamilies{status: "fuseone_gw_http_status_total", bandwidth: "fuseone_gw_bandwidth_bytes_total",
-		latency: "fuseone_gw_http_latency_seconds", latencyType: "request", toMs: " * 1000", byID: true}
+		latency: "fuseone_gw_http_latency_seconds", latencyType: "request", toMs: " * 1000"}
 )
 
 // expand fills a query's {{status}}, {{bandwidth}}, {{latency}},
@@ -68,7 +59,7 @@ func NewPrometheusMetricsRepository(client *PrometheusClient, resolver RouteIDRe
 	}
 }
 
-// BatchUpsertMinute is a no-op — Prometheus scrapes APISIX directly.
+// BatchUpsertMinute is a no-op — Prometheus scrapes the data planes directly.
 func (r *PrometheusMetricsRepository) BatchUpsertMinute(_ context.Context, _ []model.MetricsRow) error {
 	return nil
 }
@@ -92,7 +83,7 @@ func (r *PrometheusMetricsRepository) CleanupExpired(_ context.Context, _, _ int
 func (r *PrometheusMetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter) ([]model.TimeSeriesPoint, error) {
 	start, end, step := r.resolveTimeRange(filter)
 	f := gwFamilies
-	routeSel := r.selector(f, filter)
+	routeSel := selector(filter)
 
 	// Query requests by status class
 	q2xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"2.."%s}[%s]))`, routeSel, stepStr(step)))
@@ -181,7 +172,7 @@ func (r *PrometheusMetricsRepository) TimeSeries(ctx context.Context, filter Met
 func (r *PrometheusMetricsRepository) Summary(ctx context.Context, filter MetricsFilter) (*model.MetricsSummary, error) {
 	rangeStr := r.resolveRangeStr(filter)
 	f := gwFamilies
-	routeSel := r.selector(f, filter)
+	routeSel := selector(filter)
 
 	// Total requests by status class
 	q2xx := f.expand(fmt.Sprintf(`sum(increase({{status}}{code=~"2.."%s}[%s])) or vector(0)`, routeSel, rangeStr))
@@ -231,7 +222,7 @@ func (r *PrometheusMetricsRepository) Summary(ctx context.Context, filter Metric
 func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter MetricsFilter, limit int) ([]model.TopRoute, error) {
 	rangeStr := r.resolveRangeStr(filter)
 	f := gwFamilies
-	routeSel := r.selector(f, filter)
+	routeSel := selector(filter)
 
 	// Top routes by total requests
 	qTotal := f.expand(fmt.Sprintf(`topk(%d, sum by (route) (increase({{status}}{route!=""%s}[%s])))`, limit, routeSel, rangeStr))
@@ -264,7 +255,7 @@ func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter Metr
 			if routeName == "" || val <= 0 {
 				continue
 			}
-			id, name := r.route(f, routeName)
+			id, name := r.route(routeName)
 			routeMap[routeName] = &model.TopRoute{
 				RouteID:       id,
 				RouteName:     name,
@@ -313,7 +304,7 @@ func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter Metr
 func (r *PrometheusMetricsRepository) TopConsumers(ctx context.Context, filter MetricsFilter, limit int) ([]model.TopConsumer, error) {
 	rangeStr := r.resolveRangeStr(filter)
 	f := gwFamilies
-	routeSel := r.selector(f, filter)
+	routeSel := selector(filter)
 
 	qTotal := f.expand(fmt.Sprintf(`topk(%d, sum by (consumer) (increase({{status}}{consumer!=""%s}[%s])))`, limit, routeSel, rangeStr))
 	qErrors := f.expand(fmt.Sprintf(`sum by (consumer) (increase({{status}}{code=~"[45].."%s, consumer!=""}[%s]))`, routeSel, rangeStr))
@@ -445,19 +436,12 @@ func (r *PrometheusMetricsRepository) resolveRangeStr(f MetricsFilter) string {
 	}
 }
 
-// selector is the filter's label matchers, each after a comma: routes
-// (by ID on fuseone-gw, else by name) and consumers. Empty without filters.
-func (r *PrometheusMetricsRepository) selector(f promFamilies, filter MetricsFilter) string {
+// selector is the filter's label matchers, each after a comma: routes (by
+// ID) and consumers. Empty without filters.
+func selector(filter MetricsFilter) string {
 	var sel strings.Builder
 	if len(filter.RouteIDs) > 0 {
-		names := make([]string, 0, len(filter.RouteIDs))
-		for _, id := range filter.RouteIDs {
-			if !f.byID && r.resolver != nil {
-				id = r.resolver.ReverseLookup(id)
-			}
-			names = append(names, id)
-		}
-		sel.WriteString(`, route=~` + promRegexAlternatives(names))
+		sel.WriteString(`, route=~` + promRegexAlternatives(filter.RouteIDs))
 	}
 	if len(filter.ConsumerNames) > 0 {
 		sel.WriteString(`, consumer=~` + promRegexAlternatives(filter.ConsumerNames))
@@ -466,17 +450,11 @@ func (r *PrometheusMetricsRepository) selector(f promFamilies, filter MetricsFil
 }
 
 // route is the ID and name of the route a series is labelled with.
-func (r *PrometheusMetricsRepository) route(f promFamilies, label string) (id, name string) {
-	if f.byID {
-		if r.resolver == nil {
-			return label, label
-		}
-		return label, r.resolver.ReverseLookup(label)
+func (r *PrometheusMetricsRepository) route(id string) (string, string) {
+	if r.resolver == nil {
+		return id, id
 	}
-	if n, ok := r.resolver.(RouteNameResolver); ok {
-		return n.Resolve(label), label
-	}
-	return label, label
+	return id, r.resolver.ReverseLookup(id)
 }
 
 // queryScalar executes an instant query and returns a single float value.

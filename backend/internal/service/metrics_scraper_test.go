@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-
 	"github.com/fuseone/api-gateway/internal/model"
 	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
@@ -25,33 +24,31 @@ import (
 var _ model.MetricsRow
 
 func TestParseFamilies(t *testing.T) {
-	input := `# HELP apisix_http_status HTTP status codes per service in APISIX
-# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="test",matched_uri="/test/*",matched_host="",service="",consumer="",node="172.22.0.1:80"} 5
-apisix_http_status{code="404",route="test",matched_uri="/test/*",matched_host="",service="",consumer="",node="172.22.0.1:80"} 2
-apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_host="",service="",consumer="",node="172.22.0.2:80"} 10
-# HELP apisix_bandwidth Total bandwidth in bytes
-# TYPE apisix_bandwidth counter
-apisix_bandwidth{type="ingress",route="test",service="",consumer="",node="172.22.0.1:80"} 12345
-apisix_bandwidth{type="egress",route="test",service="",consumer="",node="172.22.0.1:80"} 67890
+	input := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="test",service="",consumer="",node="172.22.0.1:80"} 5
+fuseone_gw_http_status_total{code="404",route="test",service="",consumer="",node="172.22.0.1:80"} 2
+fuseone_gw_http_status_total{code="200",route="orders",service="",consumer="",node="172.22.0.2:80"} 10
+# TYPE fuseone_gw_bandwidth_bytes_total counter
+fuseone_gw_bandwidth_bytes_total{type="ingress",route="test",service="",consumer="",node="172.22.0.1:80"} 12345
+fuseone_gw_bandwidth_bytes_total{type="egress",route="test",service="",consumer="",node="172.22.0.1:80"} 67890
 `
 	families, err := parseFamilies(strings.NewReader(input))
 	if err != nil {
 		t.Fatalf("parse error: %v", err)
 	}
 
-	if _, ok := families["apisix_http_status"]; !ok {
-		t.Fatal("expected apisix_http_status family")
+	if _, ok := families["fuseone_gw_http_status_total"]; !ok {
+		t.Fatal("expected fuseone_gw_http_status_total family")
 	}
-	if len(families["apisix_http_status"].Metric) != 3 {
-		t.Errorf("expected 3 metrics in apisix_http_status, got %d", len(families["apisix_http_status"].Metric))
+	if len(families["fuseone_gw_http_status_total"].Metric) != 3 {
+		t.Errorf("expected 3 metrics in fuseone_gw_http_status_total, got %d", len(families["fuseone_gw_http_status_total"].Metric))
 	}
 
-	if _, ok := families["apisix_bandwidth"]; !ok {
-		t.Fatal("expected apisix_bandwidth family")
+	if _, ok := families["fuseone_gw_bandwidth_bytes_total"]; !ok {
+		t.Fatal("expected fuseone_gw_bandwidth_bytes_total family")
 	}
-	if len(families["apisix_bandwidth"].Metric) != 2 {
-		t.Errorf("expected 2 metrics in apisix_bandwidth, got %d", len(families["apisix_bandwidth"].Metric))
+	if len(families["fuseone_gw_bandwidth_bytes_total"].Metric) != 2 {
+		t.Errorf("expected 2 metrics in fuseone_gw_bandwidth_bytes_total, got %d", len(families["fuseone_gw_bandwidth_bytes_total"].Metric))
 	}
 }
 
@@ -127,13 +124,12 @@ func TestComputePercentile_EmptyBuckets(t *testing.T) {
 }
 
 func TestProcessMetrics_StatusCodes(t *testing.T) {
-	input := `# HELP apisix_http_status HTTP status codes
-# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 100
-apisix_http_status{code="201",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 20
-apisix_http_status{code="404",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 5
-apisix_http_status{code="500",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 3
-apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 2
+	input := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 100
+fuseone_gw_http_status_total{code="201",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 20
+fuseone_gw_http_status_total{code="404",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 5
+fuseone_gw_http_status_total{code="500",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 3
+fuseone_gw_http_status_total{code="301",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 2
 `
 	families, _ := parseFamilies(strings.NewReader(input))
 
@@ -148,13 +144,12 @@ apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host=""
 	}
 
 	// Second scrape with increased values -> produces deltas
-	input2 := `# HELP apisix_http_status HTTP status codes
-# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 110
-apisix_http_status{code="201",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 25
-apisix_http_status{code="404",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 8
-apisix_http_status{code="500",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 4
-apisix_http_status{code="301",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 3
+	input2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 110
+fuseone_gw_http_status_total{code="201",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 25
+fuseone_gw_http_status_total{code="404",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 8
+fuseone_gw_http_status_total{code="500",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 4
+fuseone_gw_http_status_total{code="301",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 3
 `
 	families2, _ := parseFamilies(strings.NewReader(input2))
 	s.processMetrics(families2)
@@ -194,11 +189,11 @@ func TestProcessMetrics_CounterDelta(t *testing.T) {
 		accumulators: make(map[string]*routeAccumulator),
 	}
 
-	scrape1 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 50
+	scrape1 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="test",service="",consumer="",node="10.0.0.1:80"} 50
 `
-	scrape2 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 75
+	scrape2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="test",service="",consumer="",node="10.0.0.1:80"} 75
 `
 
 	families1, _ := parseFamilies(strings.NewReader(scrape1))
@@ -222,22 +217,22 @@ func TestProcessMetrics_CounterReset(t *testing.T) {
 	}
 
 	// First scrape: counter at 100
-	scrape1 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 100
+	scrape1 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="test",service="",consumer="",node="10.0.0.1:80"} 100
 `
 	families1, _ := parseFamilies(strings.NewReader(scrape1))
 	s.processMetrics(families1)
 
 	// Second scrape: counter at 150 (normal)
-	scrape2 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 150
+	scrape2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="test",service="",consumer="",node="10.0.0.1:80"} 150
 `
 	families2, _ := parseFamilies(strings.NewReader(scrape2))
 	s.processMetrics(families2)
 
-	// Third scrape: counter at 10 (APISIX restart — counter reset)
-	scrape3 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="test",matched_uri="/t/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 10
+	// Third scrape: counter at 10 (the data plane restarted: counter reset)
+	scrape3 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="test",service="",consumer="",node="10.0.0.1:80"} 10
 `
 	families3, _ := parseFamilies(strings.NewReader(scrape3))
 	s.processMetrics(families3)
@@ -259,40 +254,40 @@ func TestFlush_ProducesCorrectRows(t *testing.T) {
 	}
 
 	// Simulate two scrapes for a route
-	scrape1 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 100
-# TYPE apisix_bandwidth counter
-apisix_bandwidth{type="ingress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 5000
-apisix_bandwidth{type="egress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 10000
-# TYPE apisix_http_latency histogram
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="1"} 0
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="5"} 5
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="10"} 20
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="25"} 40
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="50"} 80
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="100"} 95
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="+Inf"} 100
-apisix_http_latency_sum{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80"} 2500
-apisix_http_latency_count{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80"} 100
+	scrape1 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 100
+# TYPE fuseone_gw_bandwidth_bytes_total counter
+fuseone_gw_bandwidth_bytes_total{type="ingress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 5000
+fuseone_gw_bandwidth_bytes_total{type="egress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 10000
+# TYPE fuseone_gw_http_latency_seconds histogram
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.001"} 0
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.005"} 5
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.01"} 20
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.025"} 40
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.05"} 80
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.1"} 95
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="+Inf"} 100
+fuseone_gw_http_latency_seconds_sum{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 2.5
+fuseone_gw_http_latency_seconds_count{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 100
 `
 	families1, _ := parseFamilies(strings.NewReader(scrape1))
 	s.processMetrics(families1)
 
-	scrape2 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 120
-# TYPE apisix_bandwidth counter
-apisix_bandwidth{type="ingress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 6000
-apisix_bandwidth{type="egress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 12000
-# TYPE apisix_http_latency histogram
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="1"} 0
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="5"} 6
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="10"} 24
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="25"} 50
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="50"} 100
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="100"} 115
-apisix_http_latency_bucket{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80",le="+Inf"} 120
-apisix_http_latency_sum{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80"} 3000
-apisix_http_latency_count{type="apisix",route="api-v1",service_id="",consumer="",node="10.0.0.1:80"} 120
+	scrape2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 120
+# TYPE fuseone_gw_bandwidth_bytes_total counter
+fuseone_gw_bandwidth_bytes_total{type="ingress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 6000
+fuseone_gw_bandwidth_bytes_total{type="egress",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 12000
+# TYPE fuseone_gw_http_latency_seconds histogram
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.001"} 0
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.005"} 6
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.01"} 24
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.025"} 50
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.05"} 100
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="0.1"} 115
+fuseone_gw_http_latency_seconds_bucket{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80",le="+Inf"} 120
+fuseone_gw_http_latency_seconds_sum{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 3
+fuseone_gw_http_latency_seconds_count{type="request",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 120
 `
 	families2, _ := parseFamilies(strings.NewReader(scrape2))
 	s.processMetrics(families2)
@@ -320,9 +315,13 @@ apisix_http_latency_count{type="apisix",route="api-v1",service_id="",consumer=""
 	if row.BandwidthEgress != 2000 {
 		t.Errorf("expected bandwidth_egress=2000, got %d", row.BandwidthEgress)
 	}
-	// Latency: p50 should be reasonable (delta of 20 requests in histogram)
-	if row.LatencyP50 <= 0 {
-		t.Errorf("expected positive latency_p50, got %f", row.LatencyP50)
+	// Latency, in milliseconds: 0.5 s over the 20 requests, the median in
+	// the 10-25 ms bucket
+	if row.LatencyCount != 20 || math.Abs(row.LatencySum-500) > 1e-6 {
+		t.Errorf("latency sum %v count %d, want 500 ms over 20", row.LatencySum, row.LatencyCount)
+	}
+	if row.LatencyP50 <= 10 || row.LatencyP50 > 25 {
+		t.Errorf("expected latency_p50 in (10, 25] ms, got %f", row.LatencyP50)
 	}
 }
 
@@ -332,19 +331,19 @@ func TestProcessMetrics_ConsumerLabel(t *testing.T) {
 	}
 
 	// Scrape 1: two consumers on the same route
-	scrape1 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="app-mobile",node="10.0.0.1:80"} 50
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="app-web",node="10.0.0.1:80"} 30
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 20
+	scrape1 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="app-mobile",node="10.0.0.1:80"} 50
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="app-web",node="10.0.0.1:80"} 30
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 20
 `
 	families1, _ := parseFamilies(strings.NewReader(scrape1))
 	s.processMetrics(families1)
 
 	// Scrape 2: counters increase
-	scrape2 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="app-mobile",node="10.0.0.1:80"} 70
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="app-web",node="10.0.0.1:80"} 45
-apisix_http_status{code="200",route="api-v1",matched_uri="/v1/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 25
+	scrape2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="app-mobile",node="10.0.0.1:80"} 70
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="app-web",node="10.0.0.1:80"} 45
+fuseone_gw_http_status_total{code="200",route="api-v1",service="",consumer="",node="10.0.0.1:80"} 25
 `
 	families2, _ := parseFamilies(strings.NewReader(scrape2))
 	s.processMetrics(families2)
@@ -391,16 +390,16 @@ func TestFlush_ConsumerInRows(t *testing.T) {
 		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
 	}
 
-	scrape1 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_host="",service="",consumer="app-mobile",node="10.0.0.1:80"} 100
-apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 50
+	scrape1 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="orders",service="",consumer="app-mobile",node="10.0.0.1:80"} 100
+fuseone_gw_http_status_total{code="200",route="orders",service="",consumer="",node="10.0.0.1:80"} 50
 `
 	families1, _ := parseFamilies(strings.NewReader(scrape1))
 	s.processMetrics(families1)
 
-	scrape2 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_host="",service="",consumer="app-mobile",node="10.0.0.1:80"} 120
-apisix_http_status{code="200",route="orders",matched_uri="/orders/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 60
+	scrape2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="orders",service="",consumer="app-mobile",node="10.0.0.1:80"} 120
+fuseone_gw_http_status_total{code="200",route="orders",service="",consumer="",node="10.0.0.1:80"} 60
 `
 	families2, _ := parseFamilies(strings.NewReader(scrape2))
 	s.processMetrics(families2)
@@ -441,17 +440,17 @@ func TestProcessMetrics_MultiNode(t *testing.T) {
 	}
 
 	// Scrape 1: two nodes, each with different counter values
-	scrape1 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 50
-apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",service="",consumer="",node="10.0.0.2:80"} 30
+	scrape1 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api",service="",consumer="",node="10.0.0.1:80"} 50
+fuseone_gw_http_status_total{code="200",route="api",service="",consumer="",node="10.0.0.2:80"} 30
 `
 	families1, _ := parseFamilies(strings.NewReader(scrape1))
 	s.processMetrics(families1)
 
 	// Scrape 2: node1 got 5 more requests, node2 got 3 more
-	scrape2 := `# TYPE apisix_http_status counter
-apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} 55
-apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",service="",consumer="",node="10.0.0.2:80"} 33
+	scrape2 := `# TYPE fuseone_gw_http_status_total counter
+fuseone_gw_http_status_total{code="200",route="api",service="",consumer="",node="10.0.0.1:80"} 55
+fuseone_gw_http_status_total{code="200",route="api",service="",consumer="",node="10.0.0.2:80"} 33
 `
 	families2, _ := parseFamilies(strings.NewReader(scrape2))
 	s.processMetrics(families2)
@@ -469,7 +468,7 @@ apisix_http_status{code="200",route="api",matched_uri="/api/*",matched_host="",s
 // fuseone-gw exports its own families, labelled by route ID and in seconds.
 func TestProcessMetrics_FuseoneGw(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.setRoutes(map[string]string{"Orders API - List orders": "00000000000000000020"})
+	resolver.setRoutes(map[string]string{"00000000000000000020": "Orders API - List orders"})
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
 		routeResolver: resolver,
@@ -510,7 +509,7 @@ fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
 	if r.RequestsTotal != 35 || r.Status2xx != 30 || r.Status4xx != 5 {
 		t.Errorf("counts: total %d 2xx %d 4xx %d", r.RequestsTotal, r.Status2xx, r.Status4xx)
 	}
-	// seconds become milliseconds, as APISIX reports them
+	// seconds become milliseconds, the unit the metrics are stored in
 	if r.LatencyCount != 25 || math.Abs(r.LatencySum-100) > 1e-6 {
 		t.Errorf("latency sum %v count %d, want 100 ms over 25", r.LatencySum, r.LatencyCount)
 	}
@@ -519,11 +518,11 @@ fuseone_gw_request_duration_seconds_count{route="00000000000000000020"} %d
 	}
 }
 
-// fuseone-gw's APISIX-like families carry the consumer and bandwidth; when
+// fuseone-gw's HTTP families carry the consumer and bandwidth; when
 // a data plane exposes them, its older families are not counted again.
 func TestProcessMetrics_FuseoneGwHTTPFamilies(t *testing.T) {
 	resolver := NewRouteNameResolver(nil, zap.NewNop())
-	resolver.setRoutes(map[string]string{"Orders": "r1"})
+	resolver.setRoutes(map[string]string{"r1": "Orders"})
 	s := &MetricsScraper{
 		accumulators:  make(map[string]*routeAccumulator),
 		routeResolver: resolver,
@@ -658,15 +657,12 @@ func TestScraper_ForgetsSeriesThatAreGone(t *testing.T) {
 // Names are found by ID through an index, not by scanning the routes.
 func TestRouteNameResolver_ReverseLookup(t *testing.T) {
 	r := NewRouteNameResolver(nil, zap.NewNop())
-	r.setRoutes(map[string]string{"Orders": "1", "Payments": "2"})
+	r.setRoutes(map[string]string{"1": "Orders", "2": "Payments"})
 	if got := r.ReverseLookup("2"); got != "Payments" {
 		t.Errorf("2: got %q", got)
 	}
 	if got := r.ReverseLookup("9"); got != "9" {
 		t.Errorf("unknown id: got %q, want it back", got)
-	}
-	if got := r.Resolve("Orders"); got != "1" {
-		t.Errorf("Orders: got %q", got)
 	}
 }
 
@@ -697,4 +693,31 @@ func TestRouteNameResolver_RunRefreshesOnItsOwn(t *testing.T) {
 	waitFor("Orders v2")
 	cancel()
 	<-done
+}
+
+// The older gateway's families are no longer read: a source still serving
+// them counts nothing.
+func TestProcessMetrics_OlderGatewayIsNotRead(t *testing.T) {
+	s := &MetricsScraper{
+		accumulators:  make(map[string]*routeAccumulator),
+		routeResolver: NewRouteNameResolver(nil, zap.NewNop()),
+	}
+	for _, n := range []int{50, 80} {
+		families, err := parseFamilies(strings.NewReader(fmt.Sprintf(`# TYPE apisix_http_status counter
+apisix_http_status{code="200",route="orders",matched_uri="/o/*",matched_host="",service="",consumer="",node="10.0.0.1:80"} %[1]d
+# TYPE apisix_bandwidth counter
+apisix_bandwidth{type="ingress",route="orders",service="",consumer="",node="10.0.0.1:80"} %[1]d
+# TYPE apisix_http_latency histogram
+apisix_http_latency_bucket{type="apisix",route="orders",service_id="",consumer="",node="10.0.0.1:80",le="+Inf"} %[1]d
+apisix_http_latency_sum{type="apisix",route="orders",service_id="",consumer="",node="10.0.0.1:80"} %[1]d
+apisix_http_latency_count{type="apisix",route="orders",service_id="",consumer="",node="10.0.0.1:80"} %[1]d
+`, n)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.processMetrics(families)
+	}
+	if rows := s.buildRows(); len(rows) != 0 {
+		t.Errorf("rows from the older gateway: %+v", rows)
+	}
 }

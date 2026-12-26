@@ -23,17 +23,15 @@ import (
 // aiTokenAccumulator holds running token counters for a route+consumer+provider+model.
 type aiTokenAccumulator struct {
 	env              uuid.UUID // the environment of the source, or uuid.Nil
-	routeName        string
-	byID             bool // routeName holds the route ID (fuseone-gw)
+	routeID          string    // the data plane labels routes by ID
 	consumerName     string
 	provider         string
 	modelName        string
 	promptTokens     int
 	completionTokens int
-	requests         int
 }
 
-// AIMetricsScraper scrapes APISIX Prometheus AI token metrics and flushes to DB.
+// AIMetricsScraper scrapes the data planes' AI token metrics and flushes to DB.
 type AIMetricsScraper struct {
 	cfg           *config.MetricsConfig
 	repo          *repository.AIMetricsRepository
@@ -144,86 +142,16 @@ func (s *AIMetricsScraper) processSources(sources []scraped) {
 		}
 		s.counters.source(src.url)
 		s.env = s.routeResolver.SourceEnvironment(src.url)
-		s.processFamilies(src.families)
+		s.processGwAIMetrics(src.families)
 	}
 	s.env = uuid.Nil
 	s.counters.end(sources)
 }
 
-func (s *AIMetricsScraper) processFamilies(families map[string]*dto.MetricFamily) {
-
-	// Process apisix_ai_llm_prompt_tokens_total (counter per route/provider/model)
-	if fam, ok := families["apisix_ai_llm_prompt_tokens_total"]; ok {
-		for _, m := range fam.Metric {
-			route := getLabelValue(m.Label, "route")
-			provider := getLabelValue(m.Label, "ai_provider")
-			modelName := getLabelValue(m.Label, "ai_model")
-			consumer := getLabelValue(m.Label, "consumer")
-			if route == "" || m.Counter == nil {
-				continue
-			}
-
-			key := fmt.Sprintf("ai_prompt|%s|%s|%s|%s", route, provider, modelName, consumer)
-			delta := s.counters.delta(key, m.Counter.GetValue())
-			if delta <= 0 {
-				continue
-			}
-
-			acc := s.getOrCreateAccumulator(route, consumer, provider, modelName)
-			acc.promptTokens += int(delta)
-		}
-	}
-
-	// Process apisix_ai_llm_completion_tokens_total (counter per route/provider/model)
-	if fam, ok := families["apisix_ai_llm_completion_tokens_total"]; ok {
-		for _, m := range fam.Metric {
-			route := getLabelValue(m.Label, "route")
-			provider := getLabelValue(m.Label, "ai_provider")
-			modelName := getLabelValue(m.Label, "ai_model")
-			consumer := getLabelValue(m.Label, "consumer")
-			if route == "" || m.Counter == nil {
-				continue
-			}
-
-			key := fmt.Sprintf("ai_completion|%s|%s|%s|%s", route, provider, modelName, consumer)
-			delta := s.counters.delta(key, m.Counter.GetValue())
-			if delta <= 0 {
-				continue
-			}
-
-			acc := s.getOrCreateAccumulator(route, consumer, provider, modelName)
-			acc.completionTokens += int(delta)
-		}
-	}
-
-	// Process apisix_ai_llm_requests_total (counter per route/provider/model) — if available
-	if fam, ok := families["apisix_ai_llm_requests_total"]; ok {
-		for _, m := range fam.Metric {
-			route := getLabelValue(m.Label, "route")
-			provider := getLabelValue(m.Label, "ai_provider")
-			modelName := getLabelValue(m.Label, "ai_model")
-			consumer := getLabelValue(m.Label, "consumer")
-			if route == "" || m.Counter == nil {
-				continue
-			}
-
-			key := fmt.Sprintf("ai_requests|%s|%s|%s|%s", route, provider, modelName, consumer)
-			delta := s.counters.delta(key, m.Counter.GetValue())
-			if delta <= 0 {
-				continue
-			}
-
-			acc := s.getOrCreateAccumulator(route, consumer, provider, modelName)
-			acc.requests += int(delta)
-		}
-	}
-
-	s.processGwAIMetrics(families)
-}
-
 // processGwAIMetrics reads fuseone-gw's token counters, labelled by route
 // ID, instance (node), provider and model. The gateway counts no requests
-// per model: those stay zero, rather than guessed from the tokens.
+// per model: those stay zero, rather than guessed from the tokens. The
+// older gateway's families are not read.
 func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFamily) {
 	for _, family := range []struct {
 		name string
@@ -246,9 +174,7 @@ func (s *AIMetricsScraper) processGwAIMetrics(families map[string]*dto.MetricFam
 			}
 			key := fmt.Sprintf("gw|%s|%s|%s|%s|%s", family.name, route, node, provider, modelName)
 			if delta := s.counters.delta(key, m.Counter.GetValue()); delta > 0 {
-				acc := s.getOrCreateAccumulator(route, "", provider, modelName)
-				acc.byID = true
-				family.add(acc, int(delta))
+				family.add(s.getOrCreateAccumulator(route, "", provider, modelName), int(delta))
 			}
 		}
 	}
@@ -260,7 +186,7 @@ func (s *AIMetricsScraper) getOrCreateAccumulator(route, consumer, provider, mod
 	if !ok {
 		acc = &aiTokenAccumulator{
 			env:          s.env,
-			routeName:    route,
+			routeID:      route,
 			consumerName: consumer,
 			provider:     provider,
 			modelName:    modelName,
@@ -294,13 +220,8 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 
 	for _, acc := range s.accumulators {
 		totalTokens := acc.promptTokens + acc.completionTokens
-		if totalTokens == 0 && acc.requests == 0 {
+		if totalTokens == 0 {
 			continue
-		}
-
-		resolvedID, routeName := s.routeResolver.ResolveIn(acc.env, acc.routeName), acc.routeName
-		if acc.byID {
-			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookupIn(acc.env, acc.routeName)
 		}
 
 		cost := 0.0
@@ -311,12 +232,11 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 		rows = append(rows, model.AITokenRow{
 			Ts:               now,
 			EnvironmentID:    acc.env,
-			RouteID:          resolvedID,
-			RouteName:        routeName,
+			RouteID:          acc.routeID,
+			RouteName:        s.routeResolver.ReverseLookupIn(acc.env, acc.routeID),
 			ConsumerName:     acc.consumerName,
 			Provider:         acc.provider,
 			Model:            acc.modelName,
-			Requests:         acc.requests,
 			PromptTokens:     acc.promptTokens,
 			CompletionTokens: acc.completionTokens,
 			TotalTokens:      totalTokens,

@@ -10,9 +10,7 @@ import {
   CheckCircle2,
   Database,
   GitCommitHorizontal,
-  HardDrive,
   Loader2,
-  Network,
   RefreshCw,
   Server,
   ServerCrash,
@@ -22,7 +20,6 @@ import {
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import { Progress } from "@/components/ui/progress"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import {
@@ -309,7 +306,13 @@ function MetricsPanel({ health }: { health: GatewayHealth }) {
           {t("partial", { ok: sources.filter((s) => s.available).length, total: sources.length })}
         </div>
       )}
-      {health.gw ? <GwMetrics health={health} /> : <LegacyMetrics health={health} />}
+      {health.gw ? (
+        <GwMetrics health={health} />
+      ) : (
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
+          <Stat icon={Activity} color="text-emerald-500" label={t("totalRequests")} value={formatNumber(health.total_requests ?? 0)} />
+        </div>
+      )}
       <Sources health={health} />
     </div>
   )
@@ -350,65 +353,6 @@ function GwMetrics({ health }: { health: GatewayHealth }) {
       <Stat icon={XCircle} color="text-amber-500" label={t("reloadErrors")} value={g.reload_errors} warn={g.reload_errors > 0} />
       <Stat icon={Waypoints} color="text-purple-500" label={t("streamConnections")} value={g.stream_connections} />
       <Stat icon={Database} color="text-slate-500" label={t("logStorePending")} value={formatNumber(g.logstore_pending)} />
-    </div>
-  )
-}
-
-/** A gateway from before fuseone-gw: connections, shared memory, its config store. */
-function LegacyMetrics({ health }: { health: GatewayHealth }) {
-  const t = useTranslations("monitoring.gateway")
-  const memPct = health.shared_memory?.used_pct ?? 0
-  return (
-    <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-      {health.connections && (
-        <div className="rounded-md border p-3">
-          <div className="flex items-center gap-1.5 mb-2">
-            <Network className="h-3.5 w-3.5 text-blue-500" />
-            <span className="text-xs text-muted-foreground">{t("connections")}</span>
-          </div>
-          <div className="text-2xl font-bold tabular-nums">{health.connections?.active ?? 0}</div>
-          <div className="flex gap-3 mt-1 text-[10px] text-muted-foreground">
-            <span>R:{health.connections?.reading ?? 0}</span>
-            <span>W:{health.connections?.writing ?? 0}</span>
-            <span>I:{health.connections?.waiting ?? 0}</span>
-          </div>
-        </div>
-      )}
-      {health.shared_memory && (
-        <div className="rounded-md border p-3">
-          <div className="flex items-center gap-1.5 mb-2">
-            <HardDrive className="h-3.5 w-3.5 text-purple-500" />
-            <span className="text-xs text-muted-foreground">{t("sharedMemory")}</span>
-          </div>
-          <div className="text-2xl font-bold tabular-nums">
-            {memPct}
-            <span className="text-sm font-normal text-muted-foreground">%</span>
-          </div>
-          <Progress value={memPct} className="h-1.5 mt-1.5" />
-        </div>
-      )}
-      {health.etcd_reachable !== undefined && (
-        <div className="rounded-md border p-3">
-          <div className="flex items-center gap-1.5 mb-2">
-            <Database className="h-3.5 w-3.5 text-amber-500" />
-            <span className="text-xs text-muted-foreground">{t("etcd")}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            {health.etcd_reachable ? (
-              <>
-                <CheckCircle2 className="h-5 w-5 text-emerald-500" />
-                <span className="text-sm font-medium text-emerald-600">{t("reachable")}</span>
-              </>
-            ) : (
-              <>
-                <XCircle className="h-5 w-5 text-destructive" />
-                <span className="text-sm font-medium text-destructive">{t("unreachable")}</span>
-              </>
-            )}
-          </div>
-        </div>
-      )}
-      <Stat icon={Activity} color="text-emerald-500" label={t("totalRequests")} value={formatNumber(health.total_requests ?? 0)} />
     </div>
   )
 }
@@ -483,7 +427,7 @@ function EnvironmentsSummary({ activeId, onRefresh }: { activeId: string; onRefr
                     <p className="text-[10px] text-muted-foreground mb-0.5">{t("totalRequests")}</p>
                     <p className="text-sm font-bold tabular-nums">{formatNumber(h.total_requests ?? 0)}</p>
                   </div>
-                  {h.gw ? (
+                  {h.gw && (
                     <>
                       <div>
                         <p className="text-[10px] text-muted-foreground mb-0.5">{t("serverErrors")}</p>
@@ -493,23 +437,6 @@ function EnvironmentsSummary({ activeId, onRefresh }: { activeId: string; onRefr
                         <p className="text-[10px] text-muted-foreground mb-0.5">{t("controlPlaneRevision")}</p>
                         <p className="text-sm font-bold tabular-nums">{h.gw.control_plane_revision ?? "–"}</p>
                       </div>
-                    </>
-                  ) : (
-                    <>
-                      {h.connections && (
-                        <div>
-                          <p className="text-[10px] text-muted-foreground mb-0.5">{t("connections")}</p>
-                          <p className="text-sm font-bold tabular-nums">{h.connections.active ?? 0}</p>
-                        </div>
-                      )}
-                      {h.etcd_reachable !== undefined && (
-                        <div>
-                          <p className="text-[10px] text-muted-foreground mb-0.5">{t("etcd")}</p>
-                          <span className={`text-xs ${h.etcd_reachable ? "text-emerald-600" : "text-destructive"}`}>
-                            {h.etcd_reachable ? t("ok") : t("down")}
-                          </span>
-                        </div>
-                      )}
                     </>
                   )}
                 </div>

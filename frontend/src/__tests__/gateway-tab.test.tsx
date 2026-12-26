@@ -176,15 +176,35 @@ describe("GatewayTab", () => {
     vi.mocked(api.listDataPlanes).mockResolvedValue({ revision: 77, data_planes: [plane()] })
     vi.mocked(api.getEnvironmentHealth).mockResolvedValue({
       available: true,
-      engine: "apisix",
+      engine: "fuseone-gw",
       total_requests: 7,
-      sources: [{ url: "http://old:9091", available: true, engine: "apisix", latency_ms: 1 }],
+      sources: [{ url: "http://gw:9091", available: true, engine: "fuseone-gw", latency_ms: 1 }],
     })
     const view = show()
     await tick(0)
     const text = view.container.textContent ?? ""
-    expect(text).not.toContain("Shared Memory")
-    expect(text).not.toContain("Connections")
+    expect(text).not.toContain("5xx responses")
+    expect(text).toContain("Total Requests")
+    view.unmount()
+  })
+
+  // The older gateway's panels are gone, even for a report that still
+  // carries their fields (a console newer than its backend).
+  it("shows none of the older gateway's panels", async () => {
+    vi.mocked(api.listDataPlanes).mockResolvedValue({ revision: 77, data_planes: [plane()] })
+    vi.mocked(api.getEnvironmentHealth).mockResolvedValue({
+      available: true,
+      total_requests: 7,
+      connections: { active: 3 },
+      etcd_reachable: true,
+      shared_memory: { capacity_mb: 10, used_mb: 5, free_mb: 5, used_pct: 50 },
+    } as unknown as GatewayHealth)
+    const view = show()
+    await tick(0)
+    const text = view.container.textContent ?? ""
+    for (const gone of ["Shared Memory", "Connections", "etcd"]) {
+      expect(text).not.toContain(gone)
+    }
     expect(text).toContain("Total Requests")
     view.unmount()
   })

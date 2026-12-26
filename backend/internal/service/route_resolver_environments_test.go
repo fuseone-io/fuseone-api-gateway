@@ -48,7 +48,7 @@ func newRoutesEnv(t *testing.T, slug string, routes map[string]string, isDefault
 	return env, admin, NewAPISIXClientWith(testadmin.Transport(srv.URL, ""), zap.NewNop())
 }
 
-// The route names of every environment resolve, each listed through its
+// The route IDs of every environment are named, each listed through its
 // own client, not only the default environment's.
 func TestRouteResolverCoversEveryEnvironment(t *testing.T) {
 	prod, _, prodClient := newRoutesEnv(t, "prod", map[string]string{"orders": "r-orders"}, true)
@@ -57,9 +57,6 @@ func TestRouteResolverCoversEveryEnvironment(t *testing.T) {
 	r.SetEnvironments(policyEnvs{prod, staging}, adminClients{prod.ID: prodClient, staging.ID: stagingClient})
 	r.Refresh(context.Background())
 	for name, id := range map[string]string{"orders": "r-orders", "billing": "r-billing"} {
-		if got := r.Resolve(name); got != id {
-			t.Errorf("Resolve(%s) = %s, want %s", name, got, id)
-		}
 		if got := r.ReverseLookup(id); got != name {
 			t.Errorf("ReverseLookup(%s) = %s, want %s", id, got, name)
 		}
@@ -77,11 +74,11 @@ func TestRouteResolverKeepsAnUnreachableEnvironment(t *testing.T) {
 	stagingAdmin.down.Store(true)
 	prodAdmin.routes = map[string]string{"orders": "r-orders", "users": "r-users"}
 	r.Refresh(context.Background())
-	if got := r.Resolve("billing"); got != "r-billing" {
-		t.Errorf("unreachable environment's route lost: Resolve(billing) = %s", got)
+	if got := r.ReverseLookup("r-billing"); got != "billing" {
+		t.Errorf("unreachable environment's route lost: ReverseLookup(r-billing) = %s", got)
 	}
-	if got := r.Resolve("users"); got != "r-users" {
-		t.Errorf("reachable environment not refreshed: Resolve(users) = %s", got)
+	if got := r.ReverseLookup("r-users"); got != "users" {
+		t.Errorf("reachable environment not refreshed: ReverseLookup(r-users) = %s", got)
 	}
 }
 
@@ -111,11 +108,11 @@ func TestRouteResolverUsesTheEnvironmentAsListed(t *testing.T) {
 // analytics backend), not one of its own on the fallback client.
 func TestMetricsScraperUsesTheSharedResolver(t *testing.T) {
 	r := NewRouteNameResolver(nil, zap.NewNop())
-	r.setRoutes(map[string]string{"orders": "r-orders"})
+	r.setRoutes(map[string]string{"r-orders": "orders"})
 	s := NewMetricsScraper(&config.MetricsConfig{}, nil, nil, zap.NewNop())
 	s.UseResolver(r)
-	if got := s.routeResolver.Resolve("orders"); got != "r-orders" {
-		t.Errorf("scraper resolver Resolve(orders) = %s", got)
+	if got := s.routeResolver.ReverseLookup("r-orders"); got != "orders" {
+		t.Errorf("scraper resolver ReverseLookup(r-orders) = %s", got)
 	}
 }
 

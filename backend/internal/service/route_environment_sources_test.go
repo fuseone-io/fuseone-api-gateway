@@ -19,25 +19,28 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-// routeSource serves the APISIX-like request and token counters of the
-// route named "orders", at whatever count holds.
-func routeSource(t *testing.T) (*atomic.Int64, string) {
+// routeSource serves fuseone-gw's request and token counters of the
+// routes given by ID, at whatever count holds.
+func routeSource(t *testing.T, routes ...string) (*atomic.Int64, string) {
 	t.Helper()
 	var count atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		n := count.Load()
-		fmt.Fprintf(w, `# TYPE apisix_http_status counter
-apisix_http_status{route="orders",code="200"} %d
-# TYPE apisix_ai_llm_prompt_tokens_total counter
-apisix_ai_llm_prompt_tokens_total{route="orders",ai_provider="demo",ai_model="test"} %d
-`, n, n)
+		var status, tokens strings.Builder
+		for _, id := range routes {
+			fmt.Fprintf(&status, "fuseone_gw_http_status_total{route=%q,code=\"200\"} %d\n", id, n)
+			fmt.Fprintf(&tokens, "fuseone_gw_llm_prompt_tokens_total{route=%q,provider=\"demo\",model=\"test\"} %d\n", id, n)
+		}
+		fmt.Fprintf(w, "# TYPE fuseone_gw_http_status_total counter\n%s# TYPE fuseone_gw_llm_prompt_tokens_total counter\n%s",
+			status.String(), tokens.String())
 	}))
 	t.Cleanup(srv.Close)
 	return &count, srv.URL
 }
 
 // scrapeTwice scrapes urls with both scrapers, setting each source's count
-// before every round; it returns route ID → requests and route ID → tokens.
+// before every round; it returns route name → requests and route name →
+// tokens (the ID where the route has no name).
 func scrapeTwice(t *testing.T, r *RouteNameResolver, urls []string, rounds func(round int)) (map[string]int, map[string]int) {
 	t.Helper()
 	ctx := context.Background()
@@ -56,10 +59,10 @@ func scrapeTwice(t *testing.T, r *RouteNameResolver, urls []string, rounds func(
 	}
 	requests, tokens := map[string]int{}, map[string]int{}
 	for _, row := range std.buildRows() {
-		requests[row.RouteID] += row.RequestsTotal
+		requests[row.RouteName] += row.RequestsTotal
 	}
 	for _, row := range ai.buildRows() {
-		tokens[row.RouteID] += row.PromptTokens
+		tokens[row.RouteName] += row.PromptTokens
 	}
 	return requests, tokens
 }
@@ -73,13 +76,14 @@ func ids(m map[string]int) string {
 	return strings.Join(out, " ")
 }
 
-// Two environments' gateways scraped together, each serving a route named
-// orders: each one's traffic goes to its own environment's route.
+// Two environments' data planes scraped together, each serving the route
+// deployed to both with one ID: each one's traffic goes to its own
+// environment's route, under the name it has there.
 func TestScrapersKeepEachSourcesEnvironment(t *testing.T) {
-	prodCount, prodURL := routeSource(t)
-	stageCount, stageURL := routeSource(t)
-	prod, _, pc := newRoutesEnv(t, "prod", map[string]string{"orders": "prod-id"}, true)
-	stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders": "stage-id"}, false)
+	prodCount, prodURL := routeSource(t, "orders-id")
+	stageCount, stageURL := routeSource(t, "orders-id")
+	prod, _, pc := newRoutesEnv(t, "prod", map[string]string{"orders": "orders-id"}, true)
+	stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders-stage": "orders-id"}, false)
 	prod.MetricsURL, stage.MetricsURL = prodURL, stageURL
 	r := NewRouteNameResolver(nil, zap.NewNop())
 	r.SetEnvironments(policyEnvs{prod, stage}, adminClients{prod.ID: pc, stage.ID: sc})
@@ -89,7 +93,7 @@ func TestScrapersKeepEachSourcesEnvironment(t *testing.T) {
 		prodCount.Store(int64(10 + 7*round))
 		stageCount.Store(int64(20 + 3*round))
 	})
-	want := "prod-id=7 stage-id=3"
+	want := "orders-stage=3 orders=7"
 	if got := ids(requests); got != want {
 		t.Errorf("requests %s, want %s", got, want)
 	}
@@ -101,10 +105,10 @@ func TestScrapersKeepEachSourcesEnvironment(t *testing.T) {
 // Two data planes of one environment (its metrics URL lists both): their
 // traffic adds up on that environment's route.
 func TestScrapersAddTheDataPlanesOfAnEnvironment(t *testing.T) {
-	aCount, aURL := routeSource(t)
-	bCount, bURL := routeSource(t)
-	prod, _, pc := newRoutesEnv(t, "prod", map[string]string{"orders": "prod-id"}, true)
-	stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders": "stage-id"}, false)
+	aCount, aURL := routeSource(t, "orders-id")
+	bCount, bURL := routeSource(t, "orders-id")
+	prod, _, pc := newRoutesEnv(t, "prod", map[string]string{"orders": "orders-id"}, true)
+	stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders-stage": "orders-id"}, false)
 	prod.MetricsURL = aURL + ", " + bURL
 	r := NewRouteNameResolver(nil, zap.NewNop())
 	r.SetEnvironments(policyEnvs{prod, stage}, adminClients{prod.ID: pc, stage.ID: sc})
@@ -114,7 +118,7 @@ func TestScrapersAddTheDataPlanesOfAnEnvironment(t *testing.T) {
 		aCount.Store(int64(10 + 2*round))
 		bCount.Store(int64(10 + 5*round))
 	})
-	want := "prod-id=7"
+	want := "orders=7"
 	if got := ids(requests); got != want {
 		t.Errorf("requests %s, want %s", got, want)
 	}
@@ -124,30 +128,30 @@ func TestScrapersAddTheDataPlanesOfAnEnvironment(t *testing.T) {
 }
 
 // A source no environment lists (or that two list) cannot tell which
-// orders it counts: its name stays unresolved rather than taken from
-// whichever environment was listed last. A name only one environment has
-// still resolves.
-func TestScrapersLeaveAnAmbiguousNameOfAnUnknownSource(t *testing.T) {
-	count, url := routeSource(t)
-	other, otherURL := routeSource(t)
-	prod, _, pc := newRoutesEnv(t, "prod", map[string]string{"orders": "prod-id", "billing": "billing-id"}, true)
-	stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders": "stage-id"}, false)
+// environment it serves: an ID the environments name differently stays
+// unnamed rather than named after whichever environment was listed last.
+// An ID only one environment has is still named.
+func TestScrapersLeaveAnAmbiguousIDOfAnUnknownSource(t *testing.T) {
+	count, url := routeSource(t, "orders-id", "billing-id")
+	other, otherURL := routeSource(t, "orders-id")
+	prod, _, pc := newRoutesEnv(t, "prod", map[string]string{"orders": "orders-id", "billing": "billing-id"}, true)
+	stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders-stage": "orders-id"}, false)
 	prod.MetricsURL, stage.MetricsURL = otherURL, otherURL // listed twice
 	for _, envs := range [][]model.Environment{{prod, stage}, {stage, prod}} {
 		r := NewRouteNameResolver(nil, zap.NewNop())
 		r.SetEnvironments(policyEnvs(envs), adminClients{prod.ID: pc, stage.ID: sc})
 		r.Refresh(context.Background())
-		if got := r.Resolve("orders"); got != "orders" {
-			t.Errorf("Resolve(orders) = %s, want it unresolved", got)
+		if got := r.ReverseLookup("orders-id"); got != "orders-id" {
+			t.Errorf("ReverseLookup(orders-id) = %s, want it unnamed", got)
 		}
-		if got := r.Resolve("billing"); got != "billing-id" {
-			t.Errorf("Resolve(billing) = %s, want billing-id", got)
+		if got := r.ReverseLookup("billing-id"); got != "billing" {
+			t.Errorf("ReverseLookup(billing-id) = %s, want billing", got)
 		}
 		requests, tokens := scrapeTwice(t, r, []string{url, otherURL}, func(round int) {
 			count.Store(int64(10 + 4*round))
 			other.Store(int64(10 + round))
 		})
-		want := "orders=5"
+		want := "billing=4 orders-id=5"
 		if got := ids(requests); got != want {
 			t.Errorf("requests %s, want %s", got, want)
 		}

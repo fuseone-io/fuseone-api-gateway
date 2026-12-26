@@ -5,6 +5,8 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -62,22 +64,22 @@ func TestGatewayHealth_ReadsFuseoneGw(t *testing.T) {
 		g.ReloadErrors != 1 || g.StreamConnections != 3 || g.LogStorePending != 40 {
 		t.Fatalf("gw: %+v", g)
 	}
-	if h.EtcdReachable != nil || h.Connections != nil || h.SharedMemory != nil {
-		t.Fatalf("an etcd state for fuseone-gw: %+v", h)
-	}
 }
 
-// A metrics URL with a path is read as given; one without is APISIX's
-// default path, as before.
-func TestGatewayHealth_PathOnlyAddedWhenThereIsNone(t *testing.T) {
+// The older gateway's metrics are no longer read: an environment whose
+// metrics URL still names one is told to point it at a data plane, and the
+// path given is still the one read.
+func TestGatewayHealth_OlderGatewayIsNotRead(t *testing.T) {
 	ax := metricsServer(t, "/apisix/prometheus/metrics", apisixMetrics)
-	h := gatewayHealth(context.Background(), http.DefaultClient, ax.URL)
-	if !h.Available || h.Engine != engineAPISIX || h.EtcdReachable == nil || !*h.EtcdReachable ||
-		h.TotalRequests != 77 {
-		t.Fatalf("apisix: %+v", h)
+	h := gatewayHealth(context.Background(), http.DefaultClient, ax.URL+"/apisix/prometheus/metrics")
+	if h.Available || h.Engine != "" || h.TotalRequests != 0 || !strings.Contains(h.Message, "older gateway") || !strings.Contains(h.Message, "/metrics") {
+		t.Fatalf("older gateway: %+v", h)
 	}
-	if h.Node == nil || h.Node.Version != "3.15.0" {
-		t.Fatalf("node: %+v", h.Node)
+	raw, _ := json.Marshal(h)
+	for _, gone := range []string{"etcd_reachable", "shared_memory", "connections", "node"} {
+		if strings.Contains(string(raw), `"`+gone+`"`) {
+			t.Errorf("report still carries %s: %s", gone, raw)
+		}
 	}
 }
 
@@ -149,7 +151,11 @@ func TestGatewayHealth_BoundedParallelism(t *testing.T) {
 		_, _ = w.Write([]byte(gwMetrics))
 	}))
 	defer s.Close()
-	urls := strings.TrimSuffix(strings.Repeat(s.URL+"/metrics,", 12), ",")
+	var sources []string
+	for i := 0; i < 12; i++ {
+		sources = append(sources, fmt.Sprintf("%s/metrics?dp=%d", s.URL, i))
+	}
+	urls := strings.Join(sources, ",")
 	h := gatewayHealth(context.Background(), http.DefaultClient, urls)
 	if len(h.Sources) != 12 || !h.Available {
 		t.Fatalf("health: %+v", h)
@@ -216,7 +222,7 @@ func TestGatewayHealth_OneDeadlineForAll(t *testing.T) {
 	defer close(release)
 	urls := []string{gw.URL + "/metrics"}
 	for i := 0; i < 8; i++ {
-		urls = append(urls, slow.URL+"/metrics")
+		urls = append(urls, fmt.Sprintf("%s/metrics?dp=%d", slow.URL, i))
 	}
 	start := time.Now()
 	h := gatewayHealth(context.Background(), &http.Client{Timeout: 5 * time.Second}, strings.Join(urls, ","))

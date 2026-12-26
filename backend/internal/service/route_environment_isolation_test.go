@@ -15,11 +15,11 @@ import (
 )
 
 // A known source can outlive a route. If only a different environment
-// still has that name, the old counters cannot belong to that environment.
+// still has that ID, the old counters are not named after its route.
 func TestReviewKnownSourceDoesNotBorrowAnotherEnvironmentsRoute(t *testing.T) {
 	for _, outage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("first_listing_failed=%t", outage), func(t *testing.T) {
-			counter, url := routeSource(t)
+			counter, url := routeSource(t, "stage-id")
 			prod, admin, pc := newRoutesEnv(t, "prod", map[string]string{}, true)
 			stage, _, sc := newRoutesEnv(t, "stage", map[string]string{"orders": "stage-id"}, false)
 			prod.MetricsURL = url
@@ -28,8 +28,8 @@ func TestReviewKnownSourceDoesNotBorrowAnotherEnvironmentsRoute(t *testing.T) {
 			r.SetEnvironments(policyEnvs{prod, stage}, adminClients{prod.ID: pc, stage.ID: sc})
 			r.Refresh(context.Background())
 			requests, tokens := scrapeTwice(t, r, []string{url}, func(round int) { counter.Store(int64(10 + 7*round)) })
-			if ids(requests) != "orders=7" || ids(tokens) != "orders=7" {
-				t.Fatalf("prod source, no local mapping: requests %s, tokens %s, want orders=7 in both", ids(requests), ids(tokens))
+			if ids(requests) != "stage-id=7" || ids(tokens) != "stage-id=7" {
+				t.Fatalf("prod source, no local mapping: requests %s, tokens %s, want stage-id=7 in both", ids(requests), ids(tokens))
 			}
 		})
 	}

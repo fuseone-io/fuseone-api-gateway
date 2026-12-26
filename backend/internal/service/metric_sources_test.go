@@ -37,7 +37,7 @@ func requestsCounted(s *MetricsScraper) int {
 
 func newSourcesScraper() *MetricsScraper {
 	s := NewMetricsScraper(nil, nil, nil, zap.NewNop())
-	s.routeResolver.setRoutes(map[string]string{"Orders": "42"})
+	s.routeResolver.setRoutes(map[string]string{"42": "Orders"})
 	return s
 }
 

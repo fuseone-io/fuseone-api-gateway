@@ -9,25 +9,20 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
+
+	"github.com/fuseone/api-gateway/internal/gatewaymetrics"
 )
 
 const (
-	engineGw     = "fuseone-gw"
-	engineAPISIX = "apisix"
+	engineGw = "fuseone-gw"
 	// maxHealthScrapes is how many metrics endpoints are read at once.
 	maxHealthScrapes = 4
-	// noGatewayMetrics is said of an endpoint that answers without them.
-	noGatewayMetrics = "no gateway metrics at this URL (neither fuseone-gw's nor the older gateway's)"
-	// apisixMetricsPath is where APISIX serves its metrics, for a metrics
-	// URL given without a path.
-	apisixMetricsPath = "/apisix/prometheus/metrics"
 )
 
 // healthDeadline bounds a whole health read, whatever the number of
@@ -43,18 +38,13 @@ type GatewayHealthReport struct {
 	Partial   bool   `json:"partial,omitempty"`
 	Message   string `json:"message,omitempty"`
 	LatencyMs int64  `json:"latency_ms,omitempty"`
-	// fuseone-gw when any source is one, else apisix.
+	// fuseone-gw when any source answered.
 	Engine  string         `json:"engine,omitempty"`
 	Sources []HealthSource `json:"sources,omitempty"`
 	// Requests served, all sources.
 	TotalRequests int64 `json:"total_requests"`
-	// fuseone-gw's own figures, when a source is fuseone-gw.
+	// fuseone-gw's own figures, added over the sources that answered.
 	Gw *GwHealth `json:"gw,omitempty"`
-	// APISIX's, when a source is APISIX.
-	Connections   map[string]int64 `json:"connections,omitempty"`
-	EtcdReachable *bool            `json:"etcd_reachable,omitempty"`
-	SharedMemory  *SharedMemory    `json:"shared_memory,omitempty"`
-	Node          *HealthNode      `json:"node,omitempty"`
 }
 
 // HealthSource is one metrics URL and how reading it went.
@@ -78,27 +68,6 @@ type GwHealth struct {
 	LogStorePending      int64  `json:"logstore_pending"`
 }
 
-type SharedMemory struct {
-	CapacityMB float64 `json:"capacity_mb"`
-	UsedMB     float64 `json:"used_mb"`
-	FreeMB     float64 `json:"free_mb"`
-	UsedPct    float64 `json:"used_pct"`
-}
-
-type HealthNode struct {
-	Hostname string `json:"hostname"`
-	Version  string `json:"version"`
-}
-
-// metricsURL is u as given, or with APISIX's metrics path when it has none.
-func metricsURL(u string) string {
-	parsed, err := url.Parse(u)
-	if err != nil || (parsed.Path != "" && parsed.Path != "/") {
-		return u
-	}
-	return strings.TrimRight(u, "/") + apisixMetricsPath
-}
-
 type scrapedHealth struct {
 	source   HealthSource
 	families map[string]*dto.MetricFamily
@@ -109,12 +78,7 @@ type scrapedHealth struct {
 func gatewayHealth(ctx context.Context, client *http.Client, urls string) GatewayHealthReport {
 	ctx, cancel := context.WithTimeout(ctx, healthDeadline)
 	defer cancel()
-	var list []string
-	for _, u := range strings.Split(urls, ",") {
-		if u = strings.TrimSpace(u); u != "" {
-			list = append(list, u)
-		}
-	}
+	list := gatewaymetrics.Sources(urls)
 	got := make([]scrapedHealth, len(list))
 	// A few workers take the sources in the list's order.
 	next := make(chan int, len(list))
@@ -151,16 +115,8 @@ func gatewayHealth(ctx context.Context, client *http.Client, urls string) Gatewa
 			h.LatencyMs = s.source.LatencyMs
 		}
 		h.Available = true
-		switch s.source.Engine {
-		case engineGw:
-			h.Engine = engineGw
-			addGw(&h, s.families)
-		case engineAPISIX:
-			if h.Engine == "" {
-				h.Engine = engineAPISIX
-			}
-			addAPISIX(&h, s.families)
-		}
+		h.Engine = engineGw
+		addGw(&h, s.families)
 	}
 	h.Partial = h.Available && len(reasons) > 0
 	if !h.Available {
@@ -178,7 +134,7 @@ func scrapeHealth(ctx context.Context, client *http.Client, u string) scrapedHea
 		s.source.Message = fmt.Sprintf(format, args...)
 		return s
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, metricsURL(u), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, gatewaymetrics.URL(u), nil)
 	if err != nil {
 		return fail("Invalid metrics URL: %s", err)
 	}
@@ -198,18 +154,10 @@ func scrapeHealth(ctx context.Context, client *http.Client, u string) scrapedHea
 	if err != nil {
 		return fail("Failed to parse metrics: %s", err)
 	}
-	for name := range families {
-		if strings.HasPrefix(name, "fuseone_gw_") {
-			s.source.Engine = engineGw
-			break
-		}
-		if strings.HasPrefix(name, "apisix_") {
-			s.source.Engine = engineAPISIX
-		}
+	if err := gatewaymetrics.Validate(families); err != nil {
+		return fail("%s", err)
 	}
-	if s.source.Engine == "" {
-		return fail(noGatewayMetrics)
-	}
+	s.source.Engine = engineGw
 	s.families = families
 	s.source.Available = true
 	return s
@@ -269,50 +217,6 @@ func addGw(h *GatewayHealthReport, families map[string]*dto.MetricFamily) {
 	g.StreamConnections += int64(streams)
 	pending, _ := gauge(families, "fuseone_gw_logstore_pending_records")
 	g.LogStorePending += int64(pending)
-}
-
-// addAPISIX reads APISIX's system metrics: connections, etcd, shared
-// memory, node and requests.
-func addAPISIX(h *GatewayHealthReport, families map[string]*dto.MetricFamily) {
-	if fam, ok := families["apisix_nginx_http_current_connections"]; ok {
-		if h.Connections == nil {
-			h.Connections = map[string]int64{}
-		}
-		for _, m := range fam.Metric {
-			if state := promLabel(m.Label, "state"); state != "" && m.Gauge != nil {
-				h.Connections[state] += int64(m.Gauge.GetValue())
-			}
-		}
-	}
-	if fam, ok := families["apisix_etcd_reachable"]; ok {
-		for _, m := range fam.Metric {
-			if m.Gauge != nil {
-				up := m.Gauge.GetValue() == 1 && (h.EtcdReachable == nil || *h.EtcdReachable)
-				h.EtcdReachable = &up
-			}
-		}
-	}
-	capacity, _ := gauge(families, "apisix_shared_dict_capacity_bytes")
-	free, _ := gauge(families, "apisix_shared_dict_free_space_bytes")
-	if capacity > 0 {
-		mb := func(b float64) float64 { return math.Round(b/1024/1024*10) / 10 }
-		h.SharedMemory = &SharedMemory{
-			CapacityMB: mb(capacity),
-			UsedMB:     mb(capacity - free),
-			FreeMB:     mb(free),
-			UsedPct:    math.Round(((capacity-free)/capacity)*1000) / 10,
-		}
-	}
-	if fam, ok := families["apisix_node_info"]; ok {
-		for _, m := range fam.Metric {
-			hostname, version := promLabel(m.Label, "hostname"), promLabel(m.Label, "version")
-			if hostname != "" || version != "" {
-				h.Node = &HealthNode{Hostname: hostname, Version: version}
-			}
-		}
-	}
-	total, _ := gauge(families, "apisix_http_requests_total")
-	h.TotalRequests += int64(total)
 }
 
 func promLabel(labels []*dto.LabelPair, name string) string {
