@@ -854,6 +854,11 @@ export const api = {
       method: "POST",
     }).then((r) => r.data),
 
+  reactivateSubscription: (id: string) =>
+    request<{ data: import("@/types/subscription").Subscription }>(`/api/subscriptions/${id}/reactivate`, {
+      method: "POST",
+    }).then((r) => r.data),
+
   revokeSubscription: (id: string, notes?: string) =>
     request<{ data: import("@/types/subscription").Subscription }>(`/api/subscriptions/${id}/revoke`, {
       method: "POST",

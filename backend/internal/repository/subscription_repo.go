@@ -140,3 +140,36 @@ func (r *SubscriptionRepository) CountActiveByConsumerAndPlan(ctx context.Contex
 		consumerUsername, planID, excludeID).Scan(&count)
 	return count, err
 }
+
+// SetReactivated makes a suspended subscription active again.
+func (r *SubscriptionRepository) SetReactivated(ctx context.Context, id uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE subscriptions SET status = 'active', updated_at = NOW() WHERE id = $1 AND status = 'suspended'`, id)
+	return err
+}
+
+// GrantedEnvironments are the environments where the subscription's plan
+// was given to its consumer.
+func (r *SubscriptionRepository) GrantedEnvironments(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
+	var envs []uuid.UUID
+	err := r.pool.QueryRow(ctx, `SELECT granted_environments FROM subscriptions WHERE id = $1`, id).Scan(&envs)
+	return envs, err
+}
+
+// AddGranted records that the plan was given in envs.
+func (r *SubscriptionRepository) AddGranted(ctx context.Context, id uuid.UUID, envs []uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE subscriptions
+		 SET granted_environments = ARRAY(SELECT DISTINCT unnest(granted_environments || $2::uuid[]))
+		 WHERE id = $1`, id, envs)
+	return err
+}
+
+// RemoveGranted records that the plan was taken away in envs.
+func (r *SubscriptionRepository) RemoveGranted(ctx context.Context, id uuid.UUID, envs []uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE subscriptions
+		 SET granted_environments = ARRAY(SELECT e FROM unnest(granted_environments) e WHERE e <> ALL($2::uuid[]))
+		 WHERE id = $1`, id, envs)
+	return err
+}

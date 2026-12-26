@@ -469,12 +469,14 @@
           "approved": "Subscription approved",
           "rejected": "Subscription rejected",
           "suspended": "Subscription suspended",
+          "reactivated": "Subscription reactivated",
           "revoked": "Subscription revoked",
           "failedLoad": "Failed to load subscriptions",
           "failedCreate": "Failed to create subscription",
           "failedApprove": "Failed to approve",
           "failedReject": "Failed to reject",
           "failedSuspend": "Failed to suspend",
+          "failedReactivate": "Failed to reactivate",
           "failedRevoke": "Failed to revoke",
           "failedLoadConsumers": "Failed to load consumers or plans"
         }

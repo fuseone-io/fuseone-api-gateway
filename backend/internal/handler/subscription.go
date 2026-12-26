@@ -160,6 +160,26 @@ func (h *SubscriptionHandler) Suspend(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": sub})
 }
 
+// Reactivate makes a suspended subscription active again.
+func (h *SubscriptionHandler) Reactivate(c *gin.Context) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid subscription ID"}})
+		return
+	}
+
+	sub, err := h.svc.Reactivate(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
+	idStr := id.String()
+	h.auditor.LogSuccess(c, "reactivate", "subscription", &idStr, "")
+
+	c.JSON(http.StatusOK, gin.H{"data": sub})
+}
+
 // Revoke revokes an active or suspended subscription.
 func (h *SubscriptionHandler) Revoke(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))

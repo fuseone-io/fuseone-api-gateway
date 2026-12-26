@@ -160,6 +160,16 @@ export default function ApiSubscriptionsPage() {
     }
   }
 
+  const handleReactivate = async (id: string) => {
+    try {
+      const result = await api.reactivateSubscription(id)
+      setSubscriptions((prev) => prev.map((s) => (s.id === result.id ? result : s)))
+      toast.success(t("detail.subscriptions.toasts.reactivated"))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("detail.subscriptions.toasts.failedReactivate"))
+    }
+  }
+
   const handleRevoke = async (id: string) => {
     try {
       const result = await api.revokeSubscription(id)
@@ -318,7 +328,7 @@ export default function ApiSubscriptionsPage() {
                               size="sm"
                               variant="outline"
                               className="h-7 text-xs"
-                              onClick={() => handleApprove(sub.id)}
+                              onClick={() => handleReactivate(sub.id)}
                             >
                               {t("detail.subscriptions.reactivate")}
                             </Button>

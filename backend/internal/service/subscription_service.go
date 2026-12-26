@@ -94,15 +94,7 @@ func (s *SubscriptionService) Approve(ctx context.Context, id uuid.UUID, approve
 	}
 
 	// Give the consumer its plan where the API is deployed
-	if sub.PlanID != "" {
-		envs, err := s.targets(ctx, sub.ApiDefinitionID)
-		if err != nil {
-			s.logger.Warn("failed to find where the API is deployed", zap.Error(err))
-		}
-		for _, env := range envs {
-			s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) { return sub.PlanID, group != sub.PlanID })
-		}
-	}
+	s.applyPlan(ctx, sub)
 
 	return s.subRepo.GetByID(ctx, id)
 }
@@ -142,6 +134,9 @@ func (s *SubscriptionService) Suspend(ctx context.Context, id uuid.UUID) (*model
 	if err := s.subRepo.SetSuspended(ctx, id); err != nil {
 		return nil, fmt.Errorf("suspending subscription: %w", err)
 	}
+
+	// Take the plan away where no other active subscription still gives it
+	s.releasePlan(ctx, sub)
 	return s.subRepo.GetByID(ctx, id)
 }
 
@@ -163,10 +158,8 @@ func (s *SubscriptionService) Revoke(ctx context.Context, id uuid.UUID, notes st
 	}
 
 	// Take the plan away where no other active subscription of the
-	// consumer to it still needs it
-	if sub.PlanID != "" {
-		s.releasePlan(ctx, sub)
-	}
+	// consumer to it still needs it (a suspended one has none left)
+	s.releasePlan(ctx, sub)
 
 	return s.subRepo.GetByID(ctx, id)
 }
@@ -207,12 +200,61 @@ func (s *SubscriptionService) targets(ctx context.Context, apiDefID uuid.UUID) (
 	return []uuid.UUID{def.ID}, nil
 }
 
-// releasePlan takes sub's plan away from its consumer in each environment
-// of sub where no other active subscription to the plan gives it.
-func (s *SubscriptionService) releasePlan(ctx context.Context, sub *model.Subscription) {
+// applyPlan gives sub's plan to its consumer where the API is deployed,
+// recording where it did.
+func (s *SubscriptionService) applyPlan(ctx context.Context, sub *model.Subscription) {
+	if sub.PlanID == "" {
+		return
+	}
 	envs, err := s.targets(ctx, sub.ApiDefinitionID)
 	if err != nil {
 		s.logger.Warn("failed to find where the API is deployed", zap.Error(err))
+		return
+	}
+	var granted []uuid.UUID
+	for _, env := range envs {
+		if s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) {
+			return sub.PlanID, group != sub.PlanID
+		}) == groupSet {
+			granted = append(granted, env)
+		}
+	}
+	if len(granted) > 0 {
+		if err := s.subRepo.AddGranted(ctx, sub.ID, granted); err != nil {
+			s.logger.Warn("failed to record where the plan was given", zap.Error(err))
+		}
+	}
+}
+
+// grants are the environments where sub's plan is, or may be, given: where
+// it was given, and where the API is deployed now.
+func (s *SubscriptionService) grants(ctx context.Context, sub *model.Subscription) ([]uuid.UUID, error) {
+	envs, err := s.targets(ctx, sub.ApiDefinitionID)
+	if err != nil {
+		return nil, err
+	}
+	granted, err := s.subRepo.GrantedEnvironments(ctx, sub.ID)
+	if err != nil {
+		return nil, err
+	}
+	for _, env := range granted {
+		if !slices.Contains(envs, env) {
+			envs = append(envs, env)
+		}
+	}
+	return envs, nil
+}
+
+// releasePlan takes sub's plan away from its consumer in each environment
+// where sub gave it and no other active subscription to the plan gives it.
+// Run again it changes nothing.
+func (s *SubscriptionService) releasePlan(ctx context.Context, sub *model.Subscription) {
+	if sub.PlanID == "" {
+		return
+	}
+	envs, err := s.grants(ctx, sub)
+	if err != nil {
+		s.logger.Warn("failed to find where the plan was given", zap.Error(err))
 		return
 	}
 	active, err := s.subRepo.List(ctx, sub.ConsumerUsername, nil, model.SubscriptionActive)
@@ -225,37 +267,61 @@ func (s *SubscriptionService) releasePlan(ctx context.Context, sub *model.Subscr
 		if other.ID == sub.ID || other.PlanID != sub.PlanID {
 			continue
 		}
-		others, err := s.targets(ctx, other.ApiDefinitionID)
+		others, err := s.grants(ctx, &other)
 		if err != nil {
-			s.logger.Warn("failed to find where the API is deployed", zap.Error(err))
+			s.logger.Warn("failed to find where the plan was given", zap.Error(err))
 			return // keep the plan rather than take it away wrongly
 		}
 		for _, env := range others {
 			needed[env] = true
 		}
 	}
+	var released []uuid.UUID
 	for _, env := range envs {
 		if needed[env] {
-			continue
+			continue // the other subscription keeps it given there
 		}
 		// a group from another plan is not this subscription's to remove
-		s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) { return "", group == sub.PlanID })
+		if s.setGroup(ctx, env, sub.ConsumerUsername, func(group string) (string, bool) {
+			return "", group == sub.PlanID
+		}) != groupFailed {
+			released = append(released, env)
+		}
+	}
+	if len(released) > 0 {
+		if err := s.subRepo.RemoveGranted(ctx, sub.ID, released); err != nil {
+			s.logger.Warn("failed to record where the plan was taken away", zap.Error(err))
+		}
 	}
 }
+
+// groupOutcome is what setGroup did.
+type groupOutcome int
+
+const (
+	// groupSet: the consumer's group_id is as asked.
+	groupSet groupOutcome = iota
+	// groupNoConsumer: the environment has no such consumer.
+	groupNoConsumer
+	// groupFailed: it could not be read or written.
+	groupFailed
+)
 
 // setGroup sets the consumer's group_id in env to what change returns for
 // the current one, when it says to. An environment without the consumer is
 // left alone.
-func (s *SubscriptionService) setGroup(ctx context.Context, env uuid.UUID, username string, change func(string) (string, bool)) {
+func (s *SubscriptionService) setGroup(ctx context.Context, env uuid.UUID, username string, change func(string) (string, bool)) groupOutcome {
 	log := s.logger.With(zap.String("environment", env.String()), zap.String("consumer", username))
 	if err := s.updateGroup(ctx, env, username, change); err != nil {
 		var ge *GatewayError
 		if errors.As(err, &ge) && ge.Status == http.StatusNotFound {
 			log.Info("consumer not in this environment, its group_id is left alone")
-			return
+			return groupNoConsumer
 		}
 		log.Warn("failed to sync consumer group_id", zap.Error(err))
+		return groupFailed
 	}
+	return groupSet
 }
 
 func (s *SubscriptionService) updateGroup(ctx context.Context, env uuid.UUID, username string, change func(string) (string, bool)) error {
@@ -309,4 +375,24 @@ func (s *SubscriptionService) updateGroup(ctx context.Context, env uuid.UUID, us
 		zap.String("consumer", username),
 		zap.String("group_id", groupID))
 	return nil
+}
+
+// Reactivate makes a suspended subscription active again, giving its plan
+// back where the API is deployed.
+func (s *SubscriptionService) Reactivate(ctx context.Context, id uuid.UUID) (*model.Subscription, error) {
+	sub, err := s.subRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if sub == nil {
+		return nil, fmt.Errorf("subscription not found")
+	}
+	if sub.Status != model.SubscriptionSuspended {
+		return nil, fmt.Errorf("subscription is not suspended (current: %s)", sub.Status)
+	}
+	if err := s.subRepo.SetReactivated(ctx, id); err != nil {
+		return nil, fmt.Errorf("reactivating subscription: %w", err)
+	}
+	s.applyPlan(ctx, sub)
+	return s.subRepo.GetByID(ctx, id)
 }

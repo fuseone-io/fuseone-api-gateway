@@ -222,3 +222,126 @@ func TestApprovalWritesTheConsumerNotItsEnvelope(t *testing.T) {
 		t.Errorf("consumer %v", c)
 	}
 }
+
+func (s *subSetup) suspend(t *testing.T, sub *model.Subscription) {
+	t.Helper()
+	if _, err := s.svc.Suspend(context.Background(), sub.ID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A suspension takes the plan away where nothing else needs it.
+func TestSuspensionReleasesThePlanWhereNoLongerNeeded(t *testing.T) {
+	s := newSubSetup(t)
+	sub := s.approve(t, s.api(t, s.staging, s.prod), "gold")
+	s.suspend(t, sub)
+	if g := s.stg.group("alice"); g != nil {
+		t.Errorf("staging group_id %v after suspension", g)
+	}
+	if g := s.prd.group("alice"); g != nil {
+		t.Errorf("prod group_id %v after suspension", g)
+	}
+}
+
+// A suspension keeps a plan another active subscription gives.
+func TestSuspensionKeepsASharedPlan(t *testing.T) {
+	s := newSubSetup(t)
+	sub := s.approve(t, s.api(t, s.staging, s.prod), "gold")
+	s.approve(t, s.api(t, s.prod), "gold")
+	s.suspend(t, sub)
+	if g := s.stg.group("alice"); g != nil {
+		t.Errorf("staging group_id %v after suspension", g)
+	}
+	if g := s.prd.group("alice"); g != "gold" {
+		t.Errorf("prod group_id %v: the other subscription needs gold", g)
+	}
+}
+
+// A suspension leaves a group from another plan.
+func TestSuspensionLeavesAnotherPlansGroup(t *testing.T) {
+	s := newSubSetup(t)
+	sub := s.approve(t, s.api(t, s.staging), "gold")
+	s.stg.consumers["alice"]["group_id"] = "silver"
+	s.suspend(t, sub)
+	if g := s.stg.group("alice"); g != "silver" {
+		t.Errorf("staging group_id %v, want silver", g)
+	}
+}
+
+// A reactivation gives the plan back where the API is deployed.
+func TestReactivationReappliesThePlan(t *testing.T) {
+	ctx := context.Background()
+	s := newSubSetup(t)
+	sub := s.approve(t, s.api(t, s.staging), "gold")
+	s.suspend(t, sub)
+	got, err := s.svc.Reactivate(ctx, sub.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != model.SubscriptionActive {
+		t.Errorf("status %s, want active", got.Status)
+	}
+	if g := s.stg.group("alice"); g != "gold" {
+		t.Errorf("staging group_id %v, want gold", g)
+	}
+	if g := s.defAdmin.group("alice"); g != nil {
+		t.Errorf("default group_id %v: the API is not deployed there", g)
+	}
+}
+
+// Only a suspended subscription is reactivated.
+func TestARevokedSubscriptionCannotBeReactivated(t *testing.T) {
+	ctx := context.Background()
+	s := newSubSetup(t)
+	sub := s.approve(t, s.api(t, s.staging), "gold")
+	if _, err := s.svc.Revoke(ctx, sub.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.Reactivate(ctx, sub.ID); err == nil {
+		t.Fatal("a revoked subscription was reactivated")
+	}
+	if g := s.stg.group("alice"); g != nil {
+		t.Errorf("staging group_id %v", g)
+	}
+	if _, err := s.svc.Reactivate(ctx, s.approve(t, s.api(t, s.prod), "gold").ID); err == nil {
+		t.Fatal("an active subscription was reactivated")
+	}
+}
+
+// A plan given in the default environment before the first deploy is
+// taken away there too, once the API is deployed elsewhere.
+func TestRevocationReleasesAGrantMadeBeforeTheFirstDeploy(t *testing.T) {
+	ctx := context.Background()
+	s := newSubSetup(t)
+	api := s.api(t)
+	sub := s.approve(t, api, "gold")
+	if g := s.defAdmin.group("alice"); g != "gold" {
+		t.Fatalf("default group_id %v, want gold", g)
+	}
+	if _, err := s.deploys.Upsert(ctx, api, s.prod, "svc", []string{"r"}, json.RawMessage(`{}`), nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.svc.Revoke(ctx, sub.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if g := s.defAdmin.group("alice"); g != nil {
+		t.Errorf("default group_id %v: the grant was left behind", g)
+	}
+}
+
+// Revoking a suspended subscription releases nothing twice, and nothing
+// another subscription has been given since.
+func TestRevokingASuspendedSubscriptionIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	s := newSubSetup(t)
+	api := s.api(t, s.staging)
+	sub := s.approve(t, api, "gold")
+	s.suspend(t, sub)
+	s.approve(t, s.api(t, s.staging), "gold") // gives gold in staging again
+	if _, err := s.svc.Revoke(ctx, sub.ID, ""); err != nil {
+		t.Fatal(err)
+	}
+	if g := s.stg.group("alice"); g != "gold" {
+		t.Errorf("staging group_id %v: the active subscription needs gold", g)
+	}
+}

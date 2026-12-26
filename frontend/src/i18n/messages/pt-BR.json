@@ -469,12 +469,14 @@
           "approved": "Inscrição aprovada",
           "rejected": "Inscrição rejeitada",
           "suspended": "Inscrição suspensa",
+          "reactivated": "Inscrição reativada",
           "revoked": "Inscrição revogada",
           "failedLoad": "Falha ao carregar inscrições",
           "failedCreate": "Falha ao criar inscrição",
           "failedApprove": "Falha ao aprovar",
           "failedReject": "Falha ao rejeitar",
           "failedSuspend": "Falha ao suspender",
+          "failedReactivate": "Falha ao reativar",
           "failedRevoke": "Falha ao revogar",
           "failedLoadConsumers": "Falha ao carregar aplicações ou planos"
         }

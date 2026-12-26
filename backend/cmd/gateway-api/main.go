@@ -544,6 +544,7 @@ func main() {
 			subscriptions.POST("", middleware.RequirePermission("consumers:write"), subscriptionHandler.Create)
 			subscriptions.POST("/:id/review", middleware.RequirePermission("consumers:write"), subscriptionHandler.Review)
 			subscriptions.POST("/:id/suspend", middleware.RequirePermission("consumers:write"), subscriptionHandler.Suspend)
+			subscriptions.POST("/:id/reactivate", middleware.RequirePermission("consumers:write"), subscriptionHandler.Reactivate)
 			subscriptions.POST("/:id/revoke", middleware.RequirePermission("consumers:write"), subscriptionHandler.Revoke)
 		}
 
