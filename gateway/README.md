@@ -910,6 +910,24 @@ not set it.
 
 ## Plugins
 
+**Upgrading HTTPS integrations.** Before rolling out the gateway, check every
+HTTPS step in `api-composition`, especially services using private CAs or
+self-signed certificates. This plugin now checks the certificate chain against
+its built-in public roots and verifies the server name by default. A failed
+check follows the step's `on_error` setting. The default, `skip`, can return
+a successful response with data missing. `fallback` supplies a replacement
+value and `abort` returns 502. Check the response body as well as the status.
+
+Use a certificate valid for the service name and trusted by the client.
+An explicit `ssl_verify: false` disables verification for **all HTTPS steps**
+in that composition. Changing the container's `SSL_CERT_FILE` does not
+configure this plugin, `tcp-logger` or `rocketmq-logger`.
+
+For verified delivery of logs, enable `tls` on `tcp-logger` or `use_tls` on
+`rocketmq-logger` and set `ssl_verify: true`. Both loggers keep verification
+off by default. Check the nameserver addresses and the broker addresses
+advertised by RocketMQ.
+
 Each plugin's JSON Schema is derived from the type its configuration is
 parsed into (`src/plugins/schema.rs`), so it lists the fields this gateway
 reads, with their types and defaults; fields it refuses are left out. The
@@ -960,7 +978,7 @@ offline.
 | clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP, credentials in `X-ClickHouse-*` headers, several endpoints |
 | skywalking-logger | ✅ | SkyWalking OAP `/v3/logs`: the log as a JSON string, service and instance names (`$hostname`), the URI as endpoint, trace context from `sw8` |
 | kafka-logger | ✅ | brokers or broker_list, key and lua-resty-kafka's partitioner (CRC32 of the key, else in turn), SASL PLAIN and SCRAM-SHA-256/512, TLS (`tls.verify`), `meta_format` default or origin; Kafka 3 and 4 |
-| rocketmq-logger | ✅ | RocketMQ's remoting protocol: route from the nameservers, write queues in turn, `SEND_MESSAGE_V2` with key and tag, ACL signatures (access_key/secret_key), TLS (`use_tls`; `ssl_verify`, off by default as APISIX, checks each broker's chain to a public root and the name of its address), `meta_format` default or origin |
+| rocketmq-logger | ✅ | RocketMQ's remoting protocol: route from the nameservers, write queues in turn, `SEND_MESSAGE_V2` with key and tag, ACL signatures (access_key/secret_key), TLS (`use_tls`; `ssl_verify`, off by default as APISIX, checks the certificate chain and address of each nameserver and broker against public roots and certificate names), `meta_format` default or origin |
 | sls-logger | ✅ | Alibaba Cloud Log Service: RFC 5424 over TLS (`ssl_verify`), project, logstore and access key as structured data |
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |

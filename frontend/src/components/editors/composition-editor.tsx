@@ -13,8 +13,8 @@ import { ScrollArea } from "@/components/ui/scroll-area"
 import { Separator } from "@/components/ui/separator"
 import { Switch } from "@/components/ui/switch"
 import {
-  Plus, Trash2, GripVertical, ChevronRight, GitMerge,
-  ArrowDown, Shuffle, Settings2, Code2, AlertCircle,
+  Plus, Trash2, ChevronRight, GitMerge,
+  ArrowDown, Shuffle, Settings2, Code2,
 } from "lucide-react"
 import type { CustomEditorProps } from "../flow/plugin-config-panel"
 
@@ -31,6 +31,7 @@ interface CompositionStep {
 }
 
 interface CompositionConfig {
+  ssl_verify: boolean
   steps: CompositionStep[]
   execution: "parallel" | "sequential"
   response_template: string
@@ -65,6 +66,7 @@ function defaultStep(idx: number): CompositionStep {
 
 function extractConfig(config: Record<string, unknown>): CompositionConfig {
   return {
+    ssl_verify: config.ssl_verify !== false,
     steps: (config.steps as CompositionStep[]) || [],
     execution: (config.execution as "parallel" | "sequential") || "sequential",
     response_template: (config.response_template as string) || '{\n  "data": "composed"\n}',
@@ -184,6 +186,23 @@ export default function CompositionEditor({ config, onChange, readOnly }: Custom
           <Code2 className="h-3.5 w-3.5" />
           Response
         </Button>
+      </div>
+
+      <div className="flex items-center gap-3 px-3 py-2 border-b">
+        <Switch
+          aria-label="Verify TLS"
+          checked={comp.ssl_verify}
+          onCheckedChange={(checked) => sync({ ...comp, ssl_verify: checked })}
+          disabled={readOnly}
+        />
+        <div className="text-xs">
+          <span className="font-medium">Verify TLS</span>
+          {comp.ssl_verify ? (
+            <p className="text-muted-foreground">Check the certificate and server name for each HTTPS step.</p>
+          ) : (
+            <p className="text-destructive">Certificate verification is off for all HTTPS steps in this composition.</p>
+          )}
+        </div>
       </div>
 
       {/* Main content */}
