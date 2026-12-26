@@ -978,6 +978,13 @@ pub(crate) fn start(
     std::thread::Builder::new()
         .name("control-plane".into())
         .spawn(move || {
+            // A file watcher test replaces the process-wide GeoIP database.
+            // Keep an unrelated test follower's database stable. The override
+            // is thread-local and this follower uses a current-thread runtime.
+            #[cfg(test)]
+            if !cp.geoip {
+                crate::geoip::use_none();
+            }
             let startup = Startup {
                 ready,
                 deadline: Instant::now() + cp.startup_timeout,
