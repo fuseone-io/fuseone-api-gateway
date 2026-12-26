@@ -338,6 +338,24 @@ func (r *SubscriptionRepository) PendingGrants(ctx context.Context) ([]PendingGr
 	})
 }
 
+// PendingGrantsForAPI are the pending groups of the consumers subscribed to
+// api (a change of its deployments marked them).
+func (r *SubscriptionRepository) PendingGrantsForAPI(ctx context.Context, api uuid.UUID) ([]PendingGrant, error) {
+	rows, err := r.pool.Query(ctx,
+		`SELECT g.environment_id, g.consumer_username FROM consumer_plan_grants g
+		 WHERE (g.dirty OR g.intent_plan IS NOT NULL)
+		   AND g.consumer_username IN (SELECT consumer_username FROM subscriptions
+		                               WHERE api_definition_id = $1 AND plan_id <> '')
+		 ORDER BY g.updated_at`, api)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (PendingGrant, error) {
+		var p PendingGrant
+		return p, row.Scan(&p.Environment, &p.Consumer)
+	})
+}
+
 // lockPool holds the advisory locks: a waiter holds one of its few
 // connections, never one of the pool the holders work with, so a burst of
 // waiters cannot starve the holder of the connections it needs.

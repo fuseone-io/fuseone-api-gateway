@@ -153,6 +153,18 @@ func main() {
 	// Subscription service + handler
 	subscriptionService := service.NewSubscriptionService(subRepo, deployRepo, envRepo, registry, logger)
 	subscriptionHandler := handler.NewSubscriptionHandler(subscriptionService, auditLogger)
+	// a deployment gives the API's subscribers their plan in its environment
+	// (and takes it from one the API left): at once, off the request; what
+	// fails is left marked to the retry worker
+	apiDefService.OnDeployed(func(_ context.Context, api uuid.UUID) {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			if err := subscriptionService.ProvisionAPI(ctx, api); err != nil {
+				logger.Warn("plans not yet provisioned after a deploy", zap.String("api", api.String()), zap.Error(err))
+			}
+		}()
+	})
 
 	// User & Role management handlers
 	userHandler := handler.NewUserHandler(userRepo, auditLogger)
