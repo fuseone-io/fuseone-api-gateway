@@ -282,12 +282,34 @@ func (r txBatchReader) Entries(kind string) ([]Entry, error) {
 	return entriesIn(r.ctx, r.tx, r.env, kind)
 }
 
+// Multiple writes can fail after a successful prefix without PostgreSQL
+// aborting the transaction (for example, ErrExists). A nested transaction
+// is a savepoint. Keep the group atomic even when the caller handles the
+// error and continues publishing. Single writes need no savepoint.
+func (r *GatewayConfigRepository) multiChange(ctx context.Context, env uuid.UUID, fn func(pgx.Tx, int64) (bool, error)) (int64, error) {
+	if currentPublication(ctx, r.pool, env) == nil {
+		return r.change(ctx, env, fn)
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		group, err := tx.Begin(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer group.Rollback(ctx) //nolint:errcheck
+		changed, err := fn(group, next)
+		if err != nil {
+			return false, err
+		}
+		return changed, group.Commit(ctx)
+	})
+}
+
 // Batch applies the writes plan makes from what is stored, as one revision:
 // all of them or, on any error, none. plan runs under the environment's
 // revision lock; its writes are values or deletes (no Prepare or Check).
 // The revision moves only if something changed.
 func (r *GatewayConfigRepository) Batch(ctx context.Context, env uuid.UUID, plan func(BatchReader) ([]Write, error)) (int64, error) {
-	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+	return r.multiChange(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		writes, err := plan(txBatchReader{txReader{ctx, tx, env}})
 		if err != nil {
 			return false, err
@@ -337,7 +359,7 @@ func (r *GatewayConfigRepository) ReplaceAllWith(ctx context.Context, env uuid.U
 			return 0, err
 		}
 	}
-	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+	return r.multiChange(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		changed := false
 		if plan != nil {
 			extra, err := plan(txBatchReader{txReader{ctx, tx, env}})

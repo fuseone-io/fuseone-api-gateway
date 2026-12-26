@@ -95,6 +95,10 @@ func (s *ApiDefinitionService) Update(ctx context.Context, id uuid.UUID, req *mo
 	return s.repo.GetByID(ctx, id)
 }
 
+// ErrConcurrentDeployment means the API was published again while it
+// was being removed. Its deployment must be cleaned up before deletion.
+var ErrConcurrentDeployment = errors.New("the API was deployed during deletion; retry the deletion")
+
 func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -112,12 +116,34 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 			return fmt.Errorf("listing deployments for deletion: %w", err)
 		}
 		for _, d := range records {
-			if err := s.removeDeployment(ctx, d); err != nil {
+			client, err := s.getClient(ctx, d.EnvironmentID)
+			if err != nil {
+				return err
+			}
+			// The inventory names environments only. Re-read the IDs
+			// while holding the same revision lock as a deployment.
+			err = s.deployRepo.RemovePublication(ctx, id, d.EnvironmentID, func(ctx context.Context, current model.ApiDeployment) error {
+				return removeDeployment(ctx, client, current)
+			})
+			if err != nil {
 				return fmt.Errorf("removing deployment in %s: %w", d.EnvironmentID, err)
 			}
 		}
-	} else if existing.ServiceID != nil {
-		if err := s.removeDeployment(ctx, model.ApiDeployment{ServiceID: existing.ServiceID, RouteIDs: existing.RouteIDs}); err != nil {
+		removed, err := s.repo.DeleteIfUndeployed(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			return ErrConcurrentDeployment
+		}
+		return nil
+	}
+	if existing.ServiceID != nil {
+		client, err := s.getClient(ctx, uuid.Nil)
+		if err != nil {
+			return err
+		}
+		if err := removeDeployment(ctx, client, model.ApiDeployment{ServiceID: existing.ServiceID, RouteIDs: existing.RouteIDs}); err != nil {
 			return err
 		}
 	}
@@ -138,16 +164,12 @@ func removePublishedResource(ctx context.Context, client *APISIXClient, kind, id
 	return nil
 }
 
-func (s *ApiDefinitionService) removeDeployment(ctx context.Context, d model.ApiDeployment) error {
+func removeDeployment(ctx context.Context, client *APISIXClient, d model.ApiDeployment) error {
 	var ids []string
 	if len(d.RouteIDs) > 0 {
 		if err := json.Unmarshal(d.RouteIDs, &ids); err != nil {
 			return err
 		}
-	}
-	client, err := s.getClient(ctx, d.EnvironmentID)
-	if err != nil {
-		return err
 	}
 	for _, rid := range ids {
 		if err := removePublishedResource(ctx, client, "routes", rid); err != nil {
@@ -238,7 +260,18 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 
 	// One environment for the gateway and the deployment record: without
 	// one named, the default.
-	envID = s.registry.Environment(ctx, envID)
+	// A second default lookup could succeed after a transient failure
+	// while envID is still zero, bypassing both Publish and Upsert.
+	if envID == uuid.Nil && s.deployRepo != nil {
+		env, err := s.registry.envRepo.GetDefault(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolving default deployment environment: %w", err)
+		}
+		if env == nil || env.ID == uuid.Nil {
+			return nil, fmt.Errorf("no default deployment environment")
+		}
+		envID = env.ID
+	}
 	client, err := s.getClient(ctx, envID)
 	if err != nil {
 		return nil, fmt.Errorf("resolving APISIX client: %w", err)

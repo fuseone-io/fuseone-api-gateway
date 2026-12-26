@@ -153,6 +153,10 @@ func (h *ApiDefinitionHandler) Delete(c *gin.Context) {
 	}
 
 	if err := h.svc.Delete(c.Request.Context(), id); err != nil {
+		if errors.Is(err, service.ErrConcurrentDeployment) {
+			c.JSON(http.StatusConflict, model.NewErrorResponse("CONCURRENT_DEPLOYMENT", err.Error()))
+			return
+		}
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
 		return
 	}

@@ -177,6 +177,35 @@ func (r *ApiDefinitionRepository) SavePublishedIDs(ctx context.Context, env, id 
 	return nil
 }
 
+// DeleteIfUndeployed closes the gap between the last environment cleanup
+// and the cascade. FOR UPDATE serializes this check with a new deployment's
+// foreign key check. Read the remaining deployments in a separate statement
+// so that a publish finishing while we waited is visible at READ COMMITTED.
+func (r *ApiDefinitionRepository) DeleteIfUndeployed(ctx context.Context, id uuid.UUID) (bool, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var locked uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM api_definitions WHERE id = $1 FOR UPDATE`, id).Scan(&locked)
+	if err == pgx.ErrNoRows {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM api_definitions WHERE id = $1
+        AND NOT EXISTS (SELECT 1 FROM api_deployments WHERE api_definition_id = $1)`, id)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() == 0 {
+		return false, nil
+	}
+	return true, tx.Commit(ctx)
+}
+
 func (r *ApiDefinitionRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, "DELETE FROM api_definitions WHERE id = $1", id)
 	return err

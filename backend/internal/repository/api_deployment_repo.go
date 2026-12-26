@@ -152,6 +152,24 @@ func (r *ApiDeploymentRepository) ListByAPI(ctx context.Context, apiDefID uuid.U
 	return scanApiDeployments(rows)
 }
 
+// RemovePublication commits removal of the resources and their deployment
+// record together. Environments completed before a later failure are safe
+// to skip when the caller retries.
+func (r *ApiDeploymentRepository) RemovePublication(ctx context.Context, api, env uuid.UUID, remove func(context.Context, model.ApiDeployment) error) error {
+	return r.Publish(ctx, env, func(ctx context.Context) error {
+		current, err := r.GetByAPIAndEnv(ctx, api, env)
+		if err != nil || current == nil {
+			return err
+		}
+		if err := remove(ctx, *current); err != nil {
+			return err
+		}
+		p := currentPublication(ctx, r.pool, env)
+		_, err = p.tx.Exec(ctx, `DELETE FROM api_deployments WHERE id = $1`, current.ID)
+		return err
+	})
+}
+
 // DeleteByAPIAndEnv removes a deployment record.
 func (r *ApiDeploymentRepository) DeleteByAPIAndEnv(ctx context.Context, apiDefID, envID uuid.UUID) error {
 	_, err := r.pool.Exec(ctx,
