@@ -57,7 +57,6 @@ import {
 import {
   Sheet,
   SheetContent,
-  SheetHeader,
   SheetTitle,
 } from "@/components/ui/sheet"
 import { api } from "@/lib/api-client"
@@ -66,8 +65,8 @@ import {
   PLUGINS,
   PLUGIN_CATEGORIES,
   type PluginCategory,
-  type PluginDefinition,
 } from "@/lib/constants"
+import { canOfferPlugin } from "@/lib/unsupported-plugins"
 import { PLUGIN_DOCS } from "@/lib/plugin-docs"
 
 // --- Icon map ---
@@ -77,11 +76,6 @@ const ICON_MAP: Record<string, LucideIcon> = {
   Shield, Ban, Globe, ShieldAlert, UserX, Gauge, Users, Hash,
   GitBranch, Database, Replace, FileOutput, ArrowLeftRight, Bug,
   ExternalLink, BarChart3, Send, Radio, FileText, Network, Activity,
-}
-
-function getIcon(iconName?: string): LucideIcon {
-  if (!iconName) return CircleDot
-  return ICON_MAP[iconName] || CircleDot
 }
 
 // --- Extended plugin descriptions (covers all APISIX plugins beyond our 26) ---
@@ -196,7 +190,6 @@ const ITEMS_PER_PAGE = 20
 
 export default function PluginsPage() {
   const t = useTranslations("plugins")
-  const tc = useTranslations("common")
   const [plugins, setPlugins] = useState<string[]>([])
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState("")
@@ -207,14 +200,14 @@ export default function PluginsPage() {
   const detailData = useMemo(() => {
     if (!detailPlugin) return null
     return enrichPlugin(detailPlugin)
-  }, [detailPlugin, plugins])
+  }, [detailPlugin])
 
   useEffect(() => {
     api
       .listPlugins()
       .then((data) => {
         if (Array.isArray(data)) {
-          setPlugins(data as string[])
+          setPlugins((data as string[]).filter(canOfferPlugin))
         } else {
           setPlugins([])
         }
@@ -405,13 +398,14 @@ function PluginDetailSheet({
   onNavigate: (name: string) => void
 }) {
   const t = useTranslations("plugins")
-  const IconComp = getIcon(plugin.icon ?? undefined)
+  const IconComp = (plugin.icon && ICON_MAP[plugin.icon]) || CircleDot
   const catStyle = plugin.category ? CATEGORY_BADGE_STYLES[plugin.category] : null
   const phaseStyle = plugin.phase ? PHASE_BADGE_STYLES[plugin.phase] : null
   const catMeta = plugin.category
     ? PLUGIN_CATEGORIES.find((c) => c.value === plugin.category)
     : null
   const doc = PLUGIN_DOCS[plugin.name]
+  const relatedPlugins = doc?.relatedPlugins?.filter(canOfferPlugin) ?? []
 
   return (
     <div className="space-y-6 p-6">
@@ -524,11 +518,11 @@ function PluginDetailSheet({
           )}
 
           {/* Related Plugins */}
-          {doc.relatedPlugins && doc.relatedPlugins.length > 0 && (
+          {relatedPlugins.length > 0 && (
             <div className="space-y-2">
               <h3 className="text-sm font-semibold">{t("relatedPolicies")}</h3>
               <div className="flex flex-wrap gap-1.5">
-                {doc.relatedPlugins.map((name) => {
+                {relatedPlugins.map((name) => {
                   const related = PLUGINS.find((p) => p.name === name)
                   return (
                     <Badge
@@ -612,7 +606,7 @@ function FilterChip({
 function PluginCard({ plugin, onDetail }: { plugin: EnrichedPlugin; onDetail: () => void }) {
   const t = useTranslations("plugins")
   const tc = useTranslations("common")
-  const IconComp = getIcon(plugin.icon ?? undefined)
+  const IconComp = (plugin.icon && ICON_MAP[plugin.icon]) || CircleDot
   const catStyle = plugin.category ? CATEGORY_BADGE_STYLES[plugin.category] : null
   const phaseStyle = plugin.phase ? PHASE_BADGE_STYLES[plugin.phase] : null
   const catMeta = plugin.category

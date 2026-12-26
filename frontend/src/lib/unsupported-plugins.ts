@@ -19,12 +19,37 @@ export function isUnsupportedPlugin(name: string): boolean {
   return unsupported.has(name)
 }
 
-/** The warning for the enabled policies of a flow the gateway does not run, or null. */
-export function unsupportedPolicyWarning(policies: { name: string; enabled: boolean }[]): string | null {
-  const names = [...new Set(policies.filter((p) => p.enabled && isUnsupportedPlugin(p.name)).map((p) => p.name))]
-  if (names.length === 0) return null
-  const list = names.join(", ")
-  return names.length === 1
-    ? `O API Gateway não executa a policy ${list}: o deploy deste flow é recusado. Remova ou desative a policy.`
-    : `O API Gateway não executa as policies ${list}: o deploy deste flow é recusado. Remova ou desative essas policies.`
+// The gateway accepts these names for compatibility but builds no plugin.
+// Keep existing policies readable and deployable.
+const ignored = new Set(["prometheus", "zipkin"])
+
+export function canOfferPlugin(name: string): boolean {
+  return !isUnsupportedPlugin(name) && !ignored.has(name)
+}
+
+type Policy = { name: string; enabled: boolean; config?: Record<string, unknown> }
+
+function activeNames(policies: Policy[], matches: (name: string) => boolean): string {
+  const names = new Set<string>()
+  for (const policy of policies) {
+    const meta = policy.config?._meta as { disable?: unknown } | undefined
+    if (policy.enabled && meta?.disable !== true && matches(policy.name)) names.add(policy.name)
+  }
+  return [...names].join(", ")
+}
+
+export function unsupportedPolicyWarning(policies: Policy[], locale = "pt-BR"): string | null {
+  const names = activeNames(policies, isUnsupportedPlugin)
+  if (!names) return null
+  return locale === "pt-BR"
+    ? `O gateway recusará o deploy. Remova ou desative as políticas sem suporte (${names}).`
+    : `The gateway will reject this deployment. Remove or disable the unsupported policies (${names}).`
+}
+
+export function ignoredPolicyWarning(policies: Policy[], locale: string): string | null {
+  const names = activeNames(policies, (name) => ignored.has(name))
+  if (!names) return null
+  return locale === "pt-BR"
+    ? `O gateway aceita estas configurações por compatibilidade e as ignora (${names}).`
+    : `The gateway accepts these settings for compatibility and ignores them (${names}).`
 }

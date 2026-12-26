@@ -11,7 +11,7 @@ import {
   type PluginPhase,
 } from "@/lib/constants"
 import { api } from "@/lib/api-client"
-import { isUnsupportedPlugin } from "@/lib/unsupported-plugins"
+import { canOfferPlugin } from "@/lib/unsupported-plugins"
 
 // --- Enriched plugin type ---
 
@@ -143,7 +143,7 @@ export function getCachedPlugins(): EnrichedPlugin[] | null {
 }
 
 export function getDefaultPlugins(): EnrichedPlugin[] {
-  return PLUGINS.map((p) => enrichPlugin(p.name))
+  return PLUGINS.filter((p) => canOfferPlugin(p.name)).map((p) => enrichPlugin(p.name))
 }
 
 /**
@@ -162,7 +162,7 @@ export async function fetchAllPlugins(): Promise<EnrichedPlugin[]> {
     .then((data) => {
       if (Array.isArray(data)) {
         const enriched = [...new Set(data as string[])]
-          .filter((name) => !isUnsupportedPlugin(name))
+          .filter(canOfferPlugin)
           .map(enrichPlugin)
         enriched.sort((a, b) => {
           const aMgd = PLUGINS.some((p) => p.name === a.name) ? 0 : 1
