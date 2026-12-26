@@ -50,7 +50,7 @@
 <rect x="320" y="162" width="484" height="218" rx="18" fill="url(#gw)"/>
 <rect x="320" y="162" width="484" height="218" rx="18" fill="url(#glow)"/>
 <text x="344" y="202" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="22" font-weight="700" fill="#ffffff" text-anchor="start">API Gateway</text>
-<text x="344" y="226" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ffffff" fill-opacity="0.85" text-anchor="start">Apache APISIX 3.21 + FuseOne plugins</text>
+<text x="344" y="226" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="400" fill="#ffffff" fill-opacity="0.85" text-anchor="start">fuseone-gw · Rust on Pingora</text>
 <text x="780" y="202" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="600" fill="#ffffff" fill-opacity="0.9" text-anchor="end">:9080 · :9443</text>
 <rect x="344" y="254" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="394.0" y="274.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Auth</text>
 <rect x="456" y="254" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="506.0" y="274.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Rate limit</text>
@@ -60,7 +60,7 @@
 <rect x="456" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="506.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">AI proxy</text>
 <rect x="568" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="618.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Callouts</text>
 <rect x="680" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="730.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Tracing</text>
-<text x="344" y="358" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.8" text-anchor="start">60+ built-in plugins · custom Lua plugins · OpenTelemetry</text>
+<text x="344" y="358" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.8" text-anchor="start">79 plugins · JavaScript scripts · OpenTelemetry</text>
 <rect x="896" y="162" width="320" height="70" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="896" y="176" width="4" height="42" rx="2" fill="#4f9dff"/>
 <text x="916" y="192" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Your services</text>
@@ -93,12 +93,12 @@
 <text x="592" y="652" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Promotions · analytics</text>
 <rect x="850" y="476" width="176" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="850" y="490" width="4" height="48" rx="2" fill="#c77dff"/>
-<text x="870" y="506" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">etcd</text>
-<text x="870" y="528" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Gateway config store</text>
+<text x="870" y="506" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Control plane</text>
+<text x="870" y="528" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">gRPC · mTLS · :9443</text>
 <rect x="850" y="582" width="176" height="76" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="850" y="596" width="4" height="48" rx="2" fill="#4f9dff"/>
 <text x="870" y="612" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">PostgreSQL</text>
-<text x="870" y="634" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Users · audit · settings</text>
+<text x="870" y="634" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Config · users · audit</text>
 <rect x="1056" y="476" width="168" height="282" rx="14" fill="#11223d" stroke="#24426e"/>
 <text x="1076" y="508" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Observability</text>
 <rect x="1074" y="530" width="132" height="30" rx="15.0" fill="#7387a8" fill-opacity="0.22"/><text x="1140.0" y="550.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Prometheus</text>
@@ -110,13 +110,12 @@
 <path d="M240 688 L316 688" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
 <path d="M520 538 C548 538 548 590 568 590" fill="none" stroke="#3ecf8e" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-green)"/>
 <path d="M520 688 C548 688 548 642 568 642" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
-<path d="M650 558 L650 384" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
-<rect x="593.5" y="455" width="113.0" height="22" rx="11" fill="#0a1628" stroke="#c77dff" stroke-opacity="0.5"/><text x="650.0" y="470" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#c77dff" text-anchor="middle">Admin API :9180</text>
 <path d="M740 384 L740 556" fill="none" stroke="#7387a8" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#a-gray)"/>
 <rect x="690.1" y="491" width="99.8" height="22" rx="11" fill="#0a1628" stroke="#93a7c8" stroke-opacity="0.5"/><text x="740.0" y="506" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#93a7c8" text-anchor="middle">traces · logs</text>
-<path d="M790 384 C800 440 938 420 938 472" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
-<rect x="846.5" y="431" width="47.0" height="22" rx="11" fill="#0a1628" stroke="#c77dff" stroke-opacity="0.5"/><text x="870.0" y="446" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#c77dff" text-anchor="middle">watch</text>
+<path d="M790 384 C800 440 938 420 938 472" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-start="url(#a-purple)"/>
+<rect x="820.0" y="431" width="100.0" height="22" rx="11" fill="#0a1628" stroke="#c77dff" stroke-opacity="0.5"/><text x="870.0" y="446" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#c77dff" text-anchor="middle">config stream</text>
 <path d="M792 620 L846 620" fill="none" stroke="#4f9dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-blue)"/>
+<path d="M990 580 L990 556" fill="none" stroke="#c77dff" stroke-width="2.2" stroke-linecap="round" marker-end="url(#a-purple)"/>
 <path d="M804 358 L836 358 L836 422 L1140 422 L1140 472" fill="none" stroke="#7387a8" stroke-width="2.2" stroke-linecap="round" stroke-dasharray="6 6" marker-end="url(#a-gray)"/>
 <rect x="1050.1" y="407" width="99.8" height="22" rx="11" fill="#0a1628" stroke="#93a7c8" stroke-opacity="0.5"/><text x="1100.0" y="422" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="500" fill="#93a7c8" text-anchor="middle">metrics :9091</text>
 </svg>

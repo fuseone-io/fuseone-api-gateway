@@ -82,9 +82,9 @@
 <text x="704" y="516" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">RBAC · audit log · secret refs</text>
 <rect x="384" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="384" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
-<text x="404" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Control &amp; metrics</text>
-<text x="404" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9090 · :9091</text>
-<text x="404" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Prometheus only</text>
+<text x="404" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Gateway metrics</text>
+<text x="404" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9091</text>
+<text x="404" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Prometheus · backend</text>
 <rect x="600" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="600" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
 <text x="620" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Backend internal</text>
@@ -92,9 +92,9 @@
 <text x="620" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Gateway → backend only</text>
 <rect x="816" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="816" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
-<text x="836" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Gateway Admin API</text>
-<text x="836" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9180</text>
-<text x="836" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">allow_admin: backend</text>
+<text x="836" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Control plane</text>
+<text x="836" y="684" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9443 · gRPC</text>
+<text x="836" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">mTLS · data planes only</text>
 <rect x="1032" y="632" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="1032" y="646" width="4" height="64" rx="2" fill="#7387a8"/>
 <text x="1052" y="662" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Upstream services</text>
@@ -102,9 +102,9 @@
 <text x="1052" y="704" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">mTLS where possible</text>
 <rect x="384" y="744" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="384" y="758" width="4" height="64" rx="2" fill="#7387a8"/>
-<text x="404" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">etcd</text>
-<text x="404" y="796" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:2379</text>
-<text x="404" y="816" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Gateway nodes only</text>
+<text x="404" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Log store</text>
+<text x="404" y="796" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">:9095</text>
+<text x="404" y="816" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#93a7c8" text-anchor="start">Ingest · query tokens</text>
 <rect x="600" y="744" width="200" height="92" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="600" y="758" width="4" height="64" rx="2" fill="#7387a8"/>
 <text x="620" y="774" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">PostgreSQL</text>

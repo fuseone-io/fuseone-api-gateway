@@ -31,7 +31,7 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 | Feature | Details |
 |---|---|
 | **API Management** | CRUD for routes, upstreams, services, consumers |
-| **Plugin Policies** | 60+ APISIX-compatible plugins + FuseOne plugins |
+| **Plugin Policies** | Nearly 80 plugins native to the Rust data plane, FuseOne's own included, plus sandboxed JavaScript (`script`) |
 | **Authentication** | JWT, API Key, Basic Auth, OAuth2 / OIDC, HMAC, LDAP |
 | **Rate Limiting** | Per-consumer, per-route, per-IP (limit-req, limit-count, limit-conn) |
 | **Observability** | OpenTelemetry traces, Prometheus metrics, per-phase timing waterfall |
@@ -229,7 +229,7 @@ fuseone-api-gateway/
 │       └── types/        # TypeScript types
 ├── developer-portal/     # Next.js developer portal
 ├── event-gateway/        # Go event gateway (Kafka + NATS)
-├── gateway/              # fuseone-gw, Rust data plane (experimental)
+├── gateway/              # fuseone-gw, the Rust data plane
 ├── custom-plugins/
 │   └── apisix/plugins/   # FuseOne Lua plugins, the conformance bench's reference
 ├── docs/                 # Guides and diagrams (docs/assets)
@@ -379,7 +379,7 @@ FuseOne uses OpenTelemetry with a custom per-phase timing overlay. Each trace pr
 
 ### Metrics
 
-fuseone-gw serves Prometheus metrics at `:9091/metrics` (the `--metrics-listen` address); the families follow APISIX's prometheus plugin. Set `METRICS_SCRAPE_URL` on the backend to the comma-separated endpoints to scrape. List the same URLs in the corresponding environment's `metrics_url` to attribute the results. Unassigned samples appear in the default environment. External Prometheus can scrape the same endpoints.
+fuseone-gw serves Prometheus metrics at `:9091/metrics` (the `--metrics-listen` address), in the `fuseone_gw_*` families. Set `METRICS_SCRAPE_URL` on the backend to the comma-separated endpoints to scrape. List the same URLs in the corresponding environment's `metrics_url` to attribute the results. Unassigned samples appear in the default environment. External Prometheus can scrape the same endpoints.
 
 ---
 
