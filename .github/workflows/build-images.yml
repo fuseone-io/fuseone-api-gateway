@@ -11,7 +11,6 @@ env:
   REGISTRY: docker.io
   BACKEND_IMAGE:          devopsfuseone/fuseone-api-gateway-backend
   FRONTEND_IMAGE:         devopsfuseone/fuseone-api-gateway-frontend
-  APISIX_IMAGE:           devopsfuseone/apisix
   DEVELOPER_PORTAL_IMAGE: devopsfuseone/fuseone-developer-portal
   EVENT_GATEWAY_IMAGE:    devopsfuseone/fuseone-event-gateway
 
@@ -109,52 +108,6 @@ jobs:
           platforms: linux/amd64
           build-args: |
             NEXT_PUBLIC_API_URL=
-
-  # ---------- Custom APISIX ----------
-  build-apisix:
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to Docker Hub
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKERHUB_USERNAME }}
-          password: ${{ secrets.DOCKERHUB_TOKEN }}
-
-      - name: Extract metadata
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.APISIX_IMAGE }}
-          tags: |
-            type=ref,event=branch
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=
-            type=raw,value=latest,enable={{is_default_branch}}
-
-      - name: Build and push custom APISIX
-        uses: docker/build-push-action@v6
-        with:
-          context: ./custom-plugins/apisix
-          file: ./custom-plugins/apisix/Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-          platforms: linux/amd64
 
   # ---------- Developer Portal ----------
   build-developer-portal:
@@ -268,10 +221,7 @@ jobs:
       - name: Lint umbrella chart
         run: helm lint charts/fuseone
 
-      - name: Lint APISIX chart
-        run: helm lint charts/apisix
-
-      - name: Template test - full platform
+      - name: Template test - console (default)
         run: |
           cd charts/fuseone
           out=$(helm template fuseone . --debug)
@@ -279,14 +229,35 @@ jobs:
           if grep -q 'kind: Job' <<<"$out"; then echo "migration Job rendered" >&2; exit 1; fi
           grep -q 'path: /health/ready' <<<"$out"
 
-      - name: Template test - gateway only
+      - name: Template test - no APISIX or etcd in any profile
         run: |
           cd charts/fuseone
-          helm template fuseone . \
-            --set backend.enabled=false \
-            --set frontend.enabled=false \
-            --set postgresql.enabled=false \
-            --debug > /dev/null
+          if [ -d ../apisix ] || [ -d ../etcd ] || ls charts/*.tgz > /dev/null 2>&1; then
+            echo "APISIX or etcd chart still shipped" >&2; exit 1
+          fi
+          for f in values.yaml values-*.yaml; do
+            out=$(helm template fuseone . -f "$f" \
+              --set controlPlane.pki.existingSecret=cp-pki \
+              --set gateway.certificate.existingSecret=gw-default \
+              --set gateway.controlPlane.address=cp.example.com:9443 \
+              --set backend.secrets.gatewayConfigKey=k --debug)
+            if grep -qiE 'apisix|etcd' <<<"$out"; then
+              echo "$f renders APISIX or etcd:" >&2
+              grep -niE 'apisix|etcd' <<<"$out" | head >&2
+              exit 1
+            fi
+          done
+
+      - name: Template test - gateway only (data planes of an external control plane)
+        run: |
+          cd charts/fuseone
+          out=$(helm template edge . -f values-gateway-only.yaml \
+            --set gateway.certificate.existingSecret=gw-edge \
+            --set gateway.controlPlane.address=cp.example.com:9443 --debug)
+          grep -q 'cp.example.com:9443' <<<"$out"
+          for kind in backend frontend control-plane postgresql; do
+            if grep -q "name: edge-fuseone-$kind" <<<"$out"; then echo "$kind rendered" >&2; exit 1; fi
+          done
 
       - name: Template test - fuseone-gw (control plane and data planes, no APISIX)
         run: |
@@ -316,11 +287,3 @@ jobs:
             --set controlPlane.enabled=false > /dev/null 2>&1; then
             echo "external control plane without an address rendered" >&2; exit 1
           fi
-
-      - name: Template test - console only
-        run: |
-          cd charts/fuseone
-          helm template fuseone . \
-            --set apisix.enabled=false \
-            --set backend.config.apisixAdminURL=http://remote:9180 \
-            --debug > /dev/null

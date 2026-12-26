@@ -169,28 +169,6 @@ PostgreSQL port
 {{- end }}
 
 {{/*
-APISIX Admin URL - auto-detect from sub-chart or use external
-*/}}
-{{- define "fuseone.apisix.adminURL" -}}
-{{- if .Values.apisix.enabled }}
-{{- printf "http://%s-apisix-admin:9180" .Release.Name }}
-{{- else }}
-{{- .Values.backend.config.apisixAdminURL }}
-{{- end }}
-{{- end }}
-
-{{/*
-APISIX Control URL
-*/}}
-{{- define "fuseone.apisix.controlURL" -}}
-{{- if .Values.apisix.enabled }}
-{{- printf "http://%s-apisix-control:9090" .Release.Name }}
-{{- else }}
-{{- .Values.backend.config.apisixControlURL }}
-{{- end }}
-{{- end }}
-
-{{/*
 Backend internal URL
 */}}
 {{- define "fuseone.backend.url" -}}

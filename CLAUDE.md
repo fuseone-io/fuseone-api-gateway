@@ -1,19 +1,20 @@
 # FuseOne API Gateway
 
-Modern dashboard for Apache APISIX management.
+Modern dashboard and control plane for fuseone-gw, our Rust API gateway.
 
 ## Architecture
 
 - **Backend**: Go (Gin + pgx/v5 + Viper) at `backend/`
 - **Frontend**: Next.js 16 (App Router) + shadcn/ui (radix-nova) at `frontend/`
-- **Database**: PostgreSQL 16 (users, roles, audit, settings only)
-- **Gateway**: Apache APISIX 3.x (source of truth for API resources via etcd)
+- **Database**: PostgreSQL 16 (gateway configuration per environment, users, roles, audit, settings)
+- **Gateway**: fuseone-gw at `gateway/` (Rust/Pingora), fed by the backend's `control-plane` over gRPC with mTLS; no etcd. APISIX only runs in the conformance bench (`gateway/bench`).
 
 ## Development
 
 ```bash
 # Start infrastructure
-make infra  # docker compose up (APISIX + etcd + PostgreSQL)
+make infra  # docker compose up (PostgreSQL)
+make infra-gw  # control plane + fuseone-gw, after the backend migrated
 
 # Backend (separate terminal)
 make backend  # uses air for hot reload

@@ -3,7 +3,8 @@ global:
   evaluation_interval: 15s
 
 scrape_configs:
-  - job_name: "apisix"
-    metrics_path: "/apisix/prometheus/metrics"
+  # fuseone-gw (docker compose --profile fuseone-gw up)
+  - job_name: "fuseone-gw"
+    metrics_path: "/metrics"
     static_configs:
-      - targets: ["apisix:9091"]
+      - targets: ["fuseone-gw:9091"]

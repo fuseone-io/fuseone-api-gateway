@@ -3,14 +3,6 @@
   FuseOne API Gateway Platform v{{ .Chart.AppVersion }}
 =================================================================
 
-{{- if .Values.apisix.enabled }}
-
-  APISIX Gateway:
-    Gateway:  kubectl port-forward svc/{{ .Release.Name }}-apisix-gateway 9080:80
-    Admin:    kubectl port-forward svc/{{ .Release.Name }}-apisix-admin 9180:9180
-
-{{- end }}
-
 {{- if .Values.backend.enabled }}
 
   Backend API:
@@ -60,15 +52,11 @@
 
 -----------------------------------------------------------------
   Deployment Modes:
-    Full Platform  : helm install fuseone charts/fuseone
-    Gateway Only   : helm install fuseone charts/fuseone \
-                       --set backend.enabled=false \
-                       --set frontend.enabled=false \
-                       --set postgresql.enabled=false
-    Console Only   : helm install fuseone charts/fuseone \
-                       --set apisix.enabled=false \
-                       --set backend.config.apisixAdminURL=http://remote-gw:9180
+    Console        : helm install fuseone charts/fuseone
     fuseone-gw     : helm install fuseone charts/fuseone -f values-fuseone-gw.yaml \
                        --set controlPlane.pki.existingSecret=<secret> \
                        --set gateway.certificate.existingSecret=<secret>
+    Gateway Only   : helm install edge charts/fuseone -f values-gateway-only.yaml \
+                       --set gateway.certificate.existingSecret=<secret> \
+                       --set gateway.controlPlane.address=<host:port>
 -----------------------------------------------------------------

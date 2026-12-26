@@ -1,5 +1,8 @@
 # FuseOne Custom APISIX Plugins -- Strategy & Development Guide
 
+> [!NOTE]
+> Historical. The product no longer ships APISIX: fuseone-gw implements these plugins. The Lua files in `custom-plugins/apisix/plugins` stay as the reference the conformance bench (`gateway/bench`) loads into its APISIX. The image, chart and reload steps below no longer exist.
+
 > Last updated: 2026-03-01
 
 ## 1. Overview

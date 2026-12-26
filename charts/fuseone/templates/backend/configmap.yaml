@@ -11,8 +11,6 @@ data:
   DB_PORT: {{ include "fuseone.postgresql.port" . | quote }}
   DB_NAME: {{ .Values.backend.config.dbName | quote }}
   DB_SSLMODE: {{ .Values.backend.config.dbSSLMode | quote }}
-  APISIX_ADMIN_URL: {{ include "fuseone.apisix.adminURL" . | quote }}
-  APISIX_CONTROL_URL: {{ include "fuseone.apisix.controlURL" . | quote }}
   JWT_EXPIRY_MINUTES: {{ .Values.backend.config.jwtExpiryMinutes | quote }}
   REFRESH_EXPIRY_DAYS: {{ .Values.backend.config.refreshExpiryDays | quote }}
   SERVER_CORS_ORIGINS: {{ .Values.backend.config.corsOrigins | quote }}
@@ -21,10 +19,10 @@ data:
   DEBUG_MAX_ROWS: {{ .Values.backend.config.debugMaxRows | quote }}
   {{- if .Values.backend.config.metricsScrapeURL }}
   METRICS_SCRAPE_URL: {{ .Values.backend.config.metricsScrapeURL | quote }}
-  {{- else if and .Values.gateway.enabled (not .Values.apisix.enabled) }}
+  {{- else if .Values.gateway.enabled }}
   METRICS_SCRAPE_URL: {{ printf "http://%s-gateway:%v/metrics" (include "fuseone.fullname" .) .Values.gateway.ports.metrics | quote }}
   {{- end }}
-  {{- if and .Values.controlPlane.enabled (not .Values.apisix.enabled) }}
+  {{- if .Values.controlPlane.enabled }}
   TRACING_COLLECTOR_ADDRESS: {{ printf "%s-backend:%v" (include "fuseone.fullname" .) .Values.backend.service.port | quote }}
   {{- end }}
   {{- if .Values.eventGateway.enabled }}

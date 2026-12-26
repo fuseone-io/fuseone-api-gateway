@@ -6,7 +6,6 @@
 #     -f charts/fuseone/values-production.yaml \
 #     --set backend.secrets.dbPassword=CHANGEME \
 #     --set backend.secrets.jwtSecret=CHANGEME \
-#     --set backend.secrets.apisixApiKey=CHANGEME \
 #     --set clickhouse.auth.password=CHANGEME
 # =============================================================================
 
@@ -35,7 +34,6 @@ backend:
   secrets:
     dbPassword: ""      # --set backend.secrets.dbPassword=CHANGEME
     jwtSecret: ""       # --set backend.secrets.jwtSecret=CHANGEME
-    apisixApiKey: ""    # --set backend.secrets.apisixApiKey=CHANGEME
 
   ingress:
     enabled: true
@@ -111,86 +109,6 @@ postgresql:
 
   persistence:
     size: 50Gi
-
-# =============================================================================
-# etcd (local sub-chart — quay.io/coreos/etcd)
-# 3 replicas spread across nodes: survives loss of 1 member.
-# =============================================================================
-etcd:
-  replicaCount: 3
-
-  image:
-    tag: v3.5.21    # always pin for stateful components — never use "latest"
-
-  storage:
-    size: 20Gi
-
-  resources:
-    requests:
-      cpu: 200m
-      memory: 512Mi
-    limits:
-      cpu: 1
-      memory: 2Gi
-
-  affinity:
-    podAntiAffinity:
-      requiredDuringSchedulingIgnoredDuringExecution:
-        - labelSelector:
-            matchLabels:
-              app.kubernetes.io/name: etcd
-          topologyKey: kubernetes.io/hostname
-
-# =============================================================================
-# APISIX
-# externalEtcd.host must match release-name-etcd (default: fuseone-etcd).
-# Override if using a different release name:
-#   --set apisix.externalEtcd.host[0]=http://MYRELEASE-etcd:2379
-# =============================================================================
-apisix:
-  externalEtcd:
-    host:
-      - http://fuseone-etcd:2379
-
-  apisix:
-    replicaCount: 3
-
-    image:
-      pullPolicy: Always
-
-    resources:
-      requests:
-        cpu: 500m
-        memory: 512Mi
-      limits:
-        cpu: 2
-        memory: 2Gi
-
-    admin:
-      credentials:
-        admin: ""   # --set apisix.apisix.admin.credentials.admin=CHANGEME
-      # Restrict Admin API to internal CIDR in production:
-      # allow:
-      #   ipList:
-      #     - 10.0.0.0/8
-
-  affinity:
-    podAntiAffinity:
-      preferredDuringSchedulingIgnoredDuringExecution:
-        - weight: 100
-          podAffinityTerm:
-            labelSelector:
-              matchLabels:
-                app.kubernetes.io/name: apisix
-            topologyKey: kubernetes.io/hostname
-
-  service:
-    type: LoadBalancer
-    annotations: {}
-    # AWS NLB example:
-    #   service.beta.kubernetes.io/aws-load-balancer-type: nlb
-    # GCP example:
-    #   cloud.google.com/load-balancer-type: External
 
 # =============================================================================
 # Event Gateway

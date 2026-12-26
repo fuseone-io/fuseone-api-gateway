@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Enterprise API Gateway Platform — powered by Apache APISIX 3.21
+  Enterprise API Gateway Platform — powered by fuseone-gw, our Rust gateway on Pingora
 </p>
 
 <p align="center">
@@ -15,7 +15,7 @@
   <a href="https://hub.docker.com/r/devopsfuseone/fuseone-api-gateway-backend">
     <img src="https://img.shields.io/docker/pulls/devopsfuseone/fuseone-api-gateway-backend?label=backend%20pulls" alt="Docker Pulls" />
   </a>
-  <img src="https://img.shields.io/badge/APISIX-3.21-blue" alt="APISIX 3.21" />
+  <img src="https://img.shields.io/badge/Rust-Pingora-orange?logo=rust" alt="Rust on Pingora" />
   <img src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go" alt="Go 1.24" />
   <img src="https://img.shields.io/badge/Next.js-16-black?logo=next.js" alt="Next.js 16" />
 </p>
@@ -24,14 +24,14 @@
 
 ## Overview
 
-FuseOne API Gateway is a full-featured, enterprise-grade API management platform that provides a modern management console on top of Apache APISIX. It delivers policy enforcement, real-time observability, traffic control, and a developer portal — all from a single deployment.
+FuseOne API Gateway is a full-featured, enterprise-grade API management platform that provides a modern management console and its own gateway, fuseone-gw. It delivers policy enforcement, real-time observability, traffic control, and a developer portal — all from a single deployment.
 
 ### Key capabilities
 
 | Feature | Details |
 |---|---|
 | **API Management** | CRUD for routes, upstreams, services, consumers |
-| **Plugin Policies** | 60+ built-in APISIX plugins + custom FuseOne plugins |
+| **Plugin Policies** | 60+ APISIX-compatible plugins + FuseOne plugins |
 | **Authentication** | JWT, API Key, Basic Auth, OAuth2 / OIDC, HMAC, LDAP |
 | **Rate Limiting** | Per-consumer, per-route, per-IP (limit-req, limit-count, limit-conn) |
 | **Observability** | OpenTelemetry traces, Prometheus metrics, per-phase timing waterfall |
@@ -53,28 +53,28 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 
 **Component roles:**
 
-- **Backend (Go)** — REST API for the management console and the developer portal. Configures the gateway through the APISIX Admin API, stores its own data in PostgreSQL, and receives traces and debug logs from the gateway. Handles auth, RBAC, audit and tracing aggregation.
+- **Backend (Go)** — REST API for the management console and the developer portal. Keeps each environment's gateway configuration and its own data in PostgreSQL, and receives traces and debug logs from the gateway. Handles auth, RBAC, audit and tracing aggregation.
 - **Frontend (Next.js)** — Management dashboard. All API resources, monitoring, traces, alerts, settings.
 - **Developer Portal (Next.js)** — Self-service portal for API consumers: subscription, API key generation, documentation.
-- **Custom APISIX** — Apache APISIX 3.21 with FuseOne Lua plugins pre-baked in: `http-callout`, `data-masking`, `threat-protection`, `api-composition`, `fuseone-timing`, four GraphQL guards, and a patched `opentelemetry` plugin.
+- **Control plane (Go)** — the backend's `control-plane` command: streams each environment's configuration from PostgreSQL to its data planes over gRPC with mTLS, and reports what each one serves.
+- **fuseone-gw (Rust)** — the data plane, on Cloudflare's Pingora: routing, plugins and TLS, fed by the control plane, with no database credentials and no etcd.
 - **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (PLAINTEXT, SASL_SSL, SCRAM) and NATS (Core, JetStream, TLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs, published through the API Gateway as Event APIs.
-- **etcd** — State store for APISIX (routes, upstreams, plugins, consumers). Only the gateway nodes connect to it; the backend changes configuration through the Admin API.
-- **PostgreSQL** — Auth, users, roles, audit log, dashboard settings.
+- **PostgreSQL** — Gateway configuration, auth, users, roles, audit log, dashboard settings.
 
 ---
 
-## fuseone-gw (experimental)
+## fuseone-gw
 
 > [!IMPORTANT]
-> **fuseone-gw is in development and not ready for production.** APISIX remains the default and recommended gateway. fuseone-gw is opt-in, for evaluation.
+> **fuseone-gw is still in development.** Its operations side is not production-hardened yet, and its image and Helm chart are not published.
 
-[`gateway/`](gateway/) holds **fuseone-gw**, our own data plane written in Rust on Cloudflare's [Pingora](https://github.com/cloudflare/pingora). It is meant to replace APISIX (nginx/OpenResty) with a memory-safe gateway, configured from PostgreSQL through the backend, without etcd.
+[`gateway/`](gateway/) holds **fuseone-gw**, our own data plane written in Rust on Cloudflare's [Pingora](https://github.com/cloudflare/pingora). It replaces APISIX (nginx/OpenResty) with a memory-safe gateway, configured from PostgreSQL through the backend, without etcd.
 
 What works today:
 
 - APISIX-compatible routing (on the normalized path, as APISIX), upstreams, services, consumers, consumer groups, plugin configs, global rules and plugin metadata.
 - The APISIX plugins FuseOne uses (authentication including OpenID Connect bearer tokens, rate limiting, transformations, security, all its loggers) and all FuseOne plugins: the GraphQL guards, `threat-protection`, `data-masking`, `http-callout`, `api-composition`, `opentelemetry` and `fuseone-timing`.
-- **Its own control plane**: the configuration lives in PostgreSQL and the backend's `control-plane` streams it to the data planes over gRPC with mTLS, no etcd. APISIX can still be the source while both run side by side. The console lists the data planes of each environment and can revoke them.
+- **Its own control plane**: the configuration lives in PostgreSQL and the backend's `control-plane` streams it to the data planes over gRPC with mTLS, no etcd. The console lists the data planes of each environment and can revoke them.
 - **Platform flows**: policies the platform runs before or after every API's own, which APIs cannot override.
 - Secret references (`$env://`, `$secret://` with Vault, AWS Secrets Manager and GCP Secret Manager), the managers set up in the console.
 - gRPC: proxying over HTTP/2 with or without TLS, gRPC-Web for browsers (server streams included), and JSON transcoding with protos managed in the console.
@@ -90,13 +90,14 @@ To run it, start the platform with the `fuseone-gw` profile: the control plane s
 
 ```bash
 make infra-gw          # scripts/dev-control-plane.sh, then docker compose --profile fuseone-gw up -d
-curl http://localhost:9081/your/route     # fuseone-gw
-curl http://localhost:9080/your/route     # APISIX
+curl http://localhost:9081/your/route
 ```
 
-Every environment is on fuseone-gw: the console writes Postgres alone and the control plane streams the changes to the data planes. APISIX on port 9080 is not written by the console.
+The console writes Postgres alone and the control plane streams the changes to the data planes.
 
-### Moving off APISIX
+---
+
+## Moving off APISIX
 
 This release has no APISIX engine. Its migrations refuse to run while an environment is still on `apisix`, and they name each one. Move them on the previous release first:
 
@@ -117,7 +118,6 @@ All images are published to Docker Hub under `devopsfuseone/`:
 |---|---|
 | `devopsfuseone/fuseone-api-gateway-backend` | Go backend API |
 | `devopsfuseone/fuseone-api-gateway-frontend` | Next.js management console |
-| `devopsfuseone/apisix` | Apache APISIX + FuseOne custom plugins |
 | `devopsfuseone/fuseone-developer-portal` | Next.js developer portal |
 | `devopsfuseone/fuseone-event-gateway` | Event gateway (Kafka + NATS) |
 
@@ -148,7 +148,7 @@ DB_PASSWORD=your-db-password
 ### 2. Start the platform
 
 ```bash
-# Start APISIX + etcd + PostgreSQL
+# Start PostgreSQL
 make infra
 
 # Start backend (hot reload via air)
@@ -156,6 +156,9 @@ make backend
 
 # Start frontend
 make frontend
+
+# The gateway, once the backend has migrated the database
+make infra-gw
 ```
 
 Access the dashboard at **http://localhost:3000** and log in with the default admin user (`admin` / `changeme`). Change this password right after the first login.
@@ -164,7 +167,7 @@ Access the dashboard at **http://localhost:3000** and log in with the default ad
 > **Default credentials are for local development only.** Before exposing the platform to any network, change:
 >
 > - the default admin user password (`admin` / `changeme`)
-> - the gateway Admin API key (`fuseone-gateway-admin-key` in `apisix-config.yaml` and `backend.secrets.apisixApiKey` + `apisix.apisix.admin.credentials.admin` in the Helm chart), and restrict `deployment.admin.allow_admin` (default `0.0.0.0/0`) to trusted networks
+> - `GATEWAY_CONFIG_KEY`, which seals certificate keys and secret credentials in Postgres (`openssl rand -hex 32`), and keep the control plane's CA key offline
 > - the database and ClickHouse passwords (`gateway` / `fuseone` in `docker-compose.yml`, `.env` and the Helm chart)
 > - `JWT_SECRET` (use a random value of at least 32 characters, e.g. `openssl rand -hex 32`)
 
@@ -212,30 +215,22 @@ fuseone-api-gateway/
 ├── event-gateway/        # Go event gateway (Kafka + NATS)
 ├── gateway/              # fuseone-gw, Rust data plane (experimental)
 ├── custom-plugins/
-│   └── apisix/
-│       ├── Dockerfile    # Custom APISIX image
-│       └── plugins/      # FuseOne Lua plugins
+│   └── apisix/plugins/   # FuseOne Lua plugins, the conformance bench's reference
 ├── docs/                 # Guides and diagrams (docs/assets)
-├── charts/               # Helm charts
-│   ├── fuseone/          # Umbrella chart
-│   ├── apisix/           # APISIX sub-chart
-│   └── etcd/             # etcd sub-chart
-└── apisix-config.yaml    # APISIX runtime config
+└── charts/fuseone/       # Helm chart
 ```
 
 ---
 
 ## Kubernetes / Helm
 
-### Install (full platform)
+### Install (console)
 
 ```bash
-ADMIN_KEY=$(openssl rand -hex 16)
 helm install fuseone charts/fuseone \
   --set backend.secrets.jwtSecret=$(openssl rand -hex 32) \
   --set backend.secrets.dbPassword=changeme \
-  --set backend.secrets.apisixApiKey=$ADMIN_KEY \
-  --set apisix.apisix.admin.credentials.admin=$ADMIN_KEY \
+  --set backend.secrets.gatewayConfigKey=$(openssl rand -hex 32) \
   --namespace fuseone --create-namespace
 ```
 
@@ -243,9 +238,11 @@ helm install fuseone charts/fuseone \
 
 | Mode | Command |
 |---|---|
-| **Full Platform** (default) | `helm install fuseone charts/fuseone` |
-| **Gateway Only** (no console) | `--set backend.enabled=false --set frontend.enabled=false --set postgresql.enabled=false` |
-| **Console Only** (remote gateway) | `--set apisix.enabled=false --set etcd.enabled=false --set backend.config.apisixAdminURL=http://remote:9180` |
+| **Console** (default) | `helm install fuseone charts/fuseone` |
+| **fuseone-gw** (console, control plane and data planes) | `-f charts/fuseone/values-fuseone-gw.yaml --set controlPlane.pki.existingSecret=<secret> --set gateway.certificate.existingSecret=<secret>` |
+| **Gateway Only** (data planes of a control plane elsewhere) | `-f charts/fuseone/values-gateway-only.yaml --set gateway.certificate.existingSecret=<secret> --set gateway.controlPlane.address=<host:port>` |
+
+The data plane's certificate is issued for an environment that already exists, so install the fuseone-gw mode with `gateway.enabled=false` first; [`values-fuseone-gw.yaml`](charts/fuseone/values-fuseone-gw.yaml) has the steps.
 
 ### Production values
 
@@ -258,17 +255,15 @@ helm install fuseone charts/fuseone \
 ```
 
 The production values file (`charts/fuseone/values-production.yaml`) enables:
-- 3 replicas for backend, frontend, and APISIX
+- 3 replicas for backend and frontend
 - Pod anti-affinity for all stateless components
-- Hard anti-affinity for etcd (one pod per node)
 - `pullPolicy: Always` for all images
-- LoadBalancer service for APISIX
 
 ---
 
 ## Security
 
-FuseOne is designed to run in separate network zones: the API Gateway and the Developer Portal are public, the Admin Console is reachable only by the platform team (VPN / SSO), and the gateway Admin API, etcd and databases have no ingress at all.
+FuseOne is designed to run in separate network zones: the API Gateway and the Developer Portal are public, the Admin Console is reachable only by the platform team (VPN / SSO), and the control plane and databases have no ingress at all.
 
 <p align="center">
   <img src="docs/assets/security-zones.svg" alt="Secure deployment model with public, restricted and private zones" width="100%" />
@@ -280,23 +275,13 @@ The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the ex
 
 ## Upgrading
 
-### APISIX 3.15 → 3.21
-
-The gateway image is built on Apache APISIX **3.21.0**. When you upgrade an existing deployment:
-
-- **Back up etcd first.** Newly encrypted plugin fields use the `$ENC$v1$` format, and an older APISIX cannot read them after a rollback.
-- **`cas-auth`** requires `cookie.secret` (minimum 32 characters). Existing routes without it stop loading.
-- **`wolf-rbac`**: `header_prefix` moved from the Consumer to the Route / Service.
-- **Stricter defaults** can turn requests that pass today into 401/403: `jwt-auth` claim and algorithm checks, `hmac-auth` signs `date`, TLS verification on by default for `openid-connect`, `oas-validator`, `sls-logger` and `https` upstreams with `tls.verify`, and `authz-keycloak` requires every requested permission.
-- The gateway rejects HTTP header lines without a colon (400 from clients, 502 from upstreams).
-
-See [pull request #1](https://github.com/fuseone-io/fuseone-api-gateway/pull/1) and the [APISIX changelog](https://github.com/apache/apisix/blob/master/CHANGELOG.md) for details.
+Upgrading from a release that still ran APISIX environments: see [Moving off APISIX](#moving-off-apisix).
 
 ---
 
 ## Custom Plugins
 
-FuseOne extends APISIX with the following custom Lua plugins:
+fuseone-gw implements these FuseOne plugins, besides the APISIX-compatible set:
 
 | Plugin | Phase | Description |
 |---|---|---|
@@ -305,10 +290,10 @@ FuseOne extends APISIX with the following custom Lua plugins:
 | `threat-protection` | access | WAF-style payload inspection |
 | `api-composition` | access | Fan-out multiple upstream calls and merge responses |
 | `fuseone-timing` | all phases | Per-phase timing collection for trace waterfall |
-| `opentelemetry` | rewrite / log | Upstream APISIX 3.21 plugin plus FuseOne phase and per-plugin timing attributes |
+| `opentelemetry` | rewrite / log | OpenTelemetry traces plus FuseOne phase and per-plugin timing attributes |
 | `graphql-*` | access | GraphQL guards, see [GraphQL Gateway](#graphql-gateway) |
 
-Custom plugins are baked into `devopsfuseone/apisix` — no ConfigMap mounts required.
+Their first versions were Lua plugins for APISIX. They stay in [`custom-plugins/apisix/plugins`](custom-plugins/apisix/plugins) as the reference the conformance bench ([`gateway/bench`](gateway/bench)) compares fuseone-gw with.
 
 ---
 
@@ -373,7 +358,7 @@ FuseOne uses OpenTelemetry with a custom per-phase timing overlay. Each trace pr
 
 ### Metrics
 
-Prometheus metrics are exposed by APISIX at `:9091/apisix/prometheus/metrics`. Configure your Prometheus scrape config to collect them.
+fuseone-gw serves Prometheus metrics at `:9091/metrics` (the `--metrics-listen` address); the families follow APISIX's prometheus plugin. The console's analytics read each environment's metrics URLs; an external Prometheus can scrape the same endpoint.
 
 ---
 

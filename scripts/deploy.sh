@@ -19,22 +19,23 @@ Usage: $0 [release-name] [namespace] [values-file]
 
 Deployment modes:
 
-  1. Full Platform (default):
+  1. Console (default):
      $0
 
-  2. Gateway Only:
-     $0 fuseone-gw fuseone-gw values-gateway-only.yaml
+  2. Console, control plane and fuseone-gw data planes (set the PKI
+     Secrets in the values file, see values-fuseone-gw.yaml):
+     $0 fuseone fuseone values-fuseone-gw.yaml
 
-  3. Console Only (manage remote gateways):
-     $0 fuseone-console fuseone-console values-console-only.yaml
+  3. Gateway Only (data planes of a control plane elsewhere):
+     $0 edge edge values-gateway-only.yaml
 
   4. With ClickHouse Analytics:
      $0 fuseone fuseone values-with-clickhouse.yaml
 
 Examples:
-  $0                                    # Full platform in 'fuseone' namespace
-  $0 fuseone production                 # Full platform in 'production' namespace
-  $0 fuseone fuseone my-values.yaml     # Full platform with custom values
+  $0                                    # Console in 'fuseone' namespace
+  $0 fuseone production                 # Console in 'production' namespace
+  $0 fuseone fuseone my-values.yaml     # Custom values
 EOF
 }
 
