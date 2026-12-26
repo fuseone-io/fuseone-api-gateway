@@ -214,3 +214,37 @@ Generate a random JWT secret if not provided
 {{- randAlphaNum 32 | b64enc }}
 {{- end }}
 {{- end }}
+
+{{/*
+Control plane labels
+*/}}
+{{- define "fuseone.controlPlane.labels" -}}
+{{ include "fuseone.labels" . }}
+app.kubernetes.io/component: control-plane
+{{- end }}
+
+{{- define "fuseone.controlPlane.selectorLabels" -}}
+{{ include "fuseone.selectorLabels" . }}
+app.kubernetes.io/component: control-plane
+{{- end }}
+
+{{/*
+Control plane address the data planes dial (host:port): the in-cluster
+Service unless gateway.controlPlane.address says otherwise.
+*/}}
+{{- define "fuseone.controlPlane.address" -}}
+{{- .Values.gateway.controlPlane.address | default (printf "%s-control-plane:%s" (include "fuseone.fullname" .) (.Values.controlPlane.service.port | toString)) }}
+{{- end }}
+
+{{/*
+Gateway (fuseone-gw data plane) labels
+*/}}
+{{- define "fuseone.gateway.labels" -}}
+{{ include "fuseone.labels" . }}
+app.kubernetes.io/component: gateway
+{{- end }}
+
+{{- define "fuseone.gateway.selectorLabels" -}}
+{{ include "fuseone.selectorLabels" . }}
+app.kubernetes.io/component: gateway
+{{- end }}

@@ -4,8 +4,9 @@
 """One-shot setup of the demo, safe to run again (install.sh and update.sh do).
 
 1. The admin user: replaces the seeded password (changeme) with ADMIN_PASSWORD.
-2. The default environment: its Admin API (APISIX, the console's write path)
-   and its metrics (fuseone-gw, which serves the traffic).
+2. The default environment: on fuseone-gw (the console writes Postgres alone,
+   the control plane streams it), its metrics from fuseone-gw. Existing
+   installations must migrate on the previous release before shipping.
 3. Sample APIs (orders, customers, payments) over tools/upstream.py, created or
    updated through the backend, then deployed.
 4. The log engine of the environment: the log store of this compose.
@@ -22,7 +23,6 @@ import urllib.request
 import uuid
 
 BACKEND = os.environ["BACKEND"]
-APISIX_KEY = os.environ["APISIX_ADMIN_KEY"]
 ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
 LOGSTORE_QUERY_TOKEN = os.environ["LOGSTORE_QUERY_TOKEN"]
 UPSTREAM = [{"host": "upstream", "port": 8080, "weight": 1}]
@@ -76,12 +76,10 @@ def configure_environment(token):
     envs = body["data"] if isinstance(body, dict) else body
     default = next((e for e in envs if e.get("is_default")), envs[0])
     call("PUT", f"{BACKEND}/api/environments/{default['id']}", {
-        "admin_url": "http://apisix:9180",
-        "api_key": APISIX_KEY,
-        "control_url": "http://apisix:9090",
+        "engine": "fuseone-gw",
         "metrics_url": "http://fuseone-gw:9091/metrics",
     }, auth(token))
-    print(f"environment {default['name']}: writes through apisix, metrics from fuseone-gw")
+    print(f"environment {default['name']}: on fuseone-gw, metrics from fuseone-gw")
     return default["id"]
 
 
@@ -164,11 +162,17 @@ def waf_profile(token, services):
 
 
 def drop_comparison_rule(token):
-    # through the backend, so the control plane's copy goes too
-    status, _ = call("DELETE", BACKEND + "/api/apisix/global-rules/fuseone-gw-demo",
-                     headers=auth(token), ok=(200, 204, 404))
-    if status != 404:
-        print("global rule fuseone-gw-demo removed")
+    # The engine change converts the old comparison rule to a flow.
+    # A fresh installation or a repeat run has no such flow.
+    url = BACKEND + "/api/platform-flows/global-fuseone-gw-demo"
+    status, body = call("GET", url, headers=auth(token), ok=(200, 404))
+    if status == 404:
+        return
+    if body["data"].get("source_global_rule") != "fuseone-gw-demo":
+        print("keeping unrelated platform flow global-fuseone-gw-demo")
+        return
+    call("DELETE", url, headers=auth(token), ok=(200, 204, 404))
+    print("comparison flow removed")
 
 
 wait_ready()

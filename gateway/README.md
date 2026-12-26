@@ -7,7 +7,7 @@ from a JSON file, or from the APISIX Admin API, so both gateways can run side by
 
 > [!IMPORTANT]
 > **In development, not ready for production.** APISIX remains the platform's default
-> gateway; fuseone-gw is opt-in (`docker compose --profile fuseone-gw up`, see the
+> gateway; fuseone-gw is opt-in (`make infra-gw`, fed by the control plane, see the
 > [main README](../README.md#fuseone-gw-experimental)).
 
 Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;

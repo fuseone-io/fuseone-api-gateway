@@ -258,6 +258,27 @@ func (s *SubscriptionService) RetryReleases(ctx context.Context) error {
 	return nil
 }
 
+// ProvisionAPI settles, now, the groups of the consumers subscribed to api
+// that a change of its deployments marked: the plan given in an environment
+// it was deployed to, taken away from one it left. What fails stays marked,
+// to the retry worker.
+func (s *SubscriptionService) ProvisionAPI(ctx context.Context, api uuid.UUID) error {
+	pending, err := s.subRepo.PendingGrantsForAPI(ctx, api)
+	if err != nil {
+		return err
+	}
+	var failed int
+	for _, p := range pending {
+		if err := s.reconcile(ctx, p.Consumer, p.Environment); err != nil && !errors.Is(err, errManualGroup) {
+			failed++
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of the API's subscribers' groups left to retry", failed)
+	}
+	return nil
+}
+
 // StartReleaseRetries runs RetryReleases every interval until ctx ends.
 func (s *SubscriptionService) StartReleaseRetries(ctx context.Context, interval time.Duration) {
 	go func() {
