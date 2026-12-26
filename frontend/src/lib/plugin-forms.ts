@@ -1699,6 +1699,8 @@ const TCP_LOGGER: PluginFormDef = {
         { key: "host", label: "Host", type: "string", required: true, placeholder: "log-server.example.com" },
         { key: "port", label: "Port", type: "integer", required: true, min: 1, max: 65535 },
         { key: "tls", label: "Use TLS", type: "boolean", defaultValue: false },
+        { key: "tls_options", label: "TLS Server Name", type: "string", placeholder: "log-server.example.com", description: "Name sent in the TLS handshake and checked with Verify TLS" },
+        { key: "ssl_verify", label: "Verify TLS", type: "boolean", defaultValue: false, description: "Check the server certificate (chain to a public root and name). Recommended when TLS is on" },
       ],
     },
     {
@@ -1764,6 +1766,7 @@ const ROCKETMQ_LOGGER: PluginFormDef = {
       defaultOpen: false,
       fields: [
         { key: "use_tls", label: "Use TLS", type: "boolean", defaultValue: false },
+        { key: "ssl_verify", label: "Verify TLS", type: "boolean", defaultValue: false, description: "Check each broker certificate (chain to a public root and the address name). Recommended when TLS is on" },
         { key: "timeout", label: "Timeout", type: "integer", defaultValue: 3, suffix: "s", min: 1 },
         { key: "include_req_body", label: "Include Request Body", type: "boolean", defaultValue: false },
         { key: "include_resp_body", label: "Include Response Body", type: "boolean", defaultValue: false },

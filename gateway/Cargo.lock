@@ -980,6 +980,7 @@ dependencies = [
  "tower",
  "url",
  "uuid",
+ "webpki-root-certs",
  "webpki-roots",
 ]
 

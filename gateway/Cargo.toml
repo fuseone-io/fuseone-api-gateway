@@ -53,6 +53,8 @@ tokio-stream = { version = "0.1", features = ["net"] }
 rskafka = { version = "0.6", default-features = false, features = ["transport-tls"] }
 crc32fast = "1"
 webpki-roots = "1"
+# The same public roots as DER certificates, for the OpenSSL clients of plugins
+webpki-root-certs = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 # grpc-transcode: .proto files compiled at run time, messages by reflection.
 protox = "0.10"

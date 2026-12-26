@@ -251,7 +251,10 @@ struct RocketSink {
     topic: String,
     key: Option<String>,
     tag: Option<String>,
-    tls: bool,
+    /// Set when the connections use TLS (`use_tls`).
+    tls: Option<openssl::ssl::SslConnector>,
+    /// `ssl_verify`: the certificate's chain and the address's name.
+    verify: bool,
     acl: Option<(String, String)>,
     timeout: Duration,
     /// For error messages, as APISIX writes them.
@@ -266,16 +269,20 @@ impl RocketSink {
         let tcp = tokio::net::TcpStream::connect(addr)
             .await
             .map_err(|e| format!("connect {addr} fail:{e}"))?;
-        if !self.tls {
+        let Some(connector) = &self.tls else {
             return Ok(Box::new(tcp));
-        }
-        let mut b = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
+        };
+        let mut cfg = connector.configure().map_err(|e| e.to_string())?;
+        // Without ssl_verify, as APISIX: no name sent, no check.
+        let host = match addr.rsplit_once(':') {
+            Some((h, _)) => h.trim_start_matches('[').trim_end_matches(']'),
+            None => addr,
+        };
+        cfg.set_use_server_name_indication(self.verify);
+        cfg.set_verify_hostname(self.verify);
+        let ssl = cfg
+            .into_ssl(if self.verify { host } else { "" })
             .map_err(|e| e.to_string())?;
-        b.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        let mut cfg = b.build().configure().map_err(|e| e.to_string())?;
-        cfg.set_use_server_name_indication(false);
-        cfg.set_verify_hostname(false);
-        let ssl = cfg.into_ssl("").map_err(|e| e.to_string())?;
         let mut tls = tokio_openssl::SslStream::new(ssl, tcp).map_err(|e| e.to_string())?;
         Pin::new(&mut tls)
             .connect()
@@ -431,6 +438,7 @@ pub(crate) fn schema() -> Value {
             "secret_key": {"type": "string", "default": ""},
             "timeout": {"type": "integer", "minimum": 1, "default": 3},
             "use_tls": {"type": "boolean", "default": false},
+            "ssl_verify": {"type": "boolean", "default": false},
             "meta_format": {"type": "string", "enum": ["default", "origin"], "default": "default"}
         },
         "required": ["nameserver_list", "topic"]
@@ -473,6 +481,17 @@ impl RocketmqLogger {
             Some(Value::Bool(b)) => *b,
             Some(_) => return Err(bad("use_tls must be a boolean")),
         };
+        let verify = match conf.get("ssl_verify") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(bad("ssl_verify must be a boolean")),
+        };
+        let tls = match tls {
+            true => Some(
+                crate::plugins::tls_trust::connector(verify, &[]).map_err(|e| invalid(NAME, e))?,
+            ),
+            false => None,
+        };
         let original = match text("meta_format")?.as_deref() {
             None | Some("default") => false,
             Some("origin") => true,
@@ -491,6 +510,7 @@ impl RocketmqLogger {
                     key: text("key")?,
                     tag: text("tag")?,
                     tls,
+                    verify,
                     acl: (!access_key.is_empty()).then_some((access_key, secret_key)),
                     timeout: Duration::from_secs(timeout as u64),
                     next_nameserver: AtomicUsize::new(0),
@@ -643,7 +663,8 @@ mod tests {
             topic: "logs".into(),
             key: Some("k1".into()),
             tag: Some("t1".into()),
-            tls: false,
+            tls: None,
+            verify: false,
             acl: Some(("ak".into(), "sk".into())),
             timeout: Duration::from_secs(2),
             nameserver_list: "[]".into(),
@@ -707,5 +728,78 @@ mod tests {
         ] {
             assert!(RocketmqLogger::from_conf(&bad).is_err(), "{bad}");
         }
+    }
+
+    /// A sink using TLS, with ssl_verify trusting `extra` besides the public roots.
+    fn tls_sink(verify: bool, extra: &[&str]) -> RocketSink {
+        let extra: Vec<_> = extra
+            .iter()
+            .map(|pem| openssl::x509::X509::from_pem(pem.as_bytes()).unwrap())
+            .collect();
+        RocketSink {
+            nameservers: vec![],
+            topic: "logs".into(),
+            key: None,
+            tag: None,
+            tls: Some(crate::plugins::tls_trust::connector(verify, &extra).unwrap()),
+            verify,
+            acl: None,
+            timeout: Duration::from_secs(2),
+            nameserver_list: "[]".into(),
+            next_nameserver: AtomicUsize::new(0),
+            route: tokio::sync::Mutex::new(None),
+            next_queue: AtomicUsize::new(0),
+        }
+    }
+
+    /// A TLS listener on 127.0.0.1 with `cert`; it completes handshakes only.
+    async fn tls_listener((cert, key): (String, String)) -> u16 {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        let cert = openssl::x509::X509::from_pem(cert.as_bytes()).unwrap();
+        let key = openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        let acceptor = acceptor.build();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((c, _)) = l.accept().await {
+                let ssl = openssl::ssl::Ssl::new(acceptor.context()).unwrap();
+                let mut s = tokio_openssl::SslStream::new(ssl, c).unwrap();
+                let _ = Pin::new(&mut s).accept().await;
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn without_ssl_verify_any_certificate_is_accepted() {
+        let port = tls_listener(crate::tls::testcert::self_signed(&["other.test"])).await;
+        assert!(tls_sink(false, &[])
+            .connect(&format!("127.0.0.1:{port}"))
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn ssl_verify_checks_the_chain_and_the_name() {
+        let ca = crate::tls::testcert::ca("Broker CA");
+        let untrusted = tls_listener(crate::tls::testcert::self_signed(&["localhost"])).await;
+        let trusted = tls_listener(crate::tls::testcert::server(&["localhost"], &ca)).await;
+        let other = tls_listener(crate::tls::testcert::server(&["other.test"], &ca)).await;
+        let sink = tls_sink(true, &[&ca.0]);
+        let err = |r: Result<Box<dyn Stream>, String>| r.err().unwrap_or_default();
+        assert!(
+            err(sink.connect(&format!("localhost:{untrusted}")).await)
+                .starts_with("failed to do ssl handshake"),
+            "an untrusted chain"
+        );
+        assert!(sink.connect(&format!("localhost:{trusted}")).await.is_ok());
+        assert!(
+            err(sink.connect(&format!("localhost:{other}")).await)
+                .starts_with("failed to do ssl handshake"),
+            "another name"
+        );
     }
 }

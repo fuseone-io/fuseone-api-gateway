@@ -89,6 +89,14 @@ struct Conf {
     response_template: String,
     response_status: Option<i64>,
     response_content_type: Option<String>,
+    /// Check the services' certificates (chain to a public root and name).
+    /// On by default; turn off only for a service you trust on the path.
+    #[serde(default = "verify_by_default")]
+    ssl_verify: bool,
+}
+
+fn verify_by_default() -> bool {
+    true
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -141,7 +149,7 @@ impl ApiComposition {
         let steps = c
             .steps
             .into_iter()
-            .map(Step::new)
+            .map(|step| Step::new(step, c.ssl_verify))
             .collect::<Result<_, _>>()?;
         Ok(ApiComposition {
             steps,
@@ -208,7 +216,7 @@ impl ApiComposition {
 type StepResult = Result<Option<Value>, String>;
 
 impl Step {
-    fn new(c: StepConf) -> Result<Self, BuildError> {
+    fn new(c: StepConf, ssl_verify: bool) -> Result<Self, BuildError> {
         if c.id.is_empty() || c.uri.is_empty() {
             return Err(invalid(NAME, "a step's id and uri must not be empty"));
         }
@@ -250,7 +258,7 @@ impl Step {
             .timeout(t * 3)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .danger_accept_invalid_certs(true)
+            .danger_accept_invalid_certs(!ssl_verify)
             .build()
             .map_err(|e| invalid(NAME, e))?;
         Ok(Step {
@@ -806,5 +814,58 @@ mod tests {
         assert!(!bad(
             json!({"steps": [step], "execution": "parallel", "response_status": 599})
         ));
+    }
+
+    /// An HTTPS service with a self-signed certificate for localhost.
+    fn https_service() -> String {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use std::io::{Read, Write};
+        let (cert, key) = crate::tls::testcert::self_signed(&["localhost"]);
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        acceptor
+            .set_certificate(&openssl::x509::X509::from_pem(cert.as_bytes()).unwrap())
+            .unwrap();
+        acceptor
+            .set_private_key(&openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap())
+            .unwrap();
+        let acceptor = acceptor.build();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                let Ok(mut tls) = acceptor.accept(c) else {
+                    continue;
+                };
+                let mut buf = [0u8; 4096];
+                let _ = tls.read(&mut buf);
+                let body = r#"{"ok":true}"#;
+                let _ = write!(
+                    tls,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = tls.shutdown();
+            }
+        });
+        // 127.0.0.1 is private for the SSRF check: reached by name
+        format!("https://localhost:{port}/x")
+    }
+
+    #[test]
+    fn certificates_are_checked_unless_turned_off() {
+        let uri = https_service();
+        let conf = |extra: Value| {
+            let mut c = json!({"steps": [{"id": "s", "uri": uri, "on_error": "abort"}]});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c
+        };
+        let refused = run(conf(json!({})), Req::get("/"));
+        assert_eq!(refused.status, 502, "{}", refused.body);
+        assert_eq!(body(&refused)["step"], "s");
+        let allowed = run(conf(json!({"ssl_verify": false})), Req::get("/"));
+        assert_eq!(allowed.status, 200, "{}", allowed.body);
+        assert_eq!(body(&allowed)["s"], json!({"ok": true}), "{}", allowed.body);
     }
 }
