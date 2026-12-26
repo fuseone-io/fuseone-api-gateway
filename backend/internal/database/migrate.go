@@ -132,28 +132,53 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before
 	return nil
 }
 
-// The engine is present on releases from 45 onwards. Never infer that
-// an existing APISIX environment is unused from its timestamps.
+// Before 45 every environment used APISIX. Before 13 the only one
+// was the implicit default. Detect both before applying even the first
+// pending migration so a refused upgrade can keep using the old writers.
 func checkRetiredEngine(ctx context.Context, conn *pgx.Conn) error {
-	var hasEngine bool
-	if err := conn.QueryRow(ctx, `SELECT EXISTS (
-		SELECT FROM pg_attribute WHERE attrelid = to_regclass('environments')
-			AND attname = 'engine' AND NOT attisdropped)`).Scan(&hasEngine); err != nil {
+	var hasEnvs, hasEngine, marked, history bool
+	if err := conn.QueryRow(ctx, `SELECT
+		to_regclass('environments') IS NOT NULL,
+		EXISTS (SELECT FROM pg_attribute WHERE attrelid = to_regclass('environments')
+			AND attname = 'engine' AND NOT attisdropped),
+		to_regclass('schema_fresh_install') IS NOT NULL,
+		EXISTS (SELECT FROM schema_migrations)`).Scan(&hasEnvs, &hasEngine, &marked, &history); err != nil {
 		return fmt.Errorf("checking for the environment engine: %w", err)
 	}
-	if !hasEngine {
-		return nil
-	}
+
 	var slugs string
-	if err := conn.QueryRow(ctx, `SELECT COALESCE(string_agg(quote_literal(slug), ', ' ORDER BY slug), '')
-		FROM environments WHERE engine = 'apisix'`).Scan(&slugs); err != nil {
-		return fmt.Errorf("checking APISIX environments: %w", err)
+	if !hasEnvs {
+		// No history yet or a new install interrupted before 13.
+		if !history || marked {
+			return nil
+		}
+		slugs = "'default'"
+	} else {
+		// Only use columns and tables that exist on this schema. These
+		// predicates are constants, independent of environment data.
+		predicate := "TRUE"
+		switch {
+		case hasEngine:
+			predicate = "engine = 'apisix'"
+		case marked:
+			predicate = "(" + freshSeed + ") IS NOT TRUE"
+		}
+		if err := conn.QueryRow(ctx, `SELECT COALESCE(string_agg(quote_literal(slug), ', ' ORDER BY slug), '')
+			FROM environments WHERE `+predicate).Scan(&slugs); err != nil {
+			return fmt.Errorf("checking APISIX environments: %w", err)
+		}
 	}
 	if slugs != "" {
 		return fmt.Errorf("environments still on the apisix engine: %s. Move them to fuseone-gw on the previous release (see Moving off APISIX in the README)", slugs)
 	}
 	return nil
 }
+
+// Keep the preflight exception and the row initialized in 45 identical.
+// An empty marker does not authorize any row.
+const freshSeed = `slug = 'default' AND is_default
+			AND created_at >= (SELECT started_at FROM schema_fresh_install)
+			AND updated_at = created_at`
 
 // Executed in 45's transaction, before its version is recorded. The
 // originally published migration stays unchanged.
@@ -162,9 +187,7 @@ DO $$
 BEGIN
 	IF to_regclass('schema_fresh_install') IS NOT NULL THEN
 		UPDATE environments SET engine = 'fuseone-gw', updated_at = now()
-		WHERE engine = 'apisix' AND slug = 'default' AND is_default
-			AND created_at >= (SELECT started_at FROM schema_fresh_install)
-			AND updated_at = created_at;
+		WHERE engine = 'apisix' AND ` + freshSeed + `;
 		DROP TABLE schema_fresh_install;
 	END IF;
 END
