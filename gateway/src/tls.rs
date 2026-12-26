@@ -599,6 +599,23 @@ pub mod testcert {
         issue(cn, Some(ca), false, days, serial)
     }
 
+    /// A server certificate for `names` (the first is the CN) issued by `ca`.
+    pub fn server(names: &[&str], ca: &(String, String)) -> (String, String) {
+        let san = names
+            .iter()
+            .map(|n| format!("DNS:{n}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        issue_with(
+            names[0],
+            Some(ca),
+            false,
+            30,
+            3,
+            &[(Nid::SUBJECT_ALT_NAME, san)],
+        )
+    }
+
     /// An intermediate authority named `cn` issued by `ca`.
     pub fn intermediate(cn: &str, ca: &(String, String)) -> (String, String) {
         issue(cn, Some(ca), true, 3650, 2)

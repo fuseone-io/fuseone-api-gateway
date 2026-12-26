@@ -37,13 +37,19 @@ struct Conf {
     tls: bool,
     /// The server name sent in the TLS handshake.
     tls_options: Option<String>,
+    /// Check the server's certificate: its chain to a public root, and its
+    /// name (`tls_options`, else `host`). Off by default, as in APISIX.
+    #[serde(default)]
+    ssl_verify: bool,
     timeout: Option<i64>,
 }
 
 struct TcpSink {
     host: String,
     port: u16,
-    tls: bool,
+    /// Set when the batches go over TLS.
+    tls: Option<openssl::ssl::SslConnector>,
+    verify: bool,
     server_name: Option<String>,
     timeout: Duration,
 }
@@ -64,24 +70,25 @@ impl TcpSink {
             .map_err(|e| fail("failed to connect to", &e))?;
         let _ = stream.set_write_timeout(Some(self.timeout));
         let _ = stream.set_read_timeout(Some(self.timeout));
-        if !self.tls {
+        let Some(connector) = &self.tls else {
             let mut stream = stream;
             return stream
                 .write_all(data)
                 .map_err(|e| fail("failed to send data to", &e));
-        }
-        // as APISIX: the certificate is not verified
-        let mut builder = openssl::ssl::SslConnector::builder(openssl::ssl::SslMethod::tls())
-            .map_err(|e| fail("failed to perform TLS handshake to", &e))?;
-        builder.set_verify(openssl::ssl::SslVerifyMode::NONE);
-        let mut config = builder
-            .build()
+        };
+        let mut config = connector
             .configure()
             .map_err(|e| fail("failed to perform TLS handshake to", &e))?;
-        config.set_use_server_name_indication(self.server_name.is_some());
-        config.set_verify_hostname(false);
+        // Without ssl_verify, as APISIX: no check, the name sent only when set.
+        let name = match (&self.server_name, self.verify) {
+            (Some(n), _) => n.as_str(),
+            (None, true) => host.as_str(),
+            (None, false) => "",
+        };
+        config.set_use_server_name_indication(self.verify || self.server_name.is_some());
+        config.set_verify_hostname(self.verify);
         let mut tls = config
-            .connect(self.server_name.as_deref().unwrap_or(""), stream)
+            .connect(name, stream)
             .map_err(|e| fail("failed to perform TLS handshake to", &e))?;
         tls.write_all(data)
             .map_err(|e| fail("failed to send data to", &e))?;
@@ -112,10 +119,18 @@ impl TcpLogger {
         if timeout < 1 {
             return Err(invalid(NAME, "timeout must be at least 1"));
         }
+        let tls = match c.tls {
+            true => Some(
+                crate::plugins::tls_trust::connector(c.ssl_verify, &[])
+                    .map_err(|e| invalid(NAME, e))?,
+            ),
+            false => None,
+        };
         let sink = Arc::new(TcpSink {
             host: c.host,
             port,
-            tls: c.tls,
+            tls,
+            verify: c.ssl_verify,
             server_name: c.tls_options,
             timeout: Duration::from_millis(timeout as u64),
         });
@@ -145,10 +160,88 @@ mod tests {
         Arc::new(TcpSink {
             host: "127.0.0.1".into(),
             port,
-            tls,
+            tls: tls.then(|| crate::plugins::tls_trust::connector(false, &[]).unwrap()),
+            verify: false,
             server_name: tls.then(|| "logs.test".into()),
             timeout: Duration::from_secs(2),
         })
+    }
+
+    /// A sink with ssl_verify, trusting `extra` besides the public roots.
+    fn verifying(port: u16, server_name: &str, extra: &[&str]) -> Arc<TcpSink> {
+        let extra: Vec<_> = extra
+            .iter()
+            .map(|pem| openssl::x509::X509::from_pem(pem.as_bytes()).unwrap())
+            .collect();
+        Arc::new(TcpSink {
+            host: "127.0.0.1".into(),
+            port,
+            tls: Some(crate::plugins::tls_trust::connector(true, &extra).unwrap()),
+            verify: true,
+            server_name: Some(server_name.into()),
+            timeout: Duration::from_secs(2),
+        })
+    }
+
+    /// A TLS server with `cert`: what it read, or None if the handshake failed.
+    fn tls_server((cert, key): (String, String)) -> (u16, std::thread::JoinHandle<Option<String>>) {
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        let mut acceptor = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+        let cert = openssl::x509::X509::from_pem(cert.as_bytes()).unwrap();
+        let key = openssl::pkey::PKey::private_key_from_pem(key.as_bytes()).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        acceptor.set_private_key(&key).unwrap();
+        let acceptor = acceptor.build();
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = std::thread::spawn(move || {
+            let (c, _) = l.accept().unwrap();
+            let mut tls = acceptor.accept(c).ok()?;
+            let mut s = String::new();
+            let _ = tls.read_to_string(&mut s);
+            Some(s)
+        });
+        (port, got)
+    }
+
+    #[tokio::test]
+    async fn ssl_verify_refuses_an_untrusted_certificate() {
+        let (port, got) = tls_server(crate::tls::testcert::self_signed(&["logs.test"]));
+        let err = verifying(port, "logs.test", &[])
+            .send(&[json!({"a": 1})], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("failed to perform TLS handshake to TCP server"),
+            "{err}"
+        );
+        assert_eq!(got.join().unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn ssl_verify_accepts_a_trusted_certificate_for_the_name() {
+        let ca = crate::tls::testcert::ca("Logs CA");
+        let (port, got) = tls_server(crate::tls::testcert::server(&["logs.test"], &ca));
+        verifying(port, "logs.test", &[&ca.0])
+            .send(&[json!({"a": 1})], 1)
+            .await
+            .unwrap();
+        assert_eq!(got.join().unwrap().as_deref(), Some(r#"{"a":1}"#));
+    }
+
+    #[tokio::test]
+    async fn ssl_verify_refuses_a_certificate_for_another_name() {
+        let ca = crate::tls::testcert::ca("Logs CA");
+        let (port, got) = tls_server(crate::tls::testcert::server(&["other.test"], &ca));
+        let err = verifying(port, "logs.test", &[&ca.0])
+            .send(&[json!({"a": 1})], 1)
+            .await
+            .unwrap_err();
+        assert!(
+            err.starts_with("failed to perform TLS handshake to TCP server"),
+            "{err}"
+        );
+        assert_eq!(got.join().unwrap(), None);
     }
 
     #[tokio::test]
@@ -215,6 +308,7 @@ mod tests {
             json!({"port": 1}),
             json!({"host": "l", "port": 70000}),
             json!({"host": "l", "port": 1, "timeout": 0}),
+            json!({"host": "l", "port": 1, "ssl_verify": "yes"}),
         ] {
             assert!(TcpLogger::from_conf(&bad).is_err(), "{bad}");
         }
