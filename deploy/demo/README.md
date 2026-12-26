@@ -9,7 +9,7 @@ store, which the console reads (Logs, and the WAF page's Events).
 Cloudflare ──► :2087 Caddy ─┬─ gateway-console.fuseone.io    ► frontend, backend /api   (Cloudflare Access)
  (only CF IPs)              ├─ gateway-developers.fuseone.io ► developer-portal, backend portal API
                             └─ gateway-demo.fuseone.io       ► fuseone-gw   (gateway-next.fuseone.io too)
-     backend ──writes──► APISIX Admin API + Postgres ──► control-plane ──mTLS──► fuseone-gw ──records──► logstore
+     backend ──writes──► Postgres ──► control-plane ──mTLS──► fuseone-gw ──records──► logstore
 ```
 
 | Service | Role |
@@ -17,12 +17,11 @@ Cloudflare ──► :2087 Caddy ─┬─ gateway-console.fuseone.io    ► fro
 | `fuseone-gw` | The gateway. Configuration from `control-plane`; WAF rules in `waf/`. |
 | `control-plane` | Streams the configuration in Postgres to the data plane (gRPC, mTLS). |
 | `logstore` | `fuseone-gw logs serve`: write-ahead log and Parquet files in `logs/` (a local directory in place of a bucket). |
-| `apisix`, `etcd` | No traffic. The console's write path: the backend still writes routes and services through APISIX's Admin API, and through to Postgres, until the product drops it. |
 | `backend`, `postgres`, `frontend`, `developer-portal` | Console, portal and their API. |
 | `caddy` | TLS (Cloudflare Origin CA) and the only published port, 2087. |
 | `upstream` | Deterministic sample API (orders, customers, payments). |
 | `loadgen` | Steady traffic, `LOADGEN_RPS` requests a second (default 5), some of it attack-shaped. |
-| `bootstrap` | One-shot: admin password, environment, sample APIs, log engine, WAF profile `demo`. |
+| `bootstrap` | One-shot: admin password, environment (engine `fuseone-gw`), sample APIs, log engine, WAF profile `demo`. |
 
 ## Isolation
 
@@ -30,13 +29,12 @@ The host runs other demos; this one keeps to itself:
 
 - Everything lives in `/opt/fuseone-api-gateway`, compose project `fuseone-gw-demo`.
 - Networks: `br-fogw` (172.30.70.0/24) and the internal `br-fogwdb`
-  (172.30.71.0/24, Postgres and etcd only).
+  (172.30.71.0/24, Postgres only).
 - `firewall/apply.sh` writes its own nftables table, `inet fuseone_gw_demo`,
   restored at boot by `fuseone-gw-demo-firewall.service`:
   - port 2087 accepts Cloudflare's ranges only;
   - the demo's containers cannot reach the host, and cannot open connections
     outside their own bridge at all (none of them needs the internet).
-- APISIX's Admin API answers the compose network only; no serverless plugins.
 - The console requires the `Cf-Access-Jwt-Assertion` header (Cloudflare Access).
   The portal host forwards only the portal API and login to the backend.
 - `/internal/*`, `/v1/traces` and `/health/*` are never routed from outside.
@@ -49,7 +47,7 @@ From a workstation, at the repo root:
 SSH="ssh -i ~/.ssh/id_ed25519 root@<demo host>" deploy/demo/ship.sh   # tag = git short sha
 ```
 
-It builds the five images, loads them on the host over ssh (`docker save | docker load`,
+It builds the five images (backend, frontend, developer portal, fuseone-gw, control plane), loads them on the host over ssh (`docker save | docker load`,
 no registry) and copies this directory to `/opt/fuseone-api-gateway`, leaving
 `.env`, `certs/` and `generated/` alone. Then, on the host:
 
@@ -84,3 +82,18 @@ docker compose logs --tail 50 fuseone-gw logstore
 
 The sample APIs run threat-protection, limit-count, limit-req, cors and
 data-masking, besides the WAF.
+
+## Moving an existing install off APISIX
+
+The demo ran APISIX and etcd as the console's write path until the default
+environment moved to `fuseone-gw`. Shipping this kit and running
+`install.sh <tag>` does the move:
+
+- the bootstrap sets the environment's engine to `fuseone-gw`; its
+  configuration is in Postgres already (the console recorded every write),
+  and its global rules become platform flows;
+- `docker compose up --remove-orphans` stops and removes the `apisix` and
+  `etcd` containers. Their volume `fuseone-gw-demo_etcd_data` is left;
+  remove it once the console shows every API:
+  `docker volume rm fuseone-gw-demo_etcd_data`;
+- `APISIX_ADMIN_KEY` and `APISIX_KEYRING` in `.env` are no longer read.

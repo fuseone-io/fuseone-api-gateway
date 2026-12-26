@@ -6,19 +6,18 @@
 # a record of each request, WAF verdicts included, to the log store, which
 # the console reads.
 #
-# APISIX serves no traffic. It stays as the console's write path: the backend
-# still writes routes and services through its Admin API (and through to
-# Postgres), until the product drops it.
+# No APISIX and no etcd: the default environment is on fuseone-gw (the
+# bootstrap sets its engine), so the console writes Postgres alone.
 #
 # Only Caddy publishes a port (2087, Cloudflare only: see firewall/apply.sh).
-# Postgres and etcd sit on an internal network the edge cannot reach.
+# Postgres sits on an internal network the edge cannot reach.
 #
 # Images are built off the server and loaded with `docker load` (see README).
 
 name: fuseone-gw-demo
 
 # The host's resolv.conf searches "localhost fuseone.io", and Docker copies
-# that in: a resolver that tries the search list first (APISIX's) turns
+# that in: a resolver that tries the search list first turns
 # fuseone-gw into fuseone-gw.localhost, 127.0.0.1. "." clears the search
 # list: compose names only.
 x-hardened: &hardened
@@ -29,23 +28,6 @@ x-hardened: &hardened
   restart: unless-stopped
 
 services:
-  etcd:
-    dns_search: .
-    image: bitnamilegacy/etcd:3.5
-    environment:
-      ALLOW_NONE_AUTHENTICATION: "yes"
-      ETCD_ADVERTISE_CLIENT_URLS: http://etcd:2379
-    volumes:
-      - etcd_data:/bitnami/etcd
-    networks: [data]
-    healthcheck:
-      test: ["CMD", "etcdctl", "endpoint", "health"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-    mem_limit: 256m
-    restart: unless-stopped
-
   postgres:
     dns_search: .
     image: postgres:16-alpine
@@ -64,34 +46,9 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
-  apisix:
-    dns_search: .
-    image: fuseone-gw-demo/apisix:${TAG:?run install.sh}
-    depends_on:
-      etcd:
-        condition: service_healthy
-    environment:
-      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY}
-      APISIX_KEYRING: ${APISIX_KEYRING}
-    volumes:
-      - ./apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
-    networks:
-      front:
-        ipv4_address: 172.30.70.20
-      data: {}
-    healthcheck:
-      test: ["CMD", "bash", "-c", ": > /dev/tcp/127.0.0.1/9080"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
-    mem_limit: 1g
-    restart: unless-stopped
-
-  # Streams the configuration in Postgres to the data planes (gRPC, mTLS).
-  # Only the CA certificate is mounted: the CA key stays on the host.
   control-plane:
     <<: *hardened
-    image: fuseone-gw-demo/control-plane:${TAG}
+    image: fuseone-gw-demo/control-plane:${TAG:?run install.sh}
     depends_on:
       postgres:
         condition: service_healthy
@@ -173,14 +130,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      apisix:
-        condition: service_healthy
     environment:
       DB_HOST: postgres
       DB_PASSWORD: ${POSTGRES_PASSWORD}
-      APISIX_ADMIN_URL: http://apisix:9180
-      APISIX_CONTROL_URL: http://apisix:9090
-      APISIX_API_KEY: ${APISIX_ADMIN_KEY}
       # the gateway that serves the traffic
       METRICS_SCRAPE_URL: http://fuseone-gw:9091/metrics
       DEBUG_CALLBACK_URL: http://backend:8080/internal/debug-logs
@@ -275,7 +227,6 @@ services:
     command: ["python", "-I", "/tools/bootstrap.py"]
     environment:
       BACKEND: http://backend:8080
-      APISIX_ADMIN_KEY: ${APISIX_ADMIN_KEY}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
       LOGSTORE_QUERY_TOKEN: ${LOGSTORE_QUERY_TOKEN}
     volumes:
@@ -301,6 +252,5 @@ networks:
         - subnet: 172.30.71.0/24
 
 volumes:
-  etcd_data:
   pg_data:
   caddy_data:
