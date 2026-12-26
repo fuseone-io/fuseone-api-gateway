@@ -15,11 +15,6 @@ apisix:
 etcd:
   enabled: false
 
-# gateway-api runs migrations during startup. The separate Job invokes
-# --migrate-only, which this binary does not implement.
-migrations:
-  enabled: false
-
 # For a new database install with gateway.enabled=false first, then
 # switch the environment, issue its certificate and upgrade with the
 # gateway enabled. Use the same gatewayConfigKey across upgrades.
