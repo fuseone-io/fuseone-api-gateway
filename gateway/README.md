@@ -1248,7 +1248,8 @@ Checks the client's certificate per route, ported from FuseOne's Gravitee polici
   openid-connect) does, so put one on the route with `token_binding`.
 - Accepted certificates leave `$ctx_client_cert_cn`, `$ctx_client_cert_dn`,
   `$ctx_client_cert_serial` and `$ctx_client_cert_x5t_s256` for the plugins after it.
-- Priority 2620, before the auth plugins. Refusals log one JSON line at warn on
+- Priority 2620 in the access phase, after rewrite-phase authentication.
+  Refusals log one JSON line at warn on
   `fuseone_gw::client_cert` (route, outcome, CN, client address);
   `fuseone_gw_client_cert_total{route,outcome}` counts `ok`, `missing`, `invalid`,
   `untrusted_source`, `untrusted`, `expired`, `blocked`, `mismatch`, `revoked`,

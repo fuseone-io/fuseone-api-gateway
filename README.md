@@ -329,7 +329,7 @@ FuseOne ships four dedicated GraphQL guard plugins, applied at the route or glob
 | `graphql-allowlist` | Whitelist specific operation hashes; block any query not on the list (persisted queries) |
 | `graphql-introspection-guard` | Disable or restrict `__schema` / `__type` introspection in production |
 
-`graphql-proxy-cache` caches query answers; mutations always reach the upstream. Exposing a GraphQL API as REST endpoints (`degraphql`) is not supported by the gateway yet ([#118](https://github.com/fuseone-io/fuseone-api-gateway/issues/118)).
+`graphql-proxy-cache` caches query answers. Mutations bypass the cache. Exposing a GraphQL API as REST endpoints (`degraphql`) is not supported by the gateway yet ([#118](https://github.com/fuseone-io/fuseone-api-gateway/issues/118)).
 
 ---
 
