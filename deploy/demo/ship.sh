@@ -15,7 +15,6 @@ dest=/opt/fuseone-api-gateway
 
 build() { docker build -q -t "fuseone-gw-demo/$1:$tag" "${@:2}"; }
 if [ -z "${NO_BUILD:-}" ]; then
-	build apisix custom-plugins/apisix
 	build backend backend
 	build frontend --build-arg NEXT_PUBLIC_API_URL=https://gateway-console.fuseone.io frontend
 	build developer-portal --build-arg NEXT_PUBLIC_API_URL=https://gateway-developers.fuseone.io developer-portal
@@ -24,7 +23,7 @@ if [ -z "${NO_BUILD:-}" ]; then
 fi
 
 images=()
-for s in apisix backend frontend developer-portal fuseone-gw control-plane; do images+=("fuseone-gw-demo/$s:$tag"); done
+for s in backend frontend developer-portal fuseone-gw control-plane; do images+=("fuseone-gw-demo/$s:$tag"); done
 docker save "${images[@]}" | gzip -1 | $ssh_cmd 'gunzip | docker load'
 
 $ssh_cmd "install -d -m 755 $dest"
