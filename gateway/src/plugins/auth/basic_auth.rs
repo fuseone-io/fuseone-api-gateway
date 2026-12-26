@@ -107,6 +107,7 @@ impl Plugin for BasicAuth {
         true
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome {
+        ctx.redact_authorization |= self.hide_credentials;
         let found = match req.header("authorization") {
             None => Err("Missing authorization in request"),
             Some(h) => match credentials(h) {

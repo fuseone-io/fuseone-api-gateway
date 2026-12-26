@@ -928,6 +928,21 @@ For verified delivery of logs, enable `tls` on `tcp-logger` or `use_tls` on
 off by default. Check the nameserver addresses and the broker addresses
 advertised by RocketMQ.
 
+**What loggers record.** Treat logs as a view of the request. The logged
+path and method can differ from the upstream request after rewrites. When
+an authentication plugin applies `hide_credentials`, the loggers omit the
+hidden query arguments from `url`, `uri`, `querystring`, the request line
+and the corresponding variables. The access record in the log store,
+the proxy's request summary and OpenTelemetry's `http.target` also omit
+these arguments. Header and cookie variables and span attributes omit
+the hidden values. A refused request can still produce a log entry.
+
+With `meta_format: origin`, kafka-logger and rocketmq-logger send the
+filtered request line, headers and, when enabled, the captured request
+body. The `match` filter applies. The format ignores `log_format` and
+`log_format_extra`. Keep body capture off unless needed. Other fields,
+including headers added by plugins, can still contain sensitive data.
+
 Each plugin's JSON Schema is derived from the type its configuration is
 parsed into (`src/plugins/schema.rs`), so it lists the fields this gateway
 reads, with their types and defaults; fields it refuses are left out. The
@@ -984,8 +999,8 @@ and deny cases when an attribute is missing. The consumer object contains only
 | elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
 | clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP, credentials in `X-ClickHouse-*` headers, several endpoints |
 | skywalking-logger | ✅ | SkyWalking OAP `/v3/logs`: the log as a JSON string, service and instance names (`$hostname`), the URI as endpoint, trace context from `sw8` |
-| kafka-logger | ✅ | brokers or broker_list, key and lua-resty-kafka's partitioner (CRC32 of the key, else in turn), SASL PLAIN and SCRAM-SHA-256/512, TLS (`tls.verify`), `meta_format` default or origin; Kafka 3 and 4 |
-| rocketmq-logger | ✅ | RocketMQ's remoting protocol: route from the nameservers, write queues in turn, `SEND_MESSAGE_V2` with key and tag, ACL signatures (access_key/secret_key), TLS (`use_tls`; `ssl_verify`, off by default as APISIX, checks the certificate chain and address of each nameserver and broker against public roots and certificate names), `meta_format` default or origin |
+| kafka-logger | ✅ | brokers or broker_list, key and lua-resty-kafka's partitioner (CRC32 of the key, else in turn), SASL PLAIN and SCRAM-SHA-256/512, TLS (`tls.verify`), `meta_format` default or origin (`match` applies to both); Kafka 3 and 4 |
+| rocketmq-logger | ✅ | RocketMQ's remoting protocol: route from the nameservers, write queues in turn, `SEND_MESSAGE_V2` with key and tag, ACL signatures (access_key/secret_key), TLS (`use_tls`; `ssl_verify`, off by default as APISIX, checks the certificate chain and address of each nameserver and broker against public roots and certificate names), `meta_format` default or origin (`match` applies to both) |
 | sls-logger | ✅ | Alibaba Cloud Log Service: RFC 5424 over TLS (`ssl_verify`), project, logstore and access key as structured data |
 | file-logger | ✅ | one JSON line per request, written off the request path, reopened after log rotation |
 | graphql-depth-limit, graphql-complexity, graphql-introspection-guard, graphql-allowlist | ✅ | FuseOne's own (wave 2), ported from `custom-plugins/` with their heuristics: brace depth, cost scan with a query-wide list size, `__schema`/`__type` with allowed operation names, MD5 of the whitespace-collapsed query; reject or log |

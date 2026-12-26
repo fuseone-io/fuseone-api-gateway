@@ -195,6 +195,11 @@ pub struct PluginCtx {
     pub remove_headers: Vec<String>,
     /// Query arguments dropped before proxying (hide_credentials).
     pub remove_query_args: Vec<String>,
+    /// Log-only redaction also covers refused credentials. The upstream
+    /// header policy of anonymous fallbacks is independent.
+    pub redact_authorization: bool,
+    /// jwt-auth can hide one cookie without removing the whole header.
+    pub redact_cookies: Vec<String>,
     /// Headers set on the response sent downstream, proxied or not.
     pub response_headers: Vec<(String, String)>,
     /// Headers appended to the response (several values allowed).

@@ -196,6 +196,10 @@ fn start_gateway(config: Value) -> Gateway {
 }
 
 fn start_gateway_with(config: Value, extra: &[&str]) -> Gateway {
+    gateway_with_stderr(config, extra, Stdio::inherit())
+}
+
+fn gateway_with_stderr(config: Value, extra: &[&str], stderr: Stdio) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     write_config(&path, &config);
@@ -213,7 +217,7 @@ fn start_gateway_with(config: Value, extra: &[&str]) -> Gateway {
         ])
         .args(extra)
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -4282,6 +4286,109 @@ fn sending_to(url: &str, extra: &[&str]) -> Vec<String> {
 
 fn strs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
+}
+
+#[test]
+fn privacy_log_store_uses_the_filtered_uri_with_and_without_log_plugins() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(&store.url, &["--log-store-environment", "prod"]);
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let (port, seen) = start_recorder();
+    let auth = json!({"hide_credentials": true});
+    let gw = start_gateway_with(
+        json!({"routes": [
+        {"id":"plain", "uri":"/plain", "upstream":up, "plugins":{"key-auth":auth}},
+        {"id":"logged", "uri":"/logged", "upstream":up, "plugins":{
+            "key-auth":auth, "http-logger":{"uri":format!("http://127.0.0.1:{port}/log"),"batch_max_size":1}}}
+    ], "consumers":[{"username":"test", "plugins":{"key-auth":{"key":"fixture-query"}}}]}),
+        &strs(&flags),
+    );
+    for path in ["plain", "logged"] {
+        let response = client()
+            .get(format!(
+                "{}/{path}?q=blue&apikey=fixture-query&n=2",
+                gw.base
+            ))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        assert!(!response.text().unwrap().contains("fixture-query"));
+    }
+    assert_eq!(
+        recorded_json(&seen, 1)[0]["request"]["uri"],
+        "/logged?q=blue&n=2"
+    );
+    eventually("two log store records", || {
+        log_store_records(&store.bucket).len() == 2
+    });
+    for record in log_store_records(&store.bucket) {
+        let id = record.route_id.unwrap();
+        assert_eq!(record.uri, Some(format!("/{id}?q=blue&n=2")));
+    }
+}
+
+#[test]
+fn privacy_refused_requests_omit_hidden_fields_without_changing_the_status() {
+    let (port, seen) = start_recorder();
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let logger = json!({"uri":format!("http://127.0.0.1:{port}/log"), "batch_max_size":1,
+        "log_format_extra":{"key":"$arg_apikey", "auth":"$http_authorization","line":"$request"}});
+    let gw = start_gateway(json!({"routes":[
+        {"id":"key","uri":"/key","upstream":up,"plugins":{"key-auth":{"hide_credentials":true},"http-logger":logger}},
+        {"id":"basic","uri":"/basic","upstream":up,"plugins":{"basic-auth":{"hide_credentials":true},"http-logger":logger}}
+    ]}));
+    let c = client();
+    assert_eq!(
+        c.get(format!("{}/key?color=blue&apikey=fixture-query", gw.base))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        c.get(format!("{}/basic", gw.base))
+            .header("authorization", "Basic fixture-header")
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+    let entries = recorded_json(&seen, 2);
+    for e in entries {
+        assert_eq!(e["response"]["status"], 401);
+        assert!(!e.to_string().contains("fixture-"), "{}", e["route_id"]);
+        if e["route_id"] == "key" {
+            assert_eq!(e["request"]["uri"], "/key?color=blue");
+        }
+    }
+}
+
+#[test]
+fn privacy_upstream_error_summary_uses_the_filtered_uri() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stderr");
+    let gw = gateway_with_stderr(
+        json!({"routes":[{"id":"error","uri":"/error",
+        "upstream":{"nodes":{format!("127.0.0.1:{}",free_port()):1},"retries":0},
+        "plugins":{"key-auth":{"hide_credentials":true}}}],
+        "consumers":[{"username":"test","plugins":{"key-auth":{"key":"fixture-query"}}}]}),
+        &[],
+        std::fs::File::create(&path).unwrap().into(),
+    );
+    let r = client()
+        .get(format!("{}/error?color=blue&apikey=fixture-query", gw.base))
+        .send()
+        .unwrap();
+    assert!(r.status().is_server_error());
+    eventually("upstream error", || {
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("Fail to proxy")
+    });
+    let stderr = std::fs::read_to_string(&path).unwrap();
+    assert!(!stderr.contains("fixture-query"));
+    assert!(stderr.contains("/error?color=blue"));
 }
 
 #[test]

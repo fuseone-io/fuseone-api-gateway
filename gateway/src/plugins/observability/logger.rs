@@ -6,7 +6,7 @@
 //! `log_format` of variables, and the request and response bodies when
 //! asked for.
 
-use super::{number, var, var_text, Served};
+use super::{logged_query, logged_request_line, logged_uri, number, var, var_text, Served};
 use crate::expr::Expr;
 use crate::plugins::security::request_validation::decode_form;
 use crate::plugins::{invalid, BuildError, PluginCtx, RequestInfo, ResponseHeader};
@@ -257,9 +257,11 @@ impl Logger {
     }
 
     fn full(&self, req: &RequestInfo, ctx: &PluginCtx, s: &Served) -> Map<String, Value> {
-        let request_uri = match req.query {
-            Some(q) => format!("{}?{q}", req.path),
-            None => req.path.to_string(),
+        let request_uri = logged_uri(req, ctx);
+        let host = if super::hidden_header(ctx, "host") {
+            "-"
+        } else {
+            req.host
         };
         let mut request = Map::new();
         request.insert(
@@ -267,16 +269,19 @@ impl Logger {
             Value::from(format!(
                 "{}://{}:{}{request_uri}",
                 if req.https { "https" } else { "http" },
-                req.host,
+                host,
                 s.server_port
             )),
         );
-        request.insert("uri".into(), Value::from(request_uri));
+        request.insert("uri".into(), Value::from(request_uri.into_owned()));
         request.insert("method".into(), Value::from(req.method));
-        request.insert("headers".into(), headers(&s.request_headers));
+        request.insert(
+            "headers".into(),
+            headers(&super::logged_headers(&s.request_headers, ctx)),
+        );
         request.insert(
             "querystring".into(),
-            decode_form(req.query.unwrap_or_default().as_bytes()),
+            decode_form(logged_query(req, ctx).unwrap_or_default().as_bytes()),
         );
         request.insert("size".into(), Value::from(s.request_length));
         if self.logs_request_body(req, ctx) {
@@ -310,7 +315,7 @@ impl Logger {
             log.insert("upstream".into(), Value::from(a.clone()));
         }
         if req.route_id.is_empty() {
-            log.insert("service_id".into(), Value::from(req.host));
+            log.insert("service_id".into(), Value::from(host));
         } else {
             log.insert(
                 "service_id".into(),
@@ -337,7 +342,12 @@ impl Logger {
     /// The request as it came, for kafka-logger's `meta_format: origin`
     /// (log-util's get_req_original): the request line, the request headers
     /// (as the plugins left them) and, with include_req_body, the body.
-    pub fn original(&self, req: &RequestInfo, ctx: &PluginCtx) -> String {
+    /// The request line is logged without the query arguments an auth
+    /// plugin hid; None when `match` leaves the request out.
+    pub fn original(&self, req: &RequestInfo, ctx: &PluginCtx) -> Option<String> {
+        if !self.wanted(req, ctx) {
+            return None;
+        }
         let default = Served::default();
         let served = ctx.served.as_deref().unwrap_or(&default);
         let headers = if ctx.served.is_some() {
@@ -345,8 +355,8 @@ impl Logger {
         } else {
             req.headers
         };
-        let mut out = format!("{}\r\n", served.request_line);
-        for (k, v) in headers {
+        let mut out = format!("{}\r\n", logged_request_line(&served.request_line, ctx));
+        for (k, v) in super::logged_headers(headers, ctx).iter() {
             out.push_str(&format!(
                 "{}: {}\r\n",
                 k.as_str(),
@@ -359,17 +369,21 @@ impl Logger {
                 out.push_str(&body);
             }
         }
-        out
+        Some(out)
+    }
+
+    /// Whether `match` keeps the request in the log.
+    fn wanted(&self, req: &RequestInfo, ctx: &PluginCtx) -> bool {
+        self.matches.is_empty()
+            || self
+                .matches
+                .iter()
+                .any(|m| m.eval(&|n| var_text(n, req, ctx)))
     }
 
     /// The entry for a served request, None when `match` leaves it out.
     pub fn entry(&self, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
-        if !self.matches.is_empty()
-            && !self
-                .matches
-                .iter()
-                .any(|m| m.eval(&|n| var_text(n, req, ctx)))
-        {
+        if !self.wanted(req, ctx) {
             return None;
         }
         let default = Served::default();
@@ -607,6 +621,115 @@ mod tests {
         req.route_id = String::new();
         let e = l.entry(&req.info(), &ctx()).unwrap();
         assert_eq!(e, json!({"u": "/x", "route_id": "no-matched"}));
+    }
+
+    /// A request whose `apikey` argument and `x-api-key` header an auth
+    /// plugin hid from the upstream.
+    fn hidden(line: &str) -> PluginCtx {
+        let mut c = ctx();
+        c.remove_query_args.push("apikey".to_string());
+        c.remove_headers.push("X-Api-Key".to_string());
+        c.served.as_mut().unwrap().request_line = line.to_string();
+        c
+    }
+
+    #[test]
+    fn hidden_query_arguments_stay_out_of_the_full_log() {
+        let l = Logger::from_conf("t", &json!({})).unwrap();
+        let req = Req::get("/items?color=blue&apikey=fixture-only&size=2");
+        let c = hidden("GET /items?color=blue&apikey=fixture-only&size=2 HTTP/1.1");
+        let e = l.entry(&req.info(), &c).unwrap();
+        assert!(!e.to_string().contains("fixture-only"), "{e}");
+        assert_eq!(e["request"]["uri"], "/items?color=blue&size=2");
+        assert_eq!(
+            e["request"]["url"],
+            "http://api.example.com:9080/items?color=blue&size=2"
+        );
+        assert_eq!(
+            e["request"]["querystring"],
+            json!({"color": "blue", "size": "2"})
+        );
+    }
+
+    #[test]
+    fn a_query_left_with_nothing_logs_the_bare_path() {
+        let l = Logger::from_conf("t", &json!({})).unwrap();
+        let req = Req::get("/items?apikey=fixture-only");
+        let c = hidden("GET /items?apikey=fixture-only HTTP/1.1");
+        let e = l.entry(&req.info(), &c).unwrap();
+        assert_eq!(e["request"]["uri"], "/items");
+        assert_eq!(e["request"]["querystring"], json!({}));
+    }
+
+    #[test]
+    fn log_format_variables_see_the_request_as_sent_upstream() {
+        let l = Logger::from_conf(
+            "t",
+            &json!({"log_format": {"ru": "$request_uri", "args": "$args", "qs": "$query_string",
+                "key": "$arg_apikey", "key_upper": "$arg_APIKEY", "color": "$arg_color",
+                "line": "$request", "hdr": "$http_x_api_key", "tenant": "$http_x_tenant"}}),
+        )
+        .unwrap();
+        let req = Req::get("/items?color=blue&apikey=fixture-only")
+            .header("x-api-key", "fixture-header")
+            .header("x-tenant", "acme");
+        let c = hidden("GET /items?color=blue&apikey=fixture-only HTTP/1.1");
+        let e = l.entry(&req.info(), &c).unwrap();
+        assert!(!e.to_string().contains("fixture-"), "{e}");
+        assert_eq!(e["ru"], "/items?color=blue");
+        assert_eq!(e["args"], "color=blue");
+        assert_eq!(e["qs"], "color=blue");
+        assert_eq!(e["color"], "blue");
+        assert_eq!(e["line"], "GET /items?color=blue HTTP/1.1");
+        assert_eq!(e["tenant"], "acme");
+    }
+
+    #[test]
+    fn the_original_request_hides_credentials_and_follows_match() {
+        let l = Logger::from_conf("t", &json!({"match": [[["status", ">=", 500]]]})).unwrap();
+        let req =
+            Req::get("/items?color=blue&apikey=fixture-only").header("x-api-key", "fixture-header");
+        let mut c = hidden("GET /items?color=blue&apikey=fixture-only HTTP/1.1");
+        assert!(l.original(&req.info(), &c).is_none(), "match leaves it out");
+        c.served.as_mut().unwrap().status = 502;
+        let o = l.original(&req.info(), &c).unwrap();
+        assert!(o.starts_with("GET /items?color=blue HTTP/1.1\r\n"), "{o}");
+        assert!(!o.contains("fixture-"), "{o}");
+    }
+
+    #[test]
+    fn privacy_jwt_cookie_keeps_the_other_cookies_in_log_variables() {
+        use crate::plugins::{auth::jwt_auth::JwtAuth, Consumers, Plugin};
+        let req = Req::get("/").header("cookie", "theme=dark; session=fixture-cookie; lang=pt");
+        let info = req.info();
+        let mut ctx = ctx();
+        let p = JwtAuth::from_conf(&json!({"cookie":"session","hide_credentials":true})).unwrap();
+        p.access(&info, &mut ctx, &Consumers::default());
+        let log = Logger::from_conf(
+            "t",
+            &json!({"log_format":{
+            "all":"$http_cookie","one":"$cookie_session","other":"$cookie_theme"}}),
+        )
+        .unwrap();
+        let entry = log.entry(&info, &ctx).unwrap();
+        assert_eq!(entry["other"], "dark");
+        assert_eq!(entry["all"], "theme=dark; lang=pt");
+        assert!(entry.get("one").is_none());
+    }
+
+    #[test]
+    fn privacy_unhidden_fields_keep_their_values() {
+        let req = Req::get("/?apikey=visible").header("cookie", "session=visible");
+        let log = Logger::from_conf(
+            "t",
+            &json!({"log_format":{
+            "all":"$http_cookie","one":"$cookie_session","q":"$arg_apikey"}}),
+        )
+        .unwrap();
+        let e = log.entry(&req.info(), &ctx()).unwrap();
+        assert_eq!(e["q"], "visible");
+        assert_eq!(e["one"], "visible");
+        assert_eq!(e["all"], "session=visible");
     }
 
     #[test]

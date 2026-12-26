@@ -135,7 +135,7 @@ fn header<'a>(req: &'a RequestInfo, name: &str) -> Option<Cow<'a, str>> {
 }
 
 /// `$arg_<name>`: raw value of the first argument with that name, ignoring case.
-fn arg<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+pub(crate) fn arg<'a>(query: &'a str, name: &str) -> Option<&'a str> {
     query.split('&').find_map(|pair| {
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
         k.eq_ignore_ascii_case(name).then_some(v)

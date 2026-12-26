@@ -77,8 +77,9 @@ impl Plugin for BatchedLogger {
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
         if self.original {
-            self.batcher
-                .push(Value::from(self.logger.original(req, ctx)));
+            if let Some(o) = self.logger.original(req, ctx) {
+                self.batcher.push(Value::from(o));
+            }
             return;
         }
         if let Some(entry) = self.logger.entry(req, ctx) {
@@ -334,17 +335,95 @@ fn header(map: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn hidden_header(ctx: &PluginCtx, name: &str) -> bool {
+    (ctx.redact_authorization && name.eq_ignore_ascii_case("authorization"))
+        || ctx
+            .remove_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// Filter only the input of the log sink. Never copy arbitrary upstream
+/// replacements into variables that used to describe the client request.
+pub(crate) fn logged_headers<'a>(headers: &'a HeaderMap, ctx: &PluginCtx) -> Cow<'a, HeaderMap> {
+    let mut out = Cow::Borrowed(headers);
+    if ctx.redact_authorization && headers.contains_key("authorization") {
+        out.to_mut().remove("authorization");
+    }
+    for name in &ctx.remove_headers {
+        if headers.contains_key(name.as_str()) {
+            out.to_mut().remove(name.as_str());
+        }
+    }
+    if !ctx.redact_cookies.is_empty() && out.contains_key("cookie") {
+        let clean = out.to_mut();
+        clean.remove("cookie");
+        for value in headers.get_all("cookie") {
+            let Ok(value) = value.to_str() else { continue };
+            let kept = value
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| {
+                    let name = pair.split_once('=').map_or(*pair, |(key, _)| key.trim());
+                    !pair.is_empty() && !ctx.redact_cookies.iter().any(|k| k == name)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !kept.is_empty() {
+                if let Ok(v) = http::HeaderValue::from_str(&kept) {
+                    clean.append("cookie", v);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A variable of the log phase, typed as APISIX logs it: `status`,
 /// `request_time`, `bytes_sent`, `request_length` and the upstream times
 /// are numbers, everything else a string. None: the variable has no value.
 pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
+    if let Some(s) = ctx.served.as_deref() {
+        if let Some(st) = &s.stream {
+            return stream_var(name, req, ctx, s, st);
+        }
+    }
+    let text = |v: String| Some(Value::from(v));
+    if let Some(h) = name.strip_prefix("http_") {
+        if hidden_header(ctx, &h.replace('_', "-")) {
+            return None;
+        }
+    }
+    if name.starts_with("cookie_") || name.eq_ignore_ascii_case("http_cookie") {
+        let headers = logged_headers(req.headers, ctx);
+        let filtered = RequestInfo {
+            headers: &headers,
+            ..*req
+        };
+        return crate::vars::get(name, &filtered, ctx).map(|v| Value::from(v.into_owned()));
+    }
+    if let Some(a) = name.strip_prefix("arg_") {
+        return crate::vars::arg(logged_query(req, ctx)?.as_ref(), a)
+            .map(|v| Value::from(v.to_string()));
+    }
+    match name {
+        "host" if hidden_header(ctx, "host") => return None,
+        "request_uri" => return text(logged_uri(req, ctx).into_owned()),
+        "args" | "query_string" => {
+            return logged_query(req, ctx).map(|q| Value::from(q.into_owned()))
+        }
+        "is_args" => {
+            return Some(Value::from(if logged_query(req, ctx).is_some() {
+                "?"
+            } else {
+                ""
+            }))
+        }
+        _ => {}
+    }
     let Some(s) = ctx.served.as_deref() else {
         return crate::vars::get(name, req, ctx).map(|v| Value::from(v.into_owned()));
     };
-    if let Some(st) = &s.stream {
-        return stream_var(name, req, ctx, s, st);
-    }
-    let text = |v: String| Some(Value::from(v));
     if let Some(h) = name.strip_prefix("sent_http_") {
         return header(&s.response_headers, h).map(Value::from);
     }
@@ -368,7 +447,7 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         "msec" => text(format!("{:.3}", s.start + s.request_time)),
         "time_iso8601" => text(time_iso8601(s.start + s.request_time)),
         "time_local" => text(time_local(s.start + s.request_time)),
-        "request" => text(s.request_line.clone()),
+        "request" => text(logged_request_line(&s.request_line, ctx)),
         "server_protocol" => text(s.protocol.clone()),
         "server_addr" => text(s.server_addr.clone()),
         "server_port" => text(s.server_port.to_string()),
@@ -377,6 +456,49 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         "pid" => text(std::process::id().to_string()),
         "https" => text(if req.https { "on" } else { "" }.to_string()),
         _ => crate::vars::get(name, req, ctx).map(|v| Value::from(Cow::into_owned(v))),
+    }
+}
+
+/// The request's path and query as logged: without the query arguments an
+/// auth plugin hid from the upstream (`hide_credentials`).
+pub(crate) fn logged_uri<'a>(req: &'a RequestInfo, ctx: &PluginCtx) -> Cow<'a, str> {
+    match req.query {
+        None => Cow::Borrowed(req.path),
+        Some(q) if ctx.remove_query_args.is_empty() => Cow::Owned(format!("{}?{q}", req.path)),
+        Some(q) => Cow::Owned(crate::proxy::without_query_args(
+            &format!("{}?{q}", req.path),
+            &ctx.remove_query_args,
+        )),
+    }
+}
+
+/// The query as logged (see [`logged_uri`]); None when nothing is left.
+pub(crate) fn logged_query<'a>(req: &'a RequestInfo, ctx: &PluginCtx) -> Option<Cow<'a, str>> {
+    let q = req.query?;
+    if ctx.remove_query_args.is_empty() {
+        return Some(Cow::Borrowed(q));
+    }
+    match logged_uri(req, ctx) {
+        Cow::Owned(u) => u.split_once('?').map(|(_, q)| Cow::Owned(q.to_string())),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// "GET /path?query HTTP/1.1" without the hidden query arguments.
+pub(crate) fn logged_request_line(line: &str, ctx: &PluginCtx) -> String {
+    if ctx.remove_query_args.is_empty() {
+        return line.to_string();
+    }
+    let mut parts = line.splitn(3, ' ');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(method), Some(uri), rest) => {
+            let uri = crate::proxy::without_query_args(uri, &ctx.remove_query_args);
+            match rest {
+                Some(version) => format!("{method} {uri} {version}"),
+                None => format!("{method} {uri}"),
+            }
+        }
+        _ => line.to_string(),
     }
 }
 
