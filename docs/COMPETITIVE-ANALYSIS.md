@@ -2,6 +2,8 @@
 
 > Last updated: 2026-03-01
 
+> **Historical snapshot.** Written when FuseOne ran on Apache APISIX. The data plane is now fuseone-gw (Rust, Pingora), configured from PostgreSQL through the control plane; APISIX remains only as the conformance bench's reference. The APISIX columns below compare against what FuseOne ran on at the time, and the gateway's supported plugins are listed in `gateway/README.md` ("Plugins").
+
 ## 1. Overview
 
 This document analyzes FuseOne API Gateway's competitive positioning against major API management platforms, identifying feature gaps and opportunities for differentiation.

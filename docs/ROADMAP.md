@@ -1,10 +1,12 @@
 # FuseOne API Gateway -- Implementation Roadmap
 
-> Last updated: 2026-03-03
+> Last updated: 2026-12-26
 
 ## Vision
 
-Transform FuseOne from an APISIX dashboard into a **full-lifecycle API management platform** that competes with Sensedia, Gravitee, and Kong Enterprise on features while remaining open-source and APISIX-native.
+Make FuseOne a **full-lifecycle API management platform** that competes with Sensedia, Gravitee, and Kong Enterprise on features while remaining open-source, with its own data plane.
+
+> **Gateway engine.** Phases 0–12 were first delivered on Apache APISIX (Lua plugins, etcd, Admin API). The data plane is now fuseone-gw (Rust, Pingora): the console and backend write the configuration to PostgreSQL, and the control plane streams it to the data planes over gRPC with mTLS. APISIX remains only as the reference in the conformance bench (`gateway/bench/`). Items below describe what exists today; where an item was built on APISIX first, the note says so. Upgrading from an APISIX installation is covered in the README ("Upgrading across migration 000054").
 
 ---
 
@@ -39,14 +41,14 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ### 1.1 Log Collection Infrastructure
 - [x] Create `debug_logs` PostgreSQL table with TTL (auto-delete after 48h)
-- [x] Backend handler: `POST /internal/debug-logs` to receive `http-logger` batches from APISIX
+- [x] Backend handler: `POST /internal/debug-logs` to receive `http-logger` batches from the gateway
 - [x] Backend API: `GET /api/debug/logs?route_id=X&status=5xx&limit=50`
 - [x] SSE endpoint: `GET /api/debug/logs/stream` for real-time feed
-- [x] Configure APISIX `http-logger` plugin pointing to our backend
+- [x] Configure the gateway's `http-logger` plugin pointing to our backend
 
 ### 1.2 Debug Toggle Per-Route
 - [x] UI toggle button on each API/route: "Enable Debug"
-- [x] When ON: PATCH route in APISIX to add `http-logger` with `include_req_body` + `include_resp_body`
+- [x] When ON: add `http-logger` with `include_req_body` + `include_resp_body` to the route's configuration
 - [x] Conditional body capture using `X-FuseOne-Debug` header expression
 - [x] When OFF: remove debug logger from route
 - [x] Visual indicator in sidebar/flow when debug is active
@@ -60,20 +62,20 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 ### 1.4 Request Detail View
 - [x] Headers tab: request + response headers in formatted table
 - [x] Body tab: syntax-highlighted JSON/XML with copy button
-- [x] Timing waterfall: `|== APISIX (Xms) ==|==== Upstream (Yms) ====|`
-- [x] Plugins executed list (from `Apisix-Plugins` debug header)
+- [x] Timing waterfall: `|== Gateway (Xms) ==|==== Upstream (Yms) ====|`
+- [x] Plugins executed list (from the request's trace spans)
 - [x] cURL export button (reproduce the request)
 
 ### 1.5 Prometheus Metrics Dashboard
-- [x] Backend scraper for `http://apisix:9091/apisix/prometheus/metrics`
+- [x] Backend scraper for each data plane's `/metrics` (`:9091`; `METRICS_SCRAPE_URL` and the environment's `metrics_url`)
 - [x] Parse Prometheus exposition format → JSON API
-- [x] Latency charts: p50, p95, p99 per route (from `apisix_http_latency`)
-- [x] Error rate chart: 4xx/5xx over time (from `apisix_http_status`)
-- [x] Requests/sec chart (from `apisix_http_requests_total`)
-- [x] Bandwidth chart: ingress/egress (from `apisix_bandwidth`)
+- [x] Latency charts: p50, p95, p99 per route (from `fuseone_gw_http_latency_seconds`)
+- [x] Error rate chart: 4xx/5xx over time (from `fuseone_gw_http_status_total`)
+- [x] Requests/sec chart (from `fuseone_gw_http_status_total`)
+- [x] Bandwidth chart: ingress/egress (from `fuseone_gw_bandwidth_bytes_total`)
 
 ### 1.6 Upstream Health Monitor
-- [x] Proxy APISIX Control API `GET :9090/v1/healthcheck`
+- [x] Upstream health reported by the data planes to the control plane (`/api/monitoring/upstream-health`)
 - [x] Display upstream nodes with health status (green/red)
 - [x] Success/failure counters per node
 - [x] Last check timestamp
@@ -83,9 +85,11 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ## Phase 2 -- Custom Plugins ✅
 
-**Goal**: Build essential custom APISIX plugins that close critical gaps vs Gravitee/Sensedia.
+**Goal**: Build essential custom plugins that close critical gaps vs Gravitee/Sensedia.
 
-### 2.1 Plugin Infrastructure
+> First written as Lua plugins in `custom-plugins/` and loaded into APISIX. They are now native fuseone-gw plugins (`gateway/src/plugins/`); the bench still loads the Lua versions into its APISIX to compare both. Section 2.1 describes the APISIX-era setup.
+
+### 2.1 Plugin Infrastructure (APISIX era, retired)
 - [x] Create `custom-plugins/` directory in repo root
 - [x] Update `docker-compose.yml` to volume-mount `custom-plugins:/opt/custom-plugins:ro`
 - [x] Update `apisix-config.yaml` with `extra_lua_path: "/opt/custom-plugins/?.lua"`
@@ -95,7 +99,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 - [x] Document plugin development workflow in `docs/CUSTOM-PLUGINS.md`
 
 ### 2.2 HTTP Callout Plugin (`http-callout`)
-- [x] Lua plugin: make HTTP(S) calls to external services during request processing
+- [x] Plugin: make HTTP(S) calls to external services during request processing
 - [x] Configuration: url, method, headers, body (with variable substitution)
 - [x] Response handling: extract fields via JSONPath, inject into headers/context
 - [x] Error handling: exit_on_error, error_status, fallback behavior
@@ -105,7 +109,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 - [x] Write plugin documentation with use case examples
 
 ### 2.3 Data Masking Plugin (`data-masking`)
-- [x] Lua plugin: redact sensitive fields in response bodies
+- [x] Plugin: redact sensitive fields in response bodies
 - [x] Configuration: JSONPath patterns to mask (e.g., `$.cpf`, `$.credit_card`)
 - [x] Masking strategies: full redact (`***`), partial (`***1234`), hash (SHA-256)
 - [x] Configurable per content-type (JSON, XML)
@@ -114,7 +118,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 - [x] Register in FuseOne UI policy gallery under "Security" category
 
 ### 2.4 Threat Protection Plugin (`threat-protection`)
-- [x] Lua plugin: protect against payload-based attacks
+- [x] Plugin: protect against payload-based attacks
 - [x] JSON protection: max depth, max array size, max string length, max object entries
 - [x] Injection detection: SQL injection patterns, XSS patterns in body
 - [x] Request size limits (beyond what `client-control` offers)
@@ -154,7 +158,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ### 4.1 Environment Management
 - [x] Define environments: development, staging, production (configurable)
-- [x] Each environment points to a different APISIX cluster
+- [x] Each environment has its own data planes (one certificate per environment)
 - [x] API configurations stored per-environment in PostgreSQL
 - [x] Environment switcher in the dashboard header
 
@@ -198,13 +202,14 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 - [x] Visual editor to call multiple backends from a single endpoint
 - [x] Response aggregation with field mapping
 - [x] Parallel and sequential call patterns
-- [x] Custom `api-composition.lua` APISIX plugin with SSRF protection
+- [x] `api-composition` plugin with SSRF protection (native in fuseone-gw; first a Lua plugin)
 
 ### 6.2 Custom Scripting IDE
-- [x] In-browser Lua editor for `serverless-pre-function` / `serverless-post-function`
+- [x] In-browser Lua editor for `serverless-pre-function` / `serverless-post-function` (APISIX era)
 - [x] Syntax highlighting, autocompletion (CodeMirror 6)
 - [x] Phase selector (rewrite, access, header_filter, body_filter, log, before_proxy)
 - [x] Script library with 12 pre-built Lua snippets
+- [ ] Port the editor and the script library to the JavaScript `script` plugin (`request`, `response`, `body`, `log` phases); fuseone-gw has no Lua or serverless functions
 
 ### 6.3 API Mocking (Polished)
 - [x] Visual mock response builder with multiple profiles
@@ -213,7 +218,8 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 - [x] Response headers editor, delay slider, format button
 
 ### 6.4 REST-to-SOAP Templates
-- [x] Pre-built body-transformer templates for SOAP integration (5 templates)
+- [x] Pre-built body-transformer templates for SOAP integration (5 templates, APISIX era)
+- [ ] Rebuild the templates on a plugin fuseone-gw supports (`body-transformer` is not one)
 - [x] Visual SOAP envelope builder with live preview
 - [x] WSDL import with operation extraction
 
@@ -238,7 +244,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ### 7.3 Token Tracking & Cost Management
 - [x] Database schema for multi-resolution AI token metrics (1m, 1h, 1d rollup)
-- [x] AI metrics scraper consuming APISIX Prometheus metrics (`apisix_ai_llm_*`)
+- [x] AI metrics scraper consuming the gateway's `fuseone_gw_llm_*` metrics
 - [x] AI Dashboard page with token/cost charts, top providers, top models
 - [x] Configurable cost models per provider/model ($/1K tokens)
 - [x] Token budget and cost budget alert rule types
@@ -252,30 +258,32 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ## Phase 8 -- GraphQL Gateway ✅
 
-**Goal**: First-class GraphQL API management leveraging APISIX's native GraphQL routing engine.
+**Goal**: First-class GraphQL API management.
 
-> APISIX has built-in GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and a `degraphql` plugin. This phase exposes these capabilities through the FuseOne UI and adds governance features via custom plugins.
+> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw has the four governance plugins and `graphql-proxy-cache`, but not yet the GraphQL route variables nor `degraphql`: see the open items in 8.1 and 8.2.
 
 ### 8.1 GraphQL-Aware Routing
 - [x] Flow editor: GraphQL match conditions (operation type, operation name, root fields)
 - [x] Visual route builder: route queries vs mutations to different upstreams (read replicas vs primary)
 - [x] Per-operation policy assignment (different rate limits for queries vs mutations)
 - [x] GraphQL introspection toggle (block in production, allow in dev)
+- [ ] fuseone-gw: evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` (today they have no value, so a GraphQL match never matches)
 
 ### 8.2 REST-to-GraphQL Bridge
 - [x] Visual configurator for `degraphql` plugin (convert REST endpoints into GraphQL queries)
 - [x] Variable mapping UI: map query params / JSON body fields → GraphQL variables
 - [x] Template library with common GraphQL patterns (CRUD, pagination, filtering)
 - [x] Response transformation: extract nested GraphQL data into flat REST responses
+- [ ] fuseone-gw has no `degraphql`: port it, or retire the configurator (its console article was removed)
 
 ### 8.3 GraphQL Security & Governance (Custom Plugins)
-- [x] Custom Lua plugin: `graphql-depth-limit` — reject queries exceeding max nesting depth
-- [x] Custom Lua plugin: `graphql-complexity` — cost-based analysis with field weights
-- [x] Custom Lua plugin: `graphql-allowlist` — persisted queries / query allowlisting
-- [x] Custom Lua plugin: `graphql-introspection-guard` — block introspection in production
+- [x] Plugin: `graphql-depth-limit` — reject queries exceeding max nesting depth
+- [x] Plugin: `graphql-complexity` — cost-based analysis with field weights
+- [x] Plugin: `graphql-allowlist` — persisted queries / query allowlisting
+- [x] Plugin: `graphql-introspection-guard` — block introspection in production
 
 ### 8.4 GraphQL Documentation
-- [x] Full PT-BR documentation (5 articles) covering GraphQL routing, security, and degraphql
+- [x] Full PT-BR documentation (5 articles) covering GraphQL routing and security
 - [x] Plugin documentation for all 5 GraphQL plugins with examples and best practices
 
 ---
@@ -284,7 +292,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 **Goal**: Expose Kafka topics as managed REST APIs, similar to Gravitee's event-native gateway. Bridge the gap between synchronous HTTP and asynchronous event streaming.
 
-> APISIX has `kafka-proxy` (wire protocol), PubSub (WebSocket consume), and `kafka-logger`. For full REST↔Kafka mediation, we use Strimzi KafkaBridge as upstream + custom Lua plugins.
+> For REST↔Kafka mediation, the gateway routes to Strimzi KafkaBridge as an upstream; `kafka-logger` publishes access logs to Kafka. The Event Gateway (`event-gateway/`) covers event-native APIs.
 
 ### 9.1 Kafka Bridge Infrastructure
 - [x] Docker Compose integration: Zookeeper + Kafka + Strimzi KafkaBridge (profiles: kafka)
@@ -303,8 +311,8 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ### Deferred to Future Iteration
 - [ ] Schema validation (Avro/JSON Schema) on produce
-- [ ] Dead letter queue routing (custom Lua plugin)
-- [ ] WebSocket streaming via APISIX PubSub
+- [ ] Dead letter queue routing
+- [ ] WebSocket streaming of topics
 - [ ] Per-topic rate limiting and message transformation policies
 
 ---
@@ -385,7 +393,7 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ### 12.1 Service Discovery & Topology
 - [x] Backend: Mesh service aggregating upstreams with `discovery_type`, health data, and dependency graph
-- [x] Backend: APISIX Control API integration (`/v1/discovery/{type}/dump`, health checks)
+- [x] Backend: upstream health from the data planes' reports to the control plane (first the APISIX Control API)
 - [x] Backend: 5 mesh endpoints under `/api/mesh/` (services, nodes, topology, discovery-status, health)
 - [x] Frontend: Service mesh dashboard with overview, discovery types, and health status
 - [x] Frontend: Interactive topology graph (@xyflow/react) for service dependency visualization
@@ -411,8 +419,8 @@ Transform FuseOne from an APISIX dashboard into a **full-lifecycle API managemen
 
 ### 13.1 Plugin Marketplace
 - [ ] Community plugin registry: browse, search, install custom plugins
-- [ ] Plugin packaging standard: metadata, schema, Lua code, documentation
-- [ ] One-click install: upload plugin → register in APISIX → available in flow editor
+- [ ] Plugin packaging standard: metadata, schema, code, documentation
+- [ ] One-click install: upload plugin → register in the gateway → available in flow editor
 - [ ] Version management: update, rollback, dependency tracking
 - [ ] Rating & reviews system
 

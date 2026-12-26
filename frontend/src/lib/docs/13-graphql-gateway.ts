@@ -7,7 +7,7 @@ export const graphqlGatewayCategory: DocCategory = {
   slug: "graphql-gateway",
   title: "GraphQL Gateway",
   description:
-    "Proteja, controle e converta APIs GraphQL com plugins de segurança, limites de complexidade e conversão REST-to-GraphQL.",
+    "Proteja e controle APIs GraphQL com plugins de segurança e limites de complexidade.",
   icon: "Braces",
   articles: [
     // ── 1. Visão Geral ──────────────────────────────────────────────────
@@ -15,7 +15,7 @@ export const graphqlGatewayCategory: DocCategory = {
       slug: "visao-geral-graphql",
       title: "Visão Geral do GraphQL Gateway",
       description:
-        "Entenda como o API Gateway suporta APIs GraphQL, incluindo roteamento por operação, plugins de segurança e conversão REST-to-GraphQL.",
+        "Entenda como o API Gateway suporta APIs GraphQL, incluindo roteamento por operação e plugins de segurança.",
       icon: "Braces",
       tags: ["graphql", "overview", "gateway", "segurança"],
       content: [
@@ -31,7 +31,6 @@ Com o GraphQL Gateway você pode:
 - **Controlar complexidade** com análise de custo por campo e multiplicadores de lista
 - **Restringir queries** com allowlist de queries persistidas (persisted queries)
 - **Bloquear introspecção** em produção para evitar exposição do schema
-- **Converter REST em GraphQL** com o plugin degraphql, expondo uma facade REST sobre backends GraphQL
 
 > **Nota:** Todos os plugins GraphQL funcionam na fase de request (access), analisando o body da requisição JSON (\`{query, variables, operationName}\`) antes de encaminhá-lo ao upstream.`,
         },
@@ -61,10 +60,6 @@ A ordem de prioridade garante que queries desconhecidas sejam rejeitadas antes d
           body: `**APIs GraphQL Públicas**
 
 Se você expõe uma API GraphQL para consumidores externos (mobile apps, parceiros, third-parties), o GraphQL Gateway é essencial. Consumidores podem enviar queries arbitrariamente complexas que sobrecarregam seu backend. Com os plugins de segurança você limita o que pode ser executado.
-
-**Backend-for-Frontend (BFF)**
-
-Use o plugin degraphql para criar endpoints REST especificos para cada frontend (web, mobile, IoT) que internamente executam queries GraphQL otimizadas. Isso simplifica o consumo pelos frontends enquanto mantém a flexibilidade do GraphQL no backend.
 
 **Microsserviços com GraphQL Federation**
 
@@ -99,6 +94,8 @@ Use o roteamento por operação para migrar gradualmente — endpoints legados c
 **Operation Name** — filtra pelo nome da operação definido no query. Exemplo: se o cliente envia \`query GetUser { ... }\`, você pode criar um flow que só corresponde a \`GetUser\`.
 
 **Root Fields** — filtra pelos campos raiz do query, separados por vírgula. Exemplo: \`user, posts\` corresponde a queries que acessam os campos \`user\` ou \`posts\` no nível raiz.
+
+> **Atenção:** O data plane atual ainda não avalia as variáveis \`graphql_operation\`, \`graphql_name\` e \`graphql_root_fields\`. Enquanto esse suporte não estiver disponível, um flow com **GraphQL Matching** não corresponde a nenhuma requisição. Use caminhos ou headers distintos para separar queries e mutations.
 
 > **Dica:** Combine roteamento por operação com políticas diferentes. Por exemplo: queries de leitura com cache de 60s + mutations com rate limiting de 10 req/min.`,
         },
@@ -543,94 +540,7 @@ Essa pilha de defesa (defense in depth) garante máxima proteção para sua API 
         },
       ],
     },
-    // ── 7. REST-to-GraphQL (degraphql) ─────────────────────────────────
-    {
-      slug: "degraphql",
-      title: "REST-to-GraphQL (degraphql)",
-      description:
-        "Converta endpoints REST em queries GraphQL automaticamente, expondo uma facade REST sobre backends GraphQL.",
-      icon: "ArrowLeftRight",
-      tags: ["graphql", "rest", "conversão", "degraphql", "facade", "plugin"],
-      content: [
-        {
-          id: "visao-geral",
-          title: "Visão Geral",
-          body: `O plugin **degraphql** permite expor endpoints REST que internamente executam queries GraphQL no upstream. Você define um template de query GraphQL na configuração da rota, e quando uma requisição REST chega, o plugin substitui variáveis no template com parâmetros da requisição (path, query string, body) e envia a query GraphQL ao upstream.
-
-**Casos de uso:**
-
-- **Backend-for-Frontend** — crie endpoints REST otimizados para cada cliente (web, mobile, IoT) que internamente usam GraphQL
-- **Migrações graduais** — exponha novos endpoints REST sobre um backend GraphQL existente
-- **Simplificação** — consumidores que não querem/podem usar GraphQL recebem uma API REST convencional
-- **Performance** — cada endpoint REST executa exatamente a query necessária, sem over-fetching
-
-> **Nota:** O editor visual do degraphql (disponível no flow editor) facilita a criação de templates com auto-detecção de variáveis e biblioteca de templates prontos.`,
-        },
-        {
-          id: "configuracao",
-          title: "Configuração",
-          body: `**query** (string, obrigatório)
-
-O template da query GraphQL. Use variáveis com \`$nome\` que serão substituídas por parâmetros da requisição REST:
-
-\`\`\`json
-{
-  "query": "query($id: ID!) { user(id: $id) { id name email avatar } }",
-  "variables": ["id"]
-}
-\`\`\`
-
-**variables** (array de strings)
-
-Lista de nomes de parâmetros REST que serão mapeados para variáveis GraphQL. Os parâmetros são extraídos de:
-- Path parameters (ex: \`/users/:id\` → variável \`id\`)
-- Query string (ex: \`?filter=active\` → variável \`filter\`)
-
-**Editor visual:**
-
-O flow editor inclui um editor visual dedicado para o degraphql com:
-- **Templates prontos** — Get by ID, List with Filter, Create Mutation, Search
-- **Auto-detect** — extrai automaticamente variáveis \`$nome\` do template
-- **Tabela de mapeamento** — mapeia parâmetros REST para variáveis GraphQL com tipos`,
-        },
-        {
-          id: "exemplos",
-          title: "Exemplos Práticos",
-          body: `**Endpoint: GET /users/:id**
-
-\`\`\`json
-{
-  "query": "query($id: ID!) { user(id: $id) { id name email avatar createdAt } }",
-  "variables": ["id"]
-}
-\`\`\`
-
-Requisição: \`GET /users/123\`
-Query enviada ao upstream: \`query($id: ID!) { user(id: $id) { ... } }\` com \`variables: {"id": "123"}\`
-
-**Endpoint: GET /products?category=X&limit=Y**
-
-\`\`\`json
-{
-  "query": "query($category: String, $limit: Int) { products(filter: {category: $category}, first: $limit) { id name price imageUrl } }",
-  "variables": ["category", "limit"]
-}
-\`\`\`
-
-**Endpoint: POST /orders (mutation)**
-
-\`\`\`json
-{
-  "query": "mutation($input: CreateOrderInput!) { createOrder(input: $input) { id status total createdAt } }",
-  "variables": ["input"]
-}
-\`\`\`
-
-> **Dica:** Combine com \`proxy-cache\` para cachear respostas de endpoints REST-to-GraphQL de leitura. Como cada endpoint REST tem um URL fixo, o cache funciona perfeitamente.`,
-        },
-      ],
-    },
-    // ── 8. Boas Práticas ───────────────────────────────────────────────
+    // ── 7. Boas Práticas ───────────────────────────────────────────────
     {
       slug: "boas-praticas-graphql",
       title: "Boas Práticas para APIs GraphQL",

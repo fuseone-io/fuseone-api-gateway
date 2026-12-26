@@ -75,13 +75,13 @@ Quando o FuseOne inicia, ele cria uma Global Rule do sistema com o plugin \`open
           title: "Entendendo o Waterfall",
           body: `O waterfall mostra cada span como uma barra horizontal proporcional ao tempo total do request:
 
-- **Barras azuis (Server)**: Processamento principal no gateway (access, rewrite, log phases)
+- **Barras azuis (Server)**: Processamento principal no gateway (autenticação, políticas e processamento da resposta)
 - **Barras verdes (Client)**: Chamadas para o upstream/backend
 - **Barras cinzas (Internal)**: Processamento interno de plugins
 - **Barras vermelhas (Error)**: Spans que terminaram com erro
 
 Cada barra mostra:
-- Nome do span (ex: \`apisix.access.key-auth\`)
+- Nome do span: o nome do plugin (ex: \`key-auth\`) ou da fase (ex: \`Upstream TTFB\`)
 - Duração em milissegundos
 - Porcentagem do tempo total`,
         },
@@ -158,7 +158,7 @@ Cada barra mostra:
 
 - **Upstream domina (>80%)**: O backend está lento. Verifique o serviço de destino, banco de dados, ou dependências externas.
 - **Plugin domina**: Um plugin específico está causando overhead. Plugins como \`forward-auth\` fazem chamadas HTTP extras e podem adicionar latência significativa.
-- **Gateway overhead alto**: Se o tempo fora dos spans de plugin/upstream é alto, pode indicar problemas de conectividade com o etcd ou sobrecarga do worker Nginx.
+- **Gateway overhead alto**: Se o tempo fora dos spans de plugin/upstream é alto, verifique a carga de CPU dos data planes e se o número de réplicas é suficiente para o tráfego.
 
 **Dica**: Use o filtro de duration para encontrar os requests mais lentos e compare o waterfall de um request lento com um rápido da mesma rota.`,
         },
@@ -187,13 +187,13 @@ Cada barra mostra:
 **Como investigar**:
 1. Filtre por **Status: 4xx**
 2. Abra o trace e procure o span do plugin de autenticação
-3. Verifique os atributos do span para detalhes do erro
+3. Confira qual plugin de autenticação respondeu: a resposta para no plugin que recusou a credencial, e os plugins seguintes não aparecem no waterfall
 
 **Plugins de auth e seus spans**:
-- \`apisix.access.key-auth\`: Verifica header \`apikey\`. Atributo \`error\` mostra se a key não foi encontrada.
-- \`apisix.access.jwt-auth\`: Valida JWT. Atributo pode mostrar "token expired" ou "invalid signature".
-- \`apisix.access.basic-auth\`: HTTP Basic. Atributo mostra se usuário/senha não conferem.
-- \`apisix.access.forward-auth\`: Chamada HTTP externa. O span mostra a duração e status da chamada ao serviço de auth.
+- \`key-auth\`: Verifica o header \`apikey\` (ou o configurado). Uma chave ausente ou desconhecida resulta em 401.
+- \`jwt-auth\`: Valida o JWT. Token expirado ou assinatura inválida resultam em 401.
+- \`basic-auth\`: HTTP Basic. Usuário ou senha incorretos resultam em 401.
+- \`forward-auth\`: Chamada HTTP ao serviço de autenticação. A duração do span inclui essa chamada, e o status devolvido por ele é repassado ao cliente.
 
 **Dica**: Se o \`forward-auth\` está retornando 401, verifique também o trace do serviço de auth (se ele também tiver tracing habilitado).`,
         },
@@ -204,17 +204,14 @@ Cada barra mostra:
 
 **Como investigar**:
 1. Filtre por **Status: 4xx** e procure traces com status 429
-2. Abra o trace e localize o span \`apisix.access.limit-count\` ou \`apisix.access.limit-req\`
-3. Os atributos do span mostram:
-   - \`limit\`: Limite configurado
-   - \`remaining\`: Requests restantes na janela
-   - \`window\`: Janela de tempo
+2. Abra o trace e localize o span \`limit-count\` ou \`limit-req\`: o waterfall termina nele quando o plugin recusa a requisição
+3. Confira o limite e a janela configurados no plugin da rota. Os headers de resposta \`X-RateLimit-Limit\` e \`X-RateLimit-Remaining\` do \`limit-count\` mostram o limite e o que resta da janela
 
 **Causas comuns**:
 - Limite muito baixo para o tráfego real
 - Janela de tempo muito curta
 - Consumer ID incorreto (todos os requests caindo no mesmo bucket)
-- Redis/etcd de contagem com problemas de sincronização
+- Contadores locais a cada data plane (política \`local\`) quando há várias réplicas: use a política \`redis\` para um limite compartilhado
 
 **Dica**: Compare o trace com 429 com requests normais para verificar se o consumer_id está sendo identificado corretamente.`,
         },

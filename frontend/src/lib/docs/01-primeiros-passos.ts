@@ -36,15 +36,15 @@ Com o FuseOne você pode:
         {
           id: "arquitetura",
           title: "Arquitetura da Plataforma",
-          body: `A plataforma FuseOne é composta por quatro componentes principais que trabalham juntos:
+          body: `A plataforma FuseOne é composta pelos seguintes componentes:
 
-- **API Gateway** — O motor de proxy reverso de alta performance que processa todas as requisições. Ele executa as políticas configuradas (autenticação, rate limiting, transformação, etc.) e encaminha o tráfego para os upstreams corretos.
-- **Dashboard (Frontend)** — Interface web moderna construída com Next.js e shadcn/ui. Permite gerenciar APIs, configurar políticas, visualizar métricas e administrar usuários de forma intuitiva.
-- **Backend API** — Servidor Go que orquestra a comunicação entre o dashboard e o gateway. Gerencia usuários, permissões, audit log e configurações do sistema.
-- **PostgreSQL** — Banco de dados relacional que armazena dados do dashboard: usuários, roles, configurações de auditoria e preferências do sistema.
-- **etcd** — Armazenamento distribuído de chave-valor utilizado pelo gateway para manter a configuração de rotas, upstreams e políticas com alta disponibilidade.
+- **Data planes (API Gateway)** — O proxy reverso de alta performance que processa todas as requisições. Cada data plane executa as políticas configuradas (autenticação, rate limiting, transformação, etc.), encaminha o tráfego para os upstreams e expõe métricas Prometheus em \`/metrics\`. Ele não acessa o banco de dados.
+- **Control plane** — Serviço do backend que envia a configuração de cada ambiente aos data planes, por gRPC com mTLS. Cada data plane recebe a revisão mais recente e informa qual revisão aplicou.
+- **Dashboard (Frontend)** — Interface web construída com Next.js e shadcn/ui. Permite gerenciar APIs, configurar políticas, visualizar métricas e administrar usuários.
+- **Backend API** — Servidor Go que atende o dashboard. Grava a configuração do gateway e gerencia usuários, permissões, audit log e configurações do sistema.
+- **PostgreSQL** — Banco de dados que guarda a configuração do gateway de cada ambiente (rotas, upstreams, consumers, políticas), além de usuários, roles, auditoria e preferências.
 
-> **Dica:** O gateway utiliza o etcd como fonte da verdade para configurações de API. Isso garante que mudanças aplicadas pelo dashboard entrem em vigor imediatamente, sem necessidade de reiniciar o serviço.`,
+> **Dica:** O PostgreSQL é a fonte da verdade da configuração. Uma mudança salva no dashboard gera uma nova revisão, que o control plane envia aos data planes sem reiniciá-los. Em **Monitoramento > Gateway** você vê a revisão que cada data plane está servindo.`,
         },
         {
           id: "capacidades",
@@ -98,7 +98,7 @@ Proxy inteligente para modelos de IA (OpenAI, Anthropic, etc.) com suporte a mul
           title: "Pré-requisitos",
           body: `Antes de iniciar a instalação, certifique-se de que você tem os seguintes softwares instalados:
 
-- **Docker** e **Docker Compose** — Necessários para executar a infraestrutura (gateway, etcd e PostgreSQL). Versão recomendada: Docker 24+ e Compose v2+.
+- **Docker** e **Docker Compose** — Necessários para executar a infraestrutura (PostgreSQL, control plane e gateway). Versão recomendada: Docker 24+ e Compose v2+.
 - **Go 1.22+** — Para compilar e executar o backend. O projeto utiliza módulos Go.
 - **Node.js 20+** — Para executar o frontend Next.js.
 - **pnpm** — Gerenciador de pacotes utilizado pelo frontend. Instale com \`npm install -g pnpm\`.
@@ -116,13 +116,20 @@ Proxy inteligente para modelos de IA (OpenAI, Anthropic, etc.) com suporte a mul
 make infra
 \`\`\`
 
-Este comando executa \`docker compose up\` e inicia três serviços:
+Este comando executa \`docker compose up\` e inicia o **PostgreSQL** na porta \`5432\`, com o database \`fuseone_gateway\` pré-criado.
 
-- **API Gateway** — Proxy reverso escutando na porta \`9080\` (HTTP) e \`9443\` (HTTPS). A API Admin fica disponível na porta \`9180\`.
-- **etcd** — Armazenamento de configuração na porta \`2379\`.
-- **PostgreSQL** — Banco de dados na porta \`5432\` com o database \`fuseone\` pré-criado.
+Depois que o backend aplicar as migrations (\`make backend\`, abaixo), inicie o control plane e o gateway:
 
-Aguarde até que todos os containers estejam com status **healthy** antes de prosseguir. Você pode verificar com:
+\`\`\`bash
+make infra-gw
+\`\`\`
+
+Esse comando prepara uma única vez os certificados de desenvolvimento e sobe dois serviços:
+
+- **Control plane** — Envia a configuração do PostgreSQL ao gateway por mTLS.
+- **API Gateway** — Proxy reverso na porta \`9081\` (HTTP). As métricas Prometheus ficam em \`http://localhost:9095/metrics\`.
+
+Aguarde até que todos os containers estejam em execução antes de prosseguir. Você pode verificar com:
 
 \`\`\`bash
 docker compose ps
@@ -141,11 +148,11 @@ cp .env.example .env
 
 As principais variáveis de configuração são:
 
-- \`DATABASE_URL\` — String de conexão do PostgreSQL (ex: \`postgres://fuseone:fuseone@localhost:5432/fuseone?sslmode=disable\`)
-- \`APISIX_ADMIN_URL\` — URL da API Admin do gateway (padrão: \`http://localhost:9180\`)
-- \`APISIX_ADMIN_KEY\` — Chave de autenticação da API Admin
+- \`DB_HOST\`, \`DB_PORT\`, \`DB_NAME\`, \`DB_USER\`, \`DB_PASSWORD\` — Conexão com o PostgreSQL (padrões de desenvolvimento: \`localhost\`, \`5432\`, \`fuseone_gateway\`, \`gateway\`, \`gateway\`)
+- \`GATEWAY_CONFIG_KEY\` — Chave que cifra os segredos da configuração do gateway no banco. Guarde-a com os backups: sem ela, os segredos não podem ser lidos.
+- \`METRICS_SCRAPE_URL\` — Endereços \`/metrics\` dos data planes lidos pelo coletor de métricas integrado (padrão: \`http://localhost:9095/metrics\`)
 - \`JWT_SECRET\` — Segredo utilizado para assinar tokens JWT de autenticação do dashboard
-- \`PORT\` — Porta do servidor backend (padrão: \`8080\`)
+- \`SERVER_PORT\` — Porta do servidor backend (padrão: \`8080\`)
 
 > **Atenção:** Nunca commite o arquivo \`.env\` no repositório. Ele já está incluído no \`.gitignore\` por padrão. Em ambientes de produção, utilize variáveis de ambiente do sistema ou um gerenciador de segredos.`,
         },
@@ -171,8 +178,8 @@ Este comando executa \`pnpm dev\` no diretório \`frontend/\`. O dashboard estar
 ### Acessando o Dashboard
 Abra \`http://localhost:3000\` no seu navegador. Faça login com as credenciais padrão:
 
-- **Email**: \`admin@fuseone.io\`
-- **Senha**: \`admin\`
+- **Usuário**: \`admin\`
+- **Senha**: \`changeme\`
 
 > **Atenção:** Altere a senha padrão do administrador imediatamente após o primeiro login. Acesse **Configurações > Usuários** para gerenciar credenciais.`,
         },

@@ -27,7 +27,7 @@ export const multiAmbienteCategory: DocCategory = {
 - **Homologação (staging)** — réplica fiel do ambiente de produção, utilizado para testes de integração e validação antes do deploy final.
 - **Produção (prod)** — ambiente real que recebe tráfego de clientes. Possui políticas mais restritivas de segurança e rate limiting.
 
-> **Nota:** Cada ambiente aponta para uma instância separada do API Gateway (e seu respectivo etcd). Isso garante isolamento total entre os ambientes.
+> **Nota:** Cada ambiente tem sua própria configuração e seus próprios data planes. Um data plane é registrado em um único ambiente e só recebe a configuração dele, o que garante o isolamento entre os ambientes.
 
 A separação em ambientes permite que você desenvolva e teste novas configurações sem risco de impactar usuários finais.`,
         },
@@ -73,17 +73,15 @@ O estado do ambiente selecionado é persistido na sessão do usuário. Ao fazer 
         {
           id: "conexao-gateway",
           title: "Conexão com o Gateway por Ambiente",
-          body: `Cada ambiente mantém sua própria conexão com uma instância do API Gateway. O FuseOne utiliza a Admin API do gateway para sincronizar recursos.
+          body: `O dashboard grava a configuração de cada ambiente no PostgreSQL. O control plane envia essa configuração aos data planes do ambiente por gRPC com mTLS: cada data plane se identifica com o certificado emitido para ele, e nenhum endereço do gateway precisa ser cadastrado no ambiente.
 
 Detalhes da conexão:
 
-- **Health Check** — o sistema verifica periodicamente a disponibilidade da Admin API de cada ambiente. O status aparece como um indicador verde/vermelho na lista de ambientes.
-- **Timeout** — o timeout padrão para requisições à Admin API é de 10 segundos, configurável por ambiente.
-- **TLS** — conexões HTTPS são recomendadas para todos os ambientes, especialmente produção.
+- **Data planes** — em **Monitoramento > Gateway**, cada data plane do ambiente aparece com seu estado (conectado ou desconectado), a revisão que está servindo e eventuais erros ao aplicá-la. Um data plane pode ser revogado por ali.
+- **Métricas** — a **URL de métricas** do ambiente lista os endereços \`/metrics\` dos seus data planes, separados por vírgula. O health do gateway e o coletor de métricas integrado leem esses endereços.
+- **Saúde por ambiente** — **Configurações > Conexão** mostra, para cada ambiente, as requisições, as respostas 5xx e a revisão do control plane informadas pelos data planes, ou o motivo de as métricas estarem indisponíveis.
 
-Para testar a conexão manualmente, acesse **Configurações > Ambientes**, selecione o ambiente desejado e clique em **Testar Conexão**. O sistema tentará se conectar à Admin API e retornará o status da instância do gateway.
-
-> **Dica:** Em ambientes de desenvolvimento local, você pode usar \`http://localhost:9180\` como URL da Admin API, mas nunca utilize HTTP em ambientes de staging ou produção.`,
+> **Dica:** Use HTTPS ou uma rede interna para as URLs de métricas em staging e produção, e inclua uma URL por réplica do data plane para que os totais somem todas elas.`,
         },
       ],
     },
@@ -107,7 +105,7 @@ Etapas do fluxo:
 - **Selecionar recursos** — escolha quais rotas, upstreams e plugins deseja promover. Você pode selecionar recursos individualmente ou promover uma API completa de uma vez.
 - **Revisar diferenças** — o sistema exibe um diff detalhado entre o ambiente de origem e o de destino, destacando o que será adicionado, modificado ou removido.
 - **Solicitar aprovação** — dependendo das políticas da sua organização, a promoção pode exigir aprovação de um ou mais revisores antes de ser aplicada.
-- **Aplicar promoção** — após aprovação, as configurações são replicadas no ambiente de destino via Admin API do gateway.
+- **Aplicar promoção** — após aprovação, as configurações são gravadas no ambiente de destino, e o control plane as envia aos data planes desse ambiente.
 
 > **Nota:** A promoção não move tráfego — ela replica configurações. Seus backends de produção precisam estar prontos para receber as requisições configuradas.`,
         },

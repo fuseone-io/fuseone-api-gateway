@@ -7,779 +7,501 @@ export const scriptingCategory: DocCategory = {
   slug: "scripting-customizado",
   title: "Scripting Customizado",
   description:
-    "Estenda o API Gateway com scripts Lua customizados para lógica de negócio, transformações e integrações avançadas.",
+    "Estenda o API Gateway com scripts JavaScript (plugin script) para a lógica que os plugins declarativos não cobrem.",
   icon: "Code",
   articles: [
-    // ── 1. Introdução ao Scripting Lua ──────────────────────────
+    // ── 1. O plugin script ──────────────────────────────────────
     {
-      slug: "introducao-lua",
-      title: "Scripting Lua no Gateway",
+      slug: "introducao-script",
+      title: "Scripts JavaScript no Gateway",
       description:
-        "Entenda como o scripting Lua permite estender o API Gateway com lógica customizada no ciclo de vida da requisição.",
+        "Entenda o plugin script: o que ele faz, quando usá-lo, as fases em que roda e como configurá-lo.",
       icon: "Terminal",
-      tags: ["lua", "serverless", "scripting"],
+      tags: ["javascript", "script", "scripting"],
       content: [
         {
-          id: "o-que-lua-permite",
-          title: "O que o Scripting Lua Permite",
-          body: `O API Gateway executa sobre o OpenResty, uma plataforma que combina Nginx com LuaJIT. Isso significa que você pode escrever scripts Lua que são executados diretamente no pipeline de processamento de requisições, com performance próxima à de código nativo.
+          id: "o-que-e-o-plugin-script",
+          title: "O que é o Plugin script",
+          body: `O plugin \`script\` executa JavaScript escrito por você dentro do API Gateway, em um motor QuickJS-ng embutido. Ele existe para a lógica que nenhuma configuração de plugin consegue expressar.
 
-Com scripting Lua você pode:
+Com um script você pode:
 
-- **Transformar requisições e respostas** de formas que plugins declarativos não suportam
-- **Implementar lógica de negócio** customizada no gateway (validações, roteamento inteligente)
-- **Integrar com serviços externos** durante o processamento da requisição
-- **Manipular headers, body e parâmetros** com total flexibilidade
-- **Implementar autenticação customizada** com lógica específica da sua organização
-- **Gerar respostas sintéticas** sem precisar consultar o upstream
+- **Ler qualquer variável do gateway** (método, path, headers, cookies, query, IP do cliente, consumer, variáveis \`ctx_*\`)
+- **Alterar a requisição** enviada ao upstream: headers e path
+- **Responder no lugar do upstream** (bloquear, validar, devolver uma resposta pronta)
+- **Alterar a resposta**: status e headers, ou substituí-la por completo
+- **Reescrever o body** da resposta (por exemplo, remover campos internos de um JSON)
+- **Definir variáveis** \`ctx_*\` lidas por outros plugins (rate limit, roteamento, logs)
+- **Registrar uma linha de log** só para as requisições que importam
 
-> **Nota:** Scripts Lua são poderosos mas devem ser usados com cuidado. Sempre que um plugin declarativo resolver o problema, prefira o plugin. Scripts são para casos que os plugins padrão não cobrem.`,
+O script roda isolado: não tem rede, arquivos, timers nem módulos, e cada chamada tem limite de tempo e de memória.
+
+### Quando preferir um plugin declarativo
+
+Se um plugin resolve o problema com configuração, use o plugin. Ele é mais simples de revisar, não tem custo de execução de JavaScript e não quebra por um erro de código. Alguns exemplos:
+
+| Necessidade | Plugin |
+|-------------|--------|
+| Reescrever path, host ou headers da requisição | \`proxy-rewrite\` |
+| Alterar status, headers ou body da resposta de forma fixa | \`response-rewrite\` |
+| Consultar um serviço externo antes de encaminhar | \`http-callout\` |
+| Validar headers e body com JSON Schema | \`request-validation\` |
+| Mascarar dados pessoais na resposta | \`data-masking\` |
+| Devolver respostas simuladas | \`mocking\` |
+| Restringir acesso por consumer | \`consumer-restriction\` |
+
+Use o \`script\` para o que sobra: regras que combinam vários headers, claims e variáveis, transformações condicionais de JSON, ou variáveis derivadas de outras.
+
+> **Nota:** Scripts Lua e funções serverless do gateway anterior não são suportados. Para migrar, reescreva a lógica como um plugin \`script\` em JavaScript, usando a API \`r\` descrita nesta documentação.`,
         },
         {
-          id: "plugins-serverless",
-          title: "Plugins Serverless (Pre e Post Function)",
-          body: `O API Gateway oferece dois plugins para executar scripts Lua customizados em diferentes fases do processamento:
+          id: "fases",
+          title: "Fases de Execução",
+          body: `O script declara, como funções globais, as fases em que quer rodar. Só as fases declaradas são executadas, e o script precisa declarar pelo menos uma delas; caso contrário a configuração é recusada.
 
-### serverless-pre-function
+| Função | Quando roda | O que pode fazer |
+|--------|-------------|------------------|
+| \`request(r)\` | Antes de encaminhar ao upstream | Alterar headers e path da requisição, definir variáveis, responder no lugar do upstream (\`r.respond\`) |
+| \`response(r)\` | Quando o upstream (ou um plugin) respondeu, antes da resposta sair | Alterar status e headers da resposta, definir variáveis, substituir a resposta (\`r.respond\`) |
+| \`body(r, text)\` | Com o body da resposta, decodificado | Devolver o novo body (string) ou nada para mantê-lo; definir variáveis |
+| \`log(r)\` | Depois que a resposta foi enviada | Ler variáveis e escrever logs com \`r.log\` |
 
-Executa o script **antes** de enviar a requisição ao upstream. É a fase ideal para:
+\`\`\`javascript
+function request(r) {
+  // antes do upstream
+}
 
-- Validar e transformar a requisição
-- Injetar headers baseados em lógica customizada
-- Bloquear requisições com base em regras de negócio
-- Fazer chamadas a serviços auxiliares para enriquecimento
+function response(r) {
+  // status e headers da resposta
+}
 
-**Configuração:**
+function body(r, text) {
+  // body da resposta; devolva a nova string ou nada
+}
 
-\`\`\`json
-{
-  "phase": "rewrite",
-  "functions": [
-    "return function(conf, ctx) ... end"
-  ]
+function log(r) {
+  // depois que a resposta saiu
 }
 \`\`\`
 
-### serverless-post-function
+### Detalhes de cada fase
 
-Executa o script **depois** de receber a resposta do upstream. É indicado para:
+- **Ordem com outros plugins:** o \`script\` roda depois do \`http-callout\` na fase de requisição, então as variáveis que o callout definiu já estão disponíveis.
+- **Resposta própria:** quando \`request(r)\` chama \`r.respond\`, as fases \`response\` e \`body\` do mesmo script não rodam para essa requisição.
+- **Fase body:** recebe o body como texto, com no máximo \`max_body_size\` bytes. Uma resposta comprimida é decodificada antes; se a codificação não puder ser decodificada, a fase é pulada e um aviso vai para o log. Como o body pode mudar, as respostas de uma rota com \`body\` declarado saem sem \`Content-Length\`, \`Content-Encoding\`, \`Content-Range\`, \`ETag\` e \`Last-Modified\`.
+- **Status e headers já enviados:** na fase \`body\`, status e headers já saíram. Nela só o body e as variáveis (\`r.setVar\`) mudam; para mudar status ou headers, use \`response(r)\`.
+- **Fase log:** roda depois da resposta. Alterações pedidas nela (headers, variáveis, \`respond\`) não têm efeito; use-a para \`r.log\`.
 
-- Transformar o corpo da resposta
-- Adicionar headers de resposta baseados em lógica customizada
-- Registrar métricas e logs customizados
-- Modificar o status code com base em condições
+> **Dica:** Declare \`body\` só quando precisar dele. A rota passa a guardar o body da resposta em memória e a enviá-lo sem compressão nem \`Content-Length\`.`,
+        },
+        {
+          id: "configuracao",
+          title: "Configuração",
+          body: `| Campo | Tipo | Padrão | Limites | Descrição |
+|-------|------|--------|---------|-----------|
+| \`source\` | string | — (obrigatório) | — | Código JavaScript com as funções de fase |
+| \`timeout_ms\` | inteiro | \`10\` | 1 a 1000 | Tempo máximo de cada chamada de fase, em milissegundos |
+| \`memory_limit_mb\` | inteiro | \`16\` | 1 a 256 | Memória do motor do script, em MiB |
+| \`max_body_size\` | inteiro | \`1048576\` (1 MiB) | 1 a 10485760 (10 MiB) | Bytes do body que a fase \`body\` recebe; também o limite do body da requisição com \`read_request_body\` |
+| \`read_request_body\` | boolean | \`false\` | — | Lê o body da requisição para \`r.body\` na fase \`request\` |
+| \`on_error\` | \`fail\` ou \`continue\` | \`fail\` | — | O que fazer quando o script lança erro, estoura o tempo ou a memória |
 
-**Configuração:**
+Com \`on_error: "fail"\`, uma falha responde **500** com a mensagem \`script failed\` (na fase \`body\`, o body é trocado por essa mensagem). Com \`"continue"\`, a requisição segue como se o script não tivesse rodado.
+
+O código é carregado e validado quando a configuração é aplicada: um erro de sintaxe, uma exceção no código de nível superior, um código de nível superior que não termina em 1 segundo ou um script sem nenhuma função de fase fazem a configuração ser recusada.
+
+### Exemplo de configuração
 
 \`\`\`json
 {
-  "phase": "header_filter",
-  "functions": [
-    "return function(conf, ctx) ... end"
-  ]
+  "plugins": {
+    "script": {
+      "source": "function request(r) {\\n  r.setHeader(\\"X-Route\\", r.routeId);\\n}",
+      "timeout_ms": 10,
+      "memory_limit_mb": 16,
+      "on_error": "fail"
+    }
+  }
 }
 \`\`\`
 
-> **Dica:** O campo \`phase\` define em qual fase do Nginx o script executa. As fases mais comuns são: \`rewrite\` (antes do upstream), \`header_filter\` (ao receber headers da resposta) e \`body_filter\` (ao receber o body da resposta).`,
-        },
-        {
-          id: "ciclo-vida-requisicao",
-          title: "Ciclo de Vida da Requisição",
-          body: `Entender o ciclo de vida da requisição no API Gateway é fundamental para escrever scripts eficientes. O processamento segue estas fases:
-
-**1. Rewrite (reescrita)**
-- Primeira fase após o recebimento da requisição
-- Ideal para modificar URI, headers e parâmetros
-- \`serverless-pre-function\` com \`phase: "rewrite"\` executa aqui
-
-**2. Access (acesso)**
-- Fase de autenticação e autorização
-- Plugins de autenticação (key-auth, jwt-auth) executam aqui
-- Use \`phase: "access"\` para validações que dependem do consumer
-
-**3. Before Proxy (antes do proxy)**
-- Última chance de modificar a requisição antes de enviar ao upstream
-- Útil para transformações finais baseadas em dados de autenticação
-
-**4. Header Filter (filtro de headers)**
-- Executada quando os headers da resposta do upstream são recebidos
-- Ideal para modificar headers de resposta
-- \`serverless-post-function\` com \`phase: "header_filter"\` executa aqui
-
-**5. Body Filter (filtro do body)**
-- Executada quando o corpo da resposta é recebido
-- Permite transformar o corpo antes de enviar ao cliente
-- Cuidado: o corpo pode chegar em chunks
-
-**6. Log (registro)**
-- Fase final, após a resposta ser enviada ao cliente
-- Ideal para logging e métricas customizadas
-- Não afeta a resposta (já foi enviada)
-
-> **Atenção:** Nunca execute operações bloqueantes (I/O síncrono, sleep) nas fases de processamento. Isso trava o worker do Nginx e impacta todas as requisições.`,
-        },
-        {
-          id: "apis-disponiveis",
-          title: "APIs Disponíveis nos Scripts",
-          body: `Scripts Lua no API Gateway têm acesso a diversas APIs para interagir com a requisição, resposta e serviços externos.
-
-### API do Nginx (ngx)
-
-\`\`\`lua
--- Ler e definir headers da requisicao
-local auth = ngx.req.get_headers()["Authorization"]
-ngx.req.set_header("X-Custom", "valor")
-
--- Ler o corpo da requisicao
-ngx.req.read_body()
-local body = ngx.req.get_body_data()
-
--- Ler parametros de query string
-local args = ngx.req.get_uri_args()
-local page = args["page"]
-
--- Definir headers de resposta
-ngx.header["X-Response-Custom"] = "valor"
-
--- Retornar resposta diretamente (sem ir ao upstream)
-ngx.status = 200
-ngx.say('{"message": "resposta do script"}')
-ngx.exit(200)
-
--- Variaveis do Nginx
-local ip = ngx.var.remote_addr
-local uri = ngx.var.uri
-local method = ngx.var.request_method
-\`\`\`
-
-### API do Core (core)
-
-\`\`\`lua
-local core = require("apisix.core")
-
--- Logging estruturado
-core.log.info("Requisicao processada: ", ngx.var.uri)
-core.log.warn("Latencia alta: ", latency, "ms")
-core.log.error("Falha na validacao: ", err)
-
--- Manipulacao de JSON
-local data = core.json.decode(body)
-local json_str = core.json.encode({ key = "value" })
-
--- Gerar IDs unicos
-local id = core.id.get()
-\`\`\`
-
-### HTTP Client (resty.http)
-
-\`\`\`lua
-local http = require("resty.http")
-local httpc = http.new()
-httpc:set_timeout(1000) -- 1 segundo
-
-local res, err = httpc:request_uri("http://servico:8080/api", {
-  method = "GET",
-  headers = { ["Content-Type"] = "application/json" }
-})
-
-if res and res.status == 200 then
-  local data = core.json.decode(res.body)
-end
-\`\`\`
-
-> **Dica:** Sempre trate erros (\`if not res then\`) ao usar a API HTTP. Falhas de rede são comuns e devem ser tratadas graciosamente.`,
+No console, o campo **Source (JavaScript)** recebe o código diretamente, sem escapar aspas ou quebras de linha. Os limites ficam no grupo **Limits**.`,
         },
       ],
     },
-    // ── 2. Biblioteca de Scripts ────────────────────────────────
+
+    // ── 2. API r e exemplos ─────────────────────────────────────
     {
-      slug: "biblioteca-scripts",
-      title: "Biblioteca de Scripts",
+      slug: "api-e-exemplos",
+      title: "A API r e Exemplos",
       description:
-        "Scripts pré-construídos disponíveis no FuseOne para injeção de headers, transformação de body, roteamento e mais.",
+        "Referência dos métodos do objeto r e exemplos prontos: headers, bloqueio, reescrita de body e variáveis do http-callout.",
       icon: "Library",
-      tags: ["scripts", "biblioteca", "templates"],
+      tags: ["javascript", "script", "api", "exemplos"],
       content: [
         {
-          id: "sobre-biblioteca",
-          title: "Sobre a Biblioteca de Scripts",
-          body: `O FuseOne API Gateway inclui uma **biblioteca de scripts** pré-construídos que cobrem os casos de uso mais comuns. Esses scripts foram testados, otimizados e podem ser aplicados diretamente nas suas rotas sem precisar escrever código do zero.
+          id: "api-r",
+          title: "A API r",
+          body: `Cada função de fase recebe \`r\`, uma visão da requisição. Toda leitura devolve uma **string**, ou \`undefined\` quando o valor não existe. As alterações pedidas são aplicadas quando a função retorna, não no momento da chamada.
 
-A biblioteca está disponível no editor visual de políticas. Ao adicionar um plugin \`serverless-pre-function\` ou \`serverless-post-function\`, você pode escolher um script da biblioteca e customizar os parâmetros.
+### Leitura
 
-**Categorias disponíveis:**
-- Injeção e manipulação de headers
-- Transformação de body (requisição e resposta)
-- Roteamento condicional
-- Logging customizado
-- Validação de tokens e dados
+| Membro | Descrição |
+|--------|-----------|
+| \`r.var(nome)\` | Qualquer variável do gateway, por exemplo \`r.var("remote_addr")\`, \`r.var("request_uri")\`, \`r.var("ctx_tier")\` |
+| \`r.method\` | Método HTTP (\`request_method\`) |
+| \`r.path\` | Path sem a query (\`uri\`) |
+| \`r.query\` | Query string, sem o \`?\` (\`args\`) |
+| \`r.host\` | Host da requisição |
+| \`r.clientIp\` | IP do cliente (\`remote_addr\`) |
+| \`r.routeId\` | ID da rota |
+| \`r.serviceId\` | ID do serviço, quando houver |
+| \`r.consumer\` | Nome do consumer autenticado, quando houver |
+| \`r.status\` | Status da resposta, como número (fases \`response\`, \`body\` e \`log\`) |
+| \`r.body\` | Body da requisição, na fase \`request\`, com \`read_request_body: true\` |
+| \`r.arg(nome)\` | Parâmetro da query (\`arg_<nome>\`) |
+| \`r.cookie(nome)\` | Cookie (\`cookie_<nome>\`) |
+| \`r.header(nome)\` | Header da requisição; o nome não diferencia maiúsculas e minúsculas |
+| \`r.responseHeader(nome)\` | Header da resposta (fases \`response\` e \`body\`) |
+| \`r.phase\` | Nome da fase em execução |
 
-Cada script da biblioteca inclui:
-- Descrição do que faz
-- Parâmetros configuráveis
-- Exemplo de uso
-- Notas sobre performance
+Variáveis \`ctx_<nome>\` são as definidas pelo \`http-callout\` (campo \`variables\`) ou por \`r.setVar\`.
 
-> **Dica:** Use os scripts da biblioteca como ponto de partida. Você pode copiá-los e customizá-los conforme a necessidade do seu cenário.`,
+### Alteração
+
+| Método | Fases | Efeito |
+|--------|-------|--------|
+| \`r.setHeader(nome, valor)\` | \`request\`, \`response\` | Define um header da requisição enviada ao upstream (em \`request\`) ou da resposta (em \`response\`) |
+| \`r.removeHeader(nome)\` | \`request\`, \`response\` | Remove o header |
+| \`r.setVar(nome, valor)\` | \`request\`, \`response\`, \`body\` | Define a variável \`ctx_<nome>\`, lida por outros plugins e pelo próprio script |
+| \`r.setPath(path)\` | \`request\` | Troca o path enviado ao upstream; a query original é mantida, a não ser que o novo path traga a sua |
+| \`r.setStatus(status)\` | \`response\` | Troca o status da resposta |
+
+Chamar \`setPath\` fora de \`request\` ou \`setStatus\` fora de \`response\` não tem efeito e gera um aviso no log. Status fora do intervalo 100 a 599 são ignorados.
+
+### Resposta própria
+
+\`r.respond(status, body, headers)\`:
+
+- **Em \`request\`:** responde no lugar do upstream, que não é chamado.
+- **Em \`response\`:** substitui a resposta do upstream (status, headers e body).
+- Se \`body\` é uma string, é enviado como está. Se é um objeto, é serializado como JSON e o header \`Content-Type: application/json\` é adicionado.
+- \`headers\` é um objeto opcional, por exemplo \`{ "Retry-After": "60" }\`.
+
+### Log
+
+\`r.log(...args)\` junta os argumentos com espaço e escreve uma linha de log no nível info, com o ID da rota.`,
         },
         {
-          id: "scripts-headers",
-          title: "Scripts de Injeção de Headers",
-          body: `Scripts para adicionar, modificar ou remover headers em requisições e respostas.
+          id: "exemplos-headers",
+          title: "Exemplo: Headers, Variáveis e Path",
+          body: `Lê partes da requisição, ajusta headers, define uma variável e versiona o path:
 
-### Injetar Header Baseado em Horário
+\`\`\`javascript
+function request(r) {
+  // header derivado de outras partes da requisição
+  r.setHeader("X-Route", r.routeId);
 
-Adiciona um header indicando o período do dia (útil para roteamento por horário comercial):
+  // header interno que não deve chegar ao upstream
+  r.removeHeader("X-Debug");
 
-\`\`\`lua
-return function(conf, ctx)
-  local hour = tonumber(os.date("%H"))
-  if hour >= 8 and hour < 18 then
-    ngx.req.set_header("X-Business-Hours", "true")
-  else
-    ngx.req.set_header("X-Business-Hours", "false")
-  end
-end
+  // variável lida por outros plugins como ctx_tier
+  r.setVar("tier", r.header("x-tenant") === "acme" ? "gold" : "free");
+
+  // /orders?id=7 vai ao upstream como /v2/orders?id=7
+  r.setPath("/v2" + r.path);
+}
 \`\`\`
 
-### Propagar Headers do Consumer
+Na fase de resposta, os mesmos métodos agem sobre a resposta:
 
-Injeta headers com informações do consumidor autenticado para o upstream:
+\`\`\`javascript
+function response(r) {
+  // não expor um header interno do upstream
+  r.removeHeader("X-Internal-Order");
 
-\`\`\`lua
-return function(conf, ctx)
-  local consumer = ctx.consumer
-  if consumer then
-    ngx.req.set_header("X-Consumer-Name", consumer.username or "unknown")
-    ngx.req.set_header("X-Consumer-Group", consumer.group_id or "default")
-  end
-end
-\`\`\`
-
-### Sanitizar Headers de Resposta
-
-Remove headers internos que não devem ser expostos ao cliente:
-
-\`\`\`lua
-return function(conf, ctx)
-  local headers_to_remove = {
-    "X-Internal-Id",
-    "X-Debug-Info",
-    "X-Backend-Server",
-    "Server",
-    "X-Powered-By"
-  }
-  for _, header in ipairs(headers_to_remove) do
-    ngx.header[header] = nil
-  end
-end
-\`\`\`
-
-> **Nota:** O script de sanitização de headers deve ser usado como \`serverless-post-function\` na fase \`header_filter\`.`,
+  if (r.var("ctx_tier") === "gold") r.setHeader("X-Tier", "gold");
+}
+\`\`\``,
         },
         {
-          id: "scripts-transformacao",
-          title: "Scripts de Transformação de Body",
-          body: `Scripts para modificar o corpo da requisição ou resposta em trânsito.
+          id: "exemplos-bloqueio",
+          title: "Exemplo: Bloquear ou Responder Antes do Upstream",
+          body: `\`r.respond\` encerra a requisição com a resposta do script. Use \`return\` para deixar claro que nada mais roda depois:
 
-### Adicionar Envelope na Resposta
-
-Encapsula a resposta do upstream em um envelope padrão com metadados:
-
-\`\`\`lua
-return function(conf, ctx)
-  local core = require("apisix.core")
-  ngx.req.read_body()
-  -- Nota: este script deve ser adaptado para body_filter
-  -- para transformar a resposta do upstream
-  local original = ngx.arg[1]
-  if original and #original > 0 then
-    local data = core.json.decode(original)
-    local envelope = {
-      success = true,
-      timestamp = ngx.now(),
-      request_id = ngx.var.request_id,
-      data = data
-    }
-    ngx.arg[1] = core.json.encode(envelope)
-  end
-end
-\`\`\`
-
-### Remover Campos Sensíveis da Resposta
-
-Filtra campos que não devem ser retornados ao cliente (ex: dados internos, IDs de banco):
-
-\`\`\`lua
-return function(conf, ctx)
-  local core = require("apisix.core")
-  local original = ngx.arg[1]
-  if original and #original > 0 then
-    local data = core.json.decode(original)
-    if type(data) == "table" then
-      data["internal_id"] = nil
-      data["database_ref"] = nil
-      data["_metadata"] = nil
-      ngx.arg[1] = core.json.encode(data)
-    end
-  end
-end
-\`\`\`
-
-> **Atenção:** Scripts de transformação de body na fase \`body_filter\` podem receber o corpo em chunks. Certifique-se de tratar o caso onde \`ngx.arg[1]\` contém apenas um fragmento do JSON completo.`,
-        },
-        {
-          id: "scripts-roteamento",
-          title: "Scripts de Roteamento Condicional",
-          body: `Scripts que modificam o destino da requisição com base em condições dinâmicas.
-
-### Roteamento por Tenant (Multi-tenancy)
-
-Direciona a requisição para o upstream correto com base no tenant identificado no header ou subdomínio:
-
-\`\`\`lua
-return function(conf, ctx)
-  local core = require("apisix.core")
-  local tenant = ngx.req.get_headers()["X-Tenant-Id"]
-
-  if not tenant then
-    -- Tenta extrair do subdominio
-    local host = ngx.var.host
-    tenant = host:match("^(%w+)%.")
-  end
-
-  if not tenant then
-    ngx.status = 400
-    ngx.say(core.json.encode({
-      error = "Tenant nao identificado. Envie o header X-Tenant-Id."
-    }))
-    return ngx.exit(400)
-  end
-
-  -- Define o upstream baseado no tenant
-  local upstreams = {
-    ["acme"] = "http://acme-backend:8080",
-    ["globex"] = "http://globex-backend:8080"
+\`\`\`javascript
+function request(r) {
+  // sem tenant: 400 com body JSON
+  if (!r.header("x-tenant")) {
+    return r.respond(400, { message: "tenant required" });
   }
 
-  local upstream_url = upstreams[tenant]
-  if upstream_url then
-    ctx.var.upstream_uri = upstream_url .. ngx.var.uri
-  end
-
-  ngx.req.set_header("X-Resolved-Tenant", tenant)
-end
+  // tenant desativado: 410 com texto e header
+  if (r.header("x-tenant") === "old") {
+    return r.respond(410, "gone", { "Retry-After": "60" });
+  }
+  // os demais seguem para o upstream
+}
 \`\`\`
 
-### Roteamento por Feature Flag
+O primeiro caso responde \`{"message":"tenant required"}\` com \`Content-Type: application/json\`. O segundo responde o texto \`gone\` com o header \`Retry-After\`.
 
-Consulta um serviço de feature flags para decidir o roteamento:
+### Validar o body da requisição
 
-\`\`\`lua
-return function(conf, ctx)
-  local http = require("resty.http")
-  local core = require("apisix.core")
-  local httpc = http.new()
-  httpc:set_timeout(500)
+Com \`read_request_body: true\`, o body da requisição fica em \`r.body\`:
 
-  local res, err = httpc:request_uri(
-    "http://feature-flags:8080/api/flags/new-checkout",
-    { method = "GET" }
-  )
-
-  if res and res.status == 200 then
-    local flag = core.json.decode(res.body)
-    if flag.enabled then
-      ngx.req.set_header("X-Route-Version", "v2")
-    else
-      ngx.req.set_header("X-Route-Version", "v1")
-    end
-  else
-    -- Fallback: versao estavel
-    ngx.req.set_header("X-Route-Version", "v1")
-    core.log.warn("Feature flag service unavailable, using fallback")
-  end
-end
+\`\`\`javascript
+// configuração: { "read_request_body": true }
+function request(r) {
+  const doc = JSON.parse(r.body ?? "{}");
+  if (!(doc.amount > 0)) {
+    return r.respond(422, { message: "amount must be positive" });
+  }
+  r.setHeader("X-Amount", String(doc.amount));
+}
 \`\`\`
 
-> **Dica:** Sempre implemente um fallback quando o roteamento depende de serviços externos. Se o serviço de feature flags estiver fora do ar, a rota deve continuar funcionando com o comportamento padrão.`,
+### Substituir a resposta do upstream
+
+\`\`\`javascript
+function response(r) {
+  if (r.responseHeader("x-order") === "o-7") {
+    r.respond(451, { message: "blocked" });
+  }
+}
+\`\`\``,
         },
         {
-          id: "scripts-logging-validacao",
-          title: "Scripts de Logging e Validação",
-          body: `Scripts para registro customizado e validação de dados.
+          id: "exemplos-body",
+          title: "Exemplo: Reescrever o Body da Resposta",
+          body: `A fase \`body\` recebe o body como texto (já decodificado se vier comprimido) e devolve o novo body. Este exemplo remove um campo interno e acrescenta o status:
 
-### Logging Customizado com Contexto de Negócio
+\`\`\`javascript
+function body(r, text) {
+  const doc = JSON.parse(text);
+  delete doc.secret;
+  doc.status = r.status;
+  return JSON.stringify(doc);
+}
+\`\`\`
 
-Registra informações de negócio nos logs do gateway para facilitar o debugging:
+Para \`{"id": 1, "secret": "s3"}\` com status 200, o cliente recebe \`{"id":1,"status":200}\`.
 
-\`\`\`lua
-return function(conf, ctx)
-  local core = require("apisix.core")
+Se a função não devolver nada (\`undefined\` ou \`null\`), o body original é mantido. Isso permite reescrever só algumas respostas:
 
-  local log_data = {
-    timestamp = ngx.now(),
-    method = ngx.var.request_method,
-    uri = ngx.var.uri,
-    status = ngx.status,
-    latency = ngx.var.request_time,
-    consumer = ctx.consumer and ctx.consumer.username or "anonymous",
-    ip = ngx.var.remote_addr,
-    request_id = ngx.var.request_id,
-    upstream_status = ngx.var.upstream_status
+\`\`\`javascript
+function body(r, text) {
+  if (r.status !== 200) return; // erros passam como estão
+  if (!(r.responseHeader("content-type") ?? "").includes("json")) return;
+  const doc = JSON.parse(text);
+  delete doc.internal;
+  return JSON.stringify(doc);
+}
+\`\`\`
+
+> **Atenção:** \`JSON.parse\` lança erro se o texto não for JSON. Com \`on_error: "fail"\`, isso troca o body por \`script failed\`. Verifique o tipo do conteúdo antes, ou use \`try/catch\`.`,
+        },
+        {
+          id: "exemplos-http-callout",
+          title: "Exemplo: Usar Variáveis do http-callout",
+          body: `O \`http-callout\` consulta um serviço externo e copia campos da resposta JSON para variáveis \`ctx_<nome>\`. Como o \`script\` roda depois dele, o script pode decidir com base nessas variáveis, sem fazer chamadas de rede.
+
+Configuração do \`http-callout\` na rota:
+
+\`\`\`json
+{
+  "http-callout": {
+    "uri": "https://risk.internal.example.com/decision",
+    "variables": [
+      { "name": "risk_score", "source": "$.score" },
+      { "name": "risk_code", "source": "$.code" }
+    ]
   }
-
-  core.log.info("api-access: ", core.json.encode(log_data))
-end
+}
 \`\`\`
 
-### Validação de Payload JSON
+Script na mesma rota:
 
-Valida campos obrigatórios no corpo da requisição antes de enviar ao upstream:
-
-\`\`\`lua
-return function(conf, ctx)
-  local core = require("apisix.core")
-
-  if ngx.var.request_method == "POST" or ngx.var.request_method == "PUT" then
-    ngx.req.read_body()
-    local body = ngx.req.get_body_data()
-
-    if not body then
-      ngx.status = 400
-      ngx.say(core.json.encode({
-        error = "Corpo da requisicao e obrigatorio."
-      }))
-      return ngx.exit(400)
-    end
-
-    local data, err = core.json.decode(body)
-    if not data then
-      ngx.status = 400
-      ngx.say(core.json.encode({
-        error = "JSON invalido no corpo da requisicao.",
-        details = err
-      }))
-      return ngx.exit(400)
-    end
-
-    -- Validar campos obrigatorios
-    local required = { "name", "email" }
-    for _, field in ipairs(required) do
-      if not data[field] or data[field] == "" then
-        ngx.status = 422
-        ngx.say(core.json.encode({
-          error = "Campo obrigatorio ausente: " .. field
-        }))
-        return ngx.exit(422)
-      end
-    end
-  end
-end
+\`\`\`javascript
+function request(r) {
+  const score = Number(r.var("ctx_risk_score") ?? "0");
+  if (score > 0.9) {
+    return r.respond(403, { message: "blocked", code: r.var("ctx_risk_code") });
+  }
+  r.setHeader("X-Risk-Score", String(score));
+}
 \`\`\`
 
-### Validação de Token Customizado
+As variáveis chegam como strings: converta com \`Number()\` antes de comparar valores numéricos. Uma variável cujo campo não veio na resposta do serviço é \`undefined\`.
 
-Valida um token proprietário consultando um serviço de autenticação:
+### Log seletivo
 
-\`\`\`lua
-return function(conf, ctx)
-  local http = require("resty.http")
-  local core = require("apisix.core")
-  local token = ngx.req.get_headers()["X-Custom-Token"]
-
-  if not token then
-    ngx.status = 401
-    ngx.say(core.json.encode({ error = "Token ausente." }))
-    return ngx.exit(401)
-  end
-
-  local httpc = http.new()
-  httpc:set_timeout(1000)
-  local res, err = httpc:request_uri(
-    "http://auth-service:8080/api/validate",
-    {
-      method = "POST",
-      body = core.json.encode({ token = token }),
-      headers = { ["Content-Type"] = "application/json" }
-    }
-  )
-
-  if not res or res.status ~= 200 then
-    ngx.status = 401
-    ngx.say(core.json.encode({ error = "Token invalido ou expirado." }))
-    return ngx.exit(401)
-  end
-
-  local user = core.json.decode(res.body)
-  ngx.req.set_header("X-User-Id", user.id)
-  ngx.req.set_header("X-User-Role", user.role)
-end
-\`\`\`
-
-> **Nota:** O script de logging deve ser usado na fase \`log\` (\`serverless-post-function\` com \`phase: "log"\`). Os scripts de validação devem usar a fase \`rewrite\` ou \`access\`.`,
+\`\`\`javascript
+function log(r) {
+  if (r.status >= 500) r.log("upstream error", r.status, r.path);
+}
+\`\`\``,
         },
       ],
     },
-    // ── 3. Boas Práticas e Limitações ───────────────────────────
+
+    // ── 3. Boas práticas e limitações ───────────────────────────
     {
-      slug: "boas-praticas-lua",
+      slug: "boas-praticas-scripting",
       title: "Boas Práticas e Limitações",
       description:
-        "Performance, segurança, debugging e limitações do scripting Lua no API Gateway.",
-      icon: "AlertTriangle",
-      tags: ["boas-práticas", "performance", "segurança"],
+        "Limites do ambiente de execução, tempo e memória, estado entre requisições, depuração e segurança dos scripts.",
+      icon: "Shield",
+      tags: ["javascript", "script", "limites", "debugging"],
       content: [
         {
-          id: "performance",
-          title: "Performance e Otimização",
-          body: `Scripts Lua no API Gateway são executados pelo LuaJIT, que compila o código para instruções nativas. Ainda assim, scripts mal escritos podem degradar significativamente a performance do gateway.
+          id: "ambiente-isolado",
+          title: "Ambiente Isolado",
+          body: `O script não tem acesso a nada fora da requisição. Não existem:
 
-### Regras de Ouro
+- **Rede:** sem \`fetch\` nem \`XMLHttpRequest\`
+- **Arquivos e processo:** sem \`process\`, \`std\` ou \`os\`
+- **Timers:** sem \`setTimeout\`
+- **Módulos:** sem \`import\` nem \`require\`
 
-- **Evite alocações desnecessárias**: Reutilize tabelas e strings sempre que possível
-- **Minimize chamadas externas**: Cada chamada HTTP adiciona latência
-- **Use cache em memória**: O módulo \`lua-resty-lrucache\` permite cache local no worker
-- **Prefira operações não-bloqueantes**: Use \`ngx.timer.at\` para tarefas em background
+O código roda em modo estrito (\`"use strict"\`). A linguagem padrão (objetos, \`JSON\`, \`Math\`, \`Date\`, expressões regulares, \`Array\`, \`Map\` etc.) está disponível.
 
-### O que FAZER
-
-\`\`\`lua
--- BOM: usar variaveis locais (mais rapido que globais)
-local core = require("apisix.core")
-local ngx = ngx
-
--- BOM: cache de resultados frequentes
-local lrucache = require("resty.lrucache")
-local cache = lrucache.new(1000)
-
--- BOM: reutilizar tabelas
-local reusable_table = {}
-\`\`\`
-
-### O que NÃO FAZER
-
-\`\`\`lua
--- RUIM: operacao bloqueante
-os.execute("sleep 1")
-
--- RUIM: leitura de arquivo sincrona em cada requisicao
-local f = io.open("/path/to/file")
-
--- RUIM: loop infinito ou muito longo
-while true do ... end
-
--- RUIM: criar tabelas grandes em cada requisicao
-local big_table = {}
-for i = 1, 100000 do big_table[i] = i end
-\`\`\`
-
-> **Atenção:** Um script que bloqueia um worker do Nginx afeta **todas** as requisições processadas por aquele worker, não apenas a requisição atual.
-
-### Métricas de Performance
-- Scripts simples (header injection): < 0.1ms de latência adicional
-- Scripts com chamada HTTP externa: 1-50ms dependendo do serviço
-- Scripts com transformação de body: 0.5-5ms dependendo do tamanho`,
+Para buscar dados de um serviço externo, use o \`http-callout\` antes do script e leia as variáveis que ele define (veja o exemplo na seção anterior).`,
         },
         {
-          id: "limites-memoria",
-          title: "Limites de Memória e Recursos",
-          body: `O API Gateway impõe limites para evitar que scripts consumam recursos excessivos e afetem a estabilidade do sistema.
+          id: "limites-tempo-memoria",
+          title: "Limites de Tempo e Memória",
+          body: `Cada chamada de fase tem um limite de tempo (\`timeout_ms\`, padrão 10 ms, máximo 1000 ms). O motor do script tem um limite de memória (\`memory_limit_mb\`, padrão 16 MiB, máximo 256 MiB) e de pilha. O código de nível superior, que roda quando o motor é carregado, tem 1 segundo.
 
-### Limites Padrão
+Quando um limite é ultrapassado:
 
-- **Tamanho máximo do script**: 64KB de código Lua por plugin
-- **Memória por requisição**: O Nginx limita a memória alocada por requisição
-- **Tempo de execução**: Scripts não devem exceder 60 segundos (timeout do worker)
-- **Conexões HTTP externas**: Limitadas pelo pool de conexões do worker
+1. A chamada é interrompida.
+2. Com \`on_error: "fail"\`, a requisição responde 500; com \`"continue"\`, segue sem o script.
+3. O motor que estourou tempo ou memória é descartado, e a próxima requisição recebe um motor novo, com o código carregado de novo.
 
-### Gerenciamento de Memória
+Um erro comum (uma exceção lançada pelo script) não descarta o motor.
 
-\`\`\`lua
--- Use o pool de conexoes para reutilizar conexoes HTTP
-local httpc = http.new()
-httpc:set_timeout(1000)
-httpc:set_keepalive(60000, 100) -- 60s keepalive, pool de 100
+### Recomendações
 
--- Evite acumular dados em variaveis do modulo
--- Variaveis de modulo persistem entre requisicoes no mesmo worker
--- Isso pode causar memory leaks
-\`\`\`
-
-### Sinais de Problemas
-- Aumento gradual no consumo de memória dos workers
-- Latência crescente sem aumento de tráfego
-- Erros "lua_alloc" ou "out of memory" nos logs
-
-> **Dica:** Monitore o consumo de memória dos workers do Nginx após habilitar scripts customizados. Use \`ngx.worker.pid()\` para identificar o worker nos logs e correlacionar com métricas do sistema.
-
-**Boas práticas:**
-- Teste scripts com carga realista antes de aplicar em produção
-- Monitore métricas de memória após deployar novos scripts
-- Use \`collectgarbage("count")\` durante o desenvolvimento para medir o consumo
-- Prefira scripts curtos e focados em uma única responsabilidade`,
+- Mantenha o padrão de 10 ms sempre que possível. Scripts rodam no caminho de toda requisição da rota.
+- Evite laços sobre dados de tamanho desconhecido. Um laço infinito é interrompido pelo timeout, mas custa o tempo inteiro e uma resposta 500.
+- Aumente \`max_body_size\` só nas rotas cujas respostas precisam da fase \`body\`. O body inteiro fica em memória.
+- Aumente \`memory_limit_mb\` só se o script trabalha com bodies grandes; cada motor pode crescer até esse limite.`,
         },
         {
-          id: "operacoes-evitar",
-          title: "Operações Bloqueantes a Evitar",
-          body: `O modelo de concorrência do OpenResty é baseado em **coroutines cooperativas**. Isso significa que um script que bloqueia impede que o worker processe outras requisições. Conhecer as operações proibidas é essencial.
+          id: "estado-entre-requisicoes",
+          title: "Estado entre Requisições",
+          body: `Um motor é criado por thread de trabalho do gateway e por script configurado, na primeira requisição que o usa, e mantido para as seguintes. Por isso, variáveis de nível superior sobrevivem entre requisições **daquela thread**:
 
-### Operações PROIBIDAS
+\`\`\`javascript
+let n = 0; // vive no motor desta thread
 
-- **\`os.execute()\`**: Executa comandos do sistema de forma bloqueante
-- **\`io.open()\` / \`io.read()\`**: I/O de arquivo síncrono
-- **\`socket\` (LuaSocket padrão)**: Use \`ngx.socket.tcp\` ou \`resty.http\` em vez disso
-- **\`os.clock()\` em loops**: Pode causar busy-wait
-- **\`require\` condicional em cada requisição**: Carregue módulos no escopo do módulo, não dentro da função
-
-### Alternativas Não-Bloqueantes
-
-\`\`\`lua
--- Em vez de io.open, use ngx.shared.DICT para dados compartilhados
-local shared = ngx.shared.my_cache
-shared:set("key", "value", 3600) -- TTL de 1 hora
-local value = shared:get("key")
-
--- Em vez de socket bloqueante, use cosocket
-local sock = ngx.socket.tcp()
-sock:settimeout(1000)
-sock:connect("host", 6379)
-
--- Em vez de sleep bloqueante, use ngx.sleep (cooperativo)
-ngx.sleep(0.1) -- cede controle para o event loop
-
--- Para tarefas em background, use timer
-ngx.timer.at(0, function(premature)
-  if premature then return end
-  -- codigo assincrono aqui
-end)
+function request(r) {
+  n++;
+  r.setHeader("X-N", String(n));
+}
 \`\`\`
 
-> **Nota:** \`ngx.sleep()\` é cooperativo e não bloqueia o worker, diferente de \`os.execute("sleep")\`. Ainda assim, use com moderação pois a requisição ficará pendente durante o sleep.
+Esse estado:
 
-### Checklist Pré-Deploy
-- O script usa apenas APIs não-bloqueantes (ngx.*, resty.*)?
-- Todos os timeouts estão configurados em chamadas externas?
-- O script trata erros de rede e timeouts graciosamente?
-- Não há loops infinitos ou condicionais que possam nunca terminar?`,
+- **Não é compartilhado** entre threads: cada uma tem seu próprio contador.
+- **Não sobrevive a mudanças de configuração** nem a reinícios: um script alterado ganha motores novos.
+- **É perdido** quando o motor é descartado por tempo ou memória.
+
+Use estado de nível superior apenas para cache de valores calculados a partir do próprio código (por exemplo, uma expressão regular compilada ou uma tabela fixa). Para contadores e limites, use os plugins de rate limiting.
+
+\`\`\`javascript
+// bom: constantes compiladas uma vez por motor
+const TENANT = /^[a-z0-9-]{3,32}$/;
+const BLOCKED = new Set(["old", "test"]);
+
+function request(r) {
+  const t = r.header("x-tenant") ?? "";
+  if (!TENANT.test(t) || BLOCKED.has(t)) {
+    return r.respond(400, { message: "invalid tenant" });
+  }
+}
+\`\`\``,
         },
         {
           id: "debugging",
           title: "Debugging e Troubleshooting",
-          body: `Depurar scripts Lua no gateway requer técnicas específicas, já que não é possível usar debuggers tradicionais em ambiente de produção.
+          body: `### Erros de carga
 
-### Logging como Principal Ferramenta
+Erros de sintaxe, exceções no código de nível superior e scripts sem função de fase fazem a configuração do plugin ser recusada, com a mensagem do motor. Corrija o código e aplique de novo.
 
-\`\`\`lua
-local core = require("apisix.core")
+### Erros em tempo de execução
 
--- Niveis de log disponiveis
-core.log.debug("Detalhe fino: ", variable)  -- Desabilitado por padrao em prod
-core.log.info("Informacao: ", "requisicao processada")
-core.log.warn("Aviso: ", "fallback ativado para ", service)
-core.log.error("Erro: ", err)
+Quando uma fase falha, o cliente recebe só \`script failed\` (com \`on_error: "fail"\`): a mensagem do erro **não** é enviada. Ela vai para o log do gateway, no nível warn, com o alvo \`fuseone_gw::script\`, o ID da rota, a fase, a mensagem e a pilha (quando houver), e o tipo de falha: \`error\`, \`timeout\` ou \`memory\`.
 
--- Dica: serialize tabelas para visualizar no log
-core.log.info("dados: ", core.json.encode(data))
+O código roda com as linhas do seu \`source\`, então os números de linha da pilha correspondem ao que você escreveu.
+
+### Logs do próprio script
+
+\`r.log\` escreve no nível info, com o mesmo alvo \`fuseone_gw::script\` e o ID da rota:
+
+\`\`\`javascript
+function request(r) {
+  r.log("tenant", r.header("x-tenant"), "path", r.path);
+}
 \`\`\`
 
-### Onde Ver os Logs
+Remova esses logs depois de depurar; eles rodam em toda requisição.
 
-Os logs de script aparecem no log de erro do API Gateway. No FuseOne, você pode visualizá-los na aba de **Logs de Debug** do painel de monitoramento.
+### Métricas
 
-### Estratégias de Debugging
+O gateway expõe duas métricas Prometheus por script:
 
-**1. Desenvolvimento local:**
-- Use o ambiente de desenvolvimento com \`make infra\` e \`make backend\`
-- Habilite o nível de log \`debug\` na configuração do gateway
-- Teste o script com \`curl\` e verifique os logs
+| Métrica | Labels | Descrição |
+|---------|--------|-----------|
+| \`fuseone_gw_script_total\` | \`route\`, \`phase\`, \`outcome\` | Chamadas por resultado: \`ok\`, \`responded\`, \`error\`, \`timeout\` ou \`memory\` |
+| \`fuseone_gw_script_duration_seconds\` | \`route\`, \`phase\` | Duração das chamadas |
 
-**2. Tratamento de erros explícito:**
+Um aumento de \`timeout\` indica que \`timeout_ms\` está curto ou que o script tem um laço caro. \`memory\` indica bodies grandes ou estruturas que crescem sem limite.
 
-\`\`\`lua
-local ok, err = pcall(function()
-  -- codigo que pode falhar
-  local data = core.json.decode(body)
-end)
+### Problemas comuns
 
-if not ok then
-  core.log.error("Erro no script: ", err)
-  ngx.status = 500
-  ngx.say(core.json.encode({ error = "Erro interno no processamento." }))
-  return ngx.exit(500)
-end
-\`\`\`
-
-**3. Headers de debug (apenas em development):**
-
-\`\`\`lua
-if ngx.req.get_headers()["X-Debug"] == "true" then
-  ngx.header["X-Script-Duration"] = tostring(ngx.now() - start_time)
-  ngx.header["X-Script-Result"] = result
-end
-\`\`\`
-
-> **Dica:** Use o header \`X-Debug\` durante o desenvolvimento para expor informações de debugging sem afetar requisições normais. Remova ou desabilite antes de ir para produção.
-
-**Erros comuns e soluções:**
-- \`attempt to index a nil value\`: Variável não inicializada — verifique se o dado existe
-- \`bad argument to decode\`: JSON inválido — valide o input antes de decodificar
-- \`no resolver defined\`: DNS não configurado — use IPs ou configure o resolver no Nginx`,
+| Sintoma | Causa provável |
+|---------|----------------|
+| Header definido em \`body\` não aparece | Headers já foram enviados; use \`response(r)\` |
+| \`r.body\` é \`undefined\` | Falta \`read_request_body: true\` |
+| \`r.var("ctx_x")\` é \`undefined\` | O \`http-callout\` não recebeu o campo, ou a variável foi definida em fase posterior |
+| Comparação numérica falha | Variáveis são strings; converta com \`Number()\` |
+| Contador volta a 1 | Motor diferente (outra thread, configuração nova ou motor descartado) |
+| Body não foi reescrito | Codificação de conteúdo que não pôde ser decodificada (veja o aviso no log) |`,
         },
         {
           id: "seguranca-scripts",
           title: "Segurança dos Scripts",
-          body: `Scripts Lua executam com os mesmos privilégios do processo do API Gateway. Isso significa que scripts mal-intencionados ou mal escritos podem comprometer a segurança de todo o sistema.
+          body: `Mesmo isolado, um script decide o que passa e o que o cliente vê.
 
-### Riscos de Segurança
+**1. Falhe fechado em verificações.** Mantenha \`on_error: "fail"\` em scripts que bloqueiam acesso: um script quebrado recusa a requisição em vez de deixá-la passar. Use \`"continue"\` só em scripts opcionais, como enriquecimento de headers ou logs.
 
-- **Vazamento de dados**: Scripts podem acessar headers e bodies de todas as requisições
-- **Acesso ao filesystem**: Funções como \`io.open\` podem ler arquivos do servidor
-- **Exfiltração de dados**: Scripts podem enviar dados para endpoints externos
-- **Denial of Service**: Scripts mal escritos podem consumir todos os recursos
+**2. Não logue dados sensíveis.**
 
-### Controles Recomendados
+\`\`\`javascript
+function request(r) {
+  // NÃO FAÇA ISSO
+  // r.log("token", r.header("authorization"));
 
-**1. Controle de acesso:**
-- Restrinja quem pode criar e editar scripts (permissão \`plugins:write\` no FuseOne)
-- Implemente um processo de revisão (code review) para novos scripts
-- Mantenha um registro de auditoria de alterações em scripts
-
-**2. Validação de scripts:**
-
-\`\`\`lua
--- NUNCA confie em dados de entrada sem validacao
-local input = ngx.req.get_headers()["X-Data"]
-if not input or #input > 1000 then
-  -- rejeitar inputs muito grandes
-  return ngx.exit(400)
-end
-
--- NUNCA use funcoes de execucao de sistema
--- os.execute("rm -rf /")  -- EXTREMAMENTE PERIGOSO
-
--- NUNCA logue dados sensiveis
--- core.log.info("Token: ", auth_token)  -- NAO FACA ISSO
+  r.log("consumer", r.consumer ?? "anonymous");
+}
 \`\`\`
 
-**3. Princípio do menor privilégio:**
-- Scripts devem acessar apenas os dados necessários para sua função
-- Não propague credenciais internas para respostas ao cliente
-- Limite os endpoints que scripts podem chamar (use service mesh/iptables)
+**3. Não repasse dados internos ao cliente.** Mensagens de \`r.respond\` devem ser genéricas. Use a fase \`body\` para remover campos internos de respostas JSON.
 
-**4. Proteção contra injection:**
-- Valide e sanitize todos os inputs usados em chamadas externas
-- Nunca concatene inputs do usuário em URLs ou queries sem validação
-- Use parâmetros tipados em vez de concatenação de strings
+**4. Valide entradas.** Headers, query e body vêm do cliente. Valide formato e tamanho antes de usá-los em headers, paths ou decisões de acesso.
 
-> **Atenção:** Trate todo script Lua como código de produção. Aplique as mesmas práticas de segurança que você usaria em qualquer outro componente do sistema: validação de entrada, tratamento de erros, princípio do menor privilégio e auditoria.
+> **Atenção:** Trate todo script como código de produção: revisão por outra pessoa, testes em um ambiente de desenvolvimento antes da produção e permissão de edição restrita.
 
-### Checklist de Segurança
-- O script valida todos os inputs do usuário?
-- O script evita logar dados sensíveis (tokens, senhas, PII)?
-- O script limita o acesso a apenas os recursos necessários?
-- O script foi revisado por outro desenvolvedor?
-- As permissões de quem pode editar scripts estão restritas?`,
+### Checklist
+
+- O script poderia ser substituído por um plugin declarativo?
+- Declara só as fases que usa (em especial \`body\`)?
+- Valida as entradas do cliente?
+- Evita logar tokens, senhas e dados pessoais?
+- Usa \`on_error: "fail"\` se for uma verificação de acesso?
+- Roda bem abaixo de \`timeout_ms\` nas métricas de duração?`,
         },
       ],
     },

@@ -34,10 +34,6 @@ O API Gateway oferece diversas estratégias de autenticação que podem ser comb
 - **forward-auth**: Delegação da autenticação para um serviço externo
 - **authz-keycloak**: Autorização baseada em recursos UMA do Keycloak
 - **ldap-auth**: Autenticação contra diretórios LDAP/Active Directory
-- **authz-casbin**: Controle de acesso baseado em políticas via Casbin
-- **authz-casdoor**: Single sign-on via plataforma Casdoor
-- **cas-auth**: Autenticação via Central Authentication Service (CAS)
-- **wolf-rbac**: Controle de acesso baseado em roles via Wolf
 - **opa**: Autorização via Open Policy Agent com políticas Rego
 - **oidc-jwt**: Tokens de acesso do Keycloak, Okta, Auth0 ou Entra ID como credencial da aplicação (somente FuseOne Gateway)
 
@@ -280,141 +276,6 @@ O campo \`uid\` define o atributo LDAP usado para identificar o usuário (ex: \`
 - Configure \`tls_verify: true\` para validar o certificado do servidor LDAP
 - Use um \`base_dn\` restrito para limitar a busca a uma OU específica
 - Monitore falhas de autenticação para detectar tentativas de brute force`,
-            },
-            {
-              id: "authz-casbin",
-              title: "authz-casbin",
-              body: `O plugin **authz-casbin** implementa controle de acesso baseado em políticas usando o modelo Casbin. Suporta RBAC, ABAC, ACL e modelos customizados definidos via configuração.
-
-**Quando usar:**
-- Políticas de autorização complexas que vão além de roles simples
-- Modelos de controle de acesso customizados (ex: RBAC hierárquico, ABAC)
-- Cenários onde as regras de acesso mudam frequentemente
-
-**Configuração:**
-
-\`\`\`json
-{
-  "model_path": "/path/to/model.conf",
-  "policy_path": "/path/to/policy.csv",
-  "username": "consumer_name"
-}
-\`\`\`
-
-**Exemplo de modelo (RBAC):**
-
-\`\`\`
-[request_definition]
-r = sub, obj, act
-
-[policy_definition]
-p = sub, obj, act
-
-[role_definition]
-g = _, _
-
-[matchers]
-m = g(r.sub, p.sub) && r.obj == p.obj && r.act == p.act
-\`\`\`
-
-**Exemplo de política:**
-
-\`\`\`
-p, admin, /api/*, GET
-p, admin, /api/*, POST
-p, viewer, /api/*, GET
-g, alice, admin
-g, bob, viewer
-\`\`\`
-
-> **Dica:** O Casbin suporta modelos avançados como RBAC com domínios (multitenante), ABAC com condições e herança de roles hierárquica.
-
-**Boas práticas:**
-- Comece com um modelo RBAC simples e evolua conforme a necessidade
-- Teste as políticas em ambiente de desenvolvimento antes de produção
-- Use o editor visual do Casbin (casbin.org/editor) para validar modelos`,
-            },
-            {
-              id: "authz-casdoor",
-              title: "authz-casdoor",
-              body: `O plugin **authz-casdoor** integra o API Gateway com a plataforma de identidade Casdoor para Single Sign-On (SSO). O Casdoor é uma solução open-source de gerenciamento de identidade que suporta OAuth 2.0, OIDC e SAML.
-
-**Quando usar:**
-- Quando você utiliza o Casdoor como Identity Provider
-- SSO corporativo com múltiplas aplicações
-- Cenários onde você precisa de uma tela de login customizável
-
-**Configuração:**
-
-\`\`\`json
-{
-  "endpoint": "https://casdoor.exemplo.com",
-  "client_id": "meu-client-id",
-  "client_secret": "$secret://casdoor-client-secret",
-  "callback_url": "https://api.exemplo.com/callback"
-}
-\`\`\`
-
-O plugin redireciona usuários não autenticados para a tela de login do Casdoor. Após o login, o Casdoor redireciona de volta com um código de autorização que é trocado por um token.
-
-**Boas práticas:**
-- Configure o \`callback_url\` como uma rota no gateway que o plugin intercepta
-- Use HTTPS tanto no gateway quanto no Casdoor
-- Armazene o \`client_secret\` no gerenciador de segredos`,
-            },
-            {
-              id: "cas-auth",
-              title: "cas-auth",
-              body: `O plugin **cas-auth** implementa autenticação via CAS (Central Authentication Service), um protocolo de SSO amplamente utilizado em universidades e organizações governamentais.
-
-**Quando usar:**
-- Ambientes acadêmicos ou governamentais que já usam CAS
-- SSO com servidores CAS existentes (Apereo CAS, etc.)
-- Integração com sistemas legados que dependem do protocolo CAS
-
-**Configuração:**
-
-\`\`\`json
-{
-  "idp_uri": "https://cas.exemplo.com/cas",
-  "cas_callback_uri": "/cas/callback",
-  "logout_uri": "/cas/logout"
-}
-\`\`\`
-
-O fluxo segue o protocolo CAS padrão: (1) Usuário acessa a API, (2) Gateway redireciona para o servidor CAS, (3) Usuário faz login, (4) CAS redireciona de volta com um ticket, (5) Gateway valida o ticket no CAS.
-
-**Boas práticas:**
-- Configure \`logout_uri\` para permitir logout centralizado
-- Valide sempre o ticket no backend (nunca confie apenas no redirect)
-- Considere migrar para OIDC se estiver iniciando um novo projeto`,
-            },
-            {
-              id: "wolf-rbac",
-              title: "wolf-rbac",
-              body: `O plugin **wolf-rbac** implementa controle de acesso baseado em roles (RBAC) através do servidor Wolf. O Wolf é um sistema leve de gerenciamento de permissões que combina autenticação e autorização.
-
-**Quando usar:**
-- Quando você utiliza o Wolf como sistema de gerenciamento de permissões
-- Cenários que precisam de RBAC com interface de administração
-- Aplicações que requerem controle de acesso por URL e método HTTP
-
-**Configuração:**
-
-\`\`\`json
-{
-  "server": "http://wolf-server:12180",
-  "appid": "minha-aplicacao",
-  "header_prefix": "X-"
-}
-\`\`\`
-
-O plugin consulta o servidor Wolf para verificar se o usuário autenticado tem permissão para acessar o recurso (URL + método HTTP). Os dados do usuário são propagados ao upstream via headers.
-
-**Boas práticas:**
-- Mantenha o servidor Wolf próximo ao gateway para minimizar latência
-- Configure permissões no Wolf com granularidade de URL + método
-- Use o painel administrativo do Wolf para gerenciar roles e permissões visualmente`,
             },
             {
               id: "opa",
@@ -849,7 +710,7 @@ O campo \`bypass_missing\` define se requisições sem o header Referer são per
             {
               id: "threat-protection",
               title: "threat-protection",
-              body: `O plugin **threat-protection** (também disponível como parte do \`body-transformer\` ou via \`serverless-pre-function\`) protege contra ataques comuns como JSON attacks (profundidade excessiva, arrays gigantes), SQL injection e XSS.
+              body: `O plugin **threat-protection** protege contra ataques comuns como JSON attacks (profundidade excessiva, arrays gigantes), SQL injection e XSS.
 
 **Quando usar:**
 - APIs expostas à internet que recebem input de usuários
@@ -954,7 +815,6 @@ Eles atuam em diferentes dimensões do tráfego:
 - **proxy-mirror**: Espelha tráfego para um upstream secundário
 - **client-control**: Controla limites da requisição do cliente (body size)
 - **real-ip**: Detecta o IP real do cliente a partir de headers de proxy
-- **workflow**: Executa ações condicionais baseadas em regras de matching
 
 > **Dica:** Combine \`limit-count\` (cota por hora/dia) com \`limit-req\` (taxa por segundo) para proteção em múltiplas camadas. A cota previne abuso geral e o rate limit previne rajadas.`,
           subsections: [
@@ -1295,7 +1155,7 @@ O campo \`host\` define o upstream espelho. O \`path\` (opcional) reescreve o pa
 
 O campo \`max_body_size\` define o tamanho máximo do corpo em bytes (10MB no exemplo). Requisições maiores recebem status 413 (Payload Too Large).
 
-> **Dica:** Use este plugin em rotas de upload para limitar o tamanho de arquivos, enquanto mantém um limite global menor no Nginx para requisições normais.
+> **Dica:** Use este plugin em rotas de upload para limitar o tamanho de arquivos, enquanto mantém um limite menor nas demais rotas.
 
 **Boas práticas:**
 - Configure limites adequados para cada tipo de endpoint (upload vs API normal)
@@ -1335,51 +1195,6 @@ O campo \`source\` define de qual header extrair o IP real. O \`trusted_addresse
 - Habilite \`recursive: true\` quando há múltiplos proxies na cadeia
 - Teste com \`ip-restriction\` para confirmar que o IP real está sendo detectado`,
             },
-            {
-              id: "workflow",
-              title: "workflow",
-              body: `O plugin **workflow** permite definir regras condicionais que executam ações específicas quando as condições são atendidas. É como um "if/then" configurável no pipeline de requisições.
-
-**Quando usar:**
-- Aplicar rate limiting diferente por consumer ou rota
-- Bloquear requisições condicionalmente baseado em headers, método ou path
-- Criar lógica condicional sem código customizado
-- Rotear ou transformar requisições baseado em condições
-
-**Configuração:**
-
-\`\`\`json
-{
-  "rules": [
-    {
-      "case": [
-        ["http_x_api_version", "==", "v2"]
-      ],
-      "actions": [
-        ["limit-count", { "count": 5000, "time_window": 3600, "key": "consumer_name" }]
-      ]
-    },
-    {
-      "case": [
-        ["http_x_api_version", "==", "v1"]
-      ],
-      "actions": [
-        ["limit-count", { "count": 1000, "time_window": 3600, "key": "consumer_name" }]
-      ]
-    }
-  ]
-}
-\`\`\`
-
-Cada regra tem um \`case\` (condições a avaliar) e \`actions\` (plugins a aplicar). As condições usam variáveis Nginx. A primeira regra que combinar é executada (short-circuit).
-
-> **Dica:** O workflow é ideal para aplicar políticas diferentes para diferentes versões de API, planos de consumidores ou regiões geográficas sem duplicar rotas.
-
-**Boas práticas:**
-- Ordene as regras da mais específica para a mais genérica
-- Teste cada regra individualmente antes de combinar
-- Use para diferenciar políticas sem criar rotas separadas`,
-            },
           ],
         },
       ],
@@ -1406,10 +1221,7 @@ Eles são essenciais para:
 - **grpc-web**: Habilitar protocolo gRPC-Web para clientes browser
 - **fault-injection**: Simular falhas e atrasos para testes de resiliência
 - **redirect**: Redirecionamento HTTP (301/302)
-- **body-transformer**: Transformar corpo da requisição/resposta com templates Lua
 - **mocking**: Retornar respostas simuladas sem atingir o upstream
-- **serverless-pre-function / serverless-post-function**: Código Lua customizado no pipeline
-- **aws-lambda / azure-functions / openwhisk**: Proxy para funções serverless
 - **gzip**: Compressão gzip das respostas
 - **api-composition**: Orquestrar múltiplas chamadas backend em uma única resposta
 
@@ -1441,7 +1253,7 @@ Eles são essenciais para:
 }
 \`\`\`
 
-O campo \`uri\` suporta variáveis do Nginx como \`$uri\`, \`$host\` e \`$remote_addr\`. O campo \`regex_uri\` permite reescritas baseadas em regex:
+O campo \`uri\` suporta variáveis da requisição como \`$uri\`, \`$host\` e \`$remote_addr\`. O campo \`regex_uri\` permite reescritas baseadas em regex:
 
 \`\`\`json
 {
@@ -1622,39 +1434,6 @@ O campo \`ret_code\` define o código HTTP (301=permanente, 302=temporário). Us
 - Documente redirecionamentos para que a equipe saiba quais paths estão mapeados`,
             },
             {
-              id: "body-transformer",
-              title: "body-transformer",
-              body: `O plugin **body-transformer** transforma o corpo da requisição e/ou resposta usando templates Lua. Permite reestruturar JSONs, converter formatos e adaptar dados em trânsito.
-
-**Quando usar:**
-- Adaptar o formato do corpo entre diferentes versões de API
-- Converter formatos (ex: camelCase para snake_case)
-- Adicionar ou remover campos no corpo da requisição/resposta
-- Envelopar respostas em um formato padrão
-
-**Configuração:**
-
-\`\`\`json
-{
-  "request": {
-    "template": "{ \\"user\\": \\"{{name}}\\", \\"email_address\\": \\"{{email}}\\" }"
-  },
-  "response": {
-    "template": "{ \\"data\\": {{_body}}, \\"status\\": \\"ok\\" }"
-  }
-}
-\`\`\`
-
-O campo \`template\` usa a sintaxe de templates com \`{{}}\` para variáveis. A variável \`{{_body}}\` refere-se ao corpo original. Campos individuais do JSON podem ser acessados pelo nome.
-
-> **Dica:** Use o \`body-transformer\` para criar uma camada de compatibilidade entre versões de API sem modificar o backend.
-
-**Boas práticas:**
-- Teste templates com payloads reais antes de aplicar em produção
-- Use para padronizar respostas de erro entre diferentes upstreams
-- Mantenha os templates simples — para lógica complexa, prefira \`serverless-pre-function\``,
-            },
-            {
               id: "mocking",
               title: "mocking",
               body: `O plugin **mocking** retorna respostas simuladas diretamente do gateway, sem encaminhar a requisição ao upstream. Ideal para desenvolvimento e testes.
@@ -1684,177 +1463,6 @@ O campo \`response_example\` define o corpo da resposta. O \`delay\` (em ms) sim
 - Use respostas realistas que reflitam o contrato real da API
 - Configure \`delay\` para simular latência real e testar comportamentos assíncronos
 - Combine com \`response_schema\` quando disponível para validar o formato`,
-            },
-            {
-              id: "serverless-pre-function",
-              title: "serverless-pre-function",
-              body: `O plugin **serverless-pre-function** executa código Lua customizado **antes** de enviar a requisição ao upstream. Permite lógica arbitrária no pipeline de processamento.
-
-**Quando usar:**
-- Lógica de negócio customizada que não é coberta por plugins existentes
-- Enriquecer a requisição com dados de fontes externas
-- Validações complexas que vão além do JSON Schema
-- Manipulação dinâmica de headers, URI ou corpo
-
-**Configuração:**
-
-\`\`\`json
-{
-  "phase": "rewrite",
-  "functions": [
-    "return function(conf, ctx) local ngx = ngx; local headers = ngx.req.get_headers(); if not headers['X-Tenant-Id'] then ngx.exit(400) end end"
-  ]
-}
-\`\`\`
-
-**Exemplo mais complexo (via variáveis):**
-
-\`\`\`lua
-return function(conf, ctx)
-  local core = require("apisix.core")
-  local headers = core.request.headers(ctx)
-
-  -- Adicionar timestamp
-  core.request.set_header(ctx, "X-Gateway-Timestamp", ngx.now())
-
-  -- Log customizado
-  core.log.info("Request from: ", ctx.var.remote_addr)
-end
-\`\`\`
-
-O campo \`phase\` define em qual momento do pipeline o código executa: \`rewrite\` (antes do proxy) ou \`access\` (durante controle de acesso).
-
-> **Atenção:** Código Lua é executado em cada requisição. Evite operações bloqueantes (I/O síncrono) que podem impactar a performance do gateway.
-
-**Boas práticas:**
-- Mantenha as funções curtas e eficientes
-- Use a API do \`apisix.core\` em vez de chamar \`ngx\` diretamente quando possível
-- Teste extensivamente em staging — erros Lua podem derrubar o worker do Nginx
-- Para lógica complexa, prefira um serviço externo com \`forward-auth\``,
-            },
-            {
-              id: "serverless-post-function",
-              title: "serverless-post-function",
-              body: `O plugin **serverless-post-function** executa código Lua customizado **depois** que a resposta é recebida do upstream, permitindo manipulá-la antes de enviar ao cliente.
-
-**Quando usar:**
-- Transformar a resposta com lógica que o \`response-rewrite\` não suporta
-- Logging customizado com dados da resposta
-- Cálculos baseados no corpo da resposta (agregações, redações)
-- Injetar headers dinâmicos baseados no conteúdo da resposta
-
-**Configuração:**
-
-\`\`\`json
-{
-  "phase": "header_filter",
-  "functions": [
-    "return function(conf, ctx) ngx.header['X-Processed-By'] = 'fuseone-gateway' end"
-  ]
-}
-\`\`\`
-
-O campo \`phase\` pode ser \`header_filter\` (manipula headers da resposta), \`body_filter\` (manipula corpo) ou \`log\` (após enviar resposta ao cliente).
-
-> **Nota:** Na fase \`body_filter\`, o corpo pode chegar em chunks. Use \`ngx.arg[2]\` para verificar se é o último chunk.
-
-**Boas práticas:**
-- Use \`header_filter\` para manipulações simples de headers
-- Use \`log\` para side-effects que não afetam a resposta (analytics, métricas)
-- Evite \`body_filter\` quando possível — é mais complexo e pode impactar performance`,
-            },
-            {
-              id: "aws-lambda",
-              title: "aws-lambda",
-              body: `O plugin **aws-lambda** redireciona a requisição para uma função AWS Lambda, permitindo usar funções serverless como upstream.
-
-**Quando usar:**
-- Endpoints que executam lógica serverless sem servidor dedicado
-- Processamento de eventos ou transformações pontuais
-- Integração com ecossistema AWS (S3, DynamoDB, SQS) via Lambda
-
-**Configuração:**
-
-\`\`\`json
-{
-  "function_uri": "arn:aws:lambda:us-east-1:123456789:function:minha-funcao",
-  "authorization": {
-    "iam": {
-      "accesskey": "$secret://aws-access-key",
-      "secretkey": "$secret://aws-secret-key",
-      "aws_region": "us-east-1"
-    }
-  },
-  "timeout": 30000,
-  "keepalive": true,
-  "keepalive_timeout": 60000
-}
-\`\`\`
-
-> **Dica:** Use o gerenciador de segredos do API Gateway para armazenar as credenciais AWS em vez de incluí-las na configuração.
-
-**Boas práticas:**
-- Configure timeouts adequados para o tempo de execução da função Lambda
-- Habilite \`keepalive\` para reutilizar conexões e reduzir cold starts
-- Use IAM roles quando possível em vez de access keys estáticas`,
-            },
-            {
-              id: "azure-functions",
-              title: "azure-functions",
-              body: `O plugin **azure-functions** redireciona a requisição para uma Azure Function, integrando funções serverless da Microsoft Azure como upstream.
-
-**Quando usar:**
-- Endpoints serverless no ecossistema Azure
-- Integração com serviços Azure (Cosmos DB, Storage, Service Bus)
-- Processamento de eventos ou transformações via Azure Functions
-
-**Configuração:**
-
-\`\`\`json
-{
-  "function_uri": "https://minha-app.azurewebsites.net/api/minha-funcao",
-  "authorization": {
-    "apikey": "$secret://azure-function-key"
-  },
-  "timeout": 30000,
-  "keepalive": true
-}
-\`\`\`
-
-**Boas práticas:**
-- Use function keys ou sistema de autenticação Azure AD para proteger as funções
-- Configure timeouts compatíveis com o plano de consumo da Azure Function
-- Monitore cold starts e considere o plano Premium para funções críticas`,
-            },
-            {
-              id: "openwhisk",
-              title: "openwhisk",
-              body: `O plugin **openwhisk** redireciona a requisição para uma action do Apache OpenWhisk, permitindo usar a plataforma serverless open-source como upstream.
-
-**Quando usar:**
-- Ambientes com Apache OpenWhisk ou IBM Cloud Functions
-- Cenários onde você precisa de uma plataforma serverless open-source
-- Integração com ações OpenWhisk existentes
-
-**Configuração:**
-
-\`\`\`json
-{
-  "api_host": "https://openwhisk.exemplo.com",
-  "service_token": "$secret://openwhisk-token",
-  "namespace": "meu-namespace",
-  "action": "minha-action",
-  "result": true,
-  "timeout": 30000
-}
-\`\`\`
-
-O campo \`result\` define se o gateway aguarda o resultado da execução (\`true\`) ou dispara e esquece (\`false\`).
-
-**Boas práticas:**
-- Use \`result: true\` quando o cliente precisa da resposta da função
-- Configure timeouts adequados para ações de longa duração
-- Monitore o tempo de execução das ações para otimizar performance`,
             },
             {
               id: "gzip",
@@ -2004,8 +1612,6 @@ O API Gateway oferece plugins em três categorias:
 - **prometheus**: Exporta métricas para Prometheus
 - **opentelemetry**: Exporta traces e métricas via OTLP
 - **zipkin**: Distributed tracing com Zipkin
-- **skywalking**: Distributed tracing com Apache SkyWalking
-- **datadog**: Exporta métricas para Datadog
 
 **Logging (HTTP e Mensageria):**
 - **http-logger**: Envia logs via HTTP/HTTPS para qualquer endpoint
@@ -2017,12 +1623,8 @@ O API Gateway oferece plugins em três categorias:
 **Logging (Cloud e SaaS):**
 - **elasticsearch-logger**: Envia logs para Elasticsearch
 - **clickhouse-logger**: Envia logs para ClickHouse
-- **google-cloud-logging**: Envia logs para Google Cloud
-- **splunk-hec-logging**: Envia logs para Splunk via HEC
 - **skywalking-logger**: Envia logs para SkyWalking OAP
-- **loggly**: Envia logs para Loggly
 - **sls-logger**: Envia logs para Alibaba Cloud SLS
-- **tencent-cloud-cls**: Envia logs para Tencent Cloud CLS
 - **file-logger**: Grava logs em arquivo local
 
 > **Dica:** Habilite o logging como plugin global para capturar todas as requisições. Use filtros para excluir endpoints de health check e métricas que geram volume desnecessário.`,
@@ -2106,41 +1708,57 @@ O campo \`producer_type\` pode ser \`sync\` (garante entrega, maior latência) o
             {
               id: "http-callout",
               title: "http-callout",
-              body: `O plugin **http-callout** (também conhecido como \`ext-plugin-pre-req\` ou via serverless functions) permite fazer chamadas HTTP customizadas durante o processamento da requisição, possibilitando integrações complexas.
+              body: `O plugin **http-callout** chama um serviço HTTP durante o processamento da requisição e usa a resposta para enriquecer, liberar ou recusar a chamada.
 
 **Quando usar:**
 - Enriquecer a requisição com dados de um serviço externo antes de enviar ao upstream
-- Notificar um webhook em tempo real sobre eventos específicos
-- Buscar configurações dinâmicas ou feature flags
-- Validar dados em um serviço de compliance antes de processar
+- Consultar um serviço de risco, antifraude ou compliance e recusar a requisição conforme a resposta
+- Notificar um webhook sem atrasar a resposta (\`fire_and_forget\` ou \`phase: "log"\`)
 
-**Exemplo via serverless-pre-function:**
+**Configuração:**
 
-\`\`\`lua
-local http = require("resty.http")
-local httpc = http.new()
-
-local res, err = httpc:request_uri("http://enrichment:8080/context", {
-  method = "GET",
-  headers = {
-    ["X-Request-Id"] = ngx.var.request_id
-  }
-})
-
-if res and res.status == 200 then
-  ngx.req.set_header("X-Enriched-Data", res.body)
-end
+\`\`\`json
+{
+  "uri": "https://risk.internal/check?client=$consumer_name",
+  "method": "GET",
+  "timeout": 500,
+  "extract": [{ "source": "$.tier", "target_header": "X-Client-Tier" }],
+  "variables": [{ "name": "risk_code", "source": "$.code" }],
+  "exit_on_error": true,
+  "ignore_timeouts": true,
+  "error_status": 403,
+  "error_message": "denied",
+  "error_condition": ["OR", ["$.decision", "==", "deny"], ["callout_status", ">=", 500]]
+}
 \`\`\`
 
-Este padrão permite integrações flexíveis que não são possíveis com plugins declarativos. O serviço externo é chamado durante o processamento e o resultado pode ser usado para modificar a requisição.
+**Campos principais:**
 
-> **Atenção:** Chamadas HTTP externas adicionam latência à requisição. Use timeouts curtos e implemente fallbacks para o caso de o serviço externo estar indisponível.
+| Campo | Descrição |
+|---|---|
+| \`uri\`, \`method\`, \`headers\`, \`body\` | A chamada. Aceitam variáveis da requisição (\`$consumer_name\`, \`$request_body\`) |
+| \`connect_timeout\`, \`send_timeout\`, \`read_timeout\` | Em ms, padrão 3000. \`timeout\` define os três de uma vez |
+| \`extract\` | Copia campos JSON da resposta (JSONPath) para headers da requisição |
+| \`variables\` | Guarda campos JSON da resposta como \`$ctx_<nome>\` para os plugins seguintes (como \`response-rewrite\` e \`script\`) |
+| \`exit_on_error\` | Recusa a requisição quando a chamada falha ou responde com status ≥ 400 |
+| \`error_condition\` | Com \`exit_on_error\`: uma expressão sobre \`callout_status\`, \`callout_body\`, \`callout_http_<header>\` ou um JSONPath da resposta; verdadeira recusa a requisição |
+| \`ignore_timeouts\` | Com \`exit_on_error\`: um timeout deixa a requisição passar |
+| \`exit_on_status\` | Lista de status da resposta que recusam a requisição |
+| \`error_status\`, \`error_message\` | O status (padrão 503) e o corpo da recusa |
+| \`fire_and_forget\` | Envia a chamada em segundo plano, sem esperar a resposta |
+| \`cache_ttl\` | Segundos de cache das respostas, por processo do gateway |
+| \`phase\` | \`request\` (padrão, antes do upstream), \`response\` (após a resposta do upstream, antes de enviá-la) ou \`log\` (após enviar a resposta, em segundo plano) |
+| \`max_body_size\` | Bytes dos corpos lidos pelos templates, padrão 65536 |
+
+Cada chamada gera um evento (\`ok\`, \`rejected\`, \`failed\`, \`failed_ignored\` ou \`dispatched\`) registrado nos logs da requisição e nas métricas \`fuseone_gw_callout_total\` e \`fuseone_gw_callout_duration_seconds\`.
+
+> **Atenção:** Chamadas HTTP externas adicionam latência à requisição. Use timeouts curtos e decida, com \`exit_on_error\` e \`ignore_timeouts\`, o que acontece quando o serviço externo está indisponível.
 
 **Boas práticas:**
-- Defina timeouts agressivos (100-500ms) para chamadas externas
-- Implemente circuit breaker no serviço chamado
-- Use cache (proxy-cache ou em memória) para reduzir chamadas repetidas
-- Monitore a latência adicional introduzida pelas chamadas externas`,
+- Defina timeouts curtos (100-500ms) para chamadas na fase \`request\`
+- Use \`cache_ttl\` para respostas que mudam pouco
+- Use \`phase: "log"\` para notificações que não precisam afetar a resposta
+- Monitore \`fuseone_gw_callout_duration_seconds\` para acompanhar a latência adicional`,
             },
             {
               id: "prometheus",
@@ -2191,7 +1809,7 @@ O label \`route\` contém o ID da rota. Use \`service\` e \`consumer\` para segm
 
 O campo \`trace_id_source\` define de onde extrair o trace ID (header existente ou gerar novo). O \`collector.address\` aponta para o coletor OTLP (HTTP na porta 4318 ou gRPC na 4317).
 
-> **Nota:** O OpenTelemetry é o padrão recomendado para novos projetos. Se você está começando, prefira este plugin ao Zipkin ou SkyWalking.
+> **Nota:** O OpenTelemetry é o padrão recomendado para novos projetos. Se você está começando, prefira este plugin ao Zipkin.
 
 **Boas práticas:**
 - Use um coletor OTLP entre o gateway e o backend de tracing para bufferizar e processar
@@ -2228,68 +1846,6 @@ O campo \`sample_ratio\` (0.0 a 1.0) define a taxa de amostragem — 0.1 signifi
 - Defina \`sample_ratio\` baseado no volume de requisições e capacidade do Zipkin
 - Use o header \`X-B3-Sampled\` para forçar amostragem em requisições específicas
 - Combine com \`request-id\` para correlação entre traces e logs`,
-            },
-            {
-              id: "skywalking",
-              title: "skywalking",
-              body: `O plugin **skywalking** integra o gateway com o Apache SkyWalking para distributed tracing e monitoramento de performance de aplicações (APM).
-
-**Quando usar:**
-- Ambientes que utilizam Apache SkyWalking como plataforma de APM
-- Monitoramento de topologia de serviços e análise de performance
-- Detecção automática de anomalias de latência
-
-**Configuração:**
-
-\`\`\`json
-{
-  "service_name": "fuseone-gateway",
-  "service_instance_name": "gateway-node-1",
-  "endpoint_addr": "http://skywalking-oap:12800",
-  "sample_ratio": 1
-}
-\`\`\`
-
-O \`endpoint_addr\` aponta para o SkyWalking OAP (Observability Analysis Platform). O \`service_instance_name\` identifica a instância do gateway.
-
-**Boas práticas:**
-- Configure \`service_instance_name\` diferente para cada nó do gateway
-- Ajuste \`sample_ratio\` conforme o volume de tráfego
-- Use o dashboard do SkyWalking para análise de topologia e latência`,
-            },
-            {
-              id: "datadog",
-              title: "datadog",
-              body: `O plugin **datadog** exporta métricas do gateway para o Datadog via DogStatsD (UDP), integrando o monitoramento do API Gateway ao ecossistema Datadog.
-
-**Quando usar:**
-- Organizações que utilizam Datadog como plataforma de monitoramento
-- Dashboards unificados com métricas de gateway + aplicação + infraestrutura
-- Alertas e anomaly detection via Datadog
-
-**Configuração:**
-
-\`\`\`json
-{
-  "host": "datadog-agent",
-  "port": 8125,
-  "prefix": "apisix",
-  "constant_tags": ["env:production", "service:api-gateway"]
-}
-\`\`\`
-
-O \`host\` e \`port\` apontam para o Datadog Agent (DogStatsD). O \`prefix\` é adicionado a todas as métricas. Os \`constant_tags\` são tags fixas adicionadas a cada métrica.
-
-**Métricas exportadas:**
-- \`apisix.request.counter\`: Total de requisições
-- \`apisix.request.latency\`: Latência da requisição
-- \`apisix.upstream.latency\`: Latência do upstream
-- \`apisix.bandwidth\`: Bytes transferidos
-
-**Boas práticas:**
-- Instale o Datadog Agent no mesmo host ou pod do gateway
-- Use \`constant_tags\` para segmentar por ambiente e serviço
-- Crie dashboards com métricas de latência, throughput e erros`,
             },
             {
               id: "syslog",
@@ -2471,70 +2027,6 @@ A tabela no ClickHouse deve ser criada previamente com as colunas correspondente
 - Crie materialized views para métricas agregadas pré-computadas`,
             },
             {
-              id: "google-cloud-logging",
-              title: "google-cloud-logging",
-              body: `O plugin **google-cloud-logging** envia logs de acesso para o Google Cloud Logging (antigo Stackdriver), integrando com o ecossistema Google Cloud.
-
-**Quando usar:**
-- Gateways executando no Google Cloud (GKE, Compute Engine)
-- Centralização de logs no Cloud Logging com integração nativa ao GCP
-- Auditoria e compliance com logs gerenciados pelo Google
-
-**Configuração:**
-
-\`\`\`json
-{
-  "auth_config": {
-    "project_id": "meu-projeto-gcp",
-    "private_key": "$secret://gcp-private-key",
-    "client_email": "gateway@meu-projeto.iam.gserviceaccount.com",
-    "token_uri": "https://oauth2.googleapis.com/token"
-  },
-  "resource": {
-    "type": "global"
-  },
-  "log_id": "api-gateway-logs",
-  "batch_max_size": 100
-}
-\`\`\`
-
-**Boas práticas:**
-- Use service accounts com permissão mínima (roles/logging.logWriter)
-- Configure \`resource.type\` adequadamente (ex: \`k8s_container\` para GKE)
-- Aproveite log-based metrics para criar alertas no Cloud Monitoring`,
-            },
-            {
-              id: "splunk-hec-logging",
-              title: "splunk-hec-logging",
-              body: `O plugin **splunk-hec-logging** envia logs de acesso para o Splunk via HTTP Event Collector (HEC), integrando com a plataforma Splunk para análise e SIEM.
-
-**Quando usar:**
-- Organizações que utilizam Splunk como SIEM ou plataforma de log
-- Análise de segurança e detecção de ameaças baseada em logs de API
-- Compliance e auditoria com Splunk Enterprise Security
-
-**Configuração:**
-
-\`\`\`json
-{
-  "endpoint": {
-    "uri": "https://splunk.exemplo.com:8088/services/collector",
-    "token": "$secret://splunk-hec-token"
-  },
-  "ssl_verify": true,
-  "batch_max_size": 100,
-  "max_retry_count": 3
-}
-\`\`\`
-
-> **Nota:** O token HEC deve ser criado no Splunk com as permissões e index corretos antes de configurar o plugin.
-
-**Boas práticas:**
-- Configure SSL/TLS para criptografar logs em trânsito
-- Defina o index correto no token HEC para organizar os dados no Splunk
-- Use batch para reduzir overhead de conexões HTTP`,
-            },
-            {
               id: "skywalking-logger",
               title: "skywalking-logger",
               body: `O plugin **skywalking-logger** envia logs de acesso para o Apache SkyWalking OAP, complementando o tracing com logs correlacionados.
@@ -2556,36 +2048,9 @@ A tabela no ClickHouse deve ser criada previamente com as colunas correspondente
 \`\`\`
 
 **Boas práticas:**
-- Use o mesmo \`service_name\` que o plugin \`skywalking\` de tracing
-- Habilite ambos (skywalking + skywalking-logger) para traces e logs correlacionados
+- Use o mesmo \`service_name\` dos serviços instrumentados com SkyWalking para correlacionar os logs
+- O gateway propaga o contexto de trace recebido no header \`sw8\`
 - Configure \`service_instance_name\` único por nó do gateway`,
-            },
-            {
-              id: "loggly",
-              title: "loggly",
-              body: `O plugin **loggly** envia logs de acesso para o Loggly (SolarWinds) via protocolo syslog com token de autenticação.
-
-**Quando usar:**
-- Organizações que utilizam Loggly como SaaS de gerenciamento de logs
-- Logging centralizado sem infraestrutura própria
-- Análise e busca de logs com interface web simples
-
-**Configuração:**
-
-\`\`\`json
-{
-  "host": "logs-01.loggly.com",
-  "port": 514,
-  "customer_token": "$secret://loggly-token",
-  "severity": "INFO",
-  "batch_max_size": 100
-}
-\`\`\`
-
-**Boas práticas:**
-- Use tags customizadas para categorizar logs no Loggly
-- Configure \`severity\` apropriada para facilitar a filtragem
-- Monitore o volume de logs para não exceder os limites do plano`,
             },
             {
               id: "sls-logger",
@@ -2616,34 +2081,6 @@ A tabela no ClickHouse deve ser criada previamente com as colunas correspondente
 - Crie dashboards no SLS para monitoramento em tempo real`,
             },
             {
-              id: "tencent-cloud-cls",
-              title: "tencent-cloud-cls",
-              body: `O plugin **tencent-cloud-cls** envia logs de acesso para o Tencent Cloud Log Service (CLS), integrando com o ecossistema Tencent Cloud.
-
-**Quando usar:**
-- Gateways executando na Tencent Cloud
-- Centralização de logs no Tencent CLS
-- Análise e alertas com as ferramentas nativas da Tencent Cloud
-
-**Configuração:**
-
-\`\`\`json
-{
-  "cls_host": "ap-guangzhou.cls.tencentcs.com",
-  "cls_topic": "api-gateway-topic-id",
-  "secret_id": "$secret://tencent-secret-id",
-  "secret_key": "$secret://tencent-secret-key",
-  "batch_max_size": 100,
-  "max_retry_count": 3
-}
-\`\`\`
-
-**Boas práticas:**
-- Use CAM (Cloud Access Management) para permissões mínimas
-- Configure alertas no CLS para detecção de anomalias
-- Use \`batch_max_size\` para otimizar a ingestão`,
-            },
-            {
               id: "file-logger",
               title: "file-logger",
               body: `O plugin **file-logger** grava logs de acesso em um arquivo local no sistema de arquivos do gateway. É o plugin de logging mais simples, ideal para debugging e ambientes de desenvolvimento.
@@ -2658,7 +2095,7 @@ A tabela no ClickHouse deve ser criada previamente com as colunas correspondente
 
 \`\`\`json
 {
-  "path": "/var/log/apisix/access.log"
+  "path": "/var/log/fuseone-gw/access.log"
 }
 \`\`\`
 
@@ -3023,7 +2460,6 @@ O campo \`moderation_categories\` define quais categorias de conteúdo serão mo
 
 O API Gateway oferece os seguintes plugins para proteger APIs GraphQL:
 
-- **degraphql**: Converte endpoints REST em consultas GraphQL pré-definidas
 - **graphql-depth-limit**: Limita a profundidade de aninhamento das consultas
 - **graphql-complexity**: Análise de custo/complexidade com pesos por campo
 - **graphql-allowlist**: Permite apenas consultas pré-registradas (persisted queries)
@@ -3032,35 +2468,6 @@ O API Gateway oferece os seguintes plugins para proteger APIs GraphQL:
 
 > **Dica:** Para APIs GraphQL em produção, habilite pelo menos \`graphql-depth-limit\` e \`graphql-introspection-guard\` como proteção básica. Para máxima segurança, use \`graphql-allowlist\` com persisted queries.`,
           subsections: [
-            {
-              id: "degraphql",
-              title: "degraphql",
-              body: `O plugin **degraphql** permite expor endpoints REST que internamente executam consultas GraphQL pré-definidas. O cliente faz uma chamada REST simples e o gateway traduz para a consulta GraphQL correspondente.
-
-**Quando usar:**
-- Oferecer uma interface REST para clientes que não suportam GraphQL
-- Simplificar o consumo de APIs GraphQL para equipes frontend
-- Criar endpoints específicos com consultas otimizadas
-- Migrar gradualmente de REST para GraphQL sem quebrar clientes existentes
-
-**Configuração:**
-
-\`\`\`json
-{
-  "query": "query GetUser($id: ID!) { user(id: $id) { id name email createdAt } }",
-  "variables": ["id"]
-}
-\`\`\`
-
-Com esta configuração, uma chamada \`GET /api/users/123\` é traduzida automaticamente para a consulta GraphQL com \`$id = "123"\`. A resposta GraphQL é retornada como JSON REST padrão.
-
-> **Dica:** Use o degraphql para criar uma camada REST sobre seu backend GraphQL, oferecendo a simplicidade de REST com o poder de GraphQL internamente.
-
-**Boas práticas:**
-- Defina consultas otimizadas que buscam apenas os campos necessários
-- Documente os endpoints REST gerados para os consumidores
-- Use variáveis para parâmetros dinâmicos (path params, query params)`,
-            },
             {
               id: "graphql-depth-limit",
               title: "graphql-depth-limit",

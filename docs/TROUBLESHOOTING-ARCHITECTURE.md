@@ -1,16 +1,20 @@
 # FuseOne Troubleshooting & Observability -- Technical Architecture
 
-> Last updated: 2026-03-01
+> Last updated: 2026-12-26
 
 ## 1. Why This Matters
 
-Troubleshooting is the **#1 competitive gap** vs Sensedia. Enterprise clients consistently cite the ability to see "what happened to my request" as a deciding factor. Today, debugging an APISIX route requires reading raw logs, using curl with debug headers, and correlating timestamps manually. FuseOne should turn this into a **visual, click-through experience**.
+Troubleshooting is the **#1 competitive gap** vs Sensedia. Enterprise clients consistently cite the ability to see "what happened to my request" as a deciding factor. Without it, debugging a gateway route requires reading raw logs, using curl with debug headers, and correlating timestamps manually. FuseOne should turn this into a **visual, click-through experience**.
 
 ---
 
-## 2. APISIX Capabilities Available
+## 2. Gateway Capabilities Available
+
+The data plane is fuseone-gw (`gateway/`). These are the parts of it the troubleshooting views build on.
 
 ### 2.1 Data Captured Per-Request (Default Log Entry)
+
+The logger plugins (`http-logger` and the others in `gateway/src/plugins/observability/`) share one entry format, built in `logger.rs`. Latencies are top-level, in milliseconds:
 
 ```json
 {
@@ -31,18 +35,20 @@ Troubleshooting is the **#1 competitive gap** vs Sensedia. Enterprise clients co
     "headers": { "content-type": "application/json" },
     "size": 1024
   },
+  "server": { "hostname": "gw-1", "version": "..." },
   "upstream": "10.0.0.5:8080",
-  "latency": {
-    "request": 152,
-    "upstream": 120,
-    "apisix": 32
-  }
+  "consumer": { "username": "acme" },
+  "latency": 152,
+  "upstream_latency": 120,
+  "apisix_latency": 32
 }
 ```
 
+`apisix_latency` is the time spent in the gateway itself. The field keeps the name of the older gateway's log format, so existing log consumers and the backend's parser (`internal/handler/debug_log.go`) read it unchanged.
+
 ### 2.2 Body Capture (Conditional)
 
-All APISIX logger plugins support body capture with conditional expressions:
+The logger plugins support body capture with conditional expressions:
 
 ```json
 {
@@ -55,31 +61,28 @@ All APISIX logger plugins support body capture with conditional expressions:
 
 This means body logging only activates when the `X-FuseOne-Debug: true` header is present. Zero overhead in production.
 
-### 2.3 Debug Headers
+### 2.3 Plugin Timing
 
-| Feature | Config | Effect |
-|---|---|---|
-| `Apisix-Plugins` header | `debug.yaml` basic.enable=true | Response header lists all executed plugins |
-| `X-APISIX-Dynamic-Debug` | `debug.yaml` http_filter.enable=true | Per-request debug activation |
+fuseone-gw has no debug response headers listing the executed plugins. Instead, the `fuseone-timing` plugin times the request's phases and each plugin on a route that carries it, and `opentelemetry` sends those times as `fuseone.*` span attributes to the backend's trace view (`POST /v1/traces`).
 
 ### 2.4 Prometheus Metrics
 
-Already configured at port 9091. Key metrics:
+Each data plane serves `/metrics` on port 9091 (`FUSEONE_GW_METRICS_LISTEN`). The backend's scrapers (`internal/service/metrics_scraper.go`, `ai_metrics_scraper.go`) read these families. Key metrics:
 
 | Metric | Type | Use |
 |---|---|---|
-| `apisix_http_latency{type=request\|upstream\|apisix}` | Histogram | Latency breakdown per route |
-| `apisix_http_status{code=200\|404\|500}` | Counter | Request counts by status |
-| `apisix_bandwidth{type=ingress\|egress}` | Counter | Bytes in/out per route |
-| `apisix_upstream_status` | Gauge | Health check results |
+| `fuseone_gw_http_latency_seconds{type=request\|upstream\|gateway}` | Histogram | Latency breakdown per route, service, consumer and node |
+| `fuseone_gw_http_status_total{code}` | Counter | Request counts by status, per route, service, consumer and node |
+| `fuseone_gw_bandwidth_bytes_total{type=ingress\|egress}` | Counter | Bytes in/out per route, service, consumer and node |
+| `fuseone_gw_llm_prompt_tokens_total`, `fuseone_gw_llm_completion_tokens_total` | Counter | LLM tokens through the AI plugins, per route, node, provider and model |
+| `fuseone_gw_control_plane_revision` | Gauge | Control plane revision the data plane serves |
+| `fuseone_gw_config_reloads_total{result}` | Counter | Configuration reloads, failed ones included |
 
-### 2.5 Control API (port 9090)
+Upstream health is not a metric: see 2.5. `gateway/src/metrics.rs` lists every family.
 
-| Endpoint | Use |
-|---|---|
-| `GET /v1/healthcheck` | Upstream health status per node |
-| `GET /v1/routes` | All active routes with config |
-| `GET /v1/upstreams` | Upstream configuration |
+### 2.5 Upstream Health
+
+Each data plane runs the upstreams' health checks and reports the nodes' health to the control plane when it changes, and every 30 seconds (`ReportHealth`). The backend combines the reports of an environment's data planes, leaving out those older than 90 seconds, and serves them at `GET /api/monitoring/upstream-health` and `GET /api/apis/:id/health` (`internal/service/upstream_health.go`).
 
 ---
 
@@ -104,33 +107,34 @@ Already configured at port 9091. Key metrics:
 │  │  /api/metrics/latency     → parsed Prometheus      │  │
 │  │  /api/metrics/status      → error rate data        │  │
 │  │  /api/metrics/bandwidth   → traffic volume         │  │
-│  │  /api/health/upstreams    → upstream health        │  │
+│  │  /api/monitoring/upstream-health → upstream health │  │
 │  │                                                    │  │
-│  │  /internal/debug-logs     → receive from APISIX    │  │
+│  │  /internal/debug-logs     → receive from gateway   │  │
 │  └──┬──────────────┬──────────────┬───────────────────┘  │
 │     │              │              │                       │
 │  ┌──┴───────┐  ┌───┴──────┐  ┌───┴────────────────────┐  │
-│  │PostgreSQL│  │APISIX    │  │APISIX                  │  │
-│  │debug_logs│  │Control   │  │Prometheus   http-logger │  │
-│  │(TTL 48h) │  │API :9090 │  │:9091        → backend  │  │
+│  │PostgreSQL│  │Control   │  │fuseone-gw              │  │
+│  │debug_logs│  │plane     │  │Prometheus   http-logger │  │
+│  │(TTL 48h) │  │health    │  │:9091        → backend  │  │
 │  └──────────┘  └──────────┘  └─────────────────────────┘  │
 └─────────────────────────────────────────────────────────────┘
 ```
 
 ### Data Flow
 
-1. **APISIX processes a request** → `http-logger` plugin sends log entry to `POST /internal/debug-logs`
+1. **fuseone-gw processes a request** → `http-logger` plugin sends log entry to `POST /internal/debug-logs`
 2. **Go backend receives log** → stores in PostgreSQL `debug_logs` table → pushes to SSE subscribers
 3. **Frontend subscribes to SSE** → `GET /api/debug/logs/stream?route_id=X` → shows in real-time feed
 4. **User clicks a log entry** → `GET /api/debug/logs/{id}` → shows full request/response detail
-5. **Metrics charts** → backend periodically scrapes Prometheus → serves as JSON
+5. **Metrics charts** → backend periodically scrapes each data plane's `/metrics` → serves as JSON
+6. **Upstream health** → data planes report to the control plane → backend serves the combined view
 
 ---
 
 ## 4. Database Schema
 
 ```sql
--- migrations/000008_debug_logs.up.sql
+-- migrations/000009_debug_logs.up.sql
 CREATE TABLE debug_logs (
     id              BIGSERIAL PRIMARY KEY,
     route_id        TEXT NOT NULL,
@@ -159,10 +163,6 @@ CREATE TABLE debug_logs (
     -- Upstream
     upstream_addr   TEXT,
 
-    -- Metadata
-    plugins_executed TEXT[],       -- from Apisix-Plugins header
-    apisix_node     TEXT,
-
     -- Timestamps
     request_time    TIMESTAMPTZ NOT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -179,25 +179,19 @@ CREATE INDEX idx_debug_logs_created ON debug_logs (created_at);
 ```
 
 ```sql
--- migrations/000008_debug_logs.down.sql
+-- migrations/000009_debug_logs.down.sql
 DROP TABLE IF EXISTS debug_logs;
 ```
 
 ---
 
-## 5. APISIX Configuration Changes
+## 5. Gateway Configuration
 
-### 5.1 Enable Debug Headers
+The backend writes these plugin settings to the environment's gateway configuration in PostgreSQL, and the control plane streams them to the data planes. There is no gateway-side file to mount.
 
-```yaml
-# debug.yaml (mount into APISIX container)
-basic:
-  enable: true                    # Adds Apisix-Plugins response header
+### 5.1 Debug Headers
 
-http_filter:
-  enable: true
-  enable_header_name: X-APISIX-Dynamic-Debug  # Per-request debug activation
-```
+fuseone-gw has no `debug.yaml`. Per-plugin timing comes from `fuseone-timing` (see 2.3).
 
 ### 5.2 Global http-logger (Lightweight -- No Bodies)
 
@@ -221,7 +215,7 @@ For the always-on traffic feed (metadata only, no bodies):
 
 ### 5.3 Per-Route Debug Logger (Full Bodies)
 
-When user enables debug on a specific route:
+When user enables debug on a specific route (`POST /api/debug/toggle/:route_id`), the backend sets `http-logger` on it with `batch_max_size: 1` and the chosen `include_req_body` / `include_resp_body`. The `DEBUG_CALLBACK_URL` setting gives the `uri`. Header-triggered capture adds the `*_expr` conditions:
 
 ```json
 {
@@ -254,7 +248,7 @@ When user enables debug on a specific route:
 backend/
   internal/
     handler/
-      debug_log.go        # Receive logs from APISIX, query API for frontend
+      debug_log.go        # Receive logs from the gateway, query API for frontend
     service/
       debug_log.go        # Business logic, SSE broadcast
     repository/
@@ -262,15 +256,15 @@ backend/
     model/
       debug_log.go        # Data structures
   migrations/
-    000008_debug_logs.up.sql
-    000008_debug_logs.down.sql
+    000009_debug_logs.up.sql
+    000009_debug_logs.down.sql
 ```
 
 ### 6.2 API Endpoints
 
 | Method | Path | Description |
 |---|---|---|
-| `POST` | `/internal/debug-logs` | Receive log batches from APISIX (internal only) |
+| `POST` | `/internal/debug-logs` | Receive log batches from the gateway (internal only) |
 | `GET` | `/api/debug/logs` | Query stored logs with filters |
 | `GET` | `/api/debug/logs/:id` | Get single log entry with full detail |
 | `GET` | `/api/debug/logs/stream` | SSE stream for real-time feed |
@@ -280,7 +274,7 @@ backend/
 | `GET` | `/api/metrics/latency` | Latency percentiles per route |
 | `GET` | `/api/metrics/status` | Status code distribution |
 | `GET` | `/api/metrics/bandwidth` | Bandwidth per route |
-| `GET` | `/api/health/upstreams` | Upstream health status |
+| `GET` | `/api/monitoring/upstream-health` | Upstream health status, from the data planes' reports |
 
 ### 6.3 SSE Implementation
 

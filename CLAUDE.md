@@ -30,8 +30,8 @@ Create and review a local `.env` from `.env.example`. Export its settings in eac
 ### Backend (Go)
 - Entry point: `backend/cmd/gateway-api/main.go`
 - Clean architecture: `handler/` → `service/` → `repository/`
-- APISIX communication: `internal/service/apisix_client.go` (generic CRUD)
-- All handlers use `handler.APISIXResourceHandler` for APISIX resources
+- Gateway resources: `internal/service/apisix_client.go` (generic CRUD in the Admin API's shape, served from the gateway config store in Postgres; the type keeps its older name, no request leaves the process)
+- All handlers use `handler.APISIXResourceHandler` for gateway resources
 - JWT auth middleware at `internal/middleware/auth.go`
 - RBAC permissions: `{resource}:read` and `{resource}:write`
 - Audit logging via `middleware.AuditLogger` (async, non-blocking)
@@ -52,7 +52,7 @@ Create and review a local `.env` from `.env.example`. Export its settings in eac
 - **State management**: **Always use Zustand** for any client-side state — never use raw `useState` for shared or persistent data. This includes auth, UI preferences (sidebar, theme), fetched data shared across components, and any state that survives navigation. Store files go in `src/stores/` — one per domain (e.g., `ui-store.ts`, `auth-store.ts`). Existing stores:
   - `src/stores/ui-store.ts` — sidebar open/collapsed (persisted via cookie)
 
-### Adding new APISIX resource
+### Adding a new gateway resource
 1. Backend: Create a `NewAPISIXResourceHandler(apisixClient, auditLogger, "resource_name")` in main.go
 2. Backend: Register with `registerResourceRoutes(api, "apisix/resource-name", handler, "permBase")`
 3. Frontend: Create page at `src/app/(dashboard)/resource-name/page.tsx`
