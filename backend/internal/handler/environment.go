@@ -29,6 +29,14 @@ type EnvironmentHandler struct {
 	// toGateway runs when an environment moves to the FuseOne Gateway
 	// (its global rules become platform flows).
 	toGateway func(ctx context.Context, env uuid.UUID) error
+	// saved runs after an environment is created or changed
+	saved func(ctx context.Context, env model.Environment)
+}
+
+// OnSaved sets what runs after an environment is created or changed, with
+// it as saved (the platform's policies reach it).
+func (h *EnvironmentHandler) OnSaved(f func(ctx context.Context, env model.Environment)) {
+	h.saved = f
 }
 
 // OnMoveToGateway sets what runs when an environment moves to the FuseOne
@@ -157,6 +165,10 @@ func (h *EnvironmentHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if h.saved != nil {
+		h.saved(c.Request.Context(), *env)
+	}
+
 	id := env.ID.String()
 	h.auditor.LogSuccess(c, "create", "environment", &id, "")
 
@@ -249,6 +261,10 @@ func (h *EnvironmentHandler) Update(c *gin.Context) {
 		if err := h.toGateway(c.Request.Context(), id); err != nil {
 			h.logger.Error("converting global rules to platform flows", zap.String("environment", id.String()), zap.Error(err))
 		}
+	}
+
+	if h.saved != nil {
+		h.saved(c.Request.Context(), *existing)
 	}
 
 	idStr := id.String()

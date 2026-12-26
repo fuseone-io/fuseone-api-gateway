@@ -22,6 +22,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/database"
 	"github.com/fuseone/api-gateway/internal/handler"
 	"github.com/fuseone/api-gateway/internal/middleware"
+	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/service"
@@ -290,6 +291,17 @@ func main() {
 			return uuid.Nil, false
 		}
 		return env.ID, true
+	})
+	// every environment gets the platform's policies, through its own client
+	systemPolicies.SetEnvironments(envRepo, registry)
+	envHandler.OnSaved(func(_ context.Context, env model.Environment) {
+		// off the request: an Admin API that does not answer does not hold
+		// the save up
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			_ = systemPolicies.EnsureIn(ctx, env)
+		}()
 	})
 	traceHandler := handler.NewTraceHandler(analyticsProxy, traceCollector, &cfg.Tracing, systemPolicies, settingsRepo, apiDefRepo, logger)
 

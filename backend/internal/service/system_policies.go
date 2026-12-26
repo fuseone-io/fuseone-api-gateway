@@ -6,11 +6,13 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
@@ -27,6 +29,9 @@ type SystemPolicies struct {
 	// environment (gatewayEnv) is served by the FuseOne Gateway.
 	flows      FlowBatcher
 	gatewayEnv func(context.Context) (uuid.UUID, bool)
+	// envs and clients, when set: every environment gets the policies
+	envs    SystemPolicyEnvironments
+	clients SystemPolicyClients
 }
 
 // SetFlowStore makes the platform's policies a platform flow, not a global
@@ -39,10 +44,27 @@ func NewSystemPolicies(apisix *APISIXClient, tracing *config.TracingConfig, logg
 	return &SystemPolicies{apisix: apisix, tracing: tracing, logger: logger}
 }
 
-// EnsureSystemGlobalRules creates or updates the platform global rule.
-// This is best-effort — errors are logged but not propagated to avoid
-// blocking gateway startup.
-func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
+// SystemPolicyEnvironments lists the environments the platform's policies
+// go to.
+type SystemPolicyEnvironments interface {
+	List(ctx context.Context) ([]model.Environment, error)
+}
+
+// SystemPolicyClients gives an environment's Admin API client.
+type SystemPolicyClients interface {
+	GetClient(ctx context.Context, env uuid.UUID) (*APISIXClient, error)
+}
+
+// SetEnvironments makes the platform's policies go to every environment,
+// each through its own client: a system flow on the FuseOne Gateway, a
+// global rule on APISIX.
+func (sp *SystemPolicies) SetEnvironments(envs SystemPolicyEnvironments, clients SystemPolicyClients) {
+	sp.envs, sp.clients = envs, clients
+}
+
+// systemPlugins are the platform's policies: a request id, metrics, and
+// tracing when it is on.
+func (sp *SystemPolicies) systemPlugins() map[string]interface{} {
 	// Note: APISIX global_rules do NOT support labels (unlike routes/services).
 	// We identify system rules by their well-known ID (fuseone_platform) instead.
 	plugins := map[string]interface{}{
@@ -95,10 +117,99 @@ func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
 		// uses to decompose "Gateway Processing" into meaningful waterfall sub-spans.
 		plugins["fuseone-timing"] = map[string]interface{}{}
 	}
+	return plugins
+}
 
+// otelMetadata is the opentelemetry plugin's metadata: where the traces go.
+func (sp *SystemPolicies) otelMetadata() json.RawMessage {
+	addr := sp.tracing.CollectorAddress
+	if addr == "" {
+		addr = "host.docker.internal:8080"
+	}
+	otelMeta := map[string]interface{}{
+		"resource": map[string]interface{}{
+			"service.name": "fuseone-gateway",
+		},
+		"collector": map[string]interface{}{
+			"address":         addr,
+			"request_timeout": 3,
+			"request_headers": map[string]interface{}{
+				"Content-Type": "application/x-protobuf",
+			},
+		},
+		"batch_span_processor": map[string]interface{}{
+			"max_export_batch_size": 64,
+			"inactive_timeout":      2,
+		},
+		"trace_id_source": "x-request-id",
+		"set_ngx_var":     true,
+	}
+	data, _ := json.Marshal(otelMeta)
+	return data
+}
+
+// EnsureSystemGlobalRules writes the platform's policies to every
+// environment (to the default one when no environments are set). This is
+// best-effort: an environment that cannot be written is logged, and the
+// others still get them.
+func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
+	if sp.envs == nil || sp.clients == nil {
+		return sp.ensureDefault(ctx)
+	}
+	envs, err := sp.envs.List(ctx)
+	if err != nil {
+		sp.logger.Warn("failed to list environments for the system policies", zap.Error(err))
+		return nil // best-effort
+	}
+	for _, env := range envs {
+		_ = sp.EnsureIn(ctx, env)
+	}
+	return nil
+}
+
+// EnsureIn writes the platform's policies to env: its system flow on the
+// FuseOne Gateway, its global rule on APISIX, and the tracing metadata.
+// Errors are logged and returned.
+func (sp *SystemPolicies) EnsureIn(ctx context.Context, env model.Environment) error {
+	log := sp.logger.With(zap.String("environment", env.Slug))
+	if sp.clients == nil {
+		return nil
+	}
+	client, err := sp.clients.GetClient(ctx, env.ID)
+	if err == nil && client == nil {
+		err = errors.New("no Admin API client")
+	}
+	if err == nil {
+		err = sp.write(ctx, client, env.ID, env.Engine == EngineFuseoneGW && sp.flows != nil)
+	}
+	if err != nil {
+		log.Warn("failed to ensure the system policies", zap.String("reason", adminBackupError(err)))
+		return err
+	}
+	log.Info("system policies ensured", zap.Bool("tracing", sp.tracing != nil && sp.tracing.Enabled))
+	return nil
+}
+
+// ensureDefault writes them through the default client: the environment
+// gatewayEnv names, if it is on the FuseOne Gateway.
+func (sp *SystemPolicies) ensureDefault(ctx context.Context) error {
+	env, onGateway := sp.onGateway(ctx)
+	if err := sp.write(ctx, sp.apisix, env, onGateway); err != nil {
+		sp.logger.Warn("failed to ensure system global rule",
+			zap.String("id", SystemGlobalRuleID),
+			zap.Error(err),
+		)
+	}
+	return nil // best-effort
+}
+
+// write writes the policies through client: as env's system flow, in the
+// same revision as the removal of the rule it replaces, when flow; as the
+// global rule otherwise. Then the tracing metadata, when tracing is on.
+func (sp *SystemPolicies) write(ctx context.Context, client *APISIXClient, env uuid.UUID, flow bool) error {
+	plugins := sp.systemPlugins()
 	var err error
-	if env, onGateway := sp.onGateway(ctx); onGateway {
-		// the flow and, in the same revision, the rule it replaces
+	if flow {
 		_, err = sp.flows.Batch(ctx, env, func(r repository.BatchReader) ([]repository.Write, error) {
 			if err := checkFlowTarget(r, SystemGlobalRuleID, false); err != nil {
 				return nil, err
@@ -110,57 +221,17 @@ func (sp *SystemPolicies) EnsureSystemGlobalRules(ctx context.Context) error {
 		})
 	} else {
 		data, _ := json.Marshal(map[string]interface{}{"plugins": plugins})
-		_, err = sp.apisix.CreateWithID(ctx, "global_rules", SystemGlobalRuleID, data)
+		_, err = client.CreateWithID(ctx, "global_rules", SystemGlobalRuleID, data)
 	}
 	if err != nil {
-		sp.logger.Warn("failed to ensure system global rule",
-			zap.String("id", SystemGlobalRuleID),
-			zap.Error(err),
-		)
-		return nil // best-effort
+		return err
 	}
-
-	sp.logger.Info("system global rule ensured",
-		zap.String("id", SystemGlobalRuleID),
-		zap.Bool("tracing", sp.tracing != nil && sp.tracing.Enabled),
-	)
-
-	// Set opentelemetry plugin_metadata so APISIX knows where to send traces.
-	// Without this, the opentelemetry plugin warns and does nothing.
+	// Without the opentelemetry metadata the plugin warns and sends nothing.
 	if sp.tracing != nil && sp.tracing.Enabled {
-		addr := sp.tracing.CollectorAddress
-		if addr == "" {
-			addr = "host.docker.internal:8080"
-		}
-		otelMeta := map[string]interface{}{
-			"resource": map[string]interface{}{
-				"service.name": "fuseone-gateway",
-			},
-			"collector": map[string]interface{}{
-				"address":         addr,
-				"request_timeout": 3,
-				"request_headers": map[string]interface{}{
-					"Content-Type": "application/x-protobuf",
-				},
-			},
-			"batch_span_processor": map[string]interface{}{
-				"max_export_batch_size": 64,
-				"inactive_timeout":      2,
-			},
-			"trace_id_source": "x-request-id",
-			"set_ngx_var":     true,
-		}
-		metaData, _ := json.Marshal(otelMeta)
-		_, err := sp.apisix.CreateWithID(ctx, "plugin_metadata", "opentelemetry", metaData)
-		if err != nil {
-			sp.logger.Warn("failed to set opentelemetry plugin_metadata", zap.Error(err))
-		} else {
-			sp.logger.Info("opentelemetry plugin_metadata configured",
-				zap.String("collector", addr),
-			)
+		if _, err := client.CreateWithID(ctx, "plugin_metadata", "opentelemetry", sp.otelMetadata()); err != nil {
+			return err
 		}
 	}
-
 	return nil
 }
 
