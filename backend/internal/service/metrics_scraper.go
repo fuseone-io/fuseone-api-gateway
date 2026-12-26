@@ -28,6 +28,7 @@ import (
 
 // routeAccumulator holds running counters for a single route+consumer within one minute window.
 type routeAccumulator struct {
+	env            uuid.UUID // the environment of the source, or uuid.Nil
 	routeName      string
 	consumerName   string
 	byID           bool            // routeName holds the route ID (fuseone-gw)
@@ -53,8 +54,11 @@ type RouteNameResolver struct {
 	byEnv   map[uuid.UUID]map[string]string
 
 	mu      sync.RWMutex
-	nameMap map[string]string // route name → route ID
+	nameMap map[string]string // route name → route ID (names one environment has)
 	idMap   map[string]string // route ID → route name
+	// names and sources per environment, when set
+	envNames map[uuid.UUID]map[string]string
+	sources  map[string]uuid.UUID // metrics URL → the one environment listing it
 }
 
 // SetEnvironments makes the resolver know the routes of every environment,
@@ -121,7 +125,23 @@ func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
 	previous := r.byEnv
 	r.mu.RUnlock()
 	byEnv := make(map[uuid.UUID]map[string]string, len(envs))
-	all := make(map[string]string)
+	sources := make(map[string]uuid.UUID)
+	listed := make(map[string]int)
+	for _, env := range envs {
+		for _, u := range strings.Split(env.MetricsURL, ",") {
+			if u = strings.TrimSpace(u); u != "" && listed[u] == 0 {
+				sources[u] = env.ID
+			}
+			if u != "" {
+				listed[u]++
+			}
+		}
+	}
+	for u, n := range listed {
+		if n > 1 {
+			delete(sources, u) // two environments list it: it tells neither
+		}
+	}
 	for _, env := range envs {
 		names := previous[env.ID]
 		client, err := r.clients.ClientFor(ctx, env)
@@ -139,15 +159,28 @@ func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
 				zap.String("environment", env.Slug), zap.String("reason", adminBackupError(err)))
 		}
 		byEnv[env.ID] = names
+	}
+	// A name that environments share resolves only within one: the
+	// environment-wide maps leave it out. Every ID keeps its name.
+	all, ids, seen := make(map[string]string), make(map[string]string), make(map[string]int)
+	for _, names := range byEnv {
 		for name, id := range names {
+			seen[name]++
 			all[name] = id
+			ids[id] = name
 		}
 	}
-	r.setRoutes(all)
+	for name, n := range seen {
+		if n > 1 {
+			delete(all, name)
+		}
+	}
 	r.mu.Lock()
+	r.nameMap, r.idMap = all, ids
+	r.envNames, r.sources = byEnv, sources
 	r.byEnv = byEnv
 	r.mu.Unlock()
-	r.logger.Debug("route name map refreshed", zap.Int("routes", len(all)), zap.Int("environments", len(envs)))
+	r.logger.Debug("route name map refreshed", zap.Int("routes", len(ids)), zap.Int("environments", len(envs)))
 }
 
 // routeNames lists client's routes: name → id.
@@ -192,6 +225,32 @@ func (r *RouteNameResolver) Resolve(name string) string {
 		return id
 	}
 	return name
+}
+
+// ResolveIn returns the route ID of name in the environment env, or, for
+// uuid.Nil or a name env does not have, what Resolve returns.
+func (r *RouteNameResolver) ResolveIn(env uuid.UUID, name string) string {
+	if r == nil {
+		return name
+	}
+	r.mu.RLock()
+	id, ok := r.envNames[env][name]
+	r.mu.RUnlock()
+	if ok {
+		return id
+	}
+	return r.Resolve(name)
+}
+
+// SourceEnvironment returns the environment whose metrics URL lists url,
+// or uuid.Nil when none or more than one does.
+func (r *RouteNameResolver) SourceEnvironment(url string) uuid.UUID {
+	if r == nil {
+		return uuid.Nil
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.sources[url]
 }
 
 // ReverseLookup returns the APISIX route name for a given route object ID.
@@ -240,6 +299,7 @@ type MetricsScraper struct {
 	currentMin   time.Time
 	accumulators map[string]*routeAccumulator
 	counters     counters
+	env          uuid.UUID // the environment of the source being read
 }
 
 func NewMetricsScraper(cfg *config.MetricsConfig, repo repository.MetricsQuerier, apisix *APISIXClient, logger *zap.Logger) *MetricsScraper {
@@ -352,8 +412,10 @@ func (s *MetricsScraper) processSources(sources []scraped) {
 			continue
 		}
 		s.counters.source(src.url)
+		s.env = s.routeResolver.SourceEnvironment(src.url)
 		s.processFamilies(src.families)
 	}
+	s.env = uuid.Nil
 	s.counters.end(sources)
 }
 
@@ -582,16 +644,21 @@ func (s *MetricsScraper) getOrCreateGwAccumulator(routeID, consumer string) *rou
 	return acc
 }
 
-// accumulatorKey builds the map key for route+consumer combination.
-func accumulatorKey(route, consumer string) string {
-	return route + "|" + consumer
+// accumulatorKey builds the map key for route+consumer combination, in
+// the environment of the source when it has one.
+func accumulatorKey(env uuid.UUID, route, consumer string) string {
+	if env == uuid.Nil {
+		return route + "|" + consumer
+	}
+	return env.String() + "|" + route + "|" + consumer
 }
 
 func (s *MetricsScraper) getOrCreateAccumulator(route, consumer string) *routeAccumulator {
-	key := accumulatorKey(route, consumer)
+	key := accumulatorKey(s.env, route, consumer)
 	acc, ok := s.accumulators[key]
 	if !ok {
 		acc = &routeAccumulator{
+			env:            s.env,
 			routeName:      route,
 			consumerName:   consumer,
 			statusCounts:   make(map[int]int),
@@ -648,7 +715,7 @@ func (s *MetricsScraper) buildRows() []model.MetricsRow {
 		// Resolve Prometheus route name to APISIX route object ID.
 		// APISIX exports the route *name* in Prometheus labels, but
 		// api_definitions stores the route *object ID* in apisix_route_ids.
-		resolvedID, routeName := s.routeResolver.Resolve(acc.routeName), acc.routeName
+		resolvedID, routeName := s.routeResolver.ResolveIn(acc.env, acc.routeName), acc.routeName
 		if acc.byID {
 			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookup(acc.routeName)
 		}
