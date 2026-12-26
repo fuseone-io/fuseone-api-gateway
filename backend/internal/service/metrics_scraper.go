@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 	"go.uber.org/zap"
@@ -45,10 +46,23 @@ type routeAccumulator struct {
 type RouteNameResolver struct {
 	apisix *APISIXClient
 	logger *zap.Logger
+	// envs and clients, when set: the routes of every environment, each
+	// listed through its own client (byEnv keeps each one's last map)
+	envs    SystemPolicyEnvironments
+	clients SystemPolicyClients
+	byEnv   map[uuid.UUID]map[string]string
 
 	mu      sync.RWMutex
 	nameMap map[string]string // route name → route ID
 	idMap   map[string]string // route ID → route name
+}
+
+// SetEnvironments makes the resolver know the routes of every environment,
+// each listed through the client for the environment as it is now. Call
+// before the first Refresh.
+func (r *RouteNameResolver) SetEnvironments(envs SystemPolicyEnvironments, clients SystemPolicyClients) {
+	r.envs, r.clients = envs, clients
+	r.byEnv = make(map[uuid.UUID]map[string]string)
 }
 
 func NewRouteNameResolver(apisix *APISIXClient, logger *zap.Logger) *RouteNameResolver {
@@ -77,18 +91,72 @@ func (r *RouteNameResolver) Run(ctx context.Context, every time.Duration) {
 	}
 }
 
-// Refresh fetches all routes from APISIX Admin API and rebuilds the name→id mapping.
+// Refresh fetches the routes (every environment's, when set) and rebuilds
+// the name→id mapping. An environment that cannot be listed keeps the
+// routes it last had.
 func (r *RouteNameResolver) Refresh(ctx context.Context) {
+	if r.envs != nil && r.clients != nil {
+		r.refreshEnvironments(ctx)
+		return
+	}
 	if r.apisix == nil {
 		return
 	}
-	list, err := r.apisix.List(ctx, "routes")
+	newMap, err := routeNames(ctx, r.apisix)
 	if err != nil {
 		r.logger.Warn("failed to refresh route name map", zap.Error(err))
 		return
 	}
+	r.setRoutes(newMap)
+	r.logger.Debug("route name map refreshed", zap.Int("routes", len(newMap)))
+}
 
-	newMap := make(map[string]string, len(list.List))
+func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
+	envs, err := r.envs.List(ctx)
+	if err != nil {
+		r.logger.Warn("failed to list environments for the route name map", zap.Error(err))
+		return
+	}
+	r.mu.RLock()
+	previous := r.byEnv
+	r.mu.RUnlock()
+	byEnv := make(map[uuid.UUID]map[string]string, len(envs))
+	all := make(map[string]string)
+	for _, env := range envs {
+		names := previous[env.ID]
+		client, err := r.clients.ClientFor(ctx, env)
+		if err == nil && client == nil {
+			err = errNoAdminClient
+		}
+		if err == nil {
+			var listed map[string]string
+			if listed, err = routeNames(ctx, client); err == nil {
+				names = listed
+			}
+		}
+		if err != nil {
+			r.logger.Warn("failed to refresh an environment's route names",
+				zap.String("environment", env.Slug), zap.String("reason", adminBackupError(err)))
+		}
+		byEnv[env.ID] = names
+		for name, id := range names {
+			all[name] = id
+		}
+	}
+	r.setRoutes(all)
+	r.mu.Lock()
+	r.byEnv = byEnv
+	r.mu.Unlock()
+	r.logger.Debug("route name map refreshed", zap.Int("routes", len(all)), zap.Int("environments", len(envs)))
+}
+
+// routeNames lists client's routes: name → id.
+func routeNames(ctx context.Context, client *APISIXClient) (map[string]string, error) {
+	list, err := client.List(ctx, "routes")
+	if err != nil {
+		return nil, err
+	}
+	names := make(map[string]string, len(list.List))
 	for _, node := range list.List {
 		var val struct {
 			ID   string `json:"id"`
@@ -98,13 +166,10 @@ func (r *RouteNameResolver) Refresh(ctx context.Context) {
 			continue
 		}
 		if val.Name != "" && val.ID != "" {
-			newMap[val.Name] = val.ID
+			names[val.Name] = val.ID
 		}
 	}
-
-	r.setRoutes(newMap)
-
-	r.logger.Debug("route name map refreshed", zap.Int("routes", len(newMap)))
+	return names, nil
 }
 
 // setRoutes publishes the name → ID map and its reverse together.
@@ -132,8 +197,21 @@ func (r *RouteNameResolver) Resolve(name string) string {
 // ReverseLookup returns the APISIX route name for a given route object ID.
 // Used by PrometheusMetricsRepository to translate internal IDs to Prometheus labels.
 // GatewayEngine is the engine of the gateway the routes are of: the
-// default environment's when the client follows it.
+// default environment's (when the client follows it).
 func (r *RouteNameResolver) GatewayEngine(ctx context.Context) string {
+	if r.envs != nil {
+		envs, err := r.envs.List(ctx)
+		if err == nil {
+			for _, env := range envs {
+				if env.IsDefault {
+					if env.Engine == EngineFuseoneGW {
+						return EngineFuseoneGW
+					}
+					return EngineAPISIX
+				}
+			}
+		}
+	}
 	if r.apisix != nil && r.apisix.admin(ctx) != nil {
 		return EngineFuseoneGW
 	}
@@ -173,6 +251,14 @@ func NewMetricsScraper(cfg *config.MetricsConfig, repo repository.MetricsQuerier
 		routeResolver: NewRouteNameResolver(apisix, logger),
 		accumulators:  make(map[string]*routeAccumulator),
 		currentMin:    time.Now().Truncate(time.Minute),
+	}
+}
+
+// UseResolver makes the scraper resolve route names through r (shared with
+// the analytics backend and the AI scraper), not the one it made.
+func (s *MetricsScraper) UseResolver(r *RouteNameResolver) {
+	if r != nil {
+		s.routeResolver = r
 	}
 }
 

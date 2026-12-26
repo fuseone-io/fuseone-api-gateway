@@ -128,22 +128,15 @@ func (r *APISIXClientRegistry) Environment(ctx context.Context, envID uuid.UUID)
 }
 
 // GetClient returns the APISIX client for the given environment.
-// If envID is uuid.Nil, the default environment is used.
+// If envID is uuid.Nil, the default environment is used. The environment is
+// read each time, so a change saved on another instance of the API (engine,
+// addresses, key) is followed: the cached client is kept only while it was
+// built from what the environment is now (ClientFor).
 func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (*APISIXClient, error) {
 	if envID = r.Environment(ctx, envID); envID == uuid.Nil {
 		// Fall back to config-based client
 		return r.fallback, nil
 	}
-
-	// Check cache
-	r.mu.RLock()
-	if client, ok := r.clients[envID]; ok {
-		r.mu.RUnlock()
-		return client, nil
-	}
-	r.mu.RUnlock()
-
-	// Load from DB and create client
 	env, err := r.envRepo.GetByID(ctx, envID)
 	if err != nil {
 		return nil, fmt.Errorf("loading environment %s: %w", envID, err)
@@ -151,7 +144,7 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 	if env == nil {
 		return nil, fmt.Errorf("environment %s not found", envID)
 	}
-	return r.build(*env), nil
+	return r.ClientFor(ctx, *env)
 }
 
 // ClientFor returns the client for env as given: the cached one when it was
