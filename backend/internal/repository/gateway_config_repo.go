@@ -117,6 +117,58 @@ func (r *GatewayConfigRepository) Put(ctx context.Context, env uuid.UUID, kind, 
 	})
 }
 
+// onAPISIX reports, inside a change's transaction, whether env is still on
+// APISIX; the row is held until the change commits, so an engine switch
+// waits for it (and the switch's conversion then sees what it wrote).
+func onAPISIX(ctx context.Context, tx pgx.Tx, env uuid.UUID) (bool, error) {
+	var engine string
+	err := tx.QueryRow(ctx, `SELECT engine FROM environments WHERE id = $1 FOR SHARE`, env).Scan(&engine)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return engine == "apisix", err
+}
+
+// RecordAPISIXPut is Put for a resource an APISIX Admin API holds: nothing
+// is written (false) if env has moved off APISIX meanwhile, since its store
+// is then the configuration itself and the APISIX one is stale.
+func (r *GatewayConfigRepository) RecordAPISIXPut(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (bool, error) {
+	if err := checkKind(kind); err != nil {
+		return false, err
+	}
+	recorded := false
+	_, err := r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		ok, err := onAPISIX(ctx, tx, env)
+		if err != nil || !ok {
+			return false, err
+		}
+		recorded = true
+		tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)
+		return tag.RowsAffected() > 0, err
+	})
+	return recorded, err
+}
+
+// RecordAPISIXDelete is Delete for a resource deleted from an APISIX Admin
+// API, with RecordAPISIXPut's guard.
+func (r *GatewayConfigRepository) RecordAPISIXDelete(ctx context.Context, env uuid.UUID, kind, id string) (bool, error) {
+	if err := checkKind(kind); err != nil {
+		return false, err
+	}
+	recorded := false
+	_, err := r.change(ctx, env, func(tx pgx.Tx, _ int64) (bool, error) {
+		ok, err := onAPISIX(ctx, tx, env)
+		if err != nil || !ok {
+			return false, err
+		}
+		recorded = true
+		tag, err := tx.Exec(ctx, `DELETE FROM gateway_resources
+			WHERE environment_id = $1 AND kind = $2 AND resource_id = $3`, env, kind, id)
+		return tag.RowsAffected() > 0, err
+	})
+	return recorded, err
+}
+
 // ErrExists: Insert found a resource with that id.
 var ErrExists = errors.New("a resource with this id exists")
 

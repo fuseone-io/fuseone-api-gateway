@@ -861,13 +861,13 @@ func main() {
 		go slaEvaluator.Start(bgCtx)
 	}
 
-	// Start trace collector and cleanup (background)
-	if cfg.Tracing.Enabled {
-		go traceCollector.Start(bgCtx)
-		traceCleanup := service.NewTraceCleanup(analyticsProxy, &cfg.Tracing, logger)
-		traceCleanup.Follow(systemPolicies.Current)
-		go traceCleanup.Start(bgCtx)
-	}
+	// Start trace collector and cleanup (background), whatever the config
+	// file says: the persisted setting, at start or changed later on any
+	// instance, can turn tracing on, and the traces sent then are stored.
+	go traceCollector.Start(bgCtx)
+	traceCleanup := service.NewTraceCleanup(analyticsProxy, &cfg.Tracing, logger)
+	traceCleanup.Follow(systemPolicies.Current)
+	go traceCleanup.Start(bgCtx)
 
 	// Start debug log cleanup (background)
 	if cfg.Debug.Enabled {

@@ -305,24 +305,45 @@ func (sp *SystemPolicies) ensureIn(ctx context.Context, env *model.Environment) 
 	if err != nil {
 		return err
 	}
-	flow := env.Engine == EngineFuseoneGW && sp.flows != nil
 	tracing, err := sp.Tracing(ctx)
 	if err != nil {
 		return err
 	}
 	for attempt := 1; ; attempt++ {
+		flow := env.Engine == EngineFuseoneGW && sp.flows != nil
 		if err := sp.write(ctx, client, env.ID, flow, tracing); err != nil {
 			return err
 		}
+		// the setting, or the environment (another instance switched its
+		// engine or address), may have changed while this wrote
 		now, err := sp.Tracing(ctx)
 		if err != nil {
 			return err
 		}
-		if now == tracing {
+		moved := false
+		if sp.envs != nil {
+			current, err := sp.envs.GetByID(ctx, env.ID)
+			if err != nil {
+				return err
+			}
+			if current == nil {
+				return nil // deleted meanwhile
+			}
+			if moved = clientKey(*current) != clientKey(*env); moved {
+				env = current
+				if client, err = sp.clients.ClientFor(ctx, *env); err == nil && client == nil {
+					err = errNoAdminClient
+				}
+				if err != nil {
+					return err
+				}
+			}
+		}
+		if now == tracing && !moved {
 			break
 		}
 		if attempt == ensureAttempts {
-			return errors.New("the tracing setting kept changing")
+			return errors.New("the tracing setting or the environment kept changing")
 		}
 		tracing = now
 	}
