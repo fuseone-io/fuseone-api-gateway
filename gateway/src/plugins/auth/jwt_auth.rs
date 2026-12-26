@@ -329,7 +329,7 @@ impl Plugin for JwtAuth {
         };
         match found {
             Ok(consumer) => {
-                ctx.consumer = Some(consumer);
+                ctx.identify_consumer(consumer);
                 Outcome::Continue
             }
             Err(message) => auth::fail(

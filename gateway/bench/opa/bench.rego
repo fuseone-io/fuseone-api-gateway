@@ -25,10 +25,11 @@ seen := {
 	"consumer": consumer,
 }
 
+# Compare shared identity fields. fuseone-gw sends consumer metadata only.
+# Its Rust tests assert the exact set of fields sent to the policy.
 consumer := {
 	"username": input.consumer.username,
 	"consumer_name": input.consumer.consumer_name,
-	"plugins": sort([name | input.consumer.plugins[name]]),
 } if {
 	input.consumer
 } else := null

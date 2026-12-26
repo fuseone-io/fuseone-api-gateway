@@ -41,7 +41,10 @@ pub fn unauthorized(scheme: &str, realm: &str, message: &str) -> Outcome {
 }
 
 /// Called when authentication failed with `message`: attaches the anonymous
-/// consumer when one is configured, otherwise answers 401.
+/// consumer when one is configured, otherwise answers 401. A consumer an
+/// earlier auth plugin of the chain identified is kept: the anonymous
+/// fallback only lets the request go on, it never replaces who the caller
+/// was proven to be.
 pub fn fail(
     anonymous: Option<&str>,
     consumers: &Consumers,
@@ -55,7 +58,12 @@ pub fn fail(
     };
     match consumers.by_name.get(name) {
         Some(c) => {
-            ctx.consumer = Some(c.clone());
+            // A previous fallback is not proof of identity. Keep the
+            // existing order among fallbacks and always validate the name.
+            if ctx.consumer.is_none() || ctx.consumer_is_anonymous {
+                ctx.consumer = Some(c.clone());
+                ctx.consumer_is_anonymous = true;
+            }
             Outcome::Continue
         }
         None => {
@@ -103,5 +111,136 @@ mod tests {
         assert!(r
             .headers
             .contains(&("www-authenticate".into(), "Basic realm=\"basic\"".into())));
+    }
+
+    #[test]
+    fn review_keep_identified_consumer() {
+        let mut consumers = Consumers::default();
+        consumers.add("guest");
+        let mut ctx = PluginCtx {
+            consumer: Some(consumers.add("member")),
+            ..Default::default()
+        };
+        assert_eq!(
+            fail(
+                Some("guest"),
+                &consumers,
+                &mut ctx,
+                "apikey",
+                "key",
+                "missing"
+            ),
+            Outcome::Continue
+        );
+        assert_eq!(ctx.consumer_name(), Some("member"));
+    }
+
+    #[test]
+    fn a_required_plugin_still_refuses_an_identified_caller() {
+        let mut consumers = Consumers::default();
+        let mut ctx = PluginCtx {
+            consumer: Some(consumers.add("member")),
+            ..Default::default()
+        };
+        let Outcome::Reply(r) = fail(None, &consumers, &mut ctx, "Basic", "basic", "Missing")
+        else {
+            panic!("a plugin without anonymous_consumer must answer 401")
+        };
+        assert_eq!(r.status, 401);
+    }
+
+    #[test]
+    fn a_fallback_is_not_a_verified_identity() {
+        use crate::plugins::testutil::Req;
+        use crate::plugins::Plugin;
+        use serde_json::json;
+
+        let mut consumers = Consumers::default();
+        consumers.add("public");
+        consumers.add("guest");
+        let mut ctx = PluginCtx::default();
+        let req = Req::get("/");
+        let first =
+            basic_auth::BasicAuth::from_conf(&json!({"anonymous_consumer":"public"})).unwrap();
+        let second = key_auth::KeyAuth::from_conf(&json!({"anonymous_consumer":"guest"})).unwrap();
+        assert_eq!(
+            first.access(&req.info(), &mut ctx, &consumers),
+            Outcome::Continue
+        );
+        assert_eq!(ctx.consumer_name(), Some("public"));
+        assert_eq!(
+            second.access(&req.info(), &mut ctx, &consumers),
+            Outcome::Continue
+        );
+        assert_eq!(ctx.consumer_name(), Some("guest"));
+    }
+
+    #[test]
+    fn a_missing_fallback_still_refuses_the_chain() {
+        let mut consumers = Consumers::default();
+        consumers.add("guest");
+        let mut ctx = PluginCtx::default();
+        assert_eq!(
+            fail(
+                Some("guest"),
+                &consumers,
+                &mut ctx,
+                "Basic",
+                "basic",
+                "missing"
+            ),
+            Outcome::Continue
+        );
+        let result = fail(
+            Some("absent"),
+            &consumers,
+            &mut ctx,
+            "apikey",
+            "key",
+            "missing",
+        );
+        assert!(matches!(result, Outcome::Reply(r) if r.status == 401));
+    }
+
+    #[test]
+    fn authentication_after_a_fallback_wins_even_for_the_same_name() {
+        use crate::plugins::testutil::Req;
+        use crate::plugins::Plugin;
+        use serde_json::json;
+
+        let mut consumers = Consumers::default();
+        let member = consumers.add("member");
+        consumers.add("guest");
+        key_auth::index(&json!({"key":"test-value"}), &member, &mut consumers).unwrap();
+        let mut ctx = PluginCtx::default();
+        assert_eq!(
+            fail(
+                Some("member"),
+                &consumers,
+                &mut ctx,
+                "Basic",
+                "basic",
+                "missing"
+            ),
+            Outcome::Continue
+        );
+        let verified = key_auth::KeyAuth::from_conf(&json!({})).unwrap();
+        let req = Req::get("/").header("apikey", "test-value");
+        assert_eq!(
+            verified.access(&req.info(), &mut ctx, &consumers),
+            Outcome::Continue
+        );
+        assert_eq!(
+            fail(
+                Some("guest"),
+                &consumers,
+                &mut ctx,
+                "Bearer",
+                "jwt",
+                "missing"
+            ),
+            Outcome::Continue
+        );
+        assert_eq!(ctx.consumer_name(), Some("member"));
     }
 }

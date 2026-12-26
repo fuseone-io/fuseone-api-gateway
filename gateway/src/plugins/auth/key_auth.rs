@@ -113,7 +113,7 @@ impl Plugin for KeyAuth {
         };
         match found {
             Ok(consumer) => {
-                ctx.consumer = Some(consumer.clone());
+                ctx.identify_consumer(consumer.clone());
                 if self.hide_credentials {
                     self.hide(ctx);
                 }

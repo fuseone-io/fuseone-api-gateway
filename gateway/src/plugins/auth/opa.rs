@@ -14,6 +14,10 @@
 //! with schema defaults filled in, the service's fields merged and the
 //! consumer's plugins (credentials included); policies should read the
 //! route's own fields (id, name, labels, service_id, ...).
+//!
+//! `with_consumer` sends the consumer's metadata only (see
+//! [`CONSUMER_FIELDS`]). APISIX sends the consumer as written, its plugins
+//! and their credentials included; a policy never needs a key or a secret.
 
 use crate::plugins::security::request_validation::{decode_form, headers};
 use crate::plugins::{
@@ -25,6 +29,34 @@ use serde_json::{json, Map, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NAME: &str = "opa";
+
+/// The fields of the consumer a policy gets with `with_consumer`: who the
+/// consumer is, never its plugins or their credentials.
+pub const CONSUMER_FIELDS: &[&str] = &[
+    "username",
+    "desc",
+    "group_id",
+    "labels",
+    "create_time",
+    "update_time",
+];
+
+/// The consumer as a policy sees it: [`CONSUMER_FIELDS`] of the consumer as
+/// written, and its name as `consumer_name` (APISIX's field).
+fn consumer_input(c: &crate::plugins::Consumer) -> Value {
+    let mut out = Map::new();
+    if let Some(Value::Object(raw)) = c.raw.as_deref() {
+        for field in CONSUMER_FIELDS {
+            if let Some(v) = raw.get(*field) {
+                out.insert((*field).to_string(), v.clone());
+            }
+        }
+    }
+    out.entry("username")
+        .or_insert_with(|| Value::String(c.username.clone()));
+    out.insert("consumer_name".into(), Value::String(c.username.clone()));
+    Value::Object(out)
+}
 
 fn yes() -> bool {
     true
@@ -213,16 +245,7 @@ impl Opa {
         }
         if self.with_consumer {
             if let Some(c) = ctx.consumer.as_deref() {
-                // APISIX's ctx.consumer: the consumer as written, its name,
-                // and the credential that identified it (auth_conf). The
-                // credential is left out: it is not the policy's to see.
-                let mut consumer = c
-                    .raw
-                    .as_deref()
-                    .cloned()
-                    .unwrap_or_else(|| json!({"username": c.username}));
-                consumer["consumer_name"] = Value::String(c.username.clone());
-                data["consumer"] = consumer;
+                data["consumer"] = consumer_input(c);
             }
         }
         if self.with_service {
@@ -484,8 +507,7 @@ mod tests {
         assert_eq!(input["service"], json!({"id": "s1", "name": "orders"}));
         assert_eq!(
             input["consumer"],
-            json!({"username": "alice", "consumer_name": "alice",
-                "plugins": {"key-auth": {"key": "k"}}})
+            json!({"username": "alice", "consumer_name": "alice"})
         );
     }
 
@@ -588,5 +610,73 @@ mod tests {
             assert!(Opa::from_conf(&bad).is_err(), "{bad}");
         }
         assert!(Opa::from_conf(&json!({"host": "https://opa:8181", "policy": "a/b"})).is_ok());
+    }
+
+    #[test]
+    fn review_consumer_is_metadata_only() {
+        let mut ctx = conn_ctx();
+        let mut c = Consumer::new("example");
+        c.raw = Some(Arc::new(
+            json!({"username":"example","plugins":{"key-auth":{"key":"fixture-only"}}}),
+        ));
+        ctx.consumer = Some(Arc::new(c));
+        let p = Opa::from_conf(
+            &json!({"host":"http://example.invalid","policy":"p","with_consumer":true}),
+        )
+        .unwrap();
+        let data = p.input(&Req::get("/").info(), &ctx);
+        assert_eq!(data["input"]["consumer"]["consumer_name"], "example");
+        assert!(!data["input"]["consumer"]
+            .to_string()
+            .contains("fixture-only"));
+    }
+
+    #[test]
+    fn the_consumer_keeps_its_metadata() {
+        let mut ctx = conn_ctx();
+        let mut c = Consumer::new("acme");
+        c.raw = Some(Arc::new(json!({"username": "acme", "desc": "partner",
+            "group_id": "gold", "labels": {"tier": "gold"},
+            "plugins": {"basic-auth": {"username": "acme", "password": "pw"}}})));
+        ctx.consumer = Some(Arc::new(c));
+        let p = Opa::from_conf(
+            &json!({"host": "http://example.invalid", "policy": "p", "with_consumer": true}),
+        )
+        .unwrap();
+        let data = p.input(&Req::get("/").info(), &ctx);
+        assert_eq!(
+            data["input"]["consumer"],
+            json!({"username": "acme", "consumer_name": "acme", "desc": "partner",
+                "group_id": "gold", "labels": {"tier": "gold"}})
+        );
+    }
+
+    #[test]
+    fn oidc_fallback_preserves_verified_identity_and_clears_claims_for_opa() {
+        use crate::plugins::auth::oidc_jwt::OidcJwt;
+
+        let mut consumers = Consumers::default();
+        consumers.add("guest");
+        let mut ctx = conn_ctx();
+        ctx.consumer = Some(consumers.add("member"));
+        ctx.set_request_header("x-user-id", &["old".into(), "second".into()]);
+        let req = Req::get("/").header("X-User-ID", "client-input");
+        let oidc = OidcJwt::from_conf(&json!({"provider":"keycloak",
+            "issuer":"https://issuer.invalid", "anonymous_consumer":"guest",
+            "claims_to_headers":{"X-User-ID":"sub"}}))
+        .unwrap();
+        assert_eq!(
+            block_on(oidc.access_io(&req.info(), &mut ctx, &consumers)),
+            Outcome::Continue
+        );
+        let p = Opa::from_conf(
+            &json!({"host":"http://example.invalid","policy":"p","with_consumer":true}),
+        )
+        .unwrap();
+        let data = p.input(&req.info(), &ctx);
+        assert_eq!(data["input"]["consumer"]["consumer_name"], "member");
+        let headers = &data["input"]["request"]["headers"];
+        assert_eq!(headers["x-consumer-username"], "member");
+        assert!(headers.get("x-user-id").is_none());
     }
 }
