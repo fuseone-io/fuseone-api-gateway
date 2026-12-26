@@ -47,6 +47,17 @@
     Cluster: {{ .Values.clickhouse.cluster.shards }} shards x {{ .Values.clickhouse.cluster.replicas }} replicas
 {{- end }}
 
+{{- if .Values.controlPlane.enabled }}
+
+  Control plane: {{ include "fuseone.fullname" . }}-control-plane:{{ .Values.controlPlane.service.port }} (gRPC, mTLS)
+    Data planes: control-plane dp issue --env <env> --name <name>
+{{- end }}
+{{- if .Values.gateway.enabled }}
+
+  Gateway (fuseone-gw, {{ .Values.gateway.replicas }} replicas): {{ include "fuseone.fullname" . }}-gateway:{{ .Values.gateway.service.httpPort }}
+    Follows {{ include "fuseone.controlPlane.address" . }}
+{{- end }}
+
 -----------------------------------------------------------------
   Deployment Modes:
     Full Platform  : helm install fuseone charts/fuseone
@@ -57,4 +68,7 @@
     Console Only   : helm install fuseone charts/fuseone \
                        --set apisix.enabled=false \
                        --set backend.config.apisixAdminURL=http://remote-gw:9180
+    fuseone-gw     : helm install fuseone charts/fuseone -f values-fuseone-gw.yaml \
+                       --set controlPlane.pki.existingSecret=<secret> \
+                       --set gateway.certificate.existingSecret=<secret>
 -----------------------------------------------------------------

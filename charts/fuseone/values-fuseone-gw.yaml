@@ -1,0 +1,33 @@
+# FuseOne API Gateway on fuseone-gw: console, control plane and data planes,
+# no APISIX and no etcd. Set each environment's engine to fuseone-gw in the
+# console (Settings > Environments): the console then writes Postgres alone.
+#
+#   helm install fuseone . -f values-fuseone-gw.yaml \
+#     --set controlPlane.pki.existingSecret=fuseone-cp-pki \
+#     --set gateway.certificate.existingSecret=fuseone-gw-default \
+#     --set backend.secrets.gatewayConfigKey=$(openssl rand -hex 32)
+#
+# See controlPlane and gateway in values.yaml for making those Secrets.
+
+apisix:
+  enabled: false
+
+etcd:
+  enabled: false
+
+# gateway-api runs migrations during startup. The separate Job invokes
+# --migrate-only, which this binary does not implement.
+migrations:
+  enabled: false
+
+# For a new database install with gateway.enabled=false first, then
+# switch the environment, issue its certificate and upgrade with the
+# gateway enabled. Use the same gatewayConfigKey across upgrades.
+controlPlane:
+  enabled: true
+
+gateway:
+  enabled: true
+  # The built-in scraper reaches a single pod through the Service.
+  # Use an external Prometheus to scrape multiple replicas.
+  replicas: 1

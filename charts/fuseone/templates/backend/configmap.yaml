@@ -19,8 +19,13 @@ data:
   DEBUG_ENABLED: {{ .Values.backend.config.debugEnabled | quote }}
   DEBUG_RETENTION_HOURS: {{ .Values.backend.config.debugRetentionHours | quote }}
   DEBUG_MAX_ROWS: {{ .Values.backend.config.debugMaxRows | quote }}
-  {{- with .Values.backend.config.metricsScrapeURL }}
-  METRICS_SCRAPE_URL: {{ . | quote }}
+  {{- if .Values.backend.config.metricsScrapeURL }}
+  METRICS_SCRAPE_URL: {{ .Values.backend.config.metricsScrapeURL | quote }}
+  {{- else if and .Values.gateway.enabled (not .Values.apisix.enabled) }}
+  METRICS_SCRAPE_URL: {{ printf "http://%s-gateway:%v/metrics" (include "fuseone.fullname" .) .Values.gateway.ports.metrics | quote }}
+  {{- end }}
+  {{- if and .Values.controlPlane.enabled (not .Values.apisix.enabled) }}
+  TRACING_COLLECTOR_ADDRESS: {{ printf "%s-backend:%v" (include "fuseone.fullname" .) .Values.backend.service.port | quote }}
   {{- end }}
   {{- if .Values.eventGateway.enabled }}
   KAFKA_EVENT_GATEWAY_URL: {{ include "fuseone.eventGateway.url" . | quote }}
