@@ -7,12 +7,9 @@ import { useCallback, useEffect, useState } from "react"
 import { useTranslations } from "next-intl"
 import {
   CheckCircle2,
-  Database,
   ExternalLink,
-  HardDrive,
   KeyRound,
   Loader2,
-  Network,
   Plug,
   RefreshCw,
   Server,
@@ -28,14 +25,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table"
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipTrigger,
-} from "@/components/ui/tooltip"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api-client"
+import { formatNumber } from "@/lib/metrics-utils"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import type { TestConnectionResult, GatewayHealth } from "@/types/environment"
 import { toast } from "sonner"
@@ -266,10 +259,9 @@ export default function ConnectionContent() {
               <TableHeader>
                 <TableRow>
                   <TableHead>{t("environment")}</TableHead>
-                  <TableHead>{t("connections")}</TableHead>
-                  <TableHead>{t("memory")}</TableHead>
-                  <TableHead>{t("etcd")}</TableHead>
-                  <TableHead>{tc("version")}</TableHead>
+                  <TableHead>{t("requests")}</TableHead>
+                  <TableHead>{t("serverErrors")}</TableHead>
+                  <TableHead>{t("controlPlaneRevision")}</TableHead>
                   <TableHead>{tc("status")}</TableHead>
                   <TableHead className="text-right">{tc("actions")}</TableHead>
                 </TableRow>
@@ -303,27 +295,8 @@ export default function ConnectionContent() {
                       <TableCell>
                         {health?.loading ? (
                           <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
-                        ) : h?.available && h.connections ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <div className="flex items-center gap-1.5 text-xs">
-                                <Network className="h-3 w-3 text-muted-foreground" />
-                                <span className="font-mono">{h.connections.active ?? 0}</span>
-                              </div>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" className="text-xs">
-                              <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
-                                <span className="text-muted-foreground">{t("connActive")}:</span>
-                                <span className="font-mono">{h.connections.active ?? 0}</span>
-                                <span className="text-muted-foreground">{t("connReading")}:</span>
-                                <span className="font-mono">{h.connections.reading ?? 0}</span>
-                                <span className="text-muted-foreground">{t("connWriting")}:</span>
-                                <span className="font-mono">{h.connections.writing ?? 0}</span>
-                                <span className="text-muted-foreground">{t("connWaiting")}:</span>
-                                <span className="font-mono">{h.connections.waiting ?? 0}</span>
-                              </div>
-                            </TooltipContent>
-                          </Tooltip>
+                        ) : h?.available && h.total_requests != null ? (
+                          <span className="text-xs font-mono tabular-nums">{formatNumber(h.total_requests)}</span>
                         ) : (
                           <span className="text-xs text-muted-foreground">—</span>
                         )}
@@ -331,25 +304,8 @@ export default function ConnectionContent() {
                       <TableCell>
                         {health?.loading ? (
                           <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
-                        ) : h?.available && h.shared_memory ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <div className="flex items-center gap-1.5 text-xs">
-                                <HardDrive className="h-3 w-3 text-muted-foreground" />
-                                <span className="font-mono">{h.shared_memory.used_pct}%</span>
-                              </div>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" className="text-xs">
-                              <div className="grid grid-cols-2 gap-x-4 gap-y-0.5">
-                                <span className="text-muted-foreground">{t("memUsed")}:</span>
-                                <span className="font-mono">{h.shared_memory.used_mb} MB</span>
-                                <span className="text-muted-foreground">{t("memFree")}:</span>
-                                <span className="font-mono">{h.shared_memory.free_mb} MB</span>
-                                <span className="text-muted-foreground">{t("memCapacity")}:</span>
-                                <span className="font-mono">{h.shared_memory.capacity_mb} MB</span>
-                              </div>
-                            </TooltipContent>
-                          </Tooltip>
+                        ) : h?.available && h.gw ? (
+                          <span className="text-xs font-mono tabular-nums">{formatNumber(h.gw.server_errors)}</span>
                         ) : (
                           <span className="text-xs text-muted-foreground">—</span>
                         )}
@@ -357,29 +313,8 @@ export default function ConnectionContent() {
                       <TableCell>
                         {health?.loading ? (
                           <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
-                        ) : h?.available && h.etcd_reachable !== undefined ? (
-                          <Tooltip>
-                            <TooltipTrigger asChild>
-                              <div className="flex items-center gap-1.5">
-                                <Database className={`h-3 w-3 ${h.etcd_reachable ? "text-emerald-500" : "text-destructive"}`} />
-                                <span className={`text-xs ${h.etcd_reachable ? "text-emerald-600" : "text-destructive"}`}>
-                                  {h.etcd_reachable ? t("ok") : t("down")}
-                                </span>
-                              </div>
-                            </TooltipTrigger>
-                            <TooltipContent side="bottom" className="text-xs">
-                              {h.etcd_reachable ? t("etcdReachable") : t("etcdUnreachable")}
-                            </TooltipContent>
-                          </Tooltip>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">—</span>
-                        )}
-                      </TableCell>
-                      <TableCell>
-                        {health?.loading ? (
-                          <Loader2 className="h-3 w-3 animate-spin text-muted-foreground" />
-                        ) : h?.available && h.node?.version ? (
-                          <span className="text-xs font-mono text-muted-foreground">{h.node.version}</span>
+                        ) : h?.available && h.gw && h.gw.control_plane_revision != null ? (
+                          <span className="text-xs font-mono tabular-nums">{h.gw.control_plane_revision}</span>
                         ) : (
                           <span className="text-xs text-muted-foreground">—</span>
                         )}

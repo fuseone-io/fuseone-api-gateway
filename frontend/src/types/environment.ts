@@ -53,7 +53,7 @@ export interface TestConnectionResult {
 export interface GatewayHealthSource {
   url: string
   available: boolean
-  engine?: "fuseone-gw" | "apisix"
+  engine?: "fuseone-gw"
   message?: string
   latency_ms: number
 }
@@ -76,28 +76,9 @@ export interface GatewayHealth {
   latency_ms?: number
   /** Some metrics URLs answered, others did not. */
   partial?: boolean
-  /** fuseone-gw when any metrics URL is one, else apisix. */
-  engine?: "fuseone-gw" | "apisix"
+  /** fuseone-gw when any metrics URL answered. */
+  engine?: "fuseone-gw"
   sources?: GatewayHealthSource[]
   gw?: GwHealth
-  connections?: {
-    active?: number
-    reading?: number
-    writing?: number
-    waiting?: number
-    accepted?: number
-    handled?: number
-  }
-  etcd_reachable?: boolean
-  shared_memory?: {
-    capacity_mb: number
-    used_mb: number
-    free_mb: number
-    used_pct: number
-  }
-  node?: {
-    hostname: string
-    version: string
-  }
   total_requests?: number
 }
