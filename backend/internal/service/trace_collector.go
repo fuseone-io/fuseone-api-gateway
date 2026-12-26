@@ -33,6 +33,19 @@ type TraceCollector struct {
 
 	buffer chan model.RequestTrace
 	mu     sync.Mutex
+	// source, when set, gives the tracing configuration in force
+	source func() config.TracingConfig
+}
+
+// Follow makes the collector keep the sample rate source gives (the one
+// changed at runtime), not the config file's. Call before Start.
+func (tc *TraceCollector) Follow(source func() config.TracingConfig) { tc.source = source }
+
+func (tc *TraceCollector) sampleRate() float64 {
+	if tc.source != nil {
+		return tc.source().SampleRate
+	}
+	return tc.cfg.SampleRate
 }
 
 func NewTraceCollector(cfg *config.TracingConfig, repo repository.TraceQuerier, logger *zap.Logger) *TraceCollector {
@@ -58,7 +71,7 @@ func (tc *TraceCollector) Start(ctx context.Context) {
 	defer ticker.Stop()
 
 	tc.logger.Info("trace collector started",
-		zap.Float64("sample_rate", tc.cfg.SampleRate),
+		zap.Float64("sample_rate", tc.sampleRate()),
 		zap.Int("buffer_size", tc.cfg.BufferSize),
 		zap.Duration("flush_interval", interval),
 	)
@@ -100,7 +113,7 @@ func (tc *TraceCollector) processOTLPRequest(req *collectorpb.ExportTraceService
 			traces := tc.groupSpans(ss.Spans, serviceName)
 			for _, trace := range traces {
 				// Sampling
-				if tc.cfg.SampleRate < 1.0 && rand.Float64() > tc.cfg.SampleRate {
+				if rate := tc.sampleRate(); rate < 1.0 && rand.Float64() > rate {
 					continue
 				}
 
@@ -147,7 +160,7 @@ func (tc *TraceCollector) ProcessJSON(body io.Reader) (int, error) {
 
 	count := 0
 	for _, trace := range traces {
-		if tc.cfg.SampleRate < 1.0 && rand.Float64() > tc.cfg.SampleRate {
+		if rate := tc.sampleRate(); rate < 1.0 && rand.Float64() > rate {
 			continue
 		}
 		if trace.CreatedAt.IsZero() {

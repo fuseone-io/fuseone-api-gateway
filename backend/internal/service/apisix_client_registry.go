@@ -6,12 +6,14 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
+	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
@@ -19,8 +21,10 @@ import (
 // APISIXClientRegistry manages APISIX clients for multiple environments.
 // Clients are lazily created and cached; Invalidate on environment update/delete.
 type APISIXClientRegistry struct {
-	mu       sync.RWMutex
-	clients  map[uuid.UUID]*APISIXClient
+	mu      sync.RWMutex
+	clients map[uuid.UUID]*APISIXClient
+	// built is what each cached client was built from (clientKey)
+	built    map[uuid.UUID]string
 	envRepo  repository.EnvironmentQuerier
 	fallback *APISIXClient
 	logger   *zap.Logger
@@ -37,6 +41,7 @@ func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
 	r.mu.Lock()
 	r.recorder = rec
 	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.built = make(map[uuid.UUID]string)
 	r.mu.Unlock()
 	r.fallback.SetRecorder(rec, func(ctx context.Context) (uuid.UUID, bool) {
 		env, err := r.envRepo.GetDefault(ctx)
@@ -72,6 +77,7 @@ func (r *APISIXClientRegistry) SetDataPlanes(p DataPlaneLister) {
 	r.mu.Lock()
 	r.planes = p
 	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.built = make(map[uuid.UUID]string)
 	r.mu.Unlock()
 }
 
@@ -81,6 +87,7 @@ func (r *APISIXClientRegistry) SetHealth(h HealthSource) {
 	r.mu.Lock()
 	r.health = h
 	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.built = make(map[uuid.UUID]string)
 	r.mu.Unlock()
 }
 
@@ -90,6 +97,7 @@ func (r *APISIXClientRegistry) SetSealer(s *sealing.Sealer) {
 	r.mu.Lock()
 	r.sealer = s
 	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.built = make(map[uuid.UUID]string)
 	r.mu.Unlock()
 	r.fallback.SetSealer(s)
 }
@@ -98,6 +106,7 @@ func (r *APISIXClientRegistry) SetSealer(s *sealing.Sealer) {
 func NewAPISIXClientRegistry(envRepo repository.EnvironmentQuerier, fallbackCfg *config.APISIXConfig, logger *zap.Logger) *APISIXClientRegistry {
 	return &APISIXClientRegistry{
 		clients:  make(map[uuid.UUID]*APISIXClient),
+		built:    make(map[uuid.UUID]string),
 		envRepo:  envRepo,
 		fallback: NewAPISIXClient(fallbackCfg, logger),
 		logger:   logger,
@@ -142,41 +151,61 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 	if env == nil {
 		return nil, fmt.Errorf("environment %s not found", envID)
 	}
+	return r.build(*env), nil
+}
 
+// ClientFor returns the client for env as given: the cached one when it was
+// built from the same engine, addresses and key, a new one otherwise (the
+// environment was changed, on this instance of the API or on another).
+func (r *APISIXClientRegistry) ClientFor(_ context.Context, env model.Environment) (*APISIXClient, error) {
+	key := clientKey(env)
+	r.mu.RLock()
+	client, ok := r.clients[env.ID]
+	same := ok && r.built[env.ID] == key
+	r.mu.RUnlock()
+	if same {
+		return client, nil
+	}
+	return r.build(env), nil
+}
+
+// clientKey is what a client for env is built from.
+func clientKey(env model.Environment) string {
+	return strings.Join([]string{env.Engine, env.AdminURL, env.APIKey, env.ControlURL}, "\x00")
+}
+
+// build makes env's client and caches it.
+func (r *APISIXClientRegistry) build(env model.Environment) *APISIXClient {
+	envID := env.ID
 	r.mu.Lock()
+	defer r.mu.Unlock()
 	if store, ok := r.recorder.(AdminStore); ok && env.Engine == EngineFuseoneGW {
 		client := NewStoreAdminClient(store, envID, r.sealer, r.logger)
 		client.store.planes = r.planes
 		client.store.health = r.health
-		r.clients[envID] = client
-		r.mu.Unlock()
-		return client, nil
+		r.clients[envID], r.built[envID] = client, clientKey(env)
+		return client
 	}
-	r.mu.Unlock()
-
 	cfg := &config.APISIXConfig{
 		AdminURL:   env.AdminURL,
 		APIKey:     env.APIKey,
 		ControlURL: env.ControlURL,
 	}
 	client := NewAPISIXClient(cfg, r.logger)
-
-	r.mu.Lock()
 	if r.recorder != nil {
 		id := envID
 		client.SetRecorder(r.recorder, func(context.Context) (uuid.UUID, bool) { return id, true })
 	}
 	client.SetSealer(r.sealer)
-	r.clients[envID] = client
-	r.mu.Unlock()
-
-	return client, nil
+	r.clients[envID], r.built[envID] = client, clientKey(env)
+	return client
 }
 
 // Invalidate removes a cached client (call after environment update/delete).
 func (r *APISIXClientRegistry) Invalidate(envID uuid.UUID) {
 	r.mu.Lock()
 	delete(r.clients, envID)
+	delete(r.built, envID)
 	r.mu.Unlock()
 }
 
@@ -184,6 +213,7 @@ func (r *APISIXClientRegistry) Invalidate(envID uuid.UUID) {
 func (r *APISIXClientRegistry) InvalidateAll() {
 	r.mu.Lock()
 	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.built = make(map[uuid.UUID]string)
 	r.mu.Unlock()
 }
 

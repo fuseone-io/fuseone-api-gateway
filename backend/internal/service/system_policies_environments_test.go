@@ -60,6 +60,19 @@ type policyEnvs []model.Environment
 
 func (e policyEnvs) List(context.Context) ([]model.Environment, error) { return e, nil }
 
+func (e policyEnvs) GetByID(_ context.Context, id uuid.UUID) (*model.Environment, error) {
+	for _, env := range e {
+		if env.ID == id {
+			return &env, nil
+		}
+	}
+	return nil, nil
+}
+
+func (c adminClients) ClientFor(_ context.Context, env model.Environment) (*APISIXClient, error) {
+	return c[env.ID], nil
+}
+
 type policySetup struct {
 	gw, apisix model.Environment
 	store      *memStore

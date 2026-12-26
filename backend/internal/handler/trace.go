@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
@@ -150,12 +151,27 @@ func (h *TraceHandler) GetTrace(c *gin.Context) {
 	c.JSON(http.StatusOK, model.NewDataResponse(trace))
 }
 
+// tracing is the tracing configuration in force: the persisted one, through
+// the policies, when there are any.
+func (h *TraceHandler) tracing(ctx context.Context) (config.TracingConfig, error) {
+	if h.policies == nil {
+		return *h.cfg, nil
+	}
+	return h.policies.Tracing(ctx)
+}
+
 // GetTracingStatus handles GET /api/tracing/status.
 func (h *TraceHandler) GetTracingStatus(c *gin.Context) {
+	cfg, err := h.tracing(c.Request.Context())
+	if err != nil {
+		h.logger.Error("failed to read tracing settings", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("READ_ERROR", "failed to read tracing settings"))
+		return
+	}
 	c.JSON(http.StatusOK, model.NewDataResponse(map[string]interface{}{
-		"enabled":        h.cfg.Enabled,
-		"sample_rate":    h.cfg.SampleRate,
-		"retention_days": h.cfg.RetentionDays,
+		"enabled":        cfg.Enabled,
+		"sample_rate":    cfg.SampleRate,
+		"retention_days": cfg.RetentionDays,
 	}))
 }
 
@@ -172,12 +188,18 @@ func (h *TraceHandler) UpdateTracingSettings(c *gin.Context) {
 		return
 	}
 
-	enabled := h.cfg.Enabled
+	cfg, err := h.tracing(c.Request.Context())
+	if err != nil {
+		h.logger.Error("failed to read tracing settings", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("READ_ERROR", "failed to read tracing settings"))
+		return
+	}
+	enabled := cfg.Enabled
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
 
-	sampleRate := h.cfg.SampleRate
+	sampleRate := cfg.SampleRate
 	if req.SampleRate != nil {
 		sr := *req.SampleRate
 		if sr < 0 || sr > 1.0 {
@@ -187,7 +209,7 @@ func (h *TraceHandler) UpdateTracingSettings(c *gin.Context) {
 		sampleRate = sr
 	}
 
-	retentionDays := h.cfg.RetentionDays
+	retentionDays := cfg.RetentionDays
 	if req.RetentionDays != nil {
 		rd := *req.RetentionDays
 		if rd < 1 || rd > 365 {
@@ -197,14 +219,8 @@ func (h *TraceHandler) UpdateTracingSettings(c *gin.Context) {
 		retentionDays = rd
 	}
 
-	// Push to APISIX and update in-memory config
-	if err := h.policies.UpdateTracing(c.Request.Context(), enabled, sampleRate, retentionDays); err != nil {
-		h.logger.Error("failed to update tracing settings", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("UPDATE_ERROR", "failed to apply tracing settings"))
-		return
-	}
-
-	// Persist to settings store
+	// Persist first: every write of the policies, on any instance of the
+	// API, reads the setting from there.
 	settingsValue := map[string]interface{}{
 		"enabled":        enabled,
 		"sample_rate":    sampleRate,
@@ -213,7 +229,18 @@ func (h *TraceHandler) UpdateTracingSettings(c *gin.Context) {
 	raw, _ := json.Marshal(settingsValue)
 	if h.settings != nil {
 		userID, _ := middleware.GetUserID(c)
-		_ = h.settings.Upsert(c.Request.Context(), "tracing", raw, userID)
+		if err := h.settings.Upsert(c.Request.Context(), "tracing", raw, userID); err != nil {
+			h.logger.Error("failed to persist tracing settings", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, model.NewErrorResponse("UPDATE_ERROR", "failed to save tracing settings"))
+			return
+		}
+	}
+
+	// Then write the policies with it to every environment
+	if err := h.policies.UpdateTracing(c.Request.Context(), enabled, sampleRate, retentionDays); err != nil {
+		h.logger.Error("failed to update tracing settings", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("UPDATE_ERROR", "failed to apply tracing settings"))
+		return
 	}
 
 	h.logger.Info("tracing settings updated",

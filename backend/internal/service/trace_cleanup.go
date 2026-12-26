@@ -18,6 +18,19 @@ type TraceCleanup struct {
 	repo   repository.TraceQuerier
 	cfg    *config.TracingConfig
 	logger *zap.Logger
+	// source, when set, gives the tracing configuration in force
+	source func() config.TracingConfig
+}
+
+// Follow makes the cleanup keep the retention source gives (the one changed
+// at runtime), not the config file's.
+func (c *TraceCleanup) Follow(source func() config.TracingConfig) { c.source = source }
+
+func (c *TraceCleanup) retentionDays() int {
+	if c.source != nil {
+		return c.source().RetentionDays
+	}
+	return c.cfg.RetentionDays
 }
 
 func NewTraceCleanup(repo repository.TraceQuerier, cfg *config.TracingConfig, logger *zap.Logger) *TraceCleanup {
@@ -28,7 +41,7 @@ func (c *TraceCleanup) Start(ctx context.Context) {
 	ticker := time.NewTicker(1 * time.Hour)
 	defer ticker.Stop()
 
-	c.logger.Info("trace cleanup started", zap.Int("retention_days", c.cfg.RetentionDays))
+	c.logger.Info("trace cleanup started", zap.Int("retention_days", c.retentionDays()))
 
 	// Ensure current and next month partitions on startup
 	c.ensurePartitions(ctx)
@@ -46,7 +59,7 @@ func (c *TraceCleanup) Start(ctx context.Context) {
 }
 
 func (c *TraceCleanup) runCleanup(ctx context.Context) {
-	retention := c.cfg.RetentionDays
+	retention := c.retentionDays()
 	if retention <= 0 {
 		retention = 7
 	}

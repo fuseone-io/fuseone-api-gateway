@@ -294,6 +294,10 @@ func main() {
 	})
 	// every environment gets the platform's policies, through its own client
 	systemPolicies.SetEnvironments(envRepo, registry)
+	// the tracing setting saved from the console is the one in force, on
+	// every instance of the API
+	systemPolicies.SetTracingStore(settingsRepo)
+	traceCollector.Follow(systemPolicies.Current)
 	envHandler.OnSaved(func(_ context.Context, env model.Environment) {
 		// off the request: an Admin API that does not answer does not hold
 		// the save up
@@ -832,7 +836,11 @@ func main() {
 	// Postgres, and reconciled every 30s besides. After the metrics
 	// collection follows the switches, so it is told of these too.
 	go service.FollowSettings(bgCtx, cfg.Database.DSN(),
-		map[string]func(context.Context){"analytics_backend": analyticsHandler.Reconcile},
+		map[string]func(context.Context){
+			"analytics_backend": analyticsHandler.Reconcile,
+			// the tracing setting changed on another instance
+			"tracing": systemPolicies.Reload,
+		},
 		30*time.Second, logger, nil)
 
 	// Start alert evaluator (background)
@@ -857,6 +865,7 @@ func main() {
 	if cfg.Tracing.Enabled {
 		go traceCollector.Start(bgCtx)
 		traceCleanup := service.NewTraceCleanup(analyticsProxy, &cfg.Tracing, logger)
+		traceCleanup.Follow(systemPolicies.Current)
 		go traceCleanup.Start(bgCtx)
 	}
 
