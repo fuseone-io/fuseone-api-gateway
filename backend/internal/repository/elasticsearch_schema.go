@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/elastic/go-elasticsearch/v8"
 )
@@ -66,6 +67,7 @@ var metricsTemplate = map[string]interface{}{
 				"latency_p99":       map[string]string{"type": "double"},
 				"bandwidth_ingress": map[string]string{"type": "long"},
 				"bandwidth_egress":  map[string]string{"type": "long"},
+				"environment_id":    map[string]string{"type": "keyword"},
 			},
 		},
 	},
@@ -97,6 +99,25 @@ func EnsureElasticsearchSchema(ctx context.Context, client *elasticsearch.Client
 		if res.IsError() {
 			return fmt.Errorf("put index template %s: %s", name, res.Status())
 		}
+	}
+	return mapMetricsEnvironment(ctx, client, prefix)
+}
+
+// mapMetricsEnvironment maps environment_id as a keyword in the metrics
+// indices made before the template had it (today's, written to until
+// tomorrow's index follows the template). Adding a field to a mapping
+// leaves the documents as they are.
+func mapMetricsEnvironment(ctx context.Context, client *elasticsearch.Client, prefix string) error {
+	body := `{"properties":{"environment_id":{"type":"keyword"}}}`
+	res, err := client.Indices.PutMapping([]string{prefix + "-metrics-*"}, strings.NewReader(body),
+		client.Indices.PutMapping.WithContext(ctx),
+		client.Indices.PutMapping.WithAllowNoIndices(true))
+	if err != nil {
+		return fmt.Errorf("map the environment of the metrics indices: %w", err)
+	}
+	defer res.Body.Close()
+	if res.IsError() {
+		return fmt.Errorf("map the environment of the metrics indices: %s", res.Status())
 	}
 	return nil
 }

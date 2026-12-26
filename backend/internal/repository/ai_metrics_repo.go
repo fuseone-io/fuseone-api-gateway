@@ -35,9 +35,9 @@ func (r *AIMetricsRepository) BatchUpsertMinute(ctx context.Context, rows []mode
 				ts, route_id, route_name, consumer_name,
 				provider, model, requests,
 				prompt_tokens, completion_tokens, total_tokens,
-				estimated_cost_usd
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-			ON CONFLICT (ts, route_id, consumer_name, provider, model) DO UPDATE SET
+				estimated_cost_usd, environment_id
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+			ON CONFLICT (ts, environment_id, route_id, consumer_name, provider, model) DO UPDATE SET
 				route_name = EXCLUDED.route_name,
 				requests = ai_token_metrics_1m.requests + EXCLUDED.requests,
 				prompt_tokens = ai_token_metrics_1m.prompt_tokens + EXCLUDED.prompt_tokens,
@@ -48,7 +48,7 @@ func (r *AIMetricsRepository) BatchUpsertMinute(ctx context.Context, rows []mode
 			row.Ts, row.RouteID, row.RouteName, row.ConsumerName,
 			row.Provider, row.Model, row.Requests,
 			row.PromptTokens, row.CompletionTokens, row.TotalTokens,
-			row.EstimatedCostUSD,
+			row.EstimatedCostUSD, row.EnvironmentID,
 		)
 		if err != nil {
 			return fmt.Errorf("upsert row: %w", err)
@@ -133,6 +133,7 @@ func aiResolveFilter(f MetricsFilter) (table string, whereClause string, args []
 			args = append(args, f.ConsumerNames)
 		}
 	}
+	whereClause, args = withEnvironments(whereClause, args, f.Environments)
 	return
 }
 
@@ -268,16 +269,16 @@ func (r *AIMetricsRepository) TopModels(ctx context.Context, filter MetricsFilte
 
 func (r *AIMetricsRepository) RollupToHour(ctx context.Context) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
-		INSERT INTO ai_token_metrics_1h (ts, route_id, route_name, consumer_name, provider, model, requests, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd)
+		INSERT INTO ai_token_metrics_1h (ts, route_id, route_name, consumer_name, provider, model, requests, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, environment_id)
 		SELECT
 			date_trunc('hour', ts) as ts,
 			route_id, MAX(route_name), consumer_name, provider, model,
-			SUM(requests), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(estimated_cost_usd)
+			SUM(requests), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(estimated_cost_usd), environment_id
 		FROM ai_token_metrics_1m
 		WHERE ts < date_trunc('hour', NOW())
 			AND ts >= date_trunc('hour', NOW()) - INTERVAL '2 hours'
-		GROUP BY date_trunc('hour', ts), route_id, consumer_name, provider, model
-		ON CONFLICT (ts, route_id, consumer_name, provider, model) DO UPDATE SET
+		GROUP BY date_trunc('hour', ts), route_id, consumer_name, provider, model, environment_id
+		ON CONFLICT (ts, environment_id, route_id, consumer_name, provider, model) DO UPDATE SET
 			route_name = EXCLUDED.route_name,
 			requests = EXCLUDED.requests,
 			prompt_tokens = EXCLUDED.prompt_tokens,
@@ -293,16 +294,16 @@ func (r *AIMetricsRepository) RollupToHour(ctx context.Context) (int64, error) {
 
 func (r *AIMetricsRepository) RollupToDay(ctx context.Context) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
-		INSERT INTO ai_token_metrics_1d (ts, route_id, route_name, consumer_name, provider, model, requests, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd)
+		INSERT INTO ai_token_metrics_1d (ts, route_id, route_name, consumer_name, provider, model, requests, prompt_tokens, completion_tokens, total_tokens, estimated_cost_usd, environment_id)
 		SELECT
 			date_trunc('day', ts) as ts,
 			route_id, MAX(route_name), consumer_name, provider, model,
-			SUM(requests), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(estimated_cost_usd)
+			SUM(requests), SUM(prompt_tokens), SUM(completion_tokens), SUM(total_tokens), SUM(estimated_cost_usd), environment_id
 		FROM ai_token_metrics_1h
 		WHERE ts < date_trunc('day', NOW())
 			AND ts >= date_trunc('day', NOW()) - INTERVAL '2 days'
-		GROUP BY date_trunc('day', ts), route_id, consumer_name, provider, model
-		ON CONFLICT (ts, route_id, consumer_name, provider, model) DO UPDATE SET
+		GROUP BY date_trunc('day', ts), route_id, consumer_name, provider, model, environment_id
+		ON CONFLICT (ts, environment_id, route_id, consumer_name, provider, model) DO UPDATE SET
 			route_name = EXCLUDED.route_name,
 			requests = EXCLUDED.requests,
 			prompt_tokens = EXCLUDED.prompt_tokens,

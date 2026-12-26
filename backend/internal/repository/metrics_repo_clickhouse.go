@@ -30,7 +30,7 @@ func (r *ClickHouseMetricsRepository) BatchUpsertMinute(ctx context.Context, row
 		ts, route_id, route_name, consumer_name,
 		requests_total, status_2xx, status_3xx, status_4xx, status_5xx,
 		latency_sum, latency_count, latency_p50, latency_p95, latency_p99,
-		bandwidth_ingress, bandwidth_egress)`)
+		bandwidth_ingress, bandwidth_egress, environment_id)`)
 	if err != nil {
 		return fmt.Errorf("prepare batch: %w", err)
 	}
@@ -40,7 +40,7 @@ func (r *ClickHouseMetricsRepository) BatchUpsertMinute(ctx context.Context, row
 			row.Ts, row.RouteID, row.RouteName, row.ConsumerName,
 			uint32(row.RequestsTotal), uint32(row.Status2xx), uint32(row.Status3xx), uint32(row.Status4xx), uint32(row.Status5xx),
 			row.LatencySum, uint32(row.LatencyCount), row.LatencyP50, row.LatencyP95, row.LatencyP99,
-			uint64(row.BandwidthIngress), uint64(row.BandwidthEgress),
+			uint64(row.BandwidthIngress), uint64(row.BandwidthEgress), row.EnvironmentID,
 		); err != nil {
 			return fmt.Errorf("append row: %w", err)
 		}
@@ -94,6 +94,10 @@ func chResolveFilter(f MetricsFilter) (table string, whereClause string, args []
 			whereClause += " AND consumer_name IN (?)"
 			args = append(args, f.ConsumerNames)
 		}
+	}
+	if len(f.Environments) > 0 {
+		whereClause += " AND environment_id IN (?)"
+		args = append(args, f.Environments)
 	}
 	return
 }
@@ -318,10 +322,11 @@ func (r *ClickHouseMetricsRepository) RollupToHour(ctx context.Context) (int64, 
 				sum(latency_p95 * latency_count) / sum(latency_count), 0),
 			if(sum(latency_count) > 0,
 				sum(latency_p99 * latency_count) / sum(latency_count), 0),
-			sum(bandwidth_ingress), sum(bandwidth_egress)
+			sum(bandwidth_ingress), sum(bandwidth_egress),
+			environment_id
 		FROM metrics_1m
 		WHERE ts < toStartOfHour(now())
-		GROUP BY toStartOfHour(ts), route_id, consumer_name
+		GROUP BY toStartOfHour(ts), route_id, consumer_name, environment_id
 	`)
 	if err != nil {
 		return 0, fmt.Errorf("rollup to hour: %w", err)
@@ -346,10 +351,11 @@ func (r *ClickHouseMetricsRepository) RollupToDay(ctx context.Context) (int64, e
 				sum(latency_p95 * latency_count) / sum(latency_count), 0),
 			if(sum(latency_count) > 0,
 				sum(latency_p99 * latency_count) / sum(latency_count), 0),
-			sum(bandwidth_ingress), sum(bandwidth_egress)
+			sum(bandwidth_ingress), sum(bandwidth_egress),
+			environment_id
 		FROM metrics_1h
 		WHERE ts < toStartOfDay(now())
-		GROUP BY toStartOfDay(ts), route_id, consumer_name
+		GROUP BY toStartOfDay(ts), route_id, consumer_name, environment_id
 	`)
 	if err != nil {
 		return 0, fmt.Errorf("rollup to day: %w", err)

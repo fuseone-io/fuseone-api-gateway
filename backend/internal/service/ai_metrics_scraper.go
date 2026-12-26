@@ -310,6 +310,7 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 
 		rows = append(rows, model.AITokenRow{
 			Ts:               now,
+			EnvironmentID:    acc.env,
 			RouteID:          resolvedID,
 			RouteName:        routeName,
 			ConsumerName:     acc.consumerName,

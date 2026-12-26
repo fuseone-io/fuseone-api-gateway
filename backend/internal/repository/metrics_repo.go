@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -15,6 +16,9 @@ import (
 
 // MetricsFilter holds all parameters for a metrics query.
 type MetricsFilter struct {
+	// Environments the rows are of (uuid.Nil: a source no environment
+	// claims); empty, every environment's
+	Environments  []uuid.UUID
 	RouteIDs      []string
 	ConsumerNames []string
 	RangeStr      string    // preset: "1h","6h","24h","7d","30d"
@@ -60,9 +64,9 @@ func (r *MetricsRepository) BatchUpsertMinute(ctx context.Context, rows []model.
 				ts, route_id, route_name, consumer_name,
 				requests_total, status_2xx, status_3xx, status_4xx, status_5xx,
 				latency_sum, latency_count, latency_p50, latency_p95, latency_p99,
-				bandwidth_ingress, bandwidth_egress
-			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-			ON CONFLICT (ts, route_id, consumer_name) DO UPDATE SET
+				bandwidth_ingress, bandwidth_egress, environment_id
+			) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+			ON CONFLICT (ts, environment_id, route_id, consumer_name) DO UPDATE SET
 				requests_total = metrics_1m.requests_total + EXCLUDED.requests_total,
 				status_2xx = metrics_1m.status_2xx + EXCLUDED.status_2xx,
 				status_3xx = metrics_1m.status_3xx + EXCLUDED.status_3xx,
@@ -79,7 +83,7 @@ func (r *MetricsRepository) BatchUpsertMinute(ctx context.Context, rows []model.
 			row.Ts, row.RouteID, row.RouteName, row.ConsumerName,
 			row.RequestsTotal, row.Status2xx, row.Status3xx, row.Status4xx, row.Status5xx,
 			row.LatencySum, row.LatencyCount, row.LatencyP50, row.LatencyP95, row.LatencyP99,
-			row.BandwidthIngress, row.BandwidthEgress,
+			row.BandwidthIngress, row.BandwidthEgress, row.EnvironmentID,
 		)
 		if err != nil {
 			return fmt.Errorf("upsert row: %w", err)
@@ -168,7 +172,17 @@ func resolveFilter(f MetricsFilter) (table string, whereClause string, args []in
 			args = append(args, f.ConsumerNames)
 		}
 	}
+	whereClause, args = withEnvironments(whereClause, args, f.Environments)
 	return
+}
+
+// withEnvironments narrows a filter's WHERE clause to the environments
+// named, if any.
+func withEnvironments(where string, args []interface{}, envs []uuid.UUID) (string, []interface{}) {
+	if len(envs) == 0 {
+		return where, args
+	}
+	return where + fmt.Sprintf(" AND environment_id = ANY($%d)", len(args)+1), append(args, envs)
 }
 
 func (r *MetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter) ([]model.TimeSeriesPoint, error) {
@@ -377,7 +391,7 @@ func (r *MetricsRepository) RollupToHour(ctx context.Context) (int64, error) {
 			ts, route_id, route_name, consumer_name,
 			requests_total, status_2xx, status_3xx, status_4xx, status_5xx,
 			latency_sum, latency_count, latency_p50, latency_p95, latency_p99,
-			bandwidth_ingress, bandwidth_egress
+			bandwidth_ingress, bandwidth_egress, environment_id
 		)
 		SELECT
 			date_trunc('hour', ts),
@@ -393,11 +407,11 @@ func (r *MetricsRepository) RollupToHour(ctx context.Context) (int64, error) {
 				THEN SUM(latency_p95 * latency_count) / SUM(latency_count) ELSE 0 END,
 			CASE WHEN SUM(latency_count) > 0
 				THEN SUM(latency_p99 * latency_count) / SUM(latency_count) ELSE 0 END,
-			SUM(bandwidth_ingress), SUM(bandwidth_egress)
+			SUM(bandwidth_ingress), SUM(bandwidth_egress), environment_id
 		FROM metrics_1m
 		WHERE ts < date_trunc('hour', NOW())
-		GROUP BY date_trunc('hour', ts), route_id, consumer_name
-		ON CONFLICT (ts, route_id, consumer_name) DO UPDATE SET
+		GROUP BY date_trunc('hour', ts), route_id, consumer_name, environment_id
+		ON CONFLICT (ts, environment_id, route_id, consumer_name) DO UPDATE SET
 			requests_total = EXCLUDED.requests_total,
 			status_2xx = EXCLUDED.status_2xx,
 			status_3xx = EXCLUDED.status_3xx,
@@ -423,7 +437,7 @@ func (r *MetricsRepository) RollupToDay(ctx context.Context) (int64, error) {
 			ts, route_id, route_name, consumer_name,
 			requests_total, status_2xx, status_3xx, status_4xx, status_5xx,
 			latency_sum, latency_count, latency_p50, latency_p95, latency_p99,
-			bandwidth_ingress, bandwidth_egress
+			bandwidth_ingress, bandwidth_egress, environment_id
 		)
 		SELECT
 			date_trunc('day', ts),
@@ -439,11 +453,11 @@ func (r *MetricsRepository) RollupToDay(ctx context.Context) (int64, error) {
 				THEN SUM(latency_p95 * latency_count) / SUM(latency_count) ELSE 0 END,
 			CASE WHEN SUM(latency_count) > 0
 				THEN SUM(latency_p99 * latency_count) / SUM(latency_count) ELSE 0 END,
-			SUM(bandwidth_ingress), SUM(bandwidth_egress)
+			SUM(bandwidth_ingress), SUM(bandwidth_egress), environment_id
 		FROM metrics_1h
 		WHERE ts < date_trunc('day', NOW())
-		GROUP BY date_trunc('day', ts), route_id, consumer_name
-		ON CONFLICT (ts, route_id, consumer_name) DO UPDATE SET
+		GROUP BY date_trunc('day', ts), route_id, consumer_name, environment_id
+		ON CONFLICT (ts, environment_id, route_id, consumer_name) DO UPDATE SET
 			requests_total = EXCLUDED.requests_total,
 			status_2xx = EXCLUDED.status_2xx,
 			status_3xx = EXCLUDED.status_3xx,
