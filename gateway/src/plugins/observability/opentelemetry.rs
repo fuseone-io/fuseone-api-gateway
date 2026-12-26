@@ -497,16 +497,12 @@ impl OpenTelemetry {
     /// The request headers asked for by name or prefix, but those an auth
     /// plugin hid from the upstream.
     fn header_attributes(&self, req: &RequestInfo, ctx: &PluginCtx, out: &mut Vec<Attr>) {
+        if self.header_prefix_attributes.is_empty() {
+            return;
+        }
+        let headers = super::logged_headers(req.headers, ctx);
         let joined = |name: &str| {
-            if ctx
-                .remove_headers
-                .iter()
-                .any(|r| r.eq_ignore_ascii_case(name))
-            {
-                return None;
-            }
-            let values: Vec<&str> = req
-                .headers
+            let values: Vec<&str> = headers
                 .get_all(name)
                 .iter()
                 .filter_map(|v| v.to_str().ok())
@@ -516,7 +512,7 @@ impl OpenTelemetry {
         for key in &self.header_prefix_attributes {
             match key.strip_suffix('*').filter(|_| key.len() >= 2) {
                 Some(prefix) => {
-                    for name in req.headers.keys() {
+                    for name in headers.keys() {
                         if name.as_str().starts_with(prefix) {
                             if let Some(v) = joined(name.as_str()) {
                                 out.push((name.to_string(), AttrValue::Str(v)));
@@ -652,6 +648,13 @@ impl Plugin for OpenTelemetry {
             _ => "apisix",
         };
         let mut attributes = span.attributes.clone();
+        if super::hidden_header(ctx, "user-agent") {
+            attributes
+                .retain(|(k, _)| !matches!(k.as_str(), "http.user_agent" | "user_agent.original"));
+        }
+        if super::hidden_header(ctx, "host") {
+            attributes.retain(|(k, _)| k != "net.host.name");
+        }
         // the span started before the auth plugins hid their credentials
         if !ctx.remove_query_args.is_empty() {
             let target = super::logged_uri(req, ctx).into_owned();
@@ -909,6 +912,44 @@ mod tests {
                 assert!(has(s.as_bytes()), "{s} in the body");
             }
             assert!(!has(b"nope"));
+        });
+    }
+
+    #[test]
+    fn privacy_span_filters_cookie_variables_and_early_user_agent_attributes() {
+        use crate::plugins::auth::jwt_auth::JwtAuth;
+        let (addr, seen) = http_server(|_| http_response(200, &[], ""));
+        let p = OpenTelemetry::from_conf(&json!({"sampler":{"name":"always_on"},
+            "additional_attributes":["http_cookie","cookie_session","cookie_theme"],
+            "additional_header_prefix_attributes":["coo*","user-agent"]}))
+        .unwrap();
+        let mut ctx = ctx_with(metadata(&addr));
+        let req = Req::get("/")
+            .header("cookie", "theme=keep-me; session=fixture-cookie")
+            .header("user-agent", "fixture-agent");
+        let info = req.info();
+        block_on(async {
+            let consumers = Consumers::default();
+            p.access(&info, &mut ctx, &consumers);
+            ctx.remove_headers.push("User-Agent".into());
+            let auth =
+                JwtAuth::from_conf(&json!({"cookie":"session","hide_credentials":true})).unwrap();
+            auth.access(&info, &mut ctx, &consumers);
+            ctx.served = Some(Box::new(crate::plugins::observability::Served {
+                status: 401,
+                ..Default::default()
+            }));
+            p.log(&info, &mut ctx);
+            for _ in 0..100 {
+                if !seen.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let raw = seen.lock().unwrap()[0].clone();
+            assert!(raw.contains("keep-me"));
+            assert!(!raw.contains("fixture-cookie"));
+            assert!(!raw.contains("fixture-agent"));
         });
     }
 

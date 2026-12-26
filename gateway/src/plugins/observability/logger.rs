@@ -258,19 +258,27 @@ impl Logger {
 
     fn full(&self, req: &RequestInfo, ctx: &PluginCtx, s: &Served) -> Map<String, Value> {
         let request_uri = logged_uri(req, ctx);
+        let host = if super::hidden_header(ctx, "host") {
+            "-"
+        } else {
+            req.host
+        };
         let mut request = Map::new();
         request.insert(
             "url".into(),
             Value::from(format!(
                 "{}://{}:{}{request_uri}",
                 if req.https { "https" } else { "http" },
-                req.host,
+                host,
                 s.server_port
             )),
         );
         request.insert("uri".into(), Value::from(request_uri.into_owned()));
         request.insert("method".into(), Value::from(req.method));
-        request.insert("headers".into(), headers(&s.request_headers));
+        request.insert(
+            "headers".into(),
+            headers(&super::logged_headers(&s.request_headers, ctx)),
+        );
         request.insert(
             "querystring".into(),
             decode_form(logged_query(req, ctx).unwrap_or_default().as_bytes()),
@@ -307,7 +315,7 @@ impl Logger {
             log.insert("upstream".into(), Value::from(a.clone()));
         }
         if req.route_id.is_empty() {
-            log.insert("service_id".into(), Value::from(req.host));
+            log.insert("service_id".into(), Value::from(host));
         } else {
             log.insert(
                 "service_id".into(),
@@ -348,7 +356,7 @@ impl Logger {
             req.headers
         };
         let mut out = format!("{}\r\n", logged_request_line(&served.request_line, ctx));
-        for (k, v) in headers {
+        for (k, v) in super::logged_headers(headers, ctx).iter() {
             out.push_str(&format!(
                 "{}: {}\r\n",
                 k.as_str(),
@@ -687,6 +695,41 @@ mod tests {
         let o = l.original(&req.info(), &c).unwrap();
         assert!(o.starts_with("GET /items?color=blue HTTP/1.1\r\n"), "{o}");
         assert!(!o.contains("fixture-"), "{o}");
+    }
+
+    #[test]
+    fn privacy_jwt_cookie_keeps_the_other_cookies_in_log_variables() {
+        use crate::plugins::{auth::jwt_auth::JwtAuth, Consumers, Plugin};
+        let req = Req::get("/").header("cookie", "theme=dark; session=fixture-cookie; lang=pt");
+        let info = req.info();
+        let mut ctx = ctx();
+        let p = JwtAuth::from_conf(&json!({"cookie":"session","hide_credentials":true})).unwrap();
+        p.access(&info, &mut ctx, &Consumers::default());
+        let log = Logger::from_conf(
+            "t",
+            &json!({"log_format":{
+            "all":"$http_cookie","one":"$cookie_session","other":"$cookie_theme"}}),
+        )
+        .unwrap();
+        let entry = log.entry(&info, &ctx).unwrap();
+        assert_eq!(entry["other"], "dark");
+        assert_eq!(entry["all"], "theme=dark; lang=pt");
+        assert!(entry.get("one").is_none());
+    }
+
+    #[test]
+    fn privacy_unhidden_fields_keep_their_values() {
+        let req = Req::get("/?apikey=visible").header("cookie", "session=visible");
+        let log = Logger::from_conf(
+            "t",
+            &json!({"log_format":{
+            "all":"$http_cookie","one":"$cookie_session","q":"$arg_apikey"}}),
+        )
+        .unwrap();
+        let e = log.entry(&req.info(), &ctx()).unwrap();
+        assert_eq!(e["q"], "visible");
+        assert_eq!(e["one"], "visible");
+        assert_eq!(e["all"], "session=visible");
     }
 
     #[test]

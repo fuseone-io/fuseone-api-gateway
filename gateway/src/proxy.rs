@@ -553,6 +553,14 @@ fn request_line_len(req: &RequestHeader) -> usize {
     method.len() + 1 + req.uri.to_string().len() + 1 + version.len()
 }
 
+/// Access records and error summaries keep the client's original path.
+fn logged_target(req: &RequestHeader, ctx: &PluginCtx) -> String {
+    match req.uri.path_and_query() {
+        Some(pq) => without_query_args(pq.as_str(), &ctx.remove_query_args),
+        None => without_query_args(&req.uri.to_string(), &ctx.remove_query_args),
+    }
+}
+
 /// What the loggers know of a served request.
 fn served(session: &Session, ctx: &mut Ctx) -> observability::Served {
     let req = session.req_header();
@@ -605,6 +613,9 @@ fn access_record(
     use crate::logstore::{record::traceparent, Record};
     let req = session.req_header();
     let header = |name: &str| {
+        if observability::hidden_header(&ctx.plugin, name) {
+            return None;
+        }
         req.headers
             .get(name)
             .and_then(|v| v.to_str().ok())
@@ -626,12 +637,9 @@ fn access_record(
         service_id: route.and_then(|r| r.service_id.clone()),
         consumer: ctx.plugin.consumer_name().map(str::to_string),
         method: Some(req.method.to_string()),
-        host: (!ctx.norm_host.is_empty()).then(|| ctx.norm_host.clone()),
-        uri: Some(
-            req.uri
-                .path_and_query()
-                .map_or_else(|| req.uri.to_string(), |p| p.to_string()),
-        ),
+        host: (!ctx.norm_host.is_empty() && !observability::hidden_header(&ctx.plugin, "host"))
+            .then(|| ctx.norm_host.clone()),
+        uri: Some(logged_target(req, &ctx.plugin)),
         status: served.status,
         client_ip: ctx.client_ip.clone(),
         protocol: served.protocol.clone(),
@@ -1227,7 +1235,7 @@ impl ProxyHttp for Gateway {
             };
             match uri.parse() {
                 Ok(u) => up.set_uri(u),
-                Err(e) => warn!("route {}: invalid normalized uri {uri}: {e}", route.id),
+                Err(e) => warn!("route {}: invalid normalized uri: {e}", route.id),
             }
         }
         if p.upstream_uri.is_some() || !p.remove_query_args.is_empty() {
@@ -1236,7 +1244,7 @@ impl ProxyHttp for Gateway {
             let uri = without_query_args(uri, &p.remove_query_args);
             match uri.parse() {
                 Ok(u) => up.set_uri(u),
-                Err(e) => warn!("route {}: invalid rewritten uri {uri}: {e}", route.id),
+                Err(e) => warn!("route {}: invalid rewritten uri: {e}", route.id),
             }
         }
 
@@ -1403,6 +1411,21 @@ impl ProxyHttp for Gateway {
             }
         }
         Ok(())
+    }
+
+    fn request_summary(&self, session: &Session, ctx: &Ctx) -> String {
+        let hide_host = observability::hidden_header(&ctx.plugin, "host");
+        if ctx.plugin.remove_query_args.is_empty() && !hide_host {
+            return session.as_ref().request_summary();
+        }
+        let req = session.req_header();
+        let host = if hide_host { "-" } else { &ctx.norm_host };
+        format!(
+            "{} {}, Host: {}",
+            req.method,
+            logged_target(req, &ctx.plugin),
+            host
+        )
     }
 
     /// A client that hung up is logged at info, as nginx logs "client

@@ -338,6 +338,7 @@ impl HmacAuth {
         consumers: &Consumers,
         now: u64,
     ) -> Outcome {
+        ctx.redact_authorization |= self.hide_credentials;
         match self.validate(req, ctx, consumers, now) {
             Ok(consumer) => ctx.identify_consumer(consumer.clone()),
             Err(Failure::Status(status, message)) => {

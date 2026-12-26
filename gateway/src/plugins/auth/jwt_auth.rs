@@ -112,6 +112,7 @@ impl JwtAuth {
         }
         let v = req.cookie(&self.conf.cookie)?;
         if hide {
+            ctx.redact_cookies.push(self.conf.cookie.clone());
             let rest = without_cookie(req.header("cookie").unwrap_or_default(), &self.conf.cookie);
             ctx.set_headers.push(("cookie".into(), rest));
         }

@@ -111,27 +111,23 @@ impl Plugin for KeyAuth {
                 .get(k)
                 .ok_or("Invalid API key in request"),
         };
+        // A rejected request reaches the log phase too.
+        if self.hide_credentials {
+            self.hide(ctx);
+        }
         match found {
             Ok(consumer) => {
                 ctx.identify_consumer(consumer.clone());
-                if self.hide_credentials {
-                    self.hide(ctx);
-                }
                 Outcome::Continue
             }
-            Err(message) => {
-                if self.hide_credentials && self.anonymous_consumer.is_some() {
-                    self.hide(ctx);
-                }
-                auth::fail(
-                    self.anonymous_consumer.as_deref(),
-                    consumers,
-                    ctx,
-                    "apikey",
-                    &self.realm,
-                    message,
-                )
-            }
+            Err(message) => auth::fail(
+                self.anonymous_consumer.as_deref(),
+                consumers,
+                ctx,
+                "apikey",
+                &self.realm,
+                message,
+            ),
         }
     }
 }

@@ -335,31 +335,95 @@ fn header(map: &HeaderMap, name: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+pub(crate) fn hidden_header(ctx: &PluginCtx, name: &str) -> bool {
+    (ctx.redact_authorization && name.eq_ignore_ascii_case("authorization"))
+        || ctx
+            .remove_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(name))
+}
+
+/// Filter only the input of the log sink. Never copy arbitrary upstream
+/// replacements into variables that used to describe the client request.
+pub(crate) fn logged_headers<'a>(headers: &'a HeaderMap, ctx: &PluginCtx) -> Cow<'a, HeaderMap> {
+    let mut out = Cow::Borrowed(headers);
+    if ctx.redact_authorization && headers.contains_key("authorization") {
+        out.to_mut().remove("authorization");
+    }
+    for name in &ctx.remove_headers {
+        if headers.contains_key(name.as_str()) {
+            out.to_mut().remove(name.as_str());
+        }
+    }
+    if !ctx.redact_cookies.is_empty() && out.contains_key("cookie") {
+        let clean = out.to_mut();
+        clean.remove("cookie");
+        for value in headers.get_all("cookie") {
+            let Ok(value) = value.to_str() else { continue };
+            let kept = value
+                .split(';')
+                .map(str::trim)
+                .filter(|pair| {
+                    let name = pair.split_once('=').map_or(*pair, |(key, _)| key.trim());
+                    !pair.is_empty() && !ctx.redact_cookies.iter().any(|k| k == name)
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !kept.is_empty() {
+                if let Ok(v) = http::HeaderValue::from_str(&kept) {
+                    clean.append("cookie", v);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A variable of the log phase, typed as APISIX logs it: `status`,
 /// `request_time`, `bytes_sent`, `request_length` and the upstream times
 /// are numbers, everything else a string. None: the variable has no value.
 pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
-    let Some(s) = ctx.served.as_deref() else {
-        return crate::vars::get(name, req, ctx).map(|v| Value::from(v.into_owned()));
-    };
-    if let Some(st) = &s.stream {
-        return stream_var(name, req, ctx, s, st);
+    if let Some(s) = ctx.served.as_deref() {
+        if let Some(st) = &s.stream {
+            return stream_var(name, req, ctx, s, st);
+        }
     }
     let text = |v: String| Some(Value::from(v));
     if let Some(h) = name.strip_prefix("http_") {
-        let h = h.replace('_', "-");
-        if ctx
-            .remove_headers
-            .iter()
-            .any(|r| r.eq_ignore_ascii_case(&h))
-        {
+        if hidden_header(ctx, &h.replace('_', "-")) {
             return None;
         }
+    }
+    if name.starts_with("cookie_") || name.eq_ignore_ascii_case("http_cookie") {
+        let headers = logged_headers(req.headers, ctx);
+        let filtered = RequestInfo {
+            headers: &headers,
+            ..*req
+        };
+        return crate::vars::get(name, &filtered, ctx).map(|v| Value::from(v.into_owned()));
     }
     if let Some(a) = name.strip_prefix("arg_") {
         return crate::vars::arg(logged_query(req, ctx)?.as_ref(), a)
             .map(|v| Value::from(v.to_string()));
     }
+    match name {
+        "host" if hidden_header(ctx, "host") => return None,
+        "request_uri" => return text(logged_uri(req, ctx).into_owned()),
+        "args" | "query_string" => {
+            return logged_query(req, ctx).map(|q| Value::from(q.into_owned()))
+        }
+        "is_args" => {
+            return Some(Value::from(if logged_query(req, ctx).is_some() {
+                "?"
+            } else {
+                ""
+            }))
+        }
+        _ => {}
+    }
+    let Some(s) = ctx.served.as_deref() else {
+        return crate::vars::get(name, req, ctx).map(|v| Value::from(v.into_owned()));
+    };
     if let Some(h) = name.strip_prefix("sent_http_") {
         return header(&s.response_headers, h).map(Value::from);
     }
@@ -384,16 +448,6 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         "time_iso8601" => text(time_iso8601(s.start + s.request_time)),
         "time_local" => text(time_local(s.start + s.request_time)),
         "request" => text(logged_request_line(&s.request_line, ctx)),
-        "request_uri" => text(logged_uri(req, ctx).into_owned()),
-        "args" | "query_string" => logged_query(req, ctx).map(|q| Value::from(q.into_owned())),
-        "is_args" => text(
-            if logged_query(req, ctx).is_some() {
-                "?"
-            } else {
-                ""
-            }
-            .to_string(),
-        ),
         "server_protocol" => text(s.protocol.clone()),
         "server_addr" => text(s.server_addr.clone()),
         "server_port" => text(s.server_port.to_string()),

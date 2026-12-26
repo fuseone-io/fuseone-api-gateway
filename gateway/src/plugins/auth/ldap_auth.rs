@@ -100,6 +100,7 @@ impl LdapAuth {
         ctx: &mut PluginCtx,
         consumers: &Consumers,
     ) -> Outcome {
+        ctx.redact_authorization |= self.hide_credentials;
         let fail = |message| auth::unauthorized("Basic", &self.realm, message);
         let Some(header) = req.header("authorization") else {
             return fail("Missing authorization in request");
