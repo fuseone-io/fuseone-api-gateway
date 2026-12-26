@@ -20,8 +20,6 @@ if [ ! -f .env ]; then
 	cat >.env <<ENV
 TAG=$tag
 POSTGRES_PASSWORD=$(secret 24)
-APISIX_ADMIN_KEY=$(secret 24)
-APISIX_KEYRING=$(secret 8)
 JWT_SECRET=$(secret 32)
 SECRET_ENCRYPTION_KEY=$(secret 32)
 ADMIN_PASSWORD=$(secret 12)
@@ -81,9 +79,8 @@ db_cli() {
 		-e DATABASE_URL="postgres://gateway:$POSTGRES_PASSWORD@postgres:5432/fuseone_gateway?sslmode=disable" \
 		-v "$PWD/pki/ca.crt:/pki/ca.crt:ro" "$@"
 }
-# The bootstrap writes the comparison rule straight to APISIX: copy the whole
-# environment into Postgres (idempotent; later console changes write through).
-db_cli "$cp_image" import --env default
+# The environment is on fuseone-gw (the bootstrap set it): its configuration
+# is in Postgres already, nothing to import.
 
 if [ ! -f dp/demo-gw.crt ]; then
 	db_cli -v "$PWD/pki/ca.key:/pki/ca.key:ro" -v "$PWD/dp:/dp" "$cp_image" \
