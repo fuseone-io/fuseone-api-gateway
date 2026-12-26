@@ -169,7 +169,7 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 - [x] Review a source snapshot and diff against the last target deployment, when available
 - [x] Approval workflow: request → review → approve/reject
 - [x] Audit trail for all promotions
-- [ ] Deploy the reviewed snapshot or stop on drift. Execution currently reads the shared API definition again.
+- [x] Deploy the reviewed snapshot: edits made after the approval stay in the editable definition and out of the target
 - [ ] Roll back a promotion directly from its deployment record
 
 ### 4.3 API Revision Diff
@@ -456,7 +456,7 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 | **Phase 1** | Troubleshooting & Observability | ✅ Complete | Eliminates #1 competitive gap |
 | **Phase 2** | Custom Plugins (Callout, Masking, Threat) | ✅ Complete | Enables enterprise patterns |
 | **Phase 3** | Analytics & Monitoring | ✅ Complete | Self-contained, no Grafana needed |
-| **Phase 4** | Multi-Environment & Governance | Partial | Reviewed snapshot deployment and promotion rollback pending |
+| **Phase 4** | Multi-Environment & Governance | Partial | Promotion rollback pending (#120) |
 | **Phase 5** | Developer Portal | ✅ Complete | Required for external API programs |
 | **Phase 6** | Advanced Features | ✅ Complete | Differentiation & polish |
 | **Phase 7** | AI Gateway | ✅ Complete | Next-gen AI/LLM capabilities |

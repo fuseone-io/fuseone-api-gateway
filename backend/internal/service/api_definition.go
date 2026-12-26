@@ -135,6 +135,23 @@ type flowRouteMapping struct {
 
 // Deploy pushes the API definition to APISIX for the given environment.
 func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID) (*model.ApiDefinition, error) {
+	return s.deploy(ctx, id, envID, deployedBy, nil)
+}
+
+// DeploySnapshot deploys definition, a snapshot of the API's definition
+// (a promotion's approved one), to envID. When it differs from the editable
+// definition, the editable one is left as it is: edits made since the
+// snapshot are kept, still to be deployed, and only the environment's
+// deployment record holds the snapshot.
+func (s *ApiDefinitionService) DeploySnapshot(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, definition json.RawMessage) (*model.ApiDefinition, error) {
+	if len(definition) == 0 {
+		return nil, fmt.Errorf("deploying a snapshot: no definition")
+	}
+	return s.deploy(ctx, id, envID, deployedBy, definition)
+}
+
+// deploy deploys the API's editable definition, or snapshot when one is given.
+func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, snapshot json.RawMessage) (*model.ApiDefinition, error) {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -142,8 +159,20 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 	if existing == nil {
 		return nil, fmt.Errorf("not found")
 	}
-	// Before anything is written to the gateway.
-	if err := refuseGraphQLMatch(existing.Definition); err != nil {
+	definition := existing.Definition
+	// pinned: a snapshot other than the editable definition goes out.
+	pinned := false
+	if snapshot != nil {
+		same, err := sameJSON(snapshot, existing.Definition)
+		if err != nil {
+			return nil, fmt.Errorf("comparing the snapshot: %w", err)
+		}
+		definition, pinned = snapshot, !same
+	}
+
+	// Only validate what will be sent. A promotion may carry a legacy
+	// GraphQL filter, or the editor may have acquired one since approval.
+	if err := refuseGraphQLMatch(definition); err != nil {
 		return nil, err
 	}
 
@@ -181,8 +210,23 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		Labels    map[string]string `json:"labels"`
 	}
 
-	if err := json.Unmarshal(existing.Definition, &def); err != nil {
+	if err := json.Unmarshal(definition, &def); err != nil {
 		return nil, fmt.Errorf("parsing definition: %w", err)
+	}
+
+	// The routes this environment holds from its last deployment, read
+	// before anything is written to the gateway.
+	var envRouteIDs []string
+	if s.deployRepo != nil && envID != uuid.Nil {
+		prev, err := s.deployRepo.GetByAPIAndEnv(ctx, id, envID)
+		if err != nil {
+			return nil, fmt.Errorf("reading the environment's deployment: %w", err)
+		}
+		if prev != nil && len(prev.RouteIDs) > 0 {
+			if err := json.Unmarshal(prev.RouteIDs, &envRouteIDs); err != nil {
+				return nil, fmt.Errorf("reading the environment's deployment: %w", err)
+			}
+		}
 	}
 
 	// Default routing mode — "none" means no version in URI or headers
@@ -224,11 +268,14 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		}
 	}
 
-	// Track existing route IDs for cleanup
+	// Track existing route IDs for cleanup: the API's last deployment's,
+	// and this environment's own (a promotion's snapshot may have put
+	// others there).
 	var oldRouteIDs []string
 	if existing.RouteIDs != nil {
 		json.Unmarshal(existing.RouteIDs, &oldRouteIDs)
 	}
+	oldRouteIDs = append(oldRouteIDs, envRouteIDs...)
 
 	// Create/update routes — each flow may generate multiple routes
 	allNewRouteIDs := make([]string, 0, len(def.Flows)*3)
@@ -426,7 +473,20 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 	// The gateway has the new configuration. Remember what it created
 	// first: should recording the deployment fail, deploying again updates
 	// the same service and routes. It is synced only once recorded.
-	updatedDef := updateDefinitionWithRouteIDs(existing.Definition, serviceID, flowMappings)
+	updatedDef := updateDefinitionWithRouteIDs(definition, serviceID, flowMappings)
+	if pinned {
+		// The editable definition is not what went out: only the
+		// environment records the snapshot.
+		if s.deployRepo != nil && envID != uuid.Nil {
+			if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
+				return nil, fmt.Errorf("recording deployment: %w", err)
+			}
+		}
+		if s.deployed != nil {
+			s.deployed(ctx, id)
+		}
+		return s.repo.GetByID(ctx, id)
+	}
 	if err := s.repo.Update(ctx, id, existing.Name, existing.Description, updatedDef, "out_of_sync"); err != nil {
 		return nil, fmt.Errorf("updating definition after deploy: %w", err)
 	}
@@ -1058,4 +1118,17 @@ func updateDefinitionWithRouteIDs(definition json.RawMessage, serviceID string, 
 		return definition
 	}
 	return updated
+}
+
+// sameJSON tells whether a and b hold the same JSON value, whatever their
+// spacing and key order.
+func sameJSON(a, b json.RawMessage) (bool, error) {
+	var x, y any
+	if err := json.Unmarshal(a, &x); err != nil {
+		return false, err
+	}
+	if err := json.Unmarshal(b, &y); err != nil {
+		return false, err
+	}
+	return jsonEqual(x, y), nil
 }

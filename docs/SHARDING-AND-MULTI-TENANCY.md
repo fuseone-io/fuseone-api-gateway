@@ -119,7 +119,7 @@ Deploy logic: auto-deploy to environments whose tags match
 
 **What it means:** A single API definition deployed to multiple regions, but each region routes to its own backend. The editable API definition is shared. Each environment has its own gateway resources and deployment record.
 
-**Review and execution.** The promotion captures the source deployment for review, falling back to the current definition if the source has no snapshot. Execution calls `Deploy` by API ID and reads the current definition again. It can publish edits made after approval. Freeze edits, compare the current definition with the reviewed snapshot and verify the target upstream before execution. Stop and review again if they differ.
+**Review and execution.** The promotion captures the source deployment for review, falling back to the current definition if the source has no snapshot. Execution deploys that snapshot (`DeploySnapshot`), not the definition as it is now. Edits made after the approval stay in the editable definition, still to be deployed, and only the target's deployment record holds the snapshot. Verify the target upstream before execution: the snapshot carries the source's endpoints.
 
 **Gap:** Promotion does not select a region-specific upstream. Gravitee's tenant model automates this — the API definition includes multiple endpoints tagged by tenant, and the gateway picks the right one automatically.
 

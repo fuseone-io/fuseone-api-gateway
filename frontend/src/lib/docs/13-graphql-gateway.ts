@@ -50,7 +50,7 @@ Use os plugins \`graphql-depth-limit\` e \`graphql-complexity\` para limitar o c
         {
           id: "matching-graphql",
           title: "Matching de Operações GraphQL",
-          body: `> **O deploy recusa filtros GraphQL.** O editor permite definir operação, nome e campos raiz, mas o API Gateway ainda não aplica esses filtros. O deploy de uma API com um flow que use algum deles falha com o erro \`GRAPHQL_MATCH_UNSUPPORTED\` (HTTP 422), e nada é publicado no ambiente. Uma promoção dessa API também falha.
+          body: `> **O deploy recusa filtros GraphQL.** O editor permite definir operação, nome e campos raiz, mas o API Gateway ainda não aplica esses filtros. O deploy de uma API com um flow que use algum deles falha com o erro \`GRAPHQL_MATCH_UNSUPPORTED\` (HTTP 422), e nada é publicado no ambiente. Em uma promoção, o backend valida o snapshot aprovado. Se ele contiver filtros GraphQL, a execução falha mesmo que os campos já tenham sido limpos no editor. Um filtro adicionado só ao rascunho depois da aprovação não bloqueia um snapshot sem filtros.
 
 Para implantar, limpe os campos de GraphQL Matching do flow. Não use esses campos para conceder acesso, separar tráfego de leitura e escrita, escolher um upstream ou decidir o que armazenar em cache.`,
         },
