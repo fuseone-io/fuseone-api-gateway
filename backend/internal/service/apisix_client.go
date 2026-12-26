@@ -8,33 +8,33 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"go.uber.org/zap"
 	"io"
 	"net/http"
-	"time"
 
-	"go.uber.org/zap"
-
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
+// APISIXClient speaks the Admin API's shape (the console, its handlers and
+// services were written against it) to the gateway store in Postgres. No
+// request leaves the process: there is no Admin API to dial.
 type APISIXClient struct {
-	baseURL    string
-	apiKey     string
-	controlURL string
-	httpClient *http.Client
-	logger     *zap.Logger
+	logger *zap.Logger
+
+	// transport answers in place of the store (NewAPISIXClientWith); tests
+	// use it to stand an Admin API in.
+	transport http.RoundTripper
 
 	sealer *sealing.Sealer
 
-	// store answers the requests of an environment on fuseone-gw, in place
-	// of APISIX (NewStoreAdminClient); storeFor picks it per request (the
-	// fallback client follows the default environment's engine).
+	// store answers an environment's requests (NewStoreAdminClient);
+	// storeFor picks it per request (the fallback client follows the
+	// default environment).
 	store    *storeAdmin
 	storeFor func(context.Context) *storeAdmin
 }
 
-// admin is the store answering this request, nil when APISIX does.
+// admin is the store answering this request, nil when there is none.
 func (c *APISIXClient) admin(ctx context.Context) *storeAdmin {
 	if c.store != nil {
 		return c.store
@@ -50,17 +50,17 @@ func (c *APISIXClient) admin(ctx context.Context) *storeAdmin {
 // sealer certificates are recorded without keys (data planes skip them).
 func (c *APISIXClient) SetSealer(s *sealing.Sealer) { c.sealer = s }
 
-func NewAPISIXClient(cfg *config.APISIXConfig, logger *zap.Logger) *APISIXClient {
-	return &APISIXClient{
-		baseURL:    cfg.AdminURL,
-		apiKey:     cfg.APIKey,
-		controlURL: cfg.ControlURL,
-		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
-		},
-		logger: logger,
-	}
+// NewAPISIXClientWith makes a client whose requests rt answers in process:
+// Admin API paths under /apisix/admin, the upstream health under
+// /v1/healthcheck. It exists for tests; the gateway-api's clients come from
+// the registry, on the store.
+func NewAPISIXClientWith(rt http.RoundTripper, logger *zap.Logger) *APISIXClient {
+	return &APISIXClient{transport: rt, logger: logger}
 }
+
+// errNoStore is the answer of a client with nothing to answer from: no
+// store (no default environment, or none set) and no transport.
+var errNoStore = fmt.Errorf("gateway store unavailable for this environment")
 
 type APISIXNode struct {
 	Key           string          `json:"key"`
@@ -91,23 +91,18 @@ func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Read
 		}
 		return admin.RoundTrip(req)
 	}
-	if c.storeFor != nil {
-		return nil, fmt.Errorf("default gateway environment unavailable")
+	if c.transport == nil {
+		return nil, errNoStore
 	}
-	url := c.baseURL + "/apisix/admin" + path
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	req, err := http.NewRequestWithContext(ctx, method, storeBase+"/apisix/admin"+path, body)
 	if err != nil {
 		return nil, fmt.Errorf("creating request: %w", err)
 	}
-
-	req.Header.Set("X-API-KEY", c.apiKey)
 	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.transport.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("executing request: %w", err)
 	}
-
 	return resp, nil
 }
 
@@ -287,22 +282,21 @@ func (c *APISIXClient) ReloadPlugins(ctx context.Context) error {
 	return nil
 }
 
-// Control API methods (port 9090, no auth required)
-
+// GetUpstreamHealth is the environment's upstream health in the shape of
+// APISIX's Control API (/v1/healthcheck), from its data planes' reports.
 func (c *APISIXClient) GetUpstreamHealth(ctx context.Context) (json.RawMessage, error) {
 	if a := c.admin(ctx); a != nil {
 		return a.upstreamHealth(ctx)
 	}
-	if c.storeFor != nil {
-		return nil, fmt.Errorf("default gateway environment unavailable")
+	if c.transport == nil {
+		return nil, errNoStore
 	}
-	url := c.controlURL + "/v1/healthcheck"
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, storeBase+"/v1/healthcheck", nil)
 	if err != nil {
 		return nil, fmt.Errorf("creating control request: %w", err)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	resp, err := c.transport.RoundTrip(req)
 	if err != nil {
 		return nil, fmt.Errorf("calling control API: %w", err)
 	}

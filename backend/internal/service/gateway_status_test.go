@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -89,7 +89,7 @@ func TestGatewayStatusOfAnEnvironmentOnAPISIX(t *testing.T) {
 		_, _ = w.Write([]byte(`{"total":0,"list":[]}`))
 	}))
 	defer srv.Close()
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	client := NewAPISIXClientWith(testadmin.Transport(srv.URL, ""), zap.NewNop())
 	if got := client.GatewayStatus(context.Background()); got != "healthy" {
 		t.Fatalf("answering: %s", got)
 	}
@@ -104,7 +104,7 @@ func TestGatewayStatusOfAnEnvironmentOnAPISIX(t *testing.T) {
 func TestRegistryStoreClientsTellTheGatewayStatus(t *testing.T) {
 	gw := uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{gw: {ID: gw, IsDefault: true, Engine: EngineFuseoneGW}}}
-	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{}, zap.NewNop())
+	reg := NewAPISIXClientRegistry(envs, zap.NewNop())
 	reg.SetStore(newMemStore(gw))
 	seen, served := time.Now(), int64(1)
 	reg.SetDataPlanes(planesOf{gw: {{Name: "a", CertExpiresAt: seen.Add(time.Hour), LastSeenAt: &seen, AppliedRevision: &served}}})

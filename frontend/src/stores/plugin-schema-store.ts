@@ -7,12 +7,12 @@ import { jsonSchemaToFormDef } from "@/components/flow/schema-to-form"
 import type { PluginFormDef } from "@/lib/plugin-forms"
 import { useEnvironmentStore } from "@/stores/environment-store"
 
-// Plugin schemas differ by gateway engine (and version), so the forms made
-// from them are kept per environment, its engine and the plugin.
+// Plugin schemas can differ by the gateway's version, so the forms made
+// from them are kept per environment and plugin.
 export function schemaKey(plugin: string): string {
   const env = useEnvironmentStore.getState().activeEnvironment()
   const id = env?.id ?? useEnvironmentStore.getState().activeEnvironmentId ?? ""
-  return `${id}|${env?.engine ?? "apisix"}|${plugin}`
+  return `${id}|${plugin}`
 }
 
 interface PluginSchemaState {

@@ -6,15 +6,12 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -23,7 +20,7 @@ import (
 // SystemPolicies instance. The recording Admin API protects its own state.
 func TestPolicyReviewConcurrentSaveAndTracing(t *testing.T) {
 	s := newPolicySetup(t)
-	s.sp.SetEnvironments(policyEnvs{s.apisix}, s.sp.clients)
+	s.sp.SetEnvironments(policyEnvs{s.edge}, s.sp.clients)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	start := make(chan struct{})
@@ -31,7 +28,7 @@ func TestPolicyReviewConcurrentSaveAndTracing(t *testing.T) {
 	go func() {
 		<-start
 		for range 8 {
-			if err := s.sp.EnsureIn(ctx, s.apisix); err != nil {
+			if err := s.sp.EnsureIn(ctx, s.edge); err != nil {
 				done <- err
 				return
 			}
@@ -161,8 +158,13 @@ func TestSystemPoliciesStartWithThePersistedTracing(t *testing.T) {
 	if flow.Plugins["request-id"] == nil || flow.Plugins["opentelemetry"] != nil {
 		t.Errorf("system flow plugins with tracing saved off: %v", flow.Plugins)
 	}
-	if s.admin.wrote("plugin_metadata/opentelemetry") {
-		t.Error("tracing metadata written with tracing saved off")
+	for _, env := range []model.Environment{s.gw, s.edge} {
+		s.store.mu.Lock()
+		_, meta := s.store.bucket(env.ID, "plugin_metadata")["opentelemetry"]
+		s.store.mu.Unlock()
+		if meta {
+			t.Errorf("tracing metadata written on %s with tracing saved off", env.Slug)
+		}
 	}
 	if s.sp.Current().Enabled {
 		t.Error("the instance's memory did not follow the persisted setting")
@@ -181,34 +183,7 @@ func TestSystemPoliciesUnlistedEnvironmentsWriteNothing(t *testing.T) {
 	s := newPolicySetup(t)
 	s.sp.SetEnvironments(failingEnvs{}, s.sp.clients)
 	_ = s.sp.EnsureSystemGlobalRules(context.Background())
-	if n := s.fallback.count() + s.admin.count(); n != 0 {
+	if n := s.fallback.count() + s.written(s.gw) + s.written(s.edge); n != 0 {
 		t.Errorf("%d writes with the environments unknown", n)
-	}
-}
-
-// An Admin API moved on another replica: the client cached for the old
-// address is not used.
-func TestRegistryClientForFollowsAnAddressChange(t *testing.T) {
-	old, moved := &policyAdmin{}, &policyAdmin{}
-	oldSrv, movedSrv := httptest.NewServer(old), httptest.NewServer(moved)
-	defer oldSrv.Close()
-	defer movedSrv.Close()
-	registry := NewAPISIXClientRegistry(nil, &config.APISIXConfig{}, zap.NewNop())
-	env := model.Environment{ID: uuid.New(), Slug: "edge", Engine: EngineAPISIX, AdminURL: oldSrv.URL}
-	first, err := registry.ClientFor(context.Background(), env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if again, _ := registry.ClientFor(context.Background(), env); again != first {
-		t.Error("an unchanged environment got a new client")
-	}
-	env.AdminURL = movedSrv.URL
-	sp := NewSystemPolicies(registry.Fallback(), &config.TracingConfig{}, zap.NewNop())
-	sp.SetEnvironments(policyEnvs{env}, registry)
-	if err := sp.EnsureIn(context.Background(), env); err != nil {
-		t.Fatal(err)
-	}
-	if old.count() != 0 || !moved.wrote("global_rules/"+SystemGlobalRuleID) {
-		t.Errorf("writes: old address %d, new address %d", old.count(), moved.count())
 	}
 }

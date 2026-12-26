@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -17,7 +18,6 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/testdb"
@@ -96,7 +96,7 @@ func newSubSetup(t *testing.T) *subSetup {
 		*admin = &consumerAdmin{consumers: map[string]map[string]any{"alice": {"username": "alice"}}}
 		srv := httptest.NewServer(*admin)
 		t.Cleanup(srv.Close)
-		clients[env] = NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+		clients[env] = NewAPISIXClientWith(testadmin.Transport(srv.URL, ""), zap.NewNop())
 	}
 	s.svc = NewSubscriptionService(s.subs, s.deploys, repository.NewEnvironmentRepository(pool), clients, zap.NewNop())
 	return s

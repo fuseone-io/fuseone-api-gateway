@@ -13,8 +13,6 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-
-	"github.com/fuseone/api-gateway/internal/config"
 )
 
 // fakeSecretsAdmin is the secrets resource of an APISIX Admin API.
@@ -65,7 +63,7 @@ func secretManagerRouter(t *testing.T) (*gin.Engine, *fakeSecretsAdmin, *fakeAud
 	srv := httptest.NewServer(admin)
 	t.Cleanup(srv.Close)
 	audit := &fakeAuditor{}
-	h := NewGatewaySecretManagerHandler(fallbackRegistry(&config.APISIXConfig{AdminURL: srv.URL}), audit)
+	h := NewGatewaySecretManagerHandler(fallbackRegistry(srv.URL, ""), audit)
 	r := gin.New()
 	g := r.Group("/secret-managers")
 	g.GET("", h.List)

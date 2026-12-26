@@ -23,7 +23,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/service"
 )
 
@@ -117,12 +116,7 @@ func mockAPISIXAdminRoutes(t *testing.T, routes map[string]json.RawMessage) *htt
 }
 
 func newMockAPISIXClient(url string) *service.APISIXClient {
-	cfg := &config.APISIXConfig{
-		AdminURL:   url,
-		APIKey:     "test-key",
-		ControlURL: "http://localhost:9090",
-	}
-	return fallbackRegistry(cfg).Fallback()
+	return fallbackRegistry(url, "http://localhost:9090").Fallback()
 }
 
 func baseUpstream() map[string]interface{} {

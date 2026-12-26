@@ -23,7 +23,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/pluginschemas"
 	"github.com/fuseone/api-gateway/internal/repository"
@@ -31,27 +30,37 @@ import (
 	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
-// memStore is the environment's configuration in memory, as the Postgres
-// repository keeps it: kind -> id -> value.
+// memStore is the configuration of an environment (or of the few given)
+// in memory, as the Postgres repository keeps it: kind -> id -> value.
 type memStore struct {
-	mu     sync.Mutex
-	env    uuid.UUID
-	kinds  map[string]map[string]json.RawMessage
+	mu    sync.Mutex
+	env   uuid.UUID
+	kinds map[string]map[string]json.RawMessage
+	// others are the other environments' kinds
+	others map[uuid.UUID]map[string]map[string]json.RawMessage
 	writes int
 }
 
-func newMemStore(env uuid.UUID) *memStore {
-	return &memStore{env: env, kinds: map[string]map[string]json.RawMessage{}}
+func newMemStore(env uuid.UUID, others ...uuid.UUID) *memStore {
+	m := &memStore{env: env, kinds: map[string]map[string]json.RawMessage{},
+		others: map[uuid.UUID]map[string]map[string]json.RawMessage{}}
+	for _, o := range others {
+		m.others[o] = map[string]map[string]json.RawMessage{}
+	}
+	return m
 }
 
 func (m *memStore) bucket(env uuid.UUID, kind string) map[string]json.RawMessage {
+	kinds := m.kinds
 	if env != m.env {
-		panic("wrong environment")
+		if kinds = m.others[env]; kinds == nil {
+			panic("wrong environment")
+		}
 	}
-	if m.kinds[kind] == nil {
-		m.kinds[kind] = map[string]json.RawMessage{}
+	if kinds[kind] == nil {
+		kinds[kind] = map[string]json.RawMessage{}
 	}
-	return m.kinds[kind]
+	return kinds[kind]
 }
 
 func (m *memStore) list(env uuid.UUID, kind string) []json.RawMessage {
@@ -483,9 +492,9 @@ func TestRegistryServesEnvironmentsOnFuseoneGatewayFromTheStore(t *testing.T) {
 	gw, old := uuid.New(), uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{
 		gw:  {ID: gw, IsDefault: true, Engine: EngineFuseoneGW},
-		old: {ID: old, AdminURL: srv.URL, Engine: EngineAPISIX},
+		old: {ID: old, AdminURL: srv.URL, Engine: EngineFuseoneGW},
 	}}
-	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	reg := NewAPISIXClientRegistry(envs, zap.NewNop())
 	store := newMemStore(gw)
 	reg.SetStore(store)
 	ctx := context.Background()

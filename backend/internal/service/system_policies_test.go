@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -42,7 +43,7 @@ func TestEnsureSystemGlobalRules_CreatesWhenMissing(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
+	client := NewAPISIXClientWith(testadmin.Transport(mock.URL, ""), zap.NewNop())
 	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
@@ -93,7 +94,7 @@ func TestEnsureSystemGlobalRules_SkipsWhenExists(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
+	client := NewAPISIXClientWith(testadmin.Transport(mock.URL, ""), zap.NewNop())
 	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
@@ -125,7 +126,7 @@ func TestEnsureSystemGlobalRules_RequestIdConfig(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
+	client := NewAPISIXClientWith(testadmin.Transport(mock.URL, ""), zap.NewNop())
 	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
@@ -157,7 +158,7 @@ func TestEnsureSystemGlobalRules_HandlesAPIError(t *testing.T) {
 	}))
 	defer mock.Close()
 
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
+	client := NewAPISIXClientWith(testadmin.Transport(mock.URL, ""), zap.NewNop())
 	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 
 	err := sp.EnsureSystemGlobalRules(context.Background())
@@ -188,7 +189,7 @@ func TestSystemPoliciesAreAFlowOnTheFuseoneGateway(t *testing.T) {
 	env := uuid.New()
 	store := newMemStore(env)
 	store.bucket(env, "global_rules")[SystemGlobalRuleID] = json.RawMessage(`{"id":"fuseone_platform","plugins":{"request-id":{}}}`)
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: mock.URL, APIKey: "test"}, zap.NewNop())
+	client := NewAPISIXClientWith(testadmin.Transport(mock.URL, ""), zap.NewNop())
 	sp := NewSystemPolicies(client, &config.TracingConfig{Enabled: true, SampleRate: 1}, zap.NewNop())
 	sp.SetFlowStore(store, func(context.Context) (uuid.UUID, bool) { return env, true })
 

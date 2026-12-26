@@ -15,7 +15,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/service"
 	"go.uber.org/zap"
@@ -342,8 +341,7 @@ func TestToggleDebug_Enable(t *testing.T) {
 	}))
 	defer apisixServer.Close()
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, nil, zap.NewNop(), "http://localhost:8080/internal/debug-logs")
 	router := setupDebugRouter(h)
@@ -413,8 +411,7 @@ func TestToggleDebug_Disable(t *testing.T) {
 	}))
 	defer apisixServer.Close()
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, nil, zap.NewNop(), callbackURL)
 	router := setupDebugRouter(h)
@@ -455,8 +452,7 @@ func TestDebugStatus(t *testing.T) {
 	}))
 	defer apisixServer.Close()
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, nil, zap.NewNop(), callbackURL)
 	router := setupDebugRouter(h)
@@ -519,8 +515,7 @@ func TestToggleApiDebug_EnablesAllRoutes(t *testing.T) {
 		},
 	}
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, mockDefs, zap.NewNop(), callbackURL)
 	router := setupDebugRouter(h)
@@ -575,8 +570,7 @@ func TestApiDebugStatus(t *testing.T) {
 		},
 	}
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, mockDefs, zap.NewNop(), callbackURL)
 	router := setupDebugRouter(h)
@@ -632,8 +626,7 @@ func TestToggleDebug_EnableWithCaptureOptions(t *testing.T) {
 	}))
 	defer apisixServer.Close()
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, nil, zap.NewNop(), callbackURL)
 	router := setupDebugRouter(h)
@@ -692,8 +685,7 @@ func TestApiDebugStatus_ReturnsCaptureOptions(t *testing.T) {
 		},
 	}
 
-	cfg := &config.APISIXConfig{AdminURL: apisixServer.URL, APIKey: "test-key", ControlURL: "http://localhost:9090"}
-	apisixClient := fallbackRegistry(cfg)
+	apisixClient := fallbackRegistry(apisixServer.URL, "http://localhost:9090")
 	hub := service.NewDebugHub()
 	h := NewDebugLogHandler(nil, hub, apisixClient, nil, mockDefs, zap.NewNop(), callbackURL)
 	router := setupDebugRouter(h)

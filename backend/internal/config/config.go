@@ -13,7 +13,6 @@ import (
 type Config struct {
 	Server        ServerConfig        `mapstructure:"server"`
 	Database      DatabaseConfig      `mapstructure:"database"`
-	APISIX        APISIXConfig        `mapstructure:"apisix"`
 	Auth          AuthConfig          `mapstructure:"auth"`
 	Secrets       SecretsConfig       `mapstructure:"secrets"`
 	Metrics       MetricsConfig       `mapstructure:"metrics"`
@@ -54,7 +53,7 @@ type TracingConfig struct {
 	RetentionDays    int     `mapstructure:"retention_days"`
 	BufferSize       int     `mapstructure:"buffer_size"`
 	FlushIntervalSec int     `mapstructure:"flush_interval_sec"`
-	CollectorAddress string  `mapstructure:"collector_address"` // OTLP collector address for APISIX (host:port)
+	CollectorAddress string  `mapstructure:"collector_address"` // OTLP collector address for the gateway (host:port)
 }
 
 type KafkaConfig struct {
@@ -119,12 +118,6 @@ func (d DatabaseConfig) DSN() string {
 		d.User, d.Password, d.Host, d.Port, d.Name, d.SSLMode)
 }
 
-type APISIXConfig struct {
-	AdminURL   string `mapstructure:"admin_url"`
-	APIKey     string `mapstructure:"api_key"`
-	ControlURL string `mapstructure:"control_url"`
-}
-
 type AuthConfig struct {
 	JWTSecret         string `mapstructure:"jwt_secret"`
 	JWTExpiryMinutes  int    `mapstructure:"jwt_expiry_minutes"`
@@ -157,11 +150,6 @@ func Load() (*Config, error) {
 	v.SetDefault("database.max_conns", 10)
 	v.SetDefault("database.min_conns", 2)
 
-	// APISIX defaults
-	v.SetDefault("apisix.admin_url", "http://localhost:9180")
-	v.SetDefault("apisix.api_key", "")
-	v.SetDefault("apisix.control_url", "http://localhost:9090")
-
 	// Auth defaults
 	v.SetDefault("auth.jwt_secret", "")
 	v.SetDefault("auth.jwt_expiry_minutes", 60)
@@ -172,7 +160,7 @@ func Load() (*Config, error) {
 
 	// Metrics defaults
 	v.SetDefault("metrics.enabled", true)
-	v.SetDefault("metrics.scrape_url", "http://localhost:9091/apisix/prometheus/metrics")
+	v.SetDefault("metrics.scrape_url", "http://localhost:9091/metrics")
 	v.SetDefault("metrics.scrape_interval_sec", 15)
 	v.SetDefault("metrics.flush_interval_sec", 60)
 	v.SetDefault("metrics.ttl_1m_days", 7)
@@ -201,9 +189,6 @@ func Load() (*Config, error) {
 	v.BindEnv("database.user", "DB_USER")
 	v.BindEnv("database.password", "DB_PASSWORD")
 	v.BindEnv("database.sslmode", "DB_SSLMODE")
-	v.BindEnv("apisix.admin_url", "APISIX_ADMIN_URL")
-	v.BindEnv("apisix.api_key", "APISIX_API_KEY")
-	v.BindEnv("apisix.control_url", "APISIX_CONTROL_URL")
 	v.BindEnv("auth.jwt_secret", "JWT_SECRET")
 	v.BindEnv("auth.jwt_expiry_minutes", "JWT_EXPIRY_MINUTES")
 	v.BindEnv("auth.refresh_expiry_days", "REFRESH_EXPIRY_DAYS")

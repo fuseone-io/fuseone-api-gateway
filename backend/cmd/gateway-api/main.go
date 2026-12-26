@@ -86,9 +86,9 @@ func main() {
 	// Initialize services
 	authService := service.NewAuthService(userRepo, &cfg.Auth)
 	cryptoService := service.NewCryptoService(cfg.Secrets.EncryptionKey)
-	registry := service.NewAPISIXClientRegistry(envRepo, &cfg.APISIX, logger)
-	// Every gateway resource written to APISIX is kept in Postgres too: the
-	// configuration the control plane streams to fuseone-gw data planes.
+	registry := service.NewAPISIXClientRegistry(envRepo, logger)
+	// The gateway configuration lives in Postgres, which the control plane
+	// streams to the fuseone-gw data planes.
 	gatewayConfigRepo := repository.NewGatewayConfigRepository(pool)
 	registry.SetStore(gatewayConfigRepo)
 	dataPlaneRepo := repository.NewDataPlaneRepository(pool)
@@ -240,8 +240,7 @@ func main() {
 	eventSchemaHandler := handler.NewEventSchemaHandler(eventSchemaRepo)
 
 	// Backup & Restore
-	// every environment: fuseone-gw's from its store (its own kinds too),
-	// APISIX's from its Admin API
+	// every environment, from the store
 	backupService := service.NewBackupService(settingsRepo, cryptoService, logger)
 	backupService.SetEnvironments(envRepo, gatewayConfigRepo, registry)
 	backupHandler := handler.NewBackupHandler(backupService, settingsRepo, cryptoService, auditLogger, logger)

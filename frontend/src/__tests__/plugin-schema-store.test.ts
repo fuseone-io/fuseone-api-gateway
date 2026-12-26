@@ -14,14 +14,11 @@ import { usePluginSchemaStore, schemaKey } from "@/stores/plugin-schema-store"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import type { Environment } from "@/types/environment"
 
-const env = (id: string, engine: Environment["engine"]) => ({ id, engine }) as Environment
+const env = (id: string) => ({ id, engine: "fuseone-gw" }) as Environment
 
-function on(id: string, engine: Environment["engine"]) {
-  useEnvironmentStore.setState({
-    environments: [env("a", "apisix"), env("b", "fuseone-gw"), env("c", "fuseone-gw")],
-    activeEnvironmentId: id,
-  })
-  expect(useEnvironmentStore.getState().activeEnvironment()?.engine).toBe(engine)
+function on(id: string) {
+  useEnvironmentStore.setState({ environments: [env("a"), env("b"), env("c")], activeEnvironmentId: id })
+  expect(useEnvironmentStore.getState().activeEnvironment()?.id).toBe(id)
 }
 
 const schema = (field: string) => ({ type: "object", properties: { [field]: { type: "string" } } })
@@ -32,37 +29,37 @@ describe("plugin schema cache", () => {
     usePluginSchemaStore.setState({ forms: {} })
   })
 
-  it("keys a schema by environment, engine and plugin", () => {
-    on("a", "apisix")
-    expect(schemaKey("cors")).toBe("a|apisix|cors")
-    on("b", "fuseone-gw")
-    expect(schemaKey("cors")).toBe("b|fuseone-gw|cors")
+  it("keys a schema by environment and plugin", () => {
+    on("a")
+    expect(schemaKey("cors")).toBe("a|cors")
+    on("b")
+    expect(schemaKey("cors")).toBe("b|cors")
   })
 
   it("asks again in another environment, and not twice in one", async () => {
-    getPluginSchema.mockResolvedValueOnce(schema("from_apisix")).mockResolvedValueOnce(schema("from_gw"))
-    on("a", "apisix")
+    getPluginSchema.mockResolvedValueOnce(schema("from_a")).mockResolvedValueOnce(schema("from_gw"))
+    on("a")
     await usePluginSchemaStore.getState().load("cors")
     await usePluginSchemaStore.getState().load("cors")
-    on("b", "fuseone-gw")
+    on("b")
     await usePluginSchemaStore.getState().load("cors")
     expect(getPluginSchema).toHaveBeenCalledTimes(2)
 
     const { forms } = usePluginSchemaStore.getState()
     const keys = (k: string) => forms[k]?.groups.flatMap((g) => g.fields.map((f) => f.key))
-    expect(keys("a|apisix|cors")).toEqual(["from_apisix"])
-    expect(keys("b|fuseone-gw|cors")).toEqual(["from_gw"])
+    expect(keys("a|cors")).toEqual(["from_a"])
+    expect(keys("b|cors")).toEqual(["from_gw"])
   })
 
   it("keeps a plugin without a schema (404) as no form, for that environment only", async () => {
     getPluginSchema.mockRejectedValueOnce(new ApiError("no schema", 404)).mockResolvedValueOnce(schema("x"))
-    on("b", "fuseone-gw")
+    on("b")
     await usePluginSchemaStore.getState().load("script")
     await usePluginSchemaStore.getState().load("script")
-    expect(usePluginSchemaStore.getState().forms["b|fuseone-gw|script"]).toBeNull()
-    on("c", "fuseone-gw")
+    expect(usePluginSchemaStore.getState().forms["b|script"]).toBeNull()
+    on("c")
     await usePluginSchemaStore.getState().load("script")
-    expect(usePluginSchemaStore.getState().forms["c|fuseone-gw|script"]).not.toBeNull()
+    expect(usePluginSchemaStore.getState().forms["c|script"]).not.toBeNull()
     expect(getPluginSchema).toHaveBeenCalledTimes(2)
   })
 
@@ -72,15 +69,15 @@ describe("plugin schema cache", () => {
       .mockResolvedValueOnce(schema("from_b"))
       .mockRejectedValueOnce(new ApiError("bad gateway", 502))
       .mockResolvedValueOnce(schema("from_a"))
-    on("a", "apisix")
+    on("a")
     await usePluginSchemaStore.getState().load("cors")
-    on("b", "fuseone-gw")
+    on("b")
     await usePluginSchemaStore.getState().load("cors")
-    on("a", "apisix")
+    on("a")
     await usePluginSchemaStore.getState().load("cors")
-    expect("a|apisix|cors" in usePluginSchemaStore.getState().forms).toBe(false)
+    expect("a|cors" in usePluginSchemaStore.getState().forms).toBe(false)
     await usePluginSchemaStore.getState().load("cors")
-    const form = usePluginSchemaStore.getState().forms["a|apisix|cors"]
+    const form = usePluginSchemaStore.getState().forms["a|cors"]
     expect(form?.groups.flatMap((g) => g.fields.map((f) => f.key))).toEqual(["from_a"])
     expect(usePluginSchemaStore.getState().loading).toEqual({})
   })

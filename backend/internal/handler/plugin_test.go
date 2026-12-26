@@ -10,19 +10,12 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
-
-	"github.com/fuseone/api-gateway/internal/config"
 )
 
 func setupPluginTest(adminHandler http.HandlerFunc) (*PluginHandler, *httptest.Server) {
 	adminServer := httptest.NewServer(adminHandler)
 
-	cfg := &config.APISIXConfig{
-		AdminURL:   adminServer.URL,
-		APIKey:     "test-key",
-		ControlURL: "http://localhost:9090",
-	}
-	client := fallbackRegistry(cfg)
+	client := fallbackRegistry(adminServer.URL, "http://localhost:9090")
 
 	handler := NewPluginHandler(client, nil)
 	return handler, adminServer
@@ -93,12 +86,7 @@ func TestReloadPlugins_APISIXError(t *testing.T) {
 }
 
 func TestReloadPlugins_ConnectionRefused(t *testing.T) {
-	cfg := &config.APISIXConfig{
-		AdminURL:   "http://localhost:1",
-		APIKey:     "test-key",
-		ControlURL: "http://localhost:9090",
-	}
-	client := fallbackRegistry(cfg)
+	client := fallbackRegistry("http://localhost:1", "http://localhost:9090")
 	handler := NewPluginHandler(client, nil)
 
 	w := httptest.NewRecorder()

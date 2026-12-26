@@ -16,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
@@ -208,7 +207,7 @@ func TestRestoreRequiresReadableSealedCredentials(t *testing.T) {
 	}
 	local := sealing.New("test-destination-key")
 	write(local)
-	registry := NewAPISIXClientRegistry(repository.NewEnvironmentRepository(s.pool), &config.APISIXConfig{}, zap.NewNop())
+	registry := NewAPISIXClientRegistry(repository.NewEnvironmentRepository(s.pool), zap.NewNop())
 	registry.SetStore(s.store)
 	registry.SetSealer(local)
 	s.svc.clients = registry

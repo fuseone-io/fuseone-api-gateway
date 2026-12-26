@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
@@ -40,7 +39,7 @@ func TestReviewNoHTTPAfterRetirement(t *testing.T) {
 			}))
 			defer srv.Close()
 			ctx := context.Background()
-			reg := NewAPISIXClientRegistry(unavailableDefault{err: tc.err}, &config.APISIXConfig{AdminURL: srv.URL, ControlURL: srv.URL}, zap.NewNop())
+			reg := NewAPISIXClientRegistry(unavailableDefault{err: tc.err}, zap.NewNop())
 			reg.SetStore(newMemStore(uuid.New()))
 			if client, err := reg.GetClient(ctx, uuid.Nil); err == nil {
 				if _, err := client.Update(ctx, "routes", "42", []byte("{}")); err == nil {

@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"errors"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -14,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -88,7 +88,7 @@ func TestSubscriptionLedgerFailedReadDoesNotClaimManualGroup(t *testing.T) {
 	defer proxy.Close()
 	clients := s.svc.clients.(adminClients)
 	original := clients[s.prod]
-	clients[s.prod] = NewAPISIXClient(&config.APISIXConfig{AdminURL: proxy.URL}, zap.NewNop())
+	clients[s.prod] = NewAPISIXClientWith(testadmin.Transport(proxy.URL, ""), zap.NewNop())
 	sub, err := approveLedgerPlan(t, s, "gold")
 	clients[s.prod] = original
 	var syncErr *PlanSyncError
