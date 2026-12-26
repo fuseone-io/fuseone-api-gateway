@@ -582,3 +582,61 @@ func (a *storeAdmin) globalRule(ctx context.Context, method string, t target, bo
 	}
 	return status, map[string]any{"key": "/apisix/global_rules/" + id, "value": sent}, nil
 }
+
+// errNoConsumer and errGroupChanged end setConsumerGroup's write without
+// writing.
+var (
+	errNoConsumer   = errors.New("no such consumer")
+	errGroupChanged = errors.New("the consumer's group changed meanwhile")
+)
+
+// consumerGroup is the stored consumer's group_id: found false when there
+// is no such consumer.
+func (a *storeAdmin) consumerGroup(ctx context.Context, username string) (group string, found bool, err error) {
+	stored, found, err := a.store.Get(ctx, a.env, "consumers", username)
+	if err != nil || !found {
+		return "", found, err
+	}
+	var consumer map[string]any
+	if err := json.Unmarshal(stored, &consumer); err != nil {
+		return "", true, err
+	}
+	group, _ = consumer["group_id"].(string)
+	return group, true, nil
+}
+
+// setConsumerGroup sets the consumer's group_id to group ("" removes it)
+// when it is still expect: read, compared and written under the revision
+// lock, so an edit or a deletion made meanwhile is not undone.
+// errNoConsumer when the consumer is gone, errGroupChanged when its group
+// is no longer expect.
+func (a *storeAdmin) setConsumerGroup(ctx context.Context, username, expect, group string) error {
+	prepare := func(r repository.Reader) (json.RawMessage, error) {
+		stored, found, err := r.Get("consumers", username)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			return nil, errNoConsumer
+		}
+		var consumer map[string]any
+		if err := json.Unmarshal(stored, &consumer); err != nil {
+			return nil, err
+		}
+		if current, _ := consumer["group_id"].(string); current != expect {
+			return nil, errGroupChanged
+		}
+		if group != "" {
+			consumer["group_id"] = group
+		} else {
+			delete(consumer, "group_id")
+		}
+		consumer["update_time"] = a.now().Unix()
+		if err := references("consumers", consumer, r); err != nil {
+			return nil, err
+		}
+		return json.Marshal(consumer)
+	}
+	_, err := a.store.Write(ctx, a.env, repository.Write{Kind: "consumers", ID: username, Prepare: prepare})
+	return err
+}

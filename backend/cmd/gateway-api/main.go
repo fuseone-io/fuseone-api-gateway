@@ -150,7 +150,7 @@ func main() {
 	promotionHandler := handler.NewPromotionHandler(promotionService, auditLogger)
 
 	// Subscription service + handler
-	subscriptionService := service.NewSubscriptionService(subRepo, registry, logger)
+	subscriptionService := service.NewSubscriptionService(subRepo, deployRepo, envRepo, registry, logger)
 	subscriptionHandler := handler.NewSubscriptionHandler(subscriptionService, auditLogger)
 
 	// User & Role management handlers
@@ -544,6 +544,7 @@ func main() {
 			subscriptions.POST("", middleware.RequirePermission("consumers:write"), subscriptionHandler.Create)
 			subscriptions.POST("/:id/review", middleware.RequirePermission("consumers:write"), subscriptionHandler.Review)
 			subscriptions.POST("/:id/suspend", middleware.RequirePermission("consumers:write"), subscriptionHandler.Suspend)
+			subscriptions.POST("/:id/reactivate", middleware.RequirePermission("consumers:write"), subscriptionHandler.Reactivate)
 			subscriptions.POST("/:id/revoke", middleware.RequirePermission("consumers:write"), subscriptionHandler.Revoke)
 		}
 
@@ -790,6 +791,8 @@ func main() {
 	bgCtx, bgCancel = context.WithCancel(context.Background())
 
 	go routeResolver.Run(bgCtx, time.Minute)
+	// plans of subscriptions no longer active whose release failed
+	subscriptionService.StartReleaseRetries(bgCtx, time.Minute)
 
 	if cfg.Metrics.Enabled {
 

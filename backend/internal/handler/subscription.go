@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -120,7 +121,7 @@ func (h *SubscriptionHandler) Review(c *gin.Context) {
 	switch req.Action {
 	case "approve":
 		sub, err = h.svc.Approve(c.Request.Context(), id, userID)
-		if err != nil {
+		if !transitioned(sub, err) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 			return
 		}
@@ -137,7 +138,7 @@ func (h *SubscriptionHandler) Review(c *gin.Context) {
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"data": sub})
+	respondTransition(c, sub, err)
 }
 
 // Suspend suspends an active subscription.
@@ -149,7 +150,7 @@ func (h *SubscriptionHandler) Suspend(c *gin.Context) {
 	}
 
 	sub, err := h.svc.Suspend(c.Request.Context(), id)
-	if err != nil {
+	if !transitioned(sub, err) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -157,7 +158,27 @@ func (h *SubscriptionHandler) Suspend(c *gin.Context) {
 	idStr := id.String()
 	h.auditor.LogSuccess(c, "suspend", "subscription", &idStr, "")
 
-	c.JSON(http.StatusOK, gin.H{"data": sub})
+	respondTransition(c, sub, err)
+}
+
+// Reactivate makes a suspended subscription active again.
+func (h *SubscriptionHandler) Reactivate(c *gin.Context) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid subscription ID"}})
+		return
+	}
+
+	sub, err := h.svc.Reactivate(c.Request.Context(), id)
+	if !transitioned(sub, err) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
+	idStr := id.String()
+	h.auditor.LogSuccess(c, "reactivate", "subscription", &idStr, "")
+
+	respondTransition(c, sub, err)
 }
 
 // Revoke revokes an active or suspended subscription.
@@ -174,7 +195,7 @@ func (h *SubscriptionHandler) Revoke(c *gin.Context) {
 	_ = c.ShouldBindJSON(&body)
 
 	sub, err := h.svc.Revoke(c.Request.Context(), id, body.Notes)
-	if err != nil {
+	if !transitioned(sub, err) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -182,5 +203,22 @@ func (h *SubscriptionHandler) Revoke(c *gin.Context) {
 	idStr := id.String()
 	h.auditor.LogSuccess(c, "revoke", "subscription", &idStr, "")
 
+	respondTransition(c, sub, err)
+}
+
+// transitioned: the subscription's status changed, its plan synced or not.
+func transitioned(sub *model.Subscription, err error) bool {
+	var sync *service.PlanSyncError
+	return err == nil || (errors.As(err, &sync) && sub != nil)
+}
+
+// respondTransition answers a transition that happened: one whose plan
+// could not be synced everywhere says in how many environments it was not.
+func respondTransition(c *gin.Context, sub *model.Subscription, err error) {
+	var sync *service.PlanSyncError
+	if errors.As(err, &sync) {
+		c.JSON(http.StatusOK, gin.H{"data": sub, "plan_sync_failed": len(sync.Failed), "plan_left_manual": len(sync.Manual)})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": sub})
 }

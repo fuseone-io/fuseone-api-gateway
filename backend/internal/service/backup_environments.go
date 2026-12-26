@@ -467,6 +467,10 @@ func adminBackupError(err error) string {
 	if errors.As(err, &ge) {
 		return fmt.Sprintf("Admin API returned HTTP %d", ge.Status)
 	}
+	var refused *adminError
+	if errors.As(err, &refused) {
+		return fmt.Sprintf("Admin API returned HTTP %d", refused.status)
+	}
 	if errors.Is(err, context.Canceled) {
 		return "Admin API request cancelled"
 	}
