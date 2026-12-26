@@ -270,8 +270,8 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 - [ ] Route queries vs mutations to different upstreams (read replicas vs primary)
 - [ ] Per-operation policy assignment (different rate limits for queries vs mutations)
 - [x] GraphQL introspection toggle (block in production, allow in dev)
-- [ ] Reject unsupported `entrypoint.graphql` predicates during deployment. The API deployer can silently publish a broader HTTP route.
-- [ ] Translate the predicates on deploy and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw.
+- [x] Reject unsupported `entrypoint.graphql` predicates during deployment (422 `GRAPHQL_MATCH_UNSUPPORTED`), instead of publishing a broader HTTP route.
+- [ ] Translate the predicates on deploy and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw (#115), then lift the refusal.
 
 ### 8.2 REST-to-GraphQL Bridge
 - [x] Visual configurator for `degraphql` plugin (convert REST endpoints into GraphQL queries)
