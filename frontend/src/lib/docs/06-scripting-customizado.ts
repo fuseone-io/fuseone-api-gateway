@@ -31,7 +31,7 @@ Com um script você pode:
 - **Responder no lugar do upstream** (bloquear, validar, devolver uma resposta pronta)
 - **Alterar a resposta**: status e headers, ou substituí-la por completo
 - **Reescrever o body** da resposta (por exemplo, remover campos internos de um JSON)
-- **Definir variáveis** \`ctx_*\` lidas por outros plugins (rate limit, roteamento, logs)
+- **Definir variáveis** \`ctx_*\` disponíveis após o fim da função para as etapas seguintes. A rota já foi selecionada
 - **Registrar uma linha de log** só para as requisições que importam
 
 O script roda isolado: não tem rede, arquivos, timers nem módulos, e cada chamada tem limite de tempo e de memória.
@@ -106,7 +106,7 @@ function log(r) {
 | \`read_request_body\` | boolean | \`false\` | — | Lê o body da requisição para \`r.body\` na fase \`request\` |
 | \`on_error\` | \`fail\` ou \`continue\` | \`fail\` | — | O que fazer quando o script lança erro, estoura o tempo ou a memória |
 
-Com \`on_error: "fail"\`, uma falha responde **500** com a mensagem \`script failed\` (na fase \`body\`, o body é trocado por essa mensagem). Com \`"continue"\`, a requisição segue como se o script não tivesse rodado.
+Com \`on_error: "fail"\`, erros em \`request\` ou \`response\` geram **500** com a mensagem \`script failed\`. Em \`body\`, só o corpo é substituído e o status já enviado permanece. Em \`log\` a resposta já saiu. Use \`"continue"\` apenas quando a falha puder ser ignorada.
 
 O código é carregado e validado quando a configuração é aplicada: um erro de sintaxe, uma exceção no código de nível superior, um código de nível superior que não termina em 1 segundo ou um script sem nenhuma função de fase fazem a configuração ser recusada.
 
@@ -125,7 +125,7 @@ O código é carregado e validado quando a configuração é aplicada: um erro d
 }
 \`\`\`
 
-No console, o campo **Source (JavaScript)** recebe o código diretamente, sem escapar aspas ou quebras de linha. Os limites ficam no grupo **Limits**.`,
+No console, escolha o plugin \`script\`. Cole o código diretamente no campo **Source (JavaScript)**. Os limites ficam no grupo **Limits**. O editor de funções \`serverless-*\` e sua biblioteca ainda produzem Lua e são incompatíveis com esse plugin.`,
         },
       ],
     },
@@ -173,7 +173,7 @@ Variáveis \`ctx_<nome>\` são as definidas pelo \`http-callout\` (campo \`varia
 |--------|-------|--------|
 | \`r.setHeader(nome, valor)\` | \`request\`, \`response\` | Define um header da requisição enviada ao upstream (em \`request\`) ou da resposta (em \`response\`) |
 | \`r.removeHeader(nome)\` | \`request\`, \`response\` | Remove o header |
-| \`r.setVar(nome, valor)\` | \`request\`, \`response\`, \`body\` | Define a variável \`ctx_<nome>\`, lida por outros plugins e pelo próprio script |
+| \`r.setVar(nome, valor)\` | \`request\`, \`response\`, \`body\` | Define \`ctx_<nome>\` para as etapas seguintes. O valor só muda após o retorno da função |
 | \`r.setPath(path)\` | \`request\` | Troca o path enviado ao upstream; a query original é mantida, a não ser que o novo path traga a sua |
 | \`r.setStatus(status)\` | \`response\` | Troca o status da resposta |
 
@@ -312,9 +312,10 @@ Configuração do \`http-callout\` na rota:
 {
   "http-callout": {
     "uri": "https://risk.internal.example.com/decision",
+    "exit_on_error": true,
+    "ignore_timeouts": false,
     "variables": [
-      { "name": "risk_score", "source": "$.score" },
-      { "name": "risk_code", "source": "$.code" }
+      { "name": "risk_score", "source": "$.score" }
     ]
   }
 }
@@ -324,15 +325,19 @@ Script na mesma rota:
 
 \`\`\`javascript
 function request(r) {
-  const score = Number(r.var("ctx_risk_score") ?? "0");
+  const raw = r.var("ctx_risk_score");
+  const score = Number(raw);
+  if (typeof raw !== "string" || !raw.trim() || !Number.isFinite(score) || score < 0 || score > 1) {
+    return r.respond(503, { message: "risk score unavailable" });
+  }
   if (score > 0.9) {
-    return r.respond(403, { message: "blocked", code: r.var("ctx_risk_code") });
+    return r.respond(403, { message: "blocked" });
   }
   r.setHeader("X-Risk-Score", String(score));
 }
 \`\`\`
 
-As variáveis chegam como strings: converta com \`Number()\` antes de comparar valores numéricos. Uma variável cujo campo não veio na resposta do serviço é \`undefined\`.
+O script espera uma pontuação entre 0 e 1, recebida como texto. Um valor ausente, vazio, não numérico ou fora desse intervalo interrompe a chamada com 503. Uma pontuação acima de 0,9 resulta em 403. Deixe \`on_error\` em \`"fail"\` para que uma falha do script também interrompa a chamada.
 
 ### Log seletivo
 
@@ -432,7 +437,7 @@ Erros de sintaxe, exceções no código de nível superior e scripts sem funçã
 
 ### Erros em tempo de execução
 
-Quando uma fase falha, o cliente recebe só \`script failed\` (com \`on_error: "fail"\`): a mensagem do erro **não** é enviada. Ela vai para o log do gateway, no nível warn, com o alvo \`fuseone_gw::script\`, o ID da rota, a fase, a mensagem e a pilha (quando houver), e o tipo de falha: \`error\`, \`timeout\` ou \`memory\`.
+O log do gateway registra o erro na categoria \`fuseone_gw::script\` com o ID da rota, a fase e o tipo de falha (\`error\`, \`timeout\` ou \`memory\`). A mensagem detalhada e a pilha, quando disponível, ficam no log. Evite lançar erros que incluam segredos.
 
 O código roda com as linhas do seu \`source\`, então os números de linha da pilha correspondem ao que você escreveu.
 

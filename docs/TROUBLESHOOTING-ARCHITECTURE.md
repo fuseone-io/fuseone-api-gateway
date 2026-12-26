@@ -48,7 +48,7 @@ The logger plugins (`http-logger` and the others in `gateway/src/plugins/observa
 
 ### 2.2 Body Capture (Conditional)
 
-The logger plugins support body capture with conditional expressions:
+You can manually configure conditional capture on a logger. The following fragment assumes an internal, trusted source for the debug header.
 
 ```json
 {
@@ -59,7 +59,7 @@ The logger plugins support body capture with conditional expressions:
 }
 ```
 
-This means body logging only activates when the `X-FuseOne-Debug: true` header is present. Zero overhead in production.
+In this example the logger checks `X-FuseOne-Debug: true` before including bodies. A client can supply that header. Only use this condition if a trusted proxy strips incoming values and adds the header for authorized requests. The console debug toggle does not install these expressions.
 
 ### 2.3 Plugin Timing
 
@@ -104,9 +104,9 @@ Each data plane runs the upstreams' health checks and reports the nodes' health 
 │  │  /api/debug/logs          → query stored logs      │  │
 │  │  /api/debug/logs/stream   → SSE real-time feed     │  │
 │  │  /api/debug/toggle/{id}   → enable/disable debug   │  │
-│  │  /api/metrics/latency     → parsed Prometheus      │  │
-│  │  /api/metrics/status      → error rate data        │  │
-│  │  /api/metrics/bandwidth   → traffic volume         │  │
+│  │  /api/metrics/timeseries  → metrics over time      │  │
+│  │  /api/metrics/summary     → aggregated metrics     │  │
+│  │  /api/metrics/top-routes  → route ranking          │  │
 │  │  /api/monitoring/upstream-health → upstream health │  │
 │  │                                                    │  │
 │  │  /internal/debug-logs     → receive from gateway   │  │
@@ -126,7 +126,7 @@ Each data plane runs the upstreams' health checks and reports the nodes' health 
 2. **Go backend receives log** → stores in PostgreSQL `debug_logs` table → pushes to SSE subscribers
 3. **Frontend subscribes to SSE** → `GET /api/debug/logs/stream?route_id=X` → shows in real-time feed
 4. **User clicks a log entry** → `GET /api/debug/logs/{id}` → shows full request/response detail
-5. **Metrics charts** → backend periodically scrapes each data plane's `/metrics` → serves as JSON
+5. **Metrics charts** → the built-in scraper polls the `/metrics` endpoints configured in `METRICS_SCRAPE_URL`. Set each environment's `metrics_url` to its corresponding subset for attribution and health checks.
 6. **Upstream health** → data planes report to the control plane → backend serves the combined view
 
 ---
@@ -195,7 +195,7 @@ fuseone-gw has no `debug.yaml`. Per-plugin timing comes from `fuseone-timing` (s
 
 ### 5.2 Global http-logger (Lightweight -- No Bodies)
 
-For the always-on traffic feed (metadata only, no bodies):
+This optional configuration sends metadata without bodies. The default system flow does not install a global debug logger. Check which headers may contain sensitive data before enabling it.
 
 ```json
 {
@@ -215,7 +215,9 @@ For the always-on traffic feed (metadata only, no bodies):
 
 ### 5.3 Per-Route Debug Logger (Full Bodies)
 
-When user enables debug on a specific route (`POST /api/debug/toggle/:route_id`), the backend sets `http-logger` on it with `batch_max_size: 1` and the chosen `include_req_body` / `include_resp_body`. The `DEBUG_CALLBACK_URL` setting gives the `uri`. Header-triggered capture adds the `*_expr` conditions:
+When enabling debug, `POST /api/debug/toggle/:route_id` installs `http-logger` with `batch_max_size: 1` and the configured callback URL. The console uses `POST /api/debug/toggle-api/:api_id` to toggle the API's routes. The flags `include_req_body` and `include_resp_body` **default to true** when omitted. Without conditions, capture applies to all traffic through those routes, even without a debug header.
+
+For metadata only, explicitly send `{"include_req_body":false,"include_resp_body":false}` when enabling debug via the API. Check the current state first because toggling an enabled route removes its logger. The following conditional logger is a separate manual configuration.
 
 ```json
 {
@@ -234,9 +236,7 @@ When user enables debug on a specific route (`POST /api/debug/toggle/:route_id`)
 }
 ```
 
-**Two modes of body capture:**
-1. **Auto-capture**: All requests on the debugged route get body logged
-2. **Header-triggered**: Only requests with `X-FuseOne-Debug: true` get body logged (recommended for production)
+Keep body capture off in production by default. If an incident requires it, limit access and retention, verify the effective plugin configuration and disable capture promptly.
 
 ---
 
@@ -270,10 +270,10 @@ backend/
 | `GET` | `/api/debug/logs/stream` | SSE stream for real-time feed |
 | `POST` | `/api/debug/toggle/:route_id` | Enable/disable debug mode on a route |
 | `GET` | `/api/debug/status/:route_id` | Check if debug is enabled on a route |
-| `GET` | `/api/metrics/overview` | Aggregated metrics summary |
-| `GET` | `/api/metrics/latency` | Latency percentiles per route |
-| `GET` | `/api/metrics/status` | Status code distribution |
-| `GET` | `/api/metrics/bandwidth` | Bandwidth per route |
+| `GET` | `/api/metrics/summary` | Aggregated metrics summary |
+| `GET` | `/api/metrics/timeseries` | Metrics over time |
+| `GET` | `/api/metrics/top-routes` | Route ranking |
+| `GET` | `/api/metrics/top-consumers` | Consumer ranking |
 | `GET` | `/api/monitoring/upstream-health` | Upstream health status, from the data planes' reports |
 
 ### 6.3 SSE Implementation
@@ -422,4 +422,4 @@ cd frontend && pnpm add @tremor/react  # Alternative chart library
 |---|---|---|---|
 | Development | All requests, all bodies | Always on | 24h |
 | Staging | All requests, no bodies | On debug toggle | 48h |
-| Production | Sampled (10%), no bodies | Header-triggered only | 48h |
+| Production | Sampled (10%), no bodies | Off by default | 48h |

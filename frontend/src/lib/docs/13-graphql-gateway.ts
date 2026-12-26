@@ -15,59 +15,26 @@ export const graphqlGatewayCategory: DocCategory = {
       slug: "visao-geral-graphql",
       title: "Visão Geral do GraphQL Gateway",
       description:
-        "Entenda como o API Gateway suporta APIs GraphQL, incluindo roteamento por operação e plugins de segurança.",
+        "Publique um endpoint HTTP para GraphQL e conheça os limites dos filtros por operação.",
       icon: "Braces",
       tags: ["graphql", "overview", "gateway", "segurança"],
       content: [
         {
           id: "o-que-e",
           title: "O que é o GraphQL Gateway",
-          body: `O GraphQL Gateway é um conjunto de funcionalidades do API Gateway que permite gerenciar, proteger e otimizar APIs GraphQL. Em vez de expor seu servidor GraphQL diretamente, você coloca o API Gateway na frente, ganhando controle total sobre quem pode executar quais queries, com qual complexidade e frequência.
-
-Com o GraphQL Gateway você pode:
-
-- **Filtrar rotas por operação** — diferencie queries, mutations e subscriptions para aplicar políticas específicas
-- **Limitar profundidade** de queries para prevenir ataques de nesting excessivo
-- **Controlar complexidade** com análise de custo por campo e multiplicadores de lista
-- **Restringir queries** com allowlist de queries persistidas (persisted queries)
-- **Bloquear introspecção** em produção para evitar exposição do schema
-
-> **Nota:** Todos os plugins GraphQL funcionam na fase de request (access), analisando o body da requisição JSON (\`{query, variables, operationName}\`) antes de encaminhá-lo ao upstream.`,
+          body: `O gateway pode encaminhar chamadas HTTP ao seu servidor GraphQL e aplicar políticas na rota. O servidor continua responsável por autorizar cada operação e cada campo. Os filtros de operação do editor ainda não oferecem essa separação.`,
         },
         {
           id: "como-funciona",
           title: "Como Funciona",
-          body: `O API Gateway suporta nativamente variáveis de matching GraphQL nas rotas. Quando uma requisição GraphQL chega (POST com body JSON contendo \`query\`), o gateway pode extrair:
+          body: `Defina o caminho e os métodos HTTP aceitos pela rota. Por exemplo, uma rota \`POST /graphql\` pode receber tanto consultas quanto mutações.
 
-- **graphql_operation** — tipo da operação (query, mutation, subscription)
-- **graphql_name** — nome da operação (ex: GetUser, CreateOrder)
-- **graphql_root_fields** — campos raiz do query (ex: user, posts)
-
-Essas variáveis podem ser usadas nas condições de match da rota, permitindo criar flows separados para diferentes operações GraphQL. Por exemplo, um flow para queries de leitura com cache habilitado e outro flow para mutations com rate limiting mais restritivo.
-
-Os plugins de segurança GraphQL adicionam uma camada extra de proteção:
-
-1. **graphql-allowlist** (prioridade 506) — verifica se o query está na lista de queries permitidas
-2. **graphql-depth-limit** (prioridade 505) — verifica a profundidade máxima de nesting
-3. **graphql-complexity** (prioridade 504) — calcula o custo total do query
-4. **graphql-introspection-guard** (prioridade 503) — bloqueia queries de introspecção
-
-A ordem de prioridade garante que queries desconhecidas sejam rejeitadas antes de gastar recursos com análise de profundidade ou complexidade.`,
+Use os plugins \`graphql-depth-limit\` e \`graphql-complexity\` para limitar o custo das consultas. Avalie \`graphql-allowlist\` para restringir consultas e \`graphql-introspection-guard\` para controlar introspecção. Teste cada política com as requisições reais dos seus clientes.`,
         },
         {
           id: "casos-de-uso",
           title: "Casos de Uso",
-          body: `**APIs GraphQL Públicas**
-
-Se você expõe uma API GraphQL para consumidores externos (mobile apps, parceiros, third-parties), o GraphQL Gateway é essencial. Consumidores podem enviar queries arbitrariamente complexas que sobrecarregam seu backend. Com os plugins de segurança você limita o que pode ser executado.
-
-**Microsserviços com GraphQL Federation**
-
-Coloque o API Gateway na frente do seu router de federation (Apollo Gateway, Mesh) para adicionar autenticação, rate limiting e observabilidade centralizados, sem modificar o código dos subgraphs.
-
-**Migrações REST → GraphQL**
-
-Use o roteamento por operação para migrar gradualmente — endpoints legados continuam como REST enquanto novos endpoints usam GraphQL, tudo sob o mesmo domínio.`,
+          body: `Use uma rota HTTP para autenticar chamadas, limitar a taxa de requisições e monitorar o tráfego de uma API GraphQL. Na migração de REST para GraphQL, mantenha caminhos HTTP distintos até que os clientes adotem o novo endpoint.`,
         },
       ],
     },
@@ -76,85 +43,28 @@ Use o roteamento por operação para migrar gradualmente — endpoints legados c
       slug: "roteamento-graphql",
       title: "Roteamento por Operação GraphQL",
       description:
-        "Configure flows que filtram por tipo de operação (query/mutation/subscription), nome e root fields.",
+        "Entenda por que os filtros do editor ainda não restringem o tráfego publicado.",
       icon: "GitBranch",
       tags: ["graphql", "roteamento", "operação", "vars", "matching"],
       content: [
         {
           id: "matching-graphql",
           title: "Matching de Operações GraphQL",
-          body: `O API Gateway permite criar flows que correspondem a operações GraphQL específicas. No editor de flows, abra as opções da rota (ícone de engrenagem) e configure a seção **GraphQL Matching**:
+          body: `> **O filtro GraphQL pode desaparecer no deploy.** Embora o editor permita definir operação, nome e campos raiz, o backend pode gerar uma rota ativa apenas com os critérios HTTP. Ela pode aceitar requisições além das que você selecionou.
 
-**Operation** — filtra pelo tipo de operação GraphQL:
-- \`query\` — operações de leitura
-- \`mutation\` — operações de escrita
-- \`subscription\` — operações de streaming
-- Vazio = aceita todas as operações
-
-**Operation Name** — filtra pelo nome da operação definido no query. Exemplo: se o cliente envia \`query GetUser { ... }\`, você pode criar um flow que só corresponde a \`GetUser\`.
-
-**Root Fields** — filtra pelos campos raiz do query, separados por vírgula. Exemplo: \`user, posts\` corresponde a queries que acessam os campos \`user\` ou \`posts\` no nível raiz.
-
-> **Atenção:** O data plane atual ainda não avalia as variáveis \`graphql_operation\`, \`graphql_name\` e \`graphql_root_fields\`. Enquanto esse suporte não estiver disponível, um flow com **GraphQL Matching** não corresponde a nenhuma requisição. Use caminhos ou headers distintos para separar queries e mutations.
-
-> **Dica:** Combine roteamento por operação com políticas diferentes. Por exemplo: queries de leitura com cache de 60s + mutations com rate limiting de 10 req/min.`,
+Não use esses campos para conceder acesso, separar tráfego de leitura e escrita, escolher um upstream ou decidir o que armazenar em cache.`,
         },
         {
           id: "exemplos-roteamento",
           title: "Exemplos de Roteamento",
-          body: `**Flow 1: Queries de leitura com cache**
+          body: `Um fluxo para \`POST /graphql\` com operação \`query\`, nome \`GetUser\` e campo raiz \`user\` pode publicar uma rota que também recebe uma \`mutation\` no mesmo caminho.
 
-\`\`\`
-URI: /graphql
-Methods: POST
-GraphQL Operation: query
-Políticas: proxy-cache (ttl: 60), limit-count (100/min)
-\`\`\`
-
-**Flow 2: Mutations com rate limiting estrito**
-
-\`\`\`
-URI: /graphql
-Methods: POST
-GraphQL Operation: mutation
-Políticas: limit-count (10/min), key-auth
-\`\`\`
-
-**Flow 3: Operação específica**
-
-\`\`\`
-URI: /graphql
-Methods: POST
-GraphQL Operation: query
-Operation Name: InternalReport
-Políticas: ip-restriction (somente IPs internos)
-\`\`\`
-
-Cada flow gera uma rota separada no gateway com \`vars\` contendo as condicoes GraphQL. O gateway avalia as rotas em ordem de prioridade e encaminha a requisicao para o primeiro flow que corresponde.`,
+Para separar os casos, exponha endpoints HTTP distintos e faça o servidor GraphQL validar as operações permitidas em cada um. Em homologação, confira a rota publicada e teste tanto uma consulta autorizada quanto uma operação que o servidor deve recusar.`,
         },
         {
           id: "como-funciona-vars",
           title: "Como Funciona Internamente",
-          body: `Quando você configura GraphQL Matching no flow editor, o sistema converte automaticamente para o formato \`vars\` das rotas do gateway:
-
-\`\`\`json
-{
-  "uri": "/graphql",
-  "methods": ["POST"],
-  "vars": [
-    ["graphql_operation", "==", "query"],
-    ["graphql_name", "==", "GetUser"]
-  ]
-}
-\`\`\`
-
-O gateway extrai essas informações do body da requisição GraphQL automaticamente. Variáveis suportadas:
-
-- \`graphql_operation\` — tipo: query, mutation ou subscription
-- \`graphql_name\` — nome da operação (string após query/mutation/subscription)
-- \`graphql_root_fields\` — campos raiz selecionados (use operador \`has\` para matching parcial)
-
-> **Importante:** O matching GraphQL só funciona com requisições POST contendo body JSON válido com o campo \`query\`. Requisições GET com query na URL não são analisadas.`,
+          body: `A definição pode conter \`entrypoint.graphql\`. Ao montar as rotas da API, o backend extrai os critérios HTTP sem traduzir esses campos em condições de operação. O data plane também não calcula as variáveis \`graphql_operation\`, \`graphql_name\` e \`graphql_root_fields\`. O suporte exige mudanças nas duas etapas.`,
         },
       ],
     },
@@ -580,11 +490,9 @@ Os plugins do gateway fazem análise heurística — não substituem validação
         {
           id: "performance",
           title: "Performance",
-          body: `**1. Cache por operação**
+          body: `**1. Cache**
 
-Use roteamento por operação para aplicar cache seletivamente:
-- Queries de leitura → proxy-cache com TTL adequado
-- Mutations → sem cache
+Evite cache HTTP compartilhado em um endpoint que recebe consultas e mutações. Antes de habilitar cache, confirme que as respostas podem ser reutilizadas e que a chave preserva o isolamento dos dados.
 
 **2. Limite listas**
 

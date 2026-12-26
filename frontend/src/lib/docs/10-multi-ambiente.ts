@@ -21,67 +21,43 @@ export const multiAmbienteCategory: DocCategory = {
         {
           id: "o-que-sao-ambientes",
           title: "O que são Ambientes",
-          body: `Ambientes representam instâncias isoladas do API Gateway, cada uma com suas próprias rotas, upstreams, plugins e configurações. O FuseOne API Gateway permite criar quantos ambientes forem necessários, mas a maioria das organizações trabalha com três:
+          body: `Cada ambiente guarda seus próprios recursos de gateway, como rotas, serviços, upstreams e consumidores. Os certificados vinculam os data planes ao ambiente que devem atender.
 
-- **Desenvolvimento (dev)** — usado pelas equipes de engenharia para testes rápidos e iterações. Geralmente conectado a backends locais ou de sandbox.
-- **Homologação (staging)** — réplica fiel do ambiente de produção, utilizado para testes de integração e validação antes do deploy final.
-- **Produção (prod)** — ambiente real que recebe tráfego de clientes. Possui políticas mais restritivas de segurança e rate limiting.
-
-> **Nota:** Cada ambiente tem sua própria configuração e seus próprios data planes. Um data plane é registrado em um único ambiente e só recebe a configuração dele, o que garante o isolamento entre os ambientes.
-
-A separação em ambientes permite que você desenvolva e teste novas configurações sem risco de impactar usuários finais.`,
+Use ambientes distintos para desenvolvimento, homologação e produção. A definição editável de cada API é compartilhada. O deploy publica recursos no ambiente escolhido e registra ali uma cópia da definição implantada.`,
         },
         {
           id: "criando-ambientes",
           title: "Criando e Configurando Ambientes",
-          body: `Para criar um novo ambiente, acesse **Configurações > Ambientes** e clique em **Novo Ambiente**. Preencha os seguintes campos:
+          body: `Em **Configurações > Ambientes**, crie o ambiente com nome, descrição, cor e os endereços de métricas. O console gera o identificador \`slug\`. Em chamadas diretas à API administrativa, informe explicitamente \`name\` e \`slug\`. Use um slug único e estável para identificar o ambiente em backups.
 
-- **Nome** — identificador único do ambiente (ex: \`dev\`, \`staging\`, \`prod\`).
-- **Descrição** — breve descrição do propósito do ambiente.
-- **URL de métricas** — endereço \`/metrics\` dos data planes deste ambiente, separados por vírgula (ex: \`http://gw-dev:9091/metrics\`).
-- **Cor do Badge** — cor visual para identificar rapidamente o ambiente no dashboard.
-
-> **Dica:** Use nomes curtos e padronizados para os ambientes. Isso facilita a automação via CI/CD e scripts de promoção.
-
-Após salvar, o ambiente aparece na lista e pode ser selecionado pelo seletor de ambientes no topo do dashboard. Todas as operações (criação de rotas, upstreams, plugins) passam a atuar no ambiente selecionado.
-
-\`\`\`
+\`\`\`http
 POST /api/environments
 {
-  "name": "staging",
+  "name": "Homologação",
+  "slug": "staging",
   "description": "Ambiente de homologação",
   "metrics_url": "http://gw-staging:9091/metrics",
   "color": "#f59e0b"
 }
-\`\`\``,
+\`\`\`
+
+Na criação, espere HTTP 201. Para servir tráfego, emita um certificado de data plane para esse ambiente e configure a conexão com o control plane.`,
         },
         {
           id: "seletor-de-ambiente",
           title: "Alternando entre Ambientes no Dashboard",
-          body: `O **seletor de ambientes** fica localizado na barra lateral do dashboard, logo abaixo do logotipo do FuseOne. Ele exibe o nome e a cor do ambiente atualmente ativo.
+          body: `Use o seletor para trabalhar com os recursos do gateway do ambiente escolhido. Confira o ambiente de destino na hora de implantar ou promover a API.
 
-Para alternar:
-
-- Clique no seletor e escolha o ambiente desejado na lista suspensa.
-- O dashboard recarrega automaticamente todos os dados (rotas, upstreams, plugins, métricas) do novo ambiente.
-- Um badge colorido permanece visível em todas as páginas para que você sempre saiba em qual ambiente está trabalhando.
-
-> **Atenção:** Todas as ações realizadas no dashboard (criar, editar, excluir recursos) afetam **somente** o ambiente selecionado. Verifique sempre o badge do ambiente antes de fazer alterações em produção.
-
-O estado do ambiente selecionado é persistido na sessão do usuário. Ao fazer login novamente, o último ambiente utilizado será restaurado automaticamente.`,
+Editar a definição de uma API muda o que pode ser publicado no próximo deploy em qualquer ambiente. As configurações de sistema, como tracing, também podem afetar vários ambientes.`,
         },
         {
           id: "conexao-gateway",
           title: "Conexão com o Gateway por Ambiente",
-          body: `O dashboard grava a configuração de cada ambiente no PostgreSQL. O control plane envia essa configuração aos data planes do ambiente por gRPC com mTLS: cada data plane se identifica com o certificado emitido para ele, e nenhum endereço do gateway precisa ser cadastrado no ambiente.
+          body: `O control plane lê o PostgreSQL e envia revisões aos data planes por gRPC com mTLS. Em **Monitoramento > Gateway**, confira o último contato e a revisão aplicada por cada data plane. O teste de conexão do cadastro apenas confirma que o ambiente existe.
 
-Detalhes da conexão:
-
-- **Data planes** — em **Monitoramento > Gateway**, cada data plane do ambiente aparece com seu estado (conectado ou desconectado), a revisão que está servindo e eventuais erros ao aplicá-la. Um data plane pode ser revogado por ali.
-- **Métricas** — a **URL de métricas** do ambiente lista os endereços \`/metrics\` dos seus data planes, separados por vírgula. O health do gateway e o coletor de métricas integrado leem esses endereços.
-- **Saúde por ambiente** — **Configurações > Conexão** mostra, para cada ambiente, as requisições, as respostas 5xx e a revisão do control plane informadas pelos data planes, ou o motivo de as métricas estarem indisponíveis.
-
-> **Dica:** Use HTTPS ou uma rede interna para as URLs de métricas em staging e produção, e inclua uma URL por réplica do data plane para que os totais somem todas elas.`,
+- Em \`metrics_url\`, liste os endereços privados de \`/metrics\`, separados por vírgula, um por réplica. O backend usa essa lista para a saúde do gateway. **Configurações > Conexão** mostra os resultados e eventuais falhas de leitura.
+- Para os coletores integrados de HTTP e IA, configure também \`METRICS_SCRAPE_URL\` no processo do backend com as URLs de todos os ambientes a coletar. Use os mesmos endereços do cadastro e reinicie o backend depois de alterar essa variável.
+- Declare cada URL em um único ambiente. Quando nenhum ambiente ou mais de um declara uma origem, a amostra fica sem associação e aparece na visão do ambiente padrão.`,
         },
       ],
     },
@@ -96,73 +72,28 @@ Detalhes da conexão:
         {
           id: "fluxo-de-promocao",
           title: "Fluxo de Promoção",
-          body: `A promoção é o processo de mover configurações de APIs (rotas, upstreams, plugins) de um ambiente para outro. O fluxo padrão segue a ordem:
+          body: `A promoção trata de uma API por vez. Informe a definição, a origem e o destino. Revise o pedido, registre a decisão e execute o deploy após a aprovação.
 
-**Desenvolvimento → Homologação → Produção**
-
-Etapas do fluxo:
-
-- **Selecionar recursos** — escolha quais rotas, upstreams e plugins deseja promover. Você pode selecionar recursos individualmente ou promover uma API completa de uma vez.
-- **Revisar diferenças** — o sistema exibe um diff detalhado entre o ambiente de origem e o de destino, destacando o que será adicionado, modificado ou removido.
-- **Solicitar aprovação** — dependendo das políticas da sua organização, a promoção pode exigir aprovação de um ou mais revisores antes de ser aplicada.
-- **Aplicar promoção** — após aprovação, as configurações são gravadas no ambiente de destino, e o control plane as envia aos data planes desse ambiente.
-
-> **Nota:** A promoção não move tráfego — ela replica configurações. Seus backends de produção precisam estar prontos para receber as requisições configuradas.`,
+> **A execução relê a definição atual da API.** O snapshot do pedido documenta a revisão, mas a execução pode publicar mudanças posteriores. Antes de abrir o pedido, confira se a definição atual corresponde ao deploy de origem. Suspenda edições até a conclusão e compare novamente antes de executar. Se houver divergência, pare e faça uma nova revisão.`,
         },
         {
           id: "visualizacao-diff",
           title: "Visualização de Diferenças (Diff)",
-          body: `Antes de aplicar qualquer promoção, o FuseOne exibe uma comparação lado a lado das configurações entre os dois ambientes. O visualizador de diff destaca:
+          body: `O pedido guarda em \`definition_snapshot\` a definição do último deploy na origem. Se essa cópia não existir, usa a definição atual da API.
 
-- **Linhas adicionadas** (verde) — configurações que existem na origem mas não no destino.
-- **Linhas removidas** (vermelho) — configurações presentes no destino que serão substituídas ou removidas.
-- **Linhas modificadas** (amarelo) — valores que diferem entre os ambientes.
-
-O diff é gerado para cada tipo de recurso separadamente:
-
-- Rotas (paths, métodos, plugins vinculados)
-- Upstreams (nodes, algoritmo de balanceamento, health checks)
-- Plugins (configurações de cada plugin aplicado)
-
-> **Dica:** Revise o diff com atenção antes de promover para produção. Pequenas diferenças em configurações de plugins (como limites de rate limiting) podem ter grande impacto no tráfego real.
-
-Você também pode exportar o diff como JSON para registro e auditoria.`,
+Quando há uma cópia do último deploy no destino, o serviço tenta compará-la com a do pedido. Confira \`diff_summary\` e revise também a definição completa. A ausência de diff pode indicar um primeiro deploy ou uma falha na comparação.`,
         },
         {
           id: "aprovacao-e-revisao",
           title: "Fluxo de Aprovação",
-          body: `Para ambientes críticos como produção, o FuseOne oferece um fluxo de aprovação integrado. Quando configurado, toda promoção precisa ser revisada e aprovada antes de ser aplicada.
+          body: `Pedidos começam em \`pending\`. O revisor confere os dois ambientes, os upstreams, as políticas e o diff. A decisão aprova (\`approved\`) ou rejeita (\`rejected\`) o pedido.
 
-Configurando o fluxo de aprovação:
-
-- Acesse **Configurações > Ambientes** e edite o ambiente de destino.
-- Ative a opção **Requer aprovação para promoções**.
-- Defina os **aprovadores** — usuários ou roles que podem aprovar solicitações.
-
-Quando uma promoção é solicitada:
-
-- O solicitante recebe um ID de acompanhamento.
-- Os aprovadores são notificados (via e-mail, Slack ou webhook, conforme configurado).
-- O aprovador pode **aprovar**, **rejeitar** ou **solicitar alterações**.
-- Apenas após a aprovação a promoção é efetivamente aplicada.
-
-> **Nota:** O histórico completo de aprovações fica registrado no audit log, incluindo quem solicitou, quem aprovou e quando a promoção foi aplicada.`,
+A execução é uma etapa separada. Depois dela, verifique o estado do pedido (\`deployed\` ou \`failed\`), a revisão aplicada pelos data planes e o resultado de uma chamada de teste no destino.`,
         },
         {
           id: "rollback",
           title: "Rollback de Promoções",
-          body: `Caso uma promoção cause problemas, o FuseOne permite reverter rapidamente para o estado anterior. Cada promoção gera um snapshot automático do ambiente de destino antes da aplicação.
-
-Para realizar um rollback:
-
-- Acesse **Promoções** no menu lateral e localize a promoção desejada.
-- Clique em **Reverter** para restaurar o estado anterior do ambiente de destino.
-- O sistema exibe um diff mostrando o que será desfeito.
-- Confirme o rollback para aplicar a reversão.
-
-> **Atenção:** O rollback reverte todas as alterações da promoção de uma vez. Não é possível reverter parcialmente. Se precisar ajustar apenas um recurso específico, edite-o manualmente no ambiente de destino.
-
-Snapshots de promoção são retidos por 30 dias por padrão. Esse período pode ser configurado em **Configurações > Sistema > Retenção de Dados**.`,
+          body: `Guarde uma versão conhecida e testada da definição antes da promoção. O serviço de promoções não oferece reversão automática. Para recuperar uma versão, restaure a definição desejada, confira upstreams e políticas e faça um novo deploy no ambiente correto. Coordene a edição com as pessoas que trabalham na mesma API.`,
         },
       ],
     },
@@ -177,76 +108,40 @@ Snapshots de promoção são retidos por 30 dias por padrão. Esse período pode
         {
           id: "convencoes-nomenclatura",
           title: "Convenções de Nomenclatura",
-          body: `Adotar uma nomenclatura consistente entre ambientes evita erros e facilita a automação. Recomendações:
-
-- Use nomes curtos e minúsculos: \`dev\`, \`staging\`, \`prod\`.
-- Prefixe recursos com o nome do ambiente quando necessário: \`dev-api-pagamentos\`, \`prod-api-pagamentos\`.
-- Mantenha os mesmos nomes de rotas e upstreams em todos os ambientes — só mude os valores (endpoints, portas, chaves).
-- Evite abreviações ambíguas. Prefira \`staging\` a \`stg\` ou \`hml\`.
-
-> **Dica:** Documente suas convenções de nomenclatura em um local acessível a toda equipe. Isso reduz retrabalho e facilita a integração de novos membros.
-
-Nomes consistentes também facilitam scripts de automação, já que você pode parametrizar o nome do ambiente em pipelines de CI/CD.`,
+          body: `Prefira slugs curtos, como \`dev\`, \`staging\` e \`prod\`, e cores distintas para identificar rapidamente o destino. Nas promoções por API, use os UUIDs dos ambientes retornados por \`GET /api/environments\`.`,
         },
         {
           id: "configuracao-por-ambiente",
           title: "Estratégias de Configuração",
-          body: `Cada ambiente pode exigir configurações diferentes. Algumas estratégias recomendadas:
-
-- **Rate Limiting** — use limites mais permissivos em dev (ex: 1000 req/min) e mais restritivos em produção (ex: 100 req/min por consumidor).
-- **Logging** — ative logs detalhados em dev e staging para depuração. Em produção, mantenha apenas logs essenciais para performance.
-- **Upstreams** — aponte para backends diferentes por ambiente. Dev pode usar \`localhost\` ou mocks, staging deve usar backends reais de homologação.
-- **Plugins** — teste novos plugins em dev antes de aplicá-los em staging. Somente promova para produção após validação completa.
-
-> **Nota:** O FuseOne preserva as configurações específicas de cada ambiente durante a promoção. Valores marcados como "específicos do ambiente" (como URLs de upstream) não são sobrescritos.
-
-Mantenha um documento de referência com as diferenças esperadas entre ambientes para facilitar revisões de promoção.`,
+          body: `Antes de executar um pedido, confira o destino de cada upstream na definição atual. A promoção não substitui automaticamente os endereços por valores específicos do destino. Verifique se o data plane tem acesso aos serviços corretos.`,
         },
         {
           id: "segredos-por-ambiente",
           title: "Gerenciamento de Segredos",
-          body: `Segredos como chaves de API, tokens de acesso e certificados TLS devem ser gerenciados de forma segura e isolada por ambiente.
-
-Práticas recomendadas:
-
-- **Nunca reutilize segredos entre ambientes.** Cada ambiente deve ter suas próprias chaves e certificados.
-- **Não versione segredos no código.** Use variáveis de ambiente ou um gerenciador de segredos (ex: HashiCorp Vault, AWS Secrets Manager).
-- **Rotacione segredos periodicamente**, especialmente em produção.
-- **Use permissões restritas** — apenas administradores devem ter acesso para visualizar ou modificar segredos de produção.
-
-> **Atenção:** O FuseOne não exibe valores de chaves de API após a criação. Guarde os valores em um local seguro imediatamente após gerá-los.
-
-No FuseOne, segredos são armazenados de forma criptografada no banco de dados. A chave de encriptação é configurada via variável de ambiente \`ENCRYPTION_KEY\`.`,
+          body: `Use credenciais distintas para cada ambiente. Evite incluir valores secretos na definição compartilhada, nos pedidos e nos logs do pipeline. Confira no destino as referências a serviços e credenciais antes de executar.`,
         },
         {
           id: "integracao-ci-cd",
           title: "Integração com CI/CD",
-          body: `O FuseOne oferece uma API REST completa que permite integrar o fluxo de promoção com pipelines de CI/CD.
+          body: `Autentique as chamadas à API administrativa. As consultas exigem \`apis:read\` e as alterações exigem \`apis:write\`. Envie corpos JSON com \`Content-Type: application/json\`. Substitua os UUIDs pelos valores da instalação.
 
-Exemplo de integração com um pipeline:
-
-\`\`\`
-# 1. Exportar configuração do ambiente dev
-curl -X GET https://fuseone.internal/api/environments/dev/export \\
-  -H "Authorization: Bearer $TOKEN" > config-dev.json
-
-# 2. Criar solicitação de promoção para staging
-curl -X POST https://fuseone.internal/api/promotions \\
-  -H "Authorization: Bearer $TOKEN" \\
-  -d '{"source": "dev", "target": "staging", "resources": ["route:api-v2"]}'
-
-# 3. Verificar status da promoção
-curl -X GET https://fuseone.internal/api/promotions/{id}/status \\
-  -H "Authorization: Bearer $TOKEN"
+\`\`\`http
+POST /api/promotions
+{
+  "api_definition_id": "ea370c74-f065-4ec3-9623-d654f8afa2d9",
+  "source_env_id": "edf64a18-cf8f-48f5-bf25-738803ef609c",
+  "target_env_id": "bd1195cb-ade7-4efe-b65d-cb8ad02faeeb"
+}
 \`\`\`
 
-Padrões comuns de integração:
+Use o ID do pedido em \`GET /api/promotions/{id}\` para consultar os dados da revisão. Para aprovar, envie o pedido abaixo com o ID real no caminho. Para rejeitar, use \`reject\`.
 
-- **GitOps** — exporte as configurações do gateway para um repositório Git e use promoções automáticas baseadas em merges.
-- **Pipeline de deploy** — inclua a etapa de promoção no pipeline após o deploy do backend.
-- **Aprovação via chat** — configure webhooks para enviar solicitações de aprovação para Slack ou Microsoft Teams.
+\`\`\`http
+POST /api/promotions/{id}/review
+{"action":"approve","comment":"Definição e destino conferidos"}
+\`\`\`
 
-> **Dica:** Use o endpoint \`/api/promotions\` com o parâmetro \`auto_approve=true\` para ambientes não críticos (como dev → staging), agilizando o fluxo de deploy.`,
+Aguarde \`approved\` e confira se a definição atual ainda corresponde à revisada. Só então chame \`POST /api/promotions/{id}/execute\`. Consulte de novo \`GET /api/promotions/{id}\` e valide a implantação no destino.`,
         },
       ],
     },

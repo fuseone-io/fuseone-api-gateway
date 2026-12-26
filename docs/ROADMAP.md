@@ -89,6 +89,8 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 > First written as Lua plugins in `custom-plugins/` and loaded into APISIX. They are now native fuseone-gw plugins (`gateway/src/plugins/`); the bench still loads the Lua versions into its APISIX to compare both. Section 2.1 describes the APISIX-era setup.
 
+- [ ] Filter the console forms by gateway support and flag existing configurations that reference unavailable plugins before deploy.
+
 ### 2.1 Plugin Infrastructure (APISIX era, retired)
 - [x] Create `custom-plugins/` directory in repo root
 - [x] Update `docker-compose.yml` to volume-mount `custom-plugins:/opt/custom-plugins:ro`
@@ -152,22 +154,23 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 ---
 
-## Phase 4 -- Multi-Environment & Governance ✅
+## Phase 4 -- Multi-Environment & Governance
 
 **Goal**: Support enterprise deployment workflows.
 
 ### 4.1 Environment Management
 - [x] Define environments: development, staging, production (configurable)
-- [x] Each environment has its own data planes (one certificate per environment)
+- [x] Each data plane uses a certificate bound to one environment
 - [x] API configurations stored per-environment in PostgreSQL
 - [x] Environment switcher in the dashboard header
 
 ### 4.2 Promotion Workflows
 - [x] Promote API configuration from env A → env B
-- [x] Diff view before promotion (what will change)
+- [x] Review a source snapshot and diff against the last target deployment, when available
 - [x] Approval workflow: request → review → approve/reject
 - [x] Audit trail for all promotions
-- [x] Rollback capability
+- [ ] Deploy the reviewed snapshot or stop on drift. Execution currently reads the shared API definition again.
+- [ ] Roll back a promotion directly from its deployment record
 
 ### 4.3 API Revision Diff
 - [x] Side-by-side diff of API configurations between versions
@@ -256,7 +259,7 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 ---
 
-## Phase 8 -- GraphQL Gateway ✅
+## Phase 8 -- GraphQL Gateway
 
 **Goal**: First-class GraphQL API management.
 
@@ -264,10 +267,11 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 ### 8.1 GraphQL-Aware Routing
 - [x] Flow editor: GraphQL match conditions (operation type, operation name, root fields)
-- [x] Visual route builder: route queries vs mutations to different upstreams (read replicas vs primary)
-- [x] Per-operation policy assignment (different rate limits for queries vs mutations)
+- [ ] Route queries vs mutations to different upstreams (read replicas vs primary)
+- [ ] Per-operation policy assignment (different rate limits for queries vs mutations)
 - [x] GraphQL introspection toggle (block in production, allow in dev)
-- [ ] fuseone-gw: evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` (today they have no value, so a GraphQL match never matches)
+- [ ] Reject unsupported `entrypoint.graphql` predicates during deployment. The API deployer can silently publish a broader HTTP route.
+- [ ] Translate the predicates on deploy and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw.
 
 ### 8.2 REST-to-GraphQL Bridge
 - [x] Visual configurator for `degraphql` plugin (convert REST endpoints into GraphQL queries)
@@ -283,8 +287,8 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 - [x] Plugin: `graphql-introspection-guard` — block introspection in production
 
 ### 8.4 GraphQL Documentation
-- [x] Full PT-BR documentation (5 articles) covering GraphQL routing and security
-- [x] Plugin documentation for all 5 GraphQL plugins with examples and best practices
+- [x] Seven PT-BR articles covering GraphQL policies and current routing limitations
+- [x] Describe the four governance plugins and their configuration
 
 ---
 
@@ -452,11 +456,11 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 | **Phase 1** | Troubleshooting & Observability | ✅ Complete | Eliminates #1 competitive gap |
 | **Phase 2** | Custom Plugins (Callout, Masking, Threat) | ✅ Complete | Enables enterprise patterns |
 | **Phase 3** | Analytics & Monitoring | ✅ Complete | Self-contained, no Grafana needed |
-| **Phase 4** | Multi-Environment & Governance | ✅ Complete | Enterprise deployment workflows |
+| **Phase 4** | Multi-Environment & Governance | Partial | Reviewed snapshot deployment and promotion rollback pending |
 | **Phase 5** | Developer Portal | ✅ Complete | Required for external API programs |
 | **Phase 6** | Advanced Features | ✅ Complete | Differentiation & polish |
 | **Phase 7** | AI Gateway | ✅ Complete | Next-gen AI/LLM capabilities |
-| **Phase 8** | GraphQL Gateway | ✅ Complete | GraphQL-native API management |
+| **Phase 8** | GraphQL Gateway | Partial | Operation routing and REST bridge pending |
 | **Phase 9** | Event-Native APIs (Kafka) | ✅ Complete | Async/event-driven API products |
 | **Phase 10** | API Monetization | Pending | API-as-a-product business model |
 | **Phase 11** | API Testing & Quality | ✅ Complete | Automated quality assurance |

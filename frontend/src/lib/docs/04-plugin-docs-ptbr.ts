@@ -1725,25 +1725,28 @@ O campo \`producer_type\` pode ser \`sync\` (garante entrega, maior latência) o
   "extract": [{ "source": "$.tier", "target_header": "X-Client-Tier" }],
   "variables": [{ "name": "risk_code", "source": "$.code" }],
   "exit_on_error": true,
-  "ignore_timeouts": true,
+  "ignore_timeouts": false,
   "error_status": 403,
   "error_message": "denied",
-  "error_condition": ["OR", ["$.decision", "==", "deny"], ["callout_status", ">=", 500]]
+  "error_condition": ["OR", ["$.decision", "~=", "allow"], ["callout_status", ">=", 400]]
 }
 \`\`\`
 
-**Campos principais:**
+Neste exemplo, o serviço precisa responder com status abaixo de 400 e \`decision\` igual a \`allow\`. Sem uma decisão explícita, o plugin rejeita a chamada. Ajuste a URL e os campos ao contrato do serviço.
+
+**Campos principais**
 
 | Campo | Descrição |
 |---|---|
-| \`uri\`, \`method\`, \`headers\`, \`body\` | A chamada. Aceitam variáveis da requisição (\`$consumer_name\`, \`$request_body\`) |
+| \`uri\`, \`headers\`, \`body\` | Aceitam variáveis da requisição, como \`$consumer_name\` e \`$request_body\` |
+| \`method\` | Método HTTP fixo |
 | \`connect_timeout\`, \`send_timeout\`, \`read_timeout\` | Em ms, padrão 3000. \`timeout\` define os três de uma vez |
 | \`extract\` | Copia campos JSON da resposta (JSONPath) para headers da requisição |
 | \`variables\` | Guarda campos JSON da resposta como \`$ctx_<nome>\` para os plugins seguintes (como \`response-rewrite\` e \`script\`) |
-| \`exit_on_error\` | Recusa a requisição quando a chamada falha ou responde com status ≥ 400 |
-| \`error_condition\` | Com \`exit_on_error\`: uma expressão sobre \`callout_status\`, \`callout_body\`, \`callout_http_<header>\` ou um JSONPath da resposta; verdadeira recusa a requisição |
-| \`ignore_timeouts\` | Com \`exit_on_error\`: um timeout deixa a requisição passar |
-| \`exit_on_status\` | Lista de status da resposta que recusam a requisição |
+| \`exit_on_error\` | Desligado por padrão. Quando ligado, recusa falhas na chamada e, sem condição personalizada, respostas com status ≥ 400 |
+| \`error_condition\` | Com \`exit_on_error\`, substitui o teste de status pela expressão. Ela pode consultar \`callout_status\`, \`callout_body\`, \`callout_http_<header>\` ou um JSONPath da resposta. Se for verdadeira, a requisição é recusada |
+| \`ignore_timeouts\` | Se ativado, permite que a requisição siga após timeout mesmo com \`exit_on_error\` |
+| \`exit_on_status\` | Quando preenchida, só recusa os status listados e deixa passar falhas de transporte. Incompatível com \`error_condition\` |
 | \`error_status\`, \`error_message\` | O status (padrão 503) e o corpo da recusa |
 | \`fire_and_forget\` | Envia a chamada em segundo plano, sem esperar a resposta |
 | \`cache_ttl\` | Segundos de cache das respostas, por processo do gateway |
@@ -1756,7 +1759,7 @@ Cada chamada gera um evento (\`ok\`, \`rejected\`, \`failed\`, \`failed_ignored\
 
 **Boas práticas:**
 - Defina timeouts curtos (100-500ms) para chamadas na fase \`request\`
-- Use \`cache_ttl\` para respostas que mudam pouco
+- O cache usa método e URL final como chave e é compartilhado entre rotas do processo. Deixe \`cache_ttl\` em zero se a resposta depender de headers, corpo ou dados do usuário que não estejam na chave
 - Use \`phase: "log"\` para notificações que não precisam afetar a resposta
 - Monitore \`fuseone_gw_callout_duration_seconds\` para acompanhar a latência adicional`,
             },

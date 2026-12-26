@@ -55,14 +55,14 @@ Gravitee has two complementary concepts for distributed gateway management:
 | **EnvironmentContext middleware** | `internal/middleware/environment.go` | Extracts `X-Environment-ID` header, places envID in Gin context |
 | **Promotion service** | `internal/service/promotion_service.go` | Promote API definitions between environments with snapshot, diff, and approval workflow |
 | **API deployment tracking** | `internal/repository/api_deployment_repo.go` | Tracks which APIs are deployed to which environment |
-| **Environment handler** | `internal/handler/environment.go` | Full CRUD, TestConnection (nothing to connect to: it points to the data planes' status) and GatewayHealth (reads the environment's `metrics_url` list) |
+| **Environment handler** | `internal/handler/environment.go` | Full CRUD, TestConnection (checks that the environment exists) and GatewayHealth (reads the environment's `metrics_url` list) |
 
 ### Frontend
 
 | Component | What It Does |
 |-----------|-------------|
 | Settings > Environments page | Full CRUD for environments with color coding |
-| Connection test button | Confirms the control plane keeps the environment's configuration |
+| Connection test button | Checks that the environment exists in PostgreSQL. Check data plane status separately |
 | Data planes page | Each environment's data planes: certificate, last contact, revision applied, revocation |
 | Default environment selector | Sets which environment is used by default |
 | Environment store (Zustand) | Client-side state for environment switching |
@@ -93,7 +93,7 @@ Gravitee has two complementary concepts for distributed gateway management:
       └──────────────┘ └───────────────┘
 ```
 
-**This is already a centralized CP + distributed DP pattern** — the same architecture Kong, Tyk, and Azure APIM use. The data planes dial the control plane, receive their environment's configuration as a stream of revisions, and report back what they applied and the health of their upstreams. They keep the last configuration they received, so a restart while the control plane is away still serves traffic.
+**This is already a centralized CP + distributed DP pattern** — the same architecture Kong, Tyk, and Azure APIM use. The data planes dial the control plane, receive their environment's configuration as a stream of revisions, and report back what they applied and the health of their upstreams. During a disconnect, a running data plane continues serving its last applied configuration. A restart needs a reachable control plane or a valid local cache at `FUSEONE_GW_CONTROL_PLANE_CACHE`. The Helm chart uses an `emptyDir` for this cache. It survives container restarts within the same Pod but disappears when Kubernetes replaces the Pod.
 
 ---
 
@@ -117,11 +117,11 @@ Deploy logic: auto-deploy to environments whose tags match
 
 ### 3.2 Tenants — Per-Gateway Backend Routing
 
-**What it means:** A single API definition deployed to multiple regions, but each region routes to its own backend. Today, each environment gets its own copy of the API definition (via promotion), which can have different upstream URLs.
+**What it means:** A single API definition deployed to multiple regions, but each region routes to its own backend. The editable API definition is shared. Each environment has its own gateway resources and deployment record.
 
-**Current workaround:** The promotion system already supports this — when promoting from staging to production, the definition snapshot is deployed to the target environment. The upstream URL can differ per environment since each environment has its own gateway configuration.
+**Review and execution.** The promotion captures the source deployment for review, falling back to the current definition if the source has no snapshot. Execution calls `Deploy` by API ID and reads the current definition again. It can publish edits made after approval. Freeze edits, compare the current definition with the reviewed snapshot and verify the target upstream before execution. Stop and review again if they differ.
 
-**Gap:** The user must manually adjust upstreams after promotion. Gravitee's tenant model automates this — the API definition includes multiple endpoints tagged by tenant, and the gateway picks the right one automatically.
+**Gap:** Promotion does not select a region-specific upstream. Gravitee's tenant model automates this — the API definition includes multiple endpoints tagged by tenant, and the gateway picks the right one automatically.
 
 ### 3.3 Gateway-Side Tag Filtering
 
@@ -155,7 +155,7 @@ Deploy logic: auto-deploy to environments whose tags match
 - [x] Control plane streaming each environment's configuration to its data planes (gRPC, mTLS, per-environment certificates, revocation)
 - [x] X-Environment-ID middleware for request routing
 - [x] API promotion between environments (snapshot + diff + approval)
-- [x] Connection testing per environment
+- [x] Environment lookup and separate data plane status per environment
 - [x] Frontend for environment management
 - [x] Gateway health monitoring (requests, server errors, control plane revision, reload errors, stream connections, log store backlog) from fuseone-gw's metrics
 - [x] Upstream health reported by each data plane through the control plane
@@ -195,11 +195,11 @@ Tenant-like per-region upstream selection:
 
 ### Stage 4: Config Sync to Remote Data Planes (Done)
 
-The data planes dial the control plane, so nothing in a remote region has to be reachable from it:
+Data planes initiate the control connection. Health checks and metrics collection separately require the backend to reach the data planes' metrics endpoints.
 
 - [x] Each data plane streams its environment's configuration from the control plane (`FUSEONE_GW_CONTROL_PLANE`)
 - [x] Reports the revision it applied, its apply errors and its upstream health back to the control plane
-- [x] Keeps the last configuration received (`FUSEONE_GW_CONTROL_PLANE_CACHE`) and serves it at startup when the control plane is unreachable
+- [x] Can use a valid local cache at startup if configured and still available
 - [x] Gateway-only installs of the Helm chart (`values-gateway-only.yaml`) for data planes fed by a control plane installed elsewhere
 
 ### Stage 5: Kubernetes-Native Host Management (Future — for K8s deployments)

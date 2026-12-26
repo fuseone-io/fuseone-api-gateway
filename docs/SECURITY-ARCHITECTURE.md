@@ -36,12 +36,12 @@ The rule of thumb: **only the gateway's proxy port and the portal are on the int
 | Control plane (gRPC) | `:9443` (`CONTROL_PLANE_LISTEN`) | Private | Data planes only. TLS 1.3 with a client certificate issued by the control plane's CA |
 | Gateway metrics | `:9091` (`FUSEONE_GW_METRICS_LISTEN`, `127.0.0.1` unless set) | Private | Prometheus and the Backend's metrics scraper |
 | Log store | `:9095` | Private | Gateway nodes (ingest token), Backend (query token) |
-| PostgreSQL | `:5432` | Private | Backend, Event Gateway, migrations job |
+| PostgreSQL | `:5432` | Private | Backend, control plane, Event Gateway and authorized database administration or certificate provisioning tools |
 | Event Gateway | `:8090` | Private | Gateway (Event APIs are published as gateway routes), Backend (metrics) |
 | Kafka / NATS | broker ports | Private | Event Gateway |
 | ClickHouse / Elasticsearch / Prometheus | service ports | Private | Backend |
 
-The data planes open no port to the control plane: they dial it, receive their environment's configuration as a stream of revisions, and report their status and upstream health on the same connection. They hold no database credentials. The configuration itself lives in PostgreSQL, where the Backend writes it.
+The data planes open no port to the control plane: they dial it, receive their environment's configuration as a stream of revisions, and report their status and upstream health on the same connection. They hold no database credentials. The Backend applies migrations on startup and writes the gateway configuration to PostgreSQL. The control plane reads it and records data plane status. The Helm migration Job is off by default. The `control-plane dp issue` command requires database access to register a certificate. Keep issuance credentials and the CA signing key away from the data planes.
 
 ---
 
@@ -110,6 +110,7 @@ With this layout the portal and the console call the Backend on their own host:
 
 Allow only the flows in the [exposure matrix](#exposure-matrix) and deny everything else. In Kubernetes, start from a default-deny `NetworkPolicy` per namespace and add:
 
+- **Pods that resolve names** → cluster DNS on the ports and protocols configured for the cluster.
 - **Gateway pods** → control plane `:9443`, upstream services, Event Gateway, Backend (`/internal/*`, `/v1/traces`), log store `:9095`, OTLP collector.
 - **Control plane pods** → PostgreSQL, and the GeoIP download source (`controlPlane.geoipDownloadURL`, MaxMind by default) when GeoIP is used.
 - **Backend pods** → PostgreSQL, Gateway metrics `:9091`, log store `:9095`, Event Gateway `:8090`, ClickHouse / Elasticsearch / Prometheus, OAuth providers and secret managers.
@@ -127,7 +128,7 @@ Allow only the flows in the [exposure matrix](#exposure-matrix) and deny everyth
 - [ ] Issue the server certificate (`control-plane server-cert --hosts ...`) for exactly the names and addresses the data planes dial.
 - [ ] Issue one data plane certificate per environment, or per group of nodes you want to tell apart, with `control-plane dp issue --env <slug> --name <name>`. The certificate decides which environment's configuration a data plane receives. Revoke it with `control-plane dp revoke` when a node is retired or its key leaks; its streams end.
 - [ ] Set `GATEWAY_CONFIG_KEY` (32 bytes) to a random value, give the Backend and the control plane the same one, and keep it in a secret manager. It seals certificate keys and secret credentials in PostgreSQL. Back it up with the database: without it they cannot be opened.
-- [ ] Keep the gateway metrics listener (`:9091`) off the public Service. The chart binds it to `0.0.0.0` for Prometheus. With a `LoadBalancer` gateway Service, it puts metrics on a separate Service.
+- [ ] Keep the gateway metrics listener (`:9091`) off the public Service. The chart binds it to `0.0.0.0` for Prometheus. With a `LoadBalancer` or `NodePort` gateway Service, it puts metrics on a separate `ClusterIP` Service.
 - [ ] Set `FUSEONE_GW_TRUSTED_ADDRESSES` to the edge load balancer's addresses only, before you use `FUSEONE_GW_REAL_IP_HEADER`. By default no forwarded header is trusted.
 - [ ] Keep upstream certificate verification on (`tls.verify` defaults to `true`), and use mTLS to upstreams where possible.
 
