@@ -16,6 +16,7 @@ node_modules/
 /frontend/out/
 
 # Environment
+/.dev/
 .env
 .env.local
 .env.*.local

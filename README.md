@@ -86,13 +86,15 @@ What is missing:
 
 - Production hardening of the operations side, and a published image or Helm chart.
 
-To compare it with APISIX, start the platform with the `fuseone-gw` profile: it reads the routes from APISIX's Admin API and serves them on port **9081**. Platform flows and the certificates recorded by the console come only from the control plane: [`gateway/README.md`](gateway/README.md) shows how to run fuseone-gw from it (`--control-plane`), as the demo in [`deploy/demo`](deploy/demo) does.
+To run it, start the platform with the `fuseone-gw` profile: the control plane streams the default environment's configuration from Postgres over mTLS, and fuseone-gw serves it on port **9081**. Prepare the certificates once, after the backend has applied its migrations (`make backend`); [`gateway/README.md`](gateway/README.md#control-plane) explains the control plane.
 
 ```bash
-docker compose --profile fuseone-gw up -d
+make infra-gw          # scripts/dev-control-plane.sh, then docker compose --profile fuseone-gw up -d
 curl http://localhost:9081/your/route     # fuseone-gw
 curl http://localhost:9080/your/route     # APISIX
 ```
+
+With the environment's engine on `fuseone-gw` (Settings > Environments) the console writes Postgres alone; on `apisix` it writes through APISIX and records each change, so both gateways serve the same routes.
 
 ---
 
