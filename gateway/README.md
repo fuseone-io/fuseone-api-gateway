@@ -921,7 +921,7 @@ offline.
 
 | Plugin | Status | Notes |
 |---|---|---|
-| key-auth | ✅ | header/query, hide_credentials, realm, anonymous_consumer |
+| key-auth | ✅ | header/query, hide_credentials, realm, anonymous_consumer (never replaces a consumer an earlier auth plugin identified) |
 | basic-auth | ✅ | hide_credentials, realm, anonymous_consumer |
 | jwt-auth | ✅ | header/query/cookie; HS*, RS*, PS*, ES256/384, EdDSA; claims_to_verify, grace period |
 | consumer-restriction | ✅ | consumer_name, consumer_group_id, route_id, service_id; allowed_by_methods |
@@ -949,7 +949,7 @@ offline.
 | gzip | ✅ | types or `*`, min_length, comp_level, http_version, vary; compresses as nginx does (200/403/404, Accept-Encoding, no `Via`), streamed, plugin replies too |
 | forward-auth | ✅ | GET or POST (with body), extra headers (`$var`), request/upstream/client headers, timeout, keepalive pool, allow_degradation, status_on_error |
 | openid-connect | ✅ | `bearer_only`: JWTs checked with `public_key` or the provider's JWKS (cached, refetched for an unknown `kid`), or by token introspection (basic or posted credentials, add-on headers, cached until `exp`); issuer, audience, required_scopes, claim_schema; X-Access-Token or Authorization, X-Userinfo and `upstream_headers` to the upstream. The browser login is on the roadmap |
-| opa | ✅ | Open Policy Agent decisions: APISIX's input (request with its current headers, var, route/service/consumer), status_code, reason and headers of a refusal, send_headers_upstream |
+| opa | ✅ | Open Policy Agent decisions: APISIX's input (request with its current headers, var, route/service/consumer; the consumer's metadata only, not its plugins or credentials), status_code, reason and headers of a refusal, send_headers_upstream |
 | ldap-auth | ✅ | HTTP Basic checked with an LDAP simple bind (own client, kept connections, ldaps with use_tls/tls_verify), consumer by `user_dn`, hide_credentials |
 | authz-keycloak | ✅ | UMA ticket with `response_mode=permissions` and the granted scopes checked; static permissions or lazy_load_paths (service account token kept and refreshed), discovery, http_method_as_scope, PERMISSIVE, access_denied_redirect_uri, password grant URI |
 | oidc-jwt | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's JWT plan: access tokens of Keycloak, Okta, Auth0, Entra ID or any OIDC provider verified with the provider's JWKS; iss, aud, exp/nbf, Keycloak's typ; the client claim names the consumer (`{"client_id": ...}` credential); required roles, Keycloak client roles and scopes (403); Entra `{tenantid}` issuers and allowed_tenants; claims_to_headers; the token's client in `$ctx_oauth_client_id` |

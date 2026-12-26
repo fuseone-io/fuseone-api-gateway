@@ -680,15 +680,23 @@ impl OidcJwt {
         ctx: &mut PluginCtx,
         consumers: &Consumers,
     ) -> Outcome {
+        // Going on without verified claims (anonymous): the headers the
+        // claims would fill must not carry what the client sent.
         let fail = |ctx: &mut PluginCtx, message: &str| {
-            auth::fail(
+            let out = auth::fail(
                 self.anonymous_consumer.as_deref(),
                 consumers,
                 ctx,
                 "Bearer",
                 &self.realm,
                 message,
-            )
+            );
+            if out == Outcome::Continue {
+                for (header, _) in &self.claims_to_headers {
+                    ctx.set_request_header(header, &[]);
+                }
+            }
+            out
         };
         let from_header = req.header("authorization").and_then(|h| {
             let (scheme, token) = h.split_once(' ')?;
@@ -1273,5 +1281,28 @@ mod tests {
         index(&json!({"client_id": "x"}), &a, &mut c).unwrap();
         assert!(index(&json!({"client_id": "x"}), &b, &mut c).is_err());
         assert!(index(&json!({}), &b, &mut c).is_err());
+    }
+
+    #[test]
+    fn review_anonymous_clears_reserved_headers() {
+        let p = kc(
+            &json!({"issuer":"https://issuer.invalid","anonymous_consumer":"fuse-app",
+                            "claims_to_headers":{"X-User-ID":"sub"}}),
+        )
+        .unwrap();
+        let mut ctx = PluginCtx::default();
+        assert_eq!(
+            run(
+                &p,
+                &Req::get("/").header("x-user-id", "client-input"),
+                &mut ctx
+            ),
+            Outcome::Continue
+        );
+        assert_eq!(ctx.consumer_name(), Some("fuse-app"));
+        assert!(ctx
+            .remove_headers
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case("x-user-id")));
     }
 }

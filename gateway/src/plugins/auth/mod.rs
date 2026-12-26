@@ -41,7 +41,10 @@ pub fn unauthorized(scheme: &str, realm: &str, message: &str) -> Outcome {
 }
 
 /// Called when authentication failed with `message`: attaches the anonymous
-/// consumer when one is configured, otherwise answers 401.
+/// consumer when one is configured, otherwise answers 401. A consumer an
+/// earlier auth plugin of the chain identified is kept: the anonymous
+/// fallback only lets the request go on, it never replaces who the caller
+/// was proven to be.
 pub fn fail(
     anonymous: Option<&str>,
     consumers: &Consumers,
@@ -53,6 +56,9 @@ pub fn fail(
     let Some(name) = anonymous else {
         return unauthorized(scheme, realm, message);
     };
+    if ctx.consumer.is_some() {
+        return Outcome::Continue;
+    }
     match consumers.by_name.get(name) {
         Some(c) => {
             ctx.consumer = Some(c.clone());
@@ -103,5 +109,41 @@ mod tests {
         assert!(r
             .headers
             .contains(&("www-authenticate".into(), "Basic realm=\"basic\"".into())));
+    }
+
+    #[test]
+    fn review_keep_identified_consumer() {
+        let mut consumers = Consumers::default();
+        consumers.add("guest");
+        let mut ctx = PluginCtx {
+            consumer: Some(consumers.add("member")),
+            ..Default::default()
+        };
+        assert_eq!(
+            fail(
+                Some("guest"),
+                &consumers,
+                &mut ctx,
+                "apikey",
+                "key",
+                "missing"
+            ),
+            Outcome::Continue
+        );
+        assert_eq!(ctx.consumer_name(), Some("member"));
+    }
+
+    #[test]
+    fn a_required_plugin_still_refuses_an_identified_caller() {
+        let mut consumers = Consumers::default();
+        let mut ctx = PluginCtx {
+            consumer: Some(consumers.add("member")),
+            ..Default::default()
+        };
+        let Outcome::Reply(r) = fail(None, &consumers, &mut ctx, "Basic", "basic", "Missing")
+        else {
+            panic!("a plugin without anonymous_consumer must answer 401")
+        };
+        assert_eq!(r.status, 401);
     }
 }
