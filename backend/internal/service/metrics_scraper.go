@@ -56,9 +56,9 @@ type RouteNameResolver struct {
 	mu      sync.RWMutex
 	nameMap map[string]string // route name → route ID (names one environment has)
 	idMap   map[string]string // route ID → route name
-	// names and sources per environment, when set
-	envNames map[uuid.UUID]map[string]string
-	sources  map[string]uuid.UUID // metrics URL → the one environment listing it
+	// Route IDs and sources per environment, when set.
+	envIDs  map[uuid.UUID]map[string]string
+	sources map[string]uuid.UUID // metrics URL → the one environment listing it
 }
 
 // SetEnvironments makes the resolver know the routes of every environment,
@@ -126,20 +126,18 @@ func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
 	r.mu.RUnlock()
 	byEnv := make(map[uuid.UUID]map[string]string, len(envs))
 	sources := make(map[string]uuid.UUID)
-	listed := make(map[string]int)
 	for _, env := range envs {
 		for _, u := range strings.Split(env.MetricsURL, ",") {
-			if u = strings.TrimSpace(u); u != "" && listed[u] == 0 {
+			u = strings.TrimSpace(u)
+			if u == "" {
+				continue
+			}
+			if owner, exists := sources[u]; exists && owner != env.ID {
+				// Once ambiguous, further entries cannot restore an owner.
+				sources[u] = uuid.Nil
+			} else {
 				sources[u] = env.ID
 			}
-			if u != "" {
-				listed[u]++
-			}
-		}
-	}
-	for u, n := range listed {
-		if n > 1 {
-			delete(sources, u) // two environments list it: it tells neither
 		}
 	}
 	for _, env := range envs {
@@ -160,24 +158,30 @@ func (r *RouteNameResolver) refreshEnvironments(ctx context.Context) {
 		}
 		byEnv[env.ID] = names
 	}
-	// A name that environments share resolves only within one: the
-	// environment-wide maps leave it out. Every ID keeps its name.
-	all, ids, seen := make(map[string]string), make(map[string]string), make(map[string]int)
-	for _, names := range byEnv {
+	// Keep both directions per environment. With no source, a name
+	// must be unique and an ID must have a single unambiguous name.
+	all, ids := make(map[string]string), make(map[string]string)
+	reverse := make(map[uuid.UUID]map[string]string, len(byEnv))
+	for env, names := range byEnv {
+		local := make(map[string]string, len(names))
 		for name, id := range names {
-			seen[name]++
-			all[name] = id
-			ids[id] = name
+			if _, seen := all[name]; seen {
+				all[name] = ""
+			} else {
+				all[name] = id
+			}
+			if old, seen := ids[id]; seen && old != name {
+				ids[id] = ""
+			} else {
+				ids[id] = name
+			}
+			local[id] = name
 		}
-	}
-	for name, n := range seen {
-		if n > 1 {
-			delete(all, name)
-		}
+		reverse[env] = local
 	}
 	r.mu.Lock()
 	r.nameMap, r.idMap = all, ids
-	r.envNames, r.sources = byEnv, sources
+	r.envIDs, r.sources = reverse, sources
 	r.byEnv = byEnv
 	r.mu.Unlock()
 	r.logger.Debug("route name map refreshed", zap.Int("routes", len(ids)), zap.Int("environments", len(envs)))
@@ -219,27 +223,25 @@ func (r *RouteNameResolver) setRoutes(nameToID map[string]string) {
 // Resolve returns the APISIX route object ID for a given route name.
 // If no mapping exists, returns the name itself as fallback.
 func (r *RouteNameResolver) Resolve(name string) string {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if id, ok := r.nameMap[name]; ok {
-		return id
-	}
-	return name
+	return r.ResolveIn(uuid.Nil, name)
 }
 
-// ResolveIn returns the route ID of name in the environment env, or, for
-// uuid.Nil or a name env does not have, what Resolve returns.
+// ResolveIn keeps a known source local even if listing its routes failed
+// or the metric still refers to a deleted route.
 func (r *RouteNameResolver) ResolveIn(env uuid.UUID, name string) string {
 	if r == nil {
 		return name
 	}
 	r.mu.RLock()
-	id, ok := r.envNames[env][name]
-	r.mu.RUnlock()
-	if ok {
+	defer r.mu.RUnlock()
+	names := r.nameMap
+	if env != uuid.Nil {
+		names = r.byEnv[env]
+	}
+	if id := names[name]; id != "" {
 		return id
 	}
-	return r.Resolve(name)
+	return name
 }
 
 // SourceEnvironment returns the environment whose metrics URL lists url,
@@ -253,8 +255,6 @@ func (r *RouteNameResolver) SourceEnvironment(url string) uuid.UUID {
 	return r.sources[url]
 }
 
-// ReverseLookup returns the APISIX route name for a given route object ID.
-// Used by PrometheusMetricsRepository to translate internal IDs to Prometheus labels.
 // GatewayEngine is the engine of the gateway the routes are of: the
 // default environment's (when the client follows it).
 func (r *RouteNameResolver) GatewayEngine(ctx context.Context) string {
@@ -277,11 +277,23 @@ func (r *RouteNameResolver) GatewayEngine(ctx context.Context) string {
 	return EngineAPISIX
 }
 
-// If no mapping exists, returns the ID itself as fallback.
+// ReverseLookup returns a name only if the ID is unambiguous.
 func (r *RouteNameResolver) ReverseLookup(id string) string {
+	return r.ReverseLookupIn(uuid.Nil, id)
+}
+
+// ReverseLookupIn resolves a gateway label in the source environment.
+func (r *RouteNameResolver) ReverseLookupIn(env uuid.UUID, id string) string {
+	if r == nil {
+		return id
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	if name, ok := r.idMap[id]; ok {
+	ids := r.idMap
+	if env != uuid.Nil {
+		ids = r.envIDs[env]
+	}
+	if name := ids[id]; name != "" {
 		return name
 	}
 	return id
@@ -717,7 +729,7 @@ func (s *MetricsScraper) buildRows() []model.MetricsRow {
 		// api_definitions stores the route *object ID* in apisix_route_ids.
 		resolvedID, routeName := s.routeResolver.ResolveIn(acc.env, acc.routeName), acc.routeName
 		if acc.byID {
-			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookup(acc.routeName)
+			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookupIn(acc.env, acc.routeName)
 		}
 
 		rows = append(rows, model.MetricsRow{

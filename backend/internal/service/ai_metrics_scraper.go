@@ -300,7 +300,7 @@ func (s *AIMetricsScraper) buildRows() []model.AITokenRow {
 
 		resolvedID, routeName := s.routeResolver.ResolveIn(acc.env, acc.routeName), acc.routeName
 		if acc.byID {
-			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookup(acc.routeName)
+			resolvedID, routeName = acc.routeName, s.routeResolver.ReverseLookupIn(acc.env, acc.routeName)
 		}
 
 		cost := 0.0
