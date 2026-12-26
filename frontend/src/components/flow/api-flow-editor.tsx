@@ -73,6 +73,7 @@ import type { ApiDefinition, ApiFlow, PolicyInstance, FlowContract } from "@/typ
 import { ContractPanel } from "./contract-panel"
 import { hasContract, countContractResponses } from "@/lib/contract-utils"
 import { routeExposureWarnings } from "@/lib/route-exposure"
+import { unsupportedPolicyWarning } from "@/lib/unsupported-plugins"
 import { withActiveCheck, withPassiveCheck } from "@/lib/health-checks"
 
 interface ApiFlowEditorProps {
@@ -1898,6 +1899,7 @@ function FlowRouteHeader({
     uri: `${contextPath ?? ""}${flowUri}` || "/",
     methods: flow.entrypoint.methods,
   })
+  const unsupported = unsupportedPolicyWarning(flow.policies)
 
   const toggleMethod = (m: string) => {
     const methods = flow.entrypoint.methods.includes(m)
@@ -2007,6 +2009,16 @@ function FlowRouteHeader({
           </Button>
         </CollapsibleTrigger>
       </div>
+
+      {unsupported && (
+        <p
+          role="alert"
+          className="flex items-start gap-1.5 px-4 py-2 border-b border-amber-500/40 bg-amber-500/10 text-[11px] text-amber-700 dark:text-amber-400"
+        >
+          <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-px" />
+          {unsupported}
+        </p>
+      )}
 
       {/* Expandable options */}
       <CollapsibleContent>

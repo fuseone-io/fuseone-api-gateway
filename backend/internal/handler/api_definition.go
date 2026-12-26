@@ -131,6 +131,10 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 
 	userID, _ := middleware.GetUserID(c)
 	def, err := h.svc.Deploy(c.Request.Context(), id, middleware.GetEnvironmentID(c), &userID)
+	if errors.Is(err, service.ErrUnsupportedPlugin) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+		return
+	}
 	if errors.Is(err, service.ErrGraphQLMatchUnsupported) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
 		return

@@ -17,7 +17,7 @@ export const UPSTREAM_SCHEMES = [
   { value: "grpcs", label: "gRPCS" },
 ] as const
 
-// Plugin categories mapped to APISIX execution phases
+// Plugin categories mapped to the gateway execution phases
 export type PluginPhase = "request" | "response" | "observability"
 
 export interface PluginDefinition {
@@ -27,7 +27,7 @@ export interface PluginDefinition {
   category: PluginCategory
   phase: PluginPhase
   icon: string // lucide icon name
-  /** Runs on the FuseOne Gateway only, not on APISIX environments */
+  /** A FuseOne Gateway plugin with no APISIX counterpart */
   gatewayOnly?: boolean
 }
 
@@ -59,11 +59,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "openid-connect", label: "OpenID Connect", description: "OpenID Connect / OAuth2 authentication", category: "authentication", phase: "request", icon: "KeyRound" },
   { name: "forward-auth", label: "Forward Auth", description: "Forward authentication to external service", category: "authentication", phase: "request", icon: "ArrowRightLeft" },
   { name: "authz-keycloak", label: "Keycloak Auth", description: "Keycloak UMA resource-level authorization", category: "authentication", phase: "request", icon: "ShieldCheck" },
-  { name: "wolf-rbac", label: "Wolf RBAC", description: "Role-based access control via Wolf server", category: "authentication", phase: "request", icon: "ShieldCheck" },
   { name: "ldap-auth", label: "LDAP Auth", description: "Authenticate against LDAP directory server", category: "authentication", phase: "request", icon: "Server" },
-  { name: "authz-casbin", label: "Casbin RBAC", description: "Policy-based access control via Casbin", category: "authentication", phase: "request", icon: "Scale" },
-  { name: "authz-casdoor", label: "Casdoor SSO", description: "Single sign-on via Casdoor identity platform", category: "authentication", phase: "request", icon: "LogIn" },
-  { name: "cas-auth", label: "CAS Auth", description: "Central Authentication Service (CAS) SSO", category: "authentication", phase: "request", icon: "KeyRound" },
   { name: "opa", label: "OPA", description: "Policy authorization via Open Policy Agent", category: "authentication", phase: "request", icon: "Scale" },
   { name: "oidc-jwt", label: "OIDC JWT", description: "Access tokens of Keycloak, Okta, Auth0 or Entra ID as application credentials", category: "authentication", phase: "request", icon: "ShieldCheck", gatewayOnly: true },
 
@@ -95,7 +91,6 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "proxy-mirror", label: "Traffic Mirror", description: "Mirror traffic to a secondary upstream", category: "traffic", phase: "request", icon: "Copy" },
   { name: "client-control", label: "Client Control", description: "Control client request constraints", category: "traffic", phase: "request", icon: "SlidersHorizontal" },
   { name: "real-ip", label: "Real IP", description: "Detect real client IP from proxy headers", category: "traffic", phase: "request", icon: "MapPin" },
-  { name: "workflow", label: "Workflow", description: "Conditional actions based on matching rules", category: "traffic", phase: "request", icon: "Workflow" },
 
   // Transformation
   { name: "proxy-rewrite", label: "Proxy Rewrite", description: "Rewrite URI, host, or headers before proxying", category: "transformation", phase: "request", icon: "Replace" },
@@ -103,13 +98,7 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "grpc-transcode", label: "gRPC Transcode", description: "Transcode HTTP requests to gRPC", category: "transformation", phase: "request", icon: "ArrowLeftRight" },
   { name: "fault-injection", label: "Fault Injection", description: "Inject delays or errors for testing", category: "transformation", phase: "request", icon: "Bug" },
   { name: "redirect", label: "Redirect", description: "HTTP redirect to another URI", category: "transformation", phase: "request", icon: "ExternalLink" },
-  { name: "body-transformer", label: "Body Transformer", description: "Transform request/response body with Lua templates", category: "transformation", phase: "request", icon: "Wand2" },
   { name: "mocking", label: "Mock Response", description: "Return mock responses without hitting upstream", category: "transformation", phase: "request", icon: "FlaskConical" },
-  { name: "serverless-pre-function", label: "Serverless Pre", description: "Execute custom Lua code before proxying", category: "transformation", phase: "request", icon: "Code" },
-  { name: "serverless-post-function", label: "Serverless Post", description: "Execute custom Lua code after proxying", category: "transformation", phase: "response", icon: "Code" },
-  { name: "aws-lambda", label: "AWS Lambda", description: "Proxy requests to AWS Lambda functions", category: "transformation", phase: "request", icon: "Cloud" },
-  { name: "azure-functions", label: "Azure Functions", description: "Proxy requests to Azure Functions", category: "transformation", phase: "request", icon: "Cloud" },
-  { name: "openwhisk", label: "OpenWhisk", description: "Proxy requests to Apache OpenWhisk actions", category: "transformation", phase: "request", icon: "Cloud" },
   { name: "gzip", label: "Gzip", description: "Compress response body with gzip", category: "transformation", phase: "response", icon: "FileArchive" },
   { name: "grpc-web", label: "gRPC-Web", description: "Enable gRPC-Web protocol for browser clients", category: "transformation", phase: "request", icon: "ArrowLeftRight" },
   { name: "script", label: "Script", description: "JavaScript on the request, the answer, its body and after it", category: "transformation", phase: "request", icon: "Code", gatewayOnly: true },
@@ -125,17 +114,11 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "opentelemetry", label: "OpenTelemetry", description: "Export traces and metrics via OTLP", category: "observability", phase: "observability", icon: "Activity" },
   { name: "elasticsearch-logger", label: "Elasticsearch Logger", description: "Send access logs to Elasticsearch", category: "observability", phase: "observability", icon: "Search" },
   { name: "clickhouse-logger", label: "ClickHouse Logger", description: "Send access logs to ClickHouse", category: "observability", phase: "observability", icon: "Database" },
-  { name: "skywalking", label: "SkyWalking", description: "Distributed tracing with Apache SkyWalking", category: "observability", phase: "observability", icon: "Satellite" },
-  { name: "datadog", label: "Datadog", description: "Export metrics to Datadog", category: "observability", phase: "observability", icon: "BarChart3" },
   { name: "skywalking-logger", label: "SkyWalking Logger", description: "Send access logs to SkyWalking OAP", category: "observability", phase: "observability", icon: "Satellite" },
   { name: "tcp-logger", label: "TCP Logger", description: "Send access logs via TCP", category: "observability", phase: "observability", icon: "Cable" },
   { name: "udp-logger", label: "UDP Logger", description: "Send access logs via UDP", category: "observability", phase: "observability", icon: "Cable" },
   { name: "rocketmq-logger", label: "RocketMQ Logger", description: "Send access logs to Apache RocketMQ", category: "observability", phase: "observability", icon: "Radio" },
-  { name: "google-cloud-logging", label: "Google Cloud Logging", description: "Send logs to Google Cloud Logging", category: "observability", phase: "observability", icon: "Cloud" },
-  { name: "splunk-hec-logging", label: "Splunk HEC", description: "Send logs to Splunk via HTTP Event Collector", category: "observability", phase: "observability", icon: "Search" },
-  { name: "loggly", label: "Loggly", description: "Send logs to Loggly via syslog", category: "observability", phase: "observability", icon: "FileText" },
   { name: "sls-logger", label: "Alibaba SLS", description: "Send logs to Alibaba Cloud Log Service", category: "observability", phase: "observability", icon: "Cloud" },
-  { name: "tencent-cloud-cls", label: "Tencent CLS", description: "Send logs to Tencent Cloud Log Service", category: "observability", phase: "observability", icon: "Cloud" },
   { name: "file-logger", label: "File Logger", description: "Write access logs to local file", category: "observability", phase: "observability", icon: "FileText" },
 
   // AI Gateway (request phase)
@@ -153,7 +136,6 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "ai-lakera-guard", label: "Lakera Guard", description: "Catch prompt injection and leaks with Lakera Guard", category: "ai", phase: "request", icon: "ShieldCheck" },
 
   // GraphQL (request phase)
-  { name: "degraphql", label: "REST-to-GraphQL", description: "Convert REST API endpoints into GraphQL queries", category: "graphql", phase: "request", icon: "ArrowLeftRight" },
   { name: "graphql-depth-limit", label: "Depth Limit", description: "Limit GraphQL query nesting depth to prevent abuse", category: "graphql", phase: "request", icon: "Layers" },
   { name: "graphql-complexity", label: "Complexity Limit", description: "Cost-based complexity analysis with field weights", category: "graphql", phase: "request", icon: "Calculator" },
   { name: "graphql-allowlist", label: "Query Allowlist", description: "Only allow pre-registered persisted queries", category: "graphql", phase: "request", icon: "ListChecks" },
@@ -162,7 +144,7 @@ export const PLUGINS: PluginDefinition[] = [
 ]
 
 /**
- * Plugins that don't make sense as global rules in APISIX:
+ * Plugins that don't make sense as global rules:
  * - Authentication: per-consumer/per-route, not global
  * - proxy-rewrite, grpc-transcode, redirect: need route-specific context
  * - traffic-split: needs specific upstreams
@@ -170,7 +152,7 @@ export const PLUGINS: PluginDefinition[] = [
  */
 export const GLOBAL_POLICY_EXCLUDED_PLUGINS = [
   "key-auth", "basic-auth", "jwt-auth", "hmac-auth", "openid-connect", "forward-auth",
-  "authz-keycloak", "wolf-rbac", "ldap-auth", "authz-casbin", "authz-casdoor", "cas-auth", "opa", "oidc-jwt",
+  "authz-keycloak", "ldap-auth", "opa", "oidc-jwt",
   "proxy-rewrite", "grpc-transcode", "redirect", "traffic-split", "consumer-restriction",
 ] as const
 
