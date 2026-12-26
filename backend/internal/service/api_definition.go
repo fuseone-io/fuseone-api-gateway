@@ -24,6 +24,14 @@ type ApiDefinitionService struct {
 	registry       *APISIXClientRegistry
 	secretResolver *SecretResolver
 	logger         *zap.Logger
+	// deployed runs after a deployment is recorded
+	deployed func(ctx context.Context, api uuid.UUID)
+}
+
+// OnDeployed hands f each API once a deployment of it is recorded (its
+// subscribers' plans follow it to the environment).
+func (s *ApiDefinitionService) OnDeployed(f func(ctx context.Context, api uuid.UUID)) {
+	s.deployed = f
 }
 
 func NewApiDefinitionService(repo *repository.ApiDefinitionRepository, deployRepo *repository.ApiDeploymentRepository, registry *APISIXClientRegistry, secretResolver *SecretResolver, logger *zap.Logger) *ApiDefinitionService {
@@ -439,6 +447,9 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		}
 	}
 
+	if s.deployed != nil {
+		s.deployed(ctx, id)
+	}
 	return s.repo.GetByID(ctx, id)
 }
 
