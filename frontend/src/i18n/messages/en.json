@@ -1183,8 +1183,6 @@
       "activeEnvironment": "Active environment",
       "noActiveEnvironment": "No active environment",
       "configureEnvironmentHint": "Configure an environment in the Environments tab",
-      "adminApi": "Admin API",
-      "controlApi": "Control API",
       "metricsEndpoint": "Metrics Endpoint",
       "notConfigured": "Not configured",
       "allEnvironments": "All Environments",

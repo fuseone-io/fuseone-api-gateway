@@ -117,7 +117,7 @@ export default function ApiAnalyticsPage() {
     load()
   }, [apiId])
 
-  const routeIds = record?.apisix_route_ids
+  const routeIds = record?.route_ids
 
   // Load alert rules that target this API's routes
   useEffect(() => {

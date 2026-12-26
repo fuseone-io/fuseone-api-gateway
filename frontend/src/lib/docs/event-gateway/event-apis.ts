@@ -122,7 +122,7 @@ Cada rota inclui:
     {
       id: "plugins-auth",
       title: "Auth e Rate Limiting",
-      body: `O campo \`apisix_plugins\` permite configurar qualquer plugin do API Gateway nas rotas da Event API:
+      body: `O campo \`plugins\` permite configurar qualquer plugin do API Gateway nas rotas da Event API:
 
 **Exemplo — Key Auth + Rate Limit:**
 

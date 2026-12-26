@@ -8,7 +8,6 @@ import { useTranslations } from "next-intl"
 import {
   CheckCircle2,
   ExternalLink,
-  KeyRound,
   Loader2,
   Plug,
   RefreshCw,
@@ -182,17 +181,6 @@ export default function ConnectionContent() {
           <Separator className="mb-4" />
 
           <div className="grid gap-3">
-            <ConnectionField
-              label={t("adminApi")}
-              value={activeEnv.admin_url}
-              icon={<KeyRound className="h-3.5 w-3.5" />}
-            />
-            <ConnectionField
-              label={t("controlApi")}
-              value={activeEnv.control_url || t("notConfigured")}
-              muted={!activeEnv.control_url}
-              icon={<Plug className="h-3.5 w-3.5" />}
-            />
             <ConnectionField
               label={t("metricsEndpoint")}
               value={activeEnv.metrics_url || t("notConfigured")}
