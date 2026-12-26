@@ -669,6 +669,40 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
+    // Exercise the DNS error mapping without using the machine's resolver.
+    #[test]
+    fn a_name_with_an_address_still_goes_to_the_resolver() {
+        use reqwest::dns::{Name, Resolve, Resolving};
+        use std::sync::Arc;
+
+        struct MissingName;
+        impl Resolve for MissingName {
+            fn resolve(&self, name: Name) -> Resolving {
+                assert_eq!(name.as_str(), "10.0.0.1.invalid");
+                Box::pin(async { Err(std::io::Error::from(std::io::ErrorKind::NotFound).into()) })
+            }
+        }
+
+        let mut plugin = ApiComposition::from_conf(&json!({"steps": [
+            {"id":"x", "uri":"http://10.0.0.1.invalid/x", "on_error":"abort"}
+        ]}))
+        .unwrap();
+        plugin.steps[0].client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(MissingName))
+            .build()
+            .unwrap();
+        let response = block_on(plugin.run(&Req::get("/").info(), &PluginCtx::default()));
+        assert_eq!(response.status, 502);
+        let result = body(&response);
+        assert_eq!(result["step"], json!("x"));
+        assert_eq!(
+            result["message"],
+            "request failed: failed to parse domain: failed to query the DNS server: \
+             dns server error: 3 name error"
+        );
+    }
+
     #[test]
     fn failures_skip_abort_or_fall_back() {
         let (base, seen) = service();
@@ -716,12 +750,6 @@ mod tests {
         );
         assert_eq!(abort("$arg_nope"), "empty URI");
         assert_eq!(abort("ftp://x/y"), "request failed: bad uri: ftp://x/y");
-        // a name holding an address is not checked
-        assert_eq!(
-            abort("http://10.0.0.1.invalid/x"),
-            "request failed: failed to parse domain: failed to query the DNS server: \
-             dns server error: 3 name error"
-        );
         assert!(seen.lock().unwrap().is_empty(), "abort stops the steps");
 
         let slow = http_server(|_| {
