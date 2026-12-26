@@ -200,7 +200,7 @@ fn without_upgrade(up: &mut RequestHeader) {
 }
 
 /// `uri` without the query arguments named in `drop`.
-fn without_query_args(uri: &str, drop: &[String]) -> String {
+pub(crate) fn without_query_args(uri: &str, drop: &[String]) -> String {
     let Some((path, query)) = uri.split_once('?') else {
         return uri.to_string();
     };

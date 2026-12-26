@@ -494,9 +494,17 @@ impl OpenTelemetry {
         (random_hex(4), random_hex(2))
     }
 
-    /// The request headers asked for by name or prefix.
-    fn header_attributes(&self, req: &RequestInfo, out: &mut Vec<Attr>) {
+    /// The request headers asked for by name or prefix, but those an auth
+    /// plugin hid from the upstream.
+    fn header_attributes(&self, req: &RequestInfo, ctx: &PluginCtx, out: &mut Vec<Attr>) {
         let joined = |name: &str| {
+            if ctx
+                .remove_headers
+                .iter()
+                .any(|r| r.eq_ignore_ascii_case(name))
+            {
+                return None;
+            }
             let values: Vec<&str> = req
                 .headers
                 .get_all(name)
@@ -644,6 +652,15 @@ impl Plugin for OpenTelemetry {
             _ => "apisix",
         };
         let mut attributes = span.attributes.clone();
+        // the span started before the auth plugins hid their credentials
+        if !ctx.remove_query_args.is_empty() {
+            let target = super::logged_uri(req, ctx).into_owned();
+            for (k, v) in attributes.iter_mut() {
+                if k == "http.target" {
+                    *v = AttrValue::Str(target.clone());
+                }
+            }
+        }
         attributes.push(("apisix.response_source".into(), text(Some(source))));
         let status_json = (status >= 500)
             .then(|| json!({"code": 2, "message": format!("{source} error: {status}")}));
@@ -655,7 +672,7 @@ impl Plugin for OpenTelemetry {
                 attributes.push((key.clone(), AttrValue::Str(v)));
             }
         }
-        self.header_attributes(req, &mut attributes);
+        self.header_attributes(req, ctx, &mut attributes);
         if let Some(t) = ctx.timing.as_deref().and_then(|t| t.times()) {
             let n = |v: u64| AttrValue::Str(v.to_string());
             attributes.push(("fuseone.rewrite_ms".into(), n(t.rewrite_ms)));
@@ -892,6 +909,41 @@ mod tests {
                 assert!(has(s.as_bytes()), "{s} in the body");
             }
             assert!(!has(b"nope"));
+        });
+    }
+
+    #[test]
+    fn spans_leave_out_what_auth_plugins_hid() {
+        let (addr, seen) = http_server(|_| http_response(200, &[], ""));
+        let p = OpenTelemetry::from_conf(&json!({"sampler": {"name": "always_on"},
+            "additional_header_prefix_attributes": ["x-t*"]}))
+        .unwrap();
+        let mut ctx = ctx_with(metadata(&addr));
+        let req = Req::get("/o/1?apikey=fixture-query&x=1")
+            .header("x-tenant", "acme")
+            .header("x-token", "fixture-header");
+        block_on(async {
+            p.access(&req.info(), &mut ctx, &Consumers::default());
+            // an auth plugin, after this one, hid its credentials
+            ctx.remove_query_args.push("apikey".into());
+            ctx.remove_headers.push("X-Token".into());
+            ctx.served = Some(Box::new(crate::plugins::observability::Served {
+                status: 200,
+                ..Default::default()
+            }));
+            p.log(&req.info(), &mut ctx);
+            for _ in 0..100 {
+                if !seen.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let raw = seen.lock().unwrap()[0].clone();
+            let body = raw.as_bytes();
+            let has = |needle: &[u8]| body.windows(needle.len()).any(|w| w == needle);
+            assert!(!has(b"fixture-"), "{raw}");
+            assert!(has(b"/o/1?x=1"), "http.target keeps the other arguments");
+            assert!(has(b"acme"), "other headers are kept");
         });
     }
 

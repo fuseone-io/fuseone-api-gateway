@@ -77,8 +77,9 @@ impl Plugin for BatchedLogger {
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
         if self.original {
-            self.batcher
-                .push(Value::from(self.logger.original(req, ctx)));
+            if let Some(o) = self.logger.original(req, ctx) {
+                self.batcher.push(Value::from(o));
+            }
             return;
         }
         if let Some(entry) = self.logger.entry(req, ctx) {
@@ -345,6 +346,20 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         return stream_var(name, req, ctx, s, st);
     }
     let text = |v: String| Some(Value::from(v));
+    if let Some(h) = name.strip_prefix("http_") {
+        let h = h.replace('_', "-");
+        if ctx
+            .remove_headers
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(&h))
+        {
+            return None;
+        }
+    }
+    if let Some(a) = name.strip_prefix("arg_") {
+        return crate::vars::arg(logged_query(req, ctx)?.as_ref(), a)
+            .map(|v| Value::from(v.to_string()));
+    }
     if let Some(h) = name.strip_prefix("sent_http_") {
         return header(&s.response_headers, h).map(Value::from);
     }
@@ -368,7 +383,17 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         "msec" => text(format!("{:.3}", s.start + s.request_time)),
         "time_iso8601" => text(time_iso8601(s.start + s.request_time)),
         "time_local" => text(time_local(s.start + s.request_time)),
-        "request" => text(s.request_line.clone()),
+        "request" => text(logged_request_line(&s.request_line, ctx)),
+        "request_uri" => text(logged_uri(req, ctx).into_owned()),
+        "args" | "query_string" => logged_query(req, ctx).map(|q| Value::from(q.into_owned())),
+        "is_args" => text(
+            if logged_query(req, ctx).is_some() {
+                "?"
+            } else {
+                ""
+            }
+            .to_string(),
+        ),
         "server_protocol" => text(s.protocol.clone()),
         "server_addr" => text(s.server_addr.clone()),
         "server_port" => text(s.server_port.to_string()),
@@ -377,6 +402,49 @@ pub fn var(name: &str, req: &RequestInfo, ctx: &PluginCtx) -> Option<Value> {
         "pid" => text(std::process::id().to_string()),
         "https" => text(if req.https { "on" } else { "" }.to_string()),
         _ => crate::vars::get(name, req, ctx).map(|v| Value::from(Cow::into_owned(v))),
+    }
+}
+
+/// The request's path and query as logged: without the query arguments an
+/// auth plugin hid from the upstream (`hide_credentials`).
+pub(crate) fn logged_uri<'a>(req: &'a RequestInfo, ctx: &PluginCtx) -> Cow<'a, str> {
+    match req.query {
+        None => Cow::Borrowed(req.path),
+        Some(q) if ctx.remove_query_args.is_empty() => Cow::Owned(format!("{}?{q}", req.path)),
+        Some(q) => Cow::Owned(crate::proxy::without_query_args(
+            &format!("{}?{q}", req.path),
+            &ctx.remove_query_args,
+        )),
+    }
+}
+
+/// The query as logged (see [`logged_uri`]); None when nothing is left.
+pub(crate) fn logged_query<'a>(req: &'a RequestInfo, ctx: &PluginCtx) -> Option<Cow<'a, str>> {
+    let q = req.query?;
+    if ctx.remove_query_args.is_empty() {
+        return Some(Cow::Borrowed(q));
+    }
+    match logged_uri(req, ctx) {
+        Cow::Owned(u) => u.split_once('?').map(|(_, q)| Cow::Owned(q.to_string())),
+        Cow::Borrowed(_) => None,
+    }
+}
+
+/// "GET /path?query HTTP/1.1" without the hidden query arguments.
+pub(crate) fn logged_request_line(line: &str, ctx: &PluginCtx) -> String {
+    if ctx.remove_query_args.is_empty() {
+        return line.to_string();
+    }
+    let mut parts = line.splitn(3, ' ');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(method), Some(uri), rest) => {
+            let uri = crate::proxy::without_query_args(uri, &ctx.remove_query_args);
+            match rest {
+                Some(version) => format!("{method} {uri} {version}"),
+                None => format!("{method} {uri}"),
+            }
+        }
+        _ => line.to_string(),
     }
 }
 
