@@ -13,10 +13,10 @@ import (
 	"sync"
 	"time"
 
-	"go.uber.org/zap"
+	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
 	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	tracepb "go.opentelemetry.io/proto/otlp/trace/v1"
-	collectorpb "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
@@ -33,6 +33,19 @@ type TraceCollector struct {
 
 	buffer chan model.RequestTrace
 	mu     sync.Mutex
+	// source, when set, gives the tracing configuration in force
+	source func() config.TracingConfig
+}
+
+// Follow supplies the live tracing switch and sampling rate for each batch.
+// Call before Start.
+func (tc *TraceCollector) Follow(source func() config.TracingConfig) { tc.source = source }
+
+func (tc *TraceCollector) current() config.TracingConfig {
+	if tc.source != nil {
+		return tc.source()
+	}
+	return *tc.cfg
 }
 
 func NewTraceCollector(cfg *config.TracingConfig, repo repository.TraceQuerier, logger *zap.Logger) *TraceCollector {
@@ -58,7 +71,7 @@ func (tc *TraceCollector) Start(ctx context.Context) {
 	defer ticker.Stop()
 
 	tc.logger.Info("trace collector started",
-		zap.Float64("sample_rate", tc.cfg.SampleRate),
+		zap.Float64("sample_rate", tc.current().SampleRate),
 		zap.Int("buffer_size", tc.cfg.BufferSize),
 		zap.Duration("flush_interval", interval),
 	)
@@ -77,6 +90,10 @@ func (tc *TraceCollector) Start(ctx context.Context) {
 
 // ProcessOTLP parses an OTLP protobuf body and queues traces for storage.
 func (tc *TraceCollector) ProcessOTLP(body io.Reader) (int, error) {
+	cfg := tc.current()
+	if !cfg.Enabled {
+		return 0, nil
+	}
 	data, err := io.ReadAll(body)
 	if err != nil {
 		return 0, err
@@ -87,11 +104,11 @@ func (tc *TraceCollector) ProcessOTLP(body io.Reader) (int, error) {
 		return 0, err
 	}
 
-	return tc.processOTLPRequest(&req)
+	return tc.processOTLPRequest(&req, cfg.SampleRate)
 }
 
 // processOTLPRequest processes a parsed OTLP request (shared by protobuf and JSON paths).
-func (tc *TraceCollector) processOTLPRequest(req *collectorpb.ExportTraceServiceRequest) (int, error) {
+func (tc *TraceCollector) processOTLPRequest(req *collectorpb.ExportTraceServiceRequest, rate float64) (int, error) {
 	count := 0
 	for _, rs := range req.ResourceSpans {
 		serviceName := extractServiceName(rs)
@@ -100,7 +117,7 @@ func (tc *TraceCollector) processOTLPRequest(req *collectorpb.ExportTraceService
 			traces := tc.groupSpans(ss.Spans, serviceName)
 			for _, trace := range traces {
 				// Sampling
-				if tc.cfg.SampleRate < 1.0 && rand.Float64() > tc.cfg.SampleRate {
+				if rate < 1.0 && rand.Float64() > rate {
 					continue
 				}
 
@@ -124,6 +141,10 @@ func (tc *TraceCollector) processOTLPRequest(req *collectorpb.ExportTraceService
 // ProcessJSON parses a JSON trace body. Supports both OTLP JSON format
 // (resourceSpans) and plain model format (for direct API calls).
 func (tc *TraceCollector) ProcessJSON(body io.Reader) (int, error) {
+	cfg := tc.current()
+	if !cfg.Enabled {
+		return 0, nil
+	}
 	data, err := io.ReadAll(body)
 	if err != nil {
 		return 0, err
@@ -132,7 +153,7 @@ func (tc *TraceCollector) ProcessJSON(body io.Reader) (int, error) {
 	// Try OTLP JSON format first (resourceSpans)
 	var req collectorpb.ExportTraceServiceRequest
 	if err := protojson.Unmarshal(data, &req); err == nil && len(req.ResourceSpans) > 0 {
-		return tc.processOTLPRequest(&req)
+		return tc.processOTLPRequest(&req, cfg.SampleRate)
 	}
 
 	// Fallback: plain model format
@@ -147,7 +168,7 @@ func (tc *TraceCollector) ProcessJSON(body io.Reader) (int, error) {
 
 	count := 0
 	for _, trace := range traces {
-		if tc.cfg.SampleRate < 1.0 && rand.Float64() > tc.cfg.SampleRate {
+		if cfg.SampleRate < 1.0 && rand.Float64() > cfg.SampleRate {
 			continue
 		}
 		if trace.CreatedAt.IsZero() {

@@ -59,6 +59,40 @@ type ConfigRecorder interface {
 	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
 }
 
+// apisixRecorder records only while the environment is on APISIX, checked
+// in the write's own transaction (GatewayConfigRepository.RecordAPISIXPut):
+// a reply arriving after a switch to the FuseOne Gateway does not write the
+// old engine's view into the store that now serves.
+type apisixRecorder interface {
+	RecordAPISIXPut(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (bool, error)
+	RecordAPISIXDelete(ctx context.Context, env uuid.UUID, kind, id string) (bool, error)
+}
+
+// recordValue writes value as the recorded kind/id of env.
+func (c *APISIXClient) recordValue(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) error {
+	if g, ok := c.recorder.(apisixRecorder); ok {
+		recorded, err := g.RecordAPISIXPut(ctx, env, kind, id, value)
+		if err == nil && !recorded {
+			c.logger.Info("not recorded: the environment left APISIX", zap.String("kind", kind), zap.String("id", id))
+		}
+		return err
+	}
+	_, err := c.recorder.Put(ctx, env, kind, id, value)
+	return err
+}
+
+func (c *APISIXClient) recordRemoval(ctx context.Context, env uuid.UUID, kind, id string) error {
+	if g, ok := c.recorder.(apisixRecorder); ok {
+		recorded, err := g.RecordAPISIXDelete(ctx, env, kind, id)
+		if err == nil && !recorded {
+			c.logger.Info("removal not recorded: the environment left APISIX", zap.String("kind", kind), zap.String("id", id))
+		}
+		return err
+	}
+	_, err := c.recorder.Delete(ctx, env, kind, id)
+	return err
+}
+
 // SetSealer makes certificates recorded with their private keys, sealed:
 // APISIX never returns them, so they are taken from the request. Without a
 // sealer certificates are recorded without keys (data planes skip them).
@@ -120,7 +154,7 @@ func (c *APISIXClient) recordPut(ctx context.Context, resource, id string, sent 
 				value, err = c.sealer.SealSecretCredentials(recordedID, value)
 			}
 			if err == nil {
-				_, err = c.recorder.Put(ctx, env, kind, recordedID, value)
+				err = c.recordValue(ctx, env, kind, recordedID, value)
 			}
 		}
 	}
@@ -139,7 +173,7 @@ func (c *APISIXClient) recordDelete(ctx context.Context, resource, id string) {
 	if !ok {
 		return
 	}
-	if _, err := c.recorder.Delete(ctx, env, kind, recordedID); err != nil {
+	if err := c.recordRemoval(ctx, env, kind, recordedID); err != nil {
 		c.logger.Error("recording gateway config deletion failed",
 			zap.String("kind", kind), zap.String("id", recordedID), zap.Error(err))
 	}

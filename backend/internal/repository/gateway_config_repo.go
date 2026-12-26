@@ -71,6 +71,13 @@ func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	return changeAndCommit(ctx, tx, env, fn)
+}
+
+// changeAndCommit takes the revision lock and commits only if fn makes a
+// change. The caller defers rollback for failures and unchanged resources.
+func changeAndCommit(ctx context.Context, tx pgx.Tx, env uuid.UUID,
+	fn func(tx pgx.Tx, next int64) (bool, error)) (int64, error) {
 	if _, err := tx.Exec(ctx, `INSERT INTO gateway_config_revisions (environment_id)
 		VALUES ($1) ON CONFLICT DO NOTHING`, env); err != nil {
 		return 0, err
@@ -115,6 +122,46 @@ func (r *GatewayConfigRepository) Put(ctx context.Context, env uuid.UUID, kind, 
 		tag, err := tx.Exec(ctx, upsertResource, env, kind, id, value, next)
 		return tag.RowsAffected() > 0, err
 	})
+}
+
+// recordAPISIX locks the environment before touching the revision, in
+// the same order as a cascading environment deletion. An engine switch
+// must wait until the recording completes. A late reply is ignored.
+func (r *GatewayConfigRepository) recordAPISIX(ctx context.Context, env uuid.UUID, w Write) (bool, error) {
+	if err := checkKind(w.Kind); err != nil {
+		return false, err
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+
+	var engine string
+	err = tx.QueryRow(ctx, `SELECT engine FROM environments WHERE id = $1 FOR SHARE`, env).Scan(&engine)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || engine != "apisix" {
+		return false, err
+	}
+	_, err = changeAndCommit(ctx, tx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		return applyWrite(ctx, tx, env, next, w)
+	})
+	return err == nil, err
+}
+
+// RecordAPISIXPut is Put for a resource an APISIX Admin API holds: nothing
+// is written (false) if env has moved off APISIX meanwhile, since its store
+// is then the configuration itself and the APISIX one is stale.
+func (r *GatewayConfigRepository) RecordAPISIXPut(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (bool, error) {
+	return r.recordAPISIX(ctx, env, Write{Kind: kind, ID: id, Value: value})
+}
+
+// RecordAPISIXDelete is Delete for a resource deleted from an APISIX Admin
+// API, with RecordAPISIXPut's guard.
+func (r *GatewayConfigRepository) RecordAPISIXDelete(ctx context.Context, env uuid.UUID, kind, id string) (bool, error) {
+	return r.recordAPISIX(ctx, env, Write{Kind: kind, ID: id, Delete: true})
 }
 
 // ErrExists: Insert found a resource with that id.

@@ -22,6 +22,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/database"
 	"github.com/fuseone/api-gateway/internal/handler"
 	"github.com/fuseone/api-gateway/internal/middleware"
+	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 	"github.com/fuseone/api-gateway/internal/service"
@@ -290,6 +291,26 @@ func main() {
 			return uuid.Nil, false
 		}
 		return env.ID, true
+	})
+	// every environment gets the platform's policies, through its own client
+	systemPolicies.SetEnvironments(envRepo, registry)
+	// the tracing setting saved from the console is the one in force, on
+	// every instance of the API
+	systemPolicies.SetTracingStore(settingsRepo)
+	// Load the saved switch before accepting the first trace. Later changes
+	// arrive through FollowSettings, including those made on another replica.
+	tracingCtx, cancelTracing := context.WithTimeout(context.Background(), 5*time.Second)
+	systemPolicies.Reload(tracingCtx)
+	cancelTracing()
+	traceCollector.Follow(systemPolicies.Current)
+	envHandler.OnSaved(func(_ context.Context, env model.Environment) {
+		// off the request: an Admin API that does not answer does not hold
+		// the save up
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			_ = systemPolicies.EnsureIn(ctx, env)
+		}()
 	})
 	traceHandler := handler.NewTraceHandler(analyticsProxy, traceCollector, &cfg.Tracing, systemPolicies, settingsRepo, apiDefRepo, logger)
 
@@ -820,7 +841,11 @@ func main() {
 	// Postgres, and reconciled every 30s besides. After the metrics
 	// collection follows the switches, so it is told of these too.
 	go service.FollowSettings(bgCtx, cfg.Database.DSN(),
-		map[string]func(context.Context){"analytics_backend": analyticsHandler.Reconcile},
+		map[string]func(context.Context){
+			"analytics_backend": analyticsHandler.Reconcile,
+			// the tracing setting changed on another instance
+			"tracing": systemPolicies.Reload,
+		},
 		30*time.Second, logger, nil)
 
 	// Start alert evaluator (background)
@@ -841,12 +866,13 @@ func main() {
 		go slaEvaluator.Start(bgCtx)
 	}
 
-	// Start trace collector and cleanup (background)
-	if cfg.Tracing.Enabled {
-		go traceCollector.Start(bgCtx)
-		traceCleanup := service.NewTraceCleanup(analyticsProxy, &cfg.Tracing, logger)
-		go traceCleanup.Start(bgCtx)
-	}
+	// Start trace collector and cleanup (background), whatever the config
+	// file says: the persisted setting, at start or changed later on any
+	// instance, can turn tracing on, and the traces sent then are stored.
+	go traceCollector.Start(bgCtx)
+	traceCleanup := service.NewTraceCleanup(analyticsProxy, &cfg.Tracing, logger)
+	traceCleanup.Follow(systemPolicies.Current)
+	go traceCleanup.Start(bgCtx)
 
 	// Start debug log cleanup (background)
 	if cfg.Debug.Enabled {
