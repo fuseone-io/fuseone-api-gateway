@@ -650,4 +650,33 @@ mod tests {
                 "group_id": "gold", "labels": {"tier": "gold"}})
         );
     }
+
+    #[test]
+    fn oidc_fallback_preserves_verified_identity_and_clears_claims_for_opa() {
+        use crate::plugins::auth::oidc_jwt::OidcJwt;
+
+        let mut consumers = Consumers::default();
+        consumers.add("guest");
+        let mut ctx = conn_ctx();
+        ctx.consumer = Some(consumers.add("member"));
+        ctx.set_request_header("x-user-id", &["old".into(), "second".into()]);
+        let req = Req::get("/").header("X-User-ID", "client-input");
+        let oidc = OidcJwt::from_conf(&json!({"provider":"keycloak",
+            "issuer":"https://issuer.invalid", "anonymous_consumer":"guest",
+            "claims_to_headers":{"X-User-ID":"sub"}}))
+        .unwrap();
+        assert_eq!(
+            block_on(oidc.access_io(&req.info(), &mut ctx, &consumers)),
+            Outcome::Continue
+        );
+        let p = Opa::from_conf(
+            &json!({"host":"http://example.invalid","policy":"p","with_consumer":true}),
+        )
+        .unwrap();
+        let data = p.input(&req.info(), &ctx);
+        assert_eq!(data["input"]["consumer"]["consumer_name"], "member");
+        let headers = &data["input"]["request"]["headers"];
+        assert_eq!(headers["x-consumer-username"], "member");
+        assert!(headers.get("x-user-id").is_none());
+    }
 }

@@ -339,7 +339,7 @@ impl HmacAuth {
         now: u64,
     ) -> Outcome {
         match self.validate(req, ctx, consumers, now) {
-            Ok(consumer) => ctx.consumer = Some(consumer.clone()),
+            Ok(consumer) => ctx.identify_consumer(consumer.clone()),
             Err(Failure::Status(status, message)) => {
                 return Outcome::Reply(Reply::message(status, &message))
             }

@@ -123,7 +123,7 @@ impl Plugin for BasicAuth {
         };
         match found {
             Ok(consumer) => {
-                ctx.consumer = Some(consumer);
+                ctx.identify_consumer(consumer);
                 if self.hide_credentials {
                     ctx.remove_headers.push("authorization".into());
                 }

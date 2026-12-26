@@ -745,7 +745,7 @@ impl OidcJwt {
         }
         let consumer: Option<Arc<Consumer>> = matched.map(|(_, c)| c);
         match consumer {
-            Some(c) => ctx.consumer = Some(c),
+            Some(c) => ctx.identify_consumer(c),
             None if self.consumer_required => return fail(ctx, "Invalid consumer"),
             None => {}
         }

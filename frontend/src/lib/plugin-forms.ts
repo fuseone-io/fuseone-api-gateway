@@ -1511,7 +1511,7 @@ const OPA: PluginFormDef = {
         { key: "send_headers_upstream", label: "Headers Upstream", type: "string-array", placeholder: "X-User-ID", description: "Headers of the policy's result sent upstream when allowed" },
         { key: "with_route", label: "Send Route Info", type: "boolean", defaultValue: false, description: "Include route data in OPA request" },
         { key: "with_service", label: "Send Service Info", type: "boolean", defaultValue: false, description: "Include service data in OPA request" },
-        { key: "with_consumer", label: "Send Consumer Info", type: "boolean", defaultValue: false, description: "Include consumer data (may expose credentials)" },
+        { key: "with_consumer", label: "Send Consumer Info", type: "boolean", defaultValue: false, description: "Send consumer metadata, including labels and group ID. Keep secrets out of labels and descriptions." },
       ],
     },
     {

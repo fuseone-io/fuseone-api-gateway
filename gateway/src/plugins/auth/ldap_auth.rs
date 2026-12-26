@@ -131,7 +131,7 @@ impl LdapAuth {
         let Some(consumer) = consumers.by_ldap_dn.get(&dn) else {
             return fail("Invalid user authorization");
         };
-        ctx.consumer = Some(consumer.clone());
+        ctx.identify_consumer(consumer.clone());
         if self.hide_credentials {
             ctx.remove_headers.push("authorization".into());
         }

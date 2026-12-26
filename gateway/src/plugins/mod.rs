@@ -181,8 +181,10 @@ pub struct PluginCtx {
     pub uri_params: Vec<(String, String)>,
     /// The route URI that matched (`/users/:id`), for traces.
     pub route_uri: Option<Arc<str>>,
-    /// Set by the auth plugin that identified the request.
+    /// The effective consumer, including the anonymous fallback if any.
     pub consumer: Option<Arc<Consumer>>,
+    /// Only a verified identity takes precedence over a later fallback.
+    pub consumer_is_anonymous: bool,
     /// Path and query sent upstream, when a plugin rewrites it.
     pub upstream_uri: Option<String>,
     pub upstream_host: Option<String>,
@@ -289,6 +291,13 @@ impl fmt::Debug for PluginCtx {
 }
 
 impl PluginCtx {
+    /// A successful authentication supersedes a prior fallback even when
+    /// the selected consumer happens to be the same.
+    pub(crate) fn identify_consumer(&mut self, consumer: Arc<Consumer>) {
+        self.consumer = Some(consumer);
+        self.consumer_is_anonymous = false;
+    }
+
     pub fn consumer_name(&self) -> Option<&str> {
         self.consumer.as_deref().map(|c| c.username.as_str())
     }

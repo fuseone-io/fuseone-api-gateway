@@ -919,9 +919,16 @@ rewrites it). The backend embeds a copy (`make plugin-schemas`) and answers
 the console's plugin forms and JSON editor from it, with every data plane
 offline.
 
+**Upgrading OPA policies.** Before updating data planes, check policies that use
+`with_consumer`. Move policy attributes from `input.consumer.plugins` to non-sensitive
+consumer labels or `group_id` and deploy the updated policies first. Test both allow
+and deny cases when an attribute is missing. The consumer object contains only
+`username`, `consumer_name` and, when present, `desc`, `group_id`, `labels`,
+`create_time` and `update_time`. Review request headers and query parameters separately.
+
 | Plugin | Status | Notes |
 |---|---|---|
-| key-auth | ✅ | header/query, hide_credentials, realm, anonymous_consumer (never replaces a consumer an earlier auth plugin identified) |
+| key-auth | ✅ | header/query, hide_credentials, realm, anonymous_consumer (preserves an earlier verified identity) |
 | basic-auth | ✅ | hide_credentials, realm, anonymous_consumer |
 | jwt-auth | ✅ | header/query/cookie; HS*, RS*, PS*, ES256/384, EdDSA; claims_to_verify, grace period |
 | consumer-restriction | ✅ | consumer_name, consumer_group_id, route_id, service_id; allowed_by_methods |
