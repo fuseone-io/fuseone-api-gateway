@@ -67,11 +67,10 @@ func TestGatewayHealth_ReadsFuseoneGw(t *testing.T) {
 	}
 }
 
-// A metrics URL with a path is read as given; one without is APISIX's
-// default path, as before.
-func TestGatewayHealth_PathOnlyAddedWhenThereIsNone(t *testing.T) {
+// A legacy path supplied explicitly is still respected.
+func TestGatewayHealth_ExplicitLegacyMetricsPath(t *testing.T) {
 	ax := metricsServer(t, "/apisix/prometheus/metrics", apisixMetrics)
-	h := gatewayHealth(context.Background(), http.DefaultClient, ax.URL)
+	h := gatewayHealth(context.Background(), http.DefaultClient, ax.URL+"/apisix/prometheus/metrics")
 	if !h.Available || h.Engine != engineAPISIX || h.EtcdReachable == nil || !*h.EtcdReachable ||
 		h.TotalRequests != 77 {
 		t.Fatalf("apisix: %+v", h)

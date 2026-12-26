@@ -2145,38 +2145,19 @@ Este padrão permite integrações flexíveis que não são possíveis com plugi
             {
               id: "prometheus",
               title: "prometheus",
-              body: `O plugin **prometheus** exporta métricas do gateway no formato Prometheus, permitindo monitorar latência, throughput, status codes e upstream health via Grafana ou qualquer sistema compatível.
+              body: `Cada data plane expõe métricas no formato Prometheus em \`/metrics\`. A porta padrão é \`9091\`. No Compose de desenvolvimento, o host acessa esse endpoint em \`http://localhost:9095/metrics\`.
 
-**Quando usar:**
-- Monitoramento de performance do gateway e das APIs
-- Dashboards e alertas com Prometheus + Grafana
-- Métricas de SLA (latência p99, taxa de erros)
-- Capacidade de planejamento baseado em dados
+**Coleta**
 
-**Configuração:**
+Configure um alvo por data plane para incluir todas as réplicas. Para usar o coletor integrado, separe as URLs por vírgulas em \`METRICS_SCRAPE_URL\` e cadastre as mesmas URLs no ambiente correspondente em \`metrics_url\`.
 
-\`\`\`json
-{
-  "prefer_name": true
-}
-\`\`\`
+**Métricas HTTP**
 
-O plugin é normalmente habilitado como **plugin global** sem configuração adicional. As métricas ficam disponíveis no endpoint \`/apisix/prometheus/metrics\`.
+- \`fuseone_gw_http_status_total\` conta respostas por código HTTP.
+- \`fuseone_gw_http_latency_seconds\` mede a latência em segundos. Use \`type="request"\` para a duração total e \`type="upstream"\` ou \`type="gateway"\` para as respectivas parcelas.
+- \`fuseone_gw_bandwidth_bytes_total\` conta bytes recebidos e enviados com \`type="ingress"\` e \`type="egress"\`.
 
-**Métricas exportadas:**
-- \`apisix_http_status\`: Contagem de respostas por status code
-- \`apisix_http_latency\`: Histograma de latência (gateway + upstream)
-- \`apisix_bandwidth\`: Bytes de entrada e saída
-- \`apisix_upstream_status\`: Status de health dos upstreams
-- \`apisix_node_info\`: Informações do nó do gateway
-
-> **Dica:** Habilite o plugin globalmente e use os labels \`route\`, \`service\` e \`consumer\` para segmentar métricas no Grafana.
-
-**Boas práticas:**
-- Configure o Prometheus para coletar métricas a cada 15 segundos
-- Crie dashboards com latência p50/p90/p99, taxa de erros e throughput
-- Defina alertas para latência alta e taxa de erros acima do SLA
-- Use \`prefer_name: true\` para labels com nomes de rota em vez de IDs`,
+O label \`route\` contém o ID da rota. Use \`service\` e \`consumer\` para segmentar os resultados quando esses valores estiverem disponíveis.`,
             },
             {
               id: "opentelemetry",

@@ -25,9 +25,6 @@ const (
 	maxHealthScrapes = 4
 	// noGatewayMetrics is said of an endpoint that answers without them.
 	noGatewayMetrics = "no gateway metrics at this URL (neither fuseone-gw's nor the older gateway's)"
-	// apisixMetricsPath is where APISIX serves its metrics, for a metrics
-	// URL given without a path.
-	apisixMetricsPath = "/apisix/prometheus/metrics"
 )
 
 // healthDeadline bounds a whole health read, whatever the number of
@@ -90,13 +87,14 @@ type HealthNode struct {
 	Version  string `json:"version"`
 }
 
-// metricsURL is u as given, or with APISIX's metrics path when it has none.
+// metricsURL adds the data plane's default path before any query string.
 func metricsURL(u string) string {
 	parsed, err := url.Parse(u)
 	if err != nil || (parsed.Path != "" && parsed.Path != "/") {
 		return u
 	}
-	return strings.TrimRight(u, "/") + apisixMetricsPath
+	parsed.Path = "/metrics"
+	return parsed.String()
 }
 
 type scrapedHealth struct {
