@@ -140,8 +140,9 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 		return nil, fmt.Errorf("promotion request must be approved before execution (current: %s)", promo.Status)
 	}
 
-	// Deploy the snapshotted definition to the target environment
-	_, err = s.apiDefSvc.Deploy(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy)
+	// Deploy what was reviewed: the snapshot, not the definition as it is
+	// now (it may have been edited since the approval).
+	_, err = s.apiDefSvc.DeploySnapshot(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot)
 	if err != nil {
 		// Mark as failed
 		if setErr := s.promoRepo.SetFailed(ctx, id); setErr != nil {

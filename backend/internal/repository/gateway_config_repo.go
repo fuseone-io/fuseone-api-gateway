@@ -65,6 +65,16 @@ func checkKind(kind string) error {
 // transaction is rolled back. Returns the environment's revision.
 func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
 	fn func(tx pgx.Tx, next int64) (bool, error)) (int64, error) {
+	// Inside a publication, the change is part of it: on a transaction of
+	// its own it would wait for the revision lock the publication holds.
+	if p := currentPublication(ctx, r.pool, env); p != nil {
+		changed, err := fn(p.tx, p.next)
+		if err != nil {
+			return 0, err
+		}
+		p.changed = p.changed || changed
+		return p.next, nil
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -214,7 +224,7 @@ func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Wr
 	if err := checkKind(w.Kind); err != nil {
 		return 0, err
 	}
-	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+	write := func(tx pgx.Tx, next int64) (bool, error) {
 		if w.Prepare != nil {
 			value, err := w.Prepare(txReader{ctx, tx, env})
 			if err != nil {
@@ -229,7 +239,8 @@ func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Wr
 			}
 		}
 		return applyWrite(ctx, tx, env, next, w)
-	})
+	}
+	return r.change(ctx, env, write)
 }
 
 // applyWrite stores or deletes one resource in tx: whether it changed.
@@ -271,12 +282,34 @@ func (r txBatchReader) Entries(kind string) ([]Entry, error) {
 	return entriesIn(r.ctx, r.tx, r.env, kind)
 }
 
+// Multiple writes can fail after a successful prefix without PostgreSQL
+// aborting the transaction (for example, ErrExists). A nested transaction
+// is a savepoint. Keep the group atomic even when the caller handles the
+// error and continues publishing. Single writes need no savepoint.
+func (r *GatewayConfigRepository) multiChange(ctx context.Context, env uuid.UUID, fn func(pgx.Tx, int64) (bool, error)) (int64, error) {
+	if currentPublication(ctx, r.pool, env) == nil {
+		return r.change(ctx, env, fn)
+	}
+	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		group, err := tx.Begin(ctx)
+		if err != nil {
+			return false, err
+		}
+		defer group.Rollback(ctx) //nolint:errcheck
+		changed, err := fn(group, next)
+		if err != nil {
+			return false, err
+		}
+		return changed, group.Commit(ctx)
+	})
+}
+
 // Batch applies the writes plan makes from what is stored, as one revision:
 // all of them or, on any error, none. plan runs under the environment's
 // revision lock; its writes are values or deletes (no Prepare or Check).
 // The revision moves only if something changed.
 func (r *GatewayConfigRepository) Batch(ctx context.Context, env uuid.UUID, plan func(BatchReader) ([]Write, error)) (int64, error) {
-	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+	return r.multiChange(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		writes, err := plan(txBatchReader{txReader{ctx, tx, env}})
 		if err != nil {
 			return false, err
@@ -326,7 +359,7 @@ func (r *GatewayConfigRepository) ReplaceAllWith(ctx context.Context, env uuid.U
 			return 0, err
 		}
 	}
-	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+	return r.multiChange(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		changed := false
 		if plan != nil {
 			extra, err := plan(txBatchReader{txReader{ctx, tx, env}})
@@ -477,7 +510,7 @@ func (r *GatewayConfigRepository) Get(ctx context.Context, env uuid.UUID, kind, 
 	if err := checkKind(kind); err != nil {
 		return nil, false, err
 	}
-	return getIn(ctx, r.pool, env, kind, id)
+	return getIn(ctx, deploymentQuery(ctx, r.pool, env), env, kind, id)
 }
 
 type rowQuerier interface {

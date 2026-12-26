@@ -74,7 +74,7 @@ Editar a definição de uma API muda o que pode ser publicado no próximo deploy
           title: "Fluxo de Promoção",
           body: `A promoção trata de uma API por vez. Informe a definição, a origem e o destino. Revise o pedido, registre a decisão e execute o deploy após a aprovação.
 
-> **A execução relê a definição atual da API.** O snapshot do pedido documenta a revisão, mas a execução pode publicar mudanças posteriores. Antes de abrir o pedido, confira se a definição atual corresponde ao deploy de origem. Suspenda edições até a conclusão e compare novamente antes de executar. Se houver divergência, pare e faça uma nova revisão.`,
+> **A execução implanta o snapshot aprovado.** O destino recebe exatamente a definição revisada no pedido, mesmo que a API tenha sido editada depois da aprovação. Essas edições continuam na definição editável, pendentes de deploy, e não chegam ao destino. Para promovê-las, implante as mudanças na origem e abra um novo pedido.`,
         },
         {
           id: "visualizacao-diff",
@@ -141,7 +141,7 @@ POST /api/promotions/{id}/review
 {"action":"approve","comment":"Definição e destino conferidos"}
 \`\`\`
 
-Aguarde \`approved\` e confira se a definição atual ainda corresponde à revisada. Só então chame \`POST /api/promotions/{id}/execute\`. Consulte de novo \`GET /api/promotions/{id}\` e valide a implantação no destino.`,
+Aguarde \`approved\` e chame \`POST /api/promotions/{id}/execute\`. Consulte de novo \`GET /api/promotions/{id}\` e valide a implantação no destino.`,
         },
       ],
     },

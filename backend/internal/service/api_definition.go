@@ -6,7 +6,9 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -93,6 +95,10 @@ func (s *ApiDefinitionService) Update(ctx context.Context, id uuid.UUID, req *mo
 	return s.repo.GetByID(ctx, id)
 }
 
+// ErrConcurrentDeployment means the API was published again while it
+// was being removed. Its deployment must be cleaned up before deletion.
+var ErrConcurrentDeployment = errors.New("the API was deployed during deletion; retry the deletion")
+
 func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -102,29 +108,111 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 		return fmt.Errorf("not found")
 	}
 
-	// If deployed, remove from APISIX (use default environment for now)
-	if existing.ServiceID != nil && *existing.ServiceID != "" {
-		client, clientErr := s.getClient(ctx, uuid.Nil)
-		if clientErr != nil {
-			s.logger.Warn("failed to get APISIX client for delete", zap.Error(clientErr))
-		} else {
-			// Delete all routes tracked in route_ids
-			var routeIDs []string
-			if err := json.Unmarshal(existing.RouteIDs, &routeIDs); err == nil {
-				for _, rid := range routeIDs {
-					if delErr := client.Delete(ctx, "routes", rid); delErr != nil {
-						s.logger.Warn("failed to delete APISIX route", zap.String("id", rid), zap.Error(delErr))
-					}
-				}
+	// The editable copy can belong to another environment or be a draft
+	// with no IDs. Deleting the API cascades to all of these records.
+	if s.deployRepo != nil {
+		records, err := s.deployRepo.ListByAPI(ctx, id)
+		if err != nil {
+			return fmt.Errorf("listing deployments for deletion: %w", err)
+		}
+		for _, d := range records {
+			client, err := s.getClient(ctx, d.EnvironmentID)
+			if err != nil {
+				return err
 			}
-			// Delete service
-			if delErr := client.Delete(ctx, "services", *existing.ServiceID); delErr != nil {
-				s.logger.Warn("failed to delete APISIX service", zap.String("id", *existing.ServiceID), zap.Error(delErr))
+			// The inventory names environments only. Re-read the IDs
+			// while holding the same revision lock as a deployment.
+			err = s.deployRepo.RemovePublication(ctx, id, d.EnvironmentID, func(ctx context.Context, current model.ApiDeployment) error {
+				return removeDeployment(ctx, client, current)
+			})
+			if err != nil {
+				return fmt.Errorf("removing deployment in %s: %w", d.EnvironmentID, err)
 			}
+		}
+		removed, err := s.repo.DeleteIfUndeployed(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !removed {
+			return ErrConcurrentDeployment
+		}
+		return nil
+	}
+	if existing.ServiceID != nil {
+		client, err := s.getClient(ctx, uuid.Nil)
+		if err != nil {
+			return err
+		}
+		if err := removeDeployment(ctx, client, model.ApiDeployment{ServiceID: existing.ServiceID, RouteIDs: existing.RouteIDs}); err != nil {
+			return err
 		}
 	}
 
 	return s.repo.Delete(ctx, id)
+}
+
+// Deletion is idempotent so that a partial cleanup can be retried.
+func removePublishedResource(ctx context.Context, client *APISIXClient, kind, id string) error {
+	err := client.Delete(ctx, kind, id)
+	var gw *GatewayError
+	if errors.As(err, &gw) && gw.Status == http.StatusNotFound {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("deleting %s %s: %w", kind, id, err)
+	}
+	return nil
+}
+
+func removeDeployment(ctx context.Context, client *APISIXClient, d model.ApiDeployment) error {
+	var ids []string
+	if len(d.RouteIDs) > 0 {
+		if err := json.Unmarshal(d.RouteIDs, &ids); err != nil {
+			return err
+		}
+	}
+	for _, rid := range ids {
+		if err := removePublishedResource(ctx, client, "routes", rid); err != nil {
+			return err
+		}
+	}
+	if d.ServiceID != nil && *d.ServiceID != "" {
+		return removePublishedResource(ctx, client, "services", *d.ServiceID)
+	}
+	return nil
+}
+
+// IDs from another environment are suggestions. A first write with a
+// suggested ID must use create semantics, never an unconditional upsert.
+// If the ID is already occupied, let the store allocate a local ID.
+func publishResource(ctx context.Context, client *APISIXClient, kind, id string, owned bool, value map[string]any) (string, error) {
+	if id != "" && !owned {
+		_, err := client.Get(ctx, kind, id)
+		var gw *GatewayError
+		switch {
+		case errors.As(err, &gw) && gw.Status == http.StatusNotFound:
+			value["id"] = id
+		case err != nil:
+			return "", err
+		}
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	if owned && id != "" {
+		_, err = client.Update(ctx, kind, id, raw)
+		return id, err
+	}
+	response, err := client.Create(ctx, kind, raw)
+	if err != nil {
+		return "", err
+	}
+	created := extractID(response)
+	if created == "" {
+		return "", fmt.Errorf("missing id for %s", kind)
+	}
+	return created, nil
 }
 
 // flowRouteMapping tracks APISIX route IDs per strategy for a single flow.
@@ -135,6 +223,23 @@ type flowRouteMapping struct {
 
 // Deploy pushes the API definition to APISIX for the given environment.
 func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID) (*model.ApiDefinition, error) {
+	return s.deploy(ctx, id, envID, deployedBy, nil)
+}
+
+// DeploySnapshot deploys definition, a snapshot of the API's definition
+// (a promotion's approved one), to envID. When it differs from the editable
+// definition, the editable one is left as it is: edits made since the
+// snapshot are kept, still to be deployed, and only the environment's
+// deployment record holds the snapshot.
+func (s *ApiDefinitionService) DeploySnapshot(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, definition json.RawMessage) (*model.ApiDefinition, error) {
+	if len(definition) == 0 {
+		return nil, fmt.Errorf("deploying a snapshot: no definition")
+	}
+	return s.deploy(ctx, id, envID, deployedBy, definition)
+}
+
+// deploy deploys the API's editable definition, or snapshot when one is given.
+func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, snapshot json.RawMessage) (*model.ApiDefinition, error) {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -142,19 +247,55 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 	if existing == nil {
 		return nil, fmt.Errorf("not found")
 	}
-	// Before anything is written to the gateway.
-	if err := refuseGraphQLMatch(existing.Definition); err != nil {
+	definition := existing.Definition
+	if snapshot != nil {
+		definition = snapshot
+	}
+
+	// Only validate what will be sent. A promotion may carry a legacy
+	// GraphQL filter, or the editor may have acquired one since approval.
+	if err := refuseGraphQLMatch(definition); err != nil {
 		return nil, err
 	}
 
 	// One environment for the gateway and the deployment record: without
 	// one named, the default.
-	envID = s.registry.Environment(ctx, envID)
+	// A second default lookup could succeed after a transient failure
+	// while envID is still zero, bypassing both Publish and Upsert.
+	if envID == uuid.Nil && s.deployRepo != nil {
+		env, err := s.registry.envRepo.GetDefault(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("resolving default deployment environment: %w", err)
+		}
+		if env == nil || env.ID == uuid.Nil {
+			return nil, fmt.Errorf("no default deployment environment")
+		}
+		envID = env.ID
+	}
 	client, err := s.getClient(ctx, envID)
 	if err != nil {
 		return nil, fmt.Errorf("resolving APISIX client: %w", err)
 	}
 
+	publish := func(ctx context.Context) error {
+		return s.publish(ctx, existing, definition, client, envID, deployedBy)
+	}
+	if s.deployRepo != nil && envID != uuid.Nil {
+		err = s.deployRepo.Publish(ctx, envID, publish)
+	} else {
+		err = publish(ctx)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if s.deployed != nil {
+		s.deployed(ctx, id)
+	}
+	return s.repo.GetByID(ctx, id)
+}
+
+func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiDefinition, definition json.RawMessage, client *APISIXClient, envID uuid.UUID, deployedBy *uuid.UUID) error {
+	id := existing.ID
 	// Parse the definition to extract APISIX payloads
 	var def struct {
 		Name             string                 `json:"name"`
@@ -166,11 +307,11 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		RoutingMode      string                 `json:"routing_mode"`
 		IsDefaultVersion bool                   `json:"is_default_version"`
 		Flows            []struct {
-			ID         string                       `json:"id"`
-			RouteID    *string                      `json:"routeId"`
-			RouteIDs   map[string]string             `json:"routeIds"`
-			Name       string                       `json:"name"`
-			Entrypoint map[string]interface{}        `json:"entrypoint"`
+			ID         string                 `json:"id"`
+			RouteID    *string                `json:"routeId"`
+			RouteIDs   map[string]string      `json:"routeIds"`
+			Name       string                 `json:"name"`
+			Entrypoint map[string]interface{} `json:"entrypoint"`
 			Policies   []struct {
 				Name    string                 `json:"name"`
 				Enabled bool                   `json:"enabled"`
@@ -181,8 +322,27 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		Labels    map[string]string `json:"labels"`
 	}
 
-	if err := json.Unmarshal(existing.Definition, &def); err != nil {
-		return nil, fmt.Errorf("parsing definition: %w", err)
+	if err := json.Unmarshal(definition, &def); err != nil {
+		return fmt.Errorf("parsing definition: %w", err)
+	}
+
+	// The routes this environment holds from its last deployment, read
+	// before anything is written to the gateway.
+	var envRouteIDs []string
+	var envServiceID string
+	if s.deployRepo != nil && envID != uuid.Nil {
+		prev, err := s.deployRepo.GetByAPIAndEnv(ctx, id, envID)
+		if err != nil {
+			return fmt.Errorf("reading the environment's deployment: %w", err)
+		}
+		if prev != nil && prev.ServiceID != nil {
+			envServiceID = *prev.ServiceID
+		}
+		if prev != nil && len(prev.RouteIDs) > 0 {
+			if err := json.Unmarshal(prev.RouteIDs, &envRouteIDs); err != nil {
+				return fmt.Errorf("reading the environment's deployment: %w", err)
+			}
+		}
 	}
 
 	// Default routing mode — "none" means no version in URI or headers
@@ -204,30 +364,19 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		servicePayload["labels"] = def.Labels
 	}
 
-	serviceJSON, _ := json.Marshal(servicePayload)
-
-	// Create or update APISIX Service
-	var serviceID string
-	if existing.ServiceID != nil && *existing.ServiceID != "" {
-		serviceID = *existing.ServiceID
-		if _, err := client.Update(ctx, "services", serviceID, serviceJSON); err != nil {
-			return nil, fmt.Errorf("updating APISIX service: %w", err)
-		}
-	} else {
-		respBody, err := client.Create(ctx, "services", serviceJSON)
-		if err != nil {
-			return nil, fmt.Errorf("creating APISIX service: %w", err)
-		}
-		serviceID = extractID(respBody)
-		if serviceID == "" {
-			return nil, fmt.Errorf("failed to get service ID from APISIX response")
-		}
+	// Only the destination's last deployment grants permission to
+	// replace or delete resources there. Shared IDs are not ownership.
+	preferred := envServiceID
+	if preferred == "" && existing.ServiceID != nil {
+		preferred = *existing.ServiceID
 	}
-
-	// Track existing route IDs for cleanup
-	var oldRouteIDs []string
-	if existing.RouteIDs != nil {
-		json.Unmarshal(existing.RouteIDs, &oldRouteIDs)
+	serviceID, err := publishResource(ctx, client, "services", preferred, envServiceID != "", servicePayload)
+	if err != nil {
+		return fmt.Errorf("publishing gateway service: %w", err)
+	}
+	oldRouteIDs := make(map[string]bool, len(envRouteIDs))
+	for _, rid := range envRouteIDs {
+		oldRouteIDs[rid] = true
 	}
 
 	// Create/update routes — each flow may generate multiple routes
@@ -280,7 +429,7 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 
 		// Determine which route strategies to generate
 		type routeStrategy struct {
-			key      string   // "path", "header", "default"
+			key      string // "path", "header", "default"
 			uri      string
 			vars     [][]interface{}
 			nameSfx  string
@@ -368,42 +517,14 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 				routePayload["priority"] = strat.priority
 			}
 
-			routeJSON, _ := json.Marshal(routePayload)
-
-			existingID := existingRouteIDs[strat.key]
-
-			if existingID != "" {
-				// Update existing route
-				if _, err := client.Update(ctx, "routes", existingID, routeJSON); err != nil {
-					return nil, fmt.Errorf("updating APISIX route %s (%s): %w", existingID, strat.key, err)
-				}
-				newFlowRouteIDs[strat.key] = existingID
-				allNewRouteIDs = append(allNewRouteIDs, existingID)
-				usedRouteIDs[existingID] = true
-			} else {
-				// Create new route
-				respBody, err := client.Create(ctx, "routes", routeJSON)
-				if err != nil {
-					return nil, fmt.Errorf("creating APISIX route (%s): %w", strat.key, err)
-				}
-				routeID := extractID(respBody)
-				if routeID == "" {
-					return nil, fmt.Errorf("failed to get route ID from APISIX response")
-				}
-				newFlowRouteIDs[strat.key] = routeID
-				allNewRouteIDs = append(allNewRouteIDs, routeID)
-				usedRouteIDs[routeID] = true
+			priorID := existingRouteIDs[strat.key]
+			routeID, err := publishResource(ctx, client, "routes", priorID, oldRouteIDs[priorID], routePayload)
+			if err != nil {
+				return fmt.Errorf("publishing route (%s): %w", strat.key, err)
 			}
-		}
-
-		// Remove routes from strategies no longer used
-		for key, rid := range existingRouteIDs {
-			if _, stillUsed := newFlowRouteIDs[key]; !stillUsed && rid != "" {
-				if delErr := client.Delete(ctx, "routes", rid); delErr != nil {
-					s.logger.Warn("failed to delete orphaned strategy route",
-						zap.String("id", rid), zap.String("strategy", key), zap.Error(delErr))
-				}
-			}
+			newFlowRouteIDs[strat.key] = routeID
+			allNewRouteIDs = append(allNewRouteIDs, routeID)
+			usedRouteIDs[routeID] = true
 		}
 
 		flowMappings[i] = flowRouteMapping{flowIndex: i, routeIDs: newFlowRouteIDs}
@@ -414,47 +535,23 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 		s.logger.Warn("failed to auto-create consumers for auth plugins", zap.Error(err))
 	}
 
-	// Delete orphaned routes (from previous deploy)
-	for _, oldID := range oldRouteIDs {
+	// This includes old strategies. Never discard the prior deployment
+	// record while one of its routes still needs to be removed.
+	for oldID := range oldRouteIDs {
 		if !usedRouteIDs[oldID] {
-			if delErr := client.Delete(ctx, "routes", oldID); delErr != nil {
-				s.logger.Warn("failed to delete orphaned APISIX route", zap.String("id", oldID), zap.Error(delErr))
+			if err := removePublishedResource(ctx, client, "routes", oldID); err != nil {
+				return err
 			}
 		}
 	}
 
-	// The gateway has the new configuration. Remember what it created
-	// first: should recording the deployment fail, deploying again updates
-	// the same service and routes. It is synced only once recorded.
-	updatedDef := updateDefinitionWithRouteIDs(existing.Definition, serviceID, flowMappings)
-	if err := s.repo.Update(ctx, id, existing.Name, existing.Description, updatedDef, "out_of_sync"); err != nil {
-		return nil, fmt.Errorf("updating definition after deploy: %w", err)
-	}
-	if err := s.repo.SetGatewayIDs(ctx, id, serviceID, allNewRouteIDs); err != nil {
-		return nil, fmt.Errorf("updating definition after deploy: %w", err)
-	}
-
+	updatedDef := updateDefinitionWithRouteIDs(definition, serviceID, flowMappings)
 	if s.deployRepo != nil && envID != uuid.Nil {
 		if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
-			return nil, fmt.Errorf("recording deployment: %w", err)
+			return fmt.Errorf("recording deployment: %w", err)
 		}
 	}
-
-	if err := s.repo.SetDeployed(ctx, id, serviceID, allNewRouteIDs); err != nil {
-		return nil, fmt.Errorf("setting deployed status: %w", err)
-	}
-
-	// Auto-transition lifecycle: draft -> active on deploy
-	if existing.LifecycleStatus == model.LifecycleDraft {
-		if err := s.repo.UpdateLifecycleStatus(ctx, id, model.LifecycleActive, nil); err != nil {
-			s.logger.Warn("failed to auto-activate on deploy", zap.Error(err))
-		}
-	}
-
-	if s.deployed != nil {
-		s.deployed(ctx, id)
-	}
-	return s.repo.GetByID(ctx, id)
+	return s.repo.SavePublishedIDs(ctx, envID, id, existing.UpdatedAt, definition, updatedDef, serviceID, allNewRouteIDs)
 }
 
 // resolveVersionedURI builds a path-versioned URI: /{version}{contextPath}{flowURI}
@@ -581,10 +678,10 @@ func extractConsumerCredentials(pluginName string, config map[string]interface{}
 // updates an APISIX consumer so the credentials work at runtime.
 // Consumer username: slugified "{apiName}-{flowName}" to keep them traceable.
 func (s *ApiDefinitionService) ensureConsumersForAuthPlugins(ctx context.Context, client *APISIXClient, apiName string, flows []struct {
-	ID         string                `json:"id"`
-	RouteID    *string               `json:"routeId"`
-	RouteIDs   map[string]string     `json:"routeIds"`
-	Name       string                `json:"name"`
+	ID         string                 `json:"id"`
+	RouteID    *string                `json:"routeId"`
+	RouteIDs   map[string]string      `json:"routeIds"`
+	Name       string                 `json:"name"`
 	Entrypoint map[string]interface{} `json:"entrypoint"`
 	Policies   []struct {
 		Name    string                 `json:"name"`
