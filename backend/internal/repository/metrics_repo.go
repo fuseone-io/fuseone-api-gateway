@@ -190,7 +190,7 @@ func (r *MetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter
 
 	// Always aggregate when there are multiple rows per timestamp
 	// (multiple routes, consumers, or global view)
-	needsAgg := len(filter.RouteIDs) != 1 || len(filter.ConsumerNames) != 1
+	needsAgg := len(filter.Environments) != 1 || len(filter.RouteIDs) != 1 || len(filter.ConsumerNames) != 1
 	var query string
 	if !needsAgg {
 		query = fmt.Sprintf(`

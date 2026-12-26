@@ -123,34 +123,24 @@ func pgIntervalToDuration(interval string) time.Duration {
 func (r *ClickHouseMetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter) ([]model.TimeSeriesPoint, error) {
 	table, where, args := chResolveFilter(filter)
 
-	needsAgg := len(filter.RouteIDs) != 1 || len(filter.ConsumerNames) != 1
-	var query string
-	if !needsAgg {
-		query = fmt.Sprintf(`
-			SELECT ts, requests_total, status_2xx, status_3xx, status_4xx, status_5xx,
-				latency_p50, latency_p95, latency_p99, bandwidth_ingress, bandwidth_egress
-			FROM %s FINAL
-			WHERE %s
-			ORDER BY ts
-		`, table, where)
-	} else {
-		query = fmt.Sprintf(`
-			SELECT ts,
-				toInt32(sum(requests_total)), toInt32(sum(status_2xx)), toInt32(sum(status_3xx)),
-				toInt32(sum(status_4xx)), toInt32(sum(status_5xx)),
-				if(sum(latency_count) > 0,
-					sum(latency_p50 * latency_count) / sum(latency_count), 0),
-				if(sum(latency_count) > 0,
-					sum(latency_p95 * latency_count) / sum(latency_count), 0),
-				if(sum(latency_count) > 0,
-					sum(latency_p99 * latency_count) / sum(latency_count), 0),
-				sum(bandwidth_ingress), sum(bandwidth_egress)
-			FROM %s
-			WHERE %s
-			GROUP BY ts
-			ORDER BY ts
-		`, table, where)
-	}
+	// The default scope includes unassigned rows. Even a single route
+	// and consumer can therefore have several rows for a timestamp.
+	query := fmt.Sprintf(`
+		SELECT ts,
+			sum(requests_total), sum(status_2xx), sum(status_3xx),
+			sum(status_4xx), sum(status_5xx),
+			if(sum(latency_count) > 0,
+				sum(latency_p50 * latency_count) / sum(latency_count), 0),
+			if(sum(latency_count) > 0,
+				sum(latency_p95 * latency_count) / sum(latency_count), 0),
+			if(sum(latency_count) > 0,
+				sum(latency_p99 * latency_count) / sum(latency_count), 0),
+			sum(bandwidth_ingress), sum(bandwidth_egress)
+		FROM %s
+		WHERE %s
+		GROUP BY ts
+		ORDER BY ts
+	`, table, where)
 
 	rows, err := r.conn.Query(ctx, query, args...)
 	if err != nil {
@@ -161,13 +151,21 @@ func (r *ClickHouseMetricsRepository) TimeSeries(ctx context.Context, filter Met
 	var points []model.TimeSeriesPoint
 	for rows.Next() {
 		var p model.TimeSeriesPoint
+		// The driver requires UInt64 destinations for these sums.
+		var requests, s2, s3, s4, s5, ingress, egress uint64
 		if err := rows.Scan(
-			&p.Ts, &p.RequestsTotal, &p.Status2xx, &p.Status3xx, &p.Status4xx, &p.Status5xx,
-			&p.LatencyP50, &p.LatencyP95, &p.LatencyP99, &p.BandwidthIngress, &p.BandwidthEgress,
+			&p.Ts, &requests, &s2, &s3, &s4, &s5,
+			&p.LatencyP50, &p.LatencyP95, &p.LatencyP99, &ingress, &egress,
 		); err != nil {
 			return nil, fmt.Errorf("scan row: %w", err)
 		}
+		p.RequestsTotal = int(requests)
+		p.Status2xx, p.Status3xx, p.Status4xx, p.Status5xx = int(s2), int(s3), int(s4), int(s5)
+		p.BandwidthIngress, p.BandwidthEgress = int64(ingress), int64(egress)
 		points = append(points, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("read timeseries: %w", err)
 	}
 	if points == nil {
 		points = []model.TimeSeriesPoint{}
