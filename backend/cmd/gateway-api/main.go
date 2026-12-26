@@ -297,6 +297,11 @@ func main() {
 	// the tracing setting saved from the console is the one in force, on
 	// every instance of the API
 	systemPolicies.SetTracingStore(settingsRepo)
+	// Load the saved switch before accepting the first trace. Later changes
+	// arrive through FollowSettings, including those made on another replica.
+	tracingCtx, cancelTracing := context.WithTimeout(context.Background(), 5*time.Second)
+	systemPolicies.Reload(tracingCtx)
+	cancelTracing()
 	traceCollector.Follow(systemPolicies.Current)
 	envHandler.OnSaved(func(_ context.Context, env model.Environment) {
 		// off the request: an Admin API that does not answer does not hold
