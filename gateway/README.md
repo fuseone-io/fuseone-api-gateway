@@ -2,15 +2,16 @@
 
 Data plane of the FuseOne API Gateway, built on [Pingora](https://github.com/cloudflare/pingora).
 It reads APISIX-compatible configuration (routes, services, upstreams, consumers,
-consumer groups, plugin configs, global rules, plugin metadata, plus its own platform flows) from the FuseOne control plane,
-from a JSON file, or from the APISIX Admin API, so both gateways can run side by side during the migration.
+consumer groups, plugin configs, global rules, plugin metadata, plus its own platform flows) from the FuseOne
+control plane. A JSON file and the APISIX Admin API remain as sources for tests, the conformance bench
+(`bench/`) and migrating off APISIX.
 
 > [!IMPORTANT]
-> **In development, not ready for production.** APISIX remains the platform's default
-> gateway; fuseone-gw is opt-in (`make infra-gw`, fed by the control plane, see the
-> [main README](../README.md#fuseone-gw-experimental)).
+> fuseone-gw is the platform's gateway (`make infra-gw`, fed by the control plane, see the
+> [main README](../README.md#fuseone-gw)). Its operations side is not production-hardened yet,
+> and its image and Helm chart are not published.
 
-Status: proof of concept: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
+Status: waves 1 (APISIX's plugins) and 2 (FuseOne's own) of the plugin work done;
 the control plane works, end to end.
 
 ```bash
@@ -931,7 +932,7 @@ offline.
 | real-ip | ✅ | source var or header, trusted_addresses, recursive; feeds every later plugin (behind proxies, prefer `--real-ip-header`) |
 | request-id | ✅ | uuid, uuidv7, nanoid, ksuid, range_id; header to upstream and client |
 | cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
-| ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist, CIDR, IPv6, rejected_code/msg |
+| ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist (ua: allowlist/denylist), CIDR, IPv6, `message`; ip-restriction also `response_code` (403 or 404) |
 | geoip-restriction | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's GeoIP filtering: allow and deny rules by country, continent or distance from a point, from a MaxMind database (`--geoip-database`); unknown clients refused or let through; `geoip_*` variables for every plugin (see below) |
 | uri-blocker | ✅ | block_rules (Rust regex), case_insensitive, rejected_code/msg |
 | redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
