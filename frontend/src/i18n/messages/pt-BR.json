@@ -1427,7 +1427,8 @@
       "restoreConfirmTitle": "Restaurar Backup?",
       "restoreConfirmDescription": "Isto sobrescreverá as configurações atuais do gateway com os dados do backup. Rotas, serviços e plugins existentes podem ser modificados ou removidos.",
       "restoring": "Restaurando...",
-      "yesRestore": "Sim, Restaurar"
+      "yesRestore": "Sim, Restaurar",
+      "restoreSkipped": "Deixado de fora: {items}"
     },
     "oauth": {
       "title": "Provedores de Autenticação",

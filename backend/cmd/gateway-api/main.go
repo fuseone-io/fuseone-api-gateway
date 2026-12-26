@@ -220,7 +220,10 @@ func main() {
 	eventSchemaHandler := handler.NewEventSchemaHandler(eventSchemaRepo)
 
 	// Backup & Restore
-	backupService := service.NewBackupService(settingsRepo, registry.Fallback(), cryptoService, logger)
+	// every environment: fuseone-gw's from its store (its own kinds too),
+	// APISIX's from its Admin API
+	backupService := service.NewBackupService(settingsRepo, cryptoService, logger)
+	backupService.SetEnvironments(envRepo, gatewayConfigRepo, registry)
 	backupHandler := handler.NewBackupHandler(backupService, settingsRepo, cryptoService, auditLogger, logger)
 
 	// Platform flows: fuseone-gw only, kept in the control plane's store.

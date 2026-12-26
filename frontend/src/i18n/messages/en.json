@@ -1427,7 +1427,8 @@
       "restoreConfirmTitle": "Restore Backup?",
       "restoreConfirmDescription": "This will overwrite current gateway configurations with the backup data. Existing routes, services, and plugins may be modified or removed.",
       "restoring": "Restoring...",
-      "yesRestore": "Yes, Restore"
+      "yesRestore": "Yes, Restore",
+      "restoreSkipped": "Left out: {items}"
     },
     "oauth": {
       "title": "Authentication Providers",

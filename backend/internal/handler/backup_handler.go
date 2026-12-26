@@ -121,9 +121,9 @@ func (h *BackupHandler) GetConfig(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
-		"provider": cfg.Provider,
-		"repo_url": cfg.RepoURL,
-		"branch":   cfg.Branch,
+		"provider":  cfg.Provider,
+		"repo_url":  cfg.RepoURL,
+		"branch":    cfg.Branch,
 		"has_token": cfg.Token != "",
 	}))
 }
@@ -245,7 +245,7 @@ func (h *BackupHandler) Restore(c *gin.Context) {
 		return
 	}
 
-	applied, err := h.backup.Restore(c.Request.Context(), *cfg, req.SHA)
+	result, err := h.backup.Restore(c.Request.Context(), *cfg, req.SHA)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("RESTORE_FAILED", err.Error()))
 		return
@@ -255,6 +255,8 @@ func (h *BackupHandler) Restore(c *gin.Context) {
 
 	c.JSON(http.StatusOK, model.NewDataResponse(gin.H{
 		"message": "Restore completed successfully",
-		"applied": applied,
+		"applied": result.Applied,
+		// what was left out (an environment not here, a resource refused)
+		"skipped": result.Skipped,
 	}))
 }
