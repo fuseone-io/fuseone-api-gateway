@@ -217,7 +217,7 @@ func transitioned(sub *model.Subscription, err error) bool {
 func respondTransition(c *gin.Context, sub *model.Subscription, err error) {
 	var sync *service.PlanSyncError
 	if errors.As(err, &sync) {
-		c.JSON(http.StatusOK, gin.H{"data": sub, "plan_sync_failed": len(sync.Failed)})
+		c.JSON(http.StatusOK, gin.H{"data": sub, "plan_sync_failed": len(sync.Failed), "plan_left_manual": len(sync.Manual)})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": sub})

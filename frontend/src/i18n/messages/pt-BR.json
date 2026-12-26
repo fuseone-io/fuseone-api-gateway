@@ -477,6 +477,7 @@
           "failedReject": "Falha ao rejeitar",
           "failedSuspend": "Falha ao suspender",
           "failedReactivate": "Falha ao reativar",
+          "planLeftManual": "Inscrição ativa, mas o plano não foi aplicado em {count} ambiente(s): a aplicação tem ali um grupo atribuído manualmente, que foi mantido",
           "planSyncFailed": "Não foi possível atualizar o plano em {count} ambiente(s); remoções são tentadas de novo",
           "failedRevoke": "Falha ao revogar",
           "failedLoadConsumers": "Falha ao carregar aplicações ou planos"

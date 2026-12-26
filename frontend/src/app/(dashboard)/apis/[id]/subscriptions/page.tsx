@@ -130,15 +130,16 @@ export default function ApiSubscriptionsPage() {
     }
   }
 
-  const warnPlanSync = (failed: number) => {
+  const warnPlanSync = (failed: number, manual = 0) => {
     if (failed > 0) toast.warning(t("detail.subscriptions.toasts.planSyncFailed", { count: failed }))
+    if (manual > 0) toast.warning(t("detail.subscriptions.toasts.planLeftManual", { count: manual }))
   }
 
   const handleApprove = async (id: string) => {
     try {
-      const { subscription: result, planSyncFailed } = await api.reviewSubscription(id, { action: "approve" })
+      const { subscription: result, planSyncFailed, planLeftManual } = await api.reviewSubscription(id, { action: "approve" })
       setSubscriptions((prev) => prev.map((s) => (s.id === result.id ? result : s)))
-      warnPlanSync(planSyncFailed)
+      warnPlanSync(planSyncFailed, planLeftManual)
       toast.success(t("detail.subscriptions.toasts.approved"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("detail.subscriptions.toasts.failedApprove"))
@@ -147,9 +148,9 @@ export default function ApiSubscriptionsPage() {
 
   const handleReject = async (id: string) => {
     try {
-      const { subscription: result, planSyncFailed } = await api.reviewSubscription(id, { action: "reject" })
+      const { subscription: result, planSyncFailed, planLeftManual } = await api.reviewSubscription(id, { action: "reject" })
       setSubscriptions((prev) => prev.map((s) => (s.id === result.id ? result : s)))
-      warnPlanSync(planSyncFailed)
+      warnPlanSync(planSyncFailed, planLeftManual)
       toast.success(t("detail.subscriptions.toasts.rejected"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("detail.subscriptions.toasts.failedReject"))
@@ -158,9 +159,9 @@ export default function ApiSubscriptionsPage() {
 
   const handleSuspend = async (id: string) => {
     try {
-      const { subscription: result, planSyncFailed } = await api.suspendSubscription(id)
+      const { subscription: result, planSyncFailed, planLeftManual } = await api.suspendSubscription(id)
       setSubscriptions((prev) => prev.map((s) => (s.id === result.id ? result : s)))
-      warnPlanSync(planSyncFailed)
+      warnPlanSync(planSyncFailed, planLeftManual)
       toast.success(t("detail.subscriptions.toasts.suspended"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("detail.subscriptions.toasts.failedSuspend"))
@@ -169,9 +170,9 @@ export default function ApiSubscriptionsPage() {
 
   const handleReactivate = async (id: string) => {
     try {
-      const { subscription: result, planSyncFailed } = await api.reactivateSubscription(id)
+      const { subscription: result, planSyncFailed, planLeftManual } = await api.reactivateSubscription(id)
       setSubscriptions((prev) => prev.map((s) => (s.id === result.id ? result : s)))
-      warnPlanSync(planSyncFailed)
+      warnPlanSync(planSyncFailed, planLeftManual)
       toast.success(t("detail.subscriptions.toasts.reactivated"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("detail.subscriptions.toasts.failedReactivate"))
@@ -180,9 +181,9 @@ export default function ApiSubscriptionsPage() {
 
   const handleRevoke = async (id: string) => {
     try {
-      const { subscription: result, planSyncFailed } = await api.revokeSubscription(id)
+      const { subscription: result, planSyncFailed, planLeftManual } = await api.revokeSubscription(id)
       setSubscriptions((prev) => prev.map((s) => (s.id === result.id ? result : s)))
-      warnPlanSync(planSyncFailed)
+      warnPlanSync(planSyncFailed, planLeftManual)
       toast.success(t("detail.subscriptions.toasts.revoked"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("detail.subscriptions.toasts.failedRevoke"))

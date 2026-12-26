@@ -113,12 +113,21 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
 // Auth
 // subscriptionTransition posts a subscription's transition: the
-// subscription, and in how many environments its plan could not be synced.
+// subscription, in how many environments its plan could not be synced, and
+// in how many a group set by hand kept it out.
 function subscriptionTransition(path: string, body?: string): Promise<import("@/types/subscription").SubscriptionTransition> {
-  return request<{ data: import("@/types/subscription").Subscription; plan_sync_failed?: number }>(path, {
+  return request<{
+    data: import("@/types/subscription").Subscription
+    plan_sync_failed?: number
+    plan_left_manual?: number
+  }>(path, {
     method: "POST",
     ...(body !== undefined ? { body } : {}),
-  }).then((r) => ({ subscription: r.data, planSyncFailed: r.plan_sync_failed ?? 0 }))
+  }).then((r) => ({
+    subscription: r.data,
+    planSyncFailed: r.plan_sync_failed ?? 0,
+    planLeftManual: r.plan_left_manual ?? 0,
+  }))
 }
 
 export const api = {

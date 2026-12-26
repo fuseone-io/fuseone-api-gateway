@@ -29,9 +29,11 @@ export interface ReviewSubscriptionRequest {
   notes?: string
 }
 
-// SubscriptionTransition is a transition's answer: the subscription, and in
-// how many environments its plan could not be given or taken away.
+// SubscriptionTransition is a transition's answer: the subscription, in how
+// many environments its plan could not be given or taken away, and in how
+// many it was not given because the consumer has a group set by hand there.
 export interface SubscriptionTransition {
   subscription: Subscription
   planSyncFailed: number
+  planLeftManual: number
 }

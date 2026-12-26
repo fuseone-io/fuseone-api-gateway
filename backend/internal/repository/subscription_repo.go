@@ -180,58 +180,111 @@ func (r *SubscriptionRepository) DesiredPlan(ctx context.Context, consumer strin
 	return plan, err
 }
 
-// PlanGrant is a consumer group a subscription manages: Plan is the group,
-// Pending a write intended or failed.
-type PlanGrant struct {
-	Plan    string
-	Pending bool
+// PlanWanted tells whether an active subscription of the consumer to plan
+// gives it in env.
+func (r *SubscriptionRepository) PlanWanted(ctx context.Context, consumer string, env uuid.UUID, plan string) (bool, error) {
+	var wanted bool
+	err := r.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM subscriptions s
+		 WHERE s.consumer_username = $1 AND s.status = 'active' AND s.plan_id = $3
+		   AND (EXISTS (SELECT 1 FROM api_deployments d
+		                WHERE d.api_definition_id = s.api_definition_id AND d.environment_id = $2)
+		        OR (NOT EXISTS (SELECT 1 FROM api_deployments d WHERE d.api_definition_id = s.api_definition_id)
+		            AND EXISTS (SELECT 1 FROM environments e WHERE e.id = $2 AND e.is_default))))`,
+		consumer, env, plan).Scan(&wanted)
+	return wanted, err
 }
 
-// Grant is the managed group of the consumer in env, nil for none.
+// PlanGrant is the state of the consumer's group in an environment.
+type PlanGrant struct {
+	// Confirmed: the group a subscription set, confirmed written; "" none.
+	Confirmed string
+	// Intent, when HasIntent: a write whose outcome is unknown, and the
+	// group it sets ("" removes it).
+	Intent    string
+	HasIntent bool
+	// Version tells a change made since it was read.
+	Version int64
+}
+
+// Grant is the consumer's group state in env, nil for none.
 func (r *SubscriptionRepository) Grant(ctx context.Context, env uuid.UUID, consumer string) (*PlanGrant, error) {
-	var g PlanGrant
+	var (
+		g                 PlanGrant
+		confirmed, intent *string
+	)
 	err := r.pool.QueryRow(ctx,
-		`SELECT plan_id, pending FROM consumer_plan_grants WHERE environment_id = $1 AND consumer_username = $2`,
-		env, consumer).Scan(&g.Plan, &g.Pending)
+		`SELECT confirmed_plan, intent_plan, version FROM consumer_plan_grants
+		 WHERE environment_id = $1 AND consumer_username = $2`, env, consumer).Scan(&confirmed, &intent, &g.Version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	if confirmed != nil {
+		g.Confirmed = *confirmed
+	}
+	if intent != nil {
+		g.Intent, g.HasIntent = *intent, true
+	}
 	return &g, nil
 }
 
-// PutGrant records the consumer's managed group in env.
-func (r *SubscriptionRepository) PutGrant(ctx context.Context, env uuid.UUID, consumer, plan string, pending bool) error {
+// SetIntent records a write about to be made, setting group ("" removes).
+func (r *SubscriptionRepository) SetIntent(ctx context.Context, env uuid.UUID, consumer, group string) error {
 	_, err := r.pool.Exec(ctx,
-		`INSERT INTO consumer_plan_grants (environment_id, consumer_username, plan_id, pending)
-		 VALUES ($1, $2, $3, $4)
+		`INSERT INTO consumer_plan_grants (environment_id, consumer_username, intent_plan) VALUES ($1, $2, $3)
 		 ON CONFLICT (environment_id, consumer_username)
-		 DO UPDATE SET plan_id = EXCLUDED.plan_id, pending = EXCLUDED.pending, updated_at = NOW()`,
-		env, consumer, plan, pending)
+		 DO UPDATE SET intent_plan = EXCLUDED.intent_plan, updated_at = NOW()`, env, consumer, group)
 	return err
 }
 
-// MarkGrantPending records that the consumer's managed group in env is
-// still to settle.
-func (r *SubscriptionRepository) MarkGrantPending(ctx context.Context, env uuid.UUID, consumer string) error {
+// ClearIntent records that no write is in doubt.
+func (r *SubscriptionRepository) ClearIntent(ctx context.Context, env uuid.UUID, consumer string) error {
 	_, err := r.pool.Exec(ctx,
-		`UPDATE consumer_plan_grants SET pending = TRUE, updated_at = NOW()
+		`UPDATE consumer_plan_grants SET intent_plan = NULL, updated_at = NOW()
 		 WHERE environment_id = $1 AND consumer_username = $2`, env, consumer)
 	return err
 }
 
-// DeleteGrant records that the consumer's group in env is no longer
-// managed.
-func (r *SubscriptionRepository) DeleteGrant(ctx context.Context, env uuid.UUID, consumer string) error {
+// Confirm records the managed group as confirmed ("" none managed), no
+// write in doubt.
+func (r *SubscriptionRepository) Confirm(ctx context.Context, env uuid.UUID, consumer, group string) error {
 	_, err := r.pool.Exec(ctx,
-		`DELETE FROM consumer_plan_grants WHERE environment_id = $1 AND consumer_username = $2`, env, consumer)
+		`INSERT INTO consumer_plan_grants (environment_id, consumer_username, confirmed_plan) VALUES ($1, $2, NULLIF($3, ''))
+		 ON CONFLICT (environment_id, consumer_username)
+		 DO UPDATE SET confirmed_plan = EXCLUDED.confirmed_plan, intent_plan = NULL, updated_at = NOW()`,
+		env, consumer, group)
 	return err
 }
 
-// GrantEnvironments are the environments where the consumer has a managed
-// group.
+// MarkDirty records that the consumer's group in env is to reconcile.
+func (r *SubscriptionRepository) MarkDirty(ctx context.Context, env uuid.UUID, consumer string) error {
+	_, err := r.pool.Exec(ctx,
+		`INSERT INTO consumer_plan_grants AS g (environment_id, consumer_username, dirty, version) VALUES ($1, $2, TRUE, 1)
+		 ON CONFLICT (environment_id, consumer_username)
+		 DO UPDATE SET dirty = TRUE, version = g.version + 1, updated_at = NOW()`, env, consumer)
+	return err
+}
+
+// Reconciled records the consumer's group in env reconciled as of version:
+// still to reconcile if marked since. A row with nothing left to say goes.
+func (r *SubscriptionRepository) Reconciled(ctx context.Context, env uuid.UUID, consumer string, version int64) error {
+	if _, err := r.pool.Exec(ctx,
+		`UPDATE consumer_plan_grants SET dirty = FALSE, updated_at = NOW()
+		 WHERE environment_id = $1 AND consumer_username = $2 AND version = $3`, env, consumer, version); err != nil {
+		return err
+	}
+	_, err := r.pool.Exec(ctx,
+		`DELETE FROM consumer_plan_grants
+		 WHERE environment_id = $1 AND consumer_username = $2
+		   AND NOT dirty AND confirmed_plan IS NULL AND intent_plan IS NULL`, env, consumer)
+	return err
+}
+
+// GrantEnvironments are the environments where the consumer's group has a
+// state: managed, in doubt, or to reconcile.
 func (r *SubscriptionRepository) GrantEnvironments(ctx context.Context, consumer string) ([]uuid.UUID, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT environment_id FROM consumer_plan_grants WHERE consumer_username = $1 ORDER BY environment_id`, consumer)
@@ -246,7 +299,7 @@ func (r *SubscriptionRepository) GrantEnvironments(ctx context.Context, consumer
 func (r *SubscriptionRepository) GrantedEnvironments(ctx context.Context, id uuid.UUID) ([]uuid.UUID, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT g.environment_id FROM consumer_plan_grants g
-		 JOIN subscriptions s ON s.consumer_username = g.consumer_username AND s.plan_id = g.plan_id
+		 JOIN subscriptions s ON s.consumer_username = g.consumer_username AND s.plan_id = g.confirmed_plan
 		 WHERE s.id = $1 ORDER BY g.environment_id`, id)
 	if err != nil {
 		return nil, err
@@ -254,16 +307,28 @@ func (r *SubscriptionRepository) GrantedEnvironments(ctx context.Context, id uui
 	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
 }
 
-// PendingGrant names a consumer's managed group still to settle.
+// HasUnsettled tells whether the consumer's group has anything left to
+// settle somewhere: to reconcile, or a write in doubt.
+func (r *SubscriptionRepository) HasUnsettled(ctx context.Context, consumer string) (bool, error) {
+	var due bool
+	err := r.pool.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM consumer_plan_grants
+		 WHERE consumer_username = $1 AND (dirty OR intent_plan IS NOT NULL))`, consumer).Scan(&due)
+	return due, err
+}
+
+// PendingGrant names a consumer's group still to settle.
 type PendingGrant struct {
 	Environment uuid.UUID
 	Consumer    string
 }
 
-// PendingGrants are the managed groups still to settle.
+// PendingGrants are the consumers' groups still to settle: to reconcile,
+// or with a write in doubt.
 func (r *SubscriptionRepository) PendingGrants(ctx context.Context) ([]PendingGrant, error) {
 	rows, err := r.pool.Query(ctx,
-		`SELECT environment_id, consumer_username FROM consumer_plan_grants WHERE pending ORDER BY updated_at`)
+		`SELECT environment_id, consumer_username FROM consumer_plan_grants
+		 WHERE dirty OR intent_plan IS NOT NULL ORDER BY updated_at`)
 	if err != nil {
 		return nil, err
 	}
