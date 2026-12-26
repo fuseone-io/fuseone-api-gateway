@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -14,11 +15,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/google/uuid"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
-	"github.com/fuseone/api-gateway/internal/repository"
 	dto "github.com/prometheus/client_model/go"
 	"go.uber.org/zap"
 )
@@ -672,25 +670,6 @@ func TestRouteNameResolver_ReverseLookup(t *testing.T) {
 	}
 }
 
-// The resolver tells the engine of the gateway its routes are of, so the
-// Prometheus backend reads that engine's families.
-func TestRouteNameResolver_TellsTheGatewayEngine(t *testing.T) {
-	var _ repository.GatewayEngineTeller = (*RouteNameResolver)(nil)
-	var _ repository.RouteNameResolver = (*RouteNameResolver)(nil)
-	ctx := context.Background()
-	if got := NewRouteNameResolver(nil, zap.NewNop()).GatewayEngine(ctx); got != EngineAPISIX {
-		t.Errorf("no client: %s", got)
-	}
-	apisix := NewAPISIXClient(&config.APISIXConfig{AdminURL: "http://127.0.0.1:1"}, zap.NewNop())
-	if got := NewRouteNameResolver(apisix, zap.NewNop()).GatewayEngine(ctx); got != EngineAPISIX {
-		t.Errorf("apisix: %s", got)
-	}
-	gw := NewStoreAdminClient(nil, uuid.New(), nil, nil)
-	if got := NewRouteNameResolver(gw, zap.NewNop()).GatewayEngine(ctx); got != EngineFuseoneGW {
-		t.Errorf("gateway: %s", got)
-	}
-}
-
 // Run keeps the map current on its own (the Prometheus backend has no
 // scraper refreshing it): at once, then every interval, until cancelled.
 func TestRouteNameResolver_RunRefreshesOnItsOwn(t *testing.T) {
@@ -700,7 +679,7 @@ func TestRouteNameResolver_RunRefreshesOnItsOwn(t *testing.T) {
 		fmt.Fprintf(w, `{"total":1,"list":[{"key":"/apisix/routes/r1","value":{"id":"r1","name":%q}}]}`, name.Load())
 	}))
 	defer admin.Close()
-	r := NewRouteNameResolver(NewAPISIXClient(&config.APISIXConfig{AdminURL: admin.URL}, zap.NewNop()), zap.NewNop())
+	r := NewRouteNameResolver(NewAPISIXClientWith(testadmin.Transport(admin.URL, ""), zap.NewNop()), zap.NewNop())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { r.Run(ctx, 10*time.Millisecond); close(done) }()

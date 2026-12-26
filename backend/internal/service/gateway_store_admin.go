@@ -25,14 +25,10 @@ import (
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
-// EngineAPISIX and EngineFuseoneGW are the gateways an environment's
-// configuration is written to: APISIX's Admin API (recorded in Postgres
-// for the data planes), or Postgres alone, which the control plane streams
-// to fuseone-gw.
-const (
-	EngineAPISIX    = "apisix"
-	EngineFuseoneGW = "fuseone-gw"
-)
+// EngineFuseoneGW is every environment's engine (migration 000053): its
+// configuration lives in Postgres, which the control plane streams to
+// fuseone-gw.
+const EngineFuseoneGW = "fuseone-gw"
 
 // FuseoneGatewayPlugins are the plugins fuseone-gw builds (the plugin list
 // of an environment on fuseone-gw). Tests check it against the gateway's
@@ -75,10 +71,8 @@ const storeBase = "http://fuseone-gw.store"
 // APISIXClient work unchanged and no APISIX is needed.
 func NewStoreAdminClient(store AdminStore, env uuid.UUID, sealer *sealing.Sealer, logger *zap.Logger) *APISIXClient {
 	return &APISIXClient{
-		baseURL:    storeBase,
-		httpClient: &http.Client{Transport: refuseTransport{}, Timeout: 30 * time.Second},
-		logger:     logger,
-		store:      newStoreAdmin(store, env, sealer),
+		logger: logger,
+		store:  newStoreAdmin(store, env, sealer),
 	}
 }
 

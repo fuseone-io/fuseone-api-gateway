@@ -12,7 +12,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
@@ -29,14 +28,16 @@ type APISIXClientRegistry struct {
 	fallback *APISIXClient
 	logger   *zap.Logger
 	store    AdminStore
-	sealer   *sealing.Sealer
-	planes   DataPlaneLister
-	health   HealthSource
+	// factory builds the clients when there is no store (tests)
+	factory func(model.Environment) *APISIXClient
+	sealer  *sealing.Sealer
+	planes  DataPlaneLister
+	health  HealthSource
 }
 
-// SetStore makes every environment's client, and the config.yaml
-// fallback (the default environment), answer from store: the gateway
-// configuration in Postgres the control plane streams.
+// SetStore makes every environment's client, and the fallback (the
+// default environment), answer from store: the gateway configuration in
+// Postgres the control plane streams.
 func (r *APISIXClientRegistry) SetStore(store AdminStore) {
 	r.mu.Lock()
 	r.store = store
@@ -89,20 +90,35 @@ func (r *APISIXClientRegistry) SetSealer(s *sealing.Sealer) {
 	r.fallback.SetSealer(s)
 }
 
-// NewAPISIXClientRegistry creates a registry with a fallback client from config.yaml.
-func NewAPISIXClientRegistry(envRepo repository.EnvironmentQuerier, fallbackCfg *config.APISIXConfig, logger *zap.Logger) *APISIXClientRegistry {
+// NewAPISIXClientRegistry creates a registry. Its clients answer once
+// SetStore gives them the store; until then they refuse every request.
+func NewAPISIXClientRegistry(envRepo repository.EnvironmentQuerier, logger *zap.Logger) *APISIXClientRegistry {
 	return &APISIXClientRegistry{
 		clients:  make(map[uuid.UUID]*APISIXClient),
 		built:    make(map[uuid.UUID]string),
 		envRepo:  envRepo,
-		fallback: NewAPISIXClient(fallbackCfg, logger),
+		fallback: &APISIXClient{logger: logger},
 		logger:   logger,
+	}
+}
+
+// SetClientFactory builds the environments' clients with f when there is
+// no store, and fallback serves when no environment is the default. For
+// tests, which stand an Admin API in (NewAPISIXClientWith).
+func (r *APISIXClientRegistry) SetClientFactory(f func(model.Environment) *APISIXClient, fallback *APISIXClient) {
+	r.mu.Lock()
+	r.factory = f
+	r.clients = make(map[uuid.UUID]*APISIXClient)
+	r.built = make(map[uuid.UUID]string)
+	r.mu.Unlock()
+	if fallback != nil {
+		r.fallback = fallback
 	}
 }
 
 // Environment is the environment a request naming envID works on: envID
 // itself, or the default one when envID is uuid.Nil. uuid.Nil when there is
-// no default environment (the client configured in the config file serves).
+// no default environment.
 func (r *APISIXClientRegistry) Environment(ctx context.Context, envID uuid.UUID) uuid.UUID {
 	if envID != uuid.Nil {
 		return envID
@@ -116,9 +132,9 @@ func (r *APISIXClientRegistry) Environment(ctx context.Context, envID uuid.UUID)
 
 // GetClient returns the APISIX client for the given environment.
 // If envID is uuid.Nil, the default environment is used. The environment is
-// read each time, so a change saved on another instance of the API (engine,
-// addresses, key) is followed: the cached client is kept only while it was
-// built from what the environment is now (ClientFor).
+// read each time, so a change saved on another instance of the API is
+// followed: the cached client is kept only while it was built from what the
+// environment is now (ClientFor).
 func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (*APISIXClient, error) {
 	if envID == uuid.Nil {
 		env, err := r.envRepo.GetDefault(ctx)
@@ -126,7 +142,7 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 			return nil, fmt.Errorf("loading the default environment: %w", err)
 		}
 		if env == nil {
-			if r.fallback.storeFor != nil {
+			if r.store != nil || r.fallback.transport == nil {
 				return nil, fmt.Errorf("no default environment")
 			}
 			return r.fallback, nil
@@ -175,13 +191,11 @@ func (r *APISIXClientRegistry) build(env model.Environment) *APISIXClient {
 		r.clients[envID], r.built[envID] = client, clientKey(env)
 		return client
 	}
-	cfg := &config.APISIXConfig{
-		AdminURL:   env.AdminURL,
-		APIKey:     env.APIKey,
-		ControlURL: env.ControlURL,
+	// without a store: the factory's client (tests), or one that refuses
+	client := &APISIXClient{logger: r.logger}
+	if r.factory != nil {
+		client = r.factory(env)
 	}
-	// without a store (tests): the environment's Admin API
-	client := NewAPISIXClient(cfg, r.logger)
 	client.SetSealer(r.sealer)
 	r.clients[envID], r.built[envID] = client, clientKey(env)
 	return client
@@ -203,7 +217,8 @@ func (r *APISIXClientRegistry) InvalidateAll() {
 	r.mu.Unlock()
 }
 
-// Fallback returns the config.yaml-based client (for background workers).
+// Fallback returns the default environment's client (for background
+// workers): it follows whichever environment is the default.
 func (r *APISIXClientRegistry) Fallback() *APISIXClient {
 	return r.fallback
 }

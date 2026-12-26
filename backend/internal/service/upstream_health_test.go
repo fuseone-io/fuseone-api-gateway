@@ -14,7 +14,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -117,7 +116,7 @@ func TestUpstreamHealthOfAnEnvironmentOnTheGateway(t *testing.T) {
 func TestRegistryStoreClientsAnswerUpstreamHealth(t *testing.T) {
 	gw := uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{gw: {ID: gw, IsDefault: true, Engine: EngineFuseoneGW}}}
-	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{}, zap.NewNop())
+	reg := NewAPISIXClientRegistry(envs, zap.NewNop())
 	reg.SetStore(newMemStore(gw))
 	reg.SetHealth(healthOf{gw: {{Name: "edge-1", ReportedAt: time.Now(), Checkers: []repository.HealthChecker{
 		{Owner: "upstreams/u1", Type: "http", Nodes: []repository.HealthNode{hnode("10.0.0.1", 80, "unhealthy")}}}}}})

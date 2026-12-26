@@ -28,7 +28,6 @@ import (
 type gwRoutes struct{}
 
 func (gwRoutes) ReverseLookup(id string) string       { return id }
-func (gwRoutes) GatewayEngine(context.Context) string { return "fuseone-gw" }
 
 // A Prometheus backend chosen in the console is the one the gateway-api
 // starts with after a restart: its connection is kept, and it reads the

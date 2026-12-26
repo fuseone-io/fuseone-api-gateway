@@ -11,7 +11,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/testdb"
@@ -144,8 +143,7 @@ func TestDeployHandsTheAPIOn(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE environments SET admin_url = $1 WHERE is_default`, admin.URL); err != nil {
 		t.Fatal(err)
 	}
-	registry := NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool),
-		&config.APISIXConfig{AdminURL: "http://127.0.0.1:1"}, zap.NewNop())
+	registry := adminAPIs(NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop()))
 	defs := repository.NewApiDefinitionRepository(pool)
 	svc := NewApiDefinitionService(defs, repository.NewApiDeploymentRepository(pool), registry, nil, zap.NewNop())
 	var deployed []uuid.UUID

@@ -14,7 +14,6 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
@@ -35,12 +34,7 @@ func (m *mockApiDefReaderForHealth) GetByID(_ context.Context, _ uuid.UUID) (*mo
 func setupHealthTest(controlHandler http.HandlerFunc) (*UpstreamHealthHandler, *httptest.Server) {
 	controlServer := httptest.NewServer(controlHandler)
 
-	cfg := &config.APISIXConfig{
-		AdminURL:   "http://localhost:9180",
-		APIKey:     "test-key",
-		ControlURL: controlServer.URL,
-	}
-	client := fallbackRegistry(cfg)
+	client := fallbackRegistry("http://localhost:9180", controlServer.URL)
 
 	handler := NewUpstreamHealthHandler(client, &mockApiDefReaderForHealth{})
 	return handler, controlServer
@@ -49,12 +43,7 @@ func setupHealthTest(controlHandler http.HandlerFunc) (*UpstreamHealthHandler, *
 func setupHealthTestWithApiDefs(controlHandler http.HandlerFunc, apiDef *model.ApiDefinition) (*UpstreamHealthHandler, *httptest.Server) {
 	controlServer := httptest.NewServer(controlHandler)
 
-	cfg := &config.APISIXConfig{
-		AdminURL:   "http://localhost:9180",
-		APIKey:     "test-key",
-		ControlURL: controlServer.URL,
-	}
-	client := fallbackRegistry(cfg)
+	client := fallbackRegistry("http://localhost:9180", controlServer.URL)
 
 	handler := NewUpstreamHealthHandler(client, &mockApiDefReaderForHealth{result: apiDef})
 	return handler, controlServer
@@ -146,12 +135,7 @@ func TestGetHealth_EmptyResponse(t *testing.T) {
 }
 
 func TestGetHealth_ConnectionRefused(t *testing.T) {
-	cfg := &config.APISIXConfig{
-		AdminURL:   "http://localhost:9180",
-		APIKey:     "test-key",
-		ControlURL: "http://localhost:1",
-	}
-	client := fallbackRegistry(cfg)
+	client := fallbackRegistry("http://localhost:9180", "http://localhost:1")
 	handler := NewUpstreamHealthHandler(client, &mockApiDefReaderForHealth{})
 
 	w := httptest.NewRecorder()
@@ -291,8 +275,7 @@ func TestGetHealthForAPI_MatchesResourcesByTypeAndID(t *testing.T) {
 	defer control.Close()
 	svcID := "svc-123"
 	apiDef := &model.ApiDefinition{ID: uuid.New(), APISIXServiceID: &svcID, APISIXRouteIDs: json.RawMessage(`["route-a"]`)}
-	cfg := &config.APISIXConfig{AdminURL: admin.URL, APIKey: "k", ControlURL: control.URL}
-	handler := NewUpstreamHealthHandler(fallbackRegistry(cfg), &mockApiDefReaderForHealth{result: apiDef})
+	handler := NewUpstreamHealthHandler(fallbackRegistry(admin.URL, control.URL), &mockApiDefReaderForHealth{result: apiDef})
 
 	r := gin.New()
 	r.GET("/api/apis/:id/health", handler.GetHealthForAPI)

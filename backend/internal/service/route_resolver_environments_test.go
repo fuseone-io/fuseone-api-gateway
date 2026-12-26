@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -43,8 +44,8 @@ func newRoutesEnv(t *testing.T, slug string, routes map[string]string, isDefault
 	admin := &routesAdmin{routes: routes}
 	srv := httptest.NewServer(admin)
 	t.Cleanup(srv.Close)
-	env := model.Environment{ID: uuid.New(), Slug: slug, Engine: EngineAPISIX, AdminURL: srv.URL, IsDefault: isDefault}
-	return env, admin, NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
+	env := model.Environment{ID: uuid.New(), Slug: slug, Engine: EngineFuseoneGW, AdminURL: srv.URL, IsDefault: isDefault}
+	return env, admin, NewAPISIXClientWith(testadmin.Transport(srv.URL, ""), zap.NewNop())
 }
 
 // The route names of every environment resolve, each listed through its
@@ -106,19 +107,6 @@ func TestRouteResolverUsesTheEnvironmentAsListed(t *testing.T) {
 	}
 }
 
-// The engine the external Prometheus backend reads metrics of is the
-// default environment's.
-func TestRouteResolverGatewayEngineIsTheDefaultEnvironments(t *testing.T) {
-	prod, _, prodClient := newRoutesEnv(t, "prod", nil, true)
-	staging, _, stagingClient := newRoutesEnv(t, "staging", nil, false)
-	prod.Engine = EngineFuseoneGW
-	r := NewRouteNameResolver(nil, zap.NewNop())
-	r.SetEnvironments(policyEnvs{staging, prod}, adminClients{prod.ID: prodClient, staging.ID: stagingClient})
-	if got := r.GatewayEngine(context.Background()); got != EngineFuseoneGW {
-		t.Errorf("GatewayEngine = %s, want the default environment's %s", got, EngineFuseoneGW)
-	}
-}
-
 // The scraper resolves through the resolver it is given (shared with the
 // analytics backend), not one of its own on the fallback client.
 func TestMetricsScraperUsesTheSharedResolver(t *testing.T) {
@@ -147,28 +135,4 @@ func (f *fakeEnvQuerier) GetDefault(context.Context) (*model.Environment, error)
 }
 func (f *fakeEnvQuerier) List(context.Context) ([]model.Environment, error) {
 	return []model.Environment{f.env}, nil
-}
-
-// Another replica moved the environment's Admin API: GetClient (every
-// handler's way to an environment) does not keep using the cached client
-// for the old address.
-func TestRegistryGetClientFollowsAChangeOnAnotherReplica(t *testing.T) {
-	oldEnv, oldAdmin, _ := newRoutesEnv(t, "edge", map[string]string{"old": "r-old"}, true)
-	movedEnv, _, _ := newRoutesEnv(t, "edge", map[string]string{"new": "r-new"}, true)
-	store := &fakeEnvQuerier{env: oldEnv}
-	registry := NewAPISIXClientRegistry(store, &config.APISIXConfig{}, zap.NewNop())
-	if _, err := registry.GetClient(context.Background(), oldEnv.ID); err != nil {
-		t.Fatal(err)
-	}
-	// the other replica saves the new address
-	store.env.AdminURL = movedEnv.AdminURL
-	oldAdmin.down.Store(true)
-	client, err := registry.GetClient(context.Background(), oldEnv.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	names, err := routeNames(context.Background(), client)
-	if err != nil || names["new"] != "r-new" {
-		t.Errorf("GetClient after the move listed %v (err %v): still the old address", names, err)
-	}
 }

@@ -15,7 +15,6 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/service"
 )
 
@@ -106,7 +105,7 @@ func TestGatewayResourceAuditKeepsNoSecrets(t *testing.T) {
 		_, _ = w.Write([]byte(`{"key":"/apisix/x","value":` + string(body) + `}`))
 	}))
 	t.Cleanup(admin.Close)
-	registry := fallbackRegistry(&config.APISIXConfig{AdminURL: admin.URL})
+	registry := fallbackRegistry(admin.URL, "")
 
 	for kind, body := range sensitiveBodies {
 		if kind == "platform_flows" {
@@ -175,7 +174,7 @@ func TestSecretManagerAuditUsesGatewayStatus(t *testing.T) {
 	}))
 	t.Cleanup(admin.Close)
 	audit := &fakeAuditor{}
-	h := NewGatewaySecretManagerHandler(fallbackRegistry(&config.APISIXConfig{AdminURL: admin.URL}), audit)
+	h := NewGatewaySecretManagerHandler(fallbackRegistry(admin.URL, ""), audit)
 	r := gin.New()
 	r.PUT("/secret-managers/:type/:name", h.Save)
 	r.DELETE("/secret-managers/:type/:name", h.Delete)

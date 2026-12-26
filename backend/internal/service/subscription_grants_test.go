@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -20,7 +21,6 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -165,7 +165,7 @@ func TestSubscriptionReleaseCanRecoverAfterAdminFailure(t *testing.T) {
 		http.Error(w, "temporarily unavailable", http.StatusServiceUnavailable)
 	}))
 	defer unavailable.Close()
-	clients[s.prod] = NewAPISIXClient(&config.APISIXConfig{AdminURL: unavailable.URL}, zap.NewNop())
+	clients[s.prod] = NewAPISIXClientWith(testadmin.Transport(unavailable.URL, ""), zap.NewNop())
 	_, firstErr := s.svc.Revoke(ctx, sub.ID, "")
 	clients[s.prod] = ok
 	_, retryErr := s.svc.Revoke(ctx, sub.ID, "")
@@ -262,7 +262,7 @@ func TestSubscriptionAdminRefusalDoesNotLogConsumerCredentials(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(APISIXErrorResponse{ErrorMsg: "rejected body " + string(sent)})
 	}))
 	defer admin.Close()
-	s.svc.clients.(adminClients)[s.prod] = NewAPISIXClient(&config.APISIXConfig{AdminURL: admin.URL}, s.svc.logger)
+	s.svc.clients.(adminClients)[s.prod] = NewAPISIXClientWith(testadmin.Transport(admin.URL, ""), s.svc.logger)
 	var user uuid.UUID
 	ctx := context.Background()
 	if err := s.pool.QueryRow(ctx, "SELECT id FROM users LIMIT 1").Scan(&user); err != nil {

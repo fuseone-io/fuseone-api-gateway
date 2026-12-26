@@ -310,7 +310,7 @@ func (sp *SystemPolicies) ensureIn(ctx context.Context, env *model.Environment) 
 		return err
 	}
 	for attempt := 1; ; attempt++ {
-		flow := env.Engine == EngineFuseoneGW && sp.flows != nil
+		flow := sp.flows != nil
 		if err := sp.write(ctx, client, env.ID, flow, tracing); err != nil {
 			return err
 		}

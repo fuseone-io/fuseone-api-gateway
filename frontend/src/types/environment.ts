@@ -1,9 +1,8 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-/** The gateway an environment runs on. Every environment is on the FuseOne
- * Gateway now; "apisix" is only what a server too old to say so reports. */
-export type EnvironmentEngine = "apisix" | "fuseone-gw"
+/** The gateway an environment runs on: the FuseOne Gateway, always. */
+export type EnvironmentEngine = "fuseone-gw"
 
 export interface Environment {
   id: string

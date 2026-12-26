@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/fuseone/api-gateway/internal/testadmin"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -14,7 +15,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -29,7 +29,7 @@ func suspendWithReleasePending(t *testing.T, s *subSetup, sub *model.Subscriptio
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer down.Close()
-	clients[env] = NewAPISIXClient(&config.APISIXConfig{AdminURL: down.URL}, zap.NewNop())
+	clients[env] = NewAPISIXClientWith(testadmin.Transport(down.URL, ""), zap.NewNop())
 	got, err := s.svc.Suspend(context.Background(), sub.ID)
 	clients[env] = old
 	var sync *PlanSyncError
@@ -103,7 +103,7 @@ func TestSubscriptionAmbiguousAdminWriteIsReconciled(t *testing.T) {
 		w.WriteHeader(http.StatusGatewayTimeout)
 	}))
 	defer proxy.Close()
-	clients[s.prod] = NewAPISIXClient(&config.APISIXConfig{AdminURL: proxy.URL}, zap.NewNop())
+	clients[s.prod] = NewAPISIXClientWith(testadmin.Transport(proxy.URL, ""), zap.NewNop())
 	var user uuid.UUID
 	if err := s.pool.QueryRow(ctx, "SELECT id FROM users LIMIT 1").Scan(&user); err != nil {
 		t.Fatal(err)

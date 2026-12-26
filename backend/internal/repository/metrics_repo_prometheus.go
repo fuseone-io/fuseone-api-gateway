@@ -29,13 +29,6 @@ type RouteNameResolver interface {
 	Resolve(name string) string
 }
 
-// GatewayEngineTeller, when the resolver is one, tells the engine of the
-// gateway the metrics are of ("fuseone-gw" or "apisix"): it picks the
-// metric families read.
-type GatewayEngineTeller interface {
-	GatewayEngine(ctx context.Context) string
-}
-
 // promFamilies are the metric families a gateway's HTTP traffic is read
 // from, with the latency type and the factor making its unit milliseconds.
 type promFamilies struct {
@@ -46,8 +39,6 @@ type promFamilies struct {
 }
 
 var (
-	apisixFamilies = promFamilies{status: "apisix_http_status", bandwidth: "apisix_bandwidth",
-		latency: "apisix_http_latency", latencyType: "apisix"}
 	// fuseone-gw's: by route ID, the request's latency, in seconds
 	gwFamilies = promFamilies{status: "fuseone_gw_http_status_total", bandwidth: "fuseone_gw_bandwidth_bytes_total",
 		latency: "fuseone_gw_http_latency_seconds", latencyType: "request", toMs: " * 1000", byID: true}
@@ -60,19 +51,10 @@ func (f promFamilies) expand(q string) string {
 		"{{latency}}", f.latency, "{{lattype}}", f.latencyType, "{{ms}}", f.toMs).Replace(q)
 }
 
-// families are those of the engine of the gateway the metrics are of: during
-// a migration Prometheus may scrape both, and each request is read once.
-func (r *PrometheusMetricsRepository) families(ctx context.Context) promFamilies {
-	if t, ok := r.resolver.(GatewayEngineTeller); ok && t.GatewayEngine(ctx) == "fuseone-gw" {
-		return gwFamilies
-	}
-	return apisixFamilies
-}
-
 // PrometheusMetricsRepository implements MetricsQuerier by querying
 // a Prometheus or VictoriaMetrics server via PromQL.
 // Write methods (BatchUpsertMinute, RollupToHour, RollupToDay, CleanupExpired) are no-ops
-// because Prometheus scrapes APISIX directly.
+// because Prometheus scrapes the gateway directly.
 type PrometheusMetricsRepository struct {
 	client   *PrometheusClient
 	resolver RouteIDResolver
@@ -109,7 +91,7 @@ func (r *PrometheusMetricsRepository) CleanupExpired(_ context.Context, _, _ int
 // TimeSeries returns time-bucketed metrics for chart display.
 func (r *PrometheusMetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter) ([]model.TimeSeriesPoint, error) {
 	start, end, step := r.resolveTimeRange(filter)
-	f := r.families(ctx)
+	f := gwFamilies
 	routeSel := r.selector(f, filter)
 
 	// Query requests by status class
@@ -198,7 +180,7 @@ func (r *PrometheusMetricsRepository) TimeSeries(ctx context.Context, filter Met
 // Summary returns aggregate metrics for a time range.
 func (r *PrometheusMetricsRepository) Summary(ctx context.Context, filter MetricsFilter) (*model.MetricsSummary, error) {
 	rangeStr := r.resolveRangeStr(filter)
-	f := r.families(ctx)
+	f := gwFamilies
 	routeSel := r.selector(f, filter)
 
 	// Total requests by status class
@@ -248,7 +230,7 @@ func (r *PrometheusMetricsRepository) Summary(ctx context.Context, filter Metric
 // TopRoutes returns the top N routes by request count.
 func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter MetricsFilter, limit int) ([]model.TopRoute, error) {
 	rangeStr := r.resolveRangeStr(filter)
-	f := r.families(ctx)
+	f := gwFamilies
 	routeSel := r.selector(f, filter)
 
 	// Top routes by total requests
@@ -330,7 +312,7 @@ func (r *PrometheusMetricsRepository) TopRoutes(ctx context.Context, filter Metr
 // TopConsumers returns the top N consumers by request count.
 func (r *PrometheusMetricsRepository) TopConsumers(ctx context.Context, filter MetricsFilter, limit int) ([]model.TopConsumer, error) {
 	rangeStr := r.resolveRangeStr(filter)
-	f := r.families(ctx)
+	f := gwFamilies
 	routeSel := r.selector(f, filter)
 
 	qTotal := f.expand(fmt.Sprintf(`topk(%d, sum by (consumer) (increase({{status}}{consumer!=""%s}[%s])))`, limit, routeSel, rangeStr))

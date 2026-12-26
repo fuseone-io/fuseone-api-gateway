@@ -255,28 +255,6 @@ func (r *RouteNameResolver) SourceEnvironment(url string) uuid.UUID {
 	return r.sources[url]
 }
 
-// GatewayEngine is the engine of the gateway the routes are of: the
-// default environment's (when the client follows it).
-func (r *RouteNameResolver) GatewayEngine(ctx context.Context) string {
-	if r.envs != nil {
-		envs, err := r.envs.List(ctx)
-		if err == nil {
-			for _, env := range envs {
-				if env.IsDefault {
-					if env.Engine == EngineFuseoneGW {
-						return EngineFuseoneGW
-					}
-					return EngineAPISIX
-				}
-			}
-		}
-	}
-	if r.apisix != nil && r.apisix.admin(ctx) != nil {
-		return EngineFuseoneGW
-	}
-	return EngineAPISIX
-}
-
 // ReverseLookup returns a name only if the ID is unambiguous.
 func (r *RouteNameResolver) ReverseLookup(id string) string {
 	return r.ReverseLookupIn(uuid.Nil, id)
