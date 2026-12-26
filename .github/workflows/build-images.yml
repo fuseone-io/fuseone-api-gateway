@@ -274,7 +274,10 @@ jobs:
       - name: Template test - full platform
         run: |
           cd charts/fuseone
-          helm template fuseone . --debug > /dev/null
+          out=$(helm template fuseone . --debug)
+          # gateway-api migrates on startup: no migration Job by default
+          if grep -q 'kind: Job' <<<"$out"; then echo "migration Job rendered" >&2; exit 1; fi
+          grep -q 'path: /health/ready' <<<"$out"
 
       - name: Template test - gateway only
         run: |
