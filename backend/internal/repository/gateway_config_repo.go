@@ -65,6 +65,16 @@ func checkKind(kind string) error {
 // transaction is rolled back. Returns the environment's revision.
 func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
 	fn func(tx pgx.Tx, next int64) (bool, error)) (int64, error) {
+	// Inside a publication, the change is part of it: on a transaction of
+	// its own it would wait for the revision lock the publication holds.
+	if p := currentPublication(ctx, r.pool, env); p != nil {
+		changed, err := fn(p.tx, p.next)
+		if err != nil {
+			return 0, err
+		}
+		p.changed = p.changed || changed
+		return p.next, nil
+	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return 0, err
@@ -214,7 +224,7 @@ func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Wr
 	if err := checkKind(w.Kind); err != nil {
 		return 0, err
 	}
-	return r.change(ctx, env, func(tx pgx.Tx, next int64) (bool, error) {
+	write := func(tx pgx.Tx, next int64) (bool, error) {
 		if w.Prepare != nil {
 			value, err := w.Prepare(txReader{ctx, tx, env})
 			if err != nil {
@@ -229,7 +239,8 @@ func (r *GatewayConfigRepository) Write(ctx context.Context, env uuid.UUID, w Wr
 			}
 		}
 		return applyWrite(ctx, tx, env, next, w)
-	})
+	}
+	return r.change(ctx, env, write)
 }
 
 // applyWrite stores or deletes one resource in tx: whether it changed.
@@ -477,7 +488,7 @@ func (r *GatewayConfigRepository) Get(ctx context.Context, env uuid.UUID, kind, 
 	if err := checkKind(kind); err != nil {
 		return nil, false, err
 	}
-	return getIn(ctx, r.pool, env, kind, id)
+	return getIn(ctx, deploymentQuery(ctx, r.pool, env), env, kind, id)
 }
 
 type rowQuerier interface {

@@ -153,29 +153,26 @@ func (r *ApiDefinitionRepository) Update(ctx context.Context, id uuid.UUID, name
 	return nil
 }
 
-// SetGatewayIDs remembers the service and routes a deployment created on the
-// gateway, before it is recorded as done, so that deploying again updates
-// them instead of creating others.
-func (r *ApiDefinitionRepository) SetGatewayIDs(ctx context.Context, id uuid.UUID, serviceID string, routeIDs []string) error {
-	routeIDsJSON, _ := json.Marshal(routeIDs)
-	if _, err := r.pool.Exec(ctx,
-		`UPDATE api_definitions SET service_id = $2, route_ids = $3, updated_at = NOW() WHERE id = $1`,
-		id, serviceID, routeIDsJSON); err != nil {
-		return fmt.Errorf("setting api definition gateway ids: %w", err)
-	}
-	return nil
-}
-
-func (r *ApiDefinitionRepository) SetDeployed(ctx context.Context, id uuid.UUID, serviceID string, routeIDs []string) error {
-	routeIDsJSON, _ := json.Marshal(routeIDs)
-	_, err := r.pool.Exec(ctx,
-		`UPDATE api_definitions
-		 SET sync_status = 'synced', service_id = $2, route_ids = $3,
-		     deployed_at = NOW(), updated_at = NOW()
-		 WHERE id = $1`,
-		id, serviceID, routeIDsJSON)
+// SavePublishedIDs updates the editable copy only when its timestamp
+// and its JSONB definition still match what went to the gateway. An edit
+// during deployment, or an older approved snapshot, leaves it untouched.
+func (r *ApiDefinitionRepository) SavePublishedIDs(ctx context.Context, env, id uuid.UUID, readAt time.Time, published, withIDs json.RawMessage, serviceID string, routeIDs []string) error {
+	ids, err := json.Marshal(routeIDs)
 	if err != nil {
-		return fmt.Errorf("setting api definition deployed: %w", err)
+		return err
+	}
+	var updated uuid.UUID
+	err = deploymentQuery(ctx, r.pool, env).QueryRow(ctx, `UPDATE api_definitions
+            SET definition = $4, service_id = $5, route_ids = $6,
+                sync_status = 'synced', deployed_at = NOW(), updated_at = clock_timestamp(),
+                lifecycle_status = CASE WHEN lifecycle_status = 'draft' THEN 'active' ELSE lifecycle_status END
+            WHERE id = $1 AND updated_at = $2 AND definition = $3::jsonb
+            RETURNING id`, id, readAt, published, withIDs, serviceID, ids).Scan(&updated)
+	if err == pgx.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("saving published definition: %w", err)
 	}
 	return nil
 }

@@ -52,11 +52,62 @@ func scanApiDeployments(rows pgx.Rows) ([]model.ApiDeployment, error) {
 	return deployments, nil
 }
 
+// A publication spans a single call to the deployer. The store client
+// carries its context through the in-process request to Write and Get.
+// No shared client or repository is rebound to a transaction.
+type publicationKey struct{}
+
+type publication struct {
+	tx      pgx.Tx
+	pool    *pgxpool.Pool
+	env     uuid.UUID
+	next    int64
+	changed bool
+}
+
+func currentPublication(ctx context.Context, pool *pgxpool.Pool, env uuid.UUID) *publication {
+	p, _ := ctx.Value(publicationKey{}).(*publication)
+	if p != nil && p.pool == pool && p.env == env {
+		return p
+	}
+	return nil
+}
+
+func deploymentQuery(ctx context.Context, pool *pgxpool.Pool, env uuid.UUID) rowQuerier {
+	if p := currentPublication(ctx, pool, env); p != nil {
+		return p.tx
+	}
+	return pool
+}
+
+// Publish serializes deployments in this environment. The previous IDs,
+// resource changes, cleanup and deployment record share one transaction.
+// Callers must finish all work synchronously and run callbacks afterwards.
+func (r *ApiDeploymentRepository) Publish(ctx context.Context, env uuid.UUID, fn func(context.Context) error) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	_, err = changeAndCommit(ctx, tx, env, func(tx pgx.Tx, next int64) (bool, error) {
+		p := &publication{tx: tx, pool: r.pool, env: env, next: next}
+		if err := fn(context.WithValue(ctx, publicationKey{}, p)); err != nil {
+			return false, err
+		}
+		// A no-op on the gateway can still have recorded the deployment.
+		if !p.changed {
+			return false, tx.Commit(ctx)
+		}
+		return true, nil
+	})
+	return err
+}
+
 // Upsert creates or updates a deployment record for an API in an environment.
 func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uuid.UUID, serviceID string, routeIDs []string, snapshot json.RawMessage, deployedBy *uuid.UUID) (*model.ApiDeployment, error) {
 	routeIDsJSON, _ := json.Marshal(routeIDs)
 
-	d, err := scanApiDeployment(r.pool.QueryRow(ctx,
+	d, err := scanApiDeployment(deploymentQuery(ctx, r.pool, envID).QueryRow(ctx,
 		`INSERT INTO api_deployments (api_definition_id, environment_id, service_id, route_ids, sync_status, deployed_at, deployed_by, definition_snapshot)
 		 VALUES ($1, $2, $3, $4, 'synced', NOW(), $5, $6)
 		 ON CONFLICT (api_definition_id, environment_id) DO UPDATE SET
@@ -77,7 +128,7 @@ func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uu
 
 // GetByAPIAndEnv returns the deployment for a specific API in a specific environment.
 func (r *ApiDeploymentRepository) GetByAPIAndEnv(ctx context.Context, apiDefID, envID uuid.UUID) (*model.ApiDeployment, error) {
-	d, err := scanApiDeployment(r.pool.QueryRow(ctx,
+	d, err := scanApiDeployment(deploymentQuery(ctx, r.pool, envID).QueryRow(ctx,
 		`SELECT `+apiDeployColumns+` FROM api_deployments
 		 WHERE api_definition_id = $1 AND environment_id = $2`, apiDefID, envID))
 	if err == pgx.ErrNoRows {
