@@ -5,8 +5,8 @@
 
 1. The admin user: replaces the seeded password (changeme) with ADMIN_PASSWORD.
 2. The default environment: on fuseone-gw (the console writes Postgres alone,
-   the control plane streams it), its metrics from fuseone-gw. Moving it
-   there from APISIX keeps its configuration: the console recorded it.
+   the control plane streams it), its metrics from fuseone-gw. Existing
+   installations must migrate on the previous release before shipping.
 3. Sample APIs (orders, customers, payments) over tools/upstream.py, created or
    updated through the backend, then deployed.
 4. The log engine of the environment: the log store of this compose.
@@ -162,11 +162,17 @@ def waf_profile(token, services):
 
 
 def drop_comparison_rule(token):
-    # through the backend, so the control plane's copy goes too
-    status, _ = call("DELETE", BACKEND + "/api/apisix/global-rules/fuseone-gw-demo",
-                     headers=auth(token), ok=(200, 204, 404))
-    if status != 404:
-        print("global rule fuseone-gw-demo removed")
+    # The engine change converts the old comparison rule to a flow.
+    # A fresh installation or a repeat run has no such flow.
+    url = BACKEND + "/api/platform-flows/global-fuseone-gw-demo"
+    status, body = call("GET", url, headers=auth(token), ok=(200, 404))
+    if status == 404:
+        return
+    if body["data"].get("source_global_rule") != "fuseone-gw-demo":
+        print("keeping unrelated platform flow global-fuseone-gw-demo")
+        return
+    call("DELETE", url, headers=auth(token), ok=(200, 204, 404))
+    print("comparison flow removed")
 
 
 wait_ready()

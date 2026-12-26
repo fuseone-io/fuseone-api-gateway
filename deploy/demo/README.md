@@ -41,6 +41,8 @@ The host runs other demos; this one keeps to itself:
 
 ## Deploy
 
+For an existing APISIX installation, complete [the migration](#moving-an-existing-install-off-apisix) before shipping.
+
 From a workstation, at the repo root:
 
 ```sh
@@ -55,7 +57,7 @@ no registry) and copies this directory to `/opt/fuseone-api-gateway`, leaving
 /opt/fuseone-api-gateway/install.sh <tag>    # first time, and to change the tag
 ```
 
-The first run generates `.env` (mode 600: database, Admin API key, keyring,
+The first run generates `.env` (mode 600: database,
 JWT and encryption secrets, admin password), copies the origin certificate
 from `CERT_SOURCE` (default `/opt/artex/certs`), applies the firewall, starts
 the stack and runs `bootstrap`. Credentials end up in `credentials.txt` (mode 600).
@@ -85,15 +87,25 @@ data-masking, besides the WAF.
 
 ## Moving an existing install off APISIX
 
-The demo ran APISIX and etcd as the console's write path until the default
-environment moved to `fuseone-gw`. Shipping this kit and running
-`install.sh <tag>` does the move:
+Complete these steps on the previous release **before running `ship.sh`**.
+The new installer removes the APISIX and etcd containers. The console's
+Postgres copy can be incomplete after an interrupted write or an edit made
+directly in the Admin API.
 
-- the bootstrap sets the environment's engine to `fuseone-gw`; its
-  configuration is in Postgres already (the console recorded every write),
-  and its global rules become platform flows;
-- `docker compose up --remove-orphans` stops and removes the `apisix` and
-  `etcd` containers. Their volume `fuseone-gw-demo_etcd_data` is left;
-  remove it once the console shows every API:
-  `docker volume rm fuseone-gw-demo_etcd_data`;
-- `APISIX_ADMIN_KEY` and `APISIX_KEYRING` in `.env` are no longer read.
+1. Pause edits and take restorable backups of Postgres, etcd and the
+   deployment configuration, including the existing `GATEWAY_CONFIG_KEY`.
+   Keep the previous kit and images for rollback.
+2. For each environment still on APISIX, compare the live Admin API with
+   the recorded configuration. If a resync is needed, use the previous
+   release's `control-plane import --env <slug>` with its database and the
+   same configuration key while the Admin API is reachable. This replaces
+   the recorded APISIX resources. Check private keys separately. The Admin
+   API cannot return missing private keys.
+3. Verify routes, upstreams, credentials, TLS and the revision served by
+   each data plane. Switch the verified environment to `fuseone-gw` in the
+   console. Check the converted platform flows and test traffic again.
+4. Leave Postgres running for the installer check. Ship the new kit and
+   run the installer. Confirm the sample APIs, any custom routes and the
+   logs before resuming edits. Retain the etcd volume and rollback backup
+   until verification is complete. Once the transition is complete,
+   retire the obsolete APISIX variables from the active `.env`.

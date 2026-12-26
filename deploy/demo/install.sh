@@ -14,6 +14,21 @@ tag="${1:-}"
 
 secret() { python3 -c "import secrets; print(secrets.token_hex($1))"; }
 
+# Old kits generated APISIX_ADMIN_KEY. Stop before touching the tag,
+# firewall or containers if any environment still needs the old services.
+if [ -f .env ] && grep -q '^APISIX_ADMIN_KEY=' .env; then
+    if ! pending=$(docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 \
+        -U gateway -d fuseone_gateway \
+        -c "SELECT quote_literal(slug) FROM environments WHERE engine = 'apisix' ORDER BY slug"); then
+        echo "Cannot verify the old installation. Keep APISIX running and check PostgreSQL." >&2
+        exit 1
+    fi
+    if [ -n "$pending" ]; then
+        printf 'Migrate these environments on the previous release before upgrading (see README.md)\n%s\n' "$pending" >&2
+        exit 1
+    fi
+fi
+
 if [ ! -f .env ]; then
 	[ -n "$tag" ] || { echo "first install: pass the image tag" >&2; exit 1; }
 	umask 077
@@ -79,8 +94,6 @@ db_cli() {
 		-e DATABASE_URL="postgres://gateway:$POSTGRES_PASSWORD@postgres:5432/fuseone_gateway?sslmode=disable" \
 		-v "$PWD/pki/ca.crt:/pki/ca.crt:ro" "$@"
 }
-# The environment is on fuseone-gw (the bootstrap set it): its configuration
-# is in Postgres already, nothing to import.
 
 if [ ! -f dp/demo-gw.crt ]; then
 	db_cli -v "$PWD/pki/ca.key:/pki/ca.key:ro" -v "$PWD/dp:/dp" "$cp_image" \
