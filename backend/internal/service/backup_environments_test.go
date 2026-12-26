@@ -173,6 +173,13 @@ func TestARestorePutsEachEnvironmentBack(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(other, "routes.json"), []byte(`{"x":{"id":"x"}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	var manifest BackupManifest
+	readJSON(t, filepath.Join(dir, "manifest.json"), &manifest)
+	manifest.Environments = append(manifest.Environments, BackupEnvironment{Slug: "gone", Engine: EngineFuseoneGW})
+	data, _ := json.Marshal(manifest)
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	before, _ := s.store.Revision(ctx, s.gw)
 
 	result, err := s.svc.apply(ctx, dir)

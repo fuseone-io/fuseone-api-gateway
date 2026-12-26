@@ -520,6 +520,36 @@ func entriesIn(ctx context.Context, q querier, env uuid.UUID, kind string) ([]En
 	return out, rows.Err()
 }
 
+// ReadAll reads an environment's resources of kinds, with their ids, and
+// its revision, as one consistent view (a read-only repeatable-read
+// transaction): none written meanwhile is half seen.
+func (r *GatewayConfigRepository) ReadAll(ctx context.Context, env uuid.UUID, kinds []string) (map[string][]Entry, int64, error) {
+	for _, kind := range kinds {
+		if err := checkKind(kind); err != nil {
+			return nil, 0, err
+		}
+	}
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, 0, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only
+	var rev int64
+	if err := tx.QueryRow(ctx, `SELECT coalesce(max(revision), 0) FROM gateway_config_revisions
+		WHERE environment_id = $1`, env).Scan(&rev); err != nil {
+		return nil, 0, err
+	}
+	out := make(map[string][]Entry, len(kinds))
+	for _, kind := range kinds {
+		entries, err := entriesIn(ctx, tx, env, kind)
+		if err != nil {
+			return nil, 0, err
+		}
+		out[kind] = entries
+	}
+	return out, rev, nil
+}
+
 // Revision is the environment's configuration revision (0 before any change).
 func (r *GatewayConfigRepository) Revision(ctx context.Context, env uuid.UUID) (int64, error) {
 	var rev int64

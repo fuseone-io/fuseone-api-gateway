@@ -618,3 +618,27 @@ func BenchmarkReferrerAmong10kRoutes(b *testing.B) {
 		}
 	}
 }
+
+// ReadAll reads an environment's kinds as one revision, with their ids.
+func TestReadAllReadsTheKindsWithTheirIDs(t *testing.T) {
+	pool, _ := testPool(t)
+	repo := NewGatewayConfigRepository(pool)
+	ctx := context.Background()
+	env := newEnv(t, pool, "a")
+	if _, err := repo.Put(ctx, env, "upstreams", "u1", raw(`{"id":"u1"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.Put(ctx, env, "consumers", "ann", raw(`{"username":"ann"}`)); err != nil {
+		t.Fatal(err)
+	}
+	all, rev, err := repo.ReadAll(ctx, env, []string{"upstreams", "consumers", "routes"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rev != 2 || len(all["upstreams"]) != 1 || all["consumers"][0].ID != "ann" || len(all["routes"]) != 0 {
+		t.Fatalf("revision %d, read %v", rev, all)
+	}
+	if _, _, err := repo.ReadAll(ctx, env, []string{"nope"}); err == nil {
+		t.Fatal("an unknown kind was read")
+	}
+}
