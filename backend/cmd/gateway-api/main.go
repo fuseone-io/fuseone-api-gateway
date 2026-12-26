@@ -90,7 +90,7 @@ func main() {
 	// Every gateway resource written to APISIX is kept in Postgres too: the
 	// configuration the control plane streams to fuseone-gw data planes.
 	gatewayConfigRepo := repository.NewGatewayConfigRepository(pool)
-	registry.SetRecorder(gatewayConfigRepo)
+	registry.SetStore(gatewayConfigRepo)
 	dataPlaneRepo := repository.NewDataPlaneRepository(pool)
 	// environments on fuseone-gw: the gateway's status from their data planes
 	registry.SetDataPlanes(dataPlaneRepo)
@@ -288,18 +288,13 @@ func main() {
 	// Environment handler
 	envHandler := handler.NewEnvironmentHandler(envRepo, auditLogger, logger)
 	envHandler.SetRegistry(registry)
-	// on the FuseOne Gateway, global policies are platform flows
-	envHandler.OnMoveToGateway(func(ctx context.Context, env uuid.UUID) error {
-		_, err := service.ConvertGlobalRules(ctx, gatewayConfigRepo, env)
-		return err
-	})
 
 	// Tracing (uses analytics proxy for storage)
 	traceCollector := service.NewTraceCollector(&cfg.Tracing, analyticsProxy, logger)
 	systemPolicies := service.NewSystemPolicies(registry.Fallback(), &cfg.Tracing, logger)
 	systemPolicies.SetFlowStore(gatewayConfigRepo, func(ctx context.Context) (uuid.UUID, bool) {
 		env, err := envRepo.GetDefault(ctx)
-		if err != nil || env == nil || env.Engine != service.EngineFuseoneGW {
+		if err != nil || env == nil {
 			return uuid.Nil, false
 		}
 		return env.ID, true
@@ -971,8 +966,9 @@ func sealStoredSecretCredentials(ctx context.Context, envs *repository.Environme
 	}
 }
 
-// convertGlobalRules makes the global rules of every environment on the
-// FuseOne Gateway platform flows (service.ConvertGlobalRules).
+// convertGlobalRules makes the global rules of every environment platform
+// flows (service.ConvertGlobalRules): those recorded while an environment
+// was on APISIX.
 func convertGlobalRules(ctx context.Context, envs *repository.EnvironmentRepository,
 	store service.FlowBatcher, logger *zap.Logger) {
 	list, err := envs.List(ctx)
@@ -981,9 +977,6 @@ func convertGlobalRules(ctx context.Context, envs *repository.EnvironmentReposit
 		return
 	}
 	for _, e := range list {
-		if e.Engine != service.EngineFuseoneGW {
-			continue
-		}
 		n, err := service.ConvertGlobalRules(ctx, store, e.ID)
 		if err != nil {
 			logger.Error("converting global rules to platform flows", zap.String("environment", e.Slug), zap.Error(err))

@@ -143,23 +143,6 @@ func planRuleFlows(r repository.Reader, rules []repository.Entry, removeRules bo
 	return writes, nil
 }
 
-// GatewayImport converts the incoming global policies before publishing the
-// imported resources. ReplaceAll clears legacy rules and preserves other flows.
-type GatewayImport struct {
-	*repository.GatewayConfigRepository
-}
-
-func (g GatewayImport) ReplaceAll(ctx context.Context, env uuid.UUID, all map[string]map[string]json.RawMessage) (int64, error) {
-	rules := make([]repository.Entry, 0, len(all["global_rules"]))
-	for id, v := range all["global_rules"] {
-		rules = append(rules, repository.Entry{ID: id, Value: v})
-	}
-	all["global_rules"] = map[string]json.RawMessage{}
-	return g.ReplaceAllWith(ctx, env, all, func(r repository.BatchReader) ([]repository.Write, error) {
-		return planRuleFlows(r, rules, false)
-	})
-}
-
 // ConvertGlobalRules turns an environment's global rules into platform
 // flows, in one revision, so no data plane ever runs a rule and its flow
 // together. Returns how many were converted.

@@ -4,14 +4,10 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -96,8 +92,10 @@ func TestLatestBackupExcludesTheLastRemovedRoute(t *testing.T) {
 func TestEmptyV2NeverRestoresAnOlderVersion1(t *testing.T) {
 	ctx := context.Background()
 	s := newBackupSetup(t)
+	if _, err := s.store.Delete(ctx, s.other, "routes", "a1"); err != nil {
+		t.Fatal(err)
+	}
 	cfg := localBackupRepo(t, true)
-	s.admin.routes = nil
 	latest, err := s.svc.CreateBackup(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -108,24 +106,6 @@ func TestEmptyV2NeverRestoresAnOlderVersion1(t *testing.T) {
 	}
 	if _, ok, err := s.store.Get(ctx, s.gw, "routes", "old"); err != nil || ok || result.Applied != 0 {
 		t.Fatalf("restoring empty v2 applied the old v1 route to the default environment: found=%v result=%+v err=%v", ok, result, err)
-	}
-}
-
-func TestIncompleteAdminReadDoesNotPublishABackup(t *testing.T) {
-	ctx := context.Background()
-	s := newBackupSetup(t)
-	cfg := localBackupRepo(t, false)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/apisix/admin/routes" {
-			http.Error(w, "temporary failure", http.StatusServiceUnavailable)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(APISIXListResponse{List: []APISIXNode{}})
-	}))
-	defer srv.Close()
-	s.svc.clients = adminClients{s.apisixEnv: NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())}
-	if commit, err := s.svc.CreateBackup(ctx, cfg); err == nil {
-		t.Fatalf("published backup %s after HTTP 503 listing routes", commit.SHA)
 	}
 }
 
@@ -221,7 +201,6 @@ func TestRestoreRequiresReadableSealedCredentials(t *testing.T) {
 		}
 		storePut(t, s.store, s.gw, "secrets", "vault/example", string(raw))
 	}
-	s.admin.routes = nil
 	write(sealing.New("test-source-key"))
 	dir := t.TempDir()
 	if err := s.svc.collect(ctx, dir); err != nil {
@@ -230,7 +209,7 @@ func TestRestoreRequiresReadableSealedCredentials(t *testing.T) {
 	local := sealing.New("test-destination-key")
 	write(local)
 	registry := NewAPISIXClientRegistry(repository.NewEnvironmentRepository(s.pool), &config.APISIXConfig{}, zap.NewNop())
-	registry.SetRecorder(s.store)
+	registry.SetStore(s.store)
 	registry.SetSealer(local)
 	s.svc.clients = registry
 	before, err := s.store.Revision(ctx, s.gw)
@@ -268,65 +247,6 @@ func TestBackupRejectsOrRoundTripsMultiComponentSlugs(t *testing.T) {
 	}
 	if _, ok, err := s.store.Get(ctx, s.gw, "routes", "r1"); err != nil || !ok {
 		t.Fatalf("route not restored on original instance: result=%+v err=%v", result, err)
-	}
-}
-
-func TestBackupIncludesAdminSecretManagerIDs(t *testing.T) {
-	ctx := context.Background()
-	s := newBackupSetup(t)
-	admin := &fakeAdmin{objs: map[string]map[string]any{
-		"secrets/vault/team": {"id": "vault/team", "uri": "http://vault", "token": "dummy-vault-token"},
-	}}
-	srv := httptest.NewServer(admin)
-	defer srv.Close()
-	client := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
-	client.SetSealer(sealing.New("test-config-key"))
-	s.svc.clients = adminClients{s.apisixEnv: client}
-	dir := t.TempDir()
-	if err := s.svc.collect(ctx, dir); err != nil {
-		t.Fatal(err)
-	}
-	var managers map[string]json.RawMessage
-	readJSON(t, filepath.Join(dir, "environments", "bk-apisix", "secrets.json"), &managers)
-	raw, ok := managers["vault/team"]
-	if !ok || bytes.Contains(raw, []byte("dummy-vault-token")) {
-		t.Fatal("expected the full manager id and no plaintext credential")
-	}
-}
-
-func TestRestoreGroupBeforeItsConsumer(t *testing.T) {
-	ctx := context.Background()
-	s := newBackupSetup(t)
-	var group, consumer atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/apisix/admin/consumers/ann":
-			if !group.Load() {
-				http.Error(w, "group not found", http.StatusBadRequest)
-				return
-			}
-			consumer.Store(true)
-		case "/apisix/admin/consumer_groups/team":
-			group.Store(true)
-		default:
-			http.NotFound(w, r)
-			return
-		}
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer srv.Close()
-	s.svc.clients = adminClients{s.apisixEnv: NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())}
-	env, err := repository.NewEnvironmentRepository(s.pool).GetByID(ctx, s.apisixEnv)
-	if err != nil || env == nil {
-		t.Fatalf("environment: %v", err)
-	}
-	result := new(RestoreResult)
-	s.svc.restoreInto(ctx, *env, map[string]map[string]json.RawMessage{
-		"consumers":       {"ann": json.RawMessage(`{"username":"ann","group_id":"team"}`)},
-		"consumer_groups": {"team": json.RawMessage(`{"id":"team","plugins":{}}`)},
-	}, result)
-	if !consumer.Load() || !group.Load() || result.Applied != 2 || len(result.Skipped) != 0 {
-		t.Fatalf("expected both restored, got %+v", result)
 	}
 }
 

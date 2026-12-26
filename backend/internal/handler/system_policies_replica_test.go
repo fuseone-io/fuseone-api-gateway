@@ -46,7 +46,7 @@ func TestPolicyReviewSavedOnAnotherReplicaKeepsPersistedTracing(t *testing.T) {
 	log := zap.NewNop()
 	replica := func() (*service.SystemPolicies, *service.APISIXClientRegistry, *config.TracingConfig) {
 		registry := service.NewAPISIXClientRegistry(envs, &config.APISIXConfig{}, log)
-		registry.SetRecorder(store)
+		registry.SetStore(store)
 		cfg := &config.TracingConfig{Enabled: true, SampleRate: 1, RetentionDays: 7}
 		sp := service.NewSystemPolicies(registry.Fallback(), cfg, log)
 		sp.SetFlowStore(store, nil)

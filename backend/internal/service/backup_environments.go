@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
@@ -145,8 +144,8 @@ func (s *BackupService) collect(ctx context.Context, dir string) error {
 }
 
 // resourcesOf reads an environment's resources, by kind and id (kinds with
-// none left out): a FuseOne Gateway one as one revision of its store, an
-// APISIX one from its Admin API, secret managers' credentials sealed.
+// none left out), as one revision of its store, secret managers'
+// credentials sealed.
 func (s *BackupService) resourcesOf(ctx context.Context, env model.Environment) (map[string]map[string]json.RawMessage, error) {
 	out := map[string]map[string]json.RawMessage{}
 	var client *APISIXClient
@@ -176,42 +175,13 @@ func (s *BackupService) resourcesOf(ctx context.Context, env model.Environment) 
 		out[kind][id] = value
 		return nil
 	}
-	if env.Engine == EngineFuseoneGW {
-		all, _, err := s.store.ReadAll(ctx, env.ID, gatewayKinds())
-		if err != nil {
-			return nil, err
-		}
-		for kind, entries := range all {
-			for _, e := range entries {
-				if err := add(kind, e.ID, e.Value); err != nil {
-					return nil, err
-				}
-			}
-		}
-		return out, nil
-	}
-	client, err := s.clientOf(ctx, env.ID)
+	all, _, err := s.store.ReadAll(ctx, env.ID, gatewayKinds())
 	if err != nil {
 		return nil, err
 	}
-	for _, kind := range adminKinds {
-		list, err := client.List(ctx, kind)
-		if err != nil && kind == "stream_routes" && streamDisabled(err) {
-			continue // APISIX without stream_proxy has no stream routes
-		}
-		if err != nil {
-			return nil, fmt.Errorf("listing %s: %s", kind, adminBackupError(err))
-		}
-		for _, node := range list.List {
-			// the key after /apisix/<kind>/: secret managers' ids hold a slash
-			id := strings.TrimPrefix(node.Key, "/apisix/"+kind+"/")
-			if id == node.Key {
-				id = node.Key[strings.LastIndex(node.Key, "/")+1:]
-			}
-			if id == "" {
-				continue
-			}
-			if err := add(kind, id, node.Value); err != nil {
+	for kind, entries := range all {
+		for _, e := range entries {
+			if err := add(kind, e.ID, e.Value); err != nil {
 				return nil, err
 			}
 		}
@@ -414,51 +384,9 @@ func readVersion1(dir string) (map[string]map[string]json.RawMessage, error) {
 	return out, nil
 }
 
-// restoreInto writes resources to env: on fuseone-gw as one revision (all
-// or none), on APISIX one by one, in adminKinds' order.
+// restoreInto writes resources to env as one revision (all or none).
 func (s *BackupService) restoreInto(ctx context.Context, env model.Environment, resources map[string]map[string]json.RawMessage, result *RestoreResult) {
-	if env.Engine == EngineFuseoneGW {
-		s.restoreGateway(ctx, env, resources, result)
-		return
-	}
-	client, err := s.clientOf(ctx, env.ID)
-	if err != nil {
-		result.Skipped = append(result.Skipped, env.Slug+": "+err.Error())
-		return
-	}
-	for kind := range resources {
-		if !slices.Contains(adminKinds, kind) {
-			result.Skipped = append(result.Skipped, env.Slug+"/"+kind+": not an API Gateway resource on this engine")
-		}
-	}
-	// All key errors are detectable before the first PUT. The Admin API
-	// cannot roll back writes already made.
-	sealer := clientSealer(client)
-	type update struct {
-		kind, id string
-		value    json.RawMessage
-	}
-	var updates []update
-	for _, kind := range adminKinds {
-		for _, id := range slices.Sorted(maps.Keys(resources[kind])) {
-			value, err := openSealed(sealer, resources[kind][id])
-			if err != nil {
-				result.Skipped = append(result.Skipped, env.Slug+": "+kind+"/"+id+" "+err.Error()+": the environment is left as it was")
-				return
-			}
-			updates = append(updates, update{kind, id, value})
-		}
-	}
-	for _, u := range updates {
-		if _, err := client.Update(ctx, u.kind, u.id, u.value); err != nil {
-			reason := adminBackupError(err)
-			s.logger.Warn("failed to restore resource", zap.String("environment", env.Slug),
-				zap.String("resource", u.kind), zap.String("id", u.id), zap.String("reason", reason))
-			result.Skipped = append(result.Skipped, env.Slug+"/"+u.kind+"/"+u.id+": "+reason)
-			continue
-		}
-		result.Applied++
-	}
+	s.restoreGateway(ctx, env, resources, result)
 }
 
 // The Admin API may repeat plaintext from the request in its error body.

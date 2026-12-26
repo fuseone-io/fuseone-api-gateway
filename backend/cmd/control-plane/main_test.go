@@ -9,10 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
-	"fmt"
 	"net"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -131,74 +128,6 @@ func TestDataPlanesAreIssuedListedAndRevoked(t *testing.T) {
 	}
 	if _, err := cli(t, "dp", "revoke", "--database-url", dsn, "--env", "prod", "--name", "edge-1"); err == nil {
 		t.Fatal("revoking nothing succeeded")
-	}
-}
-
-func TestImportCopiesTheEnvironmentsGatewayConfig(t *testing.T) {
-	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("X-API-KEY") != "k" {
-			w.WriteHeader(http.StatusUnauthorized)
-			return
-		}
-		list := []map[string]any{}
-		if strings.HasSuffix(r.URL.Path, "/routes") {
-			list = append(list, map[string]any{"key": "/apisix/routes/r1", "value": map[string]any{"id": "r1", "uri": "/a"}})
-		}
-		if strings.HasSuffix(r.URL.Path, "/global_rules") {
-			list = append(list, map[string]any{"key": "/apisix/global_rules/1", "value": map[string]any{"id": "1", "plugins": map[string]any{"cors": map[string]any{}}}})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"total": len(list), "list": list})
-	}))
-	defer admin.Close()
-	pool, dsn := testdb.Pool(t)
-	env := testdb.Env(t, pool, "prod")
-	if _, err := pool.Exec(context.Background(), `UPDATE environments SET engine = 'apisix', admin_url = $1, api_key = 'k' WHERE id = $2`, admin.URL, env); err != nil {
-		t.Fatal(err)
-	}
-
-	out := must(t, "import", "--database-url", dsn, "--env", "prod")
-	if !strings.Contains(out, "routes") {
-		t.Fatalf("output:\n%s", out)
-	}
-	snap, err := repository.NewGatewayConfigRepository(pool).Snapshot(context.Background(), env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(snap.JSON), `"uri": "/a"`) && !strings.Contains(string(snap.JSON), `"uri":"/a"`) {
-		t.Fatalf("snapshot: %s", snap.JSON)
-	}
-
-	// an environment on fuseone-gw keeps its configuration in Postgres: an
-	// import would replace it, so it takes --force
-	if _, err := pool.Exec(context.Background(), `UPDATE environments SET engine = 'fuseone-gw' WHERE id = $1`, env); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := cli(t, "import", "--database-url", dsn, "--env", "prod"); err == nil ||
-		!strings.Contains(err.Error(), "--force") {
-		t.Fatalf("imported over an environment on fuseone-gw: %v", err)
-	}
-	must(t, "import", "--database-url", dsn, "--env", "prod", "--force")
-	// there, global policies are platform flows
-	repo := repository.NewGatewayConfigRepository(pool)
-	if _, found, _ := repo.Get(context.Background(), env, "global_rules", "1"); found {
-		t.Fatal("a global rule imported into an environment on fuseone-gw")
-	}
-	if _, found, _ := repo.Get(context.Background(), env, "platform_flows", "global-1"); !found {
-		t.Fatal("the global rule is not a platform flow")
-	}
-	// At this point global-1 exists. An identical import must not
-	// temporarily publish global_rules/1 alongside platform_flows/global-1.
-	before, err := repo.Revision(context.Background(), env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	printed := must(t, "import", "--database-url", dsn, "--env", "prod", "--force")
-	after, err := repo.Revision(context.Background(), env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after != before || !strings.Contains(printed, fmt.Sprintf("revision %d\n", after)) {
-		t.Fatalf("identical import: before=%d, after=%d, output=%s", before, after, printed)
 	}
 }
 
@@ -325,68 +254,5 @@ func TestServeRefusesADatabaseAMigrationBehind(t *testing.T) {
 	_, err := cli(t, "serve", "--database-url", dsn, "--dir", dir, "--listen", freeAddr(t))
 	if err == nil || !strings.Contains(err.Error(), "000044_data_plane_applied") {
 		t.Fatalf("err = %v, want the pending migration named", err)
-	}
-}
-
-func TestImportCommandSealsManagerCredentials(t *testing.T) {
-	admin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		list := []map[string]any{}
-		if strings.HasSuffix(r.URL.Path, "/secrets") {
-			list = append(list, map[string]any{
-				"key":   "/apisix/secrets/vault/1",
-				"value": map[string]any{"id": "vault/1", "uri": "http://v", "prefix": "kv", "token": "fixture-token"},
-			})
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"total": len(list), "list": list})
-	}))
-	defer admin.Close()
-	pool, dsn := testdb.Pool(t)
-	env := testdb.Env(t, pool, "prod")
-	ctx := context.Background()
-	if _, err := pool.Exec(ctx, `UPDATE environments SET admin_url = $1 WHERE id = $2`, admin.URL, env); err != nil {
-		t.Fatal(err)
-	}
-	repo := repository.NewGatewayConfigRepository(pool)
-	for _, tc := range []struct {
-		name, envKey, flagKey, wantKey string
-	}{
-		{"environment", "env-fixture", "", "env-fixture"},
-		{"flag", "", "flag-fixture", "flag-fixture"},
-		{"flag takes precedence", "env-fixture", "flag-fixture", "flag-fixture"},
-		{"no key", "", "", ""},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("GATEWAY_CONFIG_KEY", tc.envKey)
-			args := []string{"import", "--database-url", dsn, "--env", "prod"}
-			if tc.flagKey != "" {
-				args = append(args, "--config-key", tc.flagKey)
-			}
-			out := must(t, args...)
-			warning := strings.Contains(out, "stored in clear")
-			if warning != (tc.wantKey == "") {
-				t.Fatalf("unexpected plaintext warning state: %v", warning)
-			}
-			raw, found, err := repo.Get(ctx, env, "secrets", "vault/1")
-			if err != nil || !found {
-				t.Fatalf("manager missing (found=%v, err=%v)", found, err)
-			}
-			var stored struct{ Token string }
-			if err := json.Unmarshal(raw, &stored); err != nil {
-				t.Fatal(err)
-			}
-			if tc.wantKey == "" {
-				if stored.Token != "fixture-token" {
-					t.Fatal("unexpected import result without a key")
-				}
-				return
-			}
-			if !sealing.IsSealed(stored.Token) {
-				t.Fatal("import did not seal the credential")
-			}
-			opened, err := sealing.New(tc.wantKey).Open(stored.Token)
-			if err != nil || opened != "fixture-token" {
-				t.Fatal("imported credential did not round-trip with the expected key")
-			}
-		})
 	}
 }

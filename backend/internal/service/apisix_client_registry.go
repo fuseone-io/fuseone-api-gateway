@@ -28,37 +28,24 @@ type APISIXClientRegistry struct {
 	envRepo  repository.EnvironmentQuerier
 	fallback *APISIXClient
 	logger   *zap.Logger
-	recorder ConfigRecorder
+	store    AdminStore
 	sealer   *sealing.Sealer
 	planes   DataPlaneLister
 	health   HealthSource
 }
 
-// SetRecorder makes the clients record the gateway resources they write (see
-// APISIXClient.SetRecorder): each environment's client under its own
-// environment, the config.yaml fallback under the default environment.
-func (r *APISIXClientRegistry) SetRecorder(rec ConfigRecorder) {
+// SetStore makes every environment's client, and the config.yaml
+// fallback (the default environment), answer from store: the gateway
+// configuration in Postgres the control plane streams.
+func (r *APISIXClientRegistry) SetStore(store AdminStore) {
 	r.mu.Lock()
-	r.recorder = rec
+	r.store = store
 	r.clients = make(map[uuid.UUID]*APISIXClient)
 	r.built = make(map[uuid.UUID]string)
 	r.mu.Unlock()
-	r.fallback.SetRecorder(rec, func(ctx context.Context) (uuid.UUID, bool) {
+	r.fallback.storeFor = func(ctx context.Context) *storeAdmin {
 		env, err := r.envRepo.GetDefault(ctx)
 		if err != nil || env == nil {
-			return uuid.Nil, false
-		}
-		return env.ID, true
-	})
-	// The fallback writes the default environment: to Postgres alone when
-	// it is on fuseone-gw.
-	r.fallback.storeFor = func(ctx context.Context) *storeAdmin {
-		store, ok := rec.(AdminStore)
-		if !ok {
-			return nil
-		}
-		env, err := r.envRepo.GetDefault(ctx)
-		if err != nil || env == nil || env.Engine != EngineFuseoneGW {
 			return nil
 		}
 		r.mu.RLock()
@@ -179,8 +166,8 @@ func (r *APISIXClientRegistry) build(env model.Environment) *APISIXClient {
 	envID := env.ID
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if store, ok := r.recorder.(AdminStore); ok && env.Engine == EngineFuseoneGW {
-		client := NewStoreAdminClient(store, envID, r.sealer, r.logger)
+	if r.store != nil {
+		client := NewStoreAdminClient(r.store, envID, r.sealer, r.logger)
 		client.store.planes = r.planes
 		client.store.health = r.health
 		r.clients[envID], r.built[envID] = client, clientKey(env)
@@ -191,11 +178,8 @@ func (r *APISIXClientRegistry) build(env model.Environment) *APISIXClient {
 		APIKey:     env.APIKey,
 		ControlURL: env.ControlURL,
 	}
+	// without a store (tests): the environment's Admin API
 	client := NewAPISIXClient(cfg, r.logger)
-	if r.recorder != nil {
-		id := envID
-		client.SetRecorder(r.recorder, func(context.Context) (uuid.UUID, bool) { return id, true })
-	}
 	client.SetSealer(r.sealer)
 	r.clients[envID], r.built[envID] = client, clientKey(env)
 	return client

@@ -487,7 +487,7 @@ func TestRegistryServesEnvironmentsOnFuseoneGatewayFromTheStore(t *testing.T) {
 	}}
 	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
 	store := newMemStore(gw)
-	reg.SetRecorder(store)
+	reg.SetStore(store)
 	ctx := context.Background()
 
 	c, err := reg.GetClient(ctx, gw)
@@ -508,14 +508,6 @@ func TestRegistryServesEnvironmentsOnFuseoneGatewayFromTheStore(t *testing.T) {
 	}
 	if len(apisix.objs) != 0 {
 		t.Fatalf("APISIX was written: %v", apisix.objs)
-	}
-	// an environment on APISIX still writes to it
-	o, err := reg.GetClient(ctx, old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if o.admin(ctx) != nil {
-		t.Fatal("an APISIX environment is served by the store")
 	}
 }
 

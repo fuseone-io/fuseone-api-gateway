@@ -114,7 +114,7 @@ func (r *EnvironmentRepository) GetBySlug(ctx context.Context, slug string) (*mo
 func (r *EnvironmentRepository) Create(ctx context.Context, env *model.Environment) error {
 	query := `INSERT INTO environments (name, slug, description, color, sort_order, is_default,
 		admin_url, api_key, control_url, metrics_url, created_by, engine)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE(NULLIF($12, ''), 'apisix'))
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, COALESCE(NULLIF($12, ''), 'fuseone-gw'))
 		RETURNING id, engine, created_at, updated_at`
 
 	return r.pool.QueryRow(ctx, query,

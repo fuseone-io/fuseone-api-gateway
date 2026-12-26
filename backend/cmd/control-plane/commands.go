@@ -224,57 +224,6 @@ func orDash(s string) string {
 	return s
 }
 
-func importConfig(ctx context.Context, args []string, out io.Writer) error {
-	fs := flags("import")
-	db := dbFlag(fs)
-	envSlug := fs.String("env", "", "the environment (slug) whose APISIX to copy")
-	force := fs.Bool("force", false, "import into an environment on fuseone-gw, replacing its configuration")
-	configKey := fs.String("config-key", os.Getenv("GATEWAY_CONFIG_KEY"),
-		"passphrase the backend seals certificate keys and secret manager credentials with (GATEWAY_CONFIG_KEY); without it imported credentials are stored in clear")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-	pool, err := openDB(ctx, *db)
-	if err != nil {
-		return err
-	}
-	defer pool.Close()
-	env, err := environment(ctx, pool, *envSlug)
-	if err != nil {
-		return err
-	}
-	if env.AdminURL == "" {
-		return fmt.Errorf("environment %s has no admin URL", env.Slug)
-	}
-	if env.Engine == service.EngineFuseoneGW && !*force {
-		return fmt.Errorf("environment %s is on fuseone-gw: its configuration is kept here, and an import "+
-			"from APISIX would replace it (--force to do so)", env.Slug)
-	}
-	client := service.NewAPISIXClient(&config.APISIXConfig{AdminURL: env.AdminURL, APIKey: env.APIKey}, newLogger())
-	if *configKey != "" {
-		client.SetSealer(sealing.New(*configKey))
-	} else {
-		fmt.Fprintln(out, "warning: no GATEWAY_CONFIG_KEY: secret manager credentials are stored in clear")
-	}
-	store := repository.NewGatewayConfigRepository(pool)
-	var target service.ConfigReplacer = store
-	if env.Engine == service.EngineFuseoneGW {
-		target = service.GatewayImport{GatewayConfigRepository: store}
-	}
-	rev, counts, err := service.ImportGatewayConfig(ctx, client, target, env.ID)
-	if err != nil {
-		return err
-	}
-	if n := counts["global_rules"]; env.Engine == service.EngineFuseoneGW && n > 0 {
-		fmt.Fprintf(out, "  %d global rules are platform flows now\n", n)
-	}
-	fmt.Fprintf(out, "%s imported, revision %d\n", env.Slug, rev)
-	for _, kind := range repository.ConfigKinds {
-		fmt.Fprintf(out, "  %-16s %d\n", kind, counts[kind])
-	}
-	return nil
-}
-
 func serve(ctx context.Context, args []string, out io.Writer) error {
 	fs := flags("serve")
 	dir, db := dirFlag(fs), dbFlag(fs)

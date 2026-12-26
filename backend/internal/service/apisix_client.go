@@ -10,15 +10,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"slices"
-	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/config"
-	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
@@ -29,9 +25,7 @@ type APISIXClient struct {
 	httpClient *http.Client
 	logger     *zap.Logger
 
-	recorder ConfigRecorder
-	envOf    func(context.Context) (uuid.UUID, bool)
-	sealer   *sealing.Sealer
+	sealer *sealing.Sealer
 
 	// store answers the requests of an environment on fuseone-gw, in place
 	// of APISIX (NewStoreAdminClient); storeFor picks it per request (the
@@ -51,142 +45,10 @@ func (c *APISIXClient) admin(ctx context.Context) *storeAdmin {
 	return nil
 }
 
-// ConfigRecorder keeps a copy of the gateway configuration (Postgres, read by
-// the control plane).
-type ConfigRecorder interface {
-	Put(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (int64, error)
-	Delete(ctx context.Context, env uuid.UUID, kind, id string) (int64, error)
-	Get(ctx context.Context, env uuid.UUID, kind, id string) (json.RawMessage, bool, error)
-}
-
-// apisixRecorder records only while the environment is on APISIX, checked
-// in the write's own transaction (GatewayConfigRepository.RecordAPISIXPut):
-// a reply arriving after a switch to the FuseOne Gateway does not write the
-// old engine's view into the store that now serves.
-type apisixRecorder interface {
-	RecordAPISIXPut(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (bool, error)
-	RecordAPISIXDelete(ctx context.Context, env uuid.UUID, kind, id string) (bool, error)
-}
-
-// recordValue writes value as the recorded kind/id of env.
-func (c *APISIXClient) recordValue(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) error {
-	if g, ok := c.recorder.(apisixRecorder); ok {
-		recorded, err := g.RecordAPISIXPut(ctx, env, kind, id, value)
-		if err == nil && !recorded {
-			c.logger.Info("not recorded: the environment left APISIX", zap.String("kind", kind), zap.String("id", id))
-		}
-		return err
-	}
-	_, err := c.recorder.Put(ctx, env, kind, id, value)
-	return err
-}
-
-func (c *APISIXClient) recordRemoval(ctx context.Context, env uuid.UUID, kind, id string) error {
-	if g, ok := c.recorder.(apisixRecorder); ok {
-		recorded, err := g.RecordAPISIXDelete(ctx, env, kind, id)
-		if err == nil && !recorded {
-			c.logger.Info("removal not recorded: the environment left APISIX", zap.String("kind", kind), zap.String("id", id))
-		}
-		return err
-	}
-	_, err := c.recorder.Delete(ctx, env, kind, id)
-	return err
-}
-
 // SetSealer makes certificates recorded with their private keys, sealed:
 // APISIX never returns them, so they are taken from the request. Without a
 // sealer certificates are recorded without keys (data planes skip them).
 func (c *APISIXClient) SetSealer(s *sealing.Sealer) { c.sealer = s }
-
-// SetRecorder makes every successful write of a gateway resource also
-// recorded, under the environment envOf gives (none: not recorded). The
-// value recorded is the resource read back from APISIX, as the data planes
-// read it today. A recording failure is logged, never returned: APISIX
-// already holds the change.
-func (c *APISIXClient) SetRecorder(rec ConfigRecorder, envOf func(context.Context) (uuid.UUID, bool)) {
-	c.recorder = rec
-	c.envOf = envOf
-}
-
-// recordable reports the recorded kind and id of an Admin API resource, if
-// it is one (not stream_routes, credentials...). Secret managers live at
-// secrets/<manager>/<id>: their id is <manager>/<id>.
-func recordable(resource, id string) (string, string, bool) {
-	if manager, ok := strings.CutPrefix(resource, "secrets/"); ok {
-		if manager == "" || strings.Contains(manager, "/") {
-			return "", "", false
-		}
-		return "secrets", manager + "/" + id, true
-	}
-	if resource == "secrets" || strings.Contains(resource, "/") || !slices.Contains(repository.ConfigKinds, resource) {
-		return "", "", false
-	}
-	return resource, id, true
-}
-
-// recordPut records the resource `id` of `resource` after a successful write
-// of `sent`.
-func (c *APISIXClient) recordPut(ctx context.Context, resource, id string, sent json.RawMessage) {
-	if id == "" {
-		return
-	}
-	kind, recordedID, ok := recordable(resource, id)
-	if !ok || c.recorder == nil || c.admin(ctx) != nil {
-		return
-	}
-	env, ok := c.envOf(ctx)
-	if !ok {
-		return
-	}
-	body, err := c.Get(ctx, resource, id)
-	if err == nil {
-		var node APISIXSingleResponse
-		if err = json.Unmarshal(body, &node); err == nil {
-			value := node.Value
-			if kind == "ssls" && c.sealer != nil {
-				var previous json.RawMessage
-				previous, _, err = c.recorder.Get(ctx, env, kind, recordedID)
-				if err == nil {
-					value, err = c.sealer.SealSSLKeys(value, sent, previous)
-				}
-			}
-			if kind == "secrets" && c.sealer != nil && err == nil {
-				value, err = c.sealer.SealSecretCredentials(recordedID, value)
-			}
-			if err == nil {
-				err = c.recordValue(ctx, env, kind, recordedID, value)
-			}
-		}
-	}
-	if err != nil {
-		c.logger.Error("recording gateway config failed",
-			zap.String("kind", kind), zap.String("id", recordedID), zap.Error(err))
-	}
-}
-
-func (c *APISIXClient) recordDelete(ctx context.Context, resource, id string) {
-	kind, recordedID, ok := recordable(resource, id)
-	if !ok || c.recorder == nil || c.admin(ctx) != nil {
-		return
-	}
-	env, ok := c.envOf(ctx)
-	if !ok {
-		return
-	}
-	if err := c.recordRemoval(ctx, env, kind, recordedID); err != nil {
-		c.logger.Error("recording gateway config deletion failed",
-			zap.String("kind", kind), zap.String("id", recordedID), zap.Error(err))
-	}
-}
-
-// idFromKey is the last segment of an Admin API key (/apisix/routes/1 -> 1).
-func idFromKey(body json.RawMessage) string {
-	var node APISIXSingleResponse
-	if json.Unmarshal(body, &node) != nil {
-		return ""
-	}
-	return node.Key[strings.LastIndex(node.Key, "/")+1:]
-}
 
 func NewAPISIXClient(cfg *config.APISIXConfig, logger *zap.Logger) *APISIXClient {
 	return &APISIXClient{
@@ -332,7 +194,6 @@ func (c *APISIXClient) Create(ctx context.Context, resource string, data json.Ra
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, idFromKey(body), data)
 	}
 	return body, err
 }
@@ -345,7 +206,6 @@ func (c *APISIXClient) CreateWithID(ctx context.Context, resource, id string, da
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, id, data)
 	}
 	return body, err
 }
@@ -358,7 +218,6 @@ func (c *APISIXClient) Update(ctx context.Context, resource, id string, data jso
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, id, data)
 	}
 	return body, err
 }
@@ -371,7 +230,6 @@ func (c *APISIXClient) Patch(ctx context.Context, resource, id string, data json
 
 	body, err := c.readResponse(resp)
 	if err == nil {
-		c.recordPut(ctx, resource, id, data)
 	}
 	return body, err
 }
@@ -388,7 +246,6 @@ func (c *APISIXClient) Delete(ctx context.Context, resource, id string) error {
 	}
 
 	resp.Body.Close()
-	c.recordDelete(ctx, resource, id)
 	return nil
 }
 

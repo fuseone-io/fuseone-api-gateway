@@ -17,7 +17,6 @@ import (
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
-	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
 // Exercise the background OnSaved call and a tracing update on the same
@@ -133,65 +132,6 @@ func TestPolicyReviewEmptyEnvironmentListUsesFallback(t *testing.T) {
 	}
 	if !s.fallback.wrote("global_rules/"+SystemGlobalRuleID) || !s.fallback.wrote("plugin_metadata/opentelemetry") {
 		t.Fatalf("no environments configured: %d fallback PUTs", s.fallback.count())
-	}
-}
-
-// Another API replica saves the engine change and invalidates its own
-// registry. The next tracing change runs on the replica with a warm cache.
-func TestPolicyReviewEngineChangeOnAnotherReplica(t *testing.T) {
-	for _, engine := range []string{EngineFuseoneGW, EngineAPISIX} {
-		t.Run(engine, func(t *testing.T) {
-			ctx := context.Background()
-			pool, _ := testdb.Pool(t)
-			envs := repository.NewEnvironmentRepository(pool)
-			store := repository.NewGatewayConfigRepository(pool)
-			admin := &policyAdmin{}
-			server := httptest.NewServer(admin)
-			defer server.Close()
-			previous := EngineAPISIX
-			if engine == EngineAPISIX {
-				previous = EngineFuseoneGW
-			}
-			env := model.Environment{Name: "edge", Slug: "edge", AdminURL: server.URL, Engine: previous}
-			if err := envs.Create(ctx, &env); err != nil {
-				t.Fatal(err)
-			}
-			registry := NewAPISIXClientRegistry(envs, &config.APISIXConfig{}, zap.NewNop())
-			registry.SetRecorder(store)
-			if _, err := registry.GetClient(ctx, env.ID); err != nil {
-				t.Fatal(err)
-			}
-			env.Engine = engine
-			if err := envs.Update(ctx, &env); err != nil {
-				t.Fatal(err)
-			}
-			fresh, err := envs.GetByID(ctx, env.ID)
-			if err != nil || fresh == nil || fresh.Engine != engine {
-				t.Fatalf("engine update: %v", err)
-			}
-			sp := NewSystemPolicies(registry.Fallback(), &config.TracingConfig{}, zap.NewNop())
-			sp.SetFlowStore(store, nil)
-			sp.SetEnvironments(policyEnvs{*fresh}, registry)
-			if err := sp.UpdateTracing(ctx, true, 0.2, 7); err != nil {
-				t.Fatal(err)
-			}
-			if engine == EngineAPISIX {
-				if !admin.wrote("global_rules/"+SystemGlobalRuleID) || !admin.wrote("plugin_metadata/opentelemetry") {
-					t.Fatalf("after switch to APISIX: %d PUTs to the new engine", admin.count())
-				}
-				return
-			}
-			if admin.count() != 0 {
-				t.Errorf("sent %d PUTs to the former APISIX after switch to gateway", admin.count())
-			}
-			raw, found, err := store.Get(ctx, env.ID, "plugin_metadata", "opentelemetry")
-			var meta struct {
-				Collector map[string]any `json:"collector"`
-			}
-			if err != nil || !found || json.Unmarshal(raw, &meta) != nil || meta.Collector == nil {
-				t.Errorf("gateway metadata has no collector: found=%v err=%v", found, err)
-			}
-		})
 	}
 }
 

@@ -10,7 +10,6 @@
 //	control-plane dp issue      issue and register a data plane certificate
 //	control-plane dp revoke     revoke a data plane, ending its stream
 //	control-plane dp list       list an environment's data planes
-//	control-plane import        copy an environment's config from APISIX
 //	control-plane serve         run the gRPC server
 //
 // The database is the gateway-api's: --database-url, else DATABASE_URL, else
@@ -50,7 +49,6 @@ commands:
   dp issue      issue and register a certificate for data plane --name of --env
   dp revoke     revoke data plane --name of --env, ending its stream
   dp list       list the data planes of --env
-  import        copy --env's gateway configuration from its APISIX into Postgres
   serve         stream configurations to data planes
 
 run "control-plane <command> -h" for a command's flags`
@@ -78,8 +76,6 @@ func run(ctx context.Context, args []string, out io.Writer) error {
 		return dpRevoke(ctx, rest, out)
 	case "dp list":
 		return dpList(ctx, rest, out)
-	case "import":
-		return importConfig(ctx, rest, out)
 	case "serve":
 		return serve(ctx, rest, out)
 	case "help", "-h", "--help":
