@@ -4,19 +4,45 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 
+	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
 type MetricsHandler struct {
-	repo repository.MetricsQuerier
+	repo  repository.MetricsQuerier
+	scope MetricsScope
+}
+
+// MetricsScope returns the environments whose metrics a request of the
+// environment (uuid.Nil: none named) reads.
+type MetricsScope func(ctx context.Context, env uuid.UUID) ([]uuid.UUID, error)
+
+// UseEnvironments makes every query read the environments scope gives for
+// the request's environment; without it, every environment's.
+func (h *MetricsHandler) UseEnvironments(scope MetricsScope) { h.scope = scope }
+
+// metricsFilter parses the request's filter and narrows it to the
+// environments of its environment. An error other than a filterError is
+// one reading the environments.
+func metricsFilter(c *gin.Context, scope MetricsScope) (*repository.MetricsFilter, error) {
+	filter, err := parseMetricsFilter(c)
+	if err != nil || scope == nil {
+		return filter, err
+	}
+	if filter.Environments, err = scope(c.Request.Context(), middleware.GetEnvironmentID(c)); err != nil {
+		return nil, err
+	}
+	return filter, nil
 }
 
 func NewMetricsHandler(repo repository.MetricsQuerier) *MetricsHandler {
@@ -107,13 +133,13 @@ type filterError struct {
 func (e *filterError) Error() string { return e.msg }
 
 func (h *MetricsHandler) TimeSeries(c *gin.Context) {
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
@@ -132,13 +158,13 @@ func (h *MetricsHandler) Summary(c *gin.Context) {
 		c.Request.URL.RawQuery += "&range=24h"
 	}
 
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
@@ -157,13 +183,13 @@ func (h *MetricsHandler) TopRoutes(c *gin.Context) {
 		c.Request.URL.RawQuery += "&range=24h"
 	}
 
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
@@ -191,13 +217,13 @@ func (h *MetricsHandler) TopConsumers(c *gin.Context) {
 		c.Request.URL.RawQuery += "&range=24h"
 	}
 
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 

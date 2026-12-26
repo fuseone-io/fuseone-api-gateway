@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/elastic/go-elasticsearch/v8"
+	"github.com/google/uuid"
 
 	"github.com/fuseone/api-gateway/internal/model"
 )
@@ -41,6 +42,11 @@ func (r *ESMetricsRepository) BatchUpsertMinute(ctx context.Context, rows []mode
 	var buf bytes.Buffer
 	for _, row := range rows {
 		docID := fmt.Sprintf("%s|%s|%s|1m", row.Ts.Format(time.RFC3339), row.RouteID, row.ConsumerName)
+		if row.EnvironmentID != uuid.Nil {
+			// the documents of a source no environment claims keep their
+			// earlier IDs
+			docID += "|" + row.EnvironmentID.String()
+		}
 		meta := map[string]interface{}{
 			"index": map[string]interface{}{
 				"_index": r.metricsIndex(row.Ts),
@@ -69,6 +75,7 @@ func (r *ESMetricsRepository) BatchUpsertMinute(ctx context.Context, rows []mode
 			"latency_p99":       row.LatencyP99,
 			"bandwidth_ingress": row.BandwidthIngress,
 			"bandwidth_egress":  row.BandwidthEgress,
+			"environment_id":    row.EnvironmentID.String(),
 		}
 		docBytes, _ := json.Marshal(doc)
 		buf.Write(docBytes)
@@ -145,7 +152,32 @@ func esResolveFilter(f MetricsFilter) (resolution string, must []map[string]inte
 	} else if len(f.ConsumerNames) > 1 {
 		must = append(must, map[string]interface{}{"terms": map[string]interface{}{"consumer_name": f.ConsumerNames}})
 	}
+	if len(f.Environments) > 0 {
+		must = append(must, esEnvironments(f.Environments))
+	}
 	return
+}
+
+// esEnvironments matches the documents of envs; with uuid.Nil among them,
+// also those written before metrics had an environment (no field).
+func esEnvironments(envs []uuid.UUID) map[string]interface{} {
+	ids := make([]string, len(envs))
+	withNil := false
+	for i, env := range envs {
+		ids[i] = env.String()
+		withNil = withNil || env == uuid.Nil
+	}
+	terms := map[string]interface{}{"terms": map[string]interface{}{"environment_id": ids}}
+	if !withNil {
+		return terms
+	}
+	return map[string]interface{}{"bool": map[string]interface{}{
+		"should": []map[string]interface{}{
+			terms,
+			{"bool": map[string]interface{}{"must_not": map[string]interface{}{"exists": map[string]interface{}{"field": "environment_id"}}}},
+		},
+		"minimum_should_match": 1,
+	}}
 }
 
 func (r *ESMetricsRepository) TimeSeries(ctx context.Context, filter MetricsFilter) ([]model.TimeSeriesPoint, error) {

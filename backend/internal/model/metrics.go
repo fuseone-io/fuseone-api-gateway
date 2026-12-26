@@ -3,12 +3,17 @@
 
 package model
 
-import "time"
+import (
+	"time"
+
+	"github.com/google/uuid"
+)
 
 // MetricsRow represents a single row in any of the metrics_1m/1h/1d tables.
 type MetricsRow struct {
 	ID               int64     `json:"id"`
 	Ts               time.Time `json:"ts"`
+	EnvironmentID    uuid.UUID `json:"environment_id"` // the source's; uuid.Nil when no one environment lists it
 	RouteID          string    `json:"route_id"`
 	RouteName        string    `json:"route_name"`
 	ConsumerName     string    `json:"consumer_name"`

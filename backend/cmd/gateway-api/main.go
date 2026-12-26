@@ -143,6 +143,10 @@ func main() {
 	metricsHandler := handler.NewMetricsHandler(analyticsProxy)
 	aiMetricsRepo := repository.NewAIMetricsRepository(pool)
 	aiMetricsHandler := handler.NewAIMetricsHandler(aiMetricsRepo)
+	// each environment's metrics (the default one's with those no
+	// environment claims)
+	metricsHandler.UseEnvironments(service.MetricsScope(envRepo))
+	aiMetricsHandler.UseEnvironments(service.MetricsScope(envRepo))
 	alertHandler := handler.NewAlertHandler(alertRepo, auditLogger)
 	alertNotifier := service.NewAlertNotifier(logger)
 	reportGenerator := service.NewReportGenerator(analyticsProxy)

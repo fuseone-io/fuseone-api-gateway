@@ -14,21 +14,25 @@ import (
 )
 
 type AIMetricsHandler struct {
-	repo *repository.AIMetricsRepository
+	repo  *repository.AIMetricsRepository
+	scope MetricsScope
 }
+
+// UseEnvironments: see MetricsHandler.UseEnvironments.
+func (h *AIMetricsHandler) UseEnvironments(scope MetricsScope) { h.scope = scope }
 
 func NewAIMetricsHandler(repo *repository.AIMetricsRepository) *AIMetricsHandler {
 	return &AIMetricsHandler{repo: repo}
 }
 
 func (h *AIMetricsHandler) TimeSeries(c *gin.Context) {
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
@@ -46,13 +50,13 @@ func (h *AIMetricsHandler) Summary(c *gin.Context) {
 		c.Request.URL.RawQuery += "&range=24h"
 	}
 
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
@@ -70,13 +74,13 @@ func (h *AIMetricsHandler) TopProviders(c *gin.Context) {
 		c.Request.URL.RawQuery += "&range=24h"
 	}
 
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 
@@ -103,13 +107,13 @@ func (h *AIMetricsHandler) TopModels(c *gin.Context) {
 		c.Request.URL.RawQuery += "&range=24h"
 	}
 
-	filter, err := parseMetricsFilter(c)
+	filter, err := metricsFilter(c, h.scope)
 	if err != nil {
 		if fe, ok := err.(*filterError); ok {
 			c.JSON(http.StatusBadRequest, model.NewErrorResponse(fe.code, fe.msg))
 			return
 		}
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_FILTER", err.Error()))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ENVIRONMENT_ERROR", err.Error()))
 		return
 	}
 

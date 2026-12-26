@@ -734,6 +734,7 @@ func (s *MetricsScraper) buildRows() []model.MetricsRow {
 
 		rows = append(rows, model.MetricsRow{
 			Ts:               now,
+			EnvironmentID:    acc.env,
 			RouteID:          resolvedID,
 			RouteName:        routeName,
 			ConsumerName:     acc.consumerName,
