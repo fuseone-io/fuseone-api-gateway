@@ -136,7 +136,7 @@ curl -u app-mobile:senha-segura-456 https://gateway.exemplo.com/api/v1/dados
 }
 \`\`\`
 
-O consumidor primeiro obtém um token via o endpoint \`/apisix/plugin/jwt/sign\` e depois o envia no header Authorization como Bearer token.
+O API Gateway valida os tokens, mas não os emite: a aplicação do consumidor (ou o seu provedor de identidade) gera um JWT assinado com essa chave e segredo, e o envia no header Authorization como Bearer token.
 
 **Quando usar:**
 - Aplicações web e mobile modernas

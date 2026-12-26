@@ -42,7 +42,7 @@ export const serviceMeshCategory: DocCategory = {
 3. **Health Checks** — active e passive health checks monitoram a saúde dos nós
 4. **Service Discovery** — upstreams com \`discovery_type\` descobrem nós automaticamente
 
-O backend do API Gateway agrega essas informações via Admin API e Control API do gateway para construir:
+O backend do API Gateway agrega essas informações a partir da configuração do ambiente e da saúde dos upstreams informada pelos data planes, para construir:
 - Uma lista de serviços com seus nós e status de saúde
 - Um grafo de dependências baseado em rotas → upstreams
 - Métricas agregadas (total serviços, nós saudáveis/não-saudáveis)

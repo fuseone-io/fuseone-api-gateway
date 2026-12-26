@@ -1,6 +1,6 @@
 # Secure Deployment Model
 
-This guide describes a reference production setup for FuseOne API Gateway. It splits the platform into network zones, so that API traffic and the developer portal are public, the admin console can only be reached by the platform team, and the gateway's control plane is not exposed to anyone.
+This guide describes a reference production setup for FuseOne API Gateway. It splits the platform into network zones, so that API traffic and the developer portal are public, the admin console can only be reached by the platform team, and the gateway's control plane is reachable only by its data planes, over mutual TLS.
 
 <p align="center">
   <img src="assets/security-zones.svg" alt="FuseOne secure deployment model: public, restricted and private zones" width="100%" />
@@ -16,7 +16,7 @@ This guide describes a reference production setup for FuseOne API Gateway. It sp
 |---|---|---|
 | **Public** | Internet, through the edge (WAF, TLS termination, DDoS protection) | API Gateway data plane, Developer Portal, the portal routes of the Backend |
 | **Restricted** | Platform team only, through VPN or zero-trust access, with SSO and MFA | Admin Console, the admin API of the Backend |
-| **Private** | Other components only. No ingress | Gateway Admin API, Control API, metrics, etcd, PostgreSQL, Event Gateway, brokers, observability backends, upstream services |
+| **Private** | Other components only. No ingress | Control plane, gateway metrics, log store, PostgreSQL, Event Gateway, brokers, observability backends, upstream services |
 
 The rule of thumb: **only the gateway's proxy port and the portal are on the internet**. Everything that can change configuration stays in the restricted or private zone.
 
@@ -26,21 +26,22 @@ The rule of thumb: **only the gateway's proxy port and the portal are on the int
 
 | Component | Port / path | Zone | Reachable from |
 |---|---|---|---|
-| API Gateway proxy | `:9080`, `:9443` | Public | Edge load balancer |
+| API Gateway proxy (fuseone-gw) | `:9080` (HTTP), `:9443` (HTTPS, when `FUSEONE_GW_LISTEN_TLS` / `gateway.tls.enabled` is set), plus any stream ports you configure. The chart's Service exposes `80` / `443` | Public | Edge load balancer |
 | Developer Portal | `:3001` (container `:3000`) | Public | Edge load balancer |
 | Backend, portal routes | `/api/portal/*`, `/api/auth/login`, `/api/auth/refresh`, `/api/auth/logout`, `/api/auth/oauth/*` | Public | Portal host only |
 | Admin Console | `:3000` | Restricted | VPN / ZTNA |
 | Backend, admin API | `/api/*` | Restricted | Console host only |
 | Backend, internal endpoints | `/internal/*`, `/v1/traces` | Private | Gateway nodes only. **These endpoints have no authentication** |
 | Backend, probes | `/health/live`, `/health/ready` | Private | Kubelet / orchestrator |
-| Gateway Admin API | `:9180` | Private | Backend only |
-| Gateway Control API | `:9090` | Private | Backend only (upstream health) |
-| Gateway metrics | `:9091` | Private | Prometheus only |
-| etcd | `:2379` | Private | Gateway nodes only (the backend does not use etcd) |
-| PostgreSQL | `:5432` | Private | Backend, Event Gateway, migrations job |
+| Control plane (gRPC) | `:9443` (`CONTROL_PLANE_LISTEN`) | Private | Data planes only. TLS 1.3 with a client certificate issued by the control plane's CA |
+| Gateway metrics | `:9091` (`FUSEONE_GW_METRICS_LISTEN`, `127.0.0.1` unless set) | Private | Prometheus and the Backend's metrics scraper |
+| Log store | `:9095` | Private | Gateway nodes (ingest token), Backend (query token) |
+| PostgreSQL | `:5432` | Private | Backend, control plane, Event Gateway and authorized database administration or certificate provisioning tools |
 | Event Gateway | `:8090` | Private | Gateway (Event APIs are published as gateway routes), Backend (metrics) |
 | Kafka / NATS | broker ports | Private | Event Gateway |
 | ClickHouse / Elasticsearch / Prometheus | service ports | Private | Backend |
+
+The data planes open no port to the control plane: they dial it, receive their environment's configuration as a stream of revisions, and report their status and upstream health on the same connection. They hold no database credentials. The Backend applies migrations on startup and writes the gateway configuration to PostgreSQL. The control plane reads it and records data plane status. The Helm migration Job is off by default. The `control-plane dp issue` command requires database access to register a certificate. Keep issuance credentials and the CA signing key away from the data planes.
 
 ---
 
@@ -109,25 +110,27 @@ With this layout the portal and the console call the Backend on their own host:
 
 Allow only the flows in the [exposure matrix](#exposure-matrix) and deny everything else. In Kubernetes, start from a default-deny `NetworkPolicy` per namespace and add:
 
-- **Gateway pods** → upstream services, Event Gateway, etcd, Backend (`/internal/*`, `/v1/traces`), OTLP collector.
-- **Backend pods** → Gateway Admin API `:9180` and Control API `:9090`, PostgreSQL, Event Gateway `:8090`, ClickHouse / Elasticsearch / Prometheus, OAuth providers and secret managers.
+- **Pods that resolve names** → cluster DNS on the ports and protocols configured for the cluster.
+- **Gateway pods** → control plane `:9443`, upstream services, Event Gateway, Backend (`/internal/*`, `/v1/traces`), log store `:9095`, OTLP collector.
+- **Control plane pods** → PostgreSQL, and the GeoIP download source (`controlPlane.geoipDownloadURL`, MaxMind by default) when GeoIP is used.
+- **Backend pods** → PostgreSQL, Gateway metrics `:9091`, log store `:9095`, Event Gateway `:8090`, ClickHouse / Elasticsearch / Prometheus, OAuth providers and secret managers.
 - **Event Gateway pods** → PostgreSQL, Kafka / NATS.
 - **Prometheus** → Gateway metrics `:9091`.
-- **etcd** ← Gateway pods only.
+- **Control plane** ← Gateway pods only.
 
 ---
 
 ## Hardening checklist
 
-### Gateway (APISIX)
+### Control plane and gateway (fuseone-gw)
 
-- [ ] Replace the Admin API key (`deployment.admin.admin_key`) with a random value of at least 32 characters, and give every key an explicit `role` (required since APISIX 3.21).
-- [ ] Restrict `deployment.admin.allow_admin` to the Backend's network (the default `0.0.0.0/0` is for local development).
-- [ ] Bind the Admin API, Control API (`apisix.control.ip`) and Prometheus exporter (`plugin_attr.prometheus.export_addr`) to internal interfaces only.
-- [ ] Set `enable_admin_cors: false`: browsers never call the Admin API directly; the Backend does.
-- [ ] Set your own `apisix.data_encryption.keyring`, so that secrets stored in plugin configuration are not encrypted with the public default key. Back up etcd before changing it.
-- [ ] Terminate TLS with modern ciphers only; enable mTLS to upstreams where possible (`upstream.tls.verify` is enforced since 3.19).
-- [ ] Enable etcd authentication and TLS, and allow connections from gateway nodes only.
+- [ ] Create the control plane's CA with `control-plane ca init` outside the cluster, and keep `ca.key` offline. Only `ca.crt`, `server.crt` and `server.key` go into the cluster's Secret.
+- [ ] Issue the server certificate (`control-plane server-cert --hosts ...`) for exactly the names and addresses the data planes dial.
+- [ ] Issue one data plane certificate per environment, or per group of nodes you want to tell apart, with `control-plane dp issue --env <slug> --name <name>`. The certificate decides which environment's configuration a data plane receives. Revoke it with `control-plane dp revoke` when a node is retired or its key leaks; its streams end.
+- [ ] Set `GATEWAY_CONFIG_KEY` (32 bytes) to a random value, give the Backend and the control plane the same one, and keep it in a secret manager. It seals certificate keys and secret credentials in PostgreSQL. Back it up with the database: without it they cannot be opened.
+- [ ] Keep the gateway metrics listener (`:9091`) off the public Service. The chart binds it to `0.0.0.0` for Prometheus. With a `LoadBalancer` or `NodePort` gateway Service, it puts metrics on a separate `ClusterIP` Service.
+- [ ] Set `FUSEONE_GW_TRUSTED_ADDRESSES` to the edge load balancer's addresses only, before you use `FUSEONE_GW_REAL_IP_HEADER`. By default no forwarded header is trusted.
+- [ ] Keep upstream certificate verification on (`tls.verify` defaults to `true`), and use mTLS to upstreams where possible.
 
 ### Backend and consoles
 
@@ -154,4 +157,5 @@ These items are not yet covered by the Helm chart (`charts/fuseone`) and have to
 - The Backend ingress publishes the whole Backend (`/`) on a single host, including the unauthenticated `/internal/*` and `/v1/traces` endpoints. Use the two ingresses above instead of `backend.ingress`.
 - The Developer Portal has no templates in the chart yet.
 - The published `frontend` and `developer-portal` images are built with the default `NEXT_PUBLIC_API_URL` (`http://localhost:8080`). Build your own images with the public URLs of your hosts.
-- The vendored APISIX chart is based on upstream chart 2.13. Upstream chart 3.x generates Admin API keys and adds an etcd `NetworkPolicy`.
+- The chart ships no `NetworkPolicy`. Write the [network policies](#network-policies) above yourself.
+- The control plane and fuseone-gw images are not published yet: build them from the backend Dockerfile's `control-plane` target and `gateway/Dockerfile`.

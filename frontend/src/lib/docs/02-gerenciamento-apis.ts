@@ -179,12 +179,12 @@ Políticas executadas **antes** de encaminhar a requisição ao upstream:
 1. **Autenticação** — Verifica a identidade do chamador (key-auth, jwt-auth, etc.)
 2. **Segurança** — Aplica restrições de acesso (ip-restriction, consumer-restriction)
 3. **Controle de tráfego** — Verifica limites de taxa e quotas (limit-req, limit-count)
-4. **Transformação** — Modifica a requisição antes do encaminhamento (proxy-rewrite, body-transformer)
+4. **Transformação** — Modifica a requisição antes do encaminhamento (proxy-rewrite, script)
 
 ### Fase de Resposta (Response)
 Políticas executadas **após** receber a resposta do upstream:
 
-1. **Transformação** — Modifica a resposta (response-rewrite, body-transformer)
+1. **Transformação** — Modifica a resposta (response-rewrite, script)
 2. **Observabilidade** — Registra logs e métricas (http-logger, kafka-logger)
 
 ### Fase de Log

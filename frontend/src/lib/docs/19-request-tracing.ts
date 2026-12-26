@@ -31,35 +31,16 @@ Isso é essencial para identificar gargalos de performance e diagnosticar proble
         {
           id: "como-funciona",
           title: "Como Funciona",
-          body: `O FuseOne usa o **OpenTelemetry** integrado ao API Gateway para gerar spans (unidades de rastreamento) em cada etapa do processamento:
+          body: `Quando o tracing está ativo, o plugin \`fuseone-timing\` mede fases e plugins. O \`opentelemetry\` envia o span com os atributos de tempo ao coletor configurado. O backend recebe OTLP por HTTP em \`POST /v1/traces\`.
 
-1. O API Gateway recebe um request
-2. O plugin OpenTelemetry (habilitado automaticamente) cria spans para cada fase (access, rewrite, log) e cada plugin executado
-3. Os spans são enviados em formato OTLP (protobuf) para o backend do FuseOne
-4. O backend agrupa spans por trace_id e persiste no PostgreSQL
-5. O frontend exibe os traces como waterfall interativo
-
-**Amostragem**: A taxa de amostragem (sample_rate) controla quantos requests são rastreados. Em ambientes de alta carga, uma taxa de 10-50% é recomendada. Configure via variável de ambiente \`TRACING_SAMPLE_RATE\`.`,
+A partir dos atributos disponíveis, o backend calcula os intervalos que aparecem como spans filhos na visualização em cascata. A amostragem e a entrega dos lotes influenciam quais requisições aparecem no console.`,
         },
         {
           id: "habilitando",
           title: "Tracing Automático",
-          body: `**O tracing é habilitado automaticamente para todas as rotas** — você não precisa adicionar nada ao flow das suas APIs.
+          body: `O backend gerencia o fluxo de sistema \`fuseone_platform\` em cada ambiente. Com o tracing ativo, inclui \`fuseone-timing\` e \`opentelemetry\` e configura o endereço do coletor nos metadados do plugin. Verifique se cada data plane consegue alcançar esse endereço.
 
-Quando o FuseOne inicia, ele cria uma Global Rule do sistema com o plugin \`opentelemetry\` ativo. Isso garante que **toda requisição** que passa pelo gateway gera traces automaticamente, sem configuração manual.
-
-**Como funciona internamente**:
-- O FuseOne gerencia uma Global Rule com ID \`fuseone_platform\`
-- Esta rule inclui: \`request-id\` (correlação), \`prometheus\` (métricas) e \`opentelemetry\` (tracing)
-- A taxa de amostragem é aplicada globalmente via \`TRACING_SAMPLE_RATE\`
-
-**Para desabilitar o tracing**:
-- Defina a variável de ambiente \`TRACING_ENABLED=false\`
-- Reinicie o backend — o plugin opentelemetry será removido da Global Rule automaticamente
-
-**Para ajustar a amostragem**:
-- Defina \`TRACING_SAMPLE_RATE=0.1\` para capturar 10% dos requests
-- Reinicie o backend para aplicar a nova taxa`,
+Consulte a configuração efetiva com \`GET /api/tracing/status\`. Para alterá-la, use o console ou \`PUT /api/tracing/settings\`. As configurações de tracing salvas no banco têm precedência sobre os valores iniciais. A alteração se aplica aos ambientes sem exigir reinício do backend. Confira a revisão recebida pelos data planes.`,
         },
       ],
     },
@@ -75,13 +56,13 @@ Quando o FuseOne inicia, ele cria uma Global Rule do sistema com o plugin \`open
           title: "Entendendo o Waterfall",
           body: `O waterfall mostra cada span como uma barra horizontal proporcional ao tempo total do request:
 
-- **Barras azuis (Server)**: Processamento principal no gateway (access, rewrite, log phases)
+- **Barras azuis (Server)**: Processamento principal no gateway (autenticação, políticas e processamento da resposta)
 - **Barras verdes (Client)**: Chamadas para o upstream/backend
 - **Barras cinzas (Internal)**: Processamento interno de plugins
 - **Barras vermelhas (Error)**: Spans que terminaram com erro
 
 Cada barra mostra:
-- Nome do span (ex: \`apisix.access.key-auth\`)
+- Nome do span: o nome do plugin (ex: \`key-auth\`) ou da fase (ex: \`Upstream TTFB\`)
 - Duração em milissegundos
 - Porcentagem do tempo total`,
         },
@@ -110,7 +91,7 @@ Cada barra mostra:
         {
           id: "env-vars",
           title: "Variáveis de Ambiente",
-          body: `O tracing é configurado via variáveis de ambiente no backend:
+          body: `Estas variáveis definem os valores iniciais do backend. Confira também a configuração salva no console.
 
 | Variável | Padrão | Descrição |
 |----------|--------|-----------|
@@ -123,18 +104,9 @@ Cada barra mostra:
         {
           id: "retencao",
           title: "Retenção e Performance",
-          body: `Os traces são armazenados no PostgreSQL com particionamento mensal. Um job de limpeza roda a cada hora e:
+          body: `A limpeza periódica segue \`retention_days\`. Dimensione o armazenamento a partir da taxa de traces efetivamente recebidos, do tamanho médio gravado por trace e da retenção. Considere a sobrecarga de índices e o backend de armazenamento usado.
 
-1. Remove traces mais antigos que \`retention_days\`
-2. Cria automaticamente partitions para o mês corrente e próximo
-
-**Recomendações por ambiente**:
-- **Produção com alto tráfego** (>1000 req/s): sample_rate=0.1, retention_days=3
-- **Produção com tráfego moderado** (<100 req/s): sample_rate=0.5, retention_days=7
-- **Staging/QA**: sample_rate=1.0, retention_days=14
-- **Desenvolvimento**: sample_rate=1.0, retention_days=30
-
-**Estimativa de storage**: Cada trace ocupa ~2-5 KB no PostgreSQL (dependendo da quantidade de spans e atributos). Com 1000 req/s e sample_rate=0.1, isso gera ~100 traces/s = ~40 MB/hora = ~1 GB/dia.`,
+Por exemplo, 100 traces gravados por segundo representam 8,64 milhões de traces por dia. Com 2 a 5 kB por trace, a estimativa fica entre 17,28 e 43,2 GB por dia antes de índices e compressão.`,
         },
       ],
     },
@@ -158,7 +130,7 @@ Cada barra mostra:
 
 - **Upstream domina (>80%)**: O backend está lento. Verifique o serviço de destino, banco de dados, ou dependências externas.
 - **Plugin domina**: Um plugin específico está causando overhead. Plugins como \`forward-auth\` fazem chamadas HTTP extras e podem adicionar latência significativa.
-- **Gateway overhead alto**: Se o tempo fora dos spans de plugin/upstream é alto, pode indicar problemas de conectividade com o etcd ou sobrecarga do worker Nginx.
+- **Gateway overhead alto**: Se o tempo fora dos spans de plugin/upstream é alto, verifique a carga de CPU dos data planes e se o número de réplicas é suficiente para o tráfego.
 
 **Dica**: Use o filtro de duration para encontrar os requests mais lentos e compare o waterfall de um request lento com um rápido da mesma rota.`,
         },
@@ -187,13 +159,13 @@ Cada barra mostra:
 **Como investigar**:
 1. Filtre por **Status: 4xx**
 2. Abra o trace e procure o span do plugin de autenticação
-3. Verifique os atributos do span para detalhes do erro
+3. Confira qual plugin de autenticação respondeu: a resposta para no plugin que recusou a credencial, e os plugins seguintes não aparecem no waterfall
 
 **Plugins de auth e seus spans**:
-- \`apisix.access.key-auth\`: Verifica header \`apikey\`. Atributo \`error\` mostra se a key não foi encontrada.
-- \`apisix.access.jwt-auth\`: Valida JWT. Atributo pode mostrar "token expired" ou "invalid signature".
-- \`apisix.access.basic-auth\`: HTTP Basic. Atributo mostra se usuário/senha não conferem.
-- \`apisix.access.forward-auth\`: Chamada HTTP externa. O span mostra a duração e status da chamada ao serviço de auth.
+- \`key-auth\`: Verifica o header \`apikey\` (ou o configurado). Uma chave ausente ou desconhecida resulta em 401.
+- \`jwt-auth\`: Valida o JWT. Token expirado ou assinatura inválida resultam em 401.
+- \`basic-auth\`: HTTP Basic. Usuário ou senha incorretos resultam em 401.
+- \`forward-auth\`: Chamada HTTP ao serviço de autenticação. A duração do span inclui essa chamada, e o status devolvido por ele é repassado ao cliente.
 
 **Dica**: Se o \`forward-auth\` está retornando 401, verifique também o trace do serviço de auth (se ele também tiver tracing habilitado).`,
         },
@@ -204,17 +176,14 @@ Cada barra mostra:
 
 **Como investigar**:
 1. Filtre por **Status: 4xx** e procure traces com status 429
-2. Abra o trace e localize o span \`apisix.access.limit-count\` ou \`apisix.access.limit-req\`
-3. Os atributos do span mostram:
-   - \`limit\`: Limite configurado
-   - \`remaining\`: Requests restantes na janela
-   - \`window\`: Janela de tempo
+2. Abra o trace e localize o span \`limit-count\` ou \`limit-req\`: o waterfall termina nele quando o plugin recusa a requisição
+3. Confira o limite e a janela configurados no plugin da rota. Os headers de resposta \`X-RateLimit-Limit\` e \`X-RateLimit-Remaining\` do \`limit-count\` mostram o limite e o que resta da janela
 
 **Causas comuns**:
 - Limite muito baixo para o tráfego real
 - Janela de tempo muito curta
 - Consumer ID incorreto (todos os requests caindo no mesmo bucket)
-- Redis/etcd de contagem com problemas de sincronização
+- Contadores locais a cada data plane (política \`local\`) quando há várias réplicas: use a política \`redis\` para um limite compartilhado
 
 **Dica**: Compare o trace com 429 com requests normais para verificar se o consumer_id está sendo identificado corretamente.`,
         },

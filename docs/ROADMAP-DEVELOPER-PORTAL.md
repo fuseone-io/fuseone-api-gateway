@@ -13,7 +13,7 @@ Portal para desenvolvedores consumirem APIs gerenciadas pelo FuseOne, com planos
 - [ ] Tabela `plan_subscriptions` (id, plan_id, consumer_id, api_key, status [pending/active/suspended/revoked], created_at)
 - [ ] CRUD endpoints: `POST/GET/PUT/DELETE /api/v1/apis/:id/plans`
 - [ ] Endpoint de subscription: `POST /api/v1/plans/:id/subscribe` (gera API key)
-- [ ] Provisioning automatico no APISIX: cria consumer + key-auth + limit-count baseado no plano
+- [ ] Provisioning automatico no gateway: cria consumer + key-auth + limit-count baseado no plano
 
 ### Frontend (Admin)
 - [ ] Aba "Plans" dentro da pagina de edicao de API (`/apis/:id`)
@@ -21,7 +21,7 @@ Portal para desenvolvedores consumirem APIs gerenciadas pelo FuseOne, com planos
 - [ ] Lista de subscriptions por plano com status
 - [ ] Acoes: aprovar, suspender, revogar subscription
 
-### Integracao APISIX
+### Integracao com o gateway
 - [ ] Ao aprovar subscription: criar consumer com `key-auth` e `limit-count` configurados
 - [ ] Ao revogar: desabilitar o consumer ou remover credencial
 - [ ] Mapear plano → plugins (rate_limit → `limit-req`, quota → `limit-count`)
@@ -91,7 +91,7 @@ Portal para desenvolvedores consumirem APIs gerenciadas pelo FuseOne, com planos
 ```
 api_plans
 ├── id              UUID PK
-├── api_id          TEXT (APISIX service/route id)
+├── api_id          TEXT (service/route id do gateway)
 ├── name            TEXT ("Free", "Pro", "Enterprise")
 ├── slug            TEXT UNIQUE
 ├── description     TEXT
@@ -108,7 +108,7 @@ api_plans
 plan_subscriptions
 ├── id              UUID PK
 ├── plan_id         UUID FK → api_plans
-├── consumer_id     TEXT (APISIX consumer id)
+├── consumer_id     TEXT (consumer id do gateway)
 ├── developer_id    UUID FK → users (nullable, Phase 2)
 ├── api_key         TEXT UNIQUE
 ├── status          TEXT ("pending", "active", "suspended", "revoked")
@@ -116,9 +116,9 @@ plan_subscriptions
 └── updated_at      TIMESTAMPTZ
 ```
 
-## Mapeamento Plano → APISIX Plugins
+## Mapeamento Plano → Plugins do gateway
 
-| Campo do Plano | Plugin APISIX       | Config                                      |
+| Campo do Plano | Plugin do gateway   | Config                                      |
 |----------------|---------------------|----------------------------------------------|
 | api_key        | `key-auth`          | `{ key: "<api_key>" }`                       |
 | rate_limit     | `limit-req`         | `{ rate: N, burst: N*2, key: "consumer_name" }` |

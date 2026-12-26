@@ -36,15 +36,15 @@ Com o FuseOne você pode:
         {
           id: "arquitetura",
           title: "Arquitetura da Plataforma",
-          body: `A plataforma FuseOne é composta por quatro componentes principais que trabalham juntos:
+          body: `A plataforma FuseOne é composta pelos seguintes componentes:
 
-- **API Gateway** — O motor de proxy reverso de alta performance que processa todas as requisições. Ele executa as políticas configuradas (autenticação, rate limiting, transformação, etc.) e encaminha o tráfego para os upstreams corretos.
-- **Dashboard (Frontend)** — Interface web moderna construída com Next.js e shadcn/ui. Permite gerenciar APIs, configurar políticas, visualizar métricas e administrar usuários de forma intuitiva.
-- **Backend API** — Servidor Go que orquestra a comunicação entre o dashboard e o gateway. Gerencia usuários, permissões, audit log e configurações do sistema.
-- **PostgreSQL** — Banco de dados relacional que armazena dados do dashboard: usuários, roles, configurações de auditoria e preferências do sistema.
-- **etcd** — Armazenamento distribuído de chave-valor utilizado pelo gateway para manter a configuração de rotas, upstreams e políticas com alta disponibilidade.
+- **Data planes (API Gateway)** — O proxy reverso de alta performance que processa todas as requisições. Cada data plane executa as políticas configuradas (autenticação, rate limiting, transformação, etc.), encaminha o tráfego para os upstreams e expõe métricas Prometheus em \`/metrics\`. Ele não acessa o banco de dados.
+- **Control plane** — Serviço do backend que envia a configuração de cada ambiente aos data planes, por gRPC com mTLS. Cada data plane recebe a revisão mais recente e informa qual revisão aplicou.
+- **Dashboard (Frontend)** — Interface web construída com Next.js e shadcn/ui. Permite gerenciar APIs, configurar políticas, visualizar métricas e administrar usuários.
+- **Backend API** — Servidor Go que atende o dashboard. Grava a configuração do gateway e gerencia usuários, permissões, audit log e configurações do sistema.
+- **PostgreSQL** — Banco de dados que guarda a configuração do gateway de cada ambiente (rotas, upstreams, consumers, políticas), além de usuários, roles, auditoria e preferências.
 
-> **Dica:** O gateway utiliza o etcd como fonte da verdade para configurações de API. Isso garante que mudanças aplicadas pelo dashboard entrem em vigor imediatamente, sem necessidade de reiniciar o serviço.`,
+> **Dica:** O PostgreSQL é a fonte da verdade da configuração. Ao implantar uma API, o backend grava os recursos do gateway. Cada alteração desses recursos gera uma revisão, que o control plane envia aos data planes sem reiniciá-los. Em **Monitoramento > Gateway** você vê a revisão que cada data plane está servindo.`,
         },
         {
           id: "capacidades",
@@ -96,85 +96,57 @@ Proxy inteligente para modelos de IA (OpenAI, Anthropic, etc.) com suporte a mul
         {
           id: "pre-requisitos",
           title: "Pré-requisitos",
-          body: `Antes de iniciar a instalação, certifique-se de que você tem os seguintes softwares instalados:
+          body: `Use Docker 24+ com Compose v2, Go 1.24.1 ou superior, Node.js 22, pnpm, Make, OpenSSL e curl. Reserve memória para compilar o gateway em Rust no Docker. O comando \`make dev\` usa Air se estiver disponível e pode iniciar o backend com \`go run\`.
 
-- **Docker** e **Docker Compose** — Necessários para executar a infraestrutura (gateway, etcd e PostgreSQL). Versão recomendada: Docker 24+ e Compose v2+.
-- **Go 1.22+** — Para compilar e executar o backend. O projeto utiliza módulos Go.
-- **Node.js 20+** — Para executar o frontend Next.js.
-- **pnpm** — Gerenciador de pacotes utilizado pelo frontend. Instale com \`npm install -g pnpm\`.
-- **Make** — Para executar os comandos do Makefile que simplificam o desenvolvimento.
-- **Air** (opcional) — Ferramenta de hot reload para Go. O Makefile já cuida da instalação automaticamente.
-
-> **Nota:** Em sistemas Linux, certifique-se de que seu usuário tem permissão para executar comandos Docker sem \`sudo\`. Adicione seu usuário ao grupo docker com \`sudo usermod -aG docker $USER\`.`,
+Execute os comandos a partir da raiz do repositório.`,
         },
         {
           id: "infraestrutura",
-          title: "Iniciando a Infraestrutura",
-          body: `O primeiro passo é subir os serviços de infraestrutura via Docker Compose. O FuseOne fornece um Makefile que simplifica todo o processo:
+          title: "Configuração inicial",
+          body: `Prepare os dois aplicativos web e crie o arquivo local apenas se ele ainda não existir.
 
 \`\`\`bash
-make infra
+test -f .env || cp .env.example .env
+(cd frontend && pnpm install --frozen-lockfile)
+(cd developer-portal && pnpm install --frozen-lockfile)
 \`\`\`
 
-Este comando executa \`docker compose up\` e inicia três serviços:
+Na primeira instalação, edite o \`.env\` antes de iniciar o banco. Execute \`openssl rand -hex 32\` três vezes e use um valor diferente para cada variável.
 
-- **API Gateway** — Proxy reverso escutando na porta \`9080\` (HTTP) e \`9443\` (HTTPS). A API Admin fica disponível na porta \`9180\`.
-- **etcd** — Armazenamento de configuração na porta \`2379\`.
-- **PostgreSQL** — Banco de dados na porta \`5432\` com o database \`fuseone\` pré-criado.
+- \`DB_PASSWORD\` define a senha inicial do PostgreSQL.
+- \`JWT_SECRET\` assina os tokens do console.
+- \`GATEWAY_CONFIG_KEY\` protege os segredos gravados no banco. Guarde a chave com segurança para restaurar os backups.
 
-Aguarde até que todos os containers estejam com status **healthy** antes de prosseguir. Você pode verificar com:
-
-\`\`\`bash
-docker compose ps
-\`\`\`
-
-> **Dica:** Se você precisar resetar a infraestrutura do zero, use \`docker compose down -v\` para remover os volumes e depois execute \`make infra\` novamente.`,
+Se já houver dados, preserve a senha e as chaves existentes. Confira se \`METRICS_SCRAPE_URL\` aponta para \`http://localhost:9095/metrics\` no desenvolvimento local. Não publique o \`.env\`. Os comandos a seguir executam esse arquivo no shell. Use apenas um arquivo de confiança que você revisou.`,
         },
         {
           id: "configuracao-env",
-          title: "Configuração do Ambiente",
-          body: `O FuseOne utiliza variáveis de ambiente para configuração. Copie o arquivo de exemplo para criar sua configuração local:
+          title: "Terminal 1 — Banco, backend e console",
+          body: `Exporte as variáveis para o backend que roda no host. Mantenha este terminal aberto.
 
 \`\`\`bash
-cp .env.example .env
+set -a
+. ./.env
+set +a
+make dev
 \`\`\`
 
-As principais variáveis de configuração são:
-
-- \`DATABASE_URL\` — String de conexão do PostgreSQL (ex: \`postgres://fuseone:fuseone@localhost:5432/fuseone?sslmode=disable\`)
-- \`APISIX_ADMIN_URL\` — URL da API Admin do gateway (padrão: \`http://localhost:9180\`)
-- \`APISIX_ADMIN_KEY\` — Chave de autenticação da API Admin
-- \`JWT_SECRET\` — Segredo utilizado para assinar tokens JWT de autenticação do dashboard
-- \`PORT\` — Porta do servidor backend (padrão: \`8080\`)
-
-> **Atenção:** Nunca commite o arquivo \`.env\` no repositório. Ele já está incluído no \`.gitignore\` por padrão. Em ambientes de produção, utilize variáveis de ambiente do sistema ou um gerenciador de segredos.`,
+O backend aplica as migrações e cria o ambiente padrão. Aguarde a inicialização da API administrativa em \`http://localhost:8080\` antes de emitir o certificado do data plane. Abra o console em \`http://localhost:3000\`. Na instalação nova, entre com \`admin\` e \`changeme\` e altere a senha imediatamente.`,
         },
         {
           id: "iniciando-servicos",
-          title: "Iniciando Backend e Frontend",
-          body: `Com a infraestrutura rodando e o \`.env\` configurado, inicie o backend e o frontend em terminais separados:
+          title: "Terminal 2 — Control plane e gateway",
+          body: `Exporte as mesmas variáveis no segundo terminal. A primeira compilação pode levar alguns minutos.
 
-### Backend (Go)
 \`\`\`bash
-make backend
+set -a
+. ./.env
+set +a
+make infra-gw
+curl --retry 10 --retry-connrefused -fsS http://localhost:9095/metrics
 \`\`\`
-O backend utiliza **Air** para hot reload automático. Qualquer alteração nos arquivos \`.go\` reinicia o servidor automaticamente. O servidor estará disponível em \`http://localhost:8080\`.
 
-Na primeira execução, o backend aplica automaticamente todas as migrações SQL pendentes no PostgreSQL e cria o usuário administrador padrão.
-
-### Frontend (Next.js)
-\`\`\`bash
-make frontend
-\`\`\`
-Este comando executa \`pnpm dev\` no diretório \`frontend/\`. O dashboard estará disponível em \`http://localhost:3000\`.
-
-### Acessando o Dashboard
-Abra \`http://localhost:3000\` no seu navegador. Faça login com as credenciais padrão:
-
-- **Email**: \`admin@fuseone.io\`
-- **Senha**: \`admin\`
-
-> **Atenção:** Altere a senha padrão do administrador imediatamente após o primeiro login. Acesse **Configurações > Usuários** para gerenciar credenciais.`,
+O comando prepara os certificados locais e inicia o control plane e o data plane. O Compose publica o proxy HTTP na porta \`9081\` e as métricas na \`9095\`. A porta \`9443\` do control plane recebe conexões gRPC com mTLS dos data planes. Confira a revisão aplicada em **Monitoramento > Gateway**.`,
         },
       ],
     },
@@ -189,44 +161,16 @@ Abra \`http://localhost:3000\` no seu navegador. Faça login com as credenciais 
         {
           id: "criar-rota",
           title: "Passo 1: Criando uma Rota",
-          body: `Uma **rota** define como o gateway deve encaminhar as requisições recebidas. Vamos criar uma rota simples que redireciona chamadas para um serviço backend.
+          body: `Em **APIs**, crie uma API chamada \`minha-primeira-api\` no ambiente padrão. Defina o caminho de contexto \`/produtos\` e escolha a versão \`v1\` com versionamento pelo caminho.
 
-1. No dashboard, acesse **APIs** na barra lateral
-2. Clique no botão **Nova API** no canto superior direito
-3. Preencha os campos básicos:
-   - **Nome**: \`minha-primeira-api\`
-   - **Descrição**: Uma descrição clara do que a API faz
-   - **URI**: \`/api/v1/produtos/*\` — O caminho que o gateway vai interceptar
-   - **Métodos**: Selecione \`GET\` e \`POST\`
-   - **Host**: Deixe vazio para aceitar qualquer host, ou especifique um domínio
-
-A URI suporta wildcards (\`*\`) para capturar sub-caminhos e variáveis de rota. Por exemplo, \`/api/v1/produtos/:id\` captura o ID do produto como parâmetro.
-
-> **Dica:** Use prefixos de versão nas URIs (como \`/api/v1/\`) para facilitar o versionamento futuro das suas APIs.`,
+Crie um fluxo com URI \`/1\` e métodos \`GET\` e \`POST\`. Deixe o host em branco para este teste local. O caminho publicado será \`/v1/produtos/1\`. Evite repetir o contexto ou a versão na URI do fluxo.`,
         },
         {
           id: "configurar-upstream",
           title: "Passo 2: Configurando o Upstream",
-          body: `O **upstream** define o serviço backend para onde o gateway vai encaminhar as requisições. Configure o destino da sua rota:
+          body: `Escolha um serviço de teste acessível de dentro do contêiner do gateway. Para este exemplo, use um serviço HTTP que responda 200 às requisições GET. Se ele estiver na máquina de desenvolvimento, escutando na porta 3002 em uma interface acessível ao Docker, adicione um nó com host \`host.docker.internal\`, porta \`3002\` e peso \`1\`. Selecione \`roundrobin\`.
 
-1. Na seção **Upstream** do formulário de criação, defina:
-   - **Tipo**: \`roundrobin\` (distribui carga igualmente entre os nós)
-   - **Nós**: Adicione os endereços dos seus servidores backend
-
-2. Adicione pelo menos um nó:
-   - **Host**: \`127.0.0.1\` (ou o IP/domínio do seu serviço)
-   - **Porta**: \`3001\` (a porta do seu serviço backend)
-   - **Peso**: \`1\` (para balanceamento igualitário)
-
-Você pode adicionar múltiplos nós para alta disponibilidade. O gateway distribuirá as requisições automaticamente entre eles com base no algoritmo de balanceamento selecionado.
-
-### Algoritmos de Balanceamento Disponíveis
-- **roundrobin** — Distribuição circular simples (padrão)
-- **chash** — Consistent hashing baseado em um header ou variável
-- **ewma** — Escolhe o nó com menor latência média
-- **least_conn** — Encaminha para o nó com menos conexões ativas
-
-> **Nota:** Para ambientes de desenvolvimento local, um único nó é suficiente. Em produção, recomenda-se pelo menos dois nós para garantir disponibilidade.`,
+Dentro do contêiner, \`127.0.0.1\` aponta para o próprio gateway. Ajuste o host e a porta conforme o seu serviço.`,
         },
         {
           id: "adicionar-auth",
@@ -247,7 +191,7 @@ Para que a autenticação funcione, você precisa criar pelo menos um **consumid
 2. Crie um consumidor com username \`app-mobile\`
 3. Adicione a credencial key-auth com uma chave, por exemplo: \`minha-chave-secreta-123\`
 
-Agora, requisições com o header \`X-API-Key: minha-chave-secreta-123\` serão autenticadas e associadas ao consumidor \`app-mobile\`.
+Salve e faça o deploy da API no ambiente padrão. Aguarde a aplicação da revisão pelo data plane. As requisições com o header \`X-API-Key: minha-chave-secreta-123\` serão autenticadas e associadas ao consumidor \`app-mobile\`.
 
 > **Dica:** Em produção, prefira usar **JWT Auth** ou **OpenID Connect** para autenticação mais robusta. Key Auth é ideal para integração entre serviços internos.`,
         },
@@ -258,23 +202,21 @@ Agora, requisições com o header \`X-API-Key: minha-chave-secreta-123\` serão 
 
 ### Teste sem autenticação (deve retornar 401)
 \`\`\`bash
-curl -i http://localhost:9080/api/v1/produtos/
+curl -i http://localhost:9081/v1/produtos/1
 \`\`\`
 Resposta esperada: \`HTTP/1.1 401 Unauthorized\`
 
 ### Teste com autenticação válida
 \`\`\`bash
-curl -i -H "X-API-Key: minha-chave-secreta-123" http://localhost:9080/api/v1/produtos/
+curl -i -H "X-API-Key: minha-chave-secreta-123" http://localhost:9081/v1/produtos/1
 \`\`\`
 Resposta esperada: \`HTTP/1.1 200 OK\` com o corpo da resposta do seu serviço backend.
 
 ### Teste com método não permitido (deve retornar 404)
 \`\`\`bash
-curl -i -X DELETE -H "X-API-Key: minha-chave-secreta-123" http://localhost:9080/api/v1/produtos/1
+curl -i -X DELETE -H "X-API-Key: minha-chave-secreta-123" http://localhost:9081/v1/produtos/1
 \`\`\`
-Como a rota aceita apenas GET e POST, requisições DELETE serão rejeitadas.
-
-> **Nota:** A porta \`9080\` é a porta padrão do gateway para tráfego HTTP. Em produção, use a porta \`9443\` com HTTPS habilitado.`,
+O 404 pressupõe que nenhuma outra rota aceite DELETE nesse caminho. Use o endereço de entrada configurado no seu ambiente fora do Compose local.`,
         },
         {
           id: "monitorar",
