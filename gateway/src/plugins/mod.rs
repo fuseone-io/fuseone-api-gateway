@@ -14,6 +14,7 @@ pub mod meta_filter;
 pub mod observability;
 pub mod schema;
 pub mod security;
+pub mod tls_trust;
 pub mod traffic;
 pub mod transform;
 

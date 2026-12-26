@@ -1781,6 +1781,11 @@
           "default": "",
           "type": "string"
         },
+        "ssl_verify": {
+          "default": true,
+          "description": "Check the services' certificates (chain to a public root and name).\nOn by default; turn off only for a service you trust on the path.",
+          "type": "boolean"
+        },
         "steps": {
           "items": {
             "properties": {
@@ -5240,6 +5245,10 @@
           "default": "",
           "type": "string"
         },
+        "ssl_verify": {
+          "default": false,
+          "type": "boolean"
+        },
         "tag": {
           "type": "string"
         },
@@ -5710,6 +5719,11 @@
           "default": 1,
           "minimum": 0,
           "type": "integer"
+        },
+        "ssl_verify": {
+          "default": false,
+          "description": "Check the server's certificate: its chain to a public root, and its\nname (`tls_options`, else `host`). Off by default, as in APISIX.",
+          "type": "boolean"
         },
         "timeout": {
           "format": "int64",
