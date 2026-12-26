@@ -43,28 +43,28 @@ Use os plugins \`graphql-depth-limit\` e \`graphql-complexity\` para limitar o c
       slug: "roteamento-graphql",
       title: "Roteamento por Operação GraphQL",
       description:
-        "Entenda por que os filtros do editor ainda não restringem o tráfego publicado.",
+        "Entenda por que o deploy recusa, por enquanto, os filtros de operação do editor.",
       icon: "GitBranch",
       tags: ["graphql", "roteamento", "operação", "vars", "matching"],
       content: [
         {
           id: "matching-graphql",
           title: "Matching de Operações GraphQL",
-          body: `> **O filtro GraphQL pode desaparecer no deploy.** Embora o editor permita definir operação, nome e campos raiz, o backend pode gerar uma rota ativa apenas com os critérios HTTP. Ela pode aceitar requisições além das que você selecionou.
+          body: `> **O deploy recusa filtros GraphQL.** O editor permite definir operação, nome e campos raiz, mas o API Gateway ainda não aplica esses filtros. O deploy de uma API com um flow que use algum deles falha com o erro \`GRAPHQL_MATCH_UNSUPPORTED\` (HTTP 422), e nada é publicado no ambiente. Uma promoção dessa API também falha.
 
-Não use esses campos para conceder acesso, separar tráfego de leitura e escrita, escolher um upstream ou decidir o que armazenar em cache.`,
+Para implantar, limpe os campos de GraphQL Matching do flow. Não use esses campos para conceder acesso, separar tráfego de leitura e escrita, escolher um upstream ou decidir o que armazenar em cache.`,
         },
         {
           id: "exemplos-roteamento",
           title: "Exemplos de Roteamento",
-          body: `Um fluxo para \`POST /graphql\` com operação \`query\`, nome \`GetUser\` e campo raiz \`user\` pode publicar uma rota que também recebe uma \`mutation\` no mesmo caminho.
+          body: `Um fluxo para \`POST /graphql\` com operação \`query\`, nome \`GetUser\` e campo raiz \`user\` é recusado no deploy. Sem os filtros, a rota \`POST /graphql\` recebe qualquer operação, inclusive uma \`mutation\`.
 
 Para separar os casos, exponha endpoints HTTP distintos e faça o servidor GraphQL validar as operações permitidas em cada um. Em homologação, confira a rota publicada e teste tanto uma consulta autorizada quanto uma operação que o servidor deve recusar.`,
         },
         {
           id: "como-funciona-vars",
           title: "Como Funciona Internamente",
-          body: `A definição pode conter \`entrypoint.graphql\`. Ao montar as rotas da API, o backend extrai os critérios HTTP sem traduzir esses campos em condições de operação. O data plane também não calcula as variáveis \`graphql_operation\`, \`graphql_name\` e \`graphql_root_fields\`. O suporte exige mudanças nas duas etapas.`,
+          body: `A definição pode conter \`entrypoint.graphql\`. O backend ainda não traduz esses campos em condições de rota, e o data plane não calcula as variáveis \`graphql_operation\`, \`graphql_name\` e \`graphql_root_fields\`. Por isso o deploy recusa um flow com filtros, em vez de publicar uma rota mais ampla que o flow. O suporte exige mudanças nas duas etapas.`,
         },
       ],
     },

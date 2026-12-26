@@ -2126,6 +2126,10 @@ function FlowRouteHeader({
             <p className="text-[10px] text-muted-foreground">
               Filtre requisicoes GraphQL por tipo de operacao, nome da operacao ou root fields.
             </p>
+            <p className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-400">
+              <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-px" />
+              O API Gateway ainda nao aplica estes filtros: o deploy de um flow com eles e recusado. Use caminhos distintos por operacao.
+            </p>
             <div className="grid grid-cols-3 gap-2">
               <div className="space-y-1">
                 <Label className="text-[10px] text-muted-foreground">Operation</Label>

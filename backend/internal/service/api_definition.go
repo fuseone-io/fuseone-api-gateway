@@ -142,6 +142,10 @@ func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID u
 	if existing == nil {
 		return nil, fmt.Errorf("not found")
 	}
+	// Before anything is written to the gateway.
+	if err := refuseGraphQLMatch(existing.Definition); err != nil {
+		return nil, err
+	}
 
 	// One environment for the gateway and the deployment record: without
 	// one named, the default.

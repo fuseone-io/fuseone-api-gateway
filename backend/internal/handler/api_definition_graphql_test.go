@@ -1,0 +1,45 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+package handler
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
+
+	"github.com/fuseone/api-gateway/internal/middleware"
+	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
+	"github.com/fuseone/api-gateway/internal/service"
+	"github.com/fuseone/api-gateway/internal/testdb"
+)
+
+// A flow with a GraphQL filter is the user's to change: 422, not 500.
+func TestDeployWithGraphQLMatchingIsUnprocessable(t *testing.T) {
+	pool, _ := testdb.Pool(t)
+	ctx := context.Background()
+	env := testdb.Env(t, pool, "gql")
+	reg := service.NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop())
+	reg.SetStore(repository.NewGatewayConfigRepository(pool))
+	defs := repository.NewApiDefinitionRepository(pool)
+	svc := service.NewApiDefinitionService(defs, repository.NewApiDeploymentRepository(pool), reg, nil, zap.NewNop())
+	h := NewApiDefinitionHandler(svc, middleware.NewAuditLogger(repository.NewAuditRepository(pool), zap.NewNop()))
+	api := &model.ApiDefinition{Name: "example", SyncStatus: "draft", Version: "v1", LifecycleStatus: model.LifecycleDraft,
+		Definition: json.RawMessage(`{"name":"example","endpoint":{"nodes":{"example:80":1}},"flows":[{"id":"f1","name":"query",` +
+			`"entrypoint":{"uri":"/graphql","methods":["POST"],"graphql":{"operation":"query"}},"policies":[]}]}`)}
+	if err := defs.Create(ctx, api); err != nil {
+		t.Fatal(err)
+	}
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set(middleware.EnvironmentIDKey, env) })
+	r.POST("/api/apis/:id/deploy", h.Deploy)
+	w := credentialsRequest(t, r, "POST", "/api/apis/"+api.ID.String()+"/deploy", map[string]any{})
+	if w.Code != 422 || !strings.Contains(w.Body.String(), "GRAPHQL_MATCH_UNSUPPORTED") || !strings.Contains(w.Body.String(), "GraphQL") {
+		t.Fatalf("deploy: %d %s", w.Code, w.Body)
+	}
+}
