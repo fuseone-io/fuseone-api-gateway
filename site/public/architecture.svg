@@ -60,7 +60,7 @@
 <rect x="456" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="506.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">AI proxy</text>
 <rect x="568" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="618.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Callouts</text>
 <rect x="680" y="296" width="100" height="30" rx="15.0" fill="#ffffff" fill-opacity="0.18"/><text x="730.0" y="316.0" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="500" fill="#eef3fc" text-anchor="middle">Tracing</text>
-<text x="344" y="358" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.8" text-anchor="start">79 plugins · JavaScript scripts · OpenTelemetry</text>
+<text x="344" y="358" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13" font-weight="400" fill="#ffffff" fill-opacity="0.8" text-anchor="start">75+ plugins · JavaScript scripts · OpenTelemetry</text>
 <rect x="896" y="162" width="320" height="70" rx="14" fill="#11223d" stroke="#24426e"/>
 <rect x="896" y="176" width="4" height="42" rx="2" fill="#4f9dff"/>
 <text x="916" y="192" font-family="Inter, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="600" fill="#eef3fc" text-anchor="start">Your services</text>
