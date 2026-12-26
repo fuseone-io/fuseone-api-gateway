@@ -1352,7 +1352,7 @@ export const api = {
     request<{ data: { added: string[]; modified: string[]; deleted: string[] } }>(`/api/backup/restore/${sha}/preview`).then((r) => r.data),
 
   restoreBackup: (sha: string, dryRun?: boolean) =>
-    request<{ data: { message: string; applied: number } }>("/api/backup/restore", {
+    request<{ data: { message: string; applied: number; skipped?: string[] } }>("/api/backup/restore", {
       method: "POST",
       body: JSON.stringify({ sha, dry_run: dryRun }),
     }).then((r) => r.data),

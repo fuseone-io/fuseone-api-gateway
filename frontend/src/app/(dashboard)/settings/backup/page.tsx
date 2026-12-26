@@ -221,6 +221,7 @@ export default function BackupContent() {
     try {
       const result = await api.restoreBackup(sha)
       toast.success(t("restoreSuccess", { message: result.message, count: result.applied }))
+      if (result.skipped?.length) toast.warning(t("restoreSkipped", { items: result.skipped.join("; ") }))
       setRestoreConfirmSha(null)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("failedToRestore"))

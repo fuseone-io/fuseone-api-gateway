@@ -5,7 +5,6 @@ package service
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,13 +35,6 @@ type BackupCommit struct {
 	Author  string    `json:"author"`
 }
 
-// BackupManifest is written as manifest.json in the backup repo.
-type BackupManifest struct {
-	Version   string    `json:"version"`
-	Timestamp time.Time `json:"timestamp"`
-	Instance  string    `json:"instance"`
-}
-
 // BackupPreview shows what a restore would change.
 type BackupPreview struct {
 	Added    []string `json:"added"`
@@ -50,28 +42,35 @@ type BackupPreview struct {
 	Deleted  []string `json:"deleted"`
 }
 
-// BackupService handles git-based backup and restore.
+// BackupService handles git-based backup and restore of every environment.
 type BackupService struct {
 	settingsRepo *repository.SettingsRepository
-	apisix       *APISIXClient
 	crypto       *CryptoService
 	logger       *zap.Logger
 	workDir      string
+
+	envs    BackupEnvironments
+	store   BackupStore
+	clients BackupClients
 }
 
 func NewBackupService(
 	settingsRepo *repository.SettingsRepository,
-	apisix *APISIXClient,
 	crypto *CryptoService,
 	logger *zap.Logger,
 ) *BackupService {
 	return &BackupService{
 		settingsRepo: settingsRepo,
-		apisix:       apisix,
 		crypto:       crypto,
 		logger:       logger,
 		workDir:      filepath.Join(os.TempDir(), "fuseone-backup"),
 	}
+}
+
+// SetEnvironments sets where the environments and their resources are:
+// fuseone-gw's store, or each APISIX environment's Admin API.
+func (s *BackupService) SetEnvironments(envs BackupEnvironments, store BackupStore, clients BackupClients) {
+	s.envs, s.store, s.clients = envs, store, clients
 }
 
 func (s *BackupService) auth(token string) *http.BasicAuth {
@@ -127,60 +126,14 @@ func (s *BackupService) CreateBackup(ctx context.Context, cfg BackupConfig) (*Ba
 		return nil, fmt.Errorf("worktree: %w", err)
 	}
 
-	// Collect and write APISIX resources
-	apisixResources := []string{
-		"routes", "services", "upstreams", "consumers",
-		"ssls", "global_rules", "plugin_configs", "stream_routes", "protos",
+	// every environment's resources, and the manifest
+	if err := s.collect(ctx, dir); err != nil {
+		return nil, err
 	}
 
-	apisixDir := filepath.Join(dir, "apisix")
-	os.MkdirAll(apisixDir, 0755)
-
-	for _, resource := range apisixResources {
-		data, err := s.apisix.List(ctx, resource)
-		if err != nil {
-			s.logger.Warn("failed to list resource", zap.String("resource", resource), zap.Error(err))
-			continue
-		}
-
-		jsonBytes, err := json.MarshalIndent(data, "", "  ")
-		if err != nil {
-			continue
-		}
-
-		filename := filepath.Join(apisixDir, resource+".json")
-		if err := os.WriteFile(filename, jsonBytes, 0644); err != nil {
-			return nil, fmt.Errorf("write %s: %w", resource, err)
-		}
-	}
-
-	// Collect database settings
-	dbDir := filepath.Join(dir, "database")
-	os.MkdirAll(dbDir, 0755)
-
-	dbTables := []string{
-		"system_settings", "environments",
-	}
-	for _, table := range dbTables {
-		value, err := s.settingsRepo.Get(ctx, table)
-		if err != nil || value == nil {
-			continue
-		}
-		filename := filepath.Join(dbDir, table+".json")
-		os.WriteFile(filename, value, 0644)
-	}
-
-	// Write manifest
-	manifest := BackupManifest{
-		Version:   "1.0",
-		Timestamp: time.Now().UTC(),
-		Instance:  "fuseone-api-gateway",
-	}
-	manifestBytes, _ := json.MarshalIndent(manifest, "", "  ")
-	os.WriteFile(filepath.Join(dir, "manifest.json"), manifestBytes, 0644)
-
-	// Stage all files
-	if _, err := wt.Add("."); err != nil {
+	// Stage all files, removals included: a resource gone since the last
+	// backup is gone from this one
+	if err := wt.AddWithOptions(&git.AddOptions{All: true}); err != nil {
 		return nil, fmt.Errorf("git add: %w", err)
 	}
 
@@ -332,10 +285,10 @@ func (s *BackupService) PreviewRestore(ctx context.Context, cfg BackupConfig, sh
 }
 
 // Restore applies the backup from a specific commit.
-func (s *BackupService) Restore(ctx context.Context, cfg BackupConfig, sha string) (int, error) {
+func (s *BackupService) Restore(ctx context.Context, cfg BackupConfig, sha string) (*RestoreResult, error) {
 	dir, err := os.MkdirTemp("", "fuseone-backup-restore-*")
 	if err != nil {
-		return 0, fmt.Errorf("create temp dir: %w", err)
+		return nil, fmt.Errorf("create temp dir: %w", err)
 	}
 	defer os.RemoveAll(dir)
 
@@ -346,13 +299,13 @@ func (s *BackupService) Restore(ctx context.Context, cfg BackupConfig, sha strin
 		ReferenceName: plumbing.NewBranchReferenceName(cfg.Branch),
 	})
 	if err != nil {
-		return 0, fmt.Errorf("clone: %w", err)
+		return nil, fmt.Errorf("clone: %w", err)
 	}
 
 	// Find and checkout the commit
 	commitIter, err := repo.CommitObjects()
 	if err != nil {
-		return 0, fmt.Errorf("commit objects: %w", err)
+		return nil, fmt.Errorf("commit objects: %w", err)
 	}
 
 	var targetHash plumbing.Hash
@@ -367,53 +320,17 @@ func (s *BackupService) Restore(ctx context.Context, cfg BackupConfig, sha strin
 	})
 
 	if !found {
-		return 0, fmt.Errorf("commit %s not found", sha)
+		return nil, fmt.Errorf("commit %s not found", sha)
 	}
 
 	wt, err := repo.Worktree()
 	if err != nil {
-		return 0, fmt.Errorf("worktree: %w", err)
+		return nil, fmt.Errorf("worktree: %w", err)
 	}
 
 	if err := wt.Checkout(&git.CheckoutOptions{Hash: targetHash}); err != nil {
-		return 0, fmt.Errorf("checkout: %w", err)
+		return nil, fmt.Errorf("checkout: %w", err)
 	}
 
-	applied := 0
-
-	// Restore APISIX resources in order: upstreams -> services -> routes (dependency order)
-	restoreOrder := []string{
-		"protos", "upstreams", "services", "consumers",
-		"global_rules", "plugin_configs",
-		"routes", "stream_routes", "ssls",
-	}
-
-	for _, resource := range restoreOrder {
-		filename := filepath.Join(dir, "apisix", resource+".json")
-		data, err := os.ReadFile(filename)
-		if err != nil {
-			continue
-		}
-
-		var listResp APISIXListResponse
-		if err := json.Unmarshal(data, &listResp); err != nil {
-			s.logger.Warn("failed to unmarshal backup resource", zap.String("resource", resource), zap.Error(err))
-			continue
-		}
-
-		for _, node := range listResp.List {
-			// Extract ID from the key (e.g., "/apisix/routes/123" -> "123")
-			id := filepath.Base(node.Key)
-			if _, err := s.apisix.Update(ctx, resource, id, node.Value); err != nil {
-				s.logger.Warn("failed to restore resource",
-					zap.String("resource", resource),
-					zap.String("id", id),
-					zap.Error(err))
-				continue
-			}
-			applied++
-		}
-	}
-
-	return applied, nil
+	return s.apply(ctx, dir)
 }
