@@ -1,0 +1,132 @@
+{{- if .Values.gateway.enabled }}
+# fuseone-gw data planes of one environment: they follow the control plane
+# (gRPC, mTLS) with the data plane certificate in gateway.certificate. The
+# replicas share that certificate, so the console lists them as one data
+# plane; give each environment (or each group to tell apart) its own release
+# values and certificate.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fuseone.fullname" . }}-gateway
+  labels:
+    {{- include "fuseone.gateway.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.gateway.replicas }}
+  selector:
+    matchLabels:
+      {{- include "fuseone.gateway.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fuseone.gateway.selectorLabels" . | nindent 8 }}
+      {{- with .Values.gateway.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ add .Values.gateway.shutdownGraceSecs 15 }}
+      containers:
+        - name: gateway
+          image: "{{ .Values.gateway.image.repository }}:{{ .Values.gateway.image.tag }}"
+          imagePullPolicy: {{ .Values.gateway.image.pullPolicy }}
+          env:
+            - name: FUSEONE_GW_CONTROL_PLANE
+              value: {{ include "fuseone.controlPlane.address" . | quote }}
+            {{- with .Values.gateway.controlPlane.serverName }}
+            - name: FUSEONE_GW_CONTROL_PLANE_SERVER_NAME
+              value: {{ . | quote }}
+            {{- end }}
+            - name: FUSEONE_GW_CONTROL_PLANE_CA
+              value: /dp/ca.crt
+            - name: FUSEONE_GW_CONTROL_PLANE_CERT
+              value: /dp/tls.crt
+            - name: FUSEONE_GW_CONTROL_PLANE_KEY
+              value: /dp/tls.key
+            - name: FUSEONE_GW_CONTROL_PLANE_CACHE
+              value: /cache/config.json
+            - name: FUSEONE_GW_LISTEN
+              value: "0.0.0.0:{{ .Values.gateway.ports.http }}"
+            {{- if .Values.gateway.tls.enabled }}
+            - name: FUSEONE_GW_LISTEN_TLS
+              value: "0.0.0.0:{{ .Values.gateway.ports.https }}"
+            {{- end }}
+            - name: FUSEONE_GW_METRICS_LISTEN
+              value: "0.0.0.0:{{ .Values.gateway.ports.metrics }}"
+            - name: FUSEONE_GW_SHUTDOWN_GRACE_SECS
+              value: {{ .Values.gateway.shutdownGraceSecs | quote }}
+            {{- if .Values.logstore.enabled }}
+            - name: FUSEONE_GW_LOG_STORE
+              value: {{ include "fuseone.logstore.url" . | quote }}
+            - name: FUSEONE_GW_LOG_STORE_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ include "fuseone.logstore.secretName" . }}, key: ingest-token}
+            {{- end }}
+            - name: RUST_LOG
+              value: {{ .Values.gateway.logLevel | quote }}
+            {{- with .Values.gateway.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.ports.http }}
+              protocol: TCP
+            {{- if .Values.gateway.tls.enabled }}
+            - name: https
+              containerPort: {{ .Values.gateway.ports.https }}
+              protocol: TCP
+            {{- end }}
+            - name: metrics
+              containerPort: {{ .Values.gateway.ports.metrics }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket: {port: http}
+            periodSeconds: 5
+          livenessProbe:
+            tcpSocket: {port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          volumeMounts:
+            - name: dp
+              mountPath: /dp
+              readOnly: true
+            - name: cache
+              mountPath: /cache
+          resources:
+            {{- toYaml .Values.gateway.resources | nindent 12 }}
+          {{- with .Values.gateway.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        # tls.crt, tls.key, ca.crt: `control-plane dp issue --env <env>`
+        - name: dp
+          secret:
+            secretName: {{ required "gateway.certificate.existingSecret is required: a Secret with tls.crt, tls.key and ca.crt from `control-plane dp issue`" .Values.gateway.certificate.existingSecret }}
+            defaultMode: 0440
+        # the last configuration, served after a restart while the control
+        # plane is away (it holds TLS keys: the pod's own, in memory)
+        - name: cache
+          emptyDir:
+            medium: Memory
+            sizeLimit: 64Mi
+      {{- with .Values.gateway.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.gateway.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

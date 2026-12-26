@@ -1,0 +1,97 @@
+{{- if .Values.controlPlane.enabled }}
+{{- if not .Values.backend.enabled }}
+{{- fail "controlPlane.enabled needs backend.enabled: the control plane reads the backend's database (its ConfigMap and Secret)" }}
+{{- end }}
+# The control plane: streams each environment's configuration, kept in
+# Postgres, to its fuseone-gw data planes over mutually authenticated gRPC.
+# It reads the backend's database settings and GATEWAY_CONFIG_KEY.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "fuseone.fullname" . }}-control-plane
+  labels:
+    {{- include "fuseone.controlPlane.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.controlPlane.replicas }}
+  selector:
+    matchLabels:
+      {{- include "fuseone.controlPlane.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "fuseone.controlPlane.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/backend/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/backend/secret.yaml") . | sha256sum }}
+    spec:
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlPlane.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: control-plane
+          image: "{{ .Values.controlPlane.image.repository }}:{{ .Values.controlPlane.image.tag }}"
+          imagePullPolicy: {{ .Values.controlPlane.image.pullPolicy }}
+          args: ["serve"]
+          envFrom:
+            - configMapRef:
+                name: {{ include "fuseone.fullname" . }}-backend
+            - secretRef:
+                name: {{ include "fuseone.fullname" . }}-backend
+          env:
+            - name: CONTROL_PLANE_LISTEN
+              value: ":{{ .Values.controlPlane.service.port }}"
+            - name: CONTROL_PLANE_PKI_DIR
+              value: /pki
+            {{- with .Values.controlPlane.geoipDownloadURL }}
+            - name: GEOIP_DOWNLOAD_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.controlPlane.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          ports:
+            - name: grpc
+              containerPort: {{ .Values.controlPlane.service.port }}
+              protocol: TCP
+          readinessProbe:
+            tcpSocket: {port: grpc}
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: {port: grpc}
+            initialDelaySeconds: 10
+            periodSeconds: 20
+          volumeMounts:
+            - name: pki
+              mountPath: /pki
+              readOnly: true
+          resources:
+            {{- toYaml .Values.controlPlane.resources | nindent 12 }}
+          {{- with .Values.controlPlane.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        # ca.crt, server.crt, server.key: `control-plane ca init` and
+        # `control-plane server-cert`; the CA key stays out of the cluster
+        - name: pki
+          secret:
+            secretName: {{ required "controlPlane.pki.existingSecret is required: a Secret with ca.crt, server.crt and server.key" .Values.controlPlane.pki.existingSecret }}
+            defaultMode: 0440
+      {{- with .Values.controlPlane.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlPlane.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.controlPlane.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,31 @@
+# FuseOne API Gateway on fuseone-gw: console, control plane and data planes,
+# no APISIX and no etcd. Set each environment's engine to fuseone-gw in the
+# console (Settings > Environments): the console then writes Postgres alone.
+#
+#   helm install fuseone . -f values-fuseone-gw.yaml \
+#     --set controlPlane.pki.existingSecret=fuseone-cp-pki \
+#     --set gateway.certificate.existingSecret=fuseone-gw-default \
+#     --set backend.secrets.gatewayConfigKey=$(openssl rand -hex 32)
+#
+# See controlPlane and gateway in values.yaml for making those Secrets.
+
+apisix:
+  enabled: false
+
+etcd:
+  enabled: false
+
+backend:
+  config:
+    # The built-in analytics scrape this address. Through the Service it
+    # reaches one pod at a time, so keep one gateway replica with it; for
+    # more, use an external Prometheus (Settings > Analytics), which scrapes
+    # each pod (see gateway.podAnnotations).
+    metricsScrapeURL: "http://fuseone-gateway:9091/metrics"
+
+controlPlane:
+  enabled: true
+
+gateway:
+  enabled: true
+  replicas: 1

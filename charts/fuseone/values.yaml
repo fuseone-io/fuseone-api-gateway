@@ -78,6 +78,11 @@ backend:
     dbPassword: "gateway"
     jwtSecret: ""          # auto-generated if empty
     apisixApiKey: "fuseone-gateway-admin-key"
+    # GATEWAY_CONFIG_KEY (32 bytes, base64 or hex): seals certificate keys
+    # and secret credentials in Postgres. The control plane uses the same
+    # one to stream them; without it, certificates reach the data planes
+    # without their keys.
+    gatewayConfigKey: ""
 
   nodeSelector: {}
   tolerations: []
@@ -191,6 +196,153 @@ eventGateway:
   secrets:
     dbUser: ""
     dbPassword: ""
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+# =============================================================================
+# Control plane — streams each environment's configuration (in Postgres) to
+# its fuseone-gw data planes over gRPC with mutual TLS. No etcd.
+#
+# Needs backend.enabled (it reads the backend's database settings and
+# GATEWAY_CONFIG_KEY) and a Secret with its PKI, made outside the cluster:
+#   control-plane ca init                 # ca.crt, ca.key: keep the key offline
+#   control-plane server-cert --hosts <release>-control-plane,cp.example.com
+#   kubectl create secret generic fuseone-cp-pki \
+#     --from-file=ca.crt --from-file=server.crt --from-file=server.key
+#
+# The control-plane image is the backend Dockerfile's `control-plane`
+# target; it is not published yet.
+# =============================================================================
+controlPlane:
+  enabled: false
+
+  image:
+    repository: devopsfuseone/fuseone-control-plane
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+  replicas: 2
+
+  pki:
+    # Secret with ca.crt, server.crt and server.key
+    existingSecret: ""
+
+  service:
+    # LoadBalancer (or NodePort) when data planes run outside the cluster;
+    # the server certificate must name the address they dial.
+    type: ClusterIP
+    port: 9443
+    annotations: {}
+
+  # Where the GeoIP databases are fetched from for the data planes ("" for
+  # the control plane's default, MaxMind's downloads).
+  geoipDownloadURL: ""
+
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+# =============================================================================
+# Gateway — fuseone-gw data planes of one environment, fed by the control
+# plane. They open no port to it and hold no database credentials.
+#
+# Needs a Secret with the data plane's certificate, issued for the
+# environment outside the cluster:
+#   control-plane dp issue --env prod --name prod-edge --out dp/
+#   kubectl create secret generic fuseone-gw-prod \
+#     --from-file=tls.crt=dp/prod-edge.crt --from-file=tls.key=dp/prod-edge.key \
+#     --from-file=ca.crt=dp/ca.crt
+# The replicas share it: the console lists them as one data plane. For more
+# environments, install the chart again with gateway.enabled only (and
+# gateway.controlPlane.address pointing at this release's control plane).
+#
+# The fuseone-gw image is not published yet: build it from gateway/Dockerfile.
+# =============================================================================
+gateway:
+  enabled: false
+
+  image:
+    repository: devopsfuseone/fuseone-gw
+    tag: "latest"
+    pullPolicy: IfNotPresent
+
+  replicas: 2
+
+  certificate:
+    # Secret with tls.crt, tls.key and ca.crt
+    existingSecret: ""
+
+  controlPlane:
+    # host:port; "" for this release's control plane Service
+    address: ""
+    # the name to check in the control plane's certificate, when it is not
+    # the address's host
+    serverName: ""
+
+  ports:
+    http: 9080
+    https: 9443
+    metrics: 9091
+
+  # HTTPS listener: certificates come from the console (SSL), through the
+  # control plane
+  tls:
+    enabled: false
+
+  service:
+    type: ClusterIP
+    httpPort: 80
+    httpsPort: 443
+    annotations: {}
+
+  # Prometheus scrapes each pod (an external Prometheus backend reads them)
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "9091"
+    prometheus.io/path: /metrics
+
+  # seconds in-flight requests get to finish on shutdown
+  shutdownGraceSecs: 30
+  logLevel: warn
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+  # distroless nonroot (65532); on OpenShift set podSecurityContext to {}
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
   nodeSelector: {}
   tolerations: []
