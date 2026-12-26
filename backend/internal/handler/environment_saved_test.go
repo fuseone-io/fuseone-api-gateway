@@ -59,10 +59,10 @@ func TestASavedEnvironmentIsHandedOn(t *testing.T) {
 	id := saved[0].ID
 	mu.Unlock()
 
-	send(http.MethodPut, "/environments/"+id.String(), `{"engine":"apisix","admin_url":"http://apisix:9180"}`)
+	send(http.MethodPut, "/environments/"+id.String(), `{"metrics_url":"http://edge-gw:9091/metrics"}`)
 	mu.Lock()
 	defer mu.Unlock()
-	if len(saved) != 2 || saved[1].ID != id || saved[1].Engine != "apisix" {
+	if len(saved) != 2 || saved[1].ID != id || saved[1].MetricsURL != "http://edge-gw:9091/metrics" {
 		t.Fatalf("after update: %+v", saved)
 	}
 }

@@ -4,22 +4,16 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/go-git/go-git/v5"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
 )
@@ -84,84 +78,6 @@ func TestBackupGWProtectsExistingPlainCredentials(t *testing.T) {
 				t.Fatal("backup lost the credential")
 			}
 		})
-	}
-}
-
-func TestBackupAdminRefusalKeepsCredentialsOutOfReports(t *testing.T) {
-	s := newBackupSetup(t)
-	ctx := context.Background()
-	sealer := sealing.New("destination")
-	sealed, err := sealer.SealSecretCredentials("vault/sample", json.RawMessage(`{"id":"vault/sample","token":"test-marker-only"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var opened atomic.Bool
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Token string `json:"token"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-			w.WriteHeader(400)
-			return
-		}
-		opened.Store(body.Token == "test-marker-only")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(APISIXErrorResponse{ErrorMsg: "rejected value " + body.Token})
-	}))
-	defer srv.Close()
-	var log bytes.Buffer
-	logger := zap.New(zapcore.NewCore(zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig()), zapcore.AddSync(&log), zap.DebugLevel))
-	s.svc.logger = logger
-	c := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, logger)
-	c.SetSealer(sealer)
-	s.svc.clients = adminClients{s.apisixEnv: c}
-	env, err := repository.NewEnvironmentRepository(s.pool).GetByID(ctx, s.apisixEnv)
-	if err != nil || env == nil {
-		t.Fatal("missing environment")
-	}
-	result := new(RestoreResult)
-	s.svc.restoreInto(ctx, *env, map[string]map[string]json.RawMessage{"secrets": {"vault/sample": sealed}}, result)
-	if !opened.Load() || len(result.Skipped) != 1 || result.Applied != 0 {
-		t.Fatal("expected the Admin API to reject the opened value")
-	}
-	if strings.Contains(result.Skipped[0], "test-marker-only") {
-		t.Error("the rejected credential appeared in skipped")
-	}
-	if strings.Contains(log.String(), "test-marker-only") {
-		t.Error("the rejected credential appeared in logs")
-	}
-}
-
-func TestBackupAdminChecksKeysBeforeTheFirstWrite(t *testing.T) {
-	s := newBackupSetup(t)
-	ctx := context.Background()
-	var puts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut {
-			puts.Add(1)
-		}
-		_, _ = w.Write([]byte(`{}`))
-	}))
-	defer srv.Close()
-	c := NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())
-	c.SetSealer(sealing.New("destination"))
-	s.svc.clients = adminClients{s.apisixEnv: c}
-	env, err := repository.NewEnvironmentRepository(s.pool).GetByID(ctx, s.apisixEnv)
-	if err != nil || env == nil {
-		t.Fatal("missing environment")
-	}
-	manager, err := sealing.New("source").SealSecretCredentials("vault/sample", json.RawMessage(`{"id":"vault/sample","token":"test-marker-only"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	result := new(RestoreResult)
-	s.svc.restoreInto(ctx, *env, map[string]map[string]json.RawMessage{
-		"secrets": {"vault/sample": manager},
-		"routes":  {"r1": json.RawMessage(`{"id":"r1","uri":"/a"}`)},
-	}, result)
-	if puts.Load() != 0 || result.Applied != 0 || len(result.Skipped) == 0 {
-		t.Fatalf("unreadable credential but sent %d PUTs, applied %d, skipped %d", puts.Load(), result.Applied, len(result.Skipped))
 	}
 }
 

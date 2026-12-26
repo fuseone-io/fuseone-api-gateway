@@ -124,46 +124,6 @@ func (r *GatewayConfigRepository) Put(ctx context.Context, env uuid.UUID, kind, 
 	})
 }
 
-// recordAPISIX locks the environment before touching the revision, in
-// the same order as a cascading environment deletion. An engine switch
-// must wait until the recording completes. A late reply is ignored.
-func (r *GatewayConfigRepository) recordAPISIX(ctx context.Context, env uuid.UUID, w Write) (bool, error) {
-	if err := checkKind(w.Kind); err != nil {
-		return false, err
-	}
-	tx, err := r.pool.Begin(ctx)
-	if err != nil {
-		return false, err
-	}
-	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
-
-	var engine string
-	err = tx.QueryRow(ctx, `SELECT engine FROM environments WHERE id = $1 FOR SHARE`, env).Scan(&engine)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil || engine != "apisix" {
-		return false, err
-	}
-	_, err = changeAndCommit(ctx, tx, env, func(tx pgx.Tx, next int64) (bool, error) {
-		return applyWrite(ctx, tx, env, next, w)
-	})
-	return err == nil, err
-}
-
-// RecordAPISIXPut is Put for a resource an APISIX Admin API holds: nothing
-// is written (false) if env has moved off APISIX meanwhile, since its store
-// is then the configuration itself and the APISIX one is stale.
-func (r *GatewayConfigRepository) RecordAPISIXPut(ctx context.Context, env uuid.UUID, kind, id string, value json.RawMessage) (bool, error) {
-	return r.recordAPISIX(ctx, env, Write{Kind: kind, ID: id, Value: value})
-}
-
-// RecordAPISIXDelete is Delete for a resource deleted from an APISIX Admin
-// API, with RecordAPISIXPut's guard.
-func (r *GatewayConfigRepository) RecordAPISIXDelete(ctx context.Context, env uuid.UUID, kind, id string) (bool, error) {
-	return r.recordAPISIX(ctx, env, Write{Kind: kind, ID: id, Delete: true})
-}
-
 // ErrExists: Insert found a resource with that id.
 var ErrExists = errors.New("a resource with this id exists")
 

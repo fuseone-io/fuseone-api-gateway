@@ -6,52 +6,18 @@ package service
 import (
 	"context"
 	"encoding/json"
-	"io"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/testdb"
 )
-
-// backupAdmin is an APISIX Admin API serving routes, recording the PUTs.
-type backupAdmin struct {
-	mu     sync.Mutex
-	routes map[string]string
-	puts   map[string]string
-}
-
-func (f *backupAdmin) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	kind, id, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/apisix/admin/"), "/")
-	switch {
-	case r.Method == http.MethodGet && id == "":
-		list := []APISIXNode{}
-		if kind == "routes" {
-			for id, v := range f.routes {
-				list = append(list, APISIXNode{Key: "/apisix/routes/" + id, Value: json.RawMessage(v)})
-			}
-		}
-		_ = json.NewEncoder(w).Encode(APISIXListResponse{List: list, Total: len(list)})
-	case r.Method == http.MethodPut:
-		body, _ := io.ReadAll(r.Body)
-		f.puts[kind+"/"+id] = string(body)
-		_, _ = w.Write([]byte(`{"key":"/apisix/` + kind + `/` + id + `","value":` + string(body) + `}`))
-	default:
-		w.WriteHeader(http.StatusNotFound)
-	}
-}
 
 // adminClients gives each environment's Admin API client.
 type adminClients map[uuid.UUID]*APISIXClient
@@ -61,15 +27,14 @@ func (c adminClients) GetClient(_ context.Context, env uuid.UUID) (*APISIXClient
 }
 
 type backupSetup struct {
-	pool          *pgxpool.Pool
-	store         *repository.GatewayConfigRepository
-	gw, apisixEnv uuid.UUID
-	admin         *backupAdmin
-	svc           *BackupService
+	pool      *pgxpool.Pool
+	store     *repository.GatewayConfigRepository
+	gw, other uuid.UUID
+	svc       *BackupService
 }
 
-// newBackupSetup: a fuseone-gw environment (the default) and an APISIX one
-// behind a fake Admin API.
+// newBackupSetup: two environments, bk-gw the default, bk-other with the
+// route a1.
 func newBackupSetup(t *testing.T) *backupSetup {
 	t.Helper()
 	ctx := context.Background()
@@ -78,22 +43,19 @@ func newBackupSetup(t *testing.T) *backupSetup {
 		t.Fatal(err)
 	}
 	gw := testdb.Env(t, pool, "bk-gw")
-	apisixEnv := testdb.Env(t, pool, "bk-apisix")
-	if _, err := pool.Exec(ctx, `UPDATE environments SET engine = 'fuseone-gw', is_default = true WHERE id = $1`, gw); err != nil {
+	other := testdb.Env(t, pool, "bk-other")
+	if _, err := pool.Exec(ctx, `UPDATE environments SET is_default = true WHERE id = $1`, gw); err != nil {
 		t.Fatal(err)
 	}
 	// the environments the migrations seed are not part of these tests
-	if _, err := pool.Exec(ctx, `DELETE FROM environments WHERE id <> ALL($1)`, []uuid.UUID{gw, apisixEnv}); err != nil {
+	if _, err := pool.Exec(ctx, `DELETE FROM environments WHERE id <> ALL($1)`, []uuid.UUID{gw, other}); err != nil {
 		t.Fatal(err)
 	}
-	admin := &backupAdmin{routes: map[string]string{"a1": `{"id":"a1","uri":"/apisix"}`}, puts: map[string]string{}}
-	srv := httptest.NewServer(admin)
-	t.Cleanup(srv.Close)
 	store := repository.NewGatewayConfigRepository(pool)
-	clients := adminClients{apisixEnv: NewAPISIXClient(&config.APISIXConfig{AdminURL: srv.URL}, zap.NewNop())}
+	storePut(t, store, other, "routes", "a1", `{"id":"a1","uri":"/other"}`)
 	svc := NewBackupService(repository.NewSettingsRepository(pool), nil, zap.NewNop())
-	svc.SetEnvironments(repository.NewEnvironmentRepository(pool), store, clients)
-	return &backupSetup{pool: pool, store: store, gw: gw, apisixEnv: apisixEnv, admin: admin, svc: svc}
+	svc.SetEnvironments(repository.NewEnvironmentRepository(pool), store, adminClients{})
+	return &backupSetup{pool: pool, store: store, gw: gw, other: other, svc: svc}
 }
 
 func storePut(t *testing.T, store *repository.GatewayConfigRepository, env uuid.UUID, kind, id, value string) {
@@ -134,7 +96,7 @@ func TestABackupCarriesEveryEnvironmentAndKind(t *testing.T) {
 	for _, e := range manifest.Environments {
 		engines[e.Slug] = e.Engine
 	}
-	if engines["bk-gw"] != EngineFuseoneGW || engines["bk-apisix"] != "apisix" {
+	if engines["bk-gw"] != EngineFuseoneGW || engines["bk-other"] != EngineFuseoneGW {
 		t.Fatalf("environments %v", manifest.Environments)
 	}
 	for kind, id := range map[string]string{"routes": "r1", "platform_flows": "f1", "lists": "l1"} {
@@ -145,9 +107,9 @@ func TestABackupCarriesEveryEnvironmentAndKind(t *testing.T) {
 		}
 	}
 	var routes map[string]json.RawMessage
-	readJSON(t, filepath.Join(dir, "environments", "bk-apisix", "routes.json"), &routes)
+	readJSON(t, filepath.Join(dir, "environments", "bk-other", "routes.json"), &routes)
 	if _, ok := routes["a1"]; !ok {
-		t.Errorf("bk-apisix routes: %v", routes)
+		t.Errorf("bk-other routes: %v", routes)
 	}
 }
 
@@ -195,8 +157,8 @@ func TestARestorePutsEachEnvironmentBack(t *testing.T) {
 	if after, _ := s.store.Revision(ctx, s.gw); after != before+1 {
 		t.Errorf("revision %d → %d: a restore is one revision", before, after)
 	}
-	if got := s.admin.puts["routes/a1"]; !strings.Contains(got, "/apisix") {
-		t.Errorf("APISIX route a1 put: %q", got)
+	if v, _, _ := s.store.Get(ctx, s.other, "routes", "a1"); !strings.Contains(string(v), "/other") {
+		t.Errorf("route a1 of bk-other: %s", v)
 	}
 	if result.Applied != 3 {
 		t.Errorf("applied %d, want 3", result.Applied)

@@ -37,18 +37,16 @@ console ──► gateway-api ──► APISIX Admin API (environments on apisix
              Postgres ──NOTIFY──► control-plane ══gRPC, mTLS══► fuseone-gw × N
 ```
 
-- **Engine.** Each environment says where the console writes (Settings > Environments):
-  `apisix` writes through its Admin API and records each change in Postgres;
-  `fuseone-gw` writes Postgres alone and needs no APISIX. The gateway-api answers the
-  Admin API requests of a `fuseone-gw` environment itself, as APISIX does: ids for new
+- **Store.** The console writes each environment's configuration to Postgres alone; no
+  APISIX is needed (an install with environments still on APISIX moves them first, see
+  *Moving off APISIX* in the root README). The gateway-api answers the console's
+  Admin API requests itself, as APISIX does: ids for new
   resources, `create_time`/`update_time`, PATCH as a merge, references that must exist
   (`upstream_id`, `service_id`, `plugin_config_id`, `group_id`) and resources that cannot be
   deleted while used, certificate keys sealed and never read back. Plugins only fuseone-gw
   has (`script`, `client-cert`, `hmac-signature`, `client-ip-allowlist`,
   `geoip-restriction`, `oidc-jwt`...) are saved there. Plugin settings are checked by the
   data planes as they build each revision, and reported (see *Changes*).
-  Since `apisix` environments are recorded too, moving one to `fuseone-gw` keeps its
-  configuration; `control-plane import` then refuses to overwrite it without `--force`.
 
 - **Identity.** Each data plane has its own client certificate from the control plane's CA
   (`control-plane dp issue --env prod --name edge-1`). The certificate's serial says
@@ -95,8 +93,7 @@ Setting it up, with the gateway-api's database:
 ```bash
 control-plane ca init                            # pki/ca.crt, pki/ca.key (keep it offline)
 control-plane server-cert --hosts cp.example.com
-# Supply the same GATEWAY_CONFIG_KEY as the gateway-api to both import and serve.
-control-plane import --env prod                  # first copy of the environment from APISIX
+# Supply the same GATEWAY_CONFIG_KEY as the gateway-api to serve.
 control-plane dp issue --env prod --name edge-1  # edge-1.crt, edge-1.key, ca.crt
 control-plane serve                              # :9443
 ```
@@ -216,14 +213,13 @@ A manager's credentials can themselves be `$env://` references, so that
 neither etcd nor Postgres holds them. With the control plane, Postgres keeps
 the references and each data plane resolves them.
 
-Set `GATEWAY_CONFIG_KEY` on the gateway-api, `control-plane import` and
-`control-plane serve`. With this key, the gateway-api and the import command
-seal the Vault `token`, AWS `secret_access_key` and `session_token`, and GCP
-`auth_config.private_key` before writing them to Postgres. The API masks
-these values on reads. The gateway-api also migrates existing plaintext
-credentials on startup. Without the key, the gateway-api and import command
-warn and store new credentials as received. Earlier backups may still hold
-plaintext values.
+Set `GATEWAY_CONFIG_KEY` on the gateway-api and `control-plane serve`.
+With this key, the gateway-api seals the Vault `token`, AWS
+`secret_access_key` and `session_token`, and GCP `auth_config.private_key`
+before writing them to Postgres. The API masks these values on reads. The
+gateway-api also migrates existing plaintext credentials on startup. Without
+the key, it warns and stores new credentials as received. Earlier backups may
+still hold plaintext values.
 
 The control plane opens the credentials before streaming a snapshot over
 mTLS. If any credential cannot be opened, it reports the affected field

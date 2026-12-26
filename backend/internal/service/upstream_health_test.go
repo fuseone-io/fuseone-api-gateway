@@ -118,7 +118,7 @@ func TestRegistryStoreClientsAnswerUpstreamHealth(t *testing.T) {
 	gw := uuid.New()
 	envs := fakeEnvs{envs: map[uuid.UUID]*model.Environment{gw: {ID: gw, IsDefault: true, Engine: EngineFuseoneGW}}}
 	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{}, zap.NewNop())
-	reg.SetRecorder(newMemStore(gw))
+	reg.SetStore(newMemStore(gw))
 	reg.SetHealth(healthOf{gw: {{Name: "edge-1", ReportedAt: time.Now(), Checkers: []repository.HealthChecker{
 		{Owner: "upstreams/u1", Type: "http", Nodes: []repository.HealthNode{hnode("10.0.0.1", 80, "unhealthy")}}}}}})
 	ctx := context.Background()

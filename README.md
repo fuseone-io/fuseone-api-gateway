@@ -94,7 +94,18 @@ curl http://localhost:9081/your/route     # fuseone-gw
 curl http://localhost:9080/your/route     # APISIX
 ```
 
-With the environment's engine on `fuseone-gw` (Settings > Environments) the console writes Postgres alone; on `apisix` it writes through APISIX and records each change, so both gateways serve the same routes.
+Every environment is on fuseone-gw: the console writes Postgres alone and the control plane streams the changes to the data planes. APISIX on port 9080 is not written by the console.
+
+### Moving off APISIX
+
+This release has no APISIX engine. Its migrations refuse to run while an environment is still on `apisix`, and they name each one. Move them on the previous release first:
+
+1. Pause edits and back up Postgres, etcd and the configuration, including `GATEWAY_CONFIG_KEY`.
+2. For each environment still on `apisix`, check that the console's copy matches the live Admin API. If it does not, run the previous release's `control-plane import --env <slug>` with the same configuration key. The Admin API cannot return private keys, so check certificates separately.
+3. Switch the environment to `fuseone-gw` in Settings > Environments, and verify the routes and the revision each data plane serves.
+4. Upgrade. A fresh install starts on `fuseone-gw` with nothing to move.
+
+[`deploy/demo/README.md`](deploy/demo/README.md#moving-an-existing-install-off-apisix) has the same steps for the demo kit.
 
 ---
 

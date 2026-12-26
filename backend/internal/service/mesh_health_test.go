@@ -95,7 +95,7 @@ func TestMeshReadsTheSelectedEnvironment(t *testing.T) {
 	}}
 	reg := NewAPISIXClientRegistry(envs, &config.APISIXConfig{AdminURL: "http://127.0.0.1:1"}, zap.NewNop())
 	store := newMemStore(gw)
-	reg.SetRecorder(store)
+	reg.SetStore(store)
 	ctx := context.Background()
 	c, err := reg.GetClient(ctx, gw)
 	if err != nil {

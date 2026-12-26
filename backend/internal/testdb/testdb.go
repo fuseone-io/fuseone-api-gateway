@@ -25,6 +25,16 @@ import (
 // Without TEST_DATABASE_URL the test is skipped.
 func Pool(t testing.TB) (*pgxpool.Pool, string) {
 	t.Helper()
+	pool, dsn := Empty(t)
+	if err := database.RunMigrations(context.Background(), pool, zap.NewNop()); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	return pool, dsn
+}
+
+// Empty is Pool without the migrations: an empty database.
+func Empty(t testing.TB) (*pgxpool.Pool, string) {
+	t.Helper()
 	base := os.Getenv("TEST_DATABASE_URL")
 	if base == "" {
 		t.Skip("TEST_DATABASE_URL not set")
@@ -53,9 +63,6 @@ func Pool(t testing.TB) (*pgxpool.Pool, string) {
 		_, _ = admin.Exec(ctx, "DROP DATABASE "+name+" WITH (FORCE)")
 		_ = admin.Close(ctx)
 	})
-	if err := database.RunMigrations(ctx, pool, zap.NewNop()); err != nil {
-		t.Fatalf("migrations: %v", err)
-	}
 	return pool, dsn
 }
 

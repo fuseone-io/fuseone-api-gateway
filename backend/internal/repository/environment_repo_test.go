@@ -10,8 +10,8 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-// Environments are on APISIX unless told otherwise, and their engine is
-// kept by updates that do not name one.
+// Environments are on fuseone-gw unless told otherwise, and their engine
+// is kept by updates that do not name one.
 func TestEnvironmentEngine(t *testing.T) {
 	pool, _ := testPool(t)
 	ctx := context.Background()
@@ -21,7 +21,7 @@ func TestEnvironmentEngine(t *testing.T) {
 	if err := repo.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	if old.Engine != "apisix" {
+	if old.Engine != "fuseone-gw" {
 		t.Fatalf("default engine %q", old.Engine)
 	}
 	gw := &model.Environment{Name: "GW", Slug: "gw", Engine: "fuseone-gw"}

@@ -2,46 +2,30 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest"
-import { canSaveEnvironment, engineOf, ENGINES, usesAdminApi } from "@/lib/environments"
-import en from "@/i18n/messages/en.json"
-import pt from "@/i18n/messages/pt-BR.json"
+import * as environments from "@/lib/environments"
+import { canSaveEnvironment, globalPoliciesAreFlows } from "@/lib/environments"
 
-describe("environment engines", () => {
-  it("environments without an engine are on the Admin API", () => {
-    expect(engineOf({})).toBe("apisix")
-    expect(engineOf({ engine: "fuseone-gw" })).toBe("fuseone-gw")
+describe("environments", () => {
+  it("save with a name alone: every environment runs on the API Gateway's control plane", () => {
+    expect(canSaveEnvironment({ name: "" })).toBe(false)
+    expect(canSaveEnvironment({ name: "  " })).toBe(false)
+    expect(canSaveEnvironment({ name: "Prod" })).toBe(true)
   })
 
-  it("only the Admin API engine asks for its URLs", () => {
-    expect(usesAdminApi("apisix")).toBe(true)
-    expect(usesAdminApi("fuseone-gw")).toBe(false)
-  })
-
-  it("an environment saves with a name, and an Admin URL when it needs one", () => {
-    expect(canSaveEnvironment({ name: "", engine: "fuseone-gw", adminUrl: "" })).toBe(false)
-    expect(canSaveEnvironment({ name: "Prod", engine: "fuseone-gw", adminUrl: "" })).toBe(true)
-    expect(canSaveEnvironment({ name: "Prod", engine: "apisix", adminUrl: "" })).toBe(false)
-    expect(canSaveEnvironment({ name: "Prod", engine: "apisix", adminUrl: "http://gw:9180" })).toBe(true)
-  })
-
-  it("every engine is labelled in both languages, never by the product name", () => {
-    for (const e of ENGINES) {
-      for (const msgs of [en, pt]) {
-        const env = (msgs as { settings: { environments: Record<string, string> } }).settings.environments
-        expect(env[e.label], e.label).toBeTruthy()
-        expect(env[e.hint], e.hint).toBeTruthy()
-        expect(env[e.label] + env[e.hint]).not.toMatch(/apisix/i)
-      }
-    }
+  it("offer no engine to choose", () => {
+    expect("ENGINES" in environments).toBe(false)
+    expect("usesAdminApi" in environments).toBe(false)
+    expect("engineOf" in environments).toBe(false)
   })
 })
 
 describe("global policies", () => {
-  it("are platform flows on the FuseOne Gateway", async () => {
-    const { globalPoliciesAreFlows } = await import("@/lib/environments")
+  it("are platform flows in every environment", () => {
+    expect(globalPoliciesAreFlows({})).toBe(true)
     expect(globalPoliciesAreFlows({ engine: "fuseone-gw" })).toBe(true)
-    expect(globalPoliciesAreFlows({ engine: "apisix" })).toBe(false)
-    expect(globalPoliciesAreFlows({})).toBe(false)
+  })
+
+  it("wait for the environment to load", () => {
     expect(globalPoliciesAreFlows(undefined)).toBe(false)
   })
 })
