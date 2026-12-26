@@ -51,6 +51,20 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 		return nil, fmt.Errorf("resolving APISIX client: %w", err)
 	}
 
+	// Validate before removing a live route. Both accepted request fields
+	// are already normalized to ea.Plugins.
+	var userPlugins map[string]interface{}
+	if ea.Plugins != nil {
+		if err := json.Unmarshal(ea.Plugins, &userPlugins); err != nil {
+			return nil, fmt.Errorf("reading event API plugins: %w", err)
+		}
+	}
+	for name, cfg := range userPlugins {
+		if unsupportedActivePlugin(name, cfg) {
+			return nil, fmt.Errorf("event API %q: %w: %s", ea.Slug, ErrUnsupportedPlugin, name)
+		}
+	}
+
 	// Clean up existing routes if any
 	var oldRouteIDs []string
 	if ea.RouteIDs != nil {
@@ -60,15 +74,6 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 		if delErr := client.Delete(ctx, "routes", rid); delErr != nil {
 			d.logger.Warn("failed to delete old APISIX route", zap.String("id", rid), zap.Error(delErr))
 		}
-	}
-
-	// Parse user-configured plugins (auth, rate-limit, etc.)
-	var userPlugins map[string]interface{}
-	if ea.Plugins != nil {
-		json.Unmarshal(ea.Plugins, &userPlugins)
-	}
-	if userPlugins == nil {
-		userPlugins = map[string]interface{}{}
 	}
 
 	// Build routes for each enabled protocol
@@ -84,20 +89,20 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 	}
 
 	labels := map[string]string{
-		"_fuseone_event_api":    ea.ID.String(),
-		"_fuseone_managed_by":   "event-api-deployer",
+		"_fuseone_event_api":  ea.ID.String(),
+		"_fuseone_managed_by": "event-api-deployer",
 	}
 
 	// REST Produce: POST {context_path}/{slug}/produce
 	if ea.RestProduce {
 		routeID, err := d.createRoute(ctx, client, routeCreateParams{
-			name:     fmt.Sprintf("event-api:%s:produce", ea.Slug),
-			uri:      fmt.Sprintf("%s/%s/produce", basePath, ea.Slug),
-			methods:  []string{"POST"},
-			upstream: upstream,
-			labels:   labels,
+			name:       fmt.Sprintf("event-api:%s:produce", ea.Slug),
+			uri:        fmt.Sprintf("%s/%s/produce", basePath, ea.Slug),
+			methods:    []string{"POST"},
+			upstream:   upstream,
+			labels:     labels,
 			rewriteURI: fmt.Sprintf("/topics/%s/produce", ea.Slug),
-			plugins:  userPlugins,
+			plugins:    userPlugins,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("creating produce route: %w", err)
@@ -108,13 +113,13 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 	// REST Consume: POST {context_path}/{slug}/consume
 	if ea.RestConsume {
 		routeID, err := d.createRoute(ctx, client, routeCreateParams{
-			name:     fmt.Sprintf("event-api:%s:consume", ea.Slug),
-			uri:      fmt.Sprintf("%s/%s/consume", basePath, ea.Slug),
-			methods:  []string{"POST"},
-			upstream: upstream,
-			labels:   labels,
+			name:       fmt.Sprintf("event-api:%s:consume", ea.Slug),
+			uri:        fmt.Sprintf("%s/%s/consume", basePath, ea.Slug),
+			methods:    []string{"POST"},
+			upstream:   upstream,
+			labels:     labels,
 			rewriteURI: fmt.Sprintf("/topics/%s/consume", ea.Slug),
-			plugins:  userPlugins,
+			plugins:    userPlugins,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("creating consume route: %w", err)
@@ -139,13 +144,13 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 		}
 
 		routeID, err := d.createRoute(ctx, client, routeCreateParams{
-			name:     fmt.Sprintf("event-api:%s:stream", ea.Slug),
-			uri:      fmt.Sprintf("%s/%s/stream", basePath, ea.Slug),
-			methods:  []string{"GET"},
-			upstream: sseUpstream,
-			labels:   labels,
+			name:       fmt.Sprintf("event-api:%s:stream", ea.Slug),
+			uri:        fmt.Sprintf("%s/%s/stream", basePath, ea.Slug),
+			methods:    []string{"GET"},
+			upstream:   sseUpstream,
+			labels:     labels,
 			rewriteURI: fmt.Sprintf("/topics/%s/stream", ea.Slug),
-			plugins:  ssePlugins,
+			plugins:    ssePlugins,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("creating stream route: %w", err)
@@ -169,14 +174,14 @@ func (d *EventApiDeployer) Deploy(ctx context.Context, id uuid.UUID, envID uuid.
 		}
 
 		routeID, err := d.createRoute(ctx, client, routeCreateParams{
-			name:        fmt.Sprintf("event-api:%s:ws", ea.Slug),
-			uri:         fmt.Sprintf("%s/%s/ws", basePath, ea.Slug),
-			methods:     []string{"GET"},
-			upstream:    wsUpstream,
-			labels:      labels,
-			rewriteURI:  fmt.Sprintf("/topics/%s/ws", ea.Slug),
-			plugins:     wsPlugins,
-			enableWS:    true,
+			name:       fmt.Sprintf("event-api:%s:ws", ea.Slug),
+			uri:        fmt.Sprintf("%s/%s/ws", basePath, ea.Slug),
+			methods:    []string{"GET"},
+			upstream:   wsUpstream,
+			labels:     labels,
+			rewriteURI: fmt.Sprintf("/topics/%s/ws", ea.Slug),
+			plugins:    wsPlugins,
+			enableWS:   true,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("creating websocket route: %w", err)

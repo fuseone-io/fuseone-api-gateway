@@ -1,8 +1,8 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-// Shared plugin registry — fetches all plugins from APISIX API,
-// enriches with hardcoded metadata, and caches at module level.
+// Shared plugin registry: fetches the plugins the gateway runs, enriches them
+// with hardcoded metadata, and caches them at module level.
 
 import {
   PLUGINS,
@@ -11,6 +11,7 @@ import {
   type PluginPhase,
 } from "@/lib/constants"
 import { api } from "@/lib/api-client"
+import { canOfferPlugin } from "@/lib/unsupported-plugins"
 
 // --- Enriched plugin type ---
 
@@ -142,12 +143,13 @@ export function getCachedPlugins(): EnrichedPlugin[] | null {
 }
 
 export function getDefaultPlugins(): EnrichedPlugin[] {
-  return PLUGINS.map((p) => enrichPlugin(p.name))
+  return PLUGINS.filter((p) => canOfferPlugin(p.name)).map((p) => enrichPlugin(p.name))
 }
 
 /**
- * Fetch all plugins from the APISIX API, enrich and cache them.
- * Returns cached result on subsequent calls.
+ * Fetch the plugins the gateway runs, enrich and cache them. Only the gateway's
+ * list counts: a plugin the console knows but the gateway does not run is not
+ * offered. Returns the cached result on subsequent calls.
  */
 export async function fetchAllPlugins(): Promise<EnrichedPlugin[]> {
   if (pluginListCache) return pluginListCache
@@ -159,17 +161,9 @@ export async function fetchAllPlugins(): Promise<EnrichedPlugin[]> {
     .listPlugins()
     .then((data) => {
       if (Array.isArray(data)) {
-        const apisixNames = new Set(data as string[])
-        const enriched = (data as string[]).map(enrichPlugin)
-
-        // Merge plugins defined in constants.ts that APISIX doesn't report
-        // (custom plugins like api-composition, http-callout, data-masking, etc.)
-        for (const p of PLUGINS) {
-          if (!apisixNames.has(p.name)) {
-            enriched.push(enrichPlugin(p.name))
-          }
-        }
-
+        const enriched = [...new Set(data as string[])]
+          .filter(canOfferPlugin)
+          .map(enrichPlugin)
         enriched.sort((a, b) => {
           const aMgd = PLUGINS.some((p) => p.name === a.name) ? 0 : 1
           const bMgd = PLUGINS.some((p) => p.name === b.name) ? 0 : 1

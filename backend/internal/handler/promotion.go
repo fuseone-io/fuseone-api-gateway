@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -140,6 +141,10 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 	}
 
 	promo, err := h.svc.Execute(c.Request.Context(), id, userID)
+	if errors.Is(err, service.ErrUnsupportedPlugin) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return

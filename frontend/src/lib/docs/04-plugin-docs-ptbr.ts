@@ -1609,9 +1609,9 @@ Uma boa estratégia de observabilidade permite:
 O API Gateway oferece plugins em três categorias:
 
 **Métricas e Tracing:**
-- **prometheus**: Exporta métricas para Prometheus
+- **prometheus** — As métricas já estão disponíveis em \`/metrics\`
 - **opentelemetry**: Exporta traces e métricas via OTLP
-- **zipkin**: Distributed tracing com Zipkin
+- **zipkin** — Configuração legada, ignorada pelo gateway
 
 **Logging (HTTP e Mensageria):**
 - **http-logger**: Envia logs via HTTP/HTTPS para qualquer endpoint
@@ -1766,7 +1766,7 @@ Cada chamada gera um evento (\`ok\`, \`rejected\`, \`failed\`, \`failed_ignored\
             {
               id: "prometheus",
               title: "prometheus",
-              body: `Cada data plane expõe métricas no formato Prometheus em \`/metrics\`. A porta padrão é \`9091\`. No Compose de desenvolvimento, o host acessa esse endpoint em \`http://localhost:9095/metrics\`.
+              body: `O gateway ignora a política **prometheus**. Cada data plane expõe métricas no formato Prometheus em \`/metrics\`. A porta padrão é \`9091\`. No Compose de desenvolvimento, o host acessa esse endpoint em \`http://localhost:9095/metrics\`.
 
 **Coleta**
 
@@ -1812,7 +1812,7 @@ O label \`route\` contém o ID da rota. Use \`service\` e \`consumer\` para segm
 
 O campo \`trace_id_source\` define de onde extrair o trace ID (header existente ou gerar novo). O \`collector.address\` aponta para o coletor OTLP (HTTP na porta 4318 ou gRPC na 4317).
 
-> **Nota:** O OpenTelemetry é o padrão recomendado para novos projetos. Se você está começando, prefira este plugin ao Zipkin.
+> Para exportar traces, use **opentelemetry**. O gateway ignora a configuração legada de **zipkin**.
 
 **Boas práticas:**
 - Use um coletor OTLP entre o gateway e o backend de tracing para bufferizar e processar
@@ -1823,32 +1823,7 @@ O campo \`trace_id_source\` define de onde extrair o trace ID (header existente 
             {
               id: "zipkin",
               title: "zipkin",
-              body: `O plugin **zipkin** implementa distributed tracing usando o protocolo Zipkin, enviando spans para um servidor Zipkin ou sistema compatível (Jaeger, Grafana Tempo).
-
-**Quando usar:**
-- Ambientes que já utilizam Zipkin como backend de tracing
-- Rastrear requisições através do gateway e microsserviços
-- Identificar gargalos de latência no pipeline de requisições
-
-**Configuração:**
-
-\`\`\`json
-{
-  "endpoint": "http://zipkin:9411/api/v2/spans",
-  "sample_ratio": 0.1,
-  "service_name": "fuseone-gateway",
-  "server_addr": "gateway.exemplo.com"
-}
-\`\`\`
-
-O campo \`sample_ratio\` (0.0 a 1.0) define a taxa de amostragem — 0.1 significa 10% das requisições. Requisições amostradas incluem spans detalhados do gateway.
-
-> **Dica:** Em produção com alto volume, use \`sample_ratio\` de 0.01 a 0.1 para não sobrecarregar o backend de tracing.
-
-**Boas práticas:**
-- Defina \`sample_ratio\` baseado no volume de requisições e capacidade do Zipkin
-- Use o header \`X-B3-Sampled\` para forçar amostragem em requisições específicas
-- Combine com \`request-id\` para correlação entre traces e logs`,
+              body: `O gateway aceita a configuração legada **zipkin** por compatibilidade. Ela não envia spans. Para exportar traces, configure **opentelemetry** e um coletor OTLP.`,
             },
             {
               id: "syslog",

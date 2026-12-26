@@ -5,6 +5,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -307,6 +308,10 @@ func (h *EventApiHandler) Deploy(c *gin.Context) {
 	}
 
 	ea, err := h.deployer.Deploy(c.Request.Context(), id, envID, deployedBy)
+	if errors.Is(err, service.ErrUnsupportedPlugin) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return

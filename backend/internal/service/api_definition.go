@@ -257,6 +257,9 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 	if err := refuseGraphQLMatch(definition); err != nil {
 		return nil, err
 	}
+	if err := refuseUnsupportedPlugins(definition); err != nil {
+		return nil, err
+	}
 
 	// One environment for the gateway and the deployment record: without
 	// one named, the default.
