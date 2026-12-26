@@ -53,7 +53,7 @@ FuseOne API Gateway
 <div style="flex: 1 1 480px; min-width: 0; display: flex; flex-direction: column; gap: 24px">
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #9dbbe0">Open source · Apache 2.0 licensed</p>
 <h1 style="margin: 0; font-size: 60px; line-height: 1.05; font-weight: 700; letter-spacing: -0.025em">The API gateway platform you run yourself</h1>
-<p style="margin: 0; font-size: 20px; line-height: 1.55; color: #b8bfcc; max-width: 560px">Routing, authentication, rate limiting, GraphQL guards, event APIs and tracing, managed from one console and a self-service developer portal. Powered by Apache APISIX today, with a memory-safe Rust data plane on the way.</p>
+<p style="margin: 0; font-size: 20px; line-height: 1.55; color: #b8bfcc; max-width: 560px">Routing, authentication, rate limiting, GraphQL guards, event APIs and tracing, managed from one console and a self-service developer portal. Served by fuseone-gw, our memory-safe data plane in Rust, configured from PostgreSQL through a control plane.</p>
 <div style="display: flex; flex-wrap: wrap; gap: 12px; padding-top: 8px">
 <a href="https://docs.gateway.fuseone.io/start/quick-start/" style="display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; border-radius: 8px; background: #3d8be0; color: #011228; font-weight: 600; font-size: 16px; text-decoration: none">Get started</a>
 <a href="https://github.com/fuseone-io/fuseone-api-gateway" style="display: inline-flex; align-items: center; min-height: 48px; padding: 0 24px; border-radius: 8px; border: 1px solid #64707f; color: #eceef2; font-weight: 600; font-size: 16px; text-decoration: none">View on GitHub</a>
@@ -193,7 +193,7 @@ FuseOne API Gateway
 </div>
 <div style="padding: 24px; display: flex; flex-direction: column; gap: 8px">
 <h3 style="margin: 0; font-size: 20px; font-weight: 600">Visual policy flows</h3>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Build each API from flows. Drop authentication, rate limits, masking and threat protection into the request and response phases, from a gallery of more than 90 policies.</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Build each API from flows. Drop authentication, rate limits, masking and threat protection into the request and response phases, from a gallery of nearly 80 plugins.</p>
 </div>
 </div>
 <div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 16px; overflow: hidden; display: flex; flex-direction: column">
@@ -220,7 +220,7 @@ FuseOne API Gateway
 </div>
 <div style="padding: 24px; display: flex; flex-direction: column; gap: 8px">
 <h3 style="margin: 0; font-size: 20px; font-weight: 600">Promote with approval</h3>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Move an API from development to production through a review step. Each environment is its own gateway, and every change lands in the audit log.</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Move an API from development to production through a review step. Each environment has its own data planes, and every change lands in the audit log.</p>
 </div>
 </div>
 </div>
@@ -245,7 +245,7 @@ FuseOne API Gateway
 <div style="display: flex; flex-direction: column; gap: 12px; max-width: 720px">
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Architecture</p>
 <h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">A data plane that serves, a control plane that decides</h2>
-<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Requests never touch the console. The backend configures the gateway through its Admin API and keeps users, roles and the audit trail in PostgreSQL.</p>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Requests never touch the console. The backend writes the gateway configuration to PostgreSQL, and the control plane streams it to the data planes over mutual TLS.</p>
 </div>
 <img loading="lazy" src="/architecture.svg" alt="FuseOne API Gateway architecture: clients reach the API Gateway, which serves upstream services; the backend configures the gateway and receives its telemetry; the Admin Console and Developer Portal call the backend" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 820; border-radius: 16px; border: 1px solid #d8dce4">
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
@@ -266,8 +266,8 @@ FuseOne API Gateway
 </div>
 <div style="border: 1px solid #d8dce4; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 6px">
 <p class="mono" style="margin: 0; font-size: 12px; letter-spacing: 0.05em; text-transform: uppercase; color: #4b5563">Storage</p>
-<p style="margin: 0; font-size: 17px; font-weight: 600">PostgreSQL and etcd</p>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Private network only. No ingress to the Admin API or the stores.</p>
+<p style="margin: 0; font-size: 17px; font-weight: 600">PostgreSQL and control plane</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #4b5563">Private network only. Data planes dial the control plane and hold no database credentials.</p>
 </div>
 </div>
 </div>
@@ -278,7 +278,7 @@ FuseOne API Gateway
 <div style="flex: 1 1 380px; min-width: 0; display: flex; flex-direction: column; gap: 12px">
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">FuseOne plugins</p>
 <h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Built-in plugins, plus the ones we needed</h2>
-<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Every standard gateway plugin, and FuseOne plugins baked into the image. No ConfigMap mounts.</p>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #4b5563">Nearly 80 plugins, all native to the Rust data plane, FuseOne's own included. Custom logic runs as sandboxed JavaScript.</p>
 </div>
 <div style="flex: 1 1 520px; min-width: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px">
 <div style="background: #ffffff; border: 1px solid #d8dce4; border-radius: 8px; padding: 14px 16px; display: flex; flex-direction: column; gap: 4px">
@@ -322,32 +322,31 @@ FuseOne API Gateway
 <div style="display: flex; flex-direction: column; gap: 16px; max-width: 760px">
 <div style="display: flex; flex-wrap: wrap; gap: 12px; align-items: center">
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #cf9de0">fuseone-gw</p>
-<span style="font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 6px; background: #78350f; color: #fef3c7">Experimental</span>
+<span style="font-size: 13px; font-weight: 600; padding: 4px 10px; border-radius: 6px; background: #78350f; color: #fef3c7">Data plane</span>
 </div>
 <h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Our own data plane, in Rust</h2>
-<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #b8bfcc">fuseone-gw is a memory-safe gateway built on Pingora. It reads the same routes, services, consumers and plugin settings as the current gateway, and answers the same way. It is opt-in, for evaluation, and not ready for production.</p>
+<p style="margin: 0; font-size: 18px; line-height: 1.6; color: #b8bfcc">fuseone-gw is a memory-safe gateway built on Pingora. It keeps the route, service, consumer and plugin formats teams already know from APISIX, and a conformance bench checks that it answers the same way.</p>
 </div>
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px">
 <div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
-<p style="margin: 0; font-size: 44px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: #9dbbe0">468 / 468</p>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">conformance cases answered identically to the current gateway</p>
+<p style="margin: 0; font-size: 44px; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; color: #9dbbe0">1404 / 1404</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">conformance cases answered identically to Apache APISIX, the bench's reference</p>
 </div>
 <div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
 <p style="margin: 0; font-size: 18px; font-weight: 600">Post-quantum TLS</p>
 <p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">SNI certificates with the <span class="mono">X25519MLKEM768</span> hybrid key exchange.</p>
 </div>
 <div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
-<p style="margin: 0; font-size: 18px; font-weight: 600">Every FuseOne plugin</p>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">GraphQL guards, threat protection, data masking, callouts, composition and tracing, ported and tested.</p>
+<p style="margin: 0; font-size: 18px; font-weight: 600">Every plugin in Rust</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">Auth, rate limits, GraphQL guards, AI proxy, loggers, callouts and scripts, without Lua.</p>
 </div>
 <div style="border: 1px solid #1f2937; border-radius: 12px; padding: 24px; background: #111827; display: flex; flex-direction: column; gap: 8px">
-<p style="margin: 0; font-size: 18px; font-weight: 600">Next: no etcd</p>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">Configuration from PostgreSQL through the backend, pushed to the data planes. They hold no database credentials.</p>
+<p style="margin: 0; font-size: 18px; font-weight: 600">No etcd</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #b8bfcc">Configuration from PostgreSQL through the control plane, streamed to the data planes over gRPC with mTLS. They hold no database credentials.</p>
 </div>
 </div>
-<pre class="mono" style="margin: 0; padding: 20px 24px; border-radius: 12px; background: #011228; border: 1px solid #1f2937; font-size: 14px; line-height: 1.8; color: #eceef2; overflow-x: auto">docker compose --profile fuseone-gw up -d
-curl http://localhost:9081/your/route   <span style="color: #8e98a8"># fuseone-gw</span>
-curl http://localhost:9080/your/route   <span style="color: #8e98a8"># current gateway</span></pre>
+<pre class="mono" style="margin: 0; padding: 20px 24px; border-radius: 12px; background: #011228; border: 1px solid #1f2937; font-size: 14px; line-height: 1.8; color: #eceef2; overflow-x: auto">make infra-gw
+curl http://localhost:9081/your/route   <span style="color: #8e98a8"># through fuseone-gw</span></pre>
 </div>
 </section>
 
@@ -357,7 +356,7 @@ curl http://localhost:9080/your/route   <span style="color: #8e98a8"># current g
 <p class="mono" style="margin: 0; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase; color: #950fb8">Secure by layout</p>
 <h2 style="margin: 0; font-size: 40px; line-height: 1.15; font-weight: 700; letter-spacing: -0.02em">Three network zones, one platform</h2>
 </div>
-<img loading="lazy" src="/security-zones.svg" alt="Secure deployment model: the API Gateway and Developer Portal in the public zone, the Admin Console in the restricted zone, and the Admin API, etcd and databases in the private zone" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 884; border-radius: 16px; border: 1px solid #d8dce4">
+<img loading="lazy" src="/security-zones.svg" alt="Secure deployment model: the API Gateway and Developer Portal in the public zone, the Admin Console in the restricted zone, and the control plane, log store and databases in the private zone" style="display: block; width: 100%; height: auto; aspect-ratio: 1280 / 884; border-radius: 16px; border: 1px solid #d8dce4">
 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px">
 <div style="border-radius: 12px; padding: 24px; background: #d1fae5; display: flex; flex-direction: column; gap: 8px">
 <p style="margin: 0; font-size: 18px; font-weight: 600; color: #064e3b">Public</p>
@@ -369,7 +368,7 @@ curl http://localhost:9080/your/route   <span style="color: #8e98a8"># current g
 </div>
 <div style="border-radius: 12px; padding: 24px; background: #eceef2; display: flex; flex-direction: column; gap: 8px">
 <p style="margin: 0; font-size: 18px; font-weight: 600; color: #111827">Private</p>
-<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #111827">Gateway Admin API, etcd and PostgreSQL. No ingress at all.</p>
+<p style="margin: 0; font-size: 15px; line-height: 1.6; color: #111827">Control plane, log store and PostgreSQL. No ingress at all.</p>
 </div>
 </div>
 </div>
@@ -396,11 +395,11 @@ curl http://localhost:9080/your/route   <span style="color: #8e98a8"># current g
 git clone https://github.com/fuseone-io/fuseone-api-gateway
 cd fuseone-api-gateway &amp;&amp; cp .env.example .env
 
-<span style="color: #8e98a8"># gateway, etcd and PostgreSQL</span>
-make infra
+<span style="color: #8e98a8"># PostgreSQL, backend and console on http://localhost:3000</span>
+make dev
 
-<span style="color: #8e98a8"># console on http://localhost:3000</span>
-make backend &amp;&amp; make frontend</pre>
+<span style="color: #8e98a8"># control plane and gateway on http://localhost:9081</span>
+make infra-gw</pre>
 </div>
 </div>
 </section>
