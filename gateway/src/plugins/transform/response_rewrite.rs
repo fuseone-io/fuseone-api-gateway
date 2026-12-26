@@ -15,7 +15,6 @@ use regex::bytes::{Regex, RegexBuilder};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::io::Read;
 
 const NAME: &str = "response-rewrite";
 
@@ -353,40 +352,6 @@ impl Filter {
     }
 }
 
-/// The body without its content encoding, when this gateway can decode it.
-pub(crate) fn decode(encoding: &str, body: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    match encoding.trim().to_ascii_lowercase().as_str() {
-        "identity" => return Some(body.to_vec()),
-        "gzip" | "x-gzip" => flate2::read::MultiGzDecoder::new(body)
-            .read_to_end(&mut out)
-            .ok()?,
-        // zlib, as RFC 9110 has it, or the raw deflate some servers send
-        "deflate" => match flate2::read::ZlibDecoder::new(body).read_to_end(&mut out) {
-            Ok(n) => n,
-            Err(_) => {
-                out.clear();
-                flate2::read::DeflateDecoder::new(body)
-                    .read_to_end(&mut out)
-                    .ok()?
-            }
-        },
-        "br" => brotli::Decompressor::new(body, 4096)
-            .read_to_end(&mut out)
-            .ok()?,
-        _ => return None,
-    };
-    Some(out)
-}
-
-/// Whether [`decode`] knows `encoding`.
-pub(crate) fn decodable(encoding: &str) -> bool {
-    matches!(
-        encoding.trim().to_ascii_lowercase().as_str(),
-        "identity" | "gzip" | "x-gzip" | "deflate" | "br"
-    )
-}
-
 impl Plugin for ResponseRewrite {
     fn name(&self) -> &'static str {
         NAME
@@ -436,11 +401,10 @@ impl Plugin for ResponseRewrite {
             .map(|(k, t)| (k, resolve(t)))
             .collect();
         if self.rewrites_body() {
-            ctx.response_encoding = resp
-                .headers
-                .get("content-encoding")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            // A literal replacement is already plain, whatever the upstream sent.
+            if self.body.is_none() {
+                super::response_body::remember(resp, ctx);
+            }
             for h in [
                 "content-length",
                 "content-encoding",
@@ -463,7 +427,11 @@ impl Plugin for ResponseRewrite {
         for k in &self.headers.remove {
             resp.remove_header(k.as_str());
         }
-        self.rewrites_body().then_some(self.max_body)
+        if self.body.is_some() {
+            Some(0) // The replacement needs no upstream bytes.
+        } else {
+            self.rewrites_body().then_some(self.max_body)
+        }
     }
 
     fn body_filter(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
@@ -471,14 +439,8 @@ impl Plugin for ResponseRewrite {
             *body = new.clone();
             return;
         }
-        if let Some(enc) = ctx.response_encoding.take() {
-            match decode(&enc, body) {
-                Some(plain) => *body = plain,
-                None => {
-                    warn!("{NAME}: filters skipped, cannot decode content encoding {enc}");
-                    return;
-                }
-            }
+        if !super::response_body::decode_once(body, ctx, self.max_body) {
+            return;
         }
         for f in &self.filters {
             *body = f.apply(body);

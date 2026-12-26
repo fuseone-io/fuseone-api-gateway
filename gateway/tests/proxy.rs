@@ -5613,3 +5613,168 @@ fn without_enable_websocket_the_upgrade_does_not_reach_the_upstream() {
         assert!(!sent.contains("connection: upgrade"), "{path}: {sent}");
     }
 }
+
+// Verify the final HTTP response, including the interaction between body filters.
+// The fixtures are small. A 64-byte test limit exercises the size checks.
+fn filtered_json(plugins: Value, encodings: &[&str], bytes: Vec<u8>) -> (u16, Vec<u8>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let enc = encodings
+        .iter()
+        .map(|v| format!("Content-Encoding: {v}\r\n"))
+        .collect::<String>();
+    let sender = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        for line in BufReader::new(&s).lines() {
+            if line.unwrap().is_empty() {
+                break;
+            }
+        }
+        write!(s,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n{enc}Content-Length: {}\r\nConnection: close\r\n\r\n",bytes.len()).unwrap();
+        s.write_all(&bytes).unwrap();
+    });
+    let gw = start_gateway(
+        json!({"routes":[{"id":"body","uri":"/body","plugins":plugins,
+        "upstream":{"nodes":{format!("127.0.0.1:{port}"):1}}}]}),
+    );
+    let r = client()
+        .get(format!("{}/body", gw.base))
+        .header("accept-encoding", "identity")
+        .send()
+        .unwrap();
+    sender.join().unwrap();
+    assert!(!r.headers().contains_key("content-encoding"));
+    (r.status().as_u16(), r.bytes().unwrap().to_vec())
+}
+
+fn masking_plugins(extra: Value) -> Value {
+    let mut config = json!({"data-masking":{"rules":[{"path":"$.alias"}]}});
+    config
+        .as_object_mut()
+        .unwrap()
+        .extend(extra.as_object().unwrap().clone());
+    config
+}
+fn alias_rewrite() -> Value {
+    json!({"response-rewrite":{"filters":[{"regex":"example","replace":"another"}]}})
+}
+fn alias_script() -> Value {
+    json!({"script":{"timeout_ms":500,"source":"function body(r, text){ const d=JSON.parse(text); d.changed=true; return JSON.stringify(d); }"}})
+}
+fn br_fixture(bytes: &[u8]) -> Vec<u8> {
+    let mut w = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+    w.write_all(bytes).unwrap();
+    w.into_inner()
+}
+fn deflate_fixture(bytes: &[u8]) -> Vec<u8> {
+    let mut w = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    w.write_all(bytes).unwrap();
+    w.finish().unwrap()
+}
+
+#[test]
+fn encoding_review_script_and_masking_decode_once() {
+    let source = br#"{"alias":"example","n":1}"#;
+    for (coding, bytes) in [
+        ("br", br_fixture(source)),
+        ("deflate", deflate_fixture(source)),
+    ] {
+        let (status, body) = filtered_json(masking_plugins(alias_script()), &[coding], bytes);
+        assert_eq!(status, 200);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"alias":"***","n":1,"changed":true})
+        );
+    }
+}
+
+#[test]
+fn encoding_review_script_and_masking_refuse_unsupported() {
+    let (status, body) = filtered_json(
+        masking_plugins(alias_script()),
+        &["unsupported"],
+        b"fixture".to_vec(),
+    );
+    assert_eq!(status, 502);
+    assert!(body.is_empty());
+}
+
+#[test]
+fn encoding_review_rewrite_and_masking_discard_bad_gzip() {
+    let (status, body) = filtered_json(
+        masking_plugins(alias_rewrite()),
+        &["gzip"],
+        b"not gzip".to_vec(),
+    );
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+}
+
+#[test]
+fn encoding_review_literal_replacement_is_already_plain() {
+    let plugins =
+        masking_plugins(json!({"response-rewrite":{"body":r#"{"alias":"example","id":1}"#}}));
+    let (status, body) = filtered_json(plugins, &["br"], br_fixture(b"{}"));
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"alias":"***","id":1})
+    );
+}
+
+#[test]
+fn encoding_review_masking_discards_incomplete_deflate() {
+    let mut body = deflate_fixture(br#"{"alias":"example","id":1}"#);
+    body.truncate(body.len() - 2);
+    let (status, body) = filtered_json(masking_plugins(json!({})), &["deflate"], body);
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+}
+
+#[test]
+fn encoding_review_repeated_encoding_fields_are_checked_together() {
+    let (status, body) = filtered_json(
+        masking_plugins(json!({})),
+        &["identity", "unsupported"],
+        b"fixture".to_vec(),
+    );
+    assert_eq!(status, 502);
+    assert!(body.is_empty());
+}
+
+#[test]
+fn encoding_review_script_limit_applies_to_decoded_bytes() {
+    let mut plugins = alias_script();
+    plugins["script"]["max_body_size"] = json!(64);
+    let body = br_fixture(json!({"note":"a".repeat(128)}).to_string().as_bytes());
+    assert!(body.len() < 64);
+    let (_, out) = filtered_json(masking_plugins(plugins), &["br"], body);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn encoding_review_rewrite_limit_applies_to_decoded_bytes() {
+    let mut plugins = alias_rewrite();
+    plugins["response-rewrite"]["max_resp_body_size"] = json!(64);
+    let body = deflate_fixture(json!({"note":"a".repeat(128)}).to_string().as_bytes());
+    assert!(body.len() < 64);
+    let (_, out) = filtered_json(masking_plugins(plugins), &["deflate"], body);
+    assert!(out.is_empty());
+}
+
+#[test]
+fn encoding_review_exact_limit_and_regular_rewrite() {
+    let mut plugins = alias_rewrite();
+    plugins["response-rewrite"]["max_resp_body_size"] = json!(64);
+    let input = json!({"alias":"example","note":"a".repeat(35)}).to_string();
+    assert_eq!(input.len(), 64);
+    let body = deflate_fixture(input.as_bytes());
+    assert!(body.len() < 64);
+    let (status, out) = filtered_json(plugins, &["deflate"], body);
+    assert_eq!(status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out).unwrap(),
+        json!({"alias":"another","note":"a".repeat(35)})
+    );
+}

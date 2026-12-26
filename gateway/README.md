@@ -1478,7 +1478,17 @@ body (most of it QuickJS's JSON parse and stringify).
   Content-Encoding and masks nothing. A response in another encoding is answered
   with 502, and a body that fails to decode is not sent, since its headers are
   already gone. `$[*]` reaches the elements of a top-level array (the Lua plugin
-  masks nothing there). Bodies are buffered whole, as in Lua.
+  masks nothing there). Use `$.[*]` for a literal key named `[*]`.
+  Active masking limits input to 64 MiB before and after decoding. This
+  applies to plain responses too. Malformed JSON still passes through with
+  a warning. Check the upstream content type and JSON format.
+- response-rewrite filters, script body hooks and data-masking share one
+  decoder for gzip, x-gzip, Brotli and deflate (zlib or raw). Identity
+  passes through. Both the encoded input and the decoded body must fit the
+  first decoder's configured limit. With masking active, unknown or stacked
+  encodings return 502 before headers go out. A decoding error or overflow
+  during decoding leaves the body empty and keeps the status already sent,
+  even when only script or response-rewrite runs.
 - opentelemetry: the resource and scope name fuseone-gw (APISIX: opentelemetry-lua),
   and the default `service.name`, used when the metadata has a `resource` without one,
   is fuseone-gw (APISIX: APISIX). Spans leave in batches as the loggers' entries do:

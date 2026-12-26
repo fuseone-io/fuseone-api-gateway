@@ -416,8 +416,6 @@ fn set_var(ctx: &mut PluginCtx, name: String, value: String) {
 pub struct Pending {
     /// The answer replacing the upstream's, when the script replaced it.
     reply: Option<String>,
-    /// The content encoding removed, to decode the body with.
-    encoding: Option<String>,
     method: String,
     path: String,
     query: Option<String>,
@@ -431,15 +429,9 @@ pub struct Pending {
 }
 
 impl Pending {
-    fn of(
-        req: &RequestInfo,
-        resp: &ResponseHeader,
-        reply: Option<String>,
-        encoding: Option<String>,
-    ) -> Self {
+    fn of(req: &RequestInfo, resp: &ResponseHeader, reply: Option<String>) -> Self {
         Pending {
             reply,
-            encoding,
             method: req.method.to_string(),
             path: req.path.to_string(),
             query: req.query.map(str::to_string),
@@ -596,10 +588,8 @@ impl Script {
             }
         }
         ctx.script.retain(|(id, _)| *id != self.id);
-        ctx.script.push((
-            self.id,
-            Box::new(Pending::of(req, resp, Some(reply.body), None)),
-        ));
+        ctx.script
+            .push((self.id, Box::new(Pending::of(req, resp, Some(reply.body)))));
         Some(0)
     }
 }
@@ -697,17 +687,13 @@ impl Plugin for Script {
         if !self.phases.body {
             return None;
         }
-        let encoding = resp
-            .headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        super::response_body::remember(resp, ctx);
         for h in BODY_HEADERS {
             resp.remove_header(h);
         }
         ctx.script.retain(|(id, _)| *id != self.id);
         ctx.script
-            .push((self.id, Box::new(Pending::of(req, resp, None, encoding))));
+            .push((self.id, Box::new(Pending::of(req, resp, None))));
         Some(self.max_body)
     }
     fn body_filter(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
@@ -719,14 +705,8 @@ impl Plugin for Script {
             *body = reply.into_bytes();
             return;
         }
-        if let Some(enc) = &pending.encoding {
-            match super::response_rewrite::decode(enc, body) {
-                Some(plain) => *body = plain,
-                None => {
-                    log::warn!("{NAME}: body skipped, cannot decode content encoding {enc}");
-                    return;
-                }
-            }
+        if !super::response_body::decode_once(body, ctx, self.max_body) {
+            return;
         }
         let text = String::from_utf8_lossy(body).into_owned();
         let info = pending.info();

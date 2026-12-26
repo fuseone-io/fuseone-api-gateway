@@ -238,6 +238,10 @@ pub struct PluginCtx {
     /// Content encoding of a response whose body a plugin rewrites (the
     /// header is removed; the body filter decodes the body).
     pub response_encoding: Option<String>,
+    /// A masking filter requires the complete response, never a prefix.
+    pub response_mask_limit: Option<usize>,
+    /// Stop later filters from recovering or replacing a refused body.
+    pub response_body_failed: bool,
     /// Compression level asked by the gzip plugin for the response; the
     /// proxy compresses when nginx's gzip filter would.
     pub gzip: Option<u32>,

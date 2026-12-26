@@ -11,7 +11,7 @@
 //! masked but the country code and the last four). Masked values become
 //! strings; values are turned to text as Lua's `tostring` does.
 
-use crate::plugins::transform::response_rewrite::{decodable, decode};
+use super::response_body;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
@@ -298,40 +298,19 @@ impl Plugin for DataMasking {
         if self.debug_bypass && req.headers.contains_key("x-fuseone-debug") {
             return None;
         }
-        if let Some(enc) = resp
-            .headers
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok())
-        {
-            // decoded to be masked (the Lua plugin drops the header and
-            // masks nothing)
-            ctx.response_encoding.get_or_insert_with(|| enc.to_string());
-            resp.remove_header("content-encoding");
-        }
-        if ctx
-            .response_encoding
-            .as_deref()
-            .is_some_and(|e| !decodable(e))
-        {
-            // it cannot be masked: nothing of it is sent
-            log::warn!("{NAME}: cannot decode the response's content encoding: refused");
+        response_body::remember(resp, ctx);
+        resp.remove_header("content-encoding");
+        ctx.response_mask_limit = Some(response_body::MASK_LIMIT);
+        if !response_body::supported(ctx) {
+            log::warn!("{NAME}: unsupported response encoding");
+            ctx.response_body_failed = true;
             let _ = resp.set_status(502);
         }
-        // the whole body, as the Lua plugin buffers it
-        Some(usize::MAX)
+        Some(response_body::MASK_LIMIT)
     }
     fn body_filter(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
-        if let Some(enc) = ctx.response_encoding.take() {
-            match decode(&enc, body) {
-                Some(plain) => *body = plain,
-                None => {
-                    // the headers are gone: send nothing rather than the
-                    // unmasked data
-                    log::warn!("{NAME}: cannot decode a {enc} body: not sent");
-                    body.clear();
-                    return;
-                }
-            }
+        if !response_body::decode_once(body, ctx, response_body::MASK_LIMIT) {
+            return;
         }
         if body.is_empty() {
             return;

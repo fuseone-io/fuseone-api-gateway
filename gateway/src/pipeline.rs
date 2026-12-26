@@ -200,20 +200,38 @@ pub async fn run(
 
 /// The body filters a response needs: (responder index, byte limit).
 #[derive(Debug)]
-pub struct BodyFilters(Vec<(usize, usize)>);
+pub struct BodyFilters {
+    steps: Vec<(usize, usize)>,
+    buffer_limit: usize,
+}
 
 impl BodyFilters {
     /// How many body bytes to buffer for them.
     pub fn limit(&self) -> usize {
-        self.0.iter().map(|(_, limit)| *limit).max().unwrap_or(0)
+        self.buffer_limit
     }
 
     /// Runs the body filters over the whole (buffered) body.
     pub fn run(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
         let plugins = std::mem::take(&mut ctx.responders);
-        for &(i, limit) in &self.0 {
+        for &(i, limit) in &self.steps {
+            // Zero is a deliberate replacement. Other filters cannot mask
+            // a partial document or decode a truncated compressed stream.
+            if ctx.response_body_failed
+                || (limit != 0
+                    && body.len() > limit
+                    && (ctx.response_mask_limit.is_some() || ctx.response_encoding.is_some()))
+            {
+                ctx.response_body_failed = true;
+                body.clear();
+                break;
+            }
             body.truncate(limit);
             plugins[i].body_filter(body, ctx);
+            if ctx.response_body_failed {
+                body.clear();
+                break;
+            }
         }
         ctx.responders = plugins;
     }
@@ -241,7 +259,24 @@ pub async fn header_filters(
         }
     }
     ctx.responders = plugins;
-    (!wanted.is_empty()).then_some(BodyFilters(wanted))
+    let first = wanted.first()?.1;
+    // A single spare byte distinguishes an exact fit from a longer body.
+    let buffer_limit = if ctx.response_body_failed {
+        let _ = resp.set_status(502);
+        0
+    } else if first == 0 {
+        0
+    } else if let Some(limit) = ctx.response_mask_limit {
+        first.min(limit).saturating_add(1)
+    } else if ctx.response_encoding.is_some() {
+        first.saturating_add(1)
+    } else {
+        wanted.iter().map(|(_, limit)| *limit).max()?
+    };
+    Some(BodyFilters {
+        steps: wanted,
+        buffer_limit,
+    })
 }
 
 /// Runs the log phase of the request's response plugins.
