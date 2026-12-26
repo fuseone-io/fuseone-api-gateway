@@ -1,4 +1,10 @@
 {{- if .Values.gateway.enabled }}
+{{- if and (not .Values.controlPlane.enabled) (empty .Values.gateway.controlPlane.address) }}
+{{- fail "gateway.controlPlane.address is required when controlPlane.enabled is false" }}
+{{- end }}
+{{- if and .Values.controlPlane.enabled .Values.gateway.tls.enabled (empty .Values.backend.secrets.gatewayConfigKey) }}
+{{- fail "backend.secrets.gatewayConfigKey is required for gateway TLS with the bundled control plane" }}
+{{- end }}
 # fuseone-gw data planes of one environment: they follow the control plane
 # (gRPC, mTLS) with the data plane certificate in gateway.certificate. The
 # replicas share that certificate, so the console lists them as one data

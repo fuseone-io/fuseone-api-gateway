@@ -15,17 +15,19 @@ apisix:
 etcd:
   enabled: false
 
-backend:
-  config:
-    # The built-in analytics scrape this address. Through the Service it
-    # reaches one pod at a time, so keep one gateway replica with it; for
-    # more, use an external Prometheus (Settings > Analytics), which scrapes
-    # each pod (see gateway.podAnnotations).
-    metricsScrapeURL: "http://fuseone-gateway:9091/metrics"
+# gateway-api runs migrations during startup. The separate Job invokes
+# --migrate-only, which this binary does not implement.
+migrations:
+  enabled: false
 
+# For a new database install with gateway.enabled=false first, then
+# switch the environment, issue its certificate and upgrade with the
+# gateway enabled. Use the same gatewayConfigKey across upgrades.
 controlPlane:
   enabled: true
 
 gateway:
   enabled: true
+  # The built-in scraper reaches a single pod through the Service.
+  # Use an external Prometheus to scrape multiple replicas.
   replicas: 1

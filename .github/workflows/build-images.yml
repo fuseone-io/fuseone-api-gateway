@@ -288,10 +288,31 @@ jobs:
       - name: Template test - fuseone-gw (control plane and data planes, no APISIX)
         run: |
           cd charts/fuseone
-          helm template fuseone . -f values-fuseone-gw.yaml \
+          # A release not named fuseone: the scrape URL and the collector
+          # follow its Services, the probes hit real paths, and no
+          # migration Job (gateway-api migrates on startup).
+          out=$(helm template staging . -f values-fuseone-gw.yaml \
             --set controlPlane.pki.existingSecret=cp-pki \
             --set gateway.certificate.existingSecret=gw-default \
-            --debug > /dev/null
+            --debug)
+          grep -q 'METRICS_SCRAPE_URL: "http://staging-fuseone-gateway:9091/metrics"' <<<"$out"
+          grep -q 'TRACING_COLLECTOR_ADDRESS: "staging-fuseone-backend:8080"' <<<"$out"
+          grep -q 'path: /health/ready' <<<"$out"
+          if grep -qE 'path: /health$' <<<"$out"; then echo "probe on /health" >&2; exit 1; fi
+          if grep -q 'kind: Job' <<<"$out"; then echo "migration Job rendered" >&2; exit 1; fi
+          # TLS with the bundled control plane needs the configuration key;
+          # an external control plane needs its address.
+          if helm template staging . -f values-fuseone-gw.yaml \
+            --set controlPlane.pki.existingSecret=cp-pki \
+            --set gateway.certificate.existingSecret=gw-default \
+            --set gateway.tls.enabled=true > /dev/null 2>&1; then
+            echo "TLS without gatewayConfigKey rendered" >&2; exit 1
+          fi
+          if helm template staging . -f values-fuseone-gw.yaml \
+            --set gateway.certificate.existingSecret=gw-default \
+            --set controlPlane.enabled=false > /dev/null 2>&1; then
+            echo "external control plane without an address rendered" >&2; exit 1
+          fi
 
       - name: Template test - console only
         run: |
