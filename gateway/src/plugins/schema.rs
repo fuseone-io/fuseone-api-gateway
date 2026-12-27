@@ -252,7 +252,20 @@ pub fn all() -> BTreeMap<&'static str, Value> {
         ("uri-blocker", security::restrictions::UriBlocker::schema),
         ("zipkin", any),
     ];
-    schemas.iter().map(|(n, f)| (*n, f())).collect()
+    schemas.iter().map(|(n, f)| (*n, with_meta(f()))).collect()
+}
+
+/// A schema that refuses unknown fields still takes the `_meta` every
+/// plugin accepts (disable, filter, priority...), which the engine reads.
+fn with_meta(mut schema: Value) -> Value {
+    if schema["additionalProperties"] == Value::Bool(false) {
+        if let Some(props) = schema["properties"].as_object_mut() {
+            props
+                .entry("_meta")
+                .or_insert_with(|| json!({"type": "object"}));
+        }
+    }
+    schema
 }
 
 /// The artifact: the format and every plugin's schema.

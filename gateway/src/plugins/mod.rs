@@ -657,7 +657,13 @@ pub(crate) fn parse<T: serde::de::DeserializeOwned>(
     plugin: &str,
     conf: &Value,
 ) -> Result<T, BuildError> {
-    serde_json::from_value(conf.clone()).map_err(|e| BuildError::Invalid(format!("{plugin}: {e}")))
+    // `_meta` is the engine's (disable, filter, priority...), never the
+    // plugin's: configurations that refuse unknown fields would refuse it
+    let mut conf = conf.clone();
+    if let Some(o) = conf.as_object_mut() {
+        o.remove("_meta");
+    }
+    serde_json::from_value(conf).map_err(|e| BuildError::Invalid(format!("{plugin}: {e}")))
 }
 
 pub(crate) fn invalid(plugin: &str, why: impl fmt::Display) -> BuildError {
@@ -1406,5 +1412,40 @@ mod tests {
         assert_eq!(r.info().query_param("apikey"), Some("k"));
         assert_eq!(r.info().query_param("b"), Some(""));
         assert_eq!(r.info().query_param("zz"), None);
+    }
+}
+
+/// `_meta` (disable, filter, priority...) is common to every plugin: the
+/// configurations that refuse unknown fields accept it too, and still
+/// refuse any other unknown field.
+#[test]
+fn strict_configurations_accept_the_common_meta() {
+    crate::geoip::use_sample();
+    let build = |name: &str, c: &Value| build(name, c, "route:r", &Default::default());
+    for (name, conf) in [
+        (
+            "client-ip-allowlist",
+            serde_json::json!({"rules": [{"client_id": "a", "ips": ["192.0.2.1"]}]}),
+        ),
+        ("geoip-restriction", serde_json::json!({"allow": ["BR"]})),
+        (
+            "oidc-jwt",
+            serde_json::json!({"issuer": "https://idp.example.com/realms/r"}),
+        ),
+    ] {
+        assert!(build(name, &conf).is_ok(), "{name}: control");
+        let mut with_meta = conf.clone();
+        with_meta["_meta"] = serde_json::json!({"disable": false, "priority": 10});
+        if let Err(e) = build(name, &with_meta) {
+            panic!("{name} with _meta: {e:?}");
+        }
+        let mut unknown = with_meta.clone();
+        unknown["no_such_field"] = serde_json::json!(1);
+        assert!(build(name, &unknown).is_err(), "{name}: unknown field");
+        // the published schema says the same
+        let schema = &schema::all()[name];
+        if schema["additionalProperties"] == Value::Bool(false) {
+            assert!(schema["properties"]["_meta"].is_object(), "{name} schema");
+        }
     }
 }

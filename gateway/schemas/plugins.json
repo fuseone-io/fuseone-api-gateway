@@ -2280,6 +2280,9 @@
     "client-ip-allowlist": {
       "additionalProperties": false,
       "properties": {
+        "_meta": {
+          "type": "object"
+        },
         "client_id_source": {
           "default": "oauth",
           "enum": [
@@ -2838,12 +2841,19 @@
     },
     "fuseone-timing": {
       "additionalProperties": false,
-      "properties": {},
+      "properties": {
+        "_meta": {
+          "type": "object"
+        }
+      },
       "type": "object"
     },
     "geoip-restriction": {
       "additionalProperties": false,
       "properties": {
+        "_meta": {
+          "type": "object"
+        },
         "allow": {
           "items": {
             "anyOf": [
@@ -4331,6 +4341,9 @@
     "oidc-jwt": {
       "additionalProperties": false,
       "properties": {
+        "_meta": {
+          "type": "object"
+        },
         "algorithms": {
           "items": {
             "type": "string"
