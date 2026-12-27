@@ -179,9 +179,12 @@ impl Plugin for FaultInjection {
             },
             None => Reply::status_page(abort.status),
         };
-        for (k, v) in &abort.headers {
-            reply.headers.push((k.clone(), v.resolve_req(req, ctx).0));
-        }
+        reply.set_headers(
+            abort
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.resolve_req(req, ctx).0)),
+        );
         Outcome::Reply(reply)
     }
 }
@@ -307,5 +310,23 @@ mod tests {
         ] {
             assert!(FaultInjection::from_conf(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn review_fault_content_type() {
+        let (out, _) = run(
+            json!({"abort":{"http_status":503,"body":"{}","headers":{"Content-Type":"application/json"}}}),
+            Req::get("/"),
+        );
+        let Outcome::Reply(r) = out else {
+            panic!("expected abort")
+        };
+        assert_eq!(
+            r.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .count(),
+            1
+        );
     }
 }

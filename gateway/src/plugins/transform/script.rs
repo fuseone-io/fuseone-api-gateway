@@ -83,13 +83,13 @@ const GLUE: &str = r#""use strict";
     setStatus(s) { this.actions.push(["status", Number(s)]); }
     respond(status, body, headers) {
       let text = "";
-      const hs = [];
+      const hs = Object.entries(headers ?? {}).map(([k, val]) => [String(k), String(val)]);
       if (typeof body === "string") text = body;
       else if (body !== undefined && body !== null) {
         text = JSON.stringify(body);
-        hs.push(["content-type", "application/json"]);
+        // a Content-Type given with the reply wins
+        if (!hs.some(([k]) => k.toLowerCase() === "content-type")) hs.unshift(["content-type", "application/json"]);
       }
-      for (const [k, val] of Object.entries(headers ?? {})) hs.push([String(k), String(val)]);
       this.actions.push(["respond", Number(status), text, hs]);
     }
     log(...args) { l(args.map(String).join(" ")); }

@@ -269,9 +269,11 @@ impl Plugin for ApiBreaker {
             return Outcome::Continue;
         };
         if self.body.is_some() {
-            for (k, t) in &self.headers {
-                reply.headers.push((k.clone(), t.resolve_req(req, ctx).0));
-            }
+            reply.set_headers(
+                self.headers
+                    .iter()
+                    .map(|(k, t)| (k.clone(), t.resolve_req(req, ctx).0)),
+            );
         }
         Outcome::Reply(reply)
     }
@@ -402,5 +404,29 @@ mod tests {
         ] {
             assert!(ApiBreaker::from_conf(&conf).is_err(), "{conf}");
         }
+    }
+
+    #[test]
+    fn review_breaker_content_type() {
+        let b = breaker(
+            json!({"break_response_code":503,"break_response_body":"{}","unhealthy":{"failures":1},
+            "break_response_headers":[{"key":"Content-Type","value":"application/json"}]}),
+        );
+        b.record("api.example.com/x", 500, now());
+        let out = b.access(
+            &Req::get("/x").info(),
+            &mut PluginCtx::default(),
+            &Consumers::default(),
+        );
+        let Outcome::Reply(r) = out else {
+            panic!("expected reply")
+        };
+        assert_eq!(
+            r.headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                .count(),
+            1
+        );
     }
 }

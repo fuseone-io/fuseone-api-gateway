@@ -388,6 +388,16 @@ impl Reply {
         }
     }
 
+    /// Adds headers configured for this reply. Each replaces the reply's
+    /// own header of that name (its default Content-Type, say), in any case;
+    /// several given with one name are all kept.
+    pub fn set_headers(&mut self, headers: impl IntoIterator<Item = (String, String)>) {
+        let given: Vec<(String, String)> = headers.into_iter().collect();
+        self.headers
+            .retain(|(k, _)| !given.iter().any(|(g, _)| g.eq_ignore_ascii_case(k)));
+        self.headers.extend(given);
+    }
+
     /// JSON body `{"error_msg": ...}`, as APISIX answers its own errors.
     pub fn error(status: u16, message: &str) -> Self {
         Reply {
@@ -1343,5 +1353,32 @@ mod tests {
         assert_eq!(r.info().query_param("apikey"), Some("k"));
         assert_eq!(r.info().query_param("b"), Some(""));
         assert_eq!(r.info().query_param("zz"), None);
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::Reply;
+
+    #[test]
+    fn configured_headers_replace_the_reply_ones_of_their_name() {
+        let mut r = Reply::message(503, "no");
+        r.set_headers([
+            (
+                "Content-Type".to_string(),
+                "application/problem+json".to_string(),
+            ),
+            ("set-cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ]);
+        assert_eq!(
+            r.headers,
+            [
+                ("Content-Type", "application/problem+json"),
+                ("set-cookie", "a=1"),
+                ("set-cookie", "b=2"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
     }
 }
