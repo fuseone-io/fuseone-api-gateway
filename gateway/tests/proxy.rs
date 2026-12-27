@@ -5778,3 +5778,39 @@ fn encoding_review_exact_limit_and_regular_rewrite() {
         json!({"alias":"another","note":"a".repeat(35)})
     );
 }
+
+#[test]
+fn review_clickhouse_keeps_quoted_table_routes_available() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let sink = format!("http://127.0.0.1:{}", start_echo_upstream());
+    let mut routes = Vec::new();
+    let names = [
+        "logs",
+        "`odd name`",
+        r#""events""#,
+        r#""access log""#,
+        r#""db"."metrics.v2""#,
+    ];
+    for (i, name) in names.iter().enumerate() {
+        routes.push(json!({
+            "id": format!("log{i}"),
+            "uri": format!("/log{i}"),
+            "upstream": up,
+            "plugins": {"clickhouse-logger": {"endpoint_addr": sink, "logtable": name}}
+        }));
+    }
+    let gw = start_gateway(json!({"routes":routes}));
+    let c = client();
+    let codes = names
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            c.get(format!("{}/log{i}", gw.base))
+                .send()
+                .unwrap()
+                .status()
+                .as_u16()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(codes, vec![200; names.len()], "{names:?}");
+}

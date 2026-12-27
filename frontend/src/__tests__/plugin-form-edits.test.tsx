@@ -36,3 +36,16 @@ it("saves the form's cleanup of an edit, not the bare edit", () => {
   // the configuration it was given is left as it was
   expect(config).toEqual({ name: "a", stale: 1 })
 })
+
+it("keeps the required ClickHouse table empty until the operator supplies it", () => {
+  const onChange = vi.fn()
+  const config = { endpoint_addr: "http://ch:8123" }
+  render(
+    <PluginFormRenderer formDef={PLUGIN_FORM_REGISTRY["clickhouse-logger"]} config={config} onChange={onChange} readOnly={false} />,
+  )
+  expect(screen.queryByDisplayValue("apisix_logs")).toBeNull()
+  expect(onChange).not.toHaveBeenCalled()
+  const table = screen.getByPlaceholderText("access_logs")
+  fireEvent.change(table, { target: { value: '"access log"' } })
+  expect(onChange).toHaveBeenLastCalledWith({ ...config, logtable: '"access log"' })
+})

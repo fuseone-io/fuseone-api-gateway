@@ -2051,7 +2051,8 @@
           "type": "object"
         },
         "logtable": {
-          "default": "",
+          "minLength": 1,
+          "pattern": "^(?:[A-Za-z_][A-Za-z0-9_]*|`[^`\\\\\\x00-\\x1f\\x7f]+`|\"[^\"\\\\\\x00-\\x1f\\x7f]+\")(?:\\.(?:[A-Za-z_][A-Za-z0-9_]*|`[^`\\\\\\x00-\\x1f\\x7f]+`|\"[^\"\\\\\\x00-\\x1f\\x7f]+\"))?$",
           "type": "string"
         },
         "match": {
@@ -2099,6 +2100,9 @@
           "type": "string"
         }
       },
+      "required": [
+        "logtable"
+      ],
       "type": "object"
     },
     "client-cert": {
