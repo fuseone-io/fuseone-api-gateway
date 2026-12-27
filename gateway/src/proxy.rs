@@ -308,37 +308,38 @@ fn apply_response_headers(h: &mut ResponseHeader, p: &PluginCtx) -> Result<()> {
             h.insert_header(k.clone(), v.as_str())?;
         }
     }
-    merge_vary(h, &p.response_vary)
+    Ok(())
 }
 
-/// Adds `names` to the response's `Vary`, keeping the names it has, in one
-/// line. A name already there, in any case, or `*` is left as it is.
+/// Merge after header filters: response-rewrite can replace Vary and gzip
+/// can append another line. Keep the first spelling of each field name.
 fn merge_vary(h: &mut ResponseHeader, names: &[String]) -> Result<()> {
     if names.is_empty() {
         return Ok(());
     }
-    let mut merged: Vec<String> = h
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for name in h
         .headers
         .get_all("vary")
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
+        .chain(names.iter().map(String::as_str))
         .map(str::trim)
         .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .collect();
-    if merged.iter().any(|n| n == "*") {
-        return Ok(());
-    }
-    let before = merged.len();
-    for name in names {
-        if !merged.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-            merged.push(name.clone());
+    {
+        if name == "*" {
+            merged.clear();
+            merged.push("*");
+            break;
+        }
+        if seen.insert(name.to_ascii_lowercase()) {
+            merged.push(name);
         }
     }
-    if merged.len() > before || h.headers.get_all("vary").iter().count() > 1 {
-        h.insert_header("vary", merged.join(", "))?;
-    }
+    let value = merged.join(", ");
+    h.insert_header("vary", value)?;
     Ok(())
 }
 
@@ -731,6 +732,7 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             }
         }
     }
+    merge_vary(&mut h, &ctx.plugin.response_vary)?;
     h.remove_header("transfer-encoding");
     h.insert_header("content-length", body.len().to_string())?;
     let empty = body.is_empty();
@@ -775,6 +777,7 @@ async fn send_streamed(
         );
         pipeline::header_filters(&info, &mut h, &mut ctx.plugin).await
     };
+    merge_vary(&mut h, &ctx.plugin.response_vary)?;
     note_response_encoding(&mut ctx.plugin, &h);
     if let Some(filters) = filters {
         let mut whole = Vec::new();
@@ -1551,7 +1554,7 @@ impl ProxyHttp for Gateway {
                 ctx.gzip = Some(Gzip::new(level));
             }
         }
-        Ok(())
+        merge_vary(resp, &ctx.plugin.response_vary)
     }
 
     fn response_body_filter(
@@ -1779,6 +1782,14 @@ mod tests {
             .iter()
             .map(|v| v.to_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn review149_normalizes_repeated_vary_names_only_when_merging() {
+        let lines = ["Accept-Encoding, origin", "Origin, ACCEPT-ENCODING"];
+        assert_eq!(vary_after(&lines, &[]), lines);
+        assert_eq!(vary_after(&lines, &["Origin"]), ["Accept-Encoding, origin"]);
+        assert_eq!(vary_after(&["Origin, ORIGIN"], &["Origin"]), ["Origin"]);
     }
 
     #[test]
