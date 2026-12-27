@@ -38,7 +38,7 @@ var FuseoneGatewayPlugins = []string{
 	"ai-prompt-decorator", "ai-prompt-guard", "ai-prompt-template", "ai-proxy", "ai-proxy-multi",
 	"ai-rag", "ai-rate-limiting", "ai-request-rewrite", "api-breaker", "api-composition",
 	"authz-keycloak", "basic-auth", "clickhouse-logger", "client-cert", "client-control",
-	"client-ip-allowlist", "consumer-restriction", "cors", "csrf", "data-masking",
+	"client-ip-allowlist", "consumer-restriction", "cors", "csrf", "data-masking", "degraphql",
 	"elasticsearch-logger", "fault-injection", "file-logger", "forward-auth", "fuseone-timing",
 	"geoip-restriction", "graphql-allowlist", "graphql-complexity", "graphql-depth-limit",
 	"graphql-introspection-guard", "graphql-proxy-cache", "grpc-transcode", "grpc-web", "gzip",

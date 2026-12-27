@@ -2523,6 +2523,41 @@
       ],
       "type": "object"
     },
+    "degraphql": {
+      "properties": {
+        "max_req_body_size": {
+          "default": 67108864,
+          "description": "Largest request body read, in bytes.",
+          "format": "int64",
+          "minimum": 1,
+          "type": "integer"
+        },
+        "operation_name": {
+          "description": "The operation to run, required when the query has several\ndefinitions.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "query": {
+          "description": "The GraphQL query sent upstream.",
+          "maxLength": 1024,
+          "minLength": 1,
+          "type": "string"
+        },
+        "variables": {
+          "description": "Arguments (GET) or body fields (POST) passed as variables.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "query"
+      ],
+      "type": "object"
+    },
     "elasticsearch-logger": {
       "properties": {
         "auth": {
