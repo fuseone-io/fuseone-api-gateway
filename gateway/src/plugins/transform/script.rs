@@ -387,19 +387,18 @@ fn actions(list: &[Value]) -> Vec<Action> {
                 "var" => Action::Var(text(a.get(1)?), text(a.get(2)?)),
                 "path" => Action::Path(text(a.get(1)?)),
                 "status" => Action::Status(status(a.get(1)?)?),
-                "respond" => Action::Respond(Reply {
-                    status: status(a.get(1)?)?,
-                    body: text(a.get(2)?),
-                    headers: a
-                        .get(3)?
-                        .as_array()?
-                        .iter()
-                        .filter_map(|h| {
-                            let h = h.as_array()?;
-                            Some((text(h.first()?), text(h.get(1)?)))
-                        })
-                        .collect(),
-                }),
+                "respond" => {
+                    let mut reply = Reply {
+                        status: status(a.get(1)?)?,
+                        body: text(a.get(2)?),
+                        headers: Vec::new(),
+                    };
+                    reply.set_headers(a.get(3)?.as_array()?.iter().filter_map(|h| {
+                        let h = h.as_array()?;
+                        Some((text(h.first()?), text(h.get(1)?)))
+                    }));
+                    Action::Respond(reply)
+                }
                 _ => return None,
             })
         })

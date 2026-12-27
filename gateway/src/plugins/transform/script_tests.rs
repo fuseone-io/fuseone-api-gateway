@@ -385,3 +385,15 @@ fn review_one_content_type() {
         1
     );
 }
+
+#[test]
+fn review151_script_selects_one_content_type() {
+    let p = source(
+        r#"function request(r){return r.respond(200,{x:1},{"Content-Type":"text/plain","content-type":"application/json"});}"#,
+    );
+    let r = reply(request(&p, &Req::get("/")).0);
+    assert_eq!(
+        r.headers,
+        [("content-type".to_owned(), "application/json".to_owned())]
+    );
+}
