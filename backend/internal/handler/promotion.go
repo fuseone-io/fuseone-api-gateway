@@ -142,6 +142,10 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 	}
 
 	promo, err := h.svc.Execute(c.Request.Context(), id, userID)
+	if errors.Is(err, service.ErrGraphQLMatchUnsupported) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
+		return
+	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		return
@@ -162,6 +166,7 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 func (h *PromotionHandler) Rollback(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", nil, "", "invalid promotion ID")
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid promotion ID"}})
 		return
 	}
@@ -172,17 +177,20 @@ func (h *PromotionHandler) Rollback(c *gin.Context) {
 		return
 	}
 
+	idStr := id.String()
 	ctx := c.Request.Context()
 	promo, err := h.svc.GetByID(ctx, id)
 	if err != nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", &idStr, "", "failed to load promotion")
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ROLLBACK_ERROR", err.Error()))
 		return
 	}
 	if promo == nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", &idStr, "", service.ErrPromotionNotFound.Error())
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", service.ErrPromotionNotFound.Error()))
 		return
 	}
-	idStr := id.String()
+
 	details, _ := json.Marshal(gin.H{
 		"api_definition_id": promo.ApiDefinitionID,
 		"source_env_id":     promo.SourceEnvID,
@@ -197,6 +205,8 @@ func (h *PromotionHandler) Rollback(c *gin.Context) {
 			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
 		case errors.Is(err, service.ErrRollbackUnavailable):
 			c.JSON(http.StatusConflict, model.NewErrorResponse("ROLLBACK_UNAVAILABLE", err.Error()))
+		case errors.Is(err, service.ErrGraphQLMatchUnsupported):
+			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
 		case errors.Is(err, service.ErrUnsupportedPlugin):
 			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		default:

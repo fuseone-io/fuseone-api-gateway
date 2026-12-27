@@ -2,6 +2,8 @@
 -- its rollback, which the older schema cannot hold.
 UPDATE promotion_requests SET status = 'deployed' WHERE status = 'rolled_back';
 
+DROP TRIGGER IF EXISTS clear_deployment_promotion ON api_deployments;
+DROP FUNCTION IF EXISTS clear_deployment_promotion();
 ALTER TABLE api_deployments
     DROP COLUMN IF EXISTS promotion_request_id;
 

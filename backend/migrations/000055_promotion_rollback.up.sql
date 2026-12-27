@@ -30,3 +30,17 @@ ALTER TABLE promotion_requests
 ALTER TABLE api_deployments
     ADD COLUMN IF NOT EXISTS promotion_request_id UUID
         REFERENCES promotion_requests(id) ON DELETE SET NULL;
+
+-- Any redeploy clears it, the same definition's included, also from a
+-- writer that does not know the column (a binary from before this
+-- migration). A promotion sets it afterwards, with an UPDATE of that column
+-- alone in the deployment's transaction.
+CREATE OR REPLACE FUNCTION clear_deployment_promotion() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.promotion_request_id := NULL;
+    RETURN NEW;
+END;
+$$;
+CREATE OR REPLACE TRIGGER clear_deployment_promotion
+    BEFORE UPDATE OF definition_snapshot ON api_deployments
+    FOR EACH ROW EXECUTE FUNCTION clear_deployment_promotion();

@@ -127,3 +127,71 @@ func TestPromotionRollbackHTTP(t *testing.T) {
 		}
 	}
 }
+
+func TestReview156RollbackHTTP(t *testing.T) {
+	ctx := context.Background()
+	pool, _ := testdb.Pool(t)
+	var user uuid.UUID
+	if err := pool.QueryRow(ctx, "SELECT id FROM users LIMIT 1").Scan(&user); err != nil {
+		t.Fatal(err)
+	}
+	src, dst := testdb.Env(t, pool, "src"), testdb.Env(t, pool, "dst")
+	log := zap.NewNop()
+	reg := service.NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), log)
+	reg.SetStore(repository.NewGatewayConfigRepository(pool))
+	defs := repository.NewApiDefinitionRepository(pool)
+	deps := repository.NewApiDeploymentRepository(pool)
+	apis := service.NewApiDefinitionService(defs, deps, reg, nil, log)
+	svc := service.NewPromotionService(repository.NewPromotionRequestRepository(pool), deps, defs, apis, log)
+	h := NewPromotionHandler(svc, middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
+	r := gin.New()
+	r.POST("/api/promotions/:id/rollback", func(c *gin.Context) { c.Set(string(middleware.UserIDKey), user); h.Rollback(c) })
+	t.Run("unknown attempt is audited", func(t *testing.T) {
+		id := uuid.NewString()
+		w := credentialsRequest(t, r, "POST", "/api/promotions/"+id+"/rollback", gin.H{})
+		if w.Code != 404 {
+			t.Fatal(w.Code)
+		}
+		for end := time.Now().Add(2 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
+			var ok bool
+			if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM audit_logs WHERE action='rollback' AND resource_type='promotion_request' AND resource_id=$1 AND status='error')`, id).Scan(&ok); err != nil {
+				t.Fatal(err)
+			}
+			if ok {
+				return
+			}
+		}
+		t.Fatal("missing audit entry for 404")
+	})
+	t.Run("invalid GraphQL snapshot", func(t *testing.T) {
+		api, err := apis.Create(ctx, &model.CreateApiDefinitionRequest{Name: "orders", Definition: json.RawMessage(`{"name":"orders","endpoint":{"nodes":{"approved:80":1}},"flows":[{"name":"get","entrypoint":{"uri":"/orders"},"policies":[]}]}`)}, &user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, env := range []uuid.UUID{src, dst} {
+			if _, err := apis.Deploy(ctx, api.ID, env, &user); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p, err := svc.Create(ctx, &model.CreatePromotionRequest{ApiDefinitionID: api.ID, SourceEnvID: src, TargetEnvID: dst}, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = svc.Review(ctx, p.ID, "approve", user, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = svc.Execute(ctx, p.ID, user); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = pool.Exec(ctx, `UPDATE promotion_requests SET target_previous_snapshot=jsonb_set(target_previous_snapshot,'{flows,0,entrypoint,graphql}','{"operation":"invalid"}') WHERE id=$1`, p.ID); err != nil {
+			t.Fatal(err)
+		}
+		w := credentialsRequest(t, r, "POST", "/api/promotions/"+p.ID.String()+"/rollback", gin.H{})
+		if w.Code != 422 || !strings.Contains(w.Body.String(), "GRAPHQL_MATCH_") {
+			t.Fatalf("wanted GraphQL 422, got %d %s", w.Code, w.Body)
+		}
+		if got, err := svc.GetByID(ctx, p.ID); err != nil || got.Status != model.PromotionDeployed {
+			t.Fatal("failed rollback changed status")
+		}
+	})
+}

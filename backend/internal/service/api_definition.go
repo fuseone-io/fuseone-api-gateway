@@ -239,28 +239,35 @@ func (s *ApiDefinitionService) DeploySnapshot(ctx context.Context, id uuid.UUID,
 	return s.deploy(ctx, id, envID, deployedBy, definition, nil)
 }
 
-// DeployHook runs in a deployment's transaction, with the environment
-// locked, once the API is published there: previous is the API's
-// deployment in the environment before, nil without one. What it writes in
-// tx commits with the deployment, and an error from it cancels the
-// deployment.
-type DeployHook func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error
+// promotionPublication is a promotion's, or its rollback's, deployment of a
+// snapshot. after runs in the deployment's transaction, with the
+// environment locked, once the snapshot is published: previous is the
+// API's deployment there before, nil without one. What it writes in tx
+// commits with the deployment, an error from it cancels the deployment,
+// and it reads there what the caller returns.
+//
+// A rollback changes the target alone: the editable definition is left as
+// it is even when it is the snapshot rolled back to, which is not deployed
+// from it.
+type promotionPublication struct {
+	rollback bool
+	after    func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error
+}
 
-// DeploySnapshotWith is DeploySnapshot, with hook run in the deployment's
-// transaction. It needs the deployment records.
-func (s *ApiDefinitionService) DeploySnapshotWith(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, definition json.RawMessage, hook DeployHook) (*model.ApiDefinition, error) {
-	if len(definition) == 0 {
-		return nil, fmt.Errorf("deploying a snapshot: no definition")
+// deployPromotion deploys definition, a snapshot of the API, to envID as
+// publication says.
+func (s *ApiDefinitionService) deployPromotion(ctx context.Context, id, envID uuid.UUID, deployedBy *uuid.UUID, definition json.RawMessage, publication promotionPublication) error {
+	if len(definition) == 0 || publication.after == nil || s.deployRepo == nil || envID == uuid.Nil {
+		return fmt.Errorf("incomplete promotion publication")
 	}
-	if hook == nil || s.deployRepo == nil {
-		return nil, fmt.Errorf("deploying a snapshot with a hook: no hook, or no deployment records")
-	}
-	return s.deploy(ctx, id, envID, deployedBy, definition, hook)
+	_, err := s.deploy(ctx, id, envID, deployedBy, definition, &publication)
+	return err
 }
 
 // deploy deploys the API's editable definition, or snapshot when one is
-// given; hook, when given, runs in the deployment's transaction.
-func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, snapshot json.RawMessage, hook DeployHook) (*model.ApiDefinition, error) {
+// given; hook, when given, is a promotion's, and deploy then returns no
+// definition.
+func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, snapshot json.RawMessage, hook *promotionPublication) (*model.ApiDefinition, error) {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -303,16 +310,16 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 
 	publish := func(ctx context.Context) error {
 		if hook == nil {
-			return s.publish(ctx, existing, definition, client, envID, deployedBy)
+			return s.publish(ctx, existing, definition, client, envID, deployedBy, true)
 		}
 		previous, err := s.deployRepo.GetByAPIAndEnv(ctx, id, envID)
 		if err != nil {
 			return err
 		}
-		if err := s.publish(ctx, existing, definition, client, envID, deployedBy); err != nil {
+		if err := s.publish(ctx, existing, definition, client, envID, deployedBy, !hook.rollback); err != nil {
 			return err
 		}
-		return hook(ctx, s.deployRepo.PublicationTx(ctx, envID), previous)
+		return hook.after(ctx, s.deployRepo.PublicationTx(ctx, envID), previous)
 	}
 	if s.deployRepo != nil && envID != uuid.Nil {
 		err = s.deployRepo.Publish(ctx, envID, publish)
@@ -325,10 +332,14 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 	if s.deployed != nil {
 		s.deployed(ctx, id)
 	}
+	if hook != nil {
+		// The caller already has the transaction's result.
+		return nil, nil
+	}
 	return s.repo.GetByID(ctx, id)
 }
 
-func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiDefinition, definition json.RawMessage, client *APISIXClient, envID uuid.UUID, deployedBy *uuid.UUID) error {
+func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiDefinition, definition json.RawMessage, client *APISIXClient, envID uuid.UUID, deployedBy *uuid.UUID, syncEditor bool) error {
 	id := existing.ID
 	// Parse the definition to extract APISIX payloads
 	var def struct {
@@ -584,6 +595,9 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
 			return fmt.Errorf("recording deployment: %w", err)
 		}
+	}
+	if !syncEditor {
+		return nil
 	}
 	return s.repo.SavePublishedIDs(ctx, envID, id, existing.UpdatedAt, definition, updatedDef, serviceID, allNewRouteIDs)
 }

@@ -141,7 +141,7 @@ func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uu
 			deployed_at = EXCLUDED.deployed_at,
 			deployed_by = EXCLUDED.deployed_by,
 			definition_snapshot = EXCLUDED.definition_snapshot,
-			promotion_request_id = NULL,
+			promotion_request_id = NULL, -- also the trigger's, from 000055
 			updated_at = NOW()
 		 RETURNING `+apiDeployColumns,
 		apiDefID, envID, serviceID, routeIDsJSON, deployedBy, snapshot))

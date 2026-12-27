@@ -122,12 +122,21 @@ func (r *PromotionRequestRepository) List(ctx context.Context, status string, ap
 	return scanPromotionRequests(rows)
 }
 
-// SetReviewed updates the review fields.
+// SetReviewed records the review of a pending promotion. A review that
+// read it pending, finishing after another one, is refused: it would undo
+// the other's decision, or reopen a promotion executed since.
 func (r *PromotionRequestRepository) SetReviewed(ctx context.Context, id uuid.UUID, status string, reviewedBy uuid.UUID, comment string) error {
-	_, err := r.pool.Exec(ctx,
-		`UPDATE promotion_requests SET status = $1, reviewed_by = $2, review_comment = $3, reviewed_at = NOW() WHERE id = $4`,
+	tag, err := r.pool.Exec(ctx,
+		`UPDATE promotion_requests SET status = $1, reviewed_by = $2, review_comment = $3, reviewed_at = NOW()
+		 WHERE id = $4 AND status = 'pending'`,
 		status, reviewedBy, comment, id)
-	return err
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("promotion request is no longer pending: it was reviewed meanwhile")
+	}
+	return nil
 }
 
 // MarkDeployed marks an approved promotion as deployed, in tx, the
@@ -175,4 +184,16 @@ func (r *PromotionRequestRepository) SetFailed(ctx context.Context, id uuid.UUID
 	_, err := r.pool.Exec(ctx,
 		`UPDATE promotion_requests SET status = 'failed' WHERE id = $1 AND status = 'approved'`, id)
 	return err
+}
+
+// GetPublished reads a promotion in tx, the transaction of its deployment,
+// as it commits: what the caller returns once it has, without another
+// read that a request canceled meanwhile would fail.
+func (r *PromotionRequestRepository) GetPublished(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*model.PromotionRequest, error) {
+	p, err := scanPromotionRequest(tx.QueryRow(ctx,
+		`SELECT `+promotionRequestColumns+` FROM promotion_requests WHERE id = $1`, id))
+	if err != nil {
+		return nil, fmt.Errorf("reading the promotion: %w", err)
+	}
+	return p, nil
 }

@@ -147,8 +147,9 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	// now (it may have been edited since the approval). The promotion is
 	// marked deployed in the deployment's transaction: of executions that
 	// race, one deploys it.
-	_, err = s.apiDefSvc.DeploySnapshotWith(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot,
-		func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error {
+	var published *model.PromotionRequest
+	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot,
+		promotionPublication{after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error {
 			marked, err := s.promoRepo.MarkDeployed(ctx, tx, id, previous)
 			if err != nil {
 				return err
@@ -156,8 +157,12 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 			if !marked {
 				return fmt.Errorf("%w: it was executed meanwhile", ErrPromotionNotApproved)
 			}
-			return s.deployRepo.SetPromotion(ctx, tx, promo.ApiDefinitionID, promo.TargetEnvID, &id)
-		})
+			if err := s.deployRepo.SetPromotion(ctx, tx, promo.ApiDefinitionID, promo.TargetEnvID, &id); err != nil {
+				return err
+			}
+			published, err = s.promoRepo.GetPublished(ctx, tx, id)
+			return err
+		}})
 	if err != nil {
 		if !errors.Is(err, ErrPromotionNotApproved) {
 			if setErr := s.promoRepo.SetFailed(ctx, id); setErr != nil {
@@ -167,7 +172,7 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 		return nil, fmt.Errorf("deploying to target environment: %w", err)
 	}
 
-	return s.promoRepo.GetByID(ctx, id)
+	return published, nil
 }
 
 // Rollback gives the target of a deployed promotion back the deployment it
@@ -197,8 +202,9 @@ func (s *PromotionService) Rollback(ctx context.Context, id uuid.UUID, by uuid.U
 		return nil, fmt.Errorf("%w: %s", ErrRollbackUnavailable, reason)
 	}
 
-	_, err = s.apiDefSvc.DeploySnapshotWith(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &by, promo.TargetPreviousSnapshot,
-		func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error {
+	var published *model.PromotionRequest
+	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &by, promo.TargetPreviousSnapshot,
+		promotionPublication{rollback: true, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error {
 			if reason := targetMovedOn(promo, previous); reason != "" {
 				return fmt.Errorf("%w: %s", ErrRollbackUnavailable, reason)
 			}
@@ -211,12 +217,16 @@ func (s *PromotionService) Rollback(ctx context.Context, id uuid.UUID, by uuid.U
 			}
 			// The target is back to the deployment before the promotion,
 			// and the promotion that one was of can be rolled back in turn.
-			return s.deployRepo.SetPromotion(ctx, tx, promo.ApiDefinitionID, promo.TargetEnvID, promo.TargetPreviousPromotionID)
-		})
+			if err := s.deployRepo.SetPromotion(ctx, tx, promo.ApiDefinitionID, promo.TargetEnvID, promo.TargetPreviousPromotionID); err != nil {
+				return err
+			}
+			published, err = s.promoRepo.GetPublished(ctx, tx, id)
+			return err
+		}})
 	if err != nil {
 		return nil, fmt.Errorf("rolling back the promotion: %w", err)
 	}
-	return s.promoRepo.GetByID(ctx, id)
+	return published, nil
 }
 
 // rollbackRefusal is why promo, as it was read, cannot be rolled back, or "".
