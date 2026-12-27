@@ -20,6 +20,8 @@ type ApiDeployment struct {
 	DeployedAt         *time.Time      `db:"deployed_at" json:"deployed_at,omitempty"`
 	DeployedBy         *uuid.UUID      `db:"deployed_by" json:"deployed_by,omitempty"`
 	DefinitionSnapshot json.RawMessage `db:"definition_snapshot" json:"definition_snapshot,omitempty"`
-	CreatedAt          time.Time       `db:"created_at" json:"created_at"`
-	UpdatedAt          time.Time       `db:"updated_at" json:"updated_at"`
+	// The promotion this deployment is of; nil for a deploy of the API.
+	PromotionRequestID *uuid.UUID `db:"promotion_request_id" json:"promotion_request_id,omitempty"`
+	CreatedAt          time.Time  `db:"created_at" json:"created_at"`
+	UpdatedAt          time.Time  `db:"updated_at" json:"updated_at"`
 }

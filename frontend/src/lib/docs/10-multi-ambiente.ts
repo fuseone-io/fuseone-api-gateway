@@ -88,12 +88,20 @@ Quando há uma cópia do último deploy no destino, o serviço tenta compará-la
           title: "Fluxo de Aprovação",
           body: `Pedidos começam em \`pending\`. O revisor confere os dois ambientes, os upstreams, as políticas e o diff. A decisão aprova (\`approved\`) ou rejeita (\`rejected\`) o pedido.
 
-A execução é uma etapa separada. Depois dela, verifique o estado do pedido (\`deployed\` ou \`failed\`), a revisão aplicada pelos data planes e o resultado de uma chamada de teste no destino.`,
+A execução é uma etapa separada. Depois dela, verifique o estado do pedido (\`deployed\` ou \`failed\`), a revisão aplicada pelos data planes e o resultado de uma chamada de teste no destino. Um pedido revertido fica em \`rolled_back\`.`,
         },
         {
           id: "rollback",
           title: "Rollback de Promoções",
-          body: `Guarde uma versão conhecida e testada da definição antes da promoção. O serviço de promoções não oferece reversão automática. Para recuperar uma versão, restaure a definição desejada, confira upstreams e políticas e faça um novo deploy no ambiente correto. Coordene a edição com as pessoas que trabalham na mesma API.`,
+          body: `Ao executar um pedido, o console guarda a implantação que o destino tinha antes dele. **Reverter**, no pedido em \`deployed\`, implanta de novo essa implantação no destino, após uma confirmação, e marca o pedido como \`rolled_back\`. A definição editável da API e a origem não mudam. A reversão fica no log de auditoria, com a API e o ambiente de destino.
+
+A reversão desfaz só a última implantação do destino. Ela é recusada quando:
+
+- o destino recebeu outro deploy ou outra promoção depois do pedido: reverta primeiro a promoção mais recente, que devolve o destino a este pedido;
+- o pedido foi a primeira implantação da API no destino: não há para onde voltar, então remova a implantação da API lá;
+- o pedido foi executado antes de a implantação anterior ser registrada.
+
+A implantação anterior passa pelas mesmas verificações de um deploy. Um plugin que o gateway não executa mais, por exemplo, recusa a reversão e o pedido continua \`deployed\`.`,
         },
       ],
     },
@@ -141,7 +149,9 @@ POST /api/promotions/{id}/review
 {"action":"approve","comment":"Definição e destino conferidos"}
 \`\`\`
 
-Aguarde \`approved\` e chame \`POST /api/promotions/{id}/execute\`. Consulte de novo \`GET /api/promotions/{id}\` e valide a implantação no destino.`,
+Aguarde \`approved\` e chame \`POST /api/promotions/{id}/execute\`. Consulte de novo \`GET /api/promotions/{id}\` e valide a implantação no destino.
+
+Para reverter um pedido em \`deployed\`, chame \`POST /api/promotions/{id}/rollback\`. O campo \`target_previous\` do pedido indica o que o destino tinha antes: \`snapshot\` (pode ser revertido), \`none\` (primeira implantação) ou \`null\` (não registrado). Uma reversão recusada responde \`409\` com o código \`ROLLBACK_UNAVAILABLE\` e o motivo.`,
         },
       ],
     },

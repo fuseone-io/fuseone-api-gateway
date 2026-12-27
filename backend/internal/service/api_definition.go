@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -223,7 +224,7 @@ type flowRouteMapping struct {
 
 // Deploy pushes the API definition to APISIX for the given environment.
 func (s *ApiDefinitionService) Deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID) (*model.ApiDefinition, error) {
-	return s.deploy(ctx, id, envID, deployedBy, nil)
+	return s.deploy(ctx, id, envID, deployedBy, nil, nil)
 }
 
 // DeploySnapshot deploys definition, a snapshot of the API's definition
@@ -235,11 +236,31 @@ func (s *ApiDefinitionService) DeploySnapshot(ctx context.Context, id uuid.UUID,
 	if len(definition) == 0 {
 		return nil, fmt.Errorf("deploying a snapshot: no definition")
 	}
-	return s.deploy(ctx, id, envID, deployedBy, definition)
+	return s.deploy(ctx, id, envID, deployedBy, definition, nil)
 }
 
-// deploy deploys the API's editable definition, or snapshot when one is given.
-func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, snapshot json.RawMessage) (*model.ApiDefinition, error) {
+// DeployHook runs in a deployment's transaction, with the environment
+// locked, once the API is published there: previous is the API's
+// deployment in the environment before, nil without one. What it writes in
+// tx commits with the deployment, and an error from it cancels the
+// deployment.
+type DeployHook func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error
+
+// DeploySnapshotWith is DeploySnapshot, with hook run in the deployment's
+// transaction. It needs the deployment records.
+func (s *ApiDefinitionService) DeploySnapshotWith(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, definition json.RawMessage, hook DeployHook) (*model.ApiDefinition, error) {
+	if len(definition) == 0 {
+		return nil, fmt.Errorf("deploying a snapshot: no definition")
+	}
+	if hook == nil || s.deployRepo == nil {
+		return nil, fmt.Errorf("deploying a snapshot with a hook: no hook, or no deployment records")
+	}
+	return s.deploy(ctx, id, envID, deployedBy, definition, hook)
+}
+
+// deploy deploys the API's editable definition, or snapshot when one is
+// given; hook, when given, runs in the deployment's transaction.
+func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID uuid.UUID, deployedBy *uuid.UUID, snapshot json.RawMessage, hook DeployHook) (*model.ApiDefinition, error) {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return nil, err
@@ -281,7 +302,17 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 	}
 
 	publish := func(ctx context.Context) error {
-		return s.publish(ctx, existing, definition, client, envID, deployedBy)
+		if hook == nil {
+			return s.publish(ctx, existing, definition, client, envID, deployedBy)
+		}
+		previous, err := s.deployRepo.GetByAPIAndEnv(ctx, id, envID)
+		if err != nil {
+			return err
+		}
+		if err := s.publish(ctx, existing, definition, client, envID, deployedBy); err != nil {
+			return err
+		}
+		return hook(ctx, s.deployRepo.PublicationTx(ctx, envID), previous)
 	}
 	if s.deployRepo != nil && envID != uuid.Nil {
 		err = s.deployRepo.Publish(ctx, envID, publish)

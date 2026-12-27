@@ -17,7 +17,7 @@ import (
 
 const apiDeployColumns = `id, api_definition_id, environment_id, service_id,
 	route_ids, sync_status, deployed_at, deployed_by,
-	definition_snapshot, created_at, updated_at`
+	definition_snapshot, promotion_request_id, created_at, updated_at`
 
 type ApiDeploymentRepository struct {
 	pool *pgxpool.Pool
@@ -31,7 +31,7 @@ func scanApiDeployment(row pgx.Row) (*model.ApiDeployment, error) {
 	var d model.ApiDeployment
 	err := row.Scan(&d.ID, &d.ApiDefinitionID, &d.EnvironmentID, &d.ServiceID,
 		&d.RouteIDs, &d.SyncStatus, &d.DeployedAt, &d.DeployedBy,
-		&d.DefinitionSnapshot, &d.CreatedAt, &d.UpdatedAt)
+		&d.DefinitionSnapshot, &d.PromotionRequestID, &d.CreatedAt, &d.UpdatedAt)
 	return &d, err
 }
 
@@ -41,7 +41,7 @@ func scanApiDeployments(rows pgx.Rows) ([]model.ApiDeployment, error) {
 		var d model.ApiDeployment
 		if err := rows.Scan(&d.ID, &d.ApiDefinitionID, &d.EnvironmentID, &d.ServiceID,
 			&d.RouteIDs, &d.SyncStatus, &d.DeployedAt, &d.DeployedBy,
-			&d.DefinitionSnapshot, &d.CreatedAt, &d.UpdatedAt); err != nil {
+			&d.DefinitionSnapshot, &d.PromotionRequestID, &d.CreatedAt, &d.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scanning api deployment: %w", err)
 		}
 		deployments = append(deployments, d)
@@ -103,6 +103,30 @@ func (r *ApiDeploymentRepository) Publish(ctx context.Context, env uuid.UUID, fn
 	return err
 }
 
+// PublicationTx is the transaction of the publication in env that ctx
+// runs in, from Publish; nil outside one. Writes made in it commit with the
+// publication.
+func (r *ApiDeploymentRepository) PublicationTx(ctx context.Context, env uuid.UUID) pgx.Tx {
+	if p := currentPublication(ctx, r.pool, env); p != nil {
+		return p.tx
+	}
+	return nil
+}
+
+// SetPromotion records, in tx, the publication's, that the API's deployment
+// in env is of promotion (nil: of no promotion).
+func (r *ApiDeploymentRepository) SetPromotion(ctx context.Context, tx pgx.Tx, api, env uuid.UUID, promotion *uuid.UUID) error {
+	tag, err := tx.Exec(ctx, `UPDATE api_deployments SET promotion_request_id = $3
+		WHERE api_definition_id = $1 AND environment_id = $2`, api, env, promotion)
+	if err != nil {
+		return fmt.Errorf("recording the deployment's promotion: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("recording the deployment's promotion: no deployment")
+	}
+	return nil
+}
+
 // Upsert creates or updates a deployment record for an API in an environment.
 func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uuid.UUID, serviceID string, routeIDs []string, snapshot json.RawMessage, deployedBy *uuid.UUID) (*model.ApiDeployment, error) {
 	routeIDsJSON, _ := json.Marshal(routeIDs)
@@ -117,6 +141,7 @@ func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uu
 			deployed_at = EXCLUDED.deployed_at,
 			deployed_by = EXCLUDED.deployed_by,
 			definition_snapshot = EXCLUDED.definition_snapshot,
+			promotion_request_id = NULL,
 			updated_at = NOW()
 		 RETURNING `+apiDeployColumns,
 		apiDefID, envID, serviceID, routeIDsJSON, deployedBy, snapshot))

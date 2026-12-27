@@ -17,7 +17,9 @@ import (
 
 const promotionRequestColumns = `id, api_definition_id, source_env_id, target_env_id,
 	status, definition_snapshot, diff_summary, requested_by,
-	reviewed_by, review_comment, requested_at, reviewed_at, deployed_at`
+	reviewed_by, review_comment, requested_at, reviewed_at, deployed_at,
+	target_previous_state, target_previous_snapshot, target_previous_promotion_id,
+	rolled_back_by, rolled_back_at`
 
 type PromotionRequestRepository struct {
 	pool *pgxpool.Pool
@@ -31,7 +33,9 @@ func scanPromotionRequest(row pgx.Row) (*model.PromotionRequest, error) {
 	var p model.PromotionRequest
 	err := row.Scan(&p.ID, &p.ApiDefinitionID, &p.SourceEnvID, &p.TargetEnvID,
 		&p.Status, &p.DefinitionSnapshot, &p.DiffSummary, &p.RequestedBy,
-		&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt)
+		&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt,
+		&p.TargetPrevious, &p.TargetPreviousSnapshot, &p.TargetPreviousPromotionID,
+		&p.RolledBackBy, &p.RolledBackAt)
 	return &p, err
 }
 
@@ -41,10 +45,15 @@ func scanPromotionRequests(rows pgx.Rows) ([]model.PromotionRequest, error) {
 		var p model.PromotionRequest
 		if err := rows.Scan(&p.ID, &p.ApiDefinitionID, &p.SourceEnvID, &p.TargetEnvID,
 			&p.Status, &p.DefinitionSnapshot, &p.DiffSummary, &p.RequestedBy,
-			&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt); err != nil {
+			&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt,
+			&p.TargetPrevious, &p.TargetPreviousSnapshot, &p.TargetPreviousPromotionID,
+			&p.RolledBackBy, &p.RolledBackAt); err != nil {
 			return nil, fmt.Errorf("scanning promotion request: %w", err)
 		}
 		result = append(result, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("listing promotion requests: %w", err)
 	}
 	return result, nil
 }
@@ -64,7 +73,9 @@ func (r *PromotionRequestRepository) Create(ctx context.Context, p *model.Promot
 		p.ApiDefinitionID, p.SourceEnvID, p.TargetEnvID, p.Status, snapshotJSON, diffJSON, p.RequestedBy,
 	).Scan(&p.ID, &p.ApiDefinitionID, &p.SourceEnvID, &p.TargetEnvID,
 		&p.Status, &p.DefinitionSnapshot, &p.DiffSummary, &p.RequestedBy,
-		&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt)
+		&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt,
+		&p.TargetPrevious, &p.TargetPreviousSnapshot, &p.TargetPreviousPromotionID,
+		&p.RolledBackBy, &p.RolledBackAt)
 	if err != nil {
 		return fmt.Errorf("creating promotion request: %w", err)
 	}
@@ -111,13 +122,6 @@ func (r *PromotionRequestRepository) List(ctx context.Context, status string, ap
 	return scanPromotionRequests(rows)
 }
 
-// UpdateStatus updates the status of a promotion request.
-func (r *PromotionRequestRepository) UpdateStatus(ctx context.Context, id uuid.UUID, status string) error {
-	_, err := r.pool.Exec(ctx,
-		`UPDATE promotion_requests SET status = $1 WHERE id = $2`, status, id)
-	return err
-}
-
 // SetReviewed updates the review fields.
 func (r *PromotionRequestRepository) SetReviewed(ctx context.Context, id uuid.UUID, status string, reviewedBy uuid.UUID, comment string) error {
 	_, err := r.pool.Exec(ctx,
@@ -126,16 +130,49 @@ func (r *PromotionRequestRepository) SetReviewed(ctx context.Context, id uuid.UU
 	return err
 }
 
-// SetDeployed marks a promotion as deployed.
-func (r *PromotionRequestRepository) SetDeployed(ctx context.Context, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx,
-		`UPDATE promotion_requests SET status = 'deployed', deployed_at = NOW() WHERE id = $1`, id)
-	return err
+// MarkDeployed marks an approved promotion as deployed, in tx, the
+// transaction of its deployment, with what the target held before:
+// previous is the API's deployment there before it, nil without one. It
+// reports false, changing nothing, when the promotion is no longer approved.
+func (r *PromotionRequestRepository) MarkDeployed(ctx context.Context, tx pgx.Tx, id uuid.UUID, previous *model.ApiDeployment) (bool, error) {
+	var state *string
+	var snapshot []byte
+	var promotion *uuid.UUID
+	switch {
+	case previous == nil:
+		s := model.TargetPreviousNone
+		state = &s
+	case previous.DefinitionSnapshot != nil:
+		s := model.TargetPreviousSnapshot
+		state, snapshot, promotion = &s, previous.DefinitionSnapshot, previous.PromotionRequestID
+	}
+	tag, err := tx.Exec(ctx, `UPDATE promotion_requests
+		SET status = 'deployed', deployed_at = NOW(), target_previous_state = $2,
+			target_previous_snapshot = $3, target_previous_promotion_id = $4
+		WHERE id = $1 AND status = 'approved'`, id, state, snapshot, promotion)
+	if err != nil {
+		return false, fmt.Errorf("marking promotion as deployed: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
-// SetFailed marks a promotion as failed.
+// MarkRolledBack marks a deployed promotion as rolled back by by, in tx, the
+// transaction of the rollback's deployment. It reports false, changing
+// nothing, when the promotion is no longer deployed.
+func (r *PromotionRequestRepository) MarkRolledBack(ctx context.Context, tx pgx.Tx, id, by uuid.UUID) (bool, error) {
+	tag, err := tx.Exec(ctx, `UPDATE promotion_requests
+		SET status = 'rolled_back', rolled_back_by = $2, rolled_back_at = NOW()
+		WHERE id = $1 AND status = 'deployed'`, id, by)
+	if err != nil {
+		return false, fmt.Errorf("marking promotion as rolled back: %w", err)
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// SetFailed marks an approved promotion as failed: one deployed meanwhile,
+// by another execution, stays deployed.
 func (r *PromotionRequestRepository) SetFailed(ctx context.Context, id uuid.UUID) error {
 	_, err := r.pool.Exec(ctx,
-		`UPDATE promotion_requests SET status = 'failed' WHERE id = $1`, id)
+		`UPDATE promotion_requests SET status = 'failed' WHERE id = $1 AND status = 'approved'`, id)
 	return err
 }

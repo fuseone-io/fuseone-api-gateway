@@ -1664,7 +1664,18 @@
     "promotionDeployed": "Promoção publicada com sucesso",
     "failedToLoad": "Falha ao carregar promoções",
     "failedToReview": "Falha ao revisar promoção",
-    "failedToExecute": "Falha ao executar promoção"
+    "failedToExecute": "Falha ao executar promoção",
+    "statusRolledBack": "Revertida",
+    "rollback": "Reverter",
+    "rollingBack": "Revertendo...",
+    "rollbackConfirmTitle": "Reverter esta promoção?",
+    "rollbackConfirmDesc": "{target} volta à publicação que tinha antes desta promoção. A definição da API não muda.",
+    "rollbackConfirm": "Reverter",
+    "promotionRolledBack": "Promoção revertida",
+    "failedToRollback": "Falha ao reverter a promoção",
+    "rollbackFirstDeployment": "Esta promoção foi a primeira publicação da API no destino: não há para onde voltar. Remova a publicação da API lá.",
+    "rollbackNotRecorded": "A publicação anterior do destino não foi registrada para esta promoção, então ela não pode ser revertida.",
+    "rolledBackAt": "Revertida em {date}"
   },
   "secrets": {
     "title": "Segredos",

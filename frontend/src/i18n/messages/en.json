@@ -1664,7 +1664,18 @@
     "promotionDeployed": "Promotion deployed successfully",
     "failedToLoad": "Failed to load promotions",
     "failedToReview": "Failed to review promotion",
-    "failedToExecute": "Failed to execute promotion"
+    "failedToExecute": "Failed to execute promotion",
+    "statusRolledBack": "Rolled back",
+    "rollback": "Roll back",
+    "rollingBack": "Rolling back...",
+    "rollbackConfirmTitle": "Roll back this promotion?",
+    "rollbackConfirmDesc": "{target} gets back the deployment it had before this promotion. The API's definition is not changed.",
+    "rollbackConfirm": "Roll back",
+    "promotionRolledBack": "Promotion rolled back",
+    "failedToRollback": "Failed to roll back promotion",
+    "rollbackFirstDeployment": "This promotion was the API's first deployment to the target: there is nothing to roll back to. Remove the API's deployment there instead.",
+    "rollbackNotRecorded": "The target's previous deployment was not recorded for this promotion, so it cannot be rolled back.",
+    "rolledBackAt": "Rolled back {date}"
   },
   "secrets": {
     "title": "Secrets",
