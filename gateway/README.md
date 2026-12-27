@@ -1010,6 +1010,7 @@ and deny cases when an attribute is missing. The consumer object contains only
 | data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths, `$[*]` / `$[*].c` for a top-level array; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip, deflate and brotli bodies decoded and masked, other encodings refused with 502, a body that fails to decode not sent |
 | hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
+| rest-to-soap, xml-json | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's REST to SOAP and XML to JSON policies: a SOAP envelope rendered from the JSON body and the gateway's variables (XML-escaped), SOAP 1.1 or 1.2 headers; XML answers as JSON (attributes `@name`, repeats as lists, values as text), the envelope's Body only, faults with their own status, no entity expansion; see below |
 | script | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's Groovy/JavaScript policies: JavaScript (QuickJS) run on the request, the answer's headers, its body and after it; reads the gateway's variables, sets headers, path, status and `$ctx_` variables, or answers; time, memory and stack limits, no I/O; fails closed (see below) |
 | client-ip-allowlist | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's client IP allowlist: the source IPs and networks each OAuth2 client may call from; the client from oidc-jwt's token, the consumer, a variable, or the token request itself on an authorization server's `/token` route (Basic, form `client_id` and `client_assertion` must agree; ambiguous requests refused); unknown clients denied or allowed (see below) |
 | api-composition | ✅ | FuseOne's own (wave 2): answers from calls to other services, in sequence (`$ctx.<key>` reads what earlier steps stored) or in parallel; extract, on_error skip/abort/fallback, response_template re-encoded as APISIX's cjson writes JSON; services' certificates checked (public roots and name) unless `ssl_verify: false` (the Lua plugin never checked them); the Lua plugin's private-IPv4 SSRF check |
@@ -1363,6 +1364,89 @@ Errors log on the `fuseone_gw::script` target; `fuseone_gw_script_total{route,ph
 (`examples/script_bench.rs`), a call costs about 2 µs empty, 6.5 µs reading three
 variables and setting a header, 7.5 µs answering JSON, and 63 µs rewriting a 1.2 KB JSON
 body (most of it QuickJS's JSON parse and stringify).
+
+### rest-to-soap and xml-json
+
+A SOAP service published as a JSON API, after Gravitee's REST to SOAP and XML to JSON
+policies: `rest-to-soap` sends the upstream a SOAP call in place of the request, and
+`xml-json` turns the XML answer into JSON.
+
+```json
+"rest-to-soap": {
+  "envelope": "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><GetUser xmlns='urn:users'><id>${$.id}</id><tenant>$http_x_tenant</tenant></GetUser></soap:Body></soap:Envelope>",
+  "soap_action": "urn:users/GetUser"
+},
+"xml-json": {"unwrap_envelope": true}
+```
+
+The envelope (and `soap_action`) is a template:
+
+- `${$.a.b}`, `${$.items[0].sku}` and `${$['a b']}` read the JSON request body;
+- `$name`, `${name}` and `${name ?? default}` read the gateway's variables (`$arg_id`,
+  `$http_x_tenant`, `$ctx_<name>` of http-callout or script);
+- `$$` writes a dollar sign;
+- Gravitee's `{#jsonPath(#request.content, '$.a')}` is read as `${$.a}`. Its other
+  expressions are refused when the configuration loads.
+
+Values are XML-escaped, tabs and line ends as character references, so they survive in
+attributes too. A value with a character XML cannot carry answers 400. Strings are
+written as they are, numbers with their digits, `null` and missing fields as nothing (or
+the default), objects and lists as JSON. Defaults are written as the template has them.
+
+The upstream receives:
+
+- a POST with the envelope as its body;
+- SOAP 1.1: `text/xml; charset=...` and `SOAPAction: "..."`;
+- SOAP 1.2: `application/soap+xml; charset=...; action="..."`.
+
+The client's `SOAPAction` and `Content-Encoding` are not sent. Its query string is not
+sent either, unless `preserve_query` is on.
+
+The body is read whole: over `max_body_size` it answers 413. It is decoded as JSON only
+when the template reads it; a missing body, or one that is not JSON, then answers 400.
+An action that is not printable ASCII, or holds `"` or `\`, answers 400.
+
+The body read is the one earlier plugins left: request-validation's validated JSON, or a
+script's. Priority 395: after http-callout (405) and script (400).
+
+| rest-to-soap | |
+|---|---|
+| `envelope` | the envelope template (required) |
+| `soap_version` | `1.1` (the default) or `1.2` |
+| `soap_action` | the action template; none sent without it |
+| `charset` | `utf-8`: the Content-Type's charset (a name: letters, digits, `-_.:+`) |
+| `preserve_query` | false: send the request's query string |
+| `escape` | true: XML-escape values. Off, a client can add elements to the envelope |
+| `max_body_size` | 1048576 (up to 64 MiB) |
+
+`xml-json` converts answers whose Content-Type is `text/xml`, `application/xml` or a
+`+xml` type, and sends them as `application/json`:
+
+- The document becomes `{"<root>": ...}`.
+- An element with neither attributes nor child elements is its text, trimmed.
+- Any other element is an object: attributes as `@name`, child elements by name (a list
+  when a name repeats), text as `#text` (a list when child elements split it).
+- Values stay strings: `0042` stays `"0042"`.
+- `strip_namespaces` (on by default) drops prefixes and the `xmlns` attributes.
+- `unwrap_envelope` answers with the content of the envelope's `Body`. A document that
+  is not an envelope is converted whole.
+
+Only UTF-8 documents are read, and only XML's predefined entities and character
+references: a document type's own entities are refused, never expanded. Elements nest
+128 deep at most. A compressed answer is decoded first (gzip, deflate, br).
+
+The status is chosen with the headers, before the body is read:
+
+- An XML answer with status 500 (a SOAP fault) gets `fault_status`: 502 by default,
+  200 to 599.
+- A body that is not well-formed XML keeps the status, with
+  `{"error_msg": "the upstream's answer is not valid XML: ..."}` as its body, and a
+  warning in the log.
+- An answer over `max_body_size` (8 MiB by default, up to 64 MiB, counted after
+  decompression) reaches the client with an empty body.
+- HEAD requests and 204 and 304 answers are not touched.
+
+Priority 450: script's `body` phase (400) and data-masking (110) see the JSON.
 
 ## Deliberate differences from APISIX
 

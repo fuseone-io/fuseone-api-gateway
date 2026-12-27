@@ -222,7 +222,7 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 ### 6.4 REST-to-SOAP Templates
 - [x] Pre-built body-transformer templates for SOAP integration (5 templates, APISIX era)
-- [ ] Rebuild the templates on a plugin fuseone-gw supports (`body-transformer` is not one)
+- [x] Rebuild the templates on a plugin fuseone-gw supports: `rest-to-soap` presets, with `xml-json` for the answer (#119)
 - [x] Visual SOAP envelope builder with live preview
 - [x] WSDL import with operation extraction
 

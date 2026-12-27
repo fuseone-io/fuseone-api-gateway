@@ -1,12 +1,18 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+import { SOAP_ENVELOPE_NS, type SoapVersion } from "@/lib/rest-to-soap"
+
 export interface WsdlOperation {
   name: string
   inputMessage: string
   outputMessage: string
-  requestTemplate: string
-  responseTemplate: string
+  /** The fields of the request, each read from the JSON body. */
+  fields: string[]
+  /** rest-to-soap's envelope for the operation. */
+  envelope: string
+  soapAction?: string
+  soapVersion: SoapVersion
 }
 
 export interface WsdlParseResult {
@@ -15,91 +21,65 @@ export interface WsdlParseResult {
   operations: WsdlOperation[]
 }
 
+const WSDL_SOAP12 = "http://schemas.xmlsoap.org/wsdl/soap12/"
+
 /**
- * Lightweight WSDL parser using browser-native DOMParser.
- * Extracts operations and generates body-transformer templates.
+ * Lightweight WSDL 1.1 parser using the browser's DOMParser: the
+ * operations of the port types, with rest-to-soap envelopes whose fields
+ * come from the input message (its parts, or the elements of the element
+ * a document/literal part names), and the binding's SOAP action and version.
  */
 export function parseWsdl(wsdlXml: string): WsdlParseResult | null {
   try {
-    const parser = new DOMParser()
-    const doc = parser.parseFromString(wsdlXml, "text/xml")
-
-    const errorNode = doc.querySelector("parsererror")
-    if (errorNode) return null
-
+    const doc = new DOMParser().parseFromString(wsdlXml, "text/xml")
+    if (doc.querySelector("parsererror")) return null
     const definitions = doc.documentElement
-    const targetNamespace =
-      definitions.getAttribute("targetNamespace") || "http://example.com/service"
+    const targetNamespace = definitions.getAttribute("targetNamespace") || "http://example.com/service"
+    const serviceName = byLocalName(definitions, "service")[0]?.getAttribute("name") || "UnknownService"
+    const bindings = bindingOperations(definitions)
 
-    // Extract service name
-    const serviceEl =
-      definitions.getElementsByTagNameNS("*", "service")[0]
-    const serviceName =
-      serviceEl?.getAttribute("name") || "UnknownService"
-
-    // Extract operations from portType
-    const portTypes = definitions.getElementsByTagNameNS("*", "portType")
     const operations: WsdlOperation[] = []
-
-    for (let i = 0; i < portTypes.length; i++) {
-      const portType = portTypes[i]
-      const ops = portType.getElementsByTagNameNS("*", "operation")
-
-      for (let j = 0; j < ops.length; j++) {
-        const op = ops[j]
-        const opName = op.getAttribute("name") || `Operation${j}`
-
-        const inputEl = op.getElementsByTagNameNS("*", "input")[0]
-        const outputEl = op.getElementsByTagNameNS("*", "output")[0]
-
-        const inputMsg = stripPrefix(
-          inputEl?.getAttribute("message") || "Request"
-        )
-        const outputMsg = stripPrefix(
-          outputEl?.getAttribute("message") || "Response"
-        )
-
-        // Extract message parts to generate template fields
-        const fields = extractMessageFields(doc, inputMsg)
-
+    for (const portType of byLocalName(definitions, "portType")) {
+      byLocalName(portType, "operation").forEach((op, j) => {
+        const name = op.getAttribute("name") || `Operation${j}`
+        const inputMessage = stripPrefix(byLocalName(op, "input")[0]?.getAttribute("message") || "Request")
+        const outputMessage = stripPrefix(byLocalName(op, "output")[0]?.getAttribute("message") || "Response")
+        const { wrapper, fields } = messageFields(definitions, inputMessage, name)
+        const binding = bindings.get(name)
+        const soapVersion = binding?.soapVersion ?? "1.1"
         operations.push({
-          name: opName,
-          inputMessage: inputMsg,
-          outputMessage: outputMsg,
-          requestTemplate: generateRequestTemplate(
-            opName,
-            targetNamespace,
-            fields
-          ),
-          responseTemplate: generateResponseTemplate(opName),
+          name,
+          inputMessage,
+          outputMessage,
+          fields,
+          envelope: envelopeFor(wrapper, targetNamespace, fields, soapVersion),
+          soapAction: binding?.soapAction,
+          soapVersion,
+        })
+      })
+    }
+    // only a binding: its operations, without fields
+    if (operations.length === 0) {
+      for (const [name, binding] of bindings) {
+        operations.push({
+          name,
+          inputMessage: `${name}Request`,
+          outputMessage: `${name}Response`,
+          fields: [],
+          envelope: envelopeFor(name, targetNamespace, [], binding.soapVersion),
+          soapAction: binding.soapAction,
+          soapVersion: binding.soapVersion,
         })
       }
     }
-
-    // Fallback: try binding operations if portType is empty
-    if (operations.length === 0) {
-      const bindings = definitions.getElementsByTagNameNS("*", "binding")
-      for (let i = 0; i < bindings.length; i++) {
-        const binding = bindings[i]
-        const ops = binding.getElementsByTagNameNS("*", "operation")
-        for (let j = 0; j < ops.length; j++) {
-          const op = ops[j]
-          const opName = op.getAttribute("name") || `Operation${j}`
-          operations.push({
-            name: opName,
-            inputMessage: `${opName}Request`,
-            outputMessage: `${opName}Response`,
-            requestTemplate: generateRequestTemplate(opName, targetNamespace, []),
-            responseTemplate: generateResponseTemplate(opName),
-          })
-        }
-      }
-    }
-
     return { serviceName, targetNamespace, operations }
   } catch {
     return null
   }
+}
+
+function byLocalName(root: Element, name: string): Element[] {
+  return Array.from(root.getElementsByTagNameNS("*", name))
 }
 
 function stripPrefix(name: string): string {
@@ -107,60 +87,64 @@ function stripPrefix(name: string): string {
   return idx >= 0 ? name.substring(idx + 1) : name
 }
 
-function extractMessageFields(
-  doc: Document,
-  messageName: string
-): string[] {
-  const messages = doc.getElementsByTagNameNS("*", "message")
-  for (let i = 0; i < messages.length; i++) {
-    const msg = messages[i]
-    if (msg.getAttribute("name") === messageName) {
-      const parts = msg.getElementsByTagNameNS("*", "part")
-      const fields: string[] = []
-      for (let j = 0; j < parts.length; j++) {
-        const name = parts[j].getAttribute("name")
-        if (name) fields.push(name)
-      }
-      return fields
+/** Each binding operation's SOAP action and version, by name. */
+function bindingOperations(definitions: Element): Map<string, { soapAction?: string; soapVersion: SoapVersion }> {
+  const found = new Map<string, { soapAction?: string; soapVersion: SoapVersion }>()
+  for (const binding of byLocalName(definitions, "binding")) {
+    for (const op of Array.from(binding.children).filter((c) => c.localName === "operation")) {
+      const name = op.getAttribute("name")
+      if (!name || found.has(name)) continue
+      const soapOp = Array.from(op.children).find((c) => c.localName === "operation")
+      const action = soapOp?.getAttribute("soapAction") || undefined
+      found.set(name, {
+        soapAction: action,
+        soapVersion: soapOp?.namespaceURI === WSDL_SOAP12 ? "1.2" : "1.1",
+      })
     }
   }
-  return []
+  return found
 }
 
-function generateRequestTemplate(
-  operationName: string,
-  namespace: string,
-  fields: string[]
-): string {
-  const fieldLines =
-    fields.length > 0
-      ? fields
-          .map((f) => `      <ns:${f}>{* _body.${f} or "" *}</ns:${f}>`)
-          .join("\n")
-      : `      {% for key, val in pairs(_body) do %}
-      <ns:{* key *}>{* val *}</ns:{* key *}>
-      {% end %}`
+/**
+ * The request's wrapper element and fields: a part naming an element
+ * (document/literal) gives that element and its child elements; other
+ * parts are fields of an element named after the operation.
+ */
+function messageFields(definitions: Element, messageName: string, operation: string): { wrapper: string; fields: string[] } {
+  const message = byLocalName(definitions, "message").find((m) => m.getAttribute("name") === messageName)
+  const parts = message ? byLocalName(message, "part") : []
+  const element = parts.length === 1 ? parts[0].getAttribute("element") : null
+  if (element) {
+    const wrapper = stripPrefix(element)
+    const declared = byLocalName(definitions, "element").find(
+      (e) => e.getAttribute("name") === wrapper && e.parentElement?.localName === "schema",
+    )
+    const fields = declared
+      ? byLocalName(declared, "element").map((e) => e.getAttribute("name") || stripPrefix(e.getAttribute("ref") || ""))
+      : []
+    return { wrapper, fields: fields.filter((f, i) => f && fields.indexOf(f) === i) }
+  }
+  const fields = parts.map((p) => p.getAttribute("name") || "").filter(Boolean)
+  return { wrapper: operation, fields }
+}
 
+function envelopeFor(wrapper: string, namespace: string, fields: string[], version: SoapVersion): string {
+  const lines =
+    fields.length > 0
+      ? fields.map((f) => `      <ns:${f}>\${$${pathStep(f)}}</ns:${f}>`).join("\n")
+      : `      <!-- the operation's fields, e.g. <ns:id>\${$.id}</ns:id> -->`
   return `<?xml version="1.0" encoding="UTF-8"?>
-<soap:Envelope xmlns:soap="http://schemas.xmlsoap.org/soap/envelope/"
+<soap:Envelope xmlns:soap="${SOAP_ENVELOPE_NS[version]}"
                xmlns:ns="${namespace}">
   <soap:Body>
-    <ns:${operationName}>
-${fieldLines}
-    </ns:${operationName}>
+    <ns:${wrapper}>
+${lines}
+    </ns:${wrapper}>
   </soap:Body>
 </soap:Envelope>`
 }
 
-function generateResponseTemplate(operationName: string): string {
-  return `{
-  {% local env = _body["soap:Envelope"] or _body["S:Envelope"] %}
-  {% local body = env and (env["soap:Body"] or env["S:Body"]) %}
-  {% local resp = body and body["${operationName}Response"] %}
-  {% if resp then %}
-  "data": {* require("cjson").encode(resp) *}
-  {% else %}
-  "data": null
-  {% end %}
-}`
+/** A field as a body path step: `.name`, or `['name']` for names a dot cannot take. */
+function pathStep(field: string): string {
+  return /^[^.[\]'" ]+$/.test(field) ? `.${field}` : `['${field}']`
 }

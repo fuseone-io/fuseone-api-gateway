@@ -5980,3 +5980,161 @@ fn degraphql_sends_rest_requests_as_graphql() {
     let r = c.put(format!("{}/add", gw.base)).send().unwrap();
     assert_eq!(r.status(), 405);
 }
+
+/// A SOAP service: answers each call with an envelope that echoes what it
+/// received, or with a fault (status 500) when the call holds `fail`.
+fn start_soap_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut out = stream;
+                let mut first = String::new();
+                reader.read_line(&mut first).unwrap();
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let path = parts.next().unwrap_or_default().to_string();
+                let (mut len, mut content_type, mut action) = (0, String::new(), String::new());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        match k.to_ascii_lowercase().as_str() {
+                            "content-length" => len = v.trim().parse().unwrap_or(0),
+                            "content-type" => content_type = v.trim().to_string(),
+                            "soapaction" => action = v.trim().to_string(),
+                            _ => {}
+                        }
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                let body = String::from_utf8(body).unwrap();
+                let esc = |s: &str| {
+                    s.replace('&', "&amp;")
+                        .replace('<', "&lt;")
+                        .replace('>', "&gt;")
+                };
+                let (status, inner) = if body.contains("fail") {
+                    (
+                        "500 Internal Server Error",
+                        "<soap:Fault><faultcode>soap:Server</faultcode><faultstring>boom</faultstring></soap:Fault>".to_string(),
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        format!(
+                            "<m:Echo xmlns:m=\"urn:echo\"><m:method>{}</m:method><m:path>{}</m:path>\
+                             <m:contentType>{}</m:contentType><m:action>{}</m:action>\
+                             <m:received>{}</m:received></m:Echo>",
+                            esc(&method),
+                            esc(&path),
+                            esc(&content_type),
+                            esc(&action),
+                            esc(&body)
+                        ),
+                    )
+                };
+                let answer = format!(
+                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+                     <soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+                     <soap:Body>{inner}</soap:Body></soap:Envelope>"
+                );
+                let _ = write!(
+                    out,
+                    "HTTP/1.1 {status}\r\ncontent-type: text/xml; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
+                    answer.len()
+                );
+            });
+        }
+    });
+    port
+}
+
+#[test]
+fn rest_to_soap_and_xml_json_round_trip() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_soap_upstream()): 1}});
+    let envelope = "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\">\
+        <soap:Body><GetUser><id>${$.id}</id><name>${$.name}</name><q>$arg_q</q></GetUser>\
+        </soap:Body></soap:Envelope>";
+    let gw = start_gateway(json!({"routes": [
+        {"id": "users", "uri": "/api/users", "upstream": up, "plugins": {
+            "proxy-rewrite": {"uri": "/ws"},
+            "rest-to-soap": {"envelope": envelope, "soap_action": "urn:GetUser", "max_body_size": 256},
+            "xml-json": {"unwrap_envelope": true}
+        }},
+        {"id": "ping", "uri": "/ping", "upstream": up, "plugins": {
+            "rest-to-soap": {"envelope": "<Ping>$arg_q</Ping>", "soap_version": "1.2",
+                             "soap_action": "urn:Ping"},
+            "xml-json": {}
+        }}
+    ]}));
+    let c = client();
+
+    // JSON in, SOAP to the service, JSON out
+    let r = c
+        .post(format!("{}/api/users?q=x", gw.base))
+        .header("content-type", "application/json")
+        .header("soapaction", "urn:Other")
+        .body(r#"{"id": "007", "name": "A&B"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "application/json");
+    let answer: Value = r.json().unwrap();
+    let echo = &answer["Echo"];
+    assert_eq!(echo["method"], "POST");
+    assert_eq!(echo["path"], "/ws");
+    assert_eq!(echo["contentType"], "text/xml; charset=utf-8");
+    assert_eq!(echo["action"], "\"urn:GetUser\"");
+    let received = echo["received"].as_str().unwrap();
+    assert!(
+        received.contains("<GetUser><id>007</id><name>A&amp;B</name><q>x</q></GetUser>"),
+        "{received}"
+    );
+
+    // a GET without a body; SOAP 1.2; the whole document
+    let r = c.get(format!("{}/ping?q=z", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    let answer: Value = r.json().unwrap();
+    let echo = &answer["Envelope"]["Body"]["Echo"];
+    assert_eq!(echo["method"], "POST");
+    assert_eq!(echo["path"], "/ping");
+    assert_eq!(
+        echo["contentType"],
+        "application/soap+xml; charset=utf-8; action=\"urn:Ping\""
+    );
+    assert_eq!(echo["action"], "");
+    assert_eq!(echo["received"], "<Ping>z</Ping>");
+
+    // a fault
+    let r = c
+        .post(format!("{}/api/users", gw.base))
+        .body(r#"{"id": "fail"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 502);
+    assert_eq!(
+        r.json::<Value>().unwrap(),
+        json!({"Fault": {"faultcode": "soap:Server", "faultstring": "boom"}})
+    );
+
+    // requests refused before the service is called
+    let r = c
+        .post(format!("{}/api/users", gw.base))
+        .body("nope")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = c
+        .post(format!("{}/api/users", gw.base))
+        .body(format!(r#"{{"id": "{}"}}"#, "x".repeat(300)))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 413);
+}

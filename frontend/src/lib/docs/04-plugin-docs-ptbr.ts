@@ -1224,6 +1224,7 @@ Eles são essenciais para:
 - **mocking**: Retornar respostas simuladas sem atingir o upstream
 - **gzip**: Compressão gzip das respostas
 - **api-composition**: Orquestrar múltiplas chamadas backend em uma única resposta
+- **rest-to-soap** e **xml-json**: Expor um serviço SOAP como API JSON
 
 > **Dica:** Plugins de transformação são executados em uma ordem específica no pipeline. O \`proxy-rewrite\` atua na fase de acesso (antes do upstream), enquanto o \`response-rewrite\` atua na fase de resposta (depois do upstream).`,
           subsections: [
@@ -1580,6 +1581,50 @@ Com \`parallel: true\`, todas as chamadas são executadas simultaneamente. O \`f
 - Configure timeouts individuais por pipeline baseados na latência esperada de cada serviço
 - Use \`fail_on_error: false\` para resiliência — retorne dados parciais em vez de falhar completamente
 - Mantenha o número de pipelines razoável (3-5) para não sobrecarregar o gateway`,
+            },
+            {
+              id: "rest-to-soap",
+              title: "rest-to-soap e xml-json",
+              body: `O **rest-to-soap** transforma a requisição em uma chamada SOAP, e o **xml-json** transforma a resposta XML em JSON. Juntos, expõem um serviço SOAP como API JSON. Rodam só no FuseOne Gateway.
+
+**Quando usar:**
+- Publicar um serviço SOAP legado para clientes que falam JSON
+- Migrar as políticas REST to SOAP e XML to JSON do Gravitee
+
+**Configuração:**
+
+\`\`\`json
+{
+  "rest-to-soap": {
+    "envelope": "<soap:Envelope xmlns:soap='http://schemas.xmlsoap.org/soap/envelope/'><soap:Body><GetUser xmlns='urn:users'><id>\${$.id}</id><tenant>$http_x_tenant</tenant></GetUser></soap:Body></soap:Envelope>",
+    "soap_action": "urn:users/GetUser"
+  },
+  "xml-json": { "unwrap_envelope": true }
+}
+\`\`\`
+
+Um \`POST\` com \`{"id": "007"}\` chega ao serviço como um POST \`text/xml\` com \`SOAPAction: "urn:users/GetUser"\` e o envelope preenchido. A resposta \`<GetUserResponse><name>Ana</name></GetUserResponse>\` volta ao cliente como \`{"GetUserResponse": {"name": "Ana"}}\`.
+
+**O template do envelope:**
+- \`\${$.a.b}\`, \`\${$.itens[0].sku}\` e \`\${$['a b']}\` leem o corpo JSON; \`\${$.a ?? padrão}\` dá um valor quando o campo não existe
+- \`$arg_id\`, \`$http_x_tenant\` e \`\${ctx_nome}\` leem as variáveis do gateway
+- \`$$\` escreve um cifrão
+- \`{#jsonPath(#request.content, '$.a')}\`, do Gravitee, também é lido
+- Os valores são escapados para XML. Com \`escape: false\`, um cliente pode inserir elementos no envelope
+
+**Comportamento:**
+- O método enviado é sempre POST. A query string não é enviada, a menos que \`preserve_query\` esteja ligado
+- SOAP 1.1 envia \`text/xml\` e o header \`SOAPAction\`. SOAP 1.2 envia \`application/soap+xml\` com a ação como parâmetro. O \`SOAPAction\` do cliente nunca é enviado
+- Um envelope que lê o corpo recusa com 400 uma requisição sem corpo JSON. Um corpo acima de \`max_body_size\` (1 MiB por padrão) recebe 413
+- No xml-json, atributos viram \`@nome\`, elementos repetidos viram listas e os valores continuam texto (zeros à esquerda são mantidos)
+- Uma resposta XML com status 500 (um SOAP fault) chega ao cliente com \`fault_status\` (502 por padrão)
+- Entidades além das do próprio XML são recusadas, nunca expandidas
+
+> **Nota:** O status da resposta é decidido antes de o corpo ser lido. Se o corpo não for XML válido, o cliente recebe o status do upstream com \`{"error_msg": ...}\` no corpo.
+
+**Boas práticas:**
+- Comece pelo import de WSDL no editor: ele preenche os campos da operação, a ação e a versão SOAP
+- Use \`request-validation\` antes do rest-to-soap para validar o JSON do cliente`,
             },
           ],
         },

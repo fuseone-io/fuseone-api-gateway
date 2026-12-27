@@ -16,4 +16,6 @@ pub mod redirect;
 pub mod request_id;
 pub(crate) mod response_body;
 pub mod response_rewrite;
+pub mod rest_to_soap;
 pub mod script;
+pub mod xml_json;

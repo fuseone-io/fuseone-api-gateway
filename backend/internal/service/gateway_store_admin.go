@@ -46,9 +46,9 @@ var FuseoneGatewayPlugins = []string{
 	"kafka-logger", "key-auth", "ldap-auth", "limit-conn", "limit-count", "limit-req", "mocking",
 	"oidc-jwt", "opa", "openid-connect", "opentelemetry", "prometheus", "proxy-cache",
 	"proxy-mirror", "proxy-rewrite", "public-api", "real-ip", "redirect", "referer-restriction",
-	"request-id", "request-validation", "response-rewrite", "rocketmq-logger", "script",
-	"skywalking-logger", "sls-logger", "syslog", "tcp-logger", "threat-protection",
-	"traffic-split", "ua-restriction", "udp-logger", "uri-blocker", "zipkin",
+	"request-id", "request-validation", "response-rewrite", "rest-to-soap", "rocketmq-logger",
+	"script", "skywalking-logger", "sls-logger", "syslog", "tcp-logger", "threat-protection",
+	"traffic-split", "ua-restriction", "udp-logger", "uri-blocker", "xml-json", "zipkin",
 }
 
 // AdminStore is an environment's configuration in Postgres

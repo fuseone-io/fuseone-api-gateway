@@ -287,6 +287,7 @@ Por exemplo, se o rate limit global é de 100 req/min, você pode configurar uma
 - **proxy-rewrite** — Reescreve a URI, host e headers antes de encaminhar ao upstream. Permite adicionar, remover ou modificar headers da requisição. Útil para adaptar o path quando o backend espera uma estrutura de URI diferente da exposta pela API.
 - **response-rewrite** — Modifica a resposta do upstream antes de enviá-la ao cliente. Permite alterar o status code, headers e body da resposta. Pode usar variáveis do gateway para injetar informações dinâmicas (ex: adicionar header com o tempo de processamento).
 - **grpc-transcode** — Converte requisições REST (JSON/HTTP) em chamadas gRPC e vice-versa. Permite expor serviços gRPC como APIs REST tradicionais sem alterar o serviço backend. Requer a definição do proto (Protocol Buffers) para mapear os endpoints.
+- **rest-to-soap** — Chama um serviço SOAP no lugar da requisição: o upstream recebe um POST com um envelope montado a partir do corpo JSON e das variáveis do gateway. Use com o **xml-json**, que devolve ao cliente a resposta XML como JSON.
 - **fault-injection** — Injeta falhas artificiais (delays e abortos) nas requisições para testes de resiliência. Útil para validar se os clientes lidam corretamente com timeouts e erros do gateway. Configure a porcentagem de requisições afetadas e o tipo de falha.
 
 > **Atenção:** A política \`fault-injection\` deve ser usada apenas em ambientes de teste e staging. Nunca habilite injeção de falhas em produção, pois isso afetará o tráfego real dos seus usuários.`,
