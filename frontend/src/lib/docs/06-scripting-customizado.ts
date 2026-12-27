@@ -52,7 +52,7 @@ Se um plugin resolve o problema com configuração, use o plugin. Ele é mais si
 
 Use o \`script\` para o que sobra: regras que combinam vários headers, claims e variáveis, transformações condicionais de JSON, ou variáveis derivadas de outras.
 
-> **Nota:** Scripts Lua e funções serverless do gateway anterior não são suportados. Para migrar, reescreva a lógica como um plugin \`script\` em JavaScript, usando a API \`r\` descrita nesta documentação.`,
+> **Nota:** Scripts Lua e funções serverless do gateway anterior não são suportados. Para migrar, reescreva a lógica como um plugin \`script\` em JavaScript, usando a API \`r\` descrita nesta documentação. Veja **Migrar de serverless-* (Lua)** em Boas Práticas e Limitações.`,
         },
         {
           id: "fases",
@@ -125,7 +125,9 @@ O código é carregado e validado quando a configuração é aplicada: um erro d
 }
 \`\`\`
 
-No console, escolha o plugin \`script\`. Cole o código diretamente no campo **Source (JavaScript)**. Os limites ficam no grupo **Limits**. O editor de funções \`serverless-*\` e sua biblioteca ainda produzem Lua e são incompatíveis com esse plugin.`,
+No console, escolha o plugin \`script\`. O editor tem destaque de sintaxe JavaScript e autocomplete dos membros de \`r\`. Os botões **Request**, **Response**, **Body** e **Log** acrescentam a função da fase, e ficam marcados quando o código já a declara. A **Library** traz exemplos prontos em JavaScript: headers, segurança, transformação de JSON, logs e roteamento. Abaixo do código ficam **On Error** e o grupo **Limits**.
+
+Uma fase declarada com \`const\` ou \`let\` não fica no escopo global e nunca é chamada. O editor avisa quando isso acontece. Use \`function request(r) { ... }\`.`,
         },
       ],
     },
@@ -359,6 +361,69 @@ function log(r) {
       icon: "Shield",
       tags: ["javascript", "script", "limites", "debugging"],
       content: [
+        {
+          id: "migracao-lua",
+          title: "Migrar de serverless-* (Lua)",
+          body: `O API Gateway não executa Lua. Uma rota com \`serverless-pre-function\` ou \`serverless-post-function\` responde 503, e uma API cujos flows habilitam um deles não pode ser publicada. No console, essas políticas abrem só para leitura: o código Lua aparece ao lado da tabela de equivalências abaixo.
+
+### Passos
+
+1. Abra a política \`serverless-*\` e copie a lógica.
+2. Adicione uma política \`script\` ao mesmo flow e reescreva a função em JavaScript.
+3. Remova a política \`serverless-*\` e publique a API.
+
+### Fases
+
+| Lua (\`phase\`) | script |
+|--------|--------|
+| \`rewrite\`, \`access\`, \`before_proxy\` | \`function request(r)\` |
+| \`header_filter\` | \`function response(r)\` |
+| \`body_filter\` | \`function body(r, text)\`, que recebe o body inteiro e devolve o body a enviar |
+| \`log\` | \`function log(r)\` |
+
+Um mesmo script pode declarar várias fases. Não há \`conf\` nem \`ctx\`: tudo passa por \`r\`.
+
+### Chamadas
+
+| Lua | script |
+|-----|--------|
+| \`ngx.req.get_headers()[nome]\` | \`r.header(nome)\` |
+| \`ngx.req.set_header(nome, valor)\` | \`r.setHeader(nome, valor)\` em \`request\` |
+| \`ngx.header[nome] = valor\` | \`r.setHeader(nome, valor)\` em \`response\` |
+| \`ngx.var.remote_addr\`, \`ngx.var.<nome>\` | \`r.clientIp\`, \`r.var("<nome>")\` |
+| \`ngx.req.get_method()\`, \`ngx.var.uri\` | \`r.method\`, \`r.path\` |
+| \`ngx.req.get_uri_args()[nome]\` | \`r.arg(nome)\` |
+| \`ngx.req.read_body()\` e \`ngx.req.get_body_data()\` | \`r.body\`, com **Read Request Body** ligado |
+| \`ngx.status = s; ngx.say(body); ngx.exit(s)\` | \`return r.respond(s, body, headers)\` |
+| \`ngx.req.set_uri(path)\` | \`r.setPath(path)\` |
+| \`ngx.log(nivel, ...)\` | \`r.log(...)\` |
+| \`ctx.var.<nome> = valor\` | \`r.setVar(nome, valor)\`, lido depois como \`ctx_<nome>\` |
+| \`require("cjson")\` | \`JSON.parse\` e \`JSON.stringify\` |
+
+Não há equivalente para reescrever o body da requisição (\`ngx.req.set_body_data\`) nem para chamadas de rede (\`resty.http\`): use \`body-transformer\` ou \`http-callout\`.
+
+### Exemplo
+
+\`\`\`lua
+return function(conf, ctx)
+  local key = ngx.req.get_headers()["X-API-Key"]
+  if not key or key == "" then
+    ngx.status = 401
+    ngx.say('{"error": "Missing X-API-Key header"}')
+    return ngx.exit(401)
+  end
+end
+\`\`\`
+
+\`\`\`javascript
+function request(r) {
+  const key = r.header("X-API-Key")
+  if (key === undefined || key === "") {
+    return r.respond(401, { error: "Missing X-API-Key header" })
+  }
+}
+\`\`\``,
+        },
         {
           id: "ambiente-isolado",
           title: "Ambiente Isolado",

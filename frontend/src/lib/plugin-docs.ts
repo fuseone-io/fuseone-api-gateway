@@ -3018,7 +3018,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["forward-auth", "proxy-rewrite", "serverless-pre-function", "api-composition"],
+    relatedPlugins: ["forward-auth", "proxy-rewrite", "script", "api-composition"],
   },
 
   "api-composition": {
@@ -3072,7 +3072,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["http-callout", "serverless-pre-function", "proxy-rewrite"],
+    relatedPlugins: ["http-callout", "script", "proxy-rewrite"],
   },
 
   "data-masking": {
@@ -3953,7 +3953,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["azure-functions", "openwhisk", "serverless-pre-function"],
+    relatedPlugins: ["azure-functions", "openwhisk", "script"],
   },
 
   "azure-functions": {
@@ -4004,7 +4004,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["aws-lambda", "openwhisk", "serverless-pre-function"],
+    relatedPlugins: ["aws-lambda", "openwhisk", "script"],
   },
 
   openwhisk: {
@@ -4055,12 +4055,12 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["aws-lambda", "azure-functions", "serverless-pre-function"],
+    relatedPlugins: ["aws-lambda", "azure-functions", "script"],
   },
 
   "serverless-pre-function": {
     overview:
-      "Executes custom Lua code before the request is processed by other plugins in the pipeline. This gives you full programmatic control over request preprocessing — you can inspect and modify headers, rewrite URIs, implement custom authentication logic, make dynamic routing decisions, or inject metadata. The Lua functions run in the gateway's Lua sandbox, with access to the Nginx and gateway Lua APIs, making this one of the most powerful extensibility points available.",
+      "Not run by the API Gateway, which runs no Lua: a route with this plugin answers 503. Port the function to the script plugin (JavaScript, phases request, response, body and log); the policy's editor shows the Lua code next to its script equivalents. Formerly: Executes custom Lua code before the request is processed by other plugins in the pipeline. This gives you full programmatic control over request preprocessing — you can inspect and modify headers, rewrite URIs, implement custom authentication logic, make dynamic routing decisions, or inject metadata. The Lua functions run in the gateway's Lua sandbox, with access to the Nginx and gateway Lua APIs, making this one of the most powerful extensibility points available.",
     useCases: [
       "Implement custom authentication schemes that are not covered by built-in auth plugins",
       "Dynamically rewrite request URIs or headers based on business logic before routing",
@@ -4101,12 +4101,12 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["serverless-post-function", "ext-plugin-pre-req", "ext-plugin-post-resp"],
+    relatedPlugins: ["script", "ext-plugin-pre-req", "ext-plugin-post-resp"],
   },
 
   "serverless-post-function": {
     overview:
-      "Executes custom Lua code after the request has been processed by other plugins and/or the upstream response has been received. This plugin is the counterpart to serverless-pre-function and is ideal for response modification, custom logging, cleanup tasks, or injecting response headers. Like its counterpart, the Lua functions run in the gateway's Lua sandbox, with full access to the Nginx and gateway Lua APIs.",
+      "Not run by the API Gateway, which runs no Lua: a route with this plugin answers 503. Port the function to the script plugin (JavaScript, phases request, response, body and log); the policy's editor shows the Lua code next to its script equivalents. Formerly: Executes custom Lua code after the request has been processed by other plugins and/or the upstream response has been received. This plugin is the counterpart to serverless-pre-function and is ideal for response modification, custom logging, cleanup tasks, or injecting response headers. Like its counterpart, the Lua functions run in the gateway's Lua sandbox, with full access to the Nginx and gateway Lua APIs.",
     useCases: [
       "Add custom response headers (e.g., cache status, processing time, server version) after upstream processing",
       "Implement custom access logging with business-specific fields that the built-in logging plugins don't support",
@@ -4147,7 +4147,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["serverless-pre-function", "ext-plugin-pre-req", "ext-plugin-post-resp"],
+    relatedPlugins: ["script", "ext-plugin-pre-req", "ext-plugin-post-resp"],
   },
 
   // ─── External Plugins (Runner) ────────────────────────────────
@@ -4182,7 +4182,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["ext-plugin-post-req", "ext-plugin-post-resp", "serverless-pre-function"],
+    relatedPlugins: ["ext-plugin-post-req", "ext-plugin-post-resp", "script"],
   },
 
   "ext-plugin-post-req": {
@@ -4213,7 +4213,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["ext-plugin-pre-req", "ext-plugin-post-resp", "serverless-post-function"],
+    relatedPlugins: ["ext-plugin-pre-req", "ext-plugin-post-resp", "script"],
   },
 
   "ext-plugin-post-resp": {
@@ -4245,7 +4245,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["ext-plugin-pre-req", "ext-plugin-post-req", "serverless-post-function"],
+    relatedPlugins: ["ext-plugin-pre-req", "ext-plugin-post-req", "script"],
   },
 
   // ─── Utility ──────────────────────────────────────────────────
@@ -4277,7 +4277,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         config: {},
       },
     ],
-    relatedPlugins: ["echo", "serverless-pre-function", "node-status"],
+    relatedPlugins: ["echo", "script", "node-status"],
   },
 
   "example-plugin": {
@@ -4305,7 +4305,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         config: {},
       },
     ],
-    relatedPlugins: ["serverless-pre-function", "serverless-post-function"],
+    relatedPlugins: ["script"],
   },
 
   "public-api": {

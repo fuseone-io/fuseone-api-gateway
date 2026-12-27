@@ -1,11 +1,72 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+// Snippets and helpers for the `script` plugin's editor. Scripts are
+// JavaScript run by the gateway's QuickJS engine: a function per phase,
+// each given `r` (see the console docs, "Scripting Customizado").
+
+export type ScriptPhase = "request" | "response" | "body" | "log"
+
+export const SCRIPT_PHASES: { name: ScriptPhase; label: string; signature: string; description: string }[] = [
+  { name: "request", label: "Request", signature: "request(r)", description: "Before proxying: change the request or answer in its place" },
+  { name: "response", label: "Response", signature: "response(r)", description: "Once answered: change the status and headers, or replace the answer" },
+  { name: "body", label: "Body", signature: "body(r, text)", description: "With the answer's body: return the body to send, or nothing to keep it" },
+  { name: "log", label: "Log", signature: "log(r)", description: "After the answer was sent" },
+]
+
+const SKELETONS: Record<ScriptPhase, string> = {
+  request: "function request(r) {\n  // before proxying\n}\n",
+  response: "function response(r) {\n  // once the answer's status and headers are known\n}\n",
+  body: "function body(r, text) {\n  // return the body to send, or nothing to keep it\n  return text\n}\n",
+  log: "function log(r) {\n  // after the answer was sent\n}\n",
+}
+
+export const SCRIPT_STARTER = SKELETONS.request
+
+/** The source without its comments and string literals, which cannot
+ * declare anything. */
+function codeOnly(source: string): string {
+  return source.replace(
+    /\/\*[\s\S]*?\*\/|\/\/[^\n]*|`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g,
+    (m) => (m.startsWith("/") ? " " : '""'),
+  )
+}
+
+/**
+ * The phase functions a source declares. The gateway takes them from the
+ * script's global scope, which holds function declarations and top-level
+ * `var`; a `const` or `let` binding is not there, so it never runs
+ * (`unreachable`).
+ */
+export function declaredPhases(source: string): { phases: ScriptPhase[]; unreachable: ScriptPhase[] } {
+  const code = codeOnly(source)
+  const order = SCRIPT_PHASES.map((p) => p.name)
+  const found = (re: (n: string) => RegExp) => order.filter((n) => re(n).test(code))
+  const declared = new Set([
+    ...found((n) => new RegExp(`(?:^|[^.\\w$])(?:async\\s+)?function\\s*\\*?\\s*${n}\\s*\\(`)),
+    ...found((n) => new RegExp(`(?:^|[^.\\w$])var\\s+${n}\\s*=`)),
+  ])
+  const lexical = found((n) => new RegExp(`(?:^|[^.\\w$])(?:const|let)\\s+${n}\\s*=`))
+  // a lexical binding shadows the global of the same name
+  const phases = order.filter((n) => declared.has(n) && !lexical.includes(n))
+  return { phases, unreachable: lexical }
+}
+
+/** `source` with an empty function for `phase` after it, unless it
+ * declares one already. */
+export function addPhase(source: string, phase: ScriptPhase): string {
+  if (declaredPhases(source).phases.includes(phase)) return source
+  const base = source.trimEnd()
+  return (base ? `${base}\n\n` : "") + SKELETONS[phase]
+}
+
 export interface ScriptSnippet {
   id: string
   title: string
   description: string
   category: "headers" | "security" | "transform" | "logging" | "routing"
+  /** The phase functions `code` declares, in their order of execution. */
+  phases: ScriptPhase[]
   code: string
 }
 
@@ -13,204 +74,225 @@ export const SCRIPT_LIBRARY: ScriptSnippet[] = [
   {
     id: "add-header",
     title: "Add Custom Header",
-    description: "Add a custom header to the request before it reaches the upstream",
+    description: "Add headers to the request before it reaches the upstream",
     category: "headers",
-    code: `return function(conf, ctx)
-  ngx.req.set_header("X-Custom-Source", "fuseone-gateway")
-  ngx.req.set_header("X-Request-Time", ngx.now())
-end`,
+    phases: ["request"],
+    code: `function request(r) {
+  r.setHeader("X-Custom-Source", "fuseone-gateway")
+  r.setHeader("X-Request-Time", String(Date.now() / 1000))
+}
+`,
   },
   {
     id: "copy-header",
     title: "Copy Header Value",
     description: "Copy a header value to another header name",
     category: "headers",
-    code: `return function(conf, ctx)
-  local auth = ngx.req.get_headers()["Authorization"]
-  if auth then
-    ngx.req.set_header("X-Original-Auth", auth)
-  end
-end`,
+    phases: ["request"],
+    code: `function request(r) {
+  const auth = r.header("Authorization")
+  if (auth !== undefined) {
+    r.setHeader("X-Original-Auth", auth)
+  }
+}
+`,
   },
   {
     id: "reject-ip-range",
-    title: "Reject by IP Range",
-    description: "Block requests from specific IP addresses or CIDR ranges",
+    title: "Reject by IP Address",
+    description: "Block requests from listed client addresses (for CIDR ranges, prefer ip-restriction)",
     category: "security",
-    code: `return function(conf, ctx)
-  local blocked = {
-    "192.168.1.100",
-    "10.0.0.50",
+    phases: ["request"],
+    code: `const BLOCKED = new Set([
+  "192.168.1.100",
+  "10.0.0.50",
+])
+
+function request(r) {
+  if (BLOCKED.has(r.clientIp)) {
+    return r.respond(403, { error: "Forbidden" })
   }
-  local ip = ngx.var.remote_addr
-  for _, blocked_ip in ipairs(blocked) do
-    if ip == blocked_ip then
-      ngx.status = 403
-      ngx.say('{"error": "Forbidden"}')
-      return ngx.exit(403)
-    end
-  end
-end`,
+}
+`,
   },
   {
     id: "require-header",
     title: "Require Specific Header",
     description: "Reject requests missing a required header",
     category: "security",
-    code: `return function(conf, ctx)
-  local api_key = ngx.req.get_headers()["X-API-Key"]
-  if not api_key or api_key == "" then
-    ngx.status = 401
-    ngx.say('{"error": "Missing X-API-Key header"}')
-    return ngx.exit(401)
-  end
-end`,
+    phases: ["request"],
+    code: `function request(r) {
+  const key = r.header("X-API-Key")
+  if (key === undefined || key === "") {
+    return r.respond(401, { error: "Missing X-API-Key header" })
+  }
+}
+`,
   },
   {
     id: "log-request",
     title: "Log Request Details",
-    description: "Log method, URI, and headers to the error log for debugging",
+    description: "Log method, URI, host and user agent once the answer was sent",
     category: "logging",
-    code: `return function(conf, ctx)
-  local method = ngx.req.get_method()
-  local uri = ngx.var.request_uri
-  local headers = ngx.req.get_headers()
-  ngx.log(ngx.WARN, string.format(
-    "[DEBUG] %s %s | Host: %s | UA: %s",
-    method, uri,
-    headers["host"] or "-",
-    headers["user-agent"] or "-"
-  ))
-end`,
+    phases: ["log"],
+    code: `function log(r) {
+  r.log("[DEBUG]", r.method, r.var("request_uri"),
+    "| Host:", r.host ?? "-",
+    "| UA:", r.header("User-Agent") ?? "-",
+    "| status:", r.status)
+}
+`,
   },
   {
     id: "log-body",
     title: "Log Request Body",
-    description: "Read and log the request body (useful for debugging POST/PUT)",
+    description: "Log the request body of POST and PUT calls (needs Read Request Body)",
     category: "logging",
-    code: `return function(conf, ctx)
-  ngx.req.read_body()
-  local body = ngx.req.get_body_data()
-  if body then
-    ngx.log(ngx.WARN, "[DEBUG] Request body: ", body)
-  end
-end`,
+    phases: ["request"],
+    code: `// Turn on "Read Request Body" in the limits below: r.body is empty otherwise.
+function request(r) {
+  if (r.body !== undefined) {
+    r.log("[DEBUG] Request body:", r.body)
+  }
+}
+`,
   },
   {
     id: "transform-json-field",
     title: "Transform JSON Field",
-    description: "Parse request body, rename or remove fields, then rewrite body",
+    description: "Rename or remove fields of the upstream's JSON answer",
     category: "transform",
-    code: `return function(conf, ctx)
-  ngx.req.read_body()
-  local body = ngx.req.get_body_data()
-  if not body then return end
+    phases: ["body"],
+    code: `function body(r, text) {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch (e) {
+    return // not JSON: sent as it is
+  }
+  if (data === null || typeof data !== "object") return
 
-  local cjson = require("cjson.safe")
-  local data = cjson.decode(body)
-  if not data then return end
+  // Rename a field
+  if ("old_field" in data) {
+    data.new_field = data.old_field
+    delete data.old_field
+  }
+  // Remove a sensitive field
+  delete data.password
 
-  -- Rename field
-  if data["old_field"] then
-    data["new_field"] = data["old_field"]
-    data["old_field"] = nil
-  end
-
-  -- Remove sensitive field
-  data["password"] = nil
-
-  ngx.req.set_body_data(cjson.encode(data))
-end`,
+  return JSON.stringify(data)
+}
+`,
   },
   {
     id: "inject-timestamp",
     title: "Inject Timestamp",
-    description: "Add a timestamp field to the JSON request body",
+    description: "Add the time and the request ID (from the request-id plugin) to the JSON answer",
     category: "transform",
-    code: `return function(conf, ctx)
-  ngx.req.read_body()
-  local body = ngx.req.get_body_data()
-  if not body then return end
+    phases: ["body"],
+    code: `function body(r, text) {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch (e) {
+    return
+  }
+  if (data === null || typeof data !== "object" || Array.isArray(data)) return
 
-  local cjson = require("cjson.safe")
-  local data = cjson.decode(body)
-  if not data then return end
-
-  data["timestamp"] = ngx.now()
-  data["request_id"] = ngx.var.request_id or ""
-
-  ngx.req.set_body_data(cjson.encode(data))
-  ngx.req.set_header("Content-Length", #cjson.encode(data))
-end`,
+  data.timestamp = Date.now() / 1000
+  data.request_id = r.header("X-Request-Id") ?? ""
+  return JSON.stringify(data)
+}
+`,
   },
   {
     id: "route-by-header",
     title: "Route by Header Value",
-    description: "Override upstream host based on a header value",
+    description: "Send v2 callers to the v2 paths (for another upstream, prefer traffic-split)",
     category: "routing",
-    code: `return function(conf, ctx)
-  local version = ngx.req.get_headers()["X-API-Version"]
-  if version == "v2" then
-    ctx.var.upstream_host = "v2-backend.internal"
-  end
-end`,
+    phases: ["request"],
+    code: `function request(r) {
+  if (r.header("X-API-Version") === "v2") {
+    r.setPath("/v2" + r.path)
+  }
+}
+`,
   },
   {
     id: "maintenance-mode",
     title: "Maintenance Mode",
     description: "Return a maintenance response for all requests",
     category: "routing",
-    code: `return function(conf, ctx)
-  local enabled = false  -- Set to true to enable maintenance mode
+    phases: ["request"],
+    code: `const ENABLED = false // set to true to answer every request with 503
 
-  if enabled then
-    ngx.status = 503
-    ngx.header["Content-Type"] = "application/json"
-    ngx.header["Retry-After"] = "3600"
-    ngx.say('{"error": "Service temporarily unavailable", "message": "Scheduled maintenance in progress"}')
-    return ngx.exit(503)
-  end
-end`,
+function request(r) {
+  if (ENABLED) {
+    return r.respond(503,
+      { error: "Service temporarily unavailable", message: "Scheduled maintenance in progress" },
+      { "Retry-After": "3600" })
+  }
+}
+`,
   },
   {
     id: "cors-preflight",
     title: "Custom CORS Handler",
-    description: "Handle CORS preflight with custom origin validation",
+    description: "Answer preflights and allow listed origins (the cors plugin covers most cases)",
     category: "security",
-    code: `return function(conf, ctx)
-  local origin = ngx.req.get_headers()["Origin"]
-  if not origin then return end
+    phases: ["request", "response"],
+    code: `const ALLOWED = new Set([
+  "https://app.example.com",
+  "https://admin.example.com",
+])
 
-  -- Allow specific origins
-  local allowed = {
-    ["https://app.example.com"] = true,
-    ["https://admin.example.com"] = true,
+function corsHeaders(origin) {
+  return {
+    "Access-Control-Allow-Origin": origin,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Max-Age": "3600",
+    "Vary": "Origin",
   }
+}
 
-  if allowed[origin] then
-    ngx.header["Access-Control-Allow-Origin"] = origin
-    ngx.header["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-    ngx.header["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
-    ngx.header["Access-Control-Max-Age"] = "3600"
-  end
+function request(r) {
+  const origin = r.header("Origin")
+  if (r.method === "OPTIONS" && origin !== undefined) {
+    return r.respond(204, "", ALLOWED.has(origin) ? corsHeaders(origin) : {})
+  }
+}
 
-  if ngx.req.get_method() == "OPTIONS" then
-    ngx.status = 204
-    return ngx.exit(204)
-  end
-end`,
+function response(r) {
+  const origin = r.header("Origin")
+  if (origin !== undefined && ALLOWED.has(origin)) {
+    for (const [name, value] of Object.entries(corsHeaders(origin))) {
+      r.setHeader(name, value)
+    }
+  }
+}
+`,
   },
   {
     id: "response-wrapper",
     title: "Wrap Response in Envelope",
-    description: "Post-function: wrap upstream response in a standard envelope",
+    description: "Wrap the upstream's JSON answer in a standard envelope",
     category: "transform",
-    code: `return function(conf, ctx)
-  -- Note: This works with body_filter phase
-  -- For serverless-post-function, use header_filter phase to set headers
-  ngx.header["X-Response-Wrapped"] = "true"
-  ngx.header["X-Response-Time"] = ngx.now() - ngx.req.start_time()
-end`,
+    phases: ["response", "body"],
+    code: `function response(r) {
+  r.setHeader("X-Response-Wrapped", "true")
+}
+
+function body(r, text) {
+  let data
+  try {
+    data = JSON.parse(text)
+  } catch (e) {
+    return
+  }
+  return JSON.stringify({ status: r.status, route: r.routeId, data })
+}
+`,
   },
 ]
 
@@ -221,3 +303,24 @@ export const SCRIPT_CATEGORIES: Record<string, { label: string; color: string }>
   logging: { label: "Logging", color: "text-green-500 bg-green-500/10" },
   routing: { label: "Routing", color: "text-amber-500 bg-amber-500/10" },
 }
+
+/** What a serverless-* (Lua) function becomes in the script plugin. */
+export const LUA_TO_SCRIPT: { lua: string; script: string }[] = [
+  { lua: "phase rewrite / access / before_proxy", script: "function request(r)" },
+  { lua: "phase header_filter", script: "function response(r)" },
+  { lua: "phase body_filter", script: "function body(r, text) — returns the whole body to send" },
+  { lua: "phase log", script: "function log(r)" },
+  { lua: "ngx.req.get_headers()", script: "r.header(name)" },
+  { lua: "ngx.req.set_header(name, value)", script: "r.setHeader(name, value) in request" },
+  { lua: "ngx.header[name] = value", script: "r.setHeader(name, value) in response" },
+  { lua: "ngx.var.remote_addr, ngx.var.<name>", script: "r.clientIp, r.var(\"<name>\")" },
+  { lua: "ngx.req.get_method(), ngx.var.uri", script: "r.method, r.path" },
+  { lua: "ngx.req.get_uri_args()[name]", script: "r.arg(name)" },
+  { lua: "ngx.req.read_body(); ngx.req.get_body_data()", script: "r.body, with Read Request Body" },
+  { lua: "ngx.status = s; ngx.say(body); ngx.exit(s)", script: "return r.respond(s, body, headers)" },
+  { lua: "ngx.req.set_uri(path)", script: "r.setPath(path)" },
+  { lua: "ngx.log(level, ...)", script: "r.log(...)" },
+  { lua: "ctx.var.<name> = value", script: "r.setVar(name, value), read as ctx_<name>" },
+  { lua: "require(\"cjson\")", script: "JSON.parse / JSON.stringify" },
+  { lua: "ngx.req.set_body_data(...), require(\"resty.http\")", script: "not available: no request body rewrite and no I/O; use body-transformer or http-callout" },
+]
