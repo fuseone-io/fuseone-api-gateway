@@ -85,8 +85,10 @@ export interface CustomEditorProps {
 
 const CUSTOM_EDITORS: Record<string, React.LazyExoticComponent<React.ComponentType<CustomEditorProps>>> = {
   "api-composition": lazy(() => import("../editors/composition-editor")),
-  "serverless-pre-function": lazy(() => import("../editors/scripting-editor")),
-  "serverless-post-function": lazy(() => import("../editors/scripting-editor")),
+  "script": lazy(() => import("../editors/scripting-editor")),
+  // no Lua runs: read-only, with the way to script
+  "serverless-pre-function": lazy(() => import("../editors/legacy-lua-editor")),
+  "serverless-post-function": lazy(() => import("../editors/legacy-lua-editor")),
   "mocking": lazy(() => import("../editors/mocking-editor")),
   "body-transformer": lazy(() => import("../editors/soap-template-editor")),
   "ai-proxy": lazy(() => import("../editors/ai-proxy-editor")),
