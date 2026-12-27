@@ -5989,8 +5989,10 @@
       "properties": {
         "block_rules": {
           "items": {
+            "minLength": 1,
             "type": "string"
           },
+          "minItems": 1,
           "type": "array"
         },
         "case_insensitive": {

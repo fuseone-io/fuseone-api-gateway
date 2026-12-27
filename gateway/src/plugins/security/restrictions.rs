@@ -273,6 +273,7 @@ impl Plugin for RefererRestriction {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct UriConf {
+    #[schemars(length(min = 1), inner(length(min = 1)))]
     block_rules: Vec<String>,
     rejected_code: Option<u16>,
     rejected_msg: Option<String>,
@@ -303,7 +304,20 @@ impl UriBlocker {
                 "rejected_code must be 200 or more",
             ));
         }
+        // an empty pattern would match, and so block, every URI
+        if c.block_rules.is_empty() {
+            return Err(crate::plugins::invalid(
+                NAME,
+                "block_rules must not be empty",
+            ));
+        }
         for r in &c.block_rules {
+            if r.is_empty() {
+                return Err(crate::plugins::invalid(
+                    NAME,
+                    "block_rules must not hold an empty rule",
+                ));
+            }
             crate::plugins::regex(NAME, r)?;
         }
         let joined = c.block_rules.join("|");
@@ -533,5 +547,16 @@ mod tests {
         );
         assert!(UriBlocker::from_conf(&json!({"block_rules": ["("]})).is_err());
         assert!(UriBlocker::from_conf(&json!({})).is_err());
+    }
+
+    #[test]
+    fn empty_rules_are_refused_rather_than_blocking_everything() {
+        // an empty pattern matches every URI
+        for rules in [json!([]), json!([""]), json!(["^/admin", ""])] {
+            let err = UriBlocker::from_conf(&json!({ "block_rules": rules }));
+            assert!(err.is_err(), "{rules}");
+        }
+        let p = UriBlocker::from_conf(&json!({"block_rules": ["^/admin"]})).unwrap();
+        assert_eq!(run(&p, Req::get("/status")), Outcome::Continue);
     }
 }
