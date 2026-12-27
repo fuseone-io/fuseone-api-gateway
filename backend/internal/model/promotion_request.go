@@ -17,6 +17,20 @@ const (
 	PromotionRejected = "rejected"
 	PromotionDeployed = "deployed"
 	PromotionFailed   = "failed"
+	// PromotionRolledBack: the target was given back what it held before
+	// the promotion was deployed.
+	PromotionRolledBack = "rolled_back"
+)
+
+// What the target held before a promotion was deployed there, in
+// PromotionRequest.TargetPrevious. Without either (nil), it is not known.
+const (
+	// TargetPreviousSnapshot: a deployment of the API, which a rollback
+	// redeploys.
+	TargetPreviousSnapshot = "snapshot"
+	// TargetPreviousNone: no deployment of the API. A rollback would remove
+	// it from the target, which is the deployment's removal, not a rollback.
+	TargetPreviousNone = "none"
 )
 
 type PromotionRequest struct {
@@ -33,6 +47,13 @@ type PromotionRequest struct {
 	RequestedAt        time.Time       `db:"requested_at" json:"requested_at"`
 	ReviewedAt         *time.Time      `db:"reviewed_at" json:"reviewed_at,omitempty"`
 	DeployedAt         *time.Time      `db:"deployed_at" json:"deployed_at,omitempty"`
+	TargetPrevious     *string         `db:"target_previous_state" json:"target_previous"`
+	// What a rollback restores stays on the server: the target's previous
+	// snapshot, and the promotion it was of.
+	TargetPreviousSnapshot    json.RawMessage `db:"target_previous_snapshot" json:"-"`
+	TargetPreviousPromotionID *uuid.UUID      `db:"target_previous_promotion_id" json:"-"`
+	RolledBackBy              *uuid.UUID      `db:"rolled_back_by" json:"rolled_back_by,omitempty"`
+	RolledBackAt              *time.Time      `db:"rolled_back_at" json:"rolled_back_at,omitempty"`
 }
 
 type CreatePromotionRequest struct {

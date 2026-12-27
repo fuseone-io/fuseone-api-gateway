@@ -6,7 +6,7 @@ export interface PromotionRequest {
   api_definition_id: string
   source_env_id: string
   target_env_id: string
-  status: "pending" | "approved" | "rejected" | "deployed" | "failed"
+  status: "pending" | "approved" | "rejected" | "deployed" | "failed" | "rolled_back"
   definition_snapshot: unknown
   diff_summary?: DiffResult
   requested_by: string
@@ -15,6 +15,14 @@ export interface PromotionRequest {
   requested_at: string
   reviewed_at?: string
   deployed_at?: string
+  /**
+   * What the target held before the promotion was deployed: a deployment
+   * of the API ("snapshot"), which a rollback redeploys, none ("none"), or
+   * not known (null: deployed before this was kept).
+   */
+  target_previous?: "snapshot" | "none" | null
+  rolled_back_by?: string
+  rolled_back_at?: string
 }
 
 export interface CreatePromotionRequest {

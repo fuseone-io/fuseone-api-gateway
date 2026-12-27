@@ -568,6 +568,7 @@ func main() {
 			promotions.GET("/:id", middleware.RequirePermission("apis:read"), promotionHandler.Get)
 			promotions.POST("/:id/review", middleware.RequirePermission("apis:write"), promotionHandler.Review)
 			promotions.POST("/:id/execute", middleware.RequirePermission("apis:write"), promotionHandler.Execute)
+			promotions.POST("/:id/rollback", middleware.RequirePermission("apis:write"), promotionHandler.Rollback)
 		}
 
 		// Subscriptions

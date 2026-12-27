@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -141,6 +142,10 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 	}
 
 	promo, err := h.svc.Execute(c.Request.Context(), id, userID)
+	if errors.Is(err, service.ErrGraphQLMatchUnsupported) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
+		return
+	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		return
@@ -154,4 +159,62 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 	h.auditor.LogSuccess(c, "execute", "promotion_request", &idStr, "")
 
 	c.JSON(http.StatusOK, gin.H{"data": promo})
+}
+
+// Rollback gives the target of a deployed promotion back the deployment it
+// had before the promotion.
+func (h *PromotionHandler) Rollback(c *gin.Context) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", nil, "", "invalid promotion ID")
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid promotion ID"}})
+		return
+	}
+
+	userID, ok := middleware.GetUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"message": "user not authenticated"}})
+		return
+	}
+
+	idStr := id.String()
+	ctx := c.Request.Context()
+	promo, err := h.svc.GetByID(ctx, id)
+	if err != nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", &idStr, "", "failed to load promotion")
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ROLLBACK_ERROR", err.Error()))
+		return
+	}
+	if promo == nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", &idStr, "", service.ErrPromotionNotFound.Error())
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", service.ErrPromotionNotFound.Error()))
+		return
+	}
+
+	details, _ := json.Marshal(gin.H{
+		"api_definition_id": promo.ApiDefinitionID,
+		"source_env_id":     promo.SourceEnvID,
+		"target_env_id":     promo.TargetEnvID,
+	})
+
+	rolledBack, err := h.svc.Rollback(ctx, id, userID)
+	if err != nil {
+		h.auditor.LogError(c, "rollback", "promotion_request", &idStr, string(details), err.Error())
+		switch {
+		case errors.Is(err, service.ErrPromotionNotFound):
+			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
+		case errors.Is(err, service.ErrRollbackUnavailable):
+			c.JSON(http.StatusConflict, model.NewErrorResponse("ROLLBACK_UNAVAILABLE", err.Error()))
+		case errors.Is(err, service.ErrGraphQLMatchUnsupported):
+			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
+		case errors.Is(err, service.ErrUnsupportedPlugin):
+			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+		default:
+			c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ROLLBACK_ERROR", err.Error()))
+		}
+		return
+	}
+
+	h.auditor.LogSuccess(c, "rollback", "promotion_request", &idStr, string(details))
+	c.JSON(http.StatusOK, gin.H{"data": rolledBack})
 }
