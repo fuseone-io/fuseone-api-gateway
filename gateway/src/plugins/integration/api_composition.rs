@@ -302,7 +302,7 @@ impl Step {
         let mut call = self.client.request(self.method.clone(), url);
         let mut typed = false;
         for (k, v) in &self.headers {
-            typed |= k == "Content-Type";
+            typed |= k.eq_ignore_ascii_case("content-type");
             let v = substitute(v, data, req, ctx);
             match (
                 reqwest::header::HeaderName::from_bytes(k.as_bytes()),
@@ -363,7 +363,7 @@ impl Step {
                         }));
                         return Some(Reply {
                             status: 502,
-                            headers: vec![("content-type".into(), "text/plain".into())],
+                            headers: vec![("content-type".into(), "application/json".into())],
                             body: format!("{body}\n"),
                         });
                     }
@@ -744,7 +744,7 @@ mod tests {
             assert_eq!(r.status, 502);
             assert_eq!(
                 r.headers,
-                vec![("content-type".to_string(), "text/plain".to_string())]
+                vec![("content-type".to_string(), "application/json".to_string())]
             );
             let b = body(&r);
             assert_eq!(b["error"], json!("composition step failed"));
@@ -867,5 +867,33 @@ mod tests {
         let allowed = run(conf(json!({"ssl_verify": false})), Req::get("/"));
         assert_eq!(allowed.status, 200, "{}", allowed.body);
         assert_eq!(body(&allowed)["s"], json!({"ok": true}), "{}", allowed.body);
+    }
+
+    #[test]
+    fn review_json_abort_type() {
+        let reply = run(
+            json!({"steps":[{"id":"x","uri":"$arg_missing","on_error":"abort"}]}),
+            Req::get("/"),
+        );
+        assert_eq!(reply.status, 502);
+        assert!(serde_json::from_str::<Value>(&reply.body).is_ok());
+        assert!(reply
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type")
+                && v.starts_with("application/json")));
+    }
+
+    #[test]
+    fn review_composition_request_content_type() {
+        let (base, seen) = service();
+        let reply = run(
+            json!({"steps":[{"id":"x","uri":format!("{base}/p"),"method":"POST","body":"{}",
+            "headers":{"content-type":"application/json"}}]}),
+            Req::get("/"),
+        );
+        assert_eq!(reply.status, 200);
+        let sent = seen.lock().unwrap()[0].to_lowercase();
+        assert_eq!(sent.matches("content-type:").count(), 1);
     }
 }

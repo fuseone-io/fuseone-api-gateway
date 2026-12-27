@@ -1525,6 +1525,44 @@ fn block3_config(upstream: u16) -> Value {
 }
 
 #[test]
+fn plugin_replies_send_one_content_type() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let json_type = json!({"Content-Type": "application/json"});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "fault", "uri": "/fault", "upstream": up,
+         "plugins": {"fault-injection": {"abort": {"http_status": 503, "body": "{}",
+                                                   "headers": json_type}}}},
+        {"id": "script", "uri": "/script", "upstream": up,
+         "plugins": {"script": {"source":
+             "function request(r) { return r.respond(200, {a: 1}, {\"content-type\": \"application/problem+json\"}); }"}}},
+        {"id": "breaker", "uri": "/status/*", "upstream": up,
+         "plugins": {"api-breaker": {"break_response_code": 503, "break_response_body": "{}",
+                                     "break_response_headers": [{"key": "Content-Type", "value": "application/json"}],
+                                     "unhealthy": {"http_statuses": [500], "failures": 1}}}}
+    ]}));
+    let c = client();
+    let types = |r: &reqwest::blocking::Response| -> Vec<String> {
+        r.headers()
+            .get_all("content-type")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    };
+    let r = c.get(format!("{}/fault", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(types(&r), ["application/json"]);
+    let r = c.get(format!("{}/script", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(types(&r), ["application/problem+json"]);
+    // one failure opens the breaker, which then answers itself
+    let r = c.get(format!("{}/status/500/x", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 500);
+    let r = c.get(format!("{}/status/500/x", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 503);
+    assert_eq!(types(&r), ["application/json"]);
+}
+
+#[test]
 fn response_rewrite_filters_a_streamed_body() {
     let gw = start_gateway(block3_config(start_echo_upstream()));
     let c = client();

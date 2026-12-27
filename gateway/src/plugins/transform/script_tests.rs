@@ -370,3 +370,30 @@ fn configurations_are_checked() {
         json!({"source": "function log(r) {}", "timeout_ms": 1000, "memory_limit_mb": 256})
     ));
 }
+
+#[test]
+fn review_one_content_type() {
+    let p = source(
+        r#"function request(r){return r.respond(200,{hello:"example"},{"Content-Type":"application/json"});}"#,
+    );
+    let r = reply(request(&p, &Req::get("/")).0);
+    assert_eq!(
+        r.headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("content-type"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn review151_script_selects_one_content_type() {
+    let p = source(
+        r#"function request(r){return r.respond(200,{x:1},{"Content-Type":"text/plain","content-type":"application/json"});}"#,
+    );
+    let r = reply(request(&p, &Req::get("/")).0);
+    assert_eq!(
+        r.headers,
+        [("content-type".to_owned(), "application/json".to_owned())]
+    );
+}

@@ -390,6 +390,22 @@ impl Reply {
         }
     }
 
+    /// Configured headers replace defaults regardless of case. Keep the
+    /// last Content-Type and preserve repeatable fields such as Set-Cookie.
+    pub fn set_headers(&mut self, headers: impl IntoIterator<Item = (String, String)>) {
+        let given: Vec<(String, String)> = headers.into_iter().collect();
+        self.headers
+            .retain(|(k, _)| !given.iter().any(|(g, _)| g.eq_ignore_ascii_case(k)));
+        let last_type = given
+            .iter()
+            .rposition(|(k, _)| k.eq_ignore_ascii_case("content-type"));
+        for (i, (name, value)) in given.into_iter().enumerate() {
+            if Some(i) == last_type || !name.eq_ignore_ascii_case("content-type") {
+                self.headers.push((name, value));
+            }
+        }
+    }
+
     /// JSON body `{"error_msg": ...}`, as APISIX answers its own errors.
     pub fn error(status: u16, message: &str) -> Self {
         Reply {
@@ -1224,6 +1240,53 @@ pub(crate) mod testutil {
                 service_id: self.service_id.as_deref(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::Reply;
+
+    #[test]
+    fn review151_one_media_type_keeps_repeated_cookies() {
+        let mut r = Reply::message(503, "no");
+        r.set_headers([
+            ("Content-Type".into(), "text/plain".into()),
+            ("Set-Cookie".into(), "a=1".into()),
+            ("CONTENT-TYPE".into(), "application/json".into()),
+            ("set-cookie".into(), "b=2".into()),
+        ]);
+        let values = |name: &str| {
+            r.headers
+                .iter()
+                .filter(|(n, _)| n.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values("set-cookie"), ["a=1", "b=2"]);
+        assert_eq!(values("content-type"), ["application/json"]);
+    }
+
+    #[test]
+    fn configured_headers_replace_the_reply_ones_of_their_name() {
+        let mut r = Reply::message(503, "no");
+        r.set_headers([
+            (
+                "Content-Type".to_string(),
+                "application/problem+json".to_string(),
+            ),
+            ("set-cookie".to_string(), "a=1".to_string()),
+            ("set-cookie".to_string(), "b=2".to_string()),
+        ]);
+        assert_eq!(
+            r.headers,
+            [
+                ("Content-Type", "application/problem+json"),
+                ("set-cookie", "a=1"),
+                ("set-cookie", "b=2"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
     }
 }
 

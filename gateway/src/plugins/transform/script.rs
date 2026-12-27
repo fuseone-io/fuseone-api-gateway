@@ -83,13 +83,13 @@ const GLUE: &str = r#""use strict";
     setStatus(s) { this.actions.push(["status", Number(s)]); }
     respond(status, body, headers) {
       let text = "";
-      const hs = [];
+      const hs = Object.entries(headers ?? {}).map(([k, val]) => [String(k), String(val)]);
       if (typeof body === "string") text = body;
       else if (body !== undefined && body !== null) {
         text = JSON.stringify(body);
-        hs.push(["content-type", "application/json"]);
+        // a Content-Type given with the reply wins
+        if (!hs.some(([k]) => k.toLowerCase() === "content-type")) hs.unshift(["content-type", "application/json"]);
       }
-      for (const [k, val] of Object.entries(headers ?? {})) hs.push([String(k), String(val)]);
       this.actions.push(["respond", Number(status), text, hs]);
     }
     log(...args) { l(args.map(String).join(" ")); }
@@ -387,19 +387,18 @@ fn actions(list: &[Value]) -> Vec<Action> {
                 "var" => Action::Var(text(a.get(1)?), text(a.get(2)?)),
                 "path" => Action::Path(text(a.get(1)?)),
                 "status" => Action::Status(status(a.get(1)?)?),
-                "respond" => Action::Respond(Reply {
-                    status: status(a.get(1)?)?,
-                    body: text(a.get(2)?),
-                    headers: a
-                        .get(3)?
-                        .as_array()?
-                        .iter()
-                        .filter_map(|h| {
-                            let h = h.as_array()?;
-                            Some((text(h.first()?), text(h.get(1)?)))
-                        })
-                        .collect(),
-                }),
+                "respond" => {
+                    let mut reply = Reply {
+                        status: status(a.get(1)?)?,
+                        body: text(a.get(2)?),
+                        headers: Vec::new(),
+                    };
+                    reply.set_headers(a.get(3)?.as_array()?.iter().filter_map(|h| {
+                        let h = h.as_array()?;
+                        Some((text(h.first()?), text(h.get(1)?)))
+                    }));
+                    Action::Respond(reply)
+                }
                 _ => return None,
             })
         })
