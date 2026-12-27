@@ -72,6 +72,7 @@ import { getPluginDef } from "@/lib/constants"
 import type { PluginPhase } from "@/lib/constants"
 import type { ApiDefinition, ApiFlow, PolicyInstance, FlowContract } from "@/types/api"
 import { ContractPanel } from "./contract-panel"
+import { GraphQLMatchFields } from "./graphql-match-fields"
 import { hasContract, countContractResponses } from "@/lib/contract-utils"
 import { routeExposureWarnings } from "@/lib/route-exposure"
 import { ignoredPolicyWarning, unsupportedPolicyWarning } from "@/lib/unsupported-plugins"
@@ -2140,86 +2141,12 @@ function FlowRouteHeader({
           )}
 
           {/* GraphQL Matching */}
-          <div className="space-y-1.5">
-            <Label className="text-[10px] uppercase tracking-wider text-muted-foreground font-semibold">
-              GraphQL Matching
-            </Label>
-            <p className="text-[10px] text-muted-foreground">
-              Filtre requisicoes GraphQL por tipo de operacao, nome da operacao ou root fields.
-            </p>
-            <p className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-400">
-              <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-px" />
-              O API Gateway ainda nao aplica estes filtros: o deploy de um flow com eles e recusado. Use caminhos distintos por operacao.
-            </p>
-            <div className="grid grid-cols-3 gap-2">
-              <div className="space-y-1">
-                <Label className="text-[10px] text-muted-foreground">Operation</Label>
-                <Select
-                  value={flow.entrypoint.graphql?.operation || "_none"}
-                  onValueChange={(v) => {
-                    const gql = { ...flow.entrypoint.graphql }
-                    if (v === "_none") {
-                      delete gql.operation
-                    } else {
-                      gql.operation = v as "query" | "mutation" | "subscription"
-                    }
-                    const hasValues = gql.operation || gql.name || (gql.root_fields && gql.root_fields.length > 0)
-                    onUpdateFlow({ entrypoint: { ...flow.entrypoint, graphql: hasValues ? gql : undefined } })
-                  }}
-                  disabled={readOnly}
-                >
-                  <SelectTrigger className="h-8 text-xs">
-                    <SelectValue placeholder="Any" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="_none">Any</SelectItem>
-                    <SelectItem value="query">Query</SelectItem>
-                    <SelectItem value="mutation">Mutation</SelectItem>
-                    <SelectItem value="subscription">Subscription</SelectItem>
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1">
-                <Label className="text-[10px] text-muted-foreground">Operation Name</Label>
-                <Input
-                  value={flow.entrypoint.graphql?.name || ""}
-                  onChange={(e) => {
-                    const gql = { ...flow.entrypoint.graphql }
-                    if (e.target.value) {
-                      gql.name = e.target.value
-                    } else {
-                      delete gql.name
-                    }
-                    const hasValues = gql.operation || gql.name || (gql.root_fields && gql.root_fields.length > 0)
-                    onUpdateFlow({ entrypoint: { ...flow.entrypoint, graphql: hasValues ? gql : undefined } })
-                  }}
-                  disabled={readOnly}
-                  placeholder="e.g. GetUser"
-                  className="h-8 text-xs font-mono"
-                />
-              </div>
-              <div className="space-y-1">
-                <Label className="text-[10px] text-muted-foreground">Root Fields</Label>
-                <Input
-                  value={flow.entrypoint.graphql?.root_fields?.join(", ") || ""}
-                  onChange={(e) => {
-                    const gql = { ...flow.entrypoint.graphql }
-                    const fields = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)
-                    if (fields.length > 0) {
-                      gql.root_fields = fields
-                    } else {
-                      delete gql.root_fields
-                    }
-                    const hasValues = gql.operation || gql.name || (gql.root_fields && gql.root_fields.length > 0)
-                    onUpdateFlow({ entrypoint: { ...flow.entrypoint, graphql: hasValues ? gql : undefined } })
-                  }}
-                  disabled={readOnly}
-                  placeholder="user, posts"
-                  className="h-8 text-xs font-mono"
-                />
-              </div>
-            </div>
-          </div>
+          <GraphQLMatchFields
+            key={flow.id}
+            value={flow.entrypoint.graphql}
+            onChange={(graphql) => onUpdateFlow({ entrypoint: { ...flow.entrypoint, graphql } })}
+            readOnly={readOnly}
+          />
 
           {/* Policy Template */}
           <div className="space-y-1.5">

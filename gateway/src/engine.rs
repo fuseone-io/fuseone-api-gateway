@@ -61,6 +61,12 @@ pub struct CompiledRoute {
     pub body_limit: Option<usize>,
     /// The WAF profile naming the route, else its service.
     pub waf: Option<Arc<crate::waf::Waf>>,
+    /// Its `vars` use the GraphQL variables: a request whose operation is
+    /// in its body has the body read before the route is matched.
+    pub graphql: bool,
+    /// The GraphQL variables are used by it or by a plugin that may run for
+    /// it: such a request has its body read before the plugins run.
+    pub graphql_body: bool,
     /// Whether a WebSocket upgrade is passed on: the route's
     /// `enable_websocket`, else its service's. Otherwise the upstream gets
     /// the request without `Upgrade`, as from APISIX.
@@ -88,7 +94,7 @@ impl CompiledRoute {
             }
         }
         match &self.matcher.vars {
-            Some(e) => e.eval(&|name| crate::vars::get(name, req, ctx).map(|v| v.into_owned())),
+            Some(e) => crate::vars::matches(e, req, ctx),
             None => true,
         }
     }
@@ -112,6 +118,9 @@ pub struct CompiledFlow {
     pub auth: bool,
     /// The WAF profile bound to the flow: it wins over the route's.
     pub waf: Option<Arc<crate::waf::Waf>>,
+    /// As [`CompiledRoute::graphql`] and [`CompiledRoute::graphql_body`].
+    pub graphql: bool,
+    pub graphql_body: bool,
 }
 
 impl CompiledFlow {
@@ -127,7 +136,7 @@ impl CompiledFlow {
             }
         }
         match &self.vars {
-            Some(e) => e.eval(&|name| crate::vars::get(name, req, ctx).map(|v| v.into_owned())),
+            Some(e) => crate::vars::matches(e, req, ctx),
             None => true,
         }
     }
@@ -297,6 +306,28 @@ impl Compiled {
         .flatten()
         .max()
     }
+
+    /// Whether the plugins of a request may read its GraphQL variables:
+    /// those of the route, of its flows, and behind their auth, the
+    /// consumers' (the global rules' are in the route's).
+    pub fn graphql_body(&self, route: &CompiledRoute, flows: &[&CompiledFlow]) -> bool {
+        route.graphql_body
+            || flows.iter().any(|f| f.graphql_body)
+            || (self.consumer_graphql && flows.iter().any(|f| f.auth))
+    }
+
+    /// Whether a flow that may apply to the request matches on its GraphQL
+    /// variables.
+    pub fn flows_match_graphql(&self, req: &crate::plugins::RequestInfo) -> bool {
+        !self.flows.is_empty()
+            && self.flow_candidates(req.path).into_iter().any(|i| {
+                let f = &self.flows[i];
+                f.graphql
+                    && f.router
+                        .as_ref()
+                        .is_none_or(|r| r.find(req.host, req.path, req.method).is_some())
+            })
+    }
 }
 
 pub struct Compiled {
@@ -319,6 +350,10 @@ pub struct Compiled {
     pub plugin_metadata: Arc<HashMap<String, Value>>,
     /// The most request body consumers' plugins read.
     pub consumer_body_limit: Option<usize>,
+    /// A consumer's or consumer group's plugins use the GraphQL variables.
+    pub consumer_graphql: bool,
+    /// Some route, flow or consumer uses the GraphQL variables.
+    pub has_graphql: bool,
     /// Compiled protos by id, for grpc-transcode.
     pub protos: plugins::transform::grpc_transcode::proto::Protos,
     /// Stream (layer 4) routes.
@@ -542,6 +577,8 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             );
         }
         let waf = bindings.of(&r.id, r.service_id.as_deref(), &profiles, &mut errors);
+        let graphql = r.vars.as_ref().is_some_and(crate::graphql::mentions);
+        let graphql_body = graphql || merged.values().any(crate::graphql::mentions);
         lists.apply(&mut merged);
         let chain = build_chain(&merged, owner, |_| false, &upstreams, &mut errors);
 
@@ -637,6 +674,8 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             balancer,
             body_limit: None,
             waf,
+            graphql,
+            graphql_body,
             websocket: r
                 .enable_websocket
                 .or(service.and_then(|s| s.enable_websocket))
@@ -682,8 +721,19 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         .values()
         .filter_map(|c| body_limit(&c.plugins))
         .max();
+    let global_graphql = s
+        .global_rules
+        .iter()
+        .any(|g| g.plugins.values().any(crate::graphql::mentions));
+    let consumer_graphql = s
+        .consumers
+        .iter()
+        .map(|c| &c.plugins)
+        .chain(s.consumer_groups.iter().map(|g| &g.plugins))
+        .any(|p| p.values().any(crate::graphql::mentions));
     for r in &mut routes {
         let auth = r.plugins.iter().any(|p| p.is_auth());
+        r.graphql_body |= global_graphql || (consumer_graphql && auth);
         r.body_limit = [
             body_limit(&r.plugins),
             global_limit,
@@ -709,6 +759,10 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         protos,
         stream,
         consumer_body_limit: consumer_limit,
+        consumer_graphql,
+        has_graphql: consumer_graphql
+            || routes.iter().any(|r| r.graphql_body)
+            || flows.iter().any(|f| f.graphql_body),
         revision,
         router: Router::new(&specs),
         routes,
@@ -797,7 +851,10 @@ fn compile_flows(
             if let Some(e) = &error {
                 warnings.push(format!("platform flow {}: {e}", f.id));
             }
+            let graphql = f.vars.as_ref().is_some_and(crate::graphql::mentions);
             CompiledFlow {
+                graphql,
+                graphql_body: graphql || f.plugins.values().any(crate::graphql::mentions),
                 id: f.id.clone(),
                 post,
                 router,
@@ -1450,6 +1507,65 @@ mod tests {
             Some(30),
             "a consumer's plugins may run"
         );
+    }
+
+    #[test]
+    fn routes_and_flows_know_whether_they_read_graphql_variables() {
+        let op = json!([["graphql_operation", "==", "query"]]);
+        let mock = json!({"mocking": {"response_example": "$graphql_name"}});
+        let snap = |extra: Value| {
+            let mut v = json!({
+                "routes": [
+                    {"id": "m", "uri": "/m", "upstream_id": "u1", "vars": op},
+                    {"id": "p", "uri": "/p", "upstream_id": "u1", "plugins": mock},
+                    {"id": "plain", "uri": "/plain", "upstream_id": "u1",
+                     "vars": [["http_x_graphql_name", "==", "1"]]},
+                    {"id": "auth", "uri": "/auth", "upstream_id": "u1", "plugins": {"key-auth": {}}}
+                ],
+                "upstreams": [{"id": "u1", "nodes": {"a:80": 1}}],
+                "platform_flows": [
+                    {"id": "fv", "uris": ["/f"], "vars": op},
+                    {"id": "fp", "uris": ["/g"], "plugins": mock}
+                ]
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            compile(&snapshot(v), 1)
+        };
+        let c = snap(json!({}));
+        let flags = |c: &Compiled, path| {
+            let r = route(c, path);
+            (r.graphql, r.graphql_body)
+        };
+        assert_eq!(flags(&c, "/m"), (true, true));
+        assert_eq!(flags(&c, "/p"), (false, true));
+        assert_eq!(flags(&c, "/plain"), (false, false));
+        assert_eq!(flags(&c, "/auth"), (false, false));
+        let f: Vec<_> = c
+            .flows
+            .iter()
+            .map(|f| (f.id.as_str(), f.graphql, f.graphql_body))
+            .collect();
+        assert_eq!(f, [("fp", false, true), ("fv", true, true)]);
+        assert!(c.has_graphql);
+        // global rules reach every route; consumers, those behind an auth plugin
+        let c = snap(json!({"global_rules": [{"id": "g", "plugins": mock}]}));
+        assert_eq!(flags(&c, "/plain"), (false, true));
+        let c = snap(json!({"consumers": [{"username": "ann", "plugins": {
+            "key-auth": {"key": "k"}, "mocking": {"response_example": "$graphql_operation"}}}]}));
+        assert_eq!(flags(&c, "/plain"), (false, false));
+        assert_eq!(flags(&c, "/auth"), (false, true));
+        assert!(c.consumer_graphql);
+        // none at all: no request is looked at for them
+        let c = compile(
+            &snapshot(
+                json!({"routes": [{"id": "plain", "uri": "/plain", "upstream_id": "u1"}],
+                             "upstreams": [{"id": "u1", "nodes": {"a:80": 1}}]}),
+            ),
+            1,
+        );
+        assert!(!c.has_graphql);
     }
 
     #[test]

@@ -263,15 +263,14 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 **Goal**: First-class GraphQL API management.
 
-> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw has the four governance plugins and `graphql-proxy-cache`, but not yet the GraphQL route variables nor `degraphql`: see the open items in 8.1 and 8.2.
+> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw has the GraphQL route variables, the four governance plugins and `graphql-proxy-cache`, but not yet `degraphql`: see the open item in 8.2.
 
 ### 8.1 GraphQL-Aware Routing
 - [x] Flow editor: GraphQL match conditions (operation type, operation name, root fields)
 - [ ] Route queries vs mutations to different upstreams (read replicas vs primary)
 - [ ] Per-operation policy assignment (different rate limits for queries vs mutations)
 - [x] GraphQL introspection toggle (block in production, allow in dev)
-- [x] Reject unsupported `entrypoint.graphql` predicates during deployment (422 `GRAPHQL_MATCH_UNSUPPORTED`), instead of publishing a broader HTTP route.
-- [ ] Translate the predicates on deploy and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw (#115), then lift the refusal.
+- [x] Translate `entrypoint.graphql` into route `vars` on deploy, and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw (#115). Filters the gateway cannot apply (`subscription`, invalid names) are refused with 422 `GRAPHQL_MATCH_INVALID`.
 
 ### 8.2 REST-to-GraphQL Bridge
 - [x] Visual configurator for `degraphql` plugin (convert REST endpoints into GraphQL queries)

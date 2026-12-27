@@ -376,7 +376,11 @@ impl Plugin for ResponseRewrite {
         ctx: &mut PluginCtx,
     ) -> Option<usize> {
         if let Some(vars) = &self.vars {
-            if !vars.eval(&|name| crate::vars::get_response(name, req, ctx, resp)) {
+            let holds = vars.eval_lists(
+                &|name| crate::vars::get_response(name, req, ctx, resp),
+                &|name| crate::vars::list(name, req, ctx),
+            );
+            if !holds {
                 return None;
             }
         }

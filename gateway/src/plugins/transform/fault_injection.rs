@@ -138,10 +138,7 @@ impl When {
     fn holds(&self, req: &RequestInfo, ctx: &PluginCtx, rng: &mut impl Rng) -> bool {
         let vars = match &self.vars {
             None => true,
-            Some(list) => {
-                let lookup = |name: &str| crate::vars::get(name, req, ctx).map(|v| v.into_owned());
-                list.iter().any(|e| e.eval(&lookup))
-            }
+            Some(list) => list.iter().any(|e| crate::vars::matches(e, req, ctx)),
         };
         let sampled = self.percentage.is_none_or(|p| rng.gen_range(1..=100) <= p);
         sampled && vars

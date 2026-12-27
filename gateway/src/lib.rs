@@ -9,6 +9,7 @@ pub mod dns;
 pub mod engine;
 pub mod expr;
 pub mod geoip;
+pub mod graphql;
 pub mod gzip;
 pub mod health;
 pub mod inject;

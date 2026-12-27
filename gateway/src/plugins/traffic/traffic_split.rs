@@ -234,11 +234,7 @@ impl Plugin for TrafficSplit {
             }
             let selected = match &rule.matches {
                 None => true,
-                Some(list) => {
-                    let lookup =
-                        |name: &str| crate::vars::get(name, req, ctx).map(|v| v.into_owned());
-                    list.iter().any(|e| e.eval(&lookup))
-                }
+                Some(list) => list.iter().any(|e| crate::vars::matches(e, req, ctx)),
             };
             if selected {
                 if let Target::Upstream(b) = rule.pick() {

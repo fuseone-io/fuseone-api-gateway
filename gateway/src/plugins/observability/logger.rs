@@ -186,10 +186,11 @@ impl Logger {
 
     fn logs_request_body(&self, req: &RequestInfo, ctx: &PluginCtx) -> bool {
         self.include_req_body
-            && self
-                .req_expr
-                .as_ref()
-                .is_none_or(|e| e.eval(&|n| var_text(n, req, ctx)))
+            && self.req_expr.as_ref().is_none_or(|e| {
+                e.eval_lists(&|n| var_text(n, req, ctx), &|n| {
+                    crate::vars::list(n, req, ctx)
+                })
+            })
     }
 
     /// Access phase: asks the proxy to keep a copy of the request body
@@ -210,10 +211,11 @@ impl Logger {
         if !self.include_resp_body {
             return;
         }
-        let wanted = self
-            .resp_expr
-            .as_ref()
-            .is_none_or(|e| e.eval(&|n| crate::vars::get_response(n, req, ctx, resp)));
+        let wanted = self.resp_expr.as_ref().is_none_or(|e| {
+            e.eval_lists(&|n| crate::vars::get_response(n, req, ctx, resp), &|n| {
+                crate::vars::list(n, req, ctx)
+            })
+        });
         if wanted {
             ctx.capture_response_body = ctx.capture_response_body.max(self.max_resp_body_bytes);
         }
@@ -375,10 +377,11 @@ impl Logger {
     /// Whether `match` keeps the request in the log.
     fn wanted(&self, req: &RequestInfo, ctx: &PluginCtx) -> bool {
         self.matches.is_empty()
-            || self
-                .matches
-                .iter()
-                .any(|m| m.eval(&|n| var_text(n, req, ctx)))
+            || self.matches.iter().any(|m| {
+                m.eval_lists(&|n| var_text(n, req, ctx), &|n| {
+                    crate::vars::list(n, req, ctx)
+                })
+            })
     }
 
     /// The entry for a served request, None when `match` leaves it out.

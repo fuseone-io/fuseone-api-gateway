@@ -254,7 +254,7 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 
 	// Only validate what will be sent. A promotion may carry a legacy
 	// GraphQL filter, or the editor may have acquired one since approval.
-	if err := refuseGraphQLMatch(definition); err != nil {
+	if err := refuseInvalidGraphQLMatch(definition); err != nil {
 		return nil, err
 	}
 	if err := refuseUnsupportedPlugins(definition); err != nil {
@@ -430,6 +430,22 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 
 		newFlowRouteIDs := map[string]string{}
 
+		// The flow's GraphQL filter: conditions added to each of its routes
+		var graphqlVars [][]interface{}
+		if raw, ok := flow.Entrypoint["graphql"]; ok {
+			b, err := json.Marshal(raw)
+			if err != nil {
+				return fmt.Errorf("flow %q: %w", flow.Name, err)
+			}
+			m, err := readGraphQLMatch(b)
+			if err != nil {
+				return fmt.Errorf("flow %q: %w: %v", flow.Name, ErrGraphQLMatchInvalid, err)
+			}
+			if m != nil {
+				graphqlVars = m.vars()
+			}
+		}
+
 		// Determine which route strategies to generate
 		type routeStrategy struct {
 			key      string // "path", "header", "default"
@@ -468,7 +484,7 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		if def.IsDefaultVersion && (routingMode == "header" || routingMode == "both") {
 			resolvedURI := resolveBaseURI(def.ContextPath, flowURI)
 			strategies = append(strategies, routeStrategy{
-				key: "default", uri: resolvedURI, nameSfx: "(default)", priority: -1,
+				key: "default", uri: resolvedURI, nameSfx: "(default)", priority: -2,
 			})
 		}
 
@@ -477,6 +493,16 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 			strategies = append(strategies, routeStrategy{
 				key: "path", uri: flowURI,
 			})
+		}
+
+		// A flow with a GraphQL filter goes ahead of the flows on its level
+		// that have none, which would take its operations: explicit
+		// versions 1 and 0, the default version -1 and -2.
+		if graphqlVars != nil {
+			for i := range strategies {
+				strategies[i].vars = append(append([][]interface{}{}, strategies[i].vars...), graphqlVars...)
+				strategies[i].priority++
+			}
 		}
 
 		for _, strat := range strategies {

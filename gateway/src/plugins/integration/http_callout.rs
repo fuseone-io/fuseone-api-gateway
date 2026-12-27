@@ -729,7 +729,10 @@ impl HttpCallout {
                 json.get_or_init(|| serde_json::from_str::<Value>(&answer.body).ok())
                     .as_ref()
             };
-            cond.eval(&|name| answer_var(name, &answer, decoded(), req, ctx, scope))
+            cond.eval_lists(
+                &|name| answer_var(name, &answer, decoded(), req, ctx, scope),
+                &|name| crate::vars::list(name, req, ctx),
+            )
         } else {
             answer.status >= 400
         };

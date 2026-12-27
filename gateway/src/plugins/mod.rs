@@ -155,6 +155,9 @@ pub struct PluginCtx {
     /// Where the client is (the address it was looked up for, and what the
     /// GeoIP database said), once a plugin or variable asked.
     pub geo: std::sync::OnceLock<(String, Option<Arc<crate::geoip::Geo>>)>,
+    /// The request's GraphQL operation, read once its body was (see
+    /// [`Self::graphql`]).
+    pub graphql: std::sync::OnceLock<Option<crate::graphql::Operation>>,
     /// Answers in place of the upstream, when a plugin takes the request over.
     pub origin: Option<Arc<dyn Origin>>,
     /// What the AI plugins learned of the request (instance, tokens).
@@ -354,6 +357,14 @@ impl PluginCtx {
     /// The client address: real-ip's when set, else the connection's.
     pub fn client_ip<'a>(&'a self, req: &'a RequestInfo) -> &'a str {
         self.client_ip.as_deref().unwrap_or(req.client_ip)
+    }
+
+    /// The request's GraphQL operation, read on first use. The gateway
+    /// reads the body before anything asks, when the operation is in it.
+    pub fn graphql(&self, req: &RequestInfo) -> Option<&crate::graphql::Operation> {
+        self.graphql
+            .get_or_init(|| crate::graphql::from_request(req, self.request_body.as_ref()))
+            .as_ref()
     }
 
     /// Where the client is, from the GeoIP database: looked up once per

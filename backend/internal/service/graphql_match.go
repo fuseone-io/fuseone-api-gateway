@@ -7,11 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 )
 
-// ErrGraphQLMatchUnsupported refuses a deployment whose flows match on
-// GraphQL operations, which the gateway cannot evaluate yet (#115).
-var ErrGraphQLMatchUnsupported = errors.New("GraphQL operation matching is not supported by the gateway yet")
+// ErrGraphQLMatchInvalid refuses a deployment with a flow whose GraphQL
+// filter the gateway cannot apply. Published without it, the flow's route
+// would take every operation on its path.
+var ErrGraphQLMatchInvalid = errors.New("invalid GraphQL filter")
+
+// graphqlName is a GraphQL Name, as operation names and fields are written.
+var graphqlName = regexp.MustCompile(`^[_A-Za-z][_0-9A-Za-z]*$`)
 
 // graphqlMatch is a flow entrypoint's GraphQL filter, as the editor saves it.
 type graphqlMatch struct {
@@ -20,23 +26,66 @@ type graphqlMatch struct {
 	RootFields []string `json:"root_fields"`
 }
 
-func (m graphqlMatch) set() bool {
-	if m.Operation != "" || m.Name != "" {
-		return true
+// readGraphQLMatch reads and checks a flow's filter, nil when it sets
+// nothing. Blank root fields are dropped, as the editor leaves them.
+func readGraphQLMatch(raw json.RawMessage) (*graphqlMatch, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
 	}
+	var m graphqlMatch
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, fmt.Errorf("unreadable filter: %v", err)
+	}
+	m.Operation = strings.TrimSpace(m.Operation)
+	m.Name = strings.TrimSpace(m.Name)
+	fields := make([]string, 0, len(m.RootFields))
 	for _, f := range m.RootFields {
-		if f != "" {
-			return true
+		if f = strings.TrimSpace(f); f != "" {
+			fields = append(fields, f)
 		}
 	}
-	return false
+	m.RootFields = fields
+	switch m.Operation {
+	case "", "query", "mutation":
+	case "subscription":
+		return nil, errors.New("subscription operations cannot be matched: the gateway matches query and mutation operations")
+	default:
+		return nil, fmt.Errorf("operation %q is not query or mutation", m.Operation)
+	}
+	if m.Name != "" && !graphqlName.MatchString(m.Name) {
+		return nil, fmt.Errorf("operation name %q is not a GraphQL name", m.Name)
+	}
+	for _, f := range m.RootFields {
+		if !graphqlName.MatchString(f) {
+			return nil, fmt.Errorf("root field %q is not a GraphQL name", f)
+		}
+	}
+	if m.Operation == "" && m.Name == "" && len(m.RootFields) == 0 {
+		return nil, nil
+	}
+	return &m, nil
 }
 
-// refuseGraphQLMatch fails on the first flow of definition with a GraphQL
-// filter. The deployer published such a flow as a route on its HTTP path and
-// methods alone, which took every operation: a flow meant for queries also
-// took mutations, past the policies of the flow meant for them.
-func refuseGraphQLMatch(definition json.RawMessage) error {
+// vars are the route conditions for the filter, on the variables the
+// gateway reads from the request's operation: its kind, its name, and root
+// fields all among those listed.
+func (m *graphqlMatch) vars() [][]interface{} {
+	var vars [][]interface{}
+	if m.Operation != "" {
+		vars = append(vars, []interface{}{"graphql_operation", "==", m.Operation})
+	}
+	if m.Name != "" {
+		vars = append(vars, []interface{}{"graphql_name", "==", m.Name})
+	}
+	if len(m.RootFields) > 0 {
+		vars = append(vars, []interface{}{"graphql_root_fields", "in", m.RootFields})
+	}
+	return vars
+}
+
+// refuseInvalidGraphQLMatch fails on the first flow of definition whose
+// GraphQL filter cannot be applied.
+func refuseInvalidGraphQLMatch(definition json.RawMessage) error {
 	var def struct {
 		Flows []struct {
 			Name       string `json:"name"`
@@ -49,16 +98,8 @@ func refuseGraphQLMatch(definition json.RawMessage) error {
 		return fmt.Errorf("parsing definition: %w", err)
 	}
 	for _, f := range def.Flows {
-		raw := f.Entrypoint.GraphQL
-		if len(raw) == 0 || string(raw) == "null" {
-			continue
-		}
-		var m graphqlMatch
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return fmt.Errorf("flow %q: %w: unreadable filter: %v", f.Name, ErrGraphQLMatchUnsupported, err)
-		}
-		if m.set() {
-			return fmt.Errorf("flow %q: %w; remove the filter, or give the operations their own paths", f.Name, ErrGraphQLMatchUnsupported)
+		if _, err := readGraphQLMatch(f.Entrypoint.GraphQL); err != nil {
+			return fmt.Errorf("flow %q: %w: %v", f.Name, ErrGraphQLMatchInvalid, err)
 		}
 	}
 	return nil

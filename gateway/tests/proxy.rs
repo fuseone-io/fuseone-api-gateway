@@ -5920,3 +5920,115 @@ fn review_clickhouse_keeps_quoted_table_routes_available() {
         .collect::<Vec<_>>();
     assert_eq!(codes, vec![200; names.len()], "{names:?}");
 }
+
+#[test]
+fn graphql_operations_choose_routes_and_flows() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let tag = |t: &str| json!({"proxy-rewrite": {"headers": {"set": {"x-route": t}}}});
+    let gw = start_gateway(json!({
+        "routes": [
+            {"id": "users", "uri": "/graphql", "priority": 2, "upstream": up,
+             "vars": [["graphql_operation", "==", "query"],
+                      ["graphql_root_fields", "in", ["users", "__typename"]]],
+             "plugins": tag("users")},
+            {"id": "add", "uri": "/graphql", "priority": 1, "upstream": up,
+             "vars": [["graphql_operation", "==", "mutation"], ["graphql_name", "==", "AddUser"]],
+             "plugins": tag("add")},
+            {"id": "default", "uri": "/graphql", "upstream": up, "plugins": tag("default")},
+            {"id": "mocked", "uri": "/mocked", "upstream": up,
+             "plugins": {"mocking": {"response_example": "$graphql_operation:$graphql_name"}}}
+        ],
+        "platform_flows": [
+            {"id": "mutations", "uris": ["/graphql"], "vars": [["graphql_operation", "==", "mutation"]],
+             "plugins": {"proxy-rewrite": {"headers": {"set": {"x-flow": "mutation"}}}}}
+        ]
+    }));
+    let c = client();
+    let url = format!("{}/graphql", gw.base);
+    let post = |ct: &str, body: String| {
+        let r = c
+            .post(&url)
+            .header("content-type", ct)
+            .body(body.clone())
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200, "{body}");
+        let echo: Value = r.json().unwrap();
+        // the upstream gets the body as sent
+        assert_eq!(echo["body"], body.as_str());
+        echo["headers"].clone()
+    };
+    let json_query = |q: &str| json!({"query": q}).to_string();
+
+    let h = post(
+        "application/json",
+        json_query("{ users { id } __typename }"),
+    );
+    assert_eq!(h["x-route"], "users");
+    assert!(h.get("x-flow").is_none());
+    // a root field the route does not allow
+    let h = post("application/json", json_query("{ users { id } secret }"));
+    assert_eq!(h["x-route"], "default");
+    let b =
+        json!({"query": "query L { users } mutation AddUser { add }", "operationName": "AddUser"});
+    let h = post("application/json; charset=utf-8", b.to_string());
+    assert_eq!(
+        (&h["x-route"], &h["x-flow"]),
+        (&json!("add"), &json!("mutation"))
+    );
+    let h = post("application/graphql", "mutation AddUser { add }".into());
+    assert_eq!(h["x-route"], "add");
+    // several operations and no name, or not GraphQL
+    let h = post(
+        "application/json",
+        json_query("query A { users } query B { users }"),
+    );
+    assert_eq!(h["x-route"], "default");
+    let h = post("text/plain", json_query("{ users }"));
+    assert_eq!(h["x-route"], "default");
+
+    // GET: the arguments
+    let r = c
+        .get(format!("{url}?query=%7Busers%7Bid%7D%7D"))
+        .send()
+        .unwrap();
+    assert_eq!(r.json::<Value>().unwrap()["headers"]["x-route"], "users");
+    // a POST that also names a query in its URL
+    let r = c
+        .post(format!("{url}?query=%7Bsecret%7D"))
+        .header("content-type", "application/json")
+        .body(json_query("{ users }"))
+        .send()
+        .unwrap();
+    assert_eq!(r.json::<Value>().unwrap()["headers"]["x-route"], "default");
+
+    // a chunked body is read too, and sent on whole
+    let body = json_query("{ users }");
+    let r = c
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(reqwest::blocking::Body::new(std::io::Cursor::new(
+            body.clone(),
+        )))
+        .send()
+        .unwrap();
+    let echo: Value = r.json().unwrap();
+    assert_eq!(
+        (&echo["headers"]["x-route"], &echo["body"]),
+        (&json!("users"), &json!(body))
+    );
+
+    // past the operation's limit the body is not read: the operation is unknown
+    let big = json!({"query": "{ users }", "pad": "x".repeat(1 << 20)}).to_string();
+    let h = post("application/json", big);
+    assert_eq!(h["x-route"], "default");
+
+    // a plugin reading the variables has the body read for them
+    let r = c
+        .post(format!("{}/mocked", gw.base))
+        .header("content-type", "application/json")
+        .body(json!({"query": "mutation M { m }"}).to_string())
+        .send()
+        .unwrap();
+    assert_eq!(r.text().unwrap(), "mutation:M");
+}
