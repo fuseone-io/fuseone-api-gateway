@@ -10,7 +10,8 @@
 //! (or, with `error_condition`, on the answers the condition holds for;
 //! `ignore_timeouts` then lets timeouts through), `exit_on_status` only on
 //! the listed statuses (then network failures are ignored).
-//! `fire_and_forget` sends the call in the background. As in the Lua
+//! `timeout` sets the connect, send and read timeouts not given on their
+//! own. `fire_and_forget` sends the call in the background. As in the Lua
 //! plugin, a URL whose host holds a private IPv4 address is refused (a
 //! network error); host names are not resolved for that check.
 //!
@@ -90,15 +91,16 @@ struct Conf {
     #[serde(default)]
     headers: serde_json::Map<String, Value>,
     body: Option<String>,
-    #[serde(default = "three_seconds")]
+    /// Milliseconds; `timeout`, or 3000, when not given.
     #[schemars(range(min = 100, max = 30000))]
-    connect_timeout: i64,
-    #[serde(default = "three_seconds")]
+    connect_timeout: Option<i64>,
+    /// Milliseconds; `timeout`, or 3000, when not given.
     #[schemars(range(min = 100, max = 60000))]
-    read_timeout: i64,
-    #[serde(default = "three_seconds")]
+    read_timeout: Option<i64>,
+    /// Milliseconds; `timeout`, or 3000, when not given.
     #[schemars(range(min = 100, max = 30000))]
-    send_timeout: i64,
+    send_timeout: Option<i64>,
+    /// Milliseconds, for the timeouts not given, each up to its maximum.
     #[schemars(range(min = 100, max = 60000))]
     timeout: Option<i64>,
     #[serde(default = "yes")]
@@ -328,13 +330,19 @@ impl HttpCallout {
             }
             other => return Err(invalid(NAME, format!("method {other:?} is not supported"))),
         };
-        let connect = ranged("connect_timeout", c.connect_timeout, 100, 30_000)?;
-        let read = ranged("read_timeout", c.read_timeout, 100, 60_000)?;
-        let send = ranged("send_timeout", c.send_timeout, 100, 30_000)?;
-        if let Some(t) = c.timeout {
-            // only checked: the three timeouts always have a value
-            ranged("timeout", t, 100, 60_000)?;
-        }
+        // As the Lua plugin meant: `timeout` sets the timeouts not given
+        // on their own, each up to its maximum; 3 s without either.
+        let common = match c.timeout {
+            Some(t) => Some(ranged("timeout", t, 100, 60_000)?),
+            None => None,
+        };
+        let timeout = |name: &str, own: Option<i64>, max: i64| match own {
+            Some(v) => ranged(name, v, 100, max),
+            None => Ok(common.map_or(three_seconds(), |t| t.min(max))),
+        };
+        let connect = timeout("connect_timeout", c.connect_timeout, 30_000)?;
+        let read = timeout("read_timeout", c.read_timeout, 60_000)?;
+        let send = timeout("send_timeout", c.send_timeout, 30_000)?;
         let error_status = ranged("error_status", c.error_status.unwrap_or(503), 400, 599)? as u16;
         let mut exit_on_status = Vec::new();
         for s in c.exit_on_status {
@@ -1276,6 +1284,32 @@ mod tests {
         assert_eq!(get("ctx_risk_score").as_deref(), Some("0.93"));
         assert_eq!(get("ctx_none"), None);
         assert_eq!(events(&ctx)[0]["event"], "ok");
+    }
+
+    #[test]
+    fn timeout_sets_the_timeouts_not_given() {
+        let (addr, _) = service();
+        let slow = |extra: Value| {
+            let mut c = json!({"uri": format!("{}/slow", base(&addr)), "exit_on_error": true});
+            c.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            c
+        };
+        // the service answers in 400 ms: past a 100 ms timeout
+        let (out, ctx) = run(slow(json!({"timeout": 100})), Req::get("/"));
+        assert_eq!(replied(&out), Some(503));
+        assert_eq!(events(&ctx)[0]["timeout"], true);
+        // a timeout given on its own wins over the common one
+        let (out, ctx) = run(
+            slow(json!({"timeout": 100, "read_timeout": 2000})),
+            Req::get("/"),
+        );
+        assert_eq!(replied(&out), None);
+        assert_eq!(events(&ctx)[0]["event"], "ok");
+        // above a timeout's own maximum, that maximum is used
+        assert!(HttpCallout::from_conf(&slow(json!({"timeout": 60000}))).is_ok());
+        assert!(HttpCallout::from_conf(&slow(json!({"timeout": 60001}))).is_err());
     }
 
     #[test]

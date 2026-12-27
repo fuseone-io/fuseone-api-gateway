@@ -15,6 +15,7 @@ export interface PluginFieldDef {
   required?: boolean
   defaultValue?: unknown
   placeholder?: string
+  placeholderFrom?: (config: FormConfig) => string
   // For enum type
   options?: { value: string; label: string }[]
   // For number/integer type
@@ -2445,6 +2446,10 @@ const AI_LAKERA_GUARD: PluginFormDef = {
 
 // --- FuseOne Custom Plugins ---
 
+// Hints for inherited values stay out of the saved configuration.
+const calloutTimeoutHint = (max: number) => (config: FormConfig) =>
+  String(Math.min(typeof config.timeout === "number" ? config.timeout : 3000, max))
+
 const HTTP_CALLOUT: PluginFormDef = {
   pluginName: "http-callout",
   groups: [
@@ -2466,9 +2471,10 @@ const HTTP_CALLOUT: PluginFormDef = {
           { value: "HEAD", label: "HEAD" },
         ]},
         { key: "body", label: "Request Body", type: "text", placeholder: "{\"token\": \"$http_authorization\"}", description: "Body to send with the callout. Supports $var substitution from the original request." },
-        { key: "connect_timeout", label: "Connection Timeout", type: "integer", defaultValue: 3000, suffix: "ms", min: 100, max: 30000, description: "Maximum time to establish connection with the external service." },
-        { key: "read_timeout", label: "Read Timeout", type: "integer", defaultValue: 3000, suffix: "ms", min: 100, max: 60000, description: "Maximum time to wait for the external service response after connection is established." },
-        { key: "send_timeout", label: "Send Timeout", type: "integer", defaultValue: 3000, suffix: "ms", min: 100, max: 30000, description: "Maximum time to send the request body to the external service." },
+        { key: "timeout", label: "Default Timeout", type: "integer", placeholder: "3000", suffix: "ms", min: 100, max: 60000, description: "Used for each blank timeout below. Connection and send are capped at 30000 ms." },
+        { key: "connect_timeout", label: "Connection Timeout", type: "integer", placeholderFrom: calloutTimeoutHint(30000), suffix: "ms", min: 100, max: 30000, description: "Maximum time to establish the connection." },
+        { key: "read_timeout", label: "Read Timeout", type: "integer", placeholderFrom: calloutTimeoutHint(60000), suffix: "ms", min: 100, max: 60000, description: "Maximum wait between reads." },
+        { key: "send_timeout", label: "Send Timeout", type: "integer", placeholderFrom: calloutTimeoutHint(30000), suffix: "ms", min: 100, max: 30000, description: "Contributes to the total time limit, the sum of connection, send and read timeouts." },
       ],
     },
     {

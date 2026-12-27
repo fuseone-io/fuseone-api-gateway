@@ -159,7 +159,7 @@ function FieldGroupRenderer({
       {visibleFields.map((field) => (
         <FieldRenderer
           key={field.key}
-          field={field}
+          field={field.placeholderFrom ? { ...field, placeholder: field.placeholderFrom(config) } : field}
           value={getNestedValue(config, field.key)}
           onChange={(v) => setField(field.key, v)}
           readOnly={readOnly}

@@ -3331,7 +3331,7 @@
           "type": "integer"
         },
         "connect_timeout": {
-          "default": 3000,
+          "description": "Milliseconds; `timeout`, or 3000, when not given.",
           "format": "int64",
           "maximum": 30000,
           "minimum": 100,
@@ -3424,14 +3424,14 @@
           "type": "string"
         },
         "read_timeout": {
-          "default": 3000,
+          "description": "Milliseconds; `timeout`, or 3000, when not given.",
           "format": "int64",
           "maximum": 60000,
           "minimum": 100,
           "type": "integer"
         },
         "send_timeout": {
-          "default": 3000,
+          "description": "Milliseconds; `timeout`, or 3000, when not given.",
           "format": "int64",
           "maximum": 30000,
           "minimum": 100,
@@ -3442,6 +3442,7 @@
           "type": "boolean"
         },
         "timeout": {
+          "description": "Milliseconds, for the timeouts not given, each up to its maximum.",
           "format": "int64",
           "maximum": 60000,
           "minimum": 100,

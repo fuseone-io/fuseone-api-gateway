@@ -49,3 +49,28 @@ it("keeps the required ClickHouse table empty until the operator supplies it", (
   fireEvent.change(table, { target: { value: '"access log"' } })
   expect(onChange).toHaveBeenLastCalledWith({ ...config, logtable: '"access log"' })
 })
+
+it("shows inherited HTTP callout timeouts without saving individual overrides", () => {
+  const onChange = vi.fn()
+  const config = { uri: "https://example.test", timeout: 150 }
+  render(
+    <PluginFormRenderer formDef={PLUGIN_FORM_REGISTRY["http-callout"]} config={config} onChange={onChange} readOnly={false} />,
+  )
+  expect(screen.queryAllByDisplayValue("3000")).toHaveLength(0)
+  expect(screen.getAllByPlaceholderText("150")).toHaveLength(3)
+  expect(onChange).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByDisplayValue("150"), { target: { value: "500" } })
+  expect(onChange).toHaveBeenLastCalledWith({ ...config, timeout: 500 })
+})
+
+it("caps inherited connect and send values and keeps a read override", () => {
+  const onChange = vi.fn()
+  const config = { timeout: 60000, read_timeout: 1500 }
+  render(
+    <PluginFormRenderer formDef={PLUGIN_FORM_REGISTRY["http-callout"]} config={config} onChange={onChange} readOnly={false} />,
+  )
+  expect(screen.getAllByPlaceholderText("30000")).toHaveLength(2)
+  expect(screen.getByDisplayValue("1500")).toHaveAttribute("placeholder", "60000")
+  fireEvent.change(screen.getByDisplayValue("1500"), { target: { value: "" } })
+  expect(JSON.parse(JSON.stringify(onChange.mock.lastCall?.[0]))).toEqual({ timeout: 60000 })
+})
