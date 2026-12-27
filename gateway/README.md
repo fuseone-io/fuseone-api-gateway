@@ -974,7 +974,7 @@ and deny cases when an attribute is missing. The consumer object contains only
 | cors | ✅ | `*`, lists and regexes, credentials, preflight; not `allow_origins_by_metadata` |
 | ip-restriction, ua-restriction, referer-restriction | ✅ | whitelist/blacklist (ua: allowlist/denylist), CIDR, IPv6, `message`; ip-restriction also `response_code` (403 or 404) |
 | geoip-restriction | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's GeoIP filtering: allow and deny rules by country, continent or distance from a point, from a MaxMind database (`--geoip-database`); unknown clients refused or let through; `geoip_*` variables for every plugin (see below) |
-| uri-blocker | ✅ | block_rules (Rust regex), case_insensitive, rejected_code/msg |
+| uri-blocker | ✅ | block_rules (Rust regex; at least one, none empty: an empty rule would block every URI), case_insensitive, rejected_code/msg |
 | redirect | ✅ | uri with `$var`, regex_uri, http_to_https, ret_code, append_query_string, encode_uri |
 | mocking | ✅ | response_example, response_schema (JSON), with_mock_header, headers, delay |
 | fault-injection | ✅ | abort and delay, percentage, vars |
