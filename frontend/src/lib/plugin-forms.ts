@@ -1317,7 +1317,7 @@ const CLICKHOUSE_LOGGER: PluginFormDef = {
       fields: [
         { key: "endpoint_addr", label: "Endpoint URL", type: "string", required: true, placeholder: "http://clickhouse:8123", description: "ClickHouse HTTP endpoint" },
         { key: "database", label: "Database", type: "string", required: true, defaultValue: "default" },
-        { key: "logtable", label: "Log Table", type: "string", required: true, defaultValue: "apisix_logs" },
+        { key: "logtable", label: "Log Table", type: "string", required: true, placeholder: "access_logs", description: "Enter a table or database.table. Quote each name with backticks or double quotes if needed. A missing or invalid table name makes the route return 503." },
         { key: "user", label: "Username", type: "string", required: true, defaultValue: "default" },
         { key: "password", label: "Password", type: "password" },
       ],

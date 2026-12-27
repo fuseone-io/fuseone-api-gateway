@@ -10,23 +10,34 @@ use super::logger::Logger;
 use super::BatchedLogger;
 use crate::plugins::{invalid, parse, BuildError};
 use rand::Rng;
+use regex::Regex;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 const NAME: &str = "clickhouse-logger";
 static BACKLOG: Backlog = Backlog::new();
 
+// Keep one grammar for the gateway and the published schema. ClickHouse
+// accepts both backticks and double quotes around identifiers. The quoted
+// form allows spaces and dots within a part, without escape sequences.
+static TABLE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    let part = r#"(?:[A-Za-z_][A-Za-z0-9_]*|`[^`\\\x00-\x1f\x7f]+`|"[^"\\\x00-\x1f\x7f]+")"#;
+    Regex::new(&format!(r"^{part}(?:\.{part})?$")).expect("ClickHouse table name pattern")
+});
+
 /// The configuration's JSON Schema: its own fields, the logger's and
 /// the batch's.
 pub(crate) fn schema() -> Value {
-    crate::plugins::schema::merged([
+    let mut schema = crate::plugins::schema::merged([
         crate::plugins::schema::of::<Conf>(),
         super::logger::schema(),
         super::batch::schema(),
-    ])
+    ]);
+    schema["properties"]["logtable"]["pattern"] = Value::from(TABLE_NAME.as_str());
+    schema
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -101,43 +112,6 @@ impl Sink for ChSink {
 
 pub struct ClickhouseLogger;
 
-/// `table` or `database.table`, each a plain identifier or `quoted`: the
-/// name is written into the INSERT statement as it is.
-fn table_name(t: &str) -> bool {
-    let part = |p: &str| {
-        let mut chars = p.chars();
-        match chars.next() {
-            Some('`') => {
-                p.len() > 2 && p.ends_with('`') && !p[1..p.len() - 1].contains(['`', '\\'])
-            }
-            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
-                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-            }
-            _ => false,
-        }
-    };
-    let parts = split_name(t);
-    (1..=2).contains(&parts.len()) && parts.iter().all(|p| part(p))
-}
-
-/// `t` split at the dots outside backquotes.
-fn split_name(t: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let (mut start, mut quoted) = (0, false);
-    for (i, c) in t.char_indices() {
-        match c {
-            '`' => quoted = !quoted,
-            '.' if !quoted => {
-                parts.push(&t[start..i]);
-                start = i + 1;
-            }
-            _ => {}
-        }
-    }
-    parts.push(&t[start..]);
-    parts
-}
-
 impl ClickhouseLogger {
     pub fn from_conf(conf: &Value) -> Result<BatchedLogger, BuildError> {
         let c: Conf = parse(NAME, conf)?;
@@ -155,10 +129,10 @@ impl ClickhouseLogger {
                     .ok_or_else(|| invalid(NAME, format!("endpoint {a:?} is not an http(s) URL")))
             })
             .collect::<Result<_, _>>()?;
-        if !table_name(&c.logtable) {
+        if !TABLE_NAME.is_match(&c.logtable) {
             return Err(invalid(
                 NAME,
-                "logtable must name a table: table or database.table, each an identifier or `quoted`",
+                "logtable must be table or database.table with plain, backquoted or double-quoted identifiers",
             ));
         }
         let timeout = c.timeout.unwrap_or(3);
@@ -260,7 +234,16 @@ mod tests {
             json!({"endpoint_addr": "http://ch:8123", "user": "u", "password": "p",
                 "database": "d", "logtable": t})
         };
-        for good in ["logs", "_t1", "db.logs", "`odd name`", "`db`.`t`"] {
+        for good in [
+            "logs",
+            "_t1",
+            "db.logs",
+            "`odd name`",
+            "`db`.`t`",
+            r#""access log""#,
+            r#""db"."metrics.v2""#,
+            r#"db."metrics.v2""#,
+        ] {
             assert!(ClickhouseLogger::from_conf(&conf(good)).is_ok(), "{good}");
         }
         // an empty table writes INSERT INTO FORMAT ..., and the name goes
@@ -274,6 +257,12 @@ mod tests {
             "db.",
             "`a`b`",
             "a.b.c",
+            r#""missing"#,
+            r#""""#,
+            r#""a"b""#,
+            r#""a"."b"."c""#,
+            r#""a\b""#,
+            "logs\n",
         ] {
             assert!(ClickhouseLogger::from_conf(&conf(bad)).is_err(), "{bad:?}");
         }

@@ -997,7 +997,7 @@ and deny cases when an attribute is missing. The consumer object contains only
 | tcp-logger, udp-logger | ✅ | same entries and batching as http-logger; tcp with TLS (`tls_options` is the server name); `ssl_verify` (off by default, as APISIX) checks the chain to a public root and the name (`tls_options`, else `host`) |
 | syslog | ✅ | RFC 5424 lines (`<46>1 time host apisix pid - - json`), TCP (one connection kept) or UDP; the entries buffered until `flush_limit` bytes (4096: set 1 to send each batch), `drop_limit`, retries as lua-resty-logger-socket; on stream routes too |
 | elasticsearch-logger | ✅ | bulk API, index with `{%Y.%m.%d}` dates and `$var`s, version probe (`_type` for 5/6), basic auth, headers, several endpoints |
-| clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP into `logtable` (required: `table` or `database.table`, identifiers or backquoted), credentials in `X-ClickHouse-*` headers, several endpoints |
+| clickhouse-logger | ✅ | `INSERT ... FORMAT JSONEachRow` over HTTP into `logtable` (required: `table` or `database.table`, plain identifiers or names enclosed in backticks or double quotes), credentials in `X-ClickHouse-*` headers, several endpoints |
 | skywalking-logger | ✅ | SkyWalking OAP `/v3/logs`: the log as a JSON string, service and instance names (`$hostname`), the URI as endpoint, trace context from `sw8` |
 | kafka-logger | ✅ | brokers or broker_list, key and lua-resty-kafka's partitioner (CRC32 of the key, else in turn), SASL PLAIN and SCRAM-SHA-256/512, TLS (`tls.verify`), `meta_format` default or origin (`match` applies to both); Kafka 3 and 4 |
 | rocketmq-logger | ✅ | RocketMQ's remoting protocol: route from the nameservers, write queues in turn, `SEND_MESSAGE_V2` with key and tag, ACL signatures (access_key/secret_key), TLS (`use_tls`; `ssl_verify`, off by default as APISIX, checks the certificate chain and address of each nameserver and broker against public roots and certificate names), `meta_format` default or origin (`match` applies to both) |
@@ -1030,6 +1030,14 @@ and deny cases when an attribute is missing. The consumer object contains only
 | public-api | ✅ | serves graphql-proxy-cache's purge API (`PURGE /apisix/plugin/graphql-proxy-cache/<strategy>/<route_id>/<key>`), at the request's path or `uri`; anything else answers 404 |
 | prometheus, zipkin | ⏭️ | ignored: the gateway has its own metrics |
 | everything else | ❌ | route answers 503 |
+
+**Upgrading clickhouse-logger.** Check every enabled instance before upgrading.
+A missing, empty or invalid `logtable` makes the affected route return HTTP 503.
+Supply one table name, optionally qualified by a database. For example, use
+`access_logs`, `stats.access_logs` or `"stats"."access logs"`. Quote each part
+separately if it contains spaces or dots. Escapes and control characters are
+unsupported. The console's example is a placeholder. Set the actual table in
+the saved configuration.
 
 `bench/conformance.py` sends the same requests to APISIX and fuseone-gw and compares
 status, bodies and the headers that matter (auth, location, CORS, content type,
