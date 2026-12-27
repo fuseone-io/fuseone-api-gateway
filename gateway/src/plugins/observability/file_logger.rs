@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "file-logger";
@@ -40,15 +41,63 @@ struct Conf {
     matches: Option<Vec<Value>>,
 }
 
-/// The writer of each file, shared by every logger writing to it.
-static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Sender<String>>>> = LazyLock::new(Default::default);
+/// Lines waiting for a file's writer, as many as a batched logger keeps.
+const MAX_QUEUED: usize = super::batch::MAX_PENDING;
 
-fn writer(path: PathBuf) -> Sender<String> {
+/// The lines bound for one file. When the writer falls behind (a slow or
+/// stuck disk), new lines are dropped rather than held in memory.
+#[derive(Debug)]
+pub(crate) struct Queue {
+    tx: SyncSender<String>,
+    dropped: AtomicU64,
+    last_report: AtomicU64,
+}
+
+impl Queue {
+    fn new(tx: SyncSender<String>) -> Self {
+        Queue {
+            tx,
+            dropped: AtomicU64::new(0),
+            last_report: AtomicU64::new(0),
+        }
+    }
+
+    /// Queues a line; false when it was dropped.
+    fn push(&self, line: String, path: &std::path::Path) -> bool {
+        let gone = match self.tx.try_send(line) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => true,
+        };
+        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        // once a second at most, with the count so far
+        let now = crate::plugins::security::csrf::now();
+        if self.last_report.swap(now, Ordering::Relaxed) != now {
+            if gone {
+                error!(
+                    "{NAME}: writer of {} is gone, {dropped} lines dropped",
+                    path.display()
+                );
+            } else {
+                error!(
+                    "{NAME}: {} is not keeping up, {MAX_QUEUED} lines queued: {dropped} lines dropped",
+                    path.display()
+                );
+            }
+        }
+        false
+    }
+}
+
+/// The writer of each file, shared by every logger writing to it.
+static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Queue>>>> = LazyLock::new(Default::default);
+
+fn writer(path: PathBuf) -> Arc<Queue> {
     let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     writers
         .entry(path.clone())
         .or_insert_with(|| {
-            let (tx, rx) = channel::<String>();
+            let (tx, rx) = sync_channel::<String>(MAX_QUEUED);
             std::thread::Builder::new()
                 .name("file-logger".into())
                 .spawn(move || {
@@ -83,7 +132,7 @@ fn writer(path: PathBuf) -> Sender<String> {
                     }
                 })
                 .expect("file-logger thread");
-            tx
+            Arc::new(Queue::new(tx))
         })
         .clone()
 }
@@ -103,7 +152,7 @@ fn inode(path: &PathBuf) -> Option<u64> {
 pub struct FileLogger {
     logger: Logger,
     path: PathBuf,
-    writer: Mutex<Sender<String>>,
+    writer: Arc<Queue>,
 }
 
 impl FileLogger {
@@ -118,7 +167,7 @@ impl FileLogger {
         let path = PathBuf::from(c.path);
         Ok(FileLogger {
             logger: Logger::from_conf(NAME, conf)?,
-            writer: Mutex::new(writer(path.clone())),
+            writer: writer(path.clone()),
             path,
         })
     }
@@ -149,11 +198,7 @@ impl Plugin for FileLogger {
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
         if let Some(entry) = self.logger.entry(req, ctx) {
-            let line = format!("{entry}\n");
-            let tx = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if tx.send(line).is_err() {
-                error!("{NAME}: writer of {} is gone", self.path.display());
-            }
+            self.writer.push(format!("{entry}\n"), &self.path);
         }
     }
 }
@@ -212,6 +257,26 @@ mod tests {
         let lines = wait_lines(&path, 1);
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["u"], "/yes");
+    }
+
+    #[test]
+    fn lines_beyond_the_queue_are_dropped_and_counted() {
+        // a writer that does not keep up: nobody reads the channel
+        let (tx, rx) = sync_channel(2);
+        let q = Queue::new(tx);
+        let path = std::path::Path::new("/slow/disk.log");
+        assert!(q.push("1\n".into(), path));
+        assert!(q.push("2\n".into(), path));
+        assert!(!q.push("3\n".into(), path), "the queue is full");
+        assert!(!q.push("4\n".into(), path));
+        assert_eq!(q.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["1\n", "2\n"]);
+        // room again
+        assert!(q.push("5\n".into(), path));
+        // a writer that is gone drops too
+        drop(rx);
+        assert!(!q.push("6\n".into(), path));
+        assert_eq!(q.dropped.load(Ordering::Relaxed), 3);
     }
 
     #[test]
