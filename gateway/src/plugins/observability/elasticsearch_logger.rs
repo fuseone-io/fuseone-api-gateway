@@ -5,7 +5,7 @@
 //! bulk API, as APISIX 3.21's elasticsearch-logger does. The index name may
 //! hold a date (`{%Y.%m.%d}`) and variables (`$host`).
 
-use super::batch::{Backlog, BatchConf, Batcher, Sink, SinkFuture};
+use super::batch::{Backlog, BatchConf, Batcher, ItemsFuture, SendError, Sink, SinkFuture};
 use super::logger::Logger;
 use super::{strftime, var_text, BatchedLogger};
 use crate::plugins::{invalid, parse, BuildError, PluginCtx, RequestInfo};
@@ -148,8 +148,60 @@ impl EsSink {
     }
 }
 
+/// The outcome of a bulk answer with `"errors": true`: which entries to
+/// send again (429 and 5xx), and a summary without the documents.
+fn bulk_failures(answer: &Value, sent: usize) -> SendError {
+    let Some(items) = answer["items"].as_array() else {
+        // nothing tells which documents went in: resending could double them
+        return SendError::Some {
+            message: format!("bulk answer reports errors without items for {sent} documents"),
+            retry: Vec::new(),
+        };
+    };
+    let mut retry = Vec::new();
+    let mut failed = 0;
+    let mut kinds: Vec<String> = Vec::new();
+    for (i, item) in items.iter().enumerate().take(sent) {
+        // {"index": {...}}, {"create": {...}}: one action per item
+        let Some(result) = item.as_object().and_then(|o| o.values().next()) else {
+            continue;
+        };
+        let status = result["status"].as_u64().unwrap_or(0);
+        if (200..300).contains(&status) {
+            continue;
+        }
+        failed += 1;
+        if status == 429 || status >= 500 {
+            retry.push(i);
+        }
+        let kind = result["error"]["type"].as_str().unwrap_or("unknown");
+        let label = format!("{status} {kind}");
+        if !kinds.contains(&label) {
+            kinds.push(label);
+        }
+    }
+    SendError::Some {
+        message: format!(
+            "elasticsearch refused {failed} of {sent} documents ({}), {} to retry",
+            kinds.join(", "),
+            retry.len()
+        ),
+        retry,
+    }
+}
+
 impl Sink for EsSink {
-    fn send<'a>(&'a self, entries: &'a [Value], _: usize) -> SinkFuture<'a> {
+    fn send<'a>(&'a self, entries: &'a [Value], batch_max_size: usize) -> SinkFuture<'a> {
+        Box::pin(async move {
+            self.send_items(entries, batch_max_size)
+                .await
+                .map_err(|e| match e {
+                    SendError::All(m) | SendError::Some { message: m, .. } => m,
+                })
+        })
+    }
+
+    fn send_items<'a>(&'a self, entries: &'a [Value], _: usize) -> ItemsFuture<'a> {
         Box::pin(async move {
             let version = self.version.get_or_init(|| self.major_version()).await;
             let res = self
@@ -161,15 +213,21 @@ impl Sink for EsSink {
                 .body(Self::bulk(entries, version.as_deref()))
                 .send()
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| SendError::All(e.to_string()))?;
             let status = res.status().as_u16();
+            let body = res.text().await.unwrap_or_default();
             if status != 200 {
-                let body = res.text().await.unwrap_or_default();
-                return Err(format!(
+                return Err(SendError::All(format!(
                     "elasticsearch server returned status: {status}, body: {body}"
-                ));
+                )));
             }
-            Ok(())
+            // 200 also answers a bulk whose documents were refused one by one
+            match serde_json::from_str::<Value>(&body) {
+                Ok(answer) if answer["errors"] == Value::Bool(true) => {
+                    Err(bulk_failures(&answer, entries.len()))
+                }
+                _ => Ok(()),
+            }
         })
     }
 }
@@ -342,6 +400,74 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err, "elasticsearch server returned status: 400, body: bad");
+    }
+
+    fn bulk_sink(answer: &'static str) -> (EsSink, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (addr, seen) = http_server(move |raw| {
+            if raw.starts_with("GET") {
+                http_response(200, &[], r#"{"version":{"number":"8.0.0"}}"#)
+            } else {
+                http_response(200, &[], answer)
+            }
+        });
+        let sink = EsSink {
+            endpoints: vec![format!("http://{addr}")],
+            headers: Default::default(),
+            client: reqwest::Client::new(),
+            version: OnceCell::new(),
+        };
+        (sink, seen)
+    }
+
+    #[tokio::test]
+    async fn refused_documents_fail_the_batch() {
+        let (sink, _) = bulk_sink(
+            r#"{"errors":true,"items":[{"index":{"status":400,"error":{"type":"mapper_parsing_exception","reason":"secret-in-reason"}}}]}"#,
+        );
+        let err = sink
+            .send_items(&[json!({"index": "i", "doc": {"a": 1}})], 1)
+            .await
+            .unwrap_err();
+        let SendError::Some { message, retry } = err else {
+            panic!("{err:?}")
+        };
+        assert!(retry.is_empty(), "a mapping error does not get better");
+        assert!(message.contains("1 of 1"), "{message}");
+        assert!(message.contains("mapper_parsing_exception"), "{message}");
+        assert!(!message.contains("secret-in-reason"), "{message}");
+        // send, as the batcher's plain callers see it
+        assert!(sink
+            .send(&[json!({"index": "i", "doc": {}})], 1)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn only_documents_that_may_succeed_later_are_retried() {
+        let (sink, _) = bulk_sink(
+            r#"{"errors":true,"items":[
+                {"index":{"status":201}},
+                {"index":{"status":429,"error":{"type":"es_rejected_execution_exception"}}},
+                {"create":{"status":400,"error":{"type":"mapper_parsing_exception"}}},
+                {"index":{"status":503,"error":{"type":"unavailable_shards_exception"}}}]}"#,
+        );
+        let e: Vec<Value> = (0..4)
+            .map(|i| json!({"index": "i", "doc": {"n": i}}))
+            .collect();
+        let err = sink.send_items(&e, 4).await.unwrap_err();
+        let SendError::Some { message, retry } = err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(retry, [1, 3]);
+        assert!(message.contains("3 of 4"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_without_errors_is_delivery() {
+        let (sink, _) = bulk_sink(r#"{"errors":false,"items":[{"index":{"status":201}}]}"#);
+        sink.send_items(&[json!({"index": "i", "doc": {}})], 1)
+            .await
+            .unwrap();
     }
 
     #[test]
