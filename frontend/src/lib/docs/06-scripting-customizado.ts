@@ -400,7 +400,7 @@ Um mesmo script pode declarar várias fases. Não há \`conf\` nem \`ctx\`: tudo
 | \`ctx.var.<nome> = valor\` | \`r.setVar(nome, valor)\`, lido depois como \`ctx_<nome>\` |
 | \`require("cjson")\` | \`JSON.parse\` e \`JSON.stringify\` |
 
-Não há equivalente para reescrever o body da requisição (\`ngx.req.set_body_data\`) nem para chamadas de rede (\`resty.http\`): use \`body-transformer\` ou \`http-callout\`.
+O plugin \`script\` só reescreve o corpo da resposta. Se a função usava \`ngx.req.set_body_data\`, mova a transformação da requisição para o serviço de destino. Para uma chamada HTTP externa como a de \`resty.http\`, configure o plugin \`http-callout\`.
 
 ### Exemplo
 

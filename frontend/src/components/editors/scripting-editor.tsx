@@ -83,7 +83,7 @@ export default function ScriptEditor({ config, onChange, readOnly }: CustomEdito
   const [libraryFilter, setLibraryFilter] = useState<string>("all")
 
   const source = sourceOf(config)
-  const { phases, unreachable } = declaredPhases(source)
+  const { phases, unreachable } = useMemo(() => declaredPhases(source), [source])
   const form = useMemo(optionsForm, [])
 
   const setSource = (next: string) => {
@@ -160,6 +160,7 @@ export default function ScriptEditor({ config, onChange, readOnly }: CustomEdito
         <div className="flex-1" />
         {SCRIPT_PHASES.map((p) => {
           const declared = phases.includes(p.name)
+          const blocked = unreachable.includes(p.name)
           return (
             <Button
               key={p.name}
@@ -168,8 +169,8 @@ export default function ScriptEditor({ config, onChange, readOnly }: CustomEdito
               variant={declared ? "secondary" : "outline"}
               size="sm"
               className="h-7 text-xs gap-1"
-              title={declared ? `${p.signature} is declared` : `Add ${p.signature}: ${p.description}`}
-              disabled={readOnly || declared}
+              title={blocked ? `Replace the existing ${p.name} binding first` : declared ? `${p.signature} is declared` : `Add ${p.signature}: ${p.description}`}
+              disabled={readOnly || declared || blocked}
               onClick={() => setSource(addPhase(source, p.name))}
             >
               {declared ? <Check className="h-3.5 w-3.5" /> : <Plus className="h-3.5 w-3.5" />}
@@ -192,9 +193,9 @@ export default function ScriptEditor({ config, onChange, readOnly }: CustomEdito
         <div role="alert" className="flex items-start gap-2 px-3 py-2 border-b text-xs text-amber-600 dark:text-amber-400">
           <TriangleAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
           <span>
-            {unreachable.join(", ")} {unreachable.length === 1 ? "is" : "are"} declared with const or let and never
-            runs: the gateway calls the phase functions of the script&apos;s global scope. Use a function declaration,
-            such as <code>function {unreachable[0]}(r) {"{ }"}</code>.
+            Top-level const or let declarations for {unreachable.join(", ")} do not create gateway callbacks.
+            Replace the declaration with a global function, e.g.{" "}
+            <code>function {SCRIPT_PHASES.find(p => p.name === unreachable[0])?.signature} {"{ }"}</code>.
           </span>
         </div>
       )}

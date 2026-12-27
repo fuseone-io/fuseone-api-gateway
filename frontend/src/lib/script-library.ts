@@ -5,6 +5,8 @@
 // JavaScript run by the gateway's QuickJS engine: a function per phase,
 // each given `r` (see the console docs, "Scripting Customizado").
 
+import { javascriptLanguage } from "@codemirror/lang-javascript"
+
 export type ScriptPhase = "request" | "response" | "body" | "log"
 
 export const SCRIPT_PHASES: { name: ScriptPhase; label: string; signature: string; description: string }[] = [
@@ -23,39 +25,60 @@ const SKELETONS: Record<ScriptPhase, string> = {
 
 export const SCRIPT_STARTER = SKELETONS.request
 
-/** The source without its comments and string literals, which cannot
- * declare anything. */
-function codeOnly(source: string): string {
-  return source.replace(
-    /\/\*[\s\S]*?\*\/|\/\/[^\n]*|`(?:[^`\\]|\\.)*`|"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g,
-    (m) => (m.startsWith("/") ? " " : '""'),
-  )
+type JSNode = ReturnType<typeof javascriptLanguage.parser.parse>["topNode"]
+
+function significant(node: JSNode | null): JSNode | null {
+  while (node?.name === "LineComment" || node?.name === "BlockComment") node = node.nextSibling
+  return node
 }
 
-/**
- * The phase functions a source declares. The gateway takes them from the
- * script's global scope, which holds function declarations and top-level
- * `var`; a `const` or `let` binding is not there, so it never runs
- * (`unreachable`).
- */
+function isFunction(node: JSNode | null): boolean {
+  while (node?.name === "ParenthesizedExpression") node = significant(node.firstChild?.nextSibling ?? null)
+  return node?.name === "FunctionExpression" || node?.name === "ArrowFunction"
+}
+
+/** Check direct declarations in the script, never inside a function or block.
+ * QuickJS reads globalThis. Do not evaluate untrusted source in the browser. */
 export function declaredPhases(source: string): { phases: ScriptPhase[]; unreachable: ScriptPhase[] } {
-  const code = codeOnly(source)
+  const root = javascriptLanguage.parser.parse(source).topNode
+  const text = (node: JSNode) => source.slice(node.from, node.to)
+  const declared = new Set<string>()
+  const lexical = new Set<string>()
+
+  for (let statement = root.firstChild; statement; statement = statement.nextSibling) {
+    if (statement.name === "FunctionDeclaration") {
+      const name = statement.getChild("VariableDefinition")
+      if (name) declared.add(text(name))
+    } else if (statement.name === "VariableDeclaration") {
+      for (const name of statement.getChildren("VariableDefinition")) {
+        if (!statement.getChild("var")) {
+          lexical.add(text(name))
+          continue
+        }
+        const eq = significant(name.nextSibling)
+        if (eq?.name === "Equals" && isFunction(significant(eq.nextSibling))) declared.add(text(name))
+      }
+    } else if (statement.name === "ExpressionStatement") {
+      const assign = statement.getChild("AssignmentExpression")
+      const eq = assign?.getChild("Equals")
+      const target = assign?.firstChild
+      if (target?.name !== "MemberExpression" || !eq || !isFunction(significant(eq.nextSibling))) continue
+      const member = text(target).match(/^globalThis\s*(?:\.\s*(\w+)|\[\s*["'](\w+)["']\s*\])$/)
+      if (member) declared.add(member[1] ?? member[2])
+    }
+  }
   const order = SCRIPT_PHASES.map((p) => p.name)
-  const found = (re: (n: string) => RegExp) => order.filter((n) => re(n).test(code))
-  const declared = new Set([
-    ...found((n) => new RegExp(`(?:^|[^.\\w$])(?:async\\s+)?function\\s*\\*?\\s*${n}\\s*\\(`)),
-    ...found((n) => new RegExp(`(?:^|[^.\\w$])var\\s+${n}\\s*=`)),
-  ])
-  const lexical = found((n) => new RegExp(`(?:^|[^.\\w$])(?:const|let)\\s+${n}\\s*=`))
-  // a lexical binding shadows the global of the same name
-  const phases = order.filter((n) => declared.has(n) && !lexical.includes(n))
-  return { phases, unreachable: lexical }
+  return {
+    phases: order.filter((n) => declared.has(n)),
+    unreachable: order.filter((n) => lexical.has(n) && !declared.has(n)),
+  }
 }
 
 /** `source` with an empty function for `phase` after it, unless it
  * declares one already. */
 export function addPhase(source: string, phase: ScriptPhase): string {
-  if (declaredPhases(source).phases.includes(phase)) return source
+  const { phases, unreachable } = declaredPhases(source)
+  if (phases.includes(phase) || unreachable.includes(phase)) return source
   const base = source.trimEnd()
   return (base ? `${base}\n\n` : "") + SKELETONS[phase]
 }
@@ -146,12 +169,12 @@ function request(r) {
   {
     id: "log-body",
     title: "Log Request Body",
-    description: "Log the request body of POST and PUT calls (needs Read Request Body)",
+    description: "Log POST and PUT bodies in a test environment with synthetic data only (enable Read Request Body)",
     category: "logging",
     phases: ["request"],
     code: `// Turn on "Read Request Body" in the limits below: r.body is empty otherwise.
 function request(r) {
-  if (r.body !== undefined) {
+  if ((r.method === "POST" || r.method === "PUT") && r.body !== undefined) {
     r.log("[DEBUG] Request body:", r.body)
   }
 }
@@ -200,7 +223,7 @@ function request(r) {
   if (data === null || typeof data !== "object" || Array.isArray(data)) return
 
   data.timestamp = Date.now() / 1000
-  data.request_id = r.header("X-Request-Id") ?? ""
+  data.request_id = r.responseHeader("X-Request-Id") ?? r.header("X-Request-Id") ?? ""
   return JSON.stringify(data)
 }
 `,
@@ -238,7 +261,7 @@ function request(r) {
   {
     id: "cors-preflight",
     title: "Custom CORS Handler",
-    description: "Answer preflights and allow listed origins (the cors plugin covers most cases)",
+    description: "Answer preflights for listed origins. Prefer cors for cacheable upstreams with Vary.",
     category: "security",
     phases: ["request", "response"],
     code: `const ALLOWED = new Set([
@@ -252,18 +275,25 @@ function corsHeaders(origin) {
     "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     "Access-Control-Max-Age": "3600",
-    "Vary": "Origin",
   }
 }
 
 function request(r) {
   const origin = r.header("Origin")
   if (r.method === "OPTIONS" && origin !== undefined) {
-    return r.respond(204, "", ALLOWED.has(origin) ? corsHeaders(origin) : {})
+    const allowed = ALLOWED.has(origin) ? corsHeaders(origin) : {}
+    return r.respond(204, "", { ...allowed, Vary: "Origin" })
   }
 }
 
 function response(r) {
+  // Missing and denied origins matter to caches too. The script API reads
+  // only one Vary line. Preserve all lines and avoid caching in that case.
+  if (r.responseHeader("Vary") === undefined) {
+    r.setHeader("Vary", "Origin")
+  } else {
+    r.setHeader("Cache-Control", "no-store")
+  }
   const origin = r.header("Origin")
   if (origin !== undefined && ALLOWED.has(origin)) {
     for (const [name, value] of Object.entries(corsHeaders(origin))) {
@@ -322,5 +352,6 @@ export const LUA_TO_SCRIPT: { lua: string; script: string }[] = [
   { lua: "ngx.log(level, ...)", script: "r.log(...)" },
   { lua: "ctx.var.<name> = value", script: "r.setVar(name, value), read as ctx_<name>" },
   { lua: "require(\"cjson\")", script: "JSON.parse / JSON.stringify" },
-  { lua: "ngx.req.set_body_data(...), require(\"resty.http\")", script: "not available: no request body rewrite and no I/O; use body-transformer or http-callout" },
+  { lua: "ngx.req.set_body_data(...)", script: "No request body rewrite. Move this transformation to the upstream service." },
+  { lua: "require(\"resty.http\")", script: "Use the http-callout plugin for an HTTP request outside the script." },
 ]

@@ -12,6 +12,7 @@ import {
 } from "@/lib/script-library"
 import ScriptEditor from "@/components/editors/scripting-editor"
 import LegacyLuaEditor from "@/components/editors/legacy-lua-editor"
+import { scriptingCategory } from "@/lib/docs/06-scripting-customizado"
 import { RICH_EDITOR_PLUGINS } from "@/components/flow/plugin-config-panel"
 
 type Action = unknown[]
@@ -111,7 +112,8 @@ describe("script library", () => {
     expect(run("maintenance-mode", "request").actions).toEqual([])
     const preflight = run("cors-preflight", "request", { http_origin: "https://app.example.com", request_method: "OPTIONS" })
     expect(preflight.actions[0].slice(0, 2)).toEqual(["respond", 204])
-    expect(run("cors-preflight", "response", { http_origin: "https://evil.example" }).actions).toEqual([])
+    expect(run("cors-preflight", "response", { http_origin: "https://evil.example" }).actions)
+      .not.toContainEqual(["set_header", "Access-Control-Allow-Origin", expect.anything()])
     const wrapped = run("response-wrapper", "body", { status: "200", route_id: "r1" }, "{\"a\":1}").out as string
     expect(JSON.parse(wrapped)).toMatchObject({ data: { a: 1 }, status: 200 })
   })
@@ -193,5 +195,76 @@ describe("script editor", () => {
     expect(screen.getByText("ngx.req.get_headers()")).toBeTruthy()
     expect(screen.queryByRole("textbox")).toBeNull()
     expect(onChange).not.toHaveBeenCalled()
+  })
+})
+
+describe("script editor regression coverage", () => {
+  it("ignores local bindings and never overwrites a working phase with an empty one", () => {
+    const source = "function request(r) { const request = r.path; r.setHeader('X-Script-Path', request) }"
+    expect(addPhase(source, "request")).toBe(source)
+    const code = "function request(r) { const body = r.body; function log() {} } function body(r, t) { return t }"
+    expect(declaredPhases(code)).toEqual({ phases: ["request", "body"], unreachable: [] })
+  })
+
+  it("distinguishes a named function expression from a global function", () => {
+    const source = "const fn = function request() {}; var response = 42; var a = 1, log = r => {}"
+    expect(declaredPhases(source)).toEqual({ phases: ["log"], unreachable: [] })
+  })
+
+  it("prevents collisions with a global lexical binding", () => {
+    const source = "const request = r => {}; function log(r) {}"
+    render(<ScriptEditor config={{ source }} onChange={vi.fn()} readOnly={false} policyName="script" />)
+    expect(screen.getByTestId("script-phase-request")).toBeDisabled()
+    expect(addPhase(source, "request")).toBe(source)
+  })
+
+  it("recognizes an explicit assignment to the global object", () => {
+    const source = "globalThis.request = r => {}; globalThis['body'] = (r, t) => t"
+    expect(declaredPhases(source).phases).toEqual(["request", "body"])
+    expect(addPhase(source, "request")).toBe(source)
+  })
+
+  it("does not send a Lua migration to an unsupported transformer", () => {
+    const section = scriptingCategory.articles.flatMap(a => a.content).find(s => s.id === "migracao-lua")
+    expect(section?.body).toContain("http-callout")
+    expect([section?.body, ...LUA_TO_SCRIPT.map(m => m.script)].join("\n")).not.toContain("body-transformer")
+  })
+
+  it("uses the response header when request-id generated an ID", () => {
+    const snippet = SCRIPT_LIBRARY.find(s => s.id === "inject-timestamp")!
+    const { r } = fakeR("body", { sent_http_x_request_id: "generated" })
+    expect(JSON.parse(load(snippet.code).body(r, "{}") as string).request_id).toBe("generated")
+  })
+
+  it("logs a request body only for the advertised methods", () => {
+    const snippet = SCRIPT_LIBRARY.find(s => s.id === "log-body")!
+    for (const method of ["POST", "PUT", "PATCH", "DELETE"]) {
+      const { r, actions } = fakeR("request", { request_method: method, request_body: "fixture" })
+      load(snippet.code).request(r)
+      expect(actions, method).toHaveLength(["POST", "PUT"].includes(method) ? 1 : 0)
+    }
+  })
+
+  it("varies cacheable replies for missing and denied origins, including a denied preflight", () => {
+    const fn = load(SCRIPT_LIBRARY.find(s => s.id === "cors-preflight")!.code)
+    for (const origin of ["", "https://other.example"]) {
+      const { r, actions } = fakeR("response", origin ? { http_origin: origin } : {})
+      fn.response(r)
+      expect(actions).toContainEqual(["set_header", "Vary", "Origin"])
+    }
+    const { r, actions } = fakeR("request", { request_method: "OPTIONS", http_origin: "https://other.example" })
+    fn.request(r)
+    expect(actions[0][3]).toEqual({ Vary: "Origin" })
+  })
+
+  it("never discards upstream cache dimensions when allowing an origin", () => {
+    const fn = load(SCRIPT_LIBRARY.find(s => s.id === "cors-preflight")!.code)
+    const { r, actions } = fakeR("response", {
+      http_origin: "https://app.example.com", sent_http_vary: "Accept-Encoding",
+    })
+    fn.response(r)
+    expect(actions).toContainEqual(["set_header", "Access-Control-Allow-Origin", "https://app.example.com"])
+    expect(actions).not.toContainEqual(["set_header", "Vary", "Origin"])
+    expect(actions).toContainEqual(["set_header", "Cache-Control", "no-store"])
   })
 })

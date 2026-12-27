@@ -29,8 +29,8 @@ export default function LegacyLuaEditor({ config, policyName }: CustomEditorProp
         <TriangleAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
         <span>
           The API Gateway does not run Lua: a route with {policyName} answers 503, and an API whose flows enable it
-          cannot be deployed. Port the function to a <strong>script</strong> policy (JavaScript, with the same
-          phases), then remove this one.
+          cannot be deployed. Port the function to a <strong>script</strong> policy in JavaScript using the phase
+          mapping below, then remove this one.
         </span>
       </div>
 
