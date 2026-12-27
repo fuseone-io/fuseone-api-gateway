@@ -749,14 +749,16 @@ async fn send_streamed(
         let mut whole = Vec::new();
         while let Some(part) = body.next(&mut ctx.plugin).await {
             match part {
-                Ok(b) => whole.extend_from_slice(&b),
+                Ok(b) => {
+                    let room = filters.limit().saturating_sub(whole.len());
+                    whole.extend_from_slice(&b[..room.min(b.len())]);
+                }
                 Err(e) => {
                     warn!("response body: {e}");
                     break;
                 }
             }
         }
-        whole.truncate(filters.limit());
         filters.run(&mut whole, &mut ctx.plugin);
         if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
             whole = web.whole(&whole);
