@@ -3841,6 +3841,13 @@ def main():
             # cjson's parse errors are worded its own way
             a, g = ((r[0], r[1], GQL_JSON.sub("<error>", r[2])) for r in (a, g))
         fields_a, fields_g = comparable(a, full), comparable(g, full)
+        if path == "/conf/w1/cors-regex":
+            # Deliberate difference: with origins by regex APISIX sends no
+            # Vary (it looks at allow_origins, "*" by default), though the
+            # answer depends on the origin. fuseone-gw sends Vary: Origin.
+            fields_a[2].pop("vary", None)
+            if fields_g[2].pop("vary", None) != "Origin":
+                fields_g[2]["vary"] = "<not Origin>"
         if fields_a == fields_g:
             print(f"  ok   {name:<28} {a[0]}")
         else:

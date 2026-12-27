@@ -65,7 +65,8 @@ enum Origins {
 #[derive(Debug)]
 pub struct Cors {
     origins: Origins,
-    /// `allow_origins` is not `*`: responses vary by Origin.
+    /// The allowed or timing origins depend on the request's: responses
+    /// vary by Origin.
     vary: bool,
     methods: String,
     headers: String,
@@ -141,9 +142,10 @@ impl Cors {
             (None, Some(t)) => Some(origins_list(NAME, "timing_allow_origins", t)?),
             (None, None) => None,
         };
+        let vary = varies(&origins) || timing.as_ref().is_some_and(varies);
         Ok(Cors {
             origins,
-            vary: c.allow_origins != "*",
+            vary,
             methods: if c.allow_methods == "**" {
                 ALL_METHODS.into()
             } else {
@@ -156,6 +158,12 @@ impl Cors {
             timing,
         })
     }
+}
+
+/// Whether the answer for these origins depends on the request's origin:
+/// anything but `*`, which is the same for every request.
+fn varies(origins: &Origins) -> bool {
+    !matches!(origins, Origins::Fixed(f) if f == "*")
 }
 
 /// The allowed origin to answer for `origin`, if any.
@@ -189,8 +197,7 @@ impl Plugin for Cors {
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, _: &Consumers) -> Outcome {
         let origin = req.header("origin");
         if self.vary {
-            ctx.response_add_headers
-                .push(("Vary".into(), "Origin".into()));
+            ctx.response_vary.push("Origin".into());
         }
         if let Some(allow) = allowed(&self.origins, origin) {
             ctx.cors_allow_origins = true;
@@ -240,6 +247,7 @@ mod tests {
         let out = p.access(&req.info(), &mut ctx, &Consumers::default());
         let mut headers = ctx.response_headers;
         headers.extend(ctx.response_add_headers);
+        headers.extend(ctx.response_vary.into_iter().map(|v| ("Vary".into(), v)));
         (headers, out)
     }
 
@@ -345,10 +353,65 @@ mod tests {
         );
         let (h, _) = run(conf.clone(), from("https://example.org"));
         assert_eq!(get(&h, "Access-Control-Allow-Origin"), None);
-        // allow_origins (default "*") is ignored with regexes, and adds no Vary
-        assert_eq!(get(&h, "Vary"), None);
+        // allow_origins (default "*") is ignored with regexes, but the
+        // answer depends on the origin
+        assert_eq!(get(&h, "Vary"), Some("Origin"));
         let (h, _) = run(conf, Req::get("/"));
-        assert!(h.is_empty());
+        assert_eq!(h, vec![("Vary".to_string(), "Origin".to_string())]);
+    }
+
+    #[test]
+    fn review_regex_origins_vary() {
+        let conf = json!({"allow_origins_by_regex":["^https://blue[.]example$"]});
+        let (h, _) = run(conf, from("https://blue.example"));
+        assert_eq!(
+            get(&h, "Access-Control-Allow-Origin"),
+            Some("https://blue.example")
+        );
+        assert_eq!(get(&h, "Vary"), Some("Origin"));
+    }
+
+    #[test]
+    fn one_resource_answers_two_origins_apart() {
+        let confs = [
+            json!({"allow_origins": "https://a.test,https://b.test"}),
+            json!({"allow_origins_by_regex": ["^https://[ab][.]test$"]}),
+            json!({"allow_origins": "**"}),
+        ];
+        for conf in confs {
+            let p = Cors::from_conf(&conf).unwrap();
+            for origin in ["https://a.test", "https://b.test"] {
+                let mut ctx = PluginCtx::default();
+                p.access(&from(origin).info(), &mut ctx, &Consumers::default());
+                let h = &ctx.response_headers;
+                assert_eq!(
+                    get(h, "Access-Control-Allow-Origin"),
+                    Some(origin),
+                    "{conf}"
+                );
+                assert_eq!(ctx.response_vary, ["Origin"], "{conf} {origin}");
+                assert!(
+                    !ctx.response_add_headers
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case("vary")),
+                    "Vary is merged, not appended: {conf}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timing_by_origin_varies_too() {
+        let conf = json!({"timing_allow_origins": "https://a.test,https://b.test"});
+        let (h, _) = run(conf, from("https://a.test"));
+        assert_eq!(get(&h, "Access-Control-Allow-Origin"), Some("*"));
+        assert_eq!(get(&h, "Vary"), Some("Origin"));
+        let conf = json!({"timing_allow_origins_by_regex": ["^https://a[.]test$"]});
+        let (h, _) = run(conf, from("https://c.test"));
+        assert_eq!(get(&h, "Vary"), Some("Origin"));
+        // both fixed to `*`: the same answer for every origin
+        let (h, _) = run(json!({"timing_allow_origins": "*"}), from("https://a.test"));
+        assert_eq!(get(&h, "Vary"), None);
     }
 
     #[test]

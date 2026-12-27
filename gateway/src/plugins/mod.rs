@@ -206,6 +206,8 @@ pub struct PluginCtx {
     pub response_add_headers: Vec<(String, String)>,
     /// Headers set on the response only when it does not have them.
     pub response_default_headers: Vec<(String, String)>,
+    /// Request headers the response varies on, merged into its `Vary`.
+    pub response_vary: Vec<String>,
     /// Client address set by real-ip, replacing the connection's address for
     /// later plugins and the upstream request.
     pub client_ip: Option<String>,

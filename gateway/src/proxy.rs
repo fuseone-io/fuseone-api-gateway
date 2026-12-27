@@ -308,6 +308,37 @@ fn apply_response_headers(h: &mut ResponseHeader, p: &PluginCtx) -> Result<()> {
             h.insert_header(k.clone(), v.as_str())?;
         }
     }
+    merge_vary(h, &p.response_vary)
+}
+
+/// Adds `names` to the response's `Vary`, keeping the names it has, in one
+/// line. A name already there, in any case, or `*` is left as it is.
+fn merge_vary(h: &mut ResponseHeader, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut merged: Vec<String> = h
+        .headers
+        .get_all("vary")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(str::to_string)
+        .collect();
+    if merged.iter().any(|n| n == "*") {
+        return Ok(());
+    }
+    let before = merged.len();
+    for name in names {
+        if !merged.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            merged.push(name.clone());
+        }
+    }
+    if merged.len() > before || h.headers.get_all("vary").iter().count() > 1 {
+        h.insert_header("vary", merged.join(", "))?;
+    }
     Ok(())
 }
 
@@ -1735,6 +1766,43 @@ fn client_went_away(e: &pingora::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    fn vary_after(upstream: &[&str], names: &[&str]) -> Vec<String> {
+        let mut h = super::ResponseHeader::build(200, None).unwrap();
+        for v in upstream {
+            h.append_header("vary", *v).unwrap();
+        }
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        super::merge_vary(&mut h, &names).unwrap();
+        h.headers
+            .get_all("vary")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn vary_names_merge_with_the_response_ones() {
+        assert_eq!(vary_after(&[], &["Origin"]), ["Origin"]);
+        assert_eq!(
+            vary_after(&["Accept-Encoding"], &["Origin"]),
+            ["Accept-Encoding, Origin"]
+        );
+        // several lines become one; names already there are not repeated
+        assert_eq!(
+            vary_after(&["Accept-Encoding", "origin"], &["Origin"]),
+            ["Accept-Encoding, origin"]
+        );
+        assert_eq!(
+            vary_after(&["Accept-Encoding, Origin"], &["Origin", "Origin"]),
+            ["Accept-Encoding, Origin"]
+        );
+        // `*` already varies on everything
+        assert_eq!(vary_after(&["*"], &["Origin"]), ["*"]);
+        // nothing to add: the response is left as it is
+        assert_eq!(vary_after(&["a", "b"], &[]), ["a", "b"]);
+        assert!(vary_after(&[], &[]).is_empty());
+    }
 
     #[test]
     fn the_logging_phase_runs_before_the_verdict() {
