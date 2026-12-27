@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! `graphql-introspection-guard`: refuses queries that mention `__schema`
-//! or `__type`, unless their operation name is allowed.
+//! or `__type` (not `__typename`), unless their operation name is allowed.
 
 use super::{action, query, Action};
 use crate::plugins::{
@@ -16,7 +16,10 @@ use std::sync::LazyLock;
 
 const NAME: &str = "graphql-introspection-guard";
 
-static INTROSPECTION: LazyLock<Regex> = LazyLock::new(|| Regex::new("__schema|__type").unwrap());
+/// The schema's meta-fields as whole names: `__typename`, which every
+/// client may ask for, is not one of them.
+static INTROSPECTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?-u)\b(?:__schema|__type)\b").unwrap());
 static OPERATION: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?-u)(?:query|mutation|subscription)\s+(\w+)").unwrap());
 
@@ -149,5 +152,21 @@ mod tests {
         assert_eq!(check(&off, &q("{ __schema { a } }")), None);
         let log = IntrospectionGuard::from_conf(&json!({"action": "log"})).unwrap();
         assert_eq!(check(&log, &q("{ __schema { a } }")), None);
+    }
+
+    #[test]
+    fn typename_is_not_introspection() {
+        let p = IntrospectionGuard::from_conf(&json!({})).unwrap();
+        assert!(check(&p, &q("{ me { __typename id } }")).is_none());
+        assert!(check(&p, &q("{ a { __typename } b: __typename }")).is_none());
+        // the schema fields still are, wherever they sit
+        for query in [
+            "{ __schema { types { name } } }",
+            "{__type(name:\"U\"){name}}",
+            "{ me { __typename } __schema { a } }",
+            "{ __type (name: \"U\") { name } }",
+        ] {
+            assert!(check(&p, &q(query)).is_some(), "{query}");
+        }
     }
 }
