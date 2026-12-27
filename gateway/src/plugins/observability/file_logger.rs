@@ -17,8 +17,9 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 const NAME: &str = "file-logger";
@@ -40,21 +41,109 @@ struct Conf {
     matches: Option<Vec<Value>>,
 }
 
-/// The writer of each file, shared by every logger writing to it.
-static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Sender<String>>>> = LazyLock::new(Default::default);
+/// Lines waiting for a file's writer, as many as a batched logger keeps.
+const MAX_QUEUED: usize = super::batch::MAX_PENDING;
 
-fn writer(path: PathBuf) -> Sender<String> {
+/// The lines bound for one file. When the writer falls behind (a slow or
+/// stuck disk), new lines are dropped rather than held in memory.
+#[derive(Debug)]
+pub(crate) struct Queue {
+    tx: SyncSender<String>,
+    dropped: AtomicU64,
+    started: Instant,
+    next_report_ms: AtomicU64,
+}
+
+impl Queue {
+    fn new(tx: SyncSender<String>) -> Self {
+        Queue {
+            tx,
+            dropped: AtomicU64::new(0),
+            started: Instant::now(),
+            next_report_ms: AtomicU64::new(0),
+        }
+    }
+
+    // Use a monotonic deadline. A delayed caller cannot move it backwards.
+    fn claim_report(&self, now_ms: u64) -> bool {
+        let next = self.next_report_ms.load(Ordering::Relaxed);
+        now_ms >= next
+            && self
+                .next_report_ms
+                .compare_exchange(
+                    next,
+                    now_ms.saturating_add(1000),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
+    }
+
+    /// Queues a line; false when it was dropped.
+    fn push(&self, line: String, path: &std::path::Path) -> bool {
+        let gone = match self.tx.try_send(line) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(_)) => false,
+            Err(TrySendError::Disconnected(_)) => true,
+        };
+        self.dropped.fetch_add(1, Ordering::Relaxed);
+        // once a second at most, with the count so far
+        if self.claim_report(self.started.elapsed().as_millis() as u64) {
+            let dropped = self.dropped.load(Ordering::Relaxed);
+            if gone {
+                error!(
+                    "{NAME}: writer of {} is gone, {dropped} lines dropped",
+                    path.display()
+                );
+            } else {
+                error!(
+                    "{NAME}: {} is not keeping up, {MAX_QUEUED} lines queued: {dropped} lines dropped",
+                    path.display()
+                );
+            }
+        }
+        false
+    }
+}
+
+/// The writer of each file, shared by every logger writing to it.
+static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Queue>>>> = LazyLock::new(Default::default);
+
+// The registry owns one sender so reloads can reuse a writer while it drains.
+// Retire it only when no logger owns it and all accepted lines are drained.
+fn next_line(path: &std::path::Path, rx: &Receiver<String>) -> Option<String> {
+    loop {
+        match rx.recv_timeout(ROTATION_CHECK) {
+            Ok(line) => return Some(line),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {
+                let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+                if Arc::strong_count(writers.get(path)?) == 1 {
+                    // A final sender may have queued a line after the timeout.
+                    // While we hold the registry lock no new logger can join.
+                    if let Ok(line) = rx.try_recv() {
+                        return Some(line);
+                    }
+                    writers.remove(path);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+fn writer(path: PathBuf) -> Arc<Queue> {
     let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     writers
         .entry(path.clone())
         .or_insert_with(|| {
-            let (tx, rx) = channel::<String>();
+            let (tx, rx) = sync_channel::<String>(MAX_QUEUED);
             std::thread::Builder::new()
                 .name("file-logger".into())
                 .spawn(move || {
                     let mut file: Option<(File, u64)> = None;
                     let mut checked = Instant::now();
-                    for line in rx {
+                    while let Some(line) = next_line(&path, &rx) {
                         if file.is_some() && checked.elapsed() >= ROTATION_CHECK {
                             checked = Instant::now();
                             let current = file.as_ref().map(|(_, ino)| *ino);
@@ -83,7 +172,7 @@ fn writer(path: PathBuf) -> Sender<String> {
                     }
                 })
                 .expect("file-logger thread");
-            tx
+            Arc::new(Queue::new(tx))
         })
         .clone()
 }
@@ -103,7 +192,7 @@ fn inode(path: &PathBuf) -> Option<u64> {
 pub struct FileLogger {
     logger: Logger,
     path: PathBuf,
-    writer: Mutex<Sender<String>>,
+    writer: Arc<Queue>,
 }
 
 impl FileLogger {
@@ -118,7 +207,7 @@ impl FileLogger {
         let path = PathBuf::from(c.path);
         Ok(FileLogger {
             logger: Logger::from_conf(NAME, conf)?,
-            writer: Mutex::new(writer(path.clone())),
+            writer: writer(path.clone()),
             path,
         })
     }
@@ -149,11 +238,7 @@ impl Plugin for FileLogger {
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
         if let Some(entry) = self.logger.entry(req, ctx) {
-            let line = format!("{entry}\n");
-            let tx = self.writer.lock().unwrap_or_else(|e| e.into_inner());
-            if tx.send(line).is_err() {
-                error!("{NAME}: writer of {} is gone", self.path.display());
-            }
+            self.writer.push(format!("{entry}\n"), &self.path);
         }
     }
 }
@@ -215,6 +300,26 @@ mod tests {
     }
 
     #[test]
+    fn lines_beyond_the_queue_are_dropped_and_counted() {
+        // a writer that does not keep up: nobody reads the channel
+        let (tx, rx) = sync_channel(2);
+        let q = Queue::new(tx);
+        let path = std::path::Path::new("/slow/disk.log");
+        assert!(q.push("1\n".into(), path));
+        assert!(q.push("2\n".into(), path));
+        assert!(!q.push("3\n".into(), path), "the queue is full");
+        assert!(!q.push("4\n".into(), path));
+        assert_eq!(q.dropped.load(Ordering::Relaxed), 2);
+        assert_eq!(rx.try_iter().collect::<Vec<_>>(), ["1\n", "2\n"]);
+        // room again
+        assert!(q.push("5\n".into(), path));
+        // a writer that is gone drops too
+        drop(rx);
+        assert!(!q.push("6\n".into(), path));
+        assert_eq!(q.dropped.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
     fn configuration() {
         for bad in [
             json!({}),
@@ -223,5 +328,66 @@ mod tests {
         ] {
             assert!(FileLogger::from_conf(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn review_file_queue_keeps_the_cap_and_counts_concurrent_drops() {
+        assert_eq!(MAX_QUEUED, 8192);
+        let (tx, rx) = sync_channel(MAX_QUEUED);
+        let q = Queue::new(tx);
+        let path = std::path::Path::new("slow.log");
+        for i in 0..MAX_QUEUED {
+            assert!(q.push(i.to_string(), path));
+        }
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..128 {
+                        assert!(!q.push("discard".into(), path));
+                    }
+                });
+            }
+        });
+        assert_eq!(q.dropped.load(Ordering::Relaxed), 1024);
+        assert!(rx.try_iter().eq((0..MAX_QUEUED).map(|i| i.to_string())));
+        assert!(q.push("recovered".into(), path));
+        assert_eq!(rx.try_recv().unwrap(), "recovered");
+    }
+
+    #[test]
+    fn review_a_retired_file_drains_and_releases_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retired.log");
+        let conf = json!({"path":path});
+        let a = FileLogger::from_conf(&conf).unwrap();
+        let b = FileLogger::from_conf(&conf).unwrap();
+        assert!(Arc::ptr_eq(&a.writer, &b.writer));
+        let weak = Arc::downgrade(&a.writer);
+        assert!(a.writer.push("1\n".into(), &path));
+        drop(a);
+        assert!(b.writer.push("2\n".into(), &path));
+        drop(b);
+        assert_eq!(wait_lines(&path, 2), [json!(1), json!(2)]);
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && weak.strong_count() != 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "the registry kept the idle queue alive"
+        );
+        assert!(!WRITERS.lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn report_deadline_survives_second_boundaries_and_late_callers() {
+        let (tx, _rx) = sync_channel(1);
+        let q = Queue::new(tx);
+        assert!(q.claim_report(999));
+        assert!(!q.claim_report(1000));
+        assert!(!q.claim_report(998));
+        assert!(!q.claim_report(1998));
+        assert!(q.claim_report(1999));
     }
 }
