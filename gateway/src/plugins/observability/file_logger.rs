@@ -18,7 +18,7 @@ use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -50,7 +50,8 @@ const MAX_QUEUED: usize = super::batch::MAX_PENDING;
 pub(crate) struct Queue {
     tx: SyncSender<String>,
     dropped: AtomicU64,
-    last_report: AtomicU64,
+    started: Instant,
+    next_report_ms: AtomicU64,
 }
 
 impl Queue {
@@ -58,8 +59,24 @@ impl Queue {
         Queue {
             tx,
             dropped: AtomicU64::new(0),
-            last_report: AtomicU64::new(0),
+            started: Instant::now(),
+            next_report_ms: AtomicU64::new(0),
         }
+    }
+
+    // Use a monotonic deadline. A delayed caller cannot move it backwards.
+    fn claim_report(&self, now_ms: u64) -> bool {
+        let next = self.next_report_ms.load(Ordering::Relaxed);
+        now_ms >= next
+            && self
+                .next_report_ms
+                .compare_exchange(
+                    next,
+                    now_ms.saturating_add(1000),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                )
+                .is_ok()
     }
 
     /// Queues a line; false when it was dropped.
@@ -69,10 +86,10 @@ impl Queue {
             Err(TrySendError::Full(_)) => false,
             Err(TrySendError::Disconnected(_)) => true,
         };
-        let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+        self.dropped.fetch_add(1, Ordering::Relaxed);
         // once a second at most, with the count so far
-        let now = crate::plugins::security::csrf::now();
-        if self.last_report.swap(now, Ordering::Relaxed) != now {
+        if self.claim_report(self.started.elapsed().as_millis() as u64) {
+            let dropped = self.dropped.load(Ordering::Relaxed);
             if gone {
                 error!(
                     "{NAME}: writer of {} is gone, {dropped} lines dropped",
@@ -92,6 +109,29 @@ impl Queue {
 /// The writer of each file, shared by every logger writing to it.
 static WRITERS: LazyLock<Mutex<HashMap<PathBuf, Arc<Queue>>>> = LazyLock::new(Default::default);
 
+// The registry owns one sender so reloads can reuse a writer while it drains.
+// Retire it only when no logger owns it and all accepted lines are drained.
+fn next_line(path: &std::path::Path, rx: &Receiver<String>) -> Option<String> {
+    loop {
+        match rx.recv_timeout(ROTATION_CHECK) {
+            Ok(line) => return Some(line),
+            Err(RecvTimeoutError::Disconnected) => return None,
+            Err(RecvTimeoutError::Timeout) => {
+                let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
+                if Arc::strong_count(writers.get(path)?) == 1 {
+                    // A final sender may have queued a line after the timeout.
+                    // While we hold the registry lock no new logger can join.
+                    if let Ok(line) = rx.try_recv() {
+                        return Some(line);
+                    }
+                    writers.remove(path);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
 fn writer(path: PathBuf) -> Arc<Queue> {
     let mut writers = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
     writers
@@ -103,7 +143,7 @@ fn writer(path: PathBuf) -> Arc<Queue> {
                 .spawn(move || {
                     let mut file: Option<(File, u64)> = None;
                     let mut checked = Instant::now();
-                    for line in rx {
+                    while let Some(line) = next_line(&path, &rx) {
                         if file.is_some() && checked.elapsed() >= ROTATION_CHECK {
                             checked = Instant::now();
                             let current = file.as_ref().map(|(_, ino)| *ino);
@@ -288,5 +328,66 @@ mod tests {
         ] {
             assert!(FileLogger::from_conf(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn review_file_queue_keeps_the_cap_and_counts_concurrent_drops() {
+        assert_eq!(MAX_QUEUED, 8192);
+        let (tx, rx) = sync_channel(MAX_QUEUED);
+        let q = Queue::new(tx);
+        let path = std::path::Path::new("slow.log");
+        for i in 0..MAX_QUEUED {
+            assert!(q.push(i.to_string(), path));
+        }
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    for _ in 0..128 {
+                        assert!(!q.push("discard".into(), path));
+                    }
+                });
+            }
+        });
+        assert_eq!(q.dropped.load(Ordering::Relaxed), 1024);
+        assert!(rx.try_iter().eq((0..MAX_QUEUED).map(|i| i.to_string())));
+        assert!(q.push("recovered".into(), path));
+        assert_eq!(rx.try_recv().unwrap(), "recovered");
+    }
+
+    #[test]
+    fn review_a_retired_file_drains_and_releases_its_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("retired.log");
+        let conf = json!({"path":path});
+        let a = FileLogger::from_conf(&conf).unwrap();
+        let b = FileLogger::from_conf(&conf).unwrap();
+        assert!(Arc::ptr_eq(&a.writer, &b.writer));
+        let weak = Arc::downgrade(&a.writer);
+        assert!(a.writer.push("1\n".into(), &path));
+        drop(a);
+        assert!(b.writer.push("2\n".into(), &path));
+        drop(b);
+        assert_eq!(wait_lines(&path, 2), [json!(1), json!(2)]);
+        let end = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < end && weak.strong_count() != 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            weak.strong_count(),
+            0,
+            "the registry kept the idle queue alive"
+        );
+        assert!(!WRITERS.lock().unwrap().contains_key(&path));
+    }
+
+    #[test]
+    fn report_deadline_survives_second_boundaries_and_late_callers() {
+        let (tx, _rx) = sync_channel(1);
+        let q = Queue::new(tx);
+        assert!(q.claim_report(999));
+        assert!(!q.claim_report(1000));
+        assert!(!q.claim_report(998));
+        assert!(!q.claim_report(1998));
+        assert!(q.claim_report(1999));
     }
 }
