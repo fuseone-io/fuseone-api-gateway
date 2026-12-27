@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { ArrowRight, ArrowRightLeft, Check, X, Rocket, Clock, AlertTriangle } from "lucide-react"
+import { ArrowRight, ArrowRightLeft, Check, X, Rocket, Clock, AlertTriangle, Undo2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import {
@@ -26,6 +26,16 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog"
+import {
   Select,
   SelectContent,
   SelectItem,
@@ -37,6 +47,7 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { DiffViewer } from "@/components/diff-viewer"
 import { api } from "@/lib/api-client"
+import { rollbackAvailability } from "@/lib/promotions"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import type { PromotionRequest } from "@/types/promotion"
 
@@ -46,6 +57,7 @@ const STATUS_BADGE: Record<string, { labelKey: string; className: string; icon: 
   rejected: { labelKey: "statusRejected", className: "bg-red-500/15 text-red-600 border-red-500/30", icon: X },
   deployed: { labelKey: "statusDeployed", className: "bg-green-500/15 text-green-600 border-green-500/30", icon: Rocket },
   failed: { labelKey: "statusFailed", className: "bg-red-500/15 text-red-600 border-red-500/30", icon: AlertTriangle },
+  rolled_back: { labelKey: "statusRolledBack", className: "bg-slate-500/15 text-slate-600 border-slate-500/30", icon: Undo2 },
 }
 
 export default function PromotionsPage() {
@@ -57,6 +69,8 @@ export default function PromotionsPage() {
   const [selectedPromo, setSelectedPromo] = useState<PromotionRequest | null>(null)
   const [reviewComment, setReviewComment] = useState("")
   const [executing, setExecuting] = useState(false)
+  const [confirmRollback, setConfirmRollback] = useState(false)
+  const [rollingBack, setRollingBack] = useState(false)
   const { environments, fetchEnvironments } = useEnvironmentStore()
 
   useEffect(() => {
@@ -118,6 +132,24 @@ export default function PromotionsPage() {
     }
   }
 
+  const handleRollback = async () => {
+    if (!selectedPromo) return
+    setRollingBack(true)
+    try {
+      const result = await api.rollbackPromotion(selectedPromo.id)
+      setPromotions((prev) => prev.map((p) => (p.id === result.id ? result : p)))
+      setSelectedPromo(result)
+      toast.success(t("promotionRolledBack"))
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : t("failedToRollback"))
+    } finally {
+      setRollingBack(false)
+      setConfirmRollback(false)
+    }
+  }
+
+  const selectedRollback = selectedPromo ? rollbackAvailability(selectedPromo) : null
+
   if (loading) {
     return (
       <div className="space-y-6">
@@ -149,6 +181,7 @@ export default function PromotionsPage() {
               <SelectItem value="rejected">{t("statusRejected")}</SelectItem>
               <SelectItem value="deployed">{t("statusDeployed")}</SelectItem>
               <SelectItem value="failed">{t("statusFailed")}</SelectItem>
+              <SelectItem value="rolled_back">{t("statusRolledBack")}</SelectItem>
             </SelectContent>
           </Select>
         }
@@ -231,6 +264,21 @@ export default function PromotionsPage() {
                           {t("execute")}
                         </Button>
                       )}
+                      {rollbackAvailability(promo)?.available && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setSelectedPromo(promo)
+                            setConfirmRollback(true)
+                          }}
+                        >
+                          <Undo2 className="mr-1 h-3 w-3" />
+                          {t("rollback")}
+                        </Button>
+                      )}
                     </TableCell>
                   </TableRow>
                 )
@@ -272,6 +320,18 @@ export default function PromotionsPage() {
                     {t((STATUS_BADGE[selectedPromo.status] || STATUS_BADGE.pending).labelKey)}
                   </Badge>
                 </div>
+
+                {selectedPromo.rolled_back_at && (
+                  <p className="text-sm text-muted-foreground">
+                    {t("rolledBackAt", { date: new Date(selectedPromo.rolled_back_at).toLocaleString() })}
+                  </p>
+                )}
+
+                {selectedRollback && !selectedRollback.available && (
+                  <p className="rounded-md border border-dashed p-3 text-sm text-muted-foreground">
+                    {t(selectedRollback.reason)}
+                  </p>
+                )}
 
                 {/* Review comment */}
                 {selectedPromo.review_comment && (
@@ -329,11 +389,40 @@ export default function PromotionsPage() {
                     {executing ? tc("deploying") : t("deployToTarget")}
                   </Button>
                 )}
+                {selectedRollback?.available && (
+                  <Button variant="outline" onClick={() => setConfirmRollback(true)} disabled={rollingBack}>
+                    <Undo2 className="mr-1.5 h-4 w-4" />
+                    {rollingBack ? t("rollingBack") : t("rollback")}
+                  </Button>
+                )}
               </DialogFooter>
             </>
           )}
         </DialogContent>
       </Dialog>
+
+      <AlertDialog open={confirmRollback && !!selectedRollback?.available} onOpenChange={(open) => { if (!open && !rollingBack) setConfirmRollback(false) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{t("rollbackConfirmTitle")}</AlertDialogTitle>
+            <AlertDialogDescription>
+              {selectedPromo && t("rollbackConfirmDesc", { target: getEnvName(selectedPromo.target_env_id) })}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={rollingBack}>{tc("cancel")}</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={rollingBack}
+              onClick={(e) => {
+                e.preventDefault()
+                handleRollback()
+              }}
+            >
+              {rollingBack ? t("rollingBack") : t("rollbackConfirm")}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   )
 }

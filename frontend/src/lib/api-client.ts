@@ -744,6 +744,11 @@ export const api = {
       method: "POST",
     }).then((r) => r.data),
 
+  rollbackPromotion: (id: string) =>
+    request<{ data: import("@/types/promotion").PromotionRequest }>(`/api/promotions/${id}/rollback`, {
+      method: "POST",
+    }).then((r) => r.data),
+
   // Environments
   listEnvironments: () =>
     request<{ data: import("@/types/environment").Environment[] }>("/api/environments").then((r) => r.data),
