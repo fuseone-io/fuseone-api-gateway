@@ -84,11 +84,32 @@ impl BatchConf {
 
 pub type SinkFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
+/// Why a batch, or part of it, was not delivered.
+#[derive(Debug, PartialEq)]
+pub enum SendError {
+    /// Nothing is known to have been delivered: the batch is sent again.
+    All(String),
+    /// Only positions in `retry` may be sent again. An empty list also
+    /// covers an ambiguous delivery that must not be replayed.
+    Some { message: String, retry: Vec<usize> },
+}
+
+pub type ItemsFuture<'a> = Pin<Box<dyn Future<Output = Result<(), SendError>> + Send + 'a>>;
+
 /// Where a logger sends its batches.
 pub trait Sink: Send + Sync + 'static {
     /// Sends one batch; `batch_max_size` tells a single-entry batch from a
     /// batch that happens to hold one entry.
     fn send<'a>(&'a self, entries: &'a [Value], batch_max_size: usize) -> SinkFuture<'a>;
+
+    /// [`send`](Sink::send), for a receiver that answers for each entry.
+    fn send_items<'a>(&'a self, entries: &'a [Value], batch_max_size: usize) -> ItemsFuture<'a> {
+        Box::pin(async move {
+            self.send(entries, batch_max_size)
+                .await
+                .map_err(SendError::All)
+        })
+    }
 }
 
 /// The pending-entry count of a kind of logger, and when a drop was last
@@ -197,28 +218,52 @@ async fn process(
     sink: Arc<dyn Sink>,
     backlog: &'static Backlog,
 ) {
+    let mut pending = batch;
     let mut failures = 0;
     loop {
-        match sink.send(&batch, conf.batch_max_size).await {
+        let error = match sink.send_items(&pending, conf.batch_max_size).await {
             Ok(()) => break,
-            Err(e) => {
-                error!(
-                    "Batch Processor[{}] failed to process entries: {e}",
-                    conf.name
-                );
-                failures += 1;
-                if failures > conf.max_retry_count {
-                    error!(
-                        "Batch Processor[{}] exceeded the max_retry_count[{failures}] dropping the entries",
-                        conf.name
-                    );
-                    break;
+            Err(e) => e,
+        };
+        let message = match error {
+            SendError::All(message) => message,
+            SendError::Some { message, retry } => {
+                // Free slots immediately, including when the remaining
+                // documents will spend a long time waiting for a retry.
+                let before = pending.len();
+                let mut keep = vec![false; before];
+                for i in retry {
+                    if let Some(slot) = keep.get_mut(i) {
+                        *slot = true;
+                    }
                 }
-                tokio::time::sleep(conf.retry_delay).await;
+                let mut keep = keep.into_iter();
+                pending.retain(|_| keep.next().unwrap_or(false));
+                pending.shrink_to_fit();
+                backlog
+                    .pending
+                    .fetch_sub(before - pending.len(), Ordering::Relaxed);
+                message
             }
+        };
+        error!(
+            "Batch Processor[{}] failed to process entries: {message}",
+            conf.name
+        );
+        if pending.is_empty() {
+            break;
         }
+        failures += 1;
+        if failures > conf.max_retry_count {
+            error!(
+                "Batch Processor[{}] exceeded the max_retry_count[{failures}] dropping the entries",
+                conf.name
+            );
+            break;
+        }
+        tokio::time::sleep(conf.retry_delay).await;
     }
-    backlog.pending.fetch_sub(batch.len(), Ordering::Relaxed);
+    backlog.pending.fetch_sub(pending.len(), Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -320,6 +365,57 @@ mod tests {
         assert_eq!(b.backlog.pending.load(Ordering::SeqCst), 0);
     }
 
+    /// Refuses the entry `"retry"` once, through send_items.
+    #[derive(Default)]
+    struct PerItem {
+        batches: Mutex<Vec<Vec<Value>>>,
+    }
+
+    impl Sink for PerItem {
+        fn send<'a>(&'a self, entries: &'a [Value], _: usize) -> SinkFuture<'a> {
+            Box::pin(async move {
+                self.batches.lock().unwrap().push(entries.to_vec());
+                Ok(())
+            })
+        }
+        fn send_items<'a>(&'a self, entries: &'a [Value], _: usize) -> ItemsFuture<'a> {
+            Box::pin(async move {
+                let first = self.batches.lock().unwrap().is_empty();
+                self.batches.lock().unwrap().push(entries.to_vec());
+                let retry: Vec<usize> = (0..entries.len())
+                    .filter(|&i| first && entries[i] == json!("retry"))
+                    .collect();
+                if !first {
+                    return Ok(());
+                }
+                Err(SendError::Some {
+                    message: "1 of 3 entries failed".into(),
+                    retry,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_entries_left_undelivered_are_sent_again() {
+        let sink = Arc::new(PerItem::default());
+        let mut c = conf(3);
+        c.max_retry_count = 1;
+        let b = Batcher::new(c, sink.clone(), backlog());
+        for e in ["ok", "retry", "refused"] {
+            b.push(json!(e));
+        }
+        settle().await;
+        assert_eq!(
+            *sink.batches.lock().unwrap(),
+            [
+                vec![json!("ok"), json!("retry"), json!("refused")],
+                vec![json!("retry")]
+            ]
+        );
+        assert_eq!(b.backlog.pending.load(Ordering::SeqCst), 0);
+    }
+
     #[tokio::test]
     async fn entries_held_by_a_dropped_batcher_are_still_sent() {
         let sink = Arc::new(Recorder::default());
@@ -363,5 +459,60 @@ mod tests {
         ] {
             assert!(BatchConf::from_conf("p", "x", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn review_only_unresolved_entries_reserve_backlog_during_retries() {
+        struct Outcomes {
+            backlog: &'static Backlog,
+            seen: Mutex<Vec<(Vec<Value>, usize)>>,
+        }
+        impl Sink for Outcomes {
+            fn send<'a>(&'a self, _: &'a [Value], _: usize) -> SinkFuture<'a> {
+                unreachable!()
+            }
+            fn send_items<'a>(&'a self, entries: &'a [Value], _: usize) -> ItemsFuture<'a> {
+                Box::pin(async move {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((
+                        entries.to_vec(),
+                        self.backlog.pending.load(Ordering::SeqCst),
+                    ));
+                    match seen.len() {
+                        1 => Err(SendError::Some {
+                            message: "two temporary failures".into(),
+                            retry: vec![1, 3],
+                        }),
+                        2 => Err(SendError::All("transport error".into())),
+                        3 => Err(SendError::Some {
+                            message: "one temporary failure".into(),
+                            retry: vec![1],
+                        }),
+                        _ => Ok(()),
+                    }
+                })
+            }
+        }
+        let backlog = backlog();
+        let entries = vec![json!("a"), json!("b"), json!("c"), json!("d")];
+        backlog.pending.store(entries.len(), Ordering::SeqCst);
+        let sink = Arc::new(Outcomes {
+            backlog,
+            seen: Mutex::default(),
+        });
+        let mut opts = conf(4);
+        opts.max_retry_count = 3;
+        opts.retry_delay = Duration::ZERO;
+        process(entries.clone(), Arc::new(opts), sink.clone(), backlog).await;
+        assert_eq!(
+            *sink.seen.lock().unwrap(),
+            [
+                (entries, 4),
+                (vec![json!("b"), json!("d")], 2),
+                (vec![json!("b"), json!("d")], 2),
+                (vec![json!("d")], 1)
+            ]
+        );
+        assert_eq!(backlog.pending.load(Ordering::SeqCst), 0);
     }
 }

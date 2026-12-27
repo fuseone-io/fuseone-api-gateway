@@ -280,6 +280,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             headers = {k.lower(): v for k, v in self.headers.items()}
             return self.answer(*aws_secret(headers, body), "application/x-amz-json-1.1")
         record(self.path, {k.lower(): v for k, v in self.headers.items()}, body.decode(errors="replace"))
+        if self.path == "/es/_bulk":
+            return self.answer(200, '{"errors":false}')
         if self.path.startswith("/conf/w2/dmp/echo"):
             return self.answer(200, body.decode(errors="replace"),
                                self.headers.get("content-type", "text/plain"))
