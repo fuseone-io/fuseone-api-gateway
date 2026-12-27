@@ -2051,7 +2051,7 @@
           "type": "object"
         },
         "logtable": {
-          "default": "",
+          "minLength": 1,
           "type": "string"
         },
         "match": {
@@ -2099,6 +2099,9 @@
           "type": "string"
         }
       },
+      "required": [
+        "logtable"
+      ],
       "type": "object"
     },
     "client-cert": {

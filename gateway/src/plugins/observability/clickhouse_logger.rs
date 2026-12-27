@@ -39,7 +39,7 @@ struct Conf {
     password: String,
     #[serde(default)]
     database: String,
-    #[serde(default)]
+    #[schemars(length(min = 1))]
     logtable: String,
     timeout: Option<i64>,
     ssl_verify: Option<bool>,
@@ -101,6 +101,43 @@ impl Sink for ChSink {
 
 pub struct ClickhouseLogger;
 
+/// `table` or `database.table`, each a plain identifier or `quoted`: the
+/// name is written into the INSERT statement as it is.
+fn table_name(t: &str) -> bool {
+    let part = |p: &str| {
+        let mut chars = p.chars();
+        match chars.next() {
+            Some('`') => {
+                p.len() > 2 && p.ends_with('`') && !p[1..p.len() - 1].contains(['`', '\\'])
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            }
+            _ => false,
+        }
+    };
+    let parts = split_name(t);
+    (1..=2).contains(&parts.len()) && parts.iter().all(|p| part(p))
+}
+
+/// `t` split at the dots outside backquotes.
+fn split_name(t: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut quoted) = (0, false);
+    for (i, c) in t.char_indices() {
+        match c {
+            '`' => quoted = !quoted,
+            '.' if !quoted => {
+                parts.push(&t[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&t[start..]);
+    parts
+}
+
 impl ClickhouseLogger {
     pub fn from_conf(conf: &Value) -> Result<BatchedLogger, BuildError> {
         let c: Conf = parse(NAME, conf)?;
@@ -118,6 +155,12 @@ impl ClickhouseLogger {
                     .ok_or_else(|| invalid(NAME, format!("endpoint {a:?} is not an http(s) URL")))
             })
             .collect::<Result<_, _>>()?;
+        if !table_name(&c.logtable) {
+            return Err(invalid(
+                NAME,
+                "logtable must name a table: table or database.table, each an identifier or `quoted`",
+            ));
+        }
         let timeout = c.timeout.unwrap_or(3);
         if timeout < 1 {
             return Err(invalid(NAME, "timeout must be at least 1"));
@@ -209,5 +252,32 @@ mod tests {
         ] {
             assert!(ClickhouseLogger::from_conf(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_table_must_name_one_table() {
+        let conf = |t: &str| {
+            json!({"endpoint_addr": "http://ch:8123", "user": "u", "password": "p",
+                "database": "d", "logtable": t})
+        };
+        for good in ["logs", "_t1", "db.logs", "`odd name`", "`db`.`t`"] {
+            assert!(ClickhouseLogger::from_conf(&conf(good)).is_ok(), "{good}");
+        }
+        // an empty table writes INSERT INTO FORMAT ..., and the name goes
+        // into the statement as written
+        for bad in [
+            "",
+            " ",
+            "logs; DROP TABLE x",
+            "a b",
+            "1abc",
+            "db.",
+            "`a`b`",
+            "a.b.c",
+        ] {
+            assert!(ClickhouseLogger::from_conf(&conf(bad)).is_err(), "{bad:?}");
+        }
+        let missing = json!({"endpoint_addr": "http://ch:8123"});
+        assert!(ClickhouseLogger::from_conf(&missing).is_err());
     }
 }
