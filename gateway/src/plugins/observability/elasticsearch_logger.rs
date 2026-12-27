@@ -113,13 +113,13 @@ impl EsSink {
         };
         let res = match res {
             Ok(r) => r,
-            Err(e) => return fail(e.to_string()),
+            Err(e) => return fail(e.without_url().to_string()),
         };
         let status = res.status().as_u16();
-        let body = res.text().await.unwrap_or_default();
         if status != 200 {
-            return fail(format!("server returned status: {status}, body: {body}"));
+            return fail(format!("server returned status: {status}"));
         }
+        let body = res.text().await.unwrap_or_default();
         let number = serde_json::from_str::<Value>(&body)
             .ok()
             .and_then(|v| v["version"]["number"].as_str().map(str::to_string));
@@ -148,46 +148,84 @@ impl EsSink {
     }
 }
 
-/// The outcome of a bulk answer with `"errors": true`: which entries to
-/// send again (429 and 5xx), and a summary without the documents.
-fn bulk_failures(answer: &Value, sent: usize) -> SendError {
-    let Some(items) = answer["items"].as_array() else {
-        // nothing tells which documents went in: resending could double them
-        return SendError::Some {
-            message: format!("bulk answer reports errors without items for {sent} documents"),
-            retry: Vec::new(),
-        };
-    };
+// Bulk actions have no stable document IDs. Without an authoritative answer,
+// report the loss of confirmation, but do not replay possibly accepted entries.
+fn unconfirmed(sent: usize) -> SendError {
+    SendError::Some {
+        message: format!("elasticsearch bulk delivery unconfirmed for {sent} documents (invalid or incomplete response)"),
+        retry: Vec::new(),
+    }
+}
+
+fn bulk_result(body: &[u8], sent: usize) -> Result<(), SendError> {
+    let invalid = || unconfirmed(sent);
+    let answer: Value = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let errors = answer["errors"].as_bool().ok_or_else(invalid)?;
+    if !errors && answer.get("items").is_none() {
+        return Ok(()); // explicit success summary
+    }
+    // Only a complete list gives us reliable positions for selective retries.
+    let items = answer["items"]
+        .as_array()
+        .filter(|a| a.len() == sent)
+        .ok_or_else(invalid)?;
     let mut retry = Vec::new();
     let mut failed = 0;
-    let mut kinds: Vec<String> = Vec::new();
-    for (i, item) in items.iter().enumerate().take(sent) {
-        // {"index": {...}}, {"create": {...}}: one action per item
-        let Some(result) = item.as_object().and_then(|o| o.values().next()) else {
-            continue;
-        };
-        let status = result["status"].as_u64().unwrap_or(0);
-        if (200..300).contains(&status) {
+    let mut kinds = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let action = item
+            .as_object()
+            .filter(|o| o.len() == 1)
+            .ok_or_else(invalid)?;
+        let result = action
+            .get("index")
+            .or_else(|| action.get("create"))
+            .ok_or_else(invalid)?;
+        let status = result["status"]
+            .as_u64()
+            .filter(|s| (200..600).contains(s))
+            .ok_or_else(invalid)?;
+        if status < 300 {
+            if !result["error"].is_null() {
+                return Err(invalid());
+            }
             continue;
         }
         failed += 1;
         if status == 429 || status >= 500 {
             retry.push(i);
         }
-        let kind = result["error"]["type"].as_str().unwrap_or("unknown");
-        let label = format!("{status} {kind}");
-        if !kinds.contains(&label) {
-            kinds.push(label);
+        // Bound the summary even if every entry carries a different error.
+        if kinds.len() < 16 {
+            let kind = result["error"]["type"]
+                .as_str()
+                .filter(|s| {
+                    !s.is_empty()
+                        && s.len() <= 96
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-' | b'.'))
+                })
+                .unwrap_or("unknown");
+            let label = format!("{status} {kind}");
+            if !kinds.contains(&label) {
+                kinds.push(label);
+            }
         }
     }
-    SendError::Some {
+    if (errors && failed == 0) || (!errors && failed > 0) {
+        return Err(invalid());
+    }
+    if !errors {
+        return Ok(());
+    }
+    Err(SendError::Some {
         message: format!(
             "elasticsearch refused {failed} of {sent} documents ({}), {} to retry",
             kinds.join(", "),
             retry.len()
         ),
         retry,
-    }
+    })
 }
 
 impl Sink for EsSink {
@@ -213,21 +251,15 @@ impl Sink for EsSink {
                 .body(Self::bulk(entries, version.as_deref()))
                 .send()
                 .await
-                .map_err(|e| SendError::All(e.to_string()))?;
+                .map_err(|e| SendError::All(e.without_url().to_string()))?;
             let status = res.status().as_u16();
-            let body = res.text().await.unwrap_or_default();
             if status != 200 {
                 return Err(SendError::All(format!(
-                    "elasticsearch server returned status: {status}, body: {body}"
+                    "elasticsearch server returned status: {status}"
                 )));
             }
-            // 200 also answers a bulk whose documents were refused one by one
-            match serde_json::from_str::<Value>(&body) {
-                Ok(answer) if answer["errors"] == Value::Bool(true) => {
-                    Err(bulk_failures(&answer, entries.len()))
-                }
-                _ => Ok(()),
-            }
+            let body = res.bytes().await.map_err(|_| unconfirmed(entries.len()))?;
+            bulk_result(&body, entries.len())
         })
     }
 }
@@ -352,7 +384,7 @@ mod tests {
             if raw.starts_with("GET") {
                 http_response(200, &[], r#"{"version":{"number":"6.8.0"}}"#)
             } else {
-                http_response(200, &[], "{}")
+                http_response(200, &[], r#"{"errors":false}"#)
             }
         });
         let conf = json!({"endpoint_addr": format!("http://{addr}"), "field": {"index": "x"},
@@ -399,7 +431,7 @@ mod tests {
             .send(&[json!({"index": "i", "doc": {}})], 1)
             .await
             .unwrap_err();
-        assert_eq!(err, "elasticsearch server returned status: 400, body: bad");
+        assert_eq!(err, "elasticsearch server returned status: 400");
     }
 
     fn bulk_sink(answer: &'static str) -> (EsSink, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
@@ -487,5 +519,108 @@ mod tests {
         ] {
             assert!(ElasticsearchLogger::from_conf(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn inconsistent_bulk_results_are_unconfirmed() {
+        for body in [
+            r#"{"errors":false,"items":[{"index":{"status":429}}]}"#,
+            r#"{"errors":true,"items":[{"index":{"status":201}}]}"#,
+            r#"{"errors":true,"items":[{"index":{"status":500},"create":{"status":201}}]}"#,
+            r#"{"errors":false,"items":[{"index":{"status":201,"error":{"type":"failed"}}}]}"#,
+            r#"{"errors":true}"#,
+            r#"{"errors":false,"items":[]}"#,
+        ] {
+            assert_eq!(bulk_result(body.as_bytes(), 1), Err(unconfirmed(1)));
+        }
+    }
+
+    fn review_entries(n: usize) -> Vec<Value> {
+        (0..n)
+            .map(|i| json!({"index":"test","doc":{"id":i}}))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn review_unconfirmed_200_is_reported_without_blind_replay() {
+        for body in [
+            "",
+            "non-JSON response",
+            "{}",
+            r#"{"errors":"true"}"#,
+            r#"{"errors":true"#,
+        ] {
+            let (sink, _) = bulk_sink(body);
+            let result = sink.send_items(&review_entries(2), 2).await;
+            assert!(
+                matches!(&result,Err(SendError::Some{retry,..}) if retry.is_empty()),
+                "unexpected result for {body:?}: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn review_no_positional_retry_when_items_do_not_match_documents() {
+        for body in [
+            r#"{"errors":true,"items":[{"index":{"status":429}}]}"#,
+            r#"{"errors":true,"items":[{"index":{"status":503}},{"index":{"status":201}},{"index":{"status":201}}]}"#,
+            r#"{"errors":true,"items":[{},{"index":{"status":429}}]}"#,
+            r#"{"errors":true,"items":[{"index":{"status":601}},{"index":{"status":201}}]}"#,
+        ] {
+            let (sink, _) = bulk_sink(body);
+            let result = sink.send_items(&review_entries(2), 2).await;
+            assert!(
+                matches!(&result,Err(SendError::Some{retry,..}) if retry.is_empty()),
+                "unreliable positions: {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn review_http_error_summary_does_not_include_the_response_body() {
+        let (addr, _) = http_server(|raw| {
+            if raw.starts_with("GET") {
+                http_response(200, &[], r#"{"version":{"number":"8.0.0"}}"#)
+            } else {
+                http_response(
+                    400,
+                    &[],
+                    r#"{"error":{"type":"parse_exception","reason":"fixture-reason"},"document":"fixture-doc"}"#,
+                )
+            }
+        });
+        let sink = EsSink {
+            endpoints: vec![format!("http://{addr}")],
+            headers: Default::default(),
+            client: reqwest::Client::new(),
+            version: OnceCell::new(),
+        };
+        let err = sink.send(&review_entries(1), 1).await.unwrap_err();
+        assert!(err.contains("400"));
+        assert!(
+            !err.contains("fixture-"),
+            "the response body reached the log message"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_only_short_error_codes_go_into_item_summaries() {
+        let (sink, _) = bulk_sink(
+            r#"{"errors":true,"items":[{"index":{"status":400,"error":{"type":"exception: fixture-text","reason":"fixture-reason"}}}]}"#,
+        );
+        let err = sink.send(&review_entries(1), 1).await.unwrap_err();
+        assert!(err.contains("400"));
+        assert!(!err.contains("fixture-"));
+    }
+
+    #[tokio::test]
+    async fn review_valid_results_keep_document_order_and_retry_only_transient_items() {
+        let (sink, _) = bulk_sink(
+            r#"{"errors":true,"items":[{"index":{"status":201}},{"index":{"status":429}},{"index":{"status":400}},{"index":{"status":502}}]}"#,
+        );
+        let err = sink.send_items(&review_entries(4), 4).await.unwrap_err();
+        assert!(matches!(err, SendError::Some{retry,..} if retry==[1,3]));
+        let (sink, _) = bulk_sink(r#"{"errors":false}"#);
+        sink.send_items(&review_entries(4), 4).await.unwrap();
     }
 }

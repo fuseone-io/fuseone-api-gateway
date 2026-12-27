@@ -89,8 +89,8 @@ pub type SinkFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send
 pub enum SendError {
     /// Nothing is known to have been delivered: the batch is sent again.
     All(String),
-    /// The receiver answered for each entry: only those at `retry` are
-    /// sent again, the others were accepted or refused for good.
+    /// Only positions in `retry` may be sent again. An empty list also
+    /// covers an ambiguous delivery that must not be replayed.
     Some { message: String, retry: Vec<usize> },
 }
 
@@ -218,7 +218,6 @@ async fn process(
     sink: Arc<dyn Sink>,
     backlog: &'static Backlog,
 ) {
-    let total = batch.len();
     let mut pending = batch;
     let mut failures = 0;
     loop {
@@ -229,14 +228,21 @@ async fn process(
         let message = match error {
             SendError::All(message) => message,
             SendError::Some { message, retry } => {
-                // the rest was accepted, or refused for good: never resent
-                let mut kept = Vec::with_capacity(retry.len());
+                // Free slots immediately, including when the remaining
+                // documents will spend a long time waiting for a retry.
+                let before = pending.len();
+                let mut keep = vec![false; before];
                 for i in retry {
-                    if let Some(e) = pending.get(i) {
-                        kept.push(e.clone());
+                    if let Some(slot) = keep.get_mut(i) {
+                        *slot = true;
                     }
                 }
-                pending = kept;
+                let mut keep = keep.into_iter();
+                pending.retain(|_| keep.next().unwrap_or(false));
+                pending.shrink_to_fit();
+                backlog
+                    .pending
+                    .fetch_sub(before - pending.len(), Ordering::Relaxed);
                 message
             }
         };
@@ -257,7 +263,7 @@ async fn process(
         }
         tokio::time::sleep(conf.retry_delay).await;
     }
-    backlog.pending.fetch_sub(total, Ordering::Relaxed);
+    backlog.pending.fetch_sub(pending.len(), Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -453,5 +459,60 @@ mod tests {
         ] {
             assert!(BatchConf::from_conf("p", "x", &bad).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn review_only_unresolved_entries_reserve_backlog_during_retries() {
+        struct Outcomes {
+            backlog: &'static Backlog,
+            seen: Mutex<Vec<(Vec<Value>, usize)>>,
+        }
+        impl Sink for Outcomes {
+            fn send<'a>(&'a self, _: &'a [Value], _: usize) -> SinkFuture<'a> {
+                unreachable!()
+            }
+            fn send_items<'a>(&'a self, entries: &'a [Value], _: usize) -> ItemsFuture<'a> {
+                Box::pin(async move {
+                    let mut seen = self.seen.lock().unwrap();
+                    seen.push((
+                        entries.to_vec(),
+                        self.backlog.pending.load(Ordering::SeqCst),
+                    ));
+                    match seen.len() {
+                        1 => Err(SendError::Some {
+                            message: "two temporary failures".into(),
+                            retry: vec![1, 3],
+                        }),
+                        2 => Err(SendError::All("transport error".into())),
+                        3 => Err(SendError::Some {
+                            message: "one temporary failure".into(),
+                            retry: vec![1],
+                        }),
+                        _ => Ok(()),
+                    }
+                })
+            }
+        }
+        let backlog = backlog();
+        let entries = vec![json!("a"), json!("b"), json!("c"), json!("d")];
+        backlog.pending.store(entries.len(), Ordering::SeqCst);
+        let sink = Arc::new(Outcomes {
+            backlog,
+            seen: Mutex::default(),
+        });
+        let mut opts = conf(4);
+        opts.max_retry_count = 3;
+        opts.retry_delay = Duration::ZERO;
+        process(entries.clone(), Arc::new(opts), sink.clone(), backlog).await;
+        assert_eq!(
+            *sink.seen.lock().unwrap(),
+            [
+                (entries, 4),
+                (vec![json!("b"), json!("d")], 2),
+                (vec![json!("b"), json!("d")], 2),
+                (vec![json!("d")], 1)
+            ]
+        );
+        assert_eq!(backlog.pending.load(Ordering::SeqCst), 0);
     }
 }
