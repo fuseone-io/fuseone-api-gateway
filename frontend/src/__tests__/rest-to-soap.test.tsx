@@ -112,8 +112,8 @@ describe("WSDL import", () => {
     const [get, ping] = result.operations
     expect(get).toMatchObject({ name: "GetUser", fields: ["id", "first.name"], soapAction: "urn:users/GetUser", soapVersion: "1.2" })
     expect(get.envelope).toContain("<ns:GetUser>")
-    expect(get.envelope).toContain("<ns:id>${$.id}</ns:id>")
-    expect(get.envelope).toContain("<ns:first.name>${$['first.name']}</ns:first.name>")
+    expect(get.envelope).toContain("<id>${$.id}</id>")
+    expect(get.envelope).toContain("<first.name>${$['first.name']}</first.name>")
     expect(get.envelope).toContain("http://www.w3.org/2003/05/soap-envelope")
     expect(ping).toMatchObject({ name: "Ping", fields: ["text"], soapAction: "urn:users/Ping", soapVersion: "1.1" })
     expect(ping.envelope).toContain("<ns:Ping>")
@@ -204,5 +204,41 @@ describe("body-transformer", () => {
       "max_body_size",
     ])
     expect(PLUGIN_DOCS["body-transformer"].overview).toMatch(/^Not run by the API Gateway/)
+  })
+})
+
+describe("review155: WSDL wire names", () => {
+  it("respects the schema's namespace and local element qualification", () => {
+    const source = WSDL.replace("xmlns:tns=", 'xmlns:msg="urn:payload" xmlns:tns=')
+      .replace('<xs:schema targetNamespace="urn:users">', '<xs:schema targetNamespace="urn:payload">')
+      .replace('element="tns:GetUser"', 'element="msg:GetUser"')
+      .replace('name="first.name"', 'form="qualified" name="first.name"')
+    const doc = xml(parseWsdl(source)!.operations[0].envelope)
+    const op = doc.getElementsByTagNameNS("urn:payload", "GetUser")[0]
+    expect(op?.localName).toBe("GetUser")
+    expect(op.children[0].namespaceURI).toBeNull()
+    expect(op.children[1].namespaceURI).toBe("urn:payload")
+  })
+
+  it("keeps actions for identically named operations of different port types separate", () => {
+    const source = WSDL.replace("</definitions>", `
+      <portType name="Admin"><operation name="Ping"><input message="tns:PingIn"/></operation></portType>
+      <binding name="Admin12" type="tns:Admin"><soap12:binding transport="http://schemas.xmlsoap.org/soap/http"/>
+        <operation name="Ping"><soap12:operation soapAction="urn:admin/Ping"/></operation>
+      </binding></definitions>`)
+    const pings = parseWsdl(source)!.operations.filter(op => op.name === "Ping")
+    expect(pings.map(p => [p.soapVersion, p.soapAction])).toEqual([["1.1", "urn:users/Ping"], ["1.2", "urn:admin/Ping"]])
+  })
+
+  it("offers both SOAP bindings for the same operation", () => {
+    const source = WSDL.replace('<operation name="Ping"><soap:operation',
+      '<operation name="GetUser"><soap:operation soapAction="urn:legacy"/></operation><operation name="Ping"><soap:operation')
+    const choices = parseWsdl(source)!.operations.filter(op => op.name === "GetUser")
+    expect(choices.map(op => op.soapAction)).toEqual(["urn:users/GetUser", "urn:legacy"])
+  })
+
+  it("takes the SOAP version from the binding even without an action", () => {
+    const source = WSDL.replace('<soap12:operation soapAction="urn:users/GetUser"/>', "")
+    expect(parseWsdl(source)!.operations[0].soapVersion).toBe("1.2")
   })
 })

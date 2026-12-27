@@ -100,13 +100,13 @@ export default function RestToSoapEditor({ config, onChange, readOnly }: CustomE
                     </p>
                     {wsdl.operations.map((op) => (
                       <button
-                        key={op.name}
+                        key={JSON.stringify([op.binding, op.name, op.inputMessage])}
                         type="button"
                         className="w-full text-left p-2 rounded-md hover:bg-accent text-sm flex items-center gap-2"
                         onClick={() => applyOperation(op)}
                       >
                         <Badge variant="outline" className="text-[10px]">{op.name}</Badge>
-                        <span className="text-xs text-muted-foreground">SOAP {op.soapVersion}</span>
+                        <span className="text-xs text-muted-foreground">SOAP {op.soapVersion} · {op.binding} {op.soapAction}</span>
                         <ChevronRight className="h-3 w-3 ml-auto" />
                       </button>
                     ))}
@@ -235,17 +235,15 @@ export default function RestToSoapEditor({ config, onChange, readOnly }: CustomE
               disabled={readOnly}
             />
           </div>
-          <div className="flex items-center gap-2">
-            <Label htmlFor="soap-charset" className="text-xs shrink-0">Charset</Label>
-            <Input
-              id="soap-charset"
-              value={charset}
-              onChange={(e) => update({ charset: e.target.value })}
-              placeholder="utf-8"
-              className="h-7 text-xs font-mono"
-              disabled={readOnly}
-            />
-          </div>
+          <p className="text-xs text-muted-foreground">The envelope is sent as UTF-8.</p>
+          {charset && charset.toLowerCase() !== "utf-8" && (
+            <div role="alert" className="flex items-center gap-2 text-xs text-destructive">
+              <span>Unsupported charset {charset}: the gateway refuses it.</span>
+              <Button type="button" size="sm" variant="outline" className="h-6 text-xs" disabled={readOnly} onClick={() => update({ charset: "" })}>
+                Use UTF-8
+              </Button>
+            </div>
+          )}
         </div>
 
         <Separator />

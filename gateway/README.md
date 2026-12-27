@@ -1414,7 +1414,7 @@ script's. Priority 395: after http-callout (405) and script (400).
 | `envelope` | the envelope template (required) |
 | `soap_version` | `1.1` (the default) or `1.2` |
 | `soap_action` | the action template; none sent without it |
-| `charset` | `utf-8`: the Content-Type's charset (a name: letters, digits, `-_.:+`) |
+| `charset` | Only `utf-8` (case-insensitive). Use UTF-8 in the XML declaration too. |
 | `preserve_query` | false: send the request's query string |
 | `escape` | true: XML-escape values. Off, a client can add elements to the envelope |
 | `max_body_size` | 1048576 (up to 64 MiB) |
@@ -1439,7 +1439,7 @@ The status is chosen with the headers, before the body is read:
 
 - An XML answer with status 500 (a SOAP fault) gets `fault_status`: 502 by default,
   200 to 599.
-- A body that is not well-formed XML keeps the status, with
+- When the XML reader reports a parse error, the response keeps its status, with
   `{"error_msg": "the upstream's answer is not valid XML: ..."}` as its body, and a
   warning in the log.
 - An answer over `max_body_size` (8 MiB by default, up to 64 MiB, counted after

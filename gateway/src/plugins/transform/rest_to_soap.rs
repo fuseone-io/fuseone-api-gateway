@@ -52,8 +52,8 @@ struct Conf {
     /// Template of the SOAP action.
     #[schemars(length(min = 1))]
     soap_action: Option<String>,
-    /// Charset named in the Content-Type sent.
-    #[schemars(extend("default" = "utf-8"))]
+    /// The rendered XML is always sent as UTF-8.
+    #[schemars(extend("default" = "utf-8", "pattern" = "^[uU][tT][fF]-8$"))]
     charset: Option<String>,
     /// Keep the request's query string.
     #[schemars(extend("default" = false))]
@@ -149,7 +149,7 @@ impl Template {
             let end = source[i..].find('}').map_or(source.len(), |e| i + e + 1);
             return Err(format!(
                 "Gravitee expression `{}` is not supported: use ${{$.path}} or the gateway's variables",
-                &source[i..end.min(i + 80)]
+                clip(&source[i..end])
             ));
         }
         let mut segs = Vec::new();
@@ -359,13 +359,8 @@ impl RestToSoap {
             Some(_) => return Err(invalid(NAME, "soap_version must be 1.1 or 1.2")),
         };
         let charset = c.charset.unwrap_or_else(|| "utf-8".into());
-        if charset.is_empty()
-            || charset.len() > 40
-            || !charset
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'+'))
-        {
-            return Err(invalid(NAME, "charset must be a charset name"));
+        if !charset.eq_ignore_ascii_case("utf-8") {
+            return Err(invalid(NAME, "charset must be UTF-8"));
         }
         let max_body = c.max_body_size.unwrap_or(DEFAULT_MAX_BODY);
         if !(1..=MAX_BODY).contains(&max_body) {
@@ -670,12 +665,12 @@ mod tests {
         // SOAP 1.2: the action in the Content-Type, the client's SOAPAction removed
         let mut v12 = conf.clone();
         v12["soap_version"] = json!("1.2");
-        v12["charset"] = json!("ISO-8859-1");
+        v12["charset"] = json!("UTF-8");
         v12["preserve_query"] = json!(true);
         let (_, ctx) = run(v12, &req, Some(r#"{"id": 7, "op": "User"}"#));
         assert_eq!(
             header(&ctx, "content-type").as_deref(),
-            Some("application/soap+xml; charset=ISO-8859-1; action=\"urn:Get/User\"")
+            Some("application/soap+xml; charset=UTF-8; action=\"urn:Get/User\"")
         );
         assert_eq!(header(&ctx, "soapaction"), None);
         assert!(ctx
@@ -777,5 +772,19 @@ mod tests {
         ctx.upstream_body = Some(bytes::Bytes::from(vec![b' '; 17]));
         let out = p.access(&req.info(), &mut ctx, &Consumers::default());
         assert_eq!(status(&out), Some(413));
+    }
+
+    #[test]
+    fn review155_rejects_invalid_templates_with_unicode_diagnostics() {
+        let bad = format!("{{#{}á}}", "x".repeat(77));
+        assert!(Template::parse(&bad).is_err());
+    }
+
+    #[test]
+    fn review155_refuses_a_charset_that_does_not_match_the_wire_bytes() {
+        for charset in ["UTF-16", "ISO-8859-1"] {
+            let conf = json!({"envelope": "<n>café</n>", "charset": charset});
+            assert!(RestToSoap::from_conf(&conf).is_err());
+        }
     }
 }

@@ -5206,7 +5206,8 @@
         },
         "charset": {
           "default": "utf-8",
-          "description": "Charset named in the Content-Type sent.",
+          "description": "The rendered XML is always sent as UTF-8.",
+          "pattern": "^[uU][tT][fF]-8$",
           "type": "string"
         },
         "envelope": {
