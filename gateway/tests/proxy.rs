@@ -121,8 +121,14 @@ fn serve_connection(stream: TcpStream) {
             } else {
                 ""
             };
+            // /vary/... answers varying on the encoding
+            let vary = if path.contains("/vary/") {
+                "vary: Accept-Encoding\r\n"
+            } else {
+                ""
+            };
             format!(
-                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{user}content-length: {}\r\n\r\n{}",
+                "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\n{user}{vary}content-length: {}\r\n\r\n{}",
                 payload.len(),
                 payload
             )
@@ -1303,6 +1309,68 @@ fn wave1_config(upstream: u16) -> Value {
         ],
         "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
     })
+}
+
+#[test]
+fn review149_cors_keeps_origin_after_rewrite_and_gzip() {
+    let up = json!({"nodes":{format!("127.0.0.1:{}",start_echo_upstream()):1}});
+    let cors = json!({"allow_origins_by_regex":["^https://a[.]test$"]});
+    let gw = start_gateway(json!({"routes":[
+        {"id":"vr","uri":"/rewritten","upstream":up,"plugins":{
+            "cors":cors,"response-rewrite":{"headers":{"set":{"Vary":"Accept-Language"}}}
+        }},
+        {"id":"vg","uri":"/vary/gzip","upstream":up,"plugins":{
+            "cors":cors,"gzip":{"types":["application/json"],"min_length":1,"vary":true}
+        }}
+    ]}));
+    let c = client();
+    for (path, want) in [
+        ("/rewritten", "Accept-Language, Origin"),
+        ("/vary/gzip", "Accept-Encoding, Origin"),
+    ] {
+        for origin in ["https://a.test", "https://b.test"] {
+            let r = c
+                .get(format!("{}{path}", gw.base))
+                .header("origin", origin)
+                .send()
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            assert_eq!(
+                r.headers().get_all("vary").iter().collect::<Vec<_>>(),
+                [want],
+                "{path} {origin}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cors_by_regex_varies_on_origin_with_the_upstream_vary() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "cors-regex", "uri": "/vary/*", "upstream": up,
+         "plugins": {"cors": {"allow_origins_by_regex": ["^https://[ab][.]test$"]}}}
+    ]}));
+    let c = client();
+    for origin in ["https://a.test", "https://b.test"] {
+        let r = c
+            .get(format!("{}/vary/x", gw.base))
+            .header("origin", origin)
+            .send()
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["access-control-allow-origin"], origin);
+        let vary: Vec<_> = r.headers().get_all("vary").iter().collect();
+        assert_eq!(vary, ["Accept-Encoding, Origin"], "{origin}");
+    }
+    // an origin the regex refuses: no CORS headers, the same Vary
+    let r = c
+        .get(format!("{}/vary/x", gw.base))
+        .header("origin", "https://c.test")
+        .send()
+        .unwrap();
+    assert!(r.headers().get("access-control-allow-origin").is_none());
+    assert_eq!(r.headers()["vary"], "Accept-Encoding, Origin");
 }
 
 #[test]

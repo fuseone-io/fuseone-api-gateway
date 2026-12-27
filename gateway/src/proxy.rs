@@ -311,6 +311,38 @@ fn apply_response_headers(h: &mut ResponseHeader, p: &PluginCtx) -> Result<()> {
     Ok(())
 }
 
+/// Merge after header filters: response-rewrite can replace Vary and gzip
+/// can append another line. Keep the first spelling of each field name.
+fn merge_vary(h: &mut ResponseHeader, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut merged = Vec::new();
+    for name in h
+        .headers
+        .get_all("vary")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .chain(names.iter().map(String::as_str))
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        if name == "*" {
+            merged.clear();
+            merged.push("*");
+            break;
+        }
+        if seen.insert(name.to_ascii_lowercase()) {
+            merged.push(name);
+        }
+    }
+    let value = merged.join(", ");
+    h.insert_header("vary", value)?;
+    Ok(())
+}
+
 /// The request as plugins see it, for the phases after routing.
 fn request_info<'a>(
     req: &'a RequestHeader,
@@ -700,6 +732,7 @@ async fn send_reply(session: &mut Session, reply: Reply, ctx: &mut Ctx) -> Resul
             }
         }
     }
+    merge_vary(&mut h, &ctx.plugin.response_vary)?;
     h.remove_header("transfer-encoding");
     h.insert_header("content-length", body.len().to_string())?;
     let empty = body.is_empty();
@@ -744,6 +777,7 @@ async fn send_streamed(
         );
         pipeline::header_filters(&info, &mut h, &mut ctx.plugin).await
     };
+    merge_vary(&mut h, &ctx.plugin.response_vary)?;
     note_response_encoding(&mut ctx.plugin, &h);
     if let Some(filters) = filters {
         let mut whole = Vec::new();
@@ -1520,7 +1554,7 @@ impl ProxyHttp for Gateway {
                 ctx.gzip = Some(Gzip::new(level));
             }
         }
-        Ok(())
+        merge_vary(resp, &ctx.plugin.response_vary)
     }
 
     fn response_body_filter(
@@ -1735,6 +1769,51 @@ fn client_went_away(e: &pingora::Error) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    fn vary_after(upstream: &[&str], names: &[&str]) -> Vec<String> {
+        let mut h = super::ResponseHeader::build(200, None).unwrap();
+        for v in upstream {
+            h.append_header("vary", *v).unwrap();
+        }
+        let names: Vec<String> = names.iter().map(|n| n.to_string()).collect();
+        super::merge_vary(&mut h, &names).unwrap();
+        h.headers
+            .get_all("vary")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn review149_normalizes_repeated_vary_names_only_when_merging() {
+        let lines = ["Accept-Encoding, origin", "Origin, ACCEPT-ENCODING"];
+        assert_eq!(vary_after(&lines, &[]), lines);
+        assert_eq!(vary_after(&lines, &["Origin"]), ["Accept-Encoding, origin"]);
+        assert_eq!(vary_after(&["Origin, ORIGIN"], &["Origin"]), ["Origin"]);
+    }
+
+    #[test]
+    fn vary_names_merge_with_the_response_ones() {
+        assert_eq!(vary_after(&[], &["Origin"]), ["Origin"]);
+        assert_eq!(
+            vary_after(&["Accept-Encoding"], &["Origin"]),
+            ["Accept-Encoding, Origin"]
+        );
+        // several lines become one; names already there are not repeated
+        assert_eq!(
+            vary_after(&["Accept-Encoding", "origin"], &["Origin"]),
+            ["Accept-Encoding, origin"]
+        );
+        assert_eq!(
+            vary_after(&["Accept-Encoding, Origin"], &["Origin", "Origin"]),
+            ["Accept-Encoding, Origin"]
+        );
+        // `*` already varies on everything
+        assert_eq!(vary_after(&["*"], &["Origin"]), ["*"]);
+        // nothing to add: the response is left as it is
+        assert_eq!(vary_after(&["a", "b"], &[]), ["a", "b"]);
+        assert!(vary_after(&[], &[]).is_empty());
+    }
 
     #[test]
     fn the_logging_phase_runs_before_the_verdict() {
