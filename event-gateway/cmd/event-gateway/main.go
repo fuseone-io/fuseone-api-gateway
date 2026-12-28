@@ -128,14 +128,19 @@ func main() {
 
 	cgHandler := handler.NewConsumerGroupsHandler(configMgr, logger)
 
-	// Internal endpoints (not published on fuseone-gw)
-	r.Get("/health", handler.NewHealthHandler(pool, providerPool, configMgr).Handle)
-	r.Post("/internal/reload", handler.NewReloadHandler(configMgr).Handle)
-	r.Get("/internal/metrics", handler.NewMetricsHandler(collector).Handle)
-	r.Route("/internal/event-apis/{id}/consumer-groups", func(r chi.Router) {
-		r.Get("/", cgHandler.List)
-		r.Get("/{groupId}", cgHandler.Describe)
-		r.Post("/{groupId}/reset", cgHandler.ResetOffsets)
+	mountOps(r, opsDeps{
+		token: cfg.Server.InternalToken,
+		health: handler.NewHealth(handler.HealthDeps{
+			DB:          pool,
+			RulesLoaded: access.Loaded,
+			EventAPIs:   configMgr.ListAll,
+		}),
+		reload:        handler.NewReloadHandler(configMgr).Handle,
+		metrics:       handler.NewMetricsHandler(collector).Handle,
+		listGroups:    cgHandler.List,
+		describeGroup: cgHandler.Describe,
+		resetGroup:    cgHandler.ResetOffsets,
+		logger:        logger,
 	})
 
 	mountTopics(r, topicDeps{

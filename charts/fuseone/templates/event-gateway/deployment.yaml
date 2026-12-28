@@ -23,6 +23,9 @@ spec:
         {{- with include (print $.Template.BasePath "/event-gateway/key-secret.yaml") . | trim }}
         checksum/event-gateway-key: {{ . | sha256sum }}
         {{- end }}
+        {{- with include "fuseone.eventGateway.internalTokenChecksum" . }}
+        checksum/event-gateway-internal-token: {{ . }}
+        {{- end }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -49,12 +52,17 @@ spec:
             - name: FUSEONE_EVENT_GATEWAY_KEY
               valueFrom:
                 secretKeyRef: {name: {{ include "fuseone.eventGateway.keySecretName" . }}, key: gateway-key}
+            - name: FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ include "fuseone.eventGateway.internalTokenSecretName" . }}, key: internal-token}
             {{- with .Values.eventGateway.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
+          # Liveness checks only the process; readiness also PostgreSQL, the
+          # access rules and the brokers.
           livenessProbe:
             httpGet:
-              path: /health
+              path: /health/live
               port: http
             initialDelaySeconds: 10
             periodSeconds: 15

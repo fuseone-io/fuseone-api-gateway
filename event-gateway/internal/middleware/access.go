@@ -92,6 +92,13 @@ func (a *Access) Load(perms []model.EventApiPermission) {
 	a.logger.Info("access rules loaded", zap.Int("count", len(perms)))
 }
 
+// Loaded says whether the rules have been loaded once.
+func (a *Access) Loaded() bool {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.loaded
+}
+
 // Check says whether consumer ("" for none) may do action on the Event API.
 func (a *Access) Check(api uuid.UUID, consumer string, action Action) *Denied {
 	d, _ := a.check(api, consumer, action)

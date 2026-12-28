@@ -222,6 +222,15 @@ eventGateway:
     gatewayKey: ""
     # Or an existing Secret with the key in `gateway-key`.
     gatewayKeySecret: ""
+    # The token the backend sends to the Event Gateway's operational
+    # endpoints (/internal/*). Empty: the chart generates one and keeps it
+    # across upgrades (helm upgrade reads it back). Tools that render the
+    # chart without the cluster (helm template, GitOps) generate a new one
+    # each time: set it here, or use an existing Secret. At least 32
+    # characters, and not the gatewayKey.
+    internalToken: ""
+    # Or an existing Secret with the token in `internal-token`.
+    internalTokenSecret: ""
 
   # distroless nonroot (65532); on OpenShift set podSecurityContext.fsGroup to null
   podSecurityContext:

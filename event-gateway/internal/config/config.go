@@ -25,26 +25,47 @@ type ServerConfig struct {
 	// GatewayKey is the key fuseone-gw sends with every Event API request
 	// (FUSEONE_EVENT_GATEWAY_KEY, the same value in both).
 	GatewayKey string `mapstructure:"gateway_key"`
+	// InternalToken is the bearer token the backend sends to the
+	// operational endpoints, /internal/* (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN,
+	// the same value in both). It must differ from GatewayKey.
+	InternalToken string `mapstructure:"internal_token"`
 }
 
-// MinGatewayKeyLen counts Unicode code points, as in the Helm chart.
+// MinGatewayKeyLen counts Unicode code points, as in the Helm chart. The
+// internal token has the same minimum.
 const MinGatewayKeyLen = 32
 
-// The key travels in an HTTP request header.
+// The key and the token travel in HTTP request headers.
 var gatewayKeyControl = regexp.MustCompile(`[[:cntrl:]]`)
 
 // Validate checks what the server needs to start.
 func (c *Config) Validate() error {
-	k := c.Server.GatewayKey
+	if err := validateSecret("FUSEONE_EVENT_GATEWAY_KEY",
+		"the key fuseone-gw sends with every Event API request", c.Server.GatewayKey); err != nil {
+		return err
+	}
+	if err := validateSecret("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN",
+		"the token the backend sends to the operational endpoints", c.Server.InternalToken); err != nil {
+		return err
+	}
+	if c.Server.InternalToken == c.Server.GatewayKey {
+		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN must differ from FUSEONE_EVENT_GATEWAY_KEY")
+	}
+	return nil
+}
+
+// validateSecret applies the rules of a secret sent in an HTTP header. The
+// errors name the variable, never its value.
+func validateSecret(name, what, v string) error {
 	switch {
-	case k == "":
-		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY is required: the key fuseone-gw sends with every Event API request (for example: openssl rand -hex 32)")
-	case strings.TrimSpace(k) != k:
-		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY must not start or end with whitespace")
-	case !utf8.ValidString(k) || gatewayKeyControl.MatchString(k):
-		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY must be valid UTF-8 without ASCII control characters")
-	case utf8.RuneCountInString(k) < MinGatewayKeyLen:
-		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY must be at least %d characters", MinGatewayKeyLen)
+	case v == "":
+		return fmt.Errorf("%s is required: %s (for example: openssl rand -hex 32)", name, what)
+	case strings.TrimSpace(v) != v:
+		return fmt.Errorf("%s must not start or end with whitespace", name)
+	case !utf8.ValidString(v) || gatewayKeyControl.MatchString(v):
+		return fmt.Errorf("%s must be valid UTF-8 without ASCII control characters", name)
+	case utf8.RuneCountInString(v) < MinGatewayKeyLen:
+		return fmt.Errorf("%s must be at least %d characters", name, MinGatewayKeyLen)
 	}
 	return nil
 }
@@ -100,6 +121,7 @@ func Load() (*Config, error) {
 	// Map env vars to config keys
 	_ = v.BindEnv("server.port", "SERVER_PORT")
 	_ = v.BindEnv("server.gateway_key", "FUSEONE_EVENT_GATEWAY_KEY")
+	_ = v.BindEnv("server.internal_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")
 	_ = v.BindEnv("database.host", "DB_HOST")
 	_ = v.BindEnv("database.port", "DB_PORT")
 	_ = v.BindEnv("database.name", "DB_NAME")
