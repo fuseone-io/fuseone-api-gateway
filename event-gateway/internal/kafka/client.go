@@ -12,13 +12,14 @@ import (
 )
 
 // NewClient builds a client for the connection, with its security
-// settings. The caller owns it and closes it.
-func NewClient(conn model.KafkaConnection) (*kgo.Client, error) {
+// settings and opts. The caller owns it and closes it.
+func NewClient(conn model.KafkaConnection, opts ...kgo.Opt) (*kgo.Client, error) {
 	security, err := SecurityOpts(conn)
 	if err != nil {
 		return nil, err
 	}
-	client, err := kgo.NewClient(append([]kgo.Opt{kgo.SeedBrokers(conn.Brokers...)}, security...)...)
+	all := append([]kgo.Opt{kgo.SeedBrokers(conn.Brokers...)}, opts...)
+	client, err := kgo.NewClient(append(all, security...)...)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka client: %w", err)
 	}

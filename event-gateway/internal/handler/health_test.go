@@ -231,7 +231,7 @@ func TestReadinessWithUnavailableNATSAtStartup(t *testing.T) {
         false AS schema_validation, 'active' AS status, now() AS created_at, now() AS updated_at
         FROM pg_temp.kafka_connections`, id)
 	log := zap.NewNop()
-	pool := stream.NewProviderPool(log)
+	pool := stream.NewProviderPool(stream.Settings{}, log)
 	defer pool.Close()
 	cm := service.NewConfigManager(repository.NewEventApiRepository(db, log), pool, log)
 	if err := cm.LoadAll(ctx); err != nil {
@@ -252,13 +252,19 @@ func TestReadinessWithUnavailableNATSAtStartup(t *testing.T) {
 		}
 	}
 	check("startup", http.StatusServiceUnavailable, 1)
-	cm.OnConfigChanged(id.String())
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	check("reload", http.StatusServiceUnavailable, 1)
 	exec("UPDATE pg_temp.event_apis SET status='draft'")
-	cm.OnConfigChanged(id.String())
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	check("draft", http.StatusOK, 0)
 	exec("UPDATE pg_temp.event_apis SET status='active'")
 	exec("UPDATE pg_temp.kafka_connections SET is_active=false")
-	cm.OnConfigChanged(id.String())
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	check("disabled connection", http.StatusOK, 0)
 }

@@ -64,12 +64,17 @@ func main() {
 
 	// Initialize components
 	repo := repository.NewEventApiRepository(pool, logger)
-	providerPool := stream.NewProviderPool(logger)
+	providerPool := stream.NewProviderPool(stream.Settings{Kafka: stream.KafkaSettings{
+		MaxPollRecords:  cfg.Kafka.MaxPollRecords,
+		SessionTimeout:  time.Duration(cfg.Kafka.SessionTimeoutMs) * time.Millisecond,
+		Heartbeat:       time.Duration(cfg.Kafka.HeartbeatMs) * time.Millisecond,
+		MaxMessageBytes: cfg.Kafka.MaxMessageBytes,
+	}}, logger)
 	configMgr := service.NewConfigManager(repo, providerPool, logger)
 
 	// Load all active event APIs
 	if err := configMgr.LoadAll(context.Background()); err != nil {
-		logger.Warn("initial config load failed (will retry via LISTEN)", zap.Error(err))
+		logger.Warn("initial config load failed (retried when the listener subscribes)", zap.Error(err))
 	}
 
 	// Metrics collector
@@ -92,16 +97,14 @@ func main() {
 	pgListener := repository.NewPGListener(pool, logger)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go pgListener.Listen(ctx, "event_api_config_changed", func(payload string) {
-		configMgr.OnConfigChanged(payload)
-		webhookEngine.OnConfigChanged(ctx)
-		// Reload schema for changed event API
-		if id, err := uuid.Parse(payload); err == nil {
-			if api, ok := configMgr.GetByID(id); ok {
-				schemaValidator.Reload(ctx, id, api.SchemaValidation)
-			}
-		}
-	})
+	watch := configWatch{
+		listener: pgListener,
+		configs:  configMgr,
+		webhooks: webhookEngine,
+		schemas:  schemaValidator,
+		logger:   logger,
+	}
+	watch.run(ctx)
 	go pgListener.Listen(ctx, "webhook_subscription_changed", func(payload string) {
 		webhookEngine.OnSubscriptionChanged(ctx, payload)
 	})
@@ -135,7 +138,7 @@ func main() {
 			RulesLoaded: access.Loaded,
 			EventAPIs:   configMgr.ListAll,
 		}),
-		reload:        handler.NewReloadHandler(configMgr).Handle,
+		reload:        handler.NewReloadHandler(func() error { return watch.refresh(ctx) }, configMgr.Count).Handle,
 		metrics:       handler.NewMetricsHandler(collector).Handle,
 		listGroups:    cgHandler.List,
 		describeGroup: cgHandler.Describe,

@@ -10,6 +10,12 @@ import (
 
 var testToken = strings.Repeat("t", 32)
 
+// testKafka holds the defaults Load sets.
+var testKafka = StreamDefaults{
+	MaxPollRecords: 100, SessionTimeoutMs: 30000, HeartbeatMs: 3000,
+	MaxMessageBytes: 1048576, SSEKeepAliveMs: 15000,
+}
+
 func TestGatewayKeyFromTheEnvironment(t *testing.T) {
 	t.Setenv("FUSEONE_EVENT_GATEWAY_KEY", strings.Repeat("k", 32))
 	t.Setenv("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN", testToken)
@@ -37,7 +43,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 		"short UTF-8": strings.Repeat("é", 31),
 		"line break":  strings.Repeat("k", 32) + "\nnext",
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}, Kafka: testKafka}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -53,7 +59,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 }
 
 func TestGatewayKeyCountsCharacters(t *testing.T) {
-	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}}
+	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}, Kafka: testKafka}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid 32-character key refused: %v", err)
 	}
@@ -72,7 +78,7 @@ func TestValidateRequiresAStrongInternalToken(t *testing.T) {
 		"line break":      testToken + "\nnext",
 		"the gateway key": key,
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: token}}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: token}, Kafka: testKafka}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -83,6 +89,83 @@ func TestValidateRequiresAStrongInternalToken(t *testing.T) {
 		}
 		if token != "" && strings.Contains(err.Error(), token) {
 			t.Errorf("%s: the error shows the token", name)
+		}
+	}
+}
+
+func setSecrets(t *testing.T) {
+	t.Helper()
+	t.Setenv("FUSEONE_EVENT_GATEWAY_KEY", strings.Repeat("k", 32))
+	t.Setenv("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN", testToken)
+}
+
+func TestLoadSetsTheStreamDefaults(t *testing.T) {
+	setSecrets(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Kafka != testKafka {
+		t.Fatalf("defaults %+v, want %+v", cfg.Kafka, testKafka)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("defaults refused: %v", err)
+	}
+}
+
+// Every setting can be set from the environment: the key in upper case,
+// with "_" for ".".
+func TestNestedSettingsFromTheEnvironment(t *testing.T) {
+	setSecrets(t)
+	t.Setenv("KAFKA_SSE_KEEPALIVE_MS", "5000")
+	t.Setenv("KAFKA_MAX_POLL_RECORDS", "250")
+	t.Setenv("KAFKA_SESSION_TIMEOUT_MS", "45000")
+	t.Setenv("KAFKA_HEARTBEAT_MS", "4000")
+	t.Setenv("KAFKA_MAX_MESSAGE_BYTES", "2097152")
+	t.Setenv("SERVER_IDLE_TIMEOUT", "60")
+	t.Setenv("SERVER_SHUTDOWN_SEC", "10")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := StreamDefaults{
+		MaxPollRecords: 250, SessionTimeoutMs: 45000, HeartbeatMs: 4000,
+		MaxMessageBytes: 2097152, SSEKeepAliveMs: 5000,
+	}
+	if cfg.Kafka != want {
+		t.Fatalf("stream settings %+v, want %+v", cfg.Kafka, want)
+	}
+	if cfg.Server.IdleTimeout != 60 || cfg.Server.ShutdownSec != 10 {
+		t.Fatalf("server settings %+v", cfg.Server)
+	}
+}
+
+func TestValidateChecksTheStreamSettings(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*StreamDefaults)
+		env  string
+	}{
+		"no poll records":           {func(k *StreamDefaults) { k.MaxPollRecords = 0 }, "KAFKA_MAX_POLL_RECORDS"},
+		"too many poll records":     {func(k *StreamDefaults) { k.MaxPollRecords = 10001 }, "KAFKA_MAX_POLL_RECORDS"},
+		"short session":             {func(k *StreamDefaults) { k.SessionTimeoutMs = 999 }, "KAFKA_SESSION_TIMEOUT_MS"},
+		"long session":              {func(k *StreamDefaults) { k.SessionTimeoutMs = 3600001 }, "KAFKA_SESSION_TIMEOUT_MS"},
+		"no heartbeat":              {func(k *StreamDefaults) { k.HeartbeatMs = 99 }, "KAFKA_HEARTBEAT_MS"},
+		"heartbeat past session":    {func(k *StreamDefaults) { k.HeartbeatMs = k.SessionTimeoutMs }, "KAFKA_HEARTBEAT_MS"},
+		"tiny messages":             {func(k *StreamDefaults) { k.MaxMessageBytes = 1023 }, "KAFKA_MAX_MESSAGE_BYTES"},
+		"huge messages":             {func(k *StreamDefaults) { k.MaxMessageBytes = 64<<20 + 1 }, "KAFKA_MAX_MESSAGE_BYTES"},
+		"short keep-alive":          {func(k *StreamDefaults) { k.SSEKeepAliveMs = 999 }, "KAFKA_SSE_KEEPALIVE_MS"},
+		"keep-alive over 5 minutes": {func(k *StreamDefaults) { k.SSEKeepAliveMs = 300001 }, "KAFKA_SSE_KEEPALIVE_MS"},
+	} {
+		k := testKafka
+		tc.edit(&k)
+		cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("k", 32), InternalToken: testToken}, Kafka: k}
+		err := cfg.Validate()
+		if err == nil {
+			t.Errorf("%s: accepted", name)
+			continue
+		}
+		if !strings.Contains(err.Error(), tc.env) {
+			t.Errorf("%s: %v does not name %s", name, err, tc.env)
 		}
 	}
 }

@@ -51,6 +51,33 @@ func (c *Config) Validate() error {
 	if c.Server.InternalToken == c.Server.GatewayKey {
 		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN must differ from FUSEONE_EVENT_GATEWAY_KEY")
 	}
+	return c.Kafka.validate()
+}
+
+// validate checks the stream settings. The errors name the environment
+// variables (KAFKA_SESSION_TIMEOUT_MS is kafka.session_timeout_ms in the
+// configuration file).
+func (k StreamDefaults) validate() error {
+	inRange := func(name string, v, lo, hi int) error {
+		if v < lo || v > hi {
+			return fmt.Errorf("%s must be between %d and %d, got %d", name, lo, hi, v)
+		}
+		return nil
+	}
+	for _, err := range []error{
+		inRange("KAFKA_MAX_POLL_RECORDS", k.MaxPollRecords, 1, 10000),
+		inRange("KAFKA_SESSION_TIMEOUT_MS", k.SessionTimeoutMs, 1000, 3600000),
+		inRange("KAFKA_HEARTBEAT_MS", k.HeartbeatMs, 100, 3600000),
+		inRange("KAFKA_MAX_MESSAGE_BYTES", k.MaxMessageBytes, 1024, 64<<20),
+		inRange("KAFKA_SSE_KEEPALIVE_MS", k.SSEKeepAliveMs, 1000, 300000),
+	} {
+		if err != nil {
+			return err
+		}
+	}
+	if k.HeartbeatMs >= k.SessionTimeoutMs {
+		return fmt.Errorf("KAFKA_HEARTBEAT_MS (%d) must be less than KAFKA_SESSION_TIMEOUT_MS (%d)", k.HeartbeatMs, k.SessionTimeoutMs)
+	}
 	return nil
 }
 
@@ -84,12 +111,18 @@ func (d DatabaseConfig) DSN() string {
 		d.User, d.Password, d.Host, d.Port, d.Name, d.SSLMode)
 }
 
+// StreamDefaults tunes the Kafka clients of every connection, and the SSE
+// keep-alive of every protocol.
 type StreamDefaults struct {
-	MaxPollRecords   int `mapstructure:"max_poll_records"`
+	// MaxPollRecords caps the records a consumer takes from one poll.
+	MaxPollRecords int `mapstructure:"max_poll_records"`
+	// SessionTimeoutMs and HeartbeatMs are the consumer group's session
+	// timeout and heartbeat interval.
 	SessionTimeoutMs int `mapstructure:"session_timeout_ms"`
 	HeartbeatMs      int `mapstructure:"heartbeat_ms"`
-	MaxMessageBytes  int `mapstructure:"max_message_bytes"`
-	SSEKeepAliveMs   int `mapstructure:"sse_keepalive_ms"`
+	// MaxMessageBytes caps the record batch a producer sends.
+	MaxMessageBytes int `mapstructure:"max_message_bytes"`
+	SSEKeepAliveMs  int `mapstructure:"sse_keepalive_ms"`
 }
 
 func Load() (*Config, error) {
@@ -115,10 +148,11 @@ func Load() (*Config, error) {
 	v.SetDefault("kafka.max_message_bytes", 1048576)
 	v.SetDefault("kafka.sse_keepalive_ms", 15000)
 
-	// Environment variable overrides
-	v.SetEnvPrefix("")
+	// Every key can be set from the environment, in upper case with "_"
+	// for "." (KAFKA_SSE_KEEPALIVE_MS for kafka.sse_keepalive_ms). Keys
+	// without a default are bound by name below.
+	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
 	v.AutomaticEnv()
-	// Map env vars to config keys
 	_ = v.BindEnv("server.port", "SERVER_PORT")
 	_ = v.BindEnv("server.gateway_key", "FUSEONE_EVENT_GATEWAY_KEY")
 	_ = v.BindEnv("server.internal_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")

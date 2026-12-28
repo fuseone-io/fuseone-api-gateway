@@ -5,22 +5,31 @@ package service
 
 import (
 	"context"
-	"errors"
 	"sync"
+	"time"
 
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 )
+
+// apiSource lists the active Event APIs with their connections.
+type apiSource interface {
+	ListActive(ctx context.Context) ([]repository.EventApiWithConnection, error)
+}
 
 // ConfigManager loads event API configurations from the database
 // and maintains an in-memory map for fast lookups.
 type ConfigManager struct {
-	repo         *repository.EventApiRepository
+	repo         apiSource
 	providerPool *stream.ProviderPool
 	logger       *zap.Logger
+
+	// Backoff of RetryUnavailable, signalled by a load that left Event
+	// APIs without a provider.
+	retryMin, retryMax time.Duration
+	unavailable        chan struct{}
 
 	// Serialize writers, but let probes and requests read the previous
 	// snapshot while providers connect.
@@ -30,17 +39,23 @@ type ConfigManager struct {
 	byID    map[uuid.UUID]*repository.EventApiWithConnection
 }
 
-func NewConfigManager(repo *repository.EventApiRepository, providerPool *stream.ProviderPool, logger *zap.Logger) *ConfigManager {
+func NewConfigManager(repo apiSource, providerPool *stream.ProviderPool, logger *zap.Logger) *ConfigManager {
 	return &ConfigManager{
 		repo:         repo,
 		providerPool: providerPool,
 		logger:       logger,
+		retryMin:     time.Second,
+		retryMax:     30 * time.Second,
+		unavailable:  make(chan struct{}, 1),
 		bySlug:       make(map[string]*repository.EventApiWithConnection),
 		byID:         make(map[uuid.UUID]*repository.EventApiWithConnection),
 	}
 }
 
-// LoadAll reads all active event APIs from the database and populates the in-memory map.
+// LoadAll reads all active event APIs from the database and populates the
+// in-memory map. Connections whose settings changed get a new provider;
+// the providers it replaces, and those no Event API uses, close once the
+// new configuration is in place, ending their sessions.
 func (cm *ConfigManager) LoadAll(ctx context.Context) error {
 	cm.updates.Lock()
 	defer cm.updates.Unlock()
@@ -51,12 +66,14 @@ func (cm *ConfigManager) LoadAll(ctx context.Context) error {
 
 	bySlug := make(map[string]*repository.EventApiWithConnection, len(apis))
 	byID := make(map[uuid.UUID]*repository.EventApiWithConnection, len(apis))
+	inUse := make(map[uuid.UUID]bool)
 
 	for i := range apis {
 		api := &apis[i]
 		// Readiness must count even the connections we could not open.
 		byID[api.ID] = api
-		provider, err := cm.providerPool.GetOrCreate(api.Connection)
+		inUse[api.Connection.ID] = true
+		provider, err := cm.providerPool.Acquire(api.Connection)
 		if err != nil {
 			cm.logger.Error("failed to create stream provider for event api",
 				zap.String("slug", api.Slug),
@@ -72,8 +89,44 @@ func (cm *ConfigManager) LoadAll(ctx context.Context) error {
 	cm.mu.Lock()
 	cm.byID, cm.bySlug = byID, bySlug
 	cm.mu.Unlock()
+	cm.providerPool.Retain(inUse)
+
+	if len(byID) > len(bySlug) {
+		select {
+		case cm.unavailable <- struct{}{}:
+		default:
+		}
+	}
 	cm.logger.Info("loaded event api configs", zap.Int("configured", len(byID)), zap.Int("available", len(bySlug)))
 	return nil
+}
+
+// Unavailable counts the active Event APIs whose provider failed to open.
+func (cm *ConfigManager) Unavailable() int {
+	cm.mu.RLock()
+	defer cm.mu.RUnlock()
+	return len(cm.byID) - len(cm.bySlug)
+}
+
+// RetryUnavailable calls refresh, with backoff, while a load leaves Event
+// APIs without a provider, until ctx ends. refresh reloads the
+// configuration, with LoadAll.
+func (cm *ConfigManager) RetryUnavailable(ctx context.Context, refresh func(context.Context)) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-cm.unavailable:
+		}
+		for delay := cm.retryMin; cm.Unavailable() > 0; delay = min(2*delay, cm.retryMax) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(delay):
+			}
+			refresh(ctx)
+		}
+	}
 }
 
 // GetBySlug returns the event API config for a given slug.
@@ -93,68 +146,6 @@ func (cm *ConfigManager) GetByID(id uuid.UUID) (*repository.EventApiWithConnecti
 		return nil, false
 	}
 	return api, true
-}
-
-// OnConfigChanged handles PostgreSQL NOTIFY for event_api_config_changed.
-// It reloads the specific event API from the database.
-func (cm *ConfigManager) OnConfigChanged(payload string) {
-	id, err := uuid.Parse(payload)
-	if err != nil {
-		cm.logger.Warn("invalid config change payload", zap.String("payload", payload))
-		// Full reload as fallback
-		if err := cm.LoadAll(context.Background()); err != nil {
-			cm.logger.Error("full reload failed", zap.Error(err))
-		}
-		return
-	}
-
-	cm.updates.Lock()
-	defer cm.updates.Unlock()
-	api, err := cm.repo.GetByID(context.Background(), id)
-	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) {
-			cm.logger.Error("reload event api", zap.Error(err))
-			return
-		}
-		// Deleted, unpublished or its connection is disabled.
-		cm.mu.Lock()
-		for slug, existing := range cm.bySlug {
-			if existing.ID == id {
-				delete(cm.bySlug, slug)
-				break
-			}
-		}
-		delete(cm.byID, id)
-		cm.mu.Unlock()
-		cm.logger.Info("event api removed from config", zap.String("id", id.String()))
-		return
-	}
-
-	provider, err := cm.providerPool.GetOrCreate(api.Connection)
-	if err != nil {
-		cm.logger.Error("failed to create stream provider on config change", zap.Error(err))
-	} else {
-		api.Provider = provider
-	}
-
-	cm.mu.Lock()
-	// Remove old slug mapping if slug changed
-	for slug, existing := range cm.bySlug {
-		if existing.ID == id {
-			delete(cm.bySlug, slug)
-			break
-		}
-	}
-	if api.Provider != nil {
-		cm.bySlug[api.Slug] = api
-	}
-	cm.byID[api.ID] = api
-	cm.mu.Unlock()
-
-	cm.logger.Info("event api config updated",
-		zap.String("slug", api.Slug),
-		zap.String("status", api.Status),
-	)
 }
 
 // Count returns the number of routable event APIs.
