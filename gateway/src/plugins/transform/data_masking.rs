@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-const NAME: &str = "data-masking";
+pub(crate) const NAME: &str = "data-masking";
 
 fn stars() -> String {
     "***".into()

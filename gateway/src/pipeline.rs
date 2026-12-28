@@ -17,6 +17,7 @@
 
 use crate::engine::{Compiled, CompiledFlow, CompiledRoute};
 use crate::plugins::observability::fuseone_timing;
+use crate::plugins::transform::data_masking;
 use crate::plugins::transform::response_body::{self, Discard};
 use crate::plugins::{
     Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo, ResponseHeader,
@@ -326,11 +327,14 @@ pub async fn header_filters(
     }
     ctx.responders = plugins;
     let first = wanted.first()?.1;
-    if let Some(limit) = ctx.response_mask_limit.filter(|_| first != 0) {
-        // Compressed or not, more bytes than the limit will come, and the
-        // headers have not gone yet. A body the first step replaces is not
-        // read at all.
-        if ctx.response_body_discarded.is_none() && declared.is_some_and(|n| n > limit as u64) {
+    // Only active data-masking filters reject a declared length before
+    // headers. xml-json shares the whole-body buffer limit but keeps its
+    // chosen status on overflow. A literal replacement reads no input.
+    if let Some(n) = declared.filter(|_| first != 0 && ctx.response_body_discarded.is_none()) {
+        if wanted
+            .iter()
+            .any(|&(i, limit)| n > limit as u64 && ctx.responders[i].name() == data_masking::NAME)
+        {
             response_body::discard(ctx, Discard::TooLarge);
         }
     }
@@ -918,6 +922,39 @@ mod tests {
             let got = respond(method, status, &[("content-length", "11")]);
             assert_eq!((got.0, got.2), (status, None), "{method} {status}");
         }
+    }
+
+    #[test]
+    fn xml_json_keeps_its_status_unless_masking_refuses_the_declared_length() {
+        let check = |status: u16, mask: Option<usize>| {
+            let mut plugins = json!({"xml-json": {"max_body_size": 10, "fault_status": 422}});
+            if let Some(limit) = mask {
+                plugins["data-masking"] =
+                    json!({"max_body_size": limit, "rules": [{"path": "$.a"}]});
+            }
+            let snap = json!({"routes": [{"id": "r", "uri": "/x", "plugins": plugins}]});
+            let (_, mut ctx) = exec(snap, Req::get("/x"));
+            let mut resp = ResponseHeader::build(status, None).unwrap();
+            resp.insert_header("content-type", "application/xml")
+                .unwrap();
+            resp.insert_header("content-length", "11").unwrap();
+            let filters = crate::plugins::testutil::block_on(header_filters(
+                &Req::get("/x").info(),
+                &mut resp,
+                &mut ctx,
+            ))
+            .unwrap();
+            let mut body = b"<a>xxxx</a>".to_vec();
+            body.truncate(filters.limit());
+            filters.run(&mut body, &mut ctx);
+            assert!(body.is_empty());
+            assert_eq!(ctx.response_body_discarded, Some(Discard::TooLarge));
+            resp.status.as_u16()
+        };
+        assert_eq!(check(200, None), 200);
+        assert_eq!(check(500, None), 422);
+        assert_eq!(check(500, Some(11)), 422);
+        assert_eq!(check(500, Some(10)), 502);
     }
 
     #[test]
