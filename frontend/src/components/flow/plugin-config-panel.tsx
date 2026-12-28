@@ -90,7 +90,9 @@ const CUSTOM_EDITORS: Record<string, React.LazyExoticComponent<React.ComponentTy
   "serverless-pre-function": lazy(() => import("../editors/legacy-lua-editor")),
   "serverless-post-function": lazy(() => import("../editors/legacy-lua-editor")),
   "mocking": lazy(() => import("../editors/mocking-editor")),
-  "body-transformer": lazy(() => import("../editors/soap-template-editor")),
+  // no Lua templates run: read-only, with the way to rest-to-soap and xml-json
+  "body-transformer": lazy(() => import("../editors/legacy-body-transformer-editor")),
+  "rest-to-soap": lazy(() => import("../editors/rest-to-soap-editor")),
   "ai-proxy": lazy(() => import("../editors/ai-proxy-editor")),
   "ai-proxy-multi": lazy(() => import("../editors/ai-proxy-multi-editor")),
   "degraphql": lazy(() => import("../editors/degraphql-editor")),

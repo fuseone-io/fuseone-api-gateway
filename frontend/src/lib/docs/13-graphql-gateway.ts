@@ -481,7 +481,56 @@ Essa pilha de defesa (defense in depth) garante máxima proteção para sua API 
         },
       ],
     },
-    // ── 7. Boas Práticas ───────────────────────────────────────────────
+    // ── 7. REST para GraphQL ───────────────────────────────────────────
+    {
+      slug: "degraphql",
+      title: "REST para GraphQL (degraphql)",
+      description:
+        "Exponha uma operação GraphQL como um endpoint REST: o API Gateway monta a requisição GraphQL.",
+      icon: "ArrowLeftRight",
+      tags: ["graphql", "rest", "degraphql", "plugin"],
+      content: [
+        {
+          id: "como-funciona",
+          title: "Como Funciona",
+          body: `O plugin \`degraphql\` guarda um query GraphQL na rota. A cada requisição REST, o API Gateway envia esse query ao upstream GraphQL, com as variáveis tiradas da requisição:
+
+- **GET**: o upstream recebe um GET com os parâmetros \`query\`, \`operationName\` e \`variables\` no lugar dos que o cliente enviou. \`variables\` é um objeto JSON com os parâmetros listados em **Variáveis**, como texto. Um parâmetro repetido vira uma lista, e um sem valor vira \`true\`.
+- **POST**: o corpo vira \`{"query", "operationName", "variables"}\`, com Content-Type \`application/json\`, e as variáveis vêm do corpo JSON enviado, nos seus tipos.
+- Outros métodos recebem **405**.
+
+Cada variável tem o mesmo nome no REST e no GraphQL. Os parâmetros de caminho (\`/users/:id\`) não são lidos, e a resposta do upstream volta ao cliente como veio.`,
+        },
+        {
+          id: "configuracao",
+          title: "Configuração",
+          body: `\`\`\`json
+{
+  "query": "query($id: ID!) { user(id: $id) { id name } }",
+  "variables": ["id"]
+}
+\`\`\`
+
+| Campo | Descrição |
+|-------|-----------|
+| \`query\` | O query GraphQL, de 1 a 1024 caracteres. Um query que não é GraphQL válido é recusado. |
+| \`variables\` | Os parâmetros (GET) ou campos do corpo (POST) enviados como variáveis. |
+| \`operation_name\` | A operação a executar. É obrigatório quando o query tem mais de uma definição, operações ou fragments. |
+| \`max_req_body_size\` | O maior corpo lido, em bytes (padrão 64 MiB). |
+
+Com essa configuração, \`GET /users?id=7\` chega ao upstream como \`GET\` com \`variables={"id":"7"}\`.`,
+        },
+        {
+          id: "cuidados",
+          title: "Cuidados",
+          body: `- **Tipos no GET.** Os valores da query string são texto. Servem para variáveis \`ID\` e \`String\`, mas um \`Int\`, \`Float\` ou \`Boolean\` é recusado pelo servidor GraphQL. Para esses tipos, use POST com corpo JSON.
+- **Erros.** Um POST que nomeia variáveis e chega sem corpo, ou com um corpo que não é um objeto ou array JSON, recebe 400. Um corpo acima de \`max_req_body_size\` recebe 503.
+- **Caminho.** O plugin troca só a query string ou o corpo. Use \`proxy-rewrite\` para mudar o caminho, por exemplo para \`/graphql\`. O deploy de uma API já faz isso para o context path.
+- **Proteção.** O upstream recebe sempre o mesmo query. Mantenha a autenticação e o rate limiting na rota.`,
+        },
+      ],
+    },
+    // ── 8. Boas Práticas ───────────────────────────────────────────────
     {
       slug: "boas-praticas-graphql",
       title: "Boas Práticas para APIs GraphQL",

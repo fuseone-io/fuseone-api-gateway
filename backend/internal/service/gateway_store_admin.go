@@ -38,7 +38,7 @@ var FuseoneGatewayPlugins = []string{
 	"ai-prompt-decorator", "ai-prompt-guard", "ai-prompt-template", "ai-proxy", "ai-proxy-multi",
 	"ai-rag", "ai-rate-limiting", "ai-request-rewrite", "api-breaker", "api-composition",
 	"authz-keycloak", "basic-auth", "clickhouse-logger", "client-cert", "client-control",
-	"client-ip-allowlist", "consumer-restriction", "cors", "csrf", "data-masking",
+	"client-ip-allowlist", "consumer-restriction", "cors", "csrf", "data-masking", "degraphql",
 	"elasticsearch-logger", "fault-injection", "file-logger", "forward-auth", "fuseone-timing",
 	"geoip-restriction", "graphql-allowlist", "graphql-complexity", "graphql-depth-limit",
 	"graphql-introspection-guard", "graphql-proxy-cache", "grpc-transcode", "grpc-web", "gzip",
@@ -46,9 +46,9 @@ var FuseoneGatewayPlugins = []string{
 	"kafka-logger", "key-auth", "ldap-auth", "limit-conn", "limit-count", "limit-req", "mocking",
 	"oidc-jwt", "opa", "openid-connect", "opentelemetry", "prometheus", "proxy-cache",
 	"proxy-mirror", "proxy-rewrite", "public-api", "real-ip", "redirect", "referer-restriction",
-	"request-id", "request-validation", "response-rewrite", "rocketmq-logger", "script",
-	"skywalking-logger", "sls-logger", "syslog", "tcp-logger", "threat-protection",
-	"traffic-split", "ua-restriction", "udp-logger", "uri-blocker", "zipkin",
+	"request-id", "request-validation", "response-rewrite", "rest-to-soap", "rocketmq-logger",
+	"script", "skywalking-logger", "sls-logger", "syslog", "tcp-logger", "threat-protection",
+	"traffic-split", "ua-restriction", "udp-logger", "uri-blocker", "xml-json", "zipkin",
 }
 
 // AdminStore is an environment's configuration in Postgres

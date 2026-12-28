@@ -1658,7 +1658,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "body-transformer": {
     overview:
-      "Body Transformer converts request and response bodies between different formats such as JSON to XML, XML to JSON, or custom template-based transformations. It uses configurable templates to define how the body should be restructured, enabling seamless integration between services that speak different data formats without modifying either the client or the upstream.",
+      "Not run by the API Gateway, which runs no Lua templates: a route with this plugin answers 503. Replace it with rest-to-soap (the request's envelope) and xml-json (the answer as JSON); the policy's editor shows the templates next to their equivalents. Formerly: Body Transformer converts request and response bodies between different formats such as JSON to XML, XML to JSON, or custom template-based transformations. It uses configurable templates to define how the body should be restructured, enabling seamless integration between services that speak different data formats without modifying either the client or the upstream.",
     useCases: [
       "Convert JSON requests to XML for legacy SOAP/XML-based upstream services",
       "Transform XML responses from legacy backends into JSON for modern frontend clients",
@@ -1699,7 +1699,7 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
         },
       },
     ],
-    relatedPlugins: ["proxy-rewrite", "response-rewrite", "grpc-transcode"],
+    relatedPlugins: ["rest-to-soap", "xml-json", "proxy-rewrite"],
   },
 
   "grpc-web": {
@@ -2786,6 +2786,69 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
     ]
   },
 
+  "rest-to-soap": {
+    "overview": "REST to SOAP calls a SOAP service in place of the client's request: the upstream receives a POST whose body is an envelope rendered from a template. The template reads the JSON request body (${$.customer.id}, ${$.items[0].sku}) and the gateway's variables ($arg_id, $http_x_tenant, ${ctx_name ?? default}); values are XML-escaped. SOAP 1.1 sends text/xml with a SOAPAction header, SOAP 1.2 application/soap+xml with the action as a parameter; the client's SOAPAction is never sent. Gravitee's {#jsonPath(#request.content, '$.x')} is read too. Pair it with xml-json to answer the client with JSON. Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Expose a legacy SOAP service as a JSON API",
+      "Call a SOAP operation with fields of the client's JSON body and of the URL",
+      "Move Gravitee REST to SOAP policies with their envelopes"
+    ],
+    "bestPractices": [
+      "Keep escaping on: without it a client can add elements to the envelope",
+      "Add xml-json with unwrap_envelope so clients get the operation's answer as JSON",
+      "Start from the WSDL import: it fills the operation's fields, action and SOAP version"
+    ],
+    "cautions": [
+      "An envelope that reads the body refuses requests without a JSON body (400)",
+      "The body is read whole: larger than max_body_size (1 MiB by default) answers 413",
+      "The query string is not sent unless preserve_query is on"
+    ],
+    "examples": [
+      {
+        "title": "SOAP 1.1 call",
+        "description": "POST /users with {\"id\": \"7\"} calls GetUser",
+        "config": {
+          "envelope": "<soap:Envelope xmlns:soap=\"http://schemas.xmlsoap.org/soap/envelope/\"><soap:Body><GetUser xmlns=\"urn:users\"><id>${$.id}</id></GetUser></soap:Body></soap:Envelope>",
+          "soap_action": "urn:users/GetUser"
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "xml-json",
+      "request-validation",
+      "proxy-rewrite"
+    ]
+  },
+  "xml-json": {
+    "overview": "XML to JSON converts XML answers (SOAP included) into JSON for the client: attributes become @name fields, repeated elements lists, text #text when the element also has attributes or children. Values stay text, so leading zeros and long identifiers are kept. unwrap_envelope answers with the content of a SOAP envelope's Body; a SOAP fault (status 500) is answered with fault_status (502 by default). Entities other than XML's own are refused, never expanded. Runs on the FuseOne Gateway only.",
+    "useCases": [
+      "Answer JSON clients of a SOAP service, with rest-to-soap on the request",
+      "Serve XML backends to clients that read JSON"
+    ],
+    "bestPractices": [
+      "Turn on unwrap_envelope for SOAP services: clients get the operation's answer, not the envelope",
+      "Keep strip_namespaces on unless two namespaces use the same names"
+    ],
+    "cautions": [
+      "The status is chosen before the body is read: an answer that is not valid XML keeps it, with {\"error_msg\": ...} as its body",
+      "Answers over max_body_size reach the client with an empty body",
+      "Only UTF-8 documents are converted"
+    ],
+    "examples": [
+      {
+        "title": "SOAP answers as JSON",
+        "description": "The operation's answer, without the envelope",
+        "config": {
+          "unwrap_envelope": true
+        }
+      }
+    ],
+    "relatedPlugins": [
+      "rest-to-soap",
+      "data-masking",
+      "response-rewrite"
+    ]
+  },
   "hmac-signature": {
     "overview": "Webhook Signature checks the HMAC a webhook's sender computed over the body with a secret you share. Presets for GitHub, Stripe, Slack and Shopify know each sender's header, format and signed payload, including Stripe's and Slack's timestamps; the custom scheme takes any algorithm, encoding and prefix. Several secrets can be accepted while one is rotated, and signatures are compared in constant time. Runs on the FuseOne Gateway only.",
     "useCases": [
@@ -3680,39 +3743,38 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "degraphql": {
     overview:
-      "The DeGraphQL plugin converts RESTful API endpoints into GraphQL queries behind the scenes. You define a GraphQL query template on a route, and the plugin transforms incoming REST requests (with path/query parameters) into GraphQL queries that are sent to your upstream GraphQL server. The response is returned as a standard REST JSON response. This lets you expose a clean REST API to consumers while leveraging an existing GraphQL backend.",
+      "The DeGraphQL plugin exposes a GraphQL operation as a REST endpoint. The route holds a GraphQL query, and each REST request is sent to the upstream GraphQL server as that query. On a GET, the upstream gets the query string arguments query, operationName and variables in place of the client's. The variables are the listed arguments, as text. On a POST, the body becomes the JSON request {query, operationName, variables}, and the variables come from the JSON body, with their types. Other methods get 405. The upstream's answer is returned as it is.",
     useCases: [
-      "Expose a simplified REST facade over a complex GraphQL backend",
-      "Let mobile or IoT clients consume a REST endpoint instead of constructing GraphQL queries",
-      "Create resource-specific REST endpoints (GET /users/:id) backed by GraphQL resolvers",
-      "Gradually migrate from GraphQL to REST (or vice versa) without client changes",
+      "Expose a simple REST facade over a GraphQL backend (GET /users?id=7 runs a user query)",
+      "Let mobile or IoT clients call a fixed operation without building GraphQL documents",
+      "Publish a mutation as a POST endpoint that takes a plain JSON body",
     ],
     bestPractices: [
-      "Keep GraphQL query templates simple and focused on one resource or operation",
-      "Use variables in the template to map REST path/query parameters to GraphQL arguments",
-      "Add caching (proxy-cache) on top for read-heavy endpoints to reduce upstream load",
-      "Combine with graphql-depth-limit on the upstream to protect against crafted queries",
+      "Name each variable as both the REST argument (or body field) and the GraphQL variable: the plugin does not rename them",
+      "Use POST with a JSON body for Int, Float and Boolean variables: GET arguments are strings",
+      "Use proxy-rewrite to send the request to the GraphQL path (for example /graphql)",
+      "Set operation_name when the query has more than one definition (operations or fragments)",
     ],
     cautions: [
-      "The plugin sends the full GraphQL query to the upstream — ensure the upstream enforces its own auth and rate limits",
-      "Complex GraphQL responses with deeply nested data may not map cleanly to REST conventions",
-      "Error handling differs between REST and GraphQL; the plugin returns GraphQL errors as-is in the response body",
+      "Path parameters (/users/:id) are not read; pass the value as a query string argument",
+      "A POST naming variables without a body, or with a body that is not a JSON object or array, gets 400; one over max_req_body_size gets 503",
+      "The upstream always gets the same query: keep authentication and rate limiting on the route",
     ],
     examples: [
       {
         title: "REST-to-GraphQL User Lookup",
-        description: "Convert GET /users/:id into a GraphQL query",
+        description: "GET /users?id=7 runs a user query",
         config: {
           query: "query($id: ID!) { user(id: $id) { id name email } }",
           variables: ["id"],
         },
       },
       {
-        title: "Product List Endpoint",
-        description: "Convert GET /products?category=X into a filtered GraphQL query",
+        title: "Create from a JSON body",
+        description: "POST /products with {\"input\": {...}} runs a mutation",
         config: {
-          query: "query($category: String) { products(filter: { category: $category }) { id name price } }",
-          variables: ["category"],
+          query: "mutation($input: ProductInput!) { createProduct(input: $input) { id } }",
+          variables: ["input"],
         },
       },
     ],

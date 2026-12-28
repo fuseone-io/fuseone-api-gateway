@@ -233,6 +233,9 @@ pub struct PluginCtx {
     /// Body sent upstream instead of the client's (request-validation sends
     /// the JSON it validated).
     pub upstream_body: Option<bytes::Bytes>,
+    /// Query string sent upstream in place of the request's, on whatever
+    /// path is sent (degraphql's GET arguments): empty sends none.
+    pub upstream_args: Option<String>,
     /// Largest request body allowed (client-control); checked as it streams.
     pub client_max_body_size: Option<u64>,
     /// The client id of a stream connection's MQTT CONNECT packet
@@ -896,6 +899,15 @@ pub fn build(
         "threat-protection" => Ok(Some(Box::new(
             threat_protection::ThreatProtection::from_conf(conf)?,
         ))),
+        "degraphql" => Ok(Some(Box::new(transform::degraphql::Degraphql::from_conf(
+            conf,
+        )?))),
+        "rest-to-soap" => Ok(Some(Box::new(
+            transform::rest_to_soap::RestToSoap::from_conf(conf)?,
+        ))),
+        "xml-json" => Ok(Some(Box::new(transform::xml_json::XmlJson::from_conf(
+            conf,
+        )?))),
         "graphql-allowlist" => Ok(Some(Box::new(graphql::allowlist::Allowlist::from_conf(
             conf,
         )?))),

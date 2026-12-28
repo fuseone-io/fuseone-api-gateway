@@ -221,6 +221,16 @@ fn without_upgrade(up: &mut RequestHeader) {
 }
 
 /// `uri` without the query arguments named in `drop`.
+/// `uri` with its query string replaced by `args` (none when empty).
+pub(crate) fn with_query(uri: &str, args: &str) -> String {
+    let path = uri.split_once('?').map_or(uri, |(path, _)| path);
+    if args.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{args}")
+    }
+}
+
 pub(crate) fn without_query_args(uri: &str, drop: &[String]) -> String {
     let Some((path, query)) = uri.split_once('?') else {
         return uri.to_string();
@@ -1323,10 +1333,14 @@ impl ProxyHttp for Gateway {
                 Err(e) => warn!("route {}: invalid normalized uri: {e}", route.id),
             }
         }
-        if p.upstream_uri.is_some() || !p.remove_query_args.is_empty() {
+        if p.upstream_uri.is_some() || p.upstream_args.is_some() || !p.remove_query_args.is_empty()
+        {
             let current = up.uri.to_string();
-            let uri = p.upstream_uri.as_deref().unwrap_or(&current);
-            let uri = without_query_args(uri, &p.remove_query_args);
+            let mut uri = p.upstream_uri.clone().unwrap_or(current);
+            if let Some(args) = &p.upstream_args {
+                uri = with_query(&uri, args);
+            }
+            let uri = without_query_args(&uri, &p.remove_query_args);
             match uri.parse() {
                 Ok(u) => up.set_uri(u),
                 Err(e) => warn!("route {}: invalid rewritten uri: {e}", route.id),
@@ -1939,7 +1953,14 @@ mod tests {
         assert!(!client_went_away(&up));
         assert!(!client_went_away(&Error::new(ErrorType::WriteError)));
     }
-    use super::without_query_args;
+    use super::{with_query, without_query_args};
+
+    #[test]
+    fn replaces_the_query_string() {
+        assert_eq!(with_query("/a?x=1&y=2", "q=1"), "/a?q=1");
+        assert_eq!(with_query("/a", "q=1"), "/a?q=1");
+        assert_eq!(with_query("/a?x=1", ""), "/a");
+    }
 
     #[test]
     fn drops_named_query_args() {

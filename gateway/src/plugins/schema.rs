@@ -179,6 +179,7 @@ pub fn all() -> BTreeMap<&'static str, Value> {
         ("cors", cors::schema),
         ("csrf", security::csrf::schema),
         ("data-masking", transform::data_masking::schema),
+        ("degraphql", transform::degraphql::schema),
         (
             "elasticsearch-logger",
             observability::elasticsearch_logger::schema,
@@ -233,6 +234,7 @@ pub fn all() -> BTreeMap<&'static str, Value> {
         ("request-id", transform::request_id::schema),
         ("request-validation", security::request_validation::schema),
         ("response-rewrite", transform::response_rewrite::schema),
+        ("rest-to-soap", transform::rest_to_soap::schema),
         ("rocketmq-logger", observability::rocketmq_logger::schema),
         ("script", transform::script::schema),
         (
@@ -250,6 +252,7 @@ pub fn all() -> BTreeMap<&'static str, Value> {
         ),
         ("udp-logger", observability::udp_logger::schema),
         ("uri-blocker", security::restrictions::UriBlocker::schema),
+        ("xml-json", transform::xml_json::schema),
         ("zipkin", any),
     ];
     schemas.iter().map(|(n, f)| (*n, with_meta(f()))).collect()

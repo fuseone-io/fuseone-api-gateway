@@ -2540,6 +2540,22 @@ const DATA_MASKING: PluginFormDef = {
   ],
 }
 
+const XML_JSON: PluginFormDef = {
+  pluginName: "xml-json",
+  groups: [
+    {
+      title: "XML to JSON",
+      description: "XML answers (text/xml, application/xml, application/soap+xml) reach the client as JSON. Values stay text.",
+      fields: [
+        { key: "unwrap_envelope", label: "Unwrap the SOAP envelope", type: "boolean", defaultValue: false, description: "Answer with the content of the envelope's Body only." },
+        { key: "strip_namespaces", label: "Strip namespaces", type: "boolean", defaultValue: true, description: "soap:Body becomes Body; xmlns attributes are dropped." },
+        { key: "fault_status", label: "Fault status", type: "integer", defaultValue: 502, min: 200, max: 599, description: "Status of an XML answer the upstream sent with 500 (a SOAP fault)." },
+        { key: "max_body_size", label: "Max answer size", type: "integer", defaultValue: 8388608, min: 1, max: 67108864, suffix: "bytes", description: "Larger answers (after decompression) are not converted: the client gets an empty body." },
+      ],
+    },
+  ],
+}
+
 const THREAT_PROTECTION: PluginFormDef = {
   pluginName: "threat-protection",
   groups: [
@@ -2894,6 +2910,7 @@ export const PLUGIN_FORM_REGISTRY: Record<string, PluginFormDef> = {
   // FuseOne Custom Plugins
   "http-callout": HTTP_CALLOUT,
   "data-masking": DATA_MASKING,
+  "xml-json": XML_JSON,
   "threat-protection": THREAT_PROTECTION,
   // FuseOne Gateway only
   script: SCRIPT,
