@@ -4,6 +4,7 @@
 //! Plugins that change requests and responses, or answer in place of the upstream.
 
 pub mod data_masking;
+pub mod degraphql;
 pub mod fault_injection;
 pub mod grpc_transcode;
 pub mod grpc_web;

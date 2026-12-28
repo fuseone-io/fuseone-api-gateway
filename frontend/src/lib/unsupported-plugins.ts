@@ -8,7 +8,7 @@
 
 export const UNSUPPORTED_PLUGINS: string[] = [
   "authz-casbin", "authz-casdoor", "aws-lambda", "azure-functions", "body-transformer",
-  "cas-auth", "datadog", "degraphql", "google-cloud-logging", "loggly", "openwhisk",
+  "cas-auth", "datadog", "google-cloud-logging", "loggly", "openwhisk",
   "serverless-post-function", "serverless-pre-function", "skywalking", "splunk-hec-logging",
   "tencent-cloud-cls", "wolf-rbac", "workflow",
 ]

@@ -263,7 +263,7 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 **Goal**: First-class GraphQL API management.
 
-> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw has the four governance plugins and `graphql-proxy-cache`, but not yet the GraphQL route variables nor `degraphql`: see the open items in 8.1 and 8.2.
+> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw has the four governance plugins and `graphql-proxy-cache`, and `degraphql`, but not yet the GraphQL route variables: see the open item in 8.1.
 
 ### 8.1 GraphQL-Aware Routing
 - [x] Flow editor: GraphQL match conditions (operation type, operation name, root fields)
@@ -275,10 +275,10 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 ### 8.2 REST-to-GraphQL Bridge
 - [x] Visual configurator for `degraphql` plugin (convert REST endpoints into GraphQL queries)
-- [x] Variable mapping UI: map query params / JSON body fields → GraphQL variables
-- [x] Template library with common GraphQL patterns (CRUD, pagination, filtering)
-- [x] Response transformation: extract nested GraphQL data into flat REST responses
-- [ ] fuseone-gw has no `degraphql`: port it, or retire the configurator (its console article was removed)
+- [x] Variables: query string arguments (GET) or JSON body fields (POST) passed as GraphQL variables of the same name
+- [x] Template library with common GraphQL patterns (lookup, filtering, creation, pagination)
+- [x] `degraphql` ported to fuseone-gw as APISIX 3.21 runs it (#118)
+- [ ] Response transformation (flatten the GraphQL answer into a REST response): `degraphql` returns the answer as it is; `script` can reshape it
 
 ### 8.3 GraphQL Security & Governance (Custom Plugins)
 - [x] Plugin: `graphql-depth-limit` — reject queries exceeding max nesting depth

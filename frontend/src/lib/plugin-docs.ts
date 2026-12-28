@@ -3680,39 +3680,38 @@ export const PLUGIN_DOCS: Record<string, PluginDoc> = {
 
   "degraphql": {
     overview:
-      "The DeGraphQL plugin converts RESTful API endpoints into GraphQL queries behind the scenes. You define a GraphQL query template on a route, and the plugin transforms incoming REST requests (with path/query parameters) into GraphQL queries that are sent to your upstream GraphQL server. The response is returned as a standard REST JSON response. This lets you expose a clean REST API to consumers while leveraging an existing GraphQL backend.",
+      "The DeGraphQL plugin exposes a GraphQL operation as a REST endpoint. The route holds a GraphQL query, and each REST request is sent to the upstream GraphQL server as that query. On a GET, the upstream gets the query string arguments query, operationName and variables in place of the client's. The variables are the listed arguments, as text. On a POST, the body becomes the JSON request {query, operationName, variables}, and the variables come from the JSON body, with their types. Other methods get 405. The upstream's answer is returned as it is.",
     useCases: [
-      "Expose a simplified REST facade over a complex GraphQL backend",
-      "Let mobile or IoT clients consume a REST endpoint instead of constructing GraphQL queries",
-      "Create resource-specific REST endpoints (GET /users/:id) backed by GraphQL resolvers",
-      "Gradually migrate from GraphQL to REST (or vice versa) without client changes",
+      "Expose a simple REST facade over a GraphQL backend (GET /users?id=7 runs a user query)",
+      "Let mobile or IoT clients call a fixed operation without building GraphQL documents",
+      "Publish a mutation as a POST endpoint that takes a plain JSON body",
     ],
     bestPractices: [
-      "Keep GraphQL query templates simple and focused on one resource or operation",
-      "Use variables in the template to map REST path/query parameters to GraphQL arguments",
-      "Add caching (proxy-cache) on top for read-heavy endpoints to reduce upstream load",
-      "Combine with graphql-depth-limit on the upstream to protect against crafted queries",
+      "Name each variable as both the REST argument (or body field) and the GraphQL variable: the plugin does not rename them",
+      "Use POST with a JSON body for Int, Float and Boolean variables: GET arguments are strings",
+      "Use proxy-rewrite to send the request to the GraphQL path (for example /graphql)",
+      "Set operation_name when the query has more than one definition (operations or fragments)",
     ],
     cautions: [
-      "The plugin sends the full GraphQL query to the upstream — ensure the upstream enforces its own auth and rate limits",
-      "Complex GraphQL responses with deeply nested data may not map cleanly to REST conventions",
-      "Error handling differs between REST and GraphQL; the plugin returns GraphQL errors as-is in the response body",
+      "Path parameters (/users/:id) are not read; pass the value as a query string argument",
+      "A POST naming variables without a body, or with a body that is not a JSON object or array, gets 400; one over max_req_body_size gets 503",
+      "The upstream always gets the same query: keep authentication and rate limiting on the route",
     ],
     examples: [
       {
         title: "REST-to-GraphQL User Lookup",
-        description: "Convert GET /users/:id into a GraphQL query",
+        description: "GET /users?id=7 runs a user query",
         config: {
           query: "query($id: ID!) { user(id: $id) { id name email } }",
           variables: ["id"],
         },
       },
       {
-        title: "Product List Endpoint",
-        description: "Convert GET /products?category=X into a filtered GraphQL query",
+        title: "Create from a JSON body",
+        description: "POST /products with {\"input\": {...}} runs a mutation",
         config: {
-          query: "query($category: String) { products(filter: { category: $category }) { id name price } }",
-          variables: ["category"],
+          query: "mutation($input: ProductInput!) { createProduct(input: $input) { id } }",
+          variables: ["input"],
         },
       },
     ],

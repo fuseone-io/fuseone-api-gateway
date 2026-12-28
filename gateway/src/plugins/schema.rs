@@ -179,6 +179,7 @@ pub fn all() -> BTreeMap<&'static str, Value> {
         ("cors", cors::schema),
         ("csrf", security::csrf::schema),
         ("data-masking", transform::data_masking::schema),
+        ("degraphql", transform::degraphql::schema),
         (
             "elasticsearch-logger",
             observability::elasticsearch_logger::schema,

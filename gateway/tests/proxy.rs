@@ -5886,6 +5886,53 @@ fn encoding_review_exact_limit_and_regular_rewrite() {
 }
 
 #[test]
+fn review154_preserves_json_number_tokens_in_selected_variables() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "set", "uri": "/set", "upstream": up, "plugins": {
+            "degraphql": {"query": "mutation Set($input: Input!) { set(input: $input) { id } }",
+                          "variables": ["input"]}
+        }}
+    ]}));
+    let r = client()
+        .post(format!("{}/set", gw.base))
+        .body(r#"{"input":{"id":18446744073709551617,"price":0.1234567890123456789},"ignored":4}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    let raw = echo["body"].as_str().unwrap();
+    assert!(
+        raw.contains("18446744073709551617")
+            && raw.contains("0.1234567890123456789")
+            && !raw.contains("ignored"),
+        "{raw}"
+    );
+}
+
+#[test]
+fn review154_plain_graphql_replacement_has_no_stale_content_encoding() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "ping", "uri": "/ping", "upstream": up,
+         "plugins": {"degraphql": {"query": "{ ping }"}}}
+    ]}));
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(b"{}").unwrap();
+    let r = client()
+        .post(format!("{}/ping?tag=1", gw.base))
+        .header("Content-Encoding", "gzip")
+        .body(enc.finish().unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["path"], "/ping?tag=1");
+    assert_eq!(echo["body"], r#"{"query":"{ ping }"}"#);
+    assert!(echo["headers"]["content-encoding"].is_null(), "{echo}");
+}
+
+#[test]
 fn review_clickhouse_keeps_quoted_table_routes_available() {
     let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
     let sink = format!("http://127.0.0.1:{}", start_echo_upstream());
@@ -5919,4 +5966,64 @@ fn review_clickhouse_keeps_quoted_table_routes_available() {
         })
         .collect::<Vec<_>>();
     assert_eq!(codes, vec![200; names.len()], "{names:?}");
+}
+
+#[test]
+fn degraphql_sends_rest_requests_as_graphql() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "user", "uri": "/api/users", "upstream": up, "plugins": {
+            // as the console deploys an API under a context path
+            "proxy-rewrite": {"regex_uri": ["^/api/(.*)", "/graphql"]},
+            "key-auth": {"hide_credentials": true},
+            "degraphql": {"query": "query($id: ID!) { user(id: $id) { name } }", "variables": ["id"]}
+        }},
+        {"id": "add", "uri": "/add", "upstream": up, "plugins": {
+            "degraphql": {"query": "mutation Add($input: In!) { add(input: $input) { id } }",
+                          "variables": ["input"], "operation_name": "Add"}
+        }}
+    ], "consumers": [{"username": "a", "plugins": {"key-auth": {"key": "k1"}}}]}));
+    let c = client();
+
+    let r = c
+        .get(format!("{}/api/users?id=7&apikey=k1", gw.base))
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["method"], "GET");
+    assert_eq!(
+        echo["path"],
+        "/graphql?query=query%28%24id%3A%20ID%21%29%20%7B%20user%28id%3A%20%24id%29%20%7B%20name%20%7D%20%7D\
+         &variables=%7B%22id%22%3A%227%22%7D"
+    );
+
+    let r = c
+        .post(format!("{}/add", gw.base))
+        .header("content-type", "text/plain")
+        .body(r#"{"input": {"name": "x", "n": 2}, "other": 1}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["headers"]["content-type"], "application/json");
+    let sent: Value = serde_json::from_str(echo["body"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        sent,
+        json!({"query": "mutation Add($input: In!) { add(input: $input) { id } }",
+               "operationName": "Add", "variables": {"input": {"name": "x", "n": 2}}})
+    );
+    assert_eq!(
+        echo["headers"]["content-length"],
+        echo["body"].as_str().unwrap().len().to_string().as_str()
+    );
+
+    let r = c
+        .post(format!("{}/add", gw.base))
+        .body("nope")
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 400);
+    let r = c.put(format!("{}/add", gw.base)).send().unwrap();
+    assert_eq!(r.status(), 405);
 }
