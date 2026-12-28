@@ -1,0 +1,137 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+import type { KafkaConnection } from "@/types/kafka"
+
+// The settings a Kafka or NATS connection form edits, and the payload the
+// connections API takes. The API refuses settings the connection would not
+// use (TLS material without TLS), so the payload clears them.
+
+export const SECURITY_PROTOCOLS = ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"]
+export const SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"]
+
+export interface ConnectionForm {
+  connection_type: "kafka" | "nats"
+  name: string
+  description: string
+  is_active: boolean
+  // Kafka
+  brokers: string
+  security_protocol: string
+  sasl_mechanism: string
+  sasl_username: string
+  sasl_password: string
+  // NATS
+  nats_urls: string
+  nats_token: string
+  nats_nkey_seed: string
+  nats_credentials: string
+  nats_jetstream: boolean
+  nats_tls: boolean
+  // TLS (PEM). The key is write-only: empty keeps the stored one.
+  tls_ca_cert: string
+  tls_client_cert: string
+  tls_client_key: string
+}
+
+export const emptyConnectionForm: ConnectionForm = {
+  connection_type: "kafka",
+  name: "",
+  description: "",
+  is_active: true,
+  brokers: "",
+  security_protocol: "PLAINTEXT",
+  sasl_mechanism: "PLAIN",
+  sasl_username: "",
+  sasl_password: "",
+  nats_urls: "",
+  nats_token: "",
+  nats_nkey_seed: "",
+  nats_credentials: "",
+  nats_jetstream: false,
+  nats_tls: false,
+  tls_ca_cert: "",
+  tls_client_cert: "",
+  tls_client_key: "",
+}
+
+export function isSaslProtocol(protocol: string): boolean {
+  return protocol === "SASL_PLAINTEXT" || protocol === "SASL_SSL"
+}
+
+export function splitList(value: string): string[] {
+  return value.split(",").map((v) => v.trim()).filter(Boolean)
+}
+
+// connectionUsesTLS says whether the clients will connect with TLS: the
+// Kafka protocol SSL or SASL_SSL, or for NATS the switch or a tls:// URL.
+export function connectionUsesTLS(form: ConnectionForm): boolean {
+  if (form.connection_type === "nats") {
+    return form.nats_tls || splitList(form.nats_urls).some((u) => u.toLowerCase().startsWith("tls://"))
+  }
+  return form.security_protocol === "SSL" || form.security_protocol === "SASL_SSL"
+}
+
+export function formFromConnection(conn: KafkaConnection): ConnectionForm {
+  return {
+    connection_type: conn.connection_type || "kafka",
+    name: conn.name,
+    description: conn.description || "",
+    is_active: conn.is_active,
+    brokers: (conn.brokers || []).join(", "),
+    security_protocol: conn.security_protocol || "PLAINTEXT",
+    sasl_mechanism: conn.sasl_mechanism || "PLAIN",
+    sasl_username: conn.sasl_username || "",
+    sasl_password: conn.sasl_password || "",
+    nats_urls: (conn.nats_urls || []).join(", "),
+    nats_token: conn.nats_token || "",
+    nats_nkey_seed: conn.nats_nkey_seed || "",
+    nats_credentials: conn.nats_credentials || "",
+    nats_jetstream: conn.nats_jetstream || false,
+    nats_tls: conn.nats_tls || false,
+    tls_ca_cert: conn.tls_ca_cert || "",
+    tls_client_cert: conn.tls_client_cert || "",
+    tls_client_key: "",
+  }
+}
+
+export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConnection> {
+  const payload: Partial<KafkaConnection> = {
+    connection_type: form.connection_type,
+    name: form.name.trim(),
+    description: form.description.trim(),
+    is_active: form.is_active,
+  }
+
+  if (form.connection_type === "kafka") {
+    payload.brokers = splitList(form.brokers)
+    payload.security_protocol = form.security_protocol
+    if (isSaslProtocol(form.security_protocol)) {
+      payload.sasl_mechanism = form.sasl_mechanism
+      payload.sasl_username = form.sasl_username
+      payload.sasl_password = form.sasl_password
+    }
+  } else {
+    payload.nats_urls = splitList(form.nats_urls)
+    if (form.nats_token) payload.nats_token = form.nats_token
+    if (form.nats_nkey_seed) payload.nats_nkey_seed = form.nats_nkey_seed
+    if (form.nats_credentials) payload.nats_credentials = form.nats_credentials
+    payload.nats_jetstream = form.nats_jetstream
+    payload.nats_tls = form.nats_tls
+  }
+
+  if (!connectionUsesTLS(form)) {
+    payload.tls_ca_cert = ""
+    payload.tls_client_cert = ""
+    payload.tls_client_key = ""
+    return payload
+  }
+  payload.tls_ca_cert = form.tls_ca_cert.trim()
+  payload.tls_client_cert = form.tls_client_cert.trim()
+  if (!payload.tls_client_cert) {
+    payload.tls_client_key = ""
+  } else if (form.tls_client_key.trim()) {
+    payload.tls_client_key = form.tls_client_key.trim()
+  }
+  return payload
+}

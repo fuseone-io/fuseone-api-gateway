@@ -4,7 +4,9 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -68,10 +70,10 @@ func (h *KafkaHandler) GetConnection(c *gin.Context) {
 }
 
 type createKafkaConnectionRequest struct {
-	Name           string   `json:"name" binding:"required"`
-	Description    string   `json:"description"`
-	ConnectionType string   `json:"connection_type"`
-	IsActive       *bool    `json:"is_active"`
+	Name           string `json:"name" binding:"required"`
+	Description    string `json:"description"`
+	ConnectionType string `json:"connection_type"`
+	IsActive       *bool  `json:"is_active"`
 	// Kafka fields
 	Brokers          []string `json:"brokers"`
 	SecurityProtocol string   `json:"security_protocol"`
@@ -85,6 +87,10 @@ type createKafkaConnectionRequest struct {
 	NATSCredentials *string  `json:"nats_credentials"`
 	NATSJetStream   bool     `json:"nats_jetstream"`
 	NATSTLS         bool     `json:"nats_tls"`
+	// TLS (Kafka SSL / SASL_SSL, NATS), PEM
+	TLSCACert     *string `json:"tls_ca_cert"`
+	TLSClientCert *string `json:"tls_client_cert"`
+	TLSClientKey  *string `json:"tls_client_key"`
 }
 
 // CreateConnection creates a new stream connection (Kafka or NATS).
@@ -158,6 +164,13 @@ func (h *KafkaHandler) CreateConnection(c *gin.Context) {
 		NATSCredentials:  req.NATSCredentials,
 		NATSJetStream:    req.NATSJetStream,
 		NATSTLS:          req.NATSTLS,
+		TLSCACert:        req.TLSCACert,
+		TLSClientCert:    req.TLSClientCert,
+		TLSClientKey:     req.TLSClientKey,
+	}
+	if err := normalizeConnection(conn); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
 	}
 
 	if err := h.repo.Create(c.Request.Context(), conn); err != nil {
@@ -188,6 +201,10 @@ type updateKafkaConnectionRequest struct {
 	NATSCredentials *string  `json:"nats_credentials"`
 	NATSJetStream   *bool    `json:"nats_jetstream"`
 	NATSTLS         *bool    `json:"nats_tls"`
+	// TLS: omitted keeps the setting, "" clears it
+	TLSCACert     *string `json:"tls_ca_cert"`
+	TLSClientCert *string `json:"tls_client_cert"`
+	TLSClientKey  *string `json:"tls_client_key"`
 }
 
 // UpdateConnection updates an existing Kafka connection.
@@ -224,6 +241,13 @@ func (h *KafkaHandler) UpdateConnection(c *gin.Context) {
 	if req.Description != nil {
 		existing.Description = *req.Description
 	}
+	// Older rows may carry the other provider's unused switch. Drop it
+	// before merging the edit so an unrelated change can still be saved.
+	if existing.ConnectionType == "kafka" {
+		existing.NATSTLS = false
+	} else if existing.SecurityProtocol != "PLAINTEXT" {
+		existing.SecurityProtocol = ""
+	}
 	// Kafka fields
 	if req.Brokers != nil {
 		existing.Brokers = req.Brokers
@@ -234,6 +258,11 @@ func (h *KafkaHandler) UpdateConnection(c *gin.Context) {
 			return
 		}
 		existing.SecurityProtocol = *req.SecurityProtocol
+	}
+	// Discard inherited credentials before applying the request. An explicit
+	// SASL setting on a non-SASL protocol must still reach validation.
+	if !usesKafkaSASL(existing) {
+		existing.SASLMechanism, existing.SASLUsername, existing.SASLPassword = nil, nil, nil
 	}
 	if req.SASLMechanism != nil {
 		if !model.ValidSASLMechanisms[*req.SASLMechanism] {
@@ -267,8 +296,21 @@ func (h *KafkaHandler) UpdateConnection(c *gin.Context) {
 	if req.NATSTLS != nil {
 		existing.NATSTLS = *req.NATSTLS
 	}
+	if req.TLSCACert != nil {
+		existing.TLSCACert = req.TLSCACert
+	}
+	if req.TLSClientCert != nil {
+		existing.TLSClientCert = req.TLSClientCert
+	}
+	if req.TLSClientKey != nil {
+		existing.TLSClientKey = req.TLSClientKey
+	}
 	if req.IsActive != nil {
 		existing.IsActive = *req.IsActive
+	}
+	if err := normalizeConnection(existing); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
 	}
 
 	if err := h.repo.Update(c.Request.Context(), existing); err != nil {
@@ -280,6 +322,44 @@ func (h *KafkaHandler) UpdateConnection(c *gin.Context) {
 	h.auditLogger.LogSuccess(c, "update", "kafka_connection", &idStr, "")
 
 	c.JSON(http.StatusOK, gin.H{"data": existing})
+}
+
+func usesKafkaSASL(conn *model.KafkaConnection) bool {
+	return conn.ConnectionType == "kafka" &&
+		(conn.SecurityProtocol == "SASL_PLAINTEXT" || conn.SecurityProtocol == "SASL_SSL")
+}
+
+// normalizeConnection treats blank TLS settings as absent and validates
+// the selected transport before saving the connection.
+func normalizeConnection(conn *model.KafkaConnection) error {
+	for _, f := range []**string{&conn.TLSCACert, &conn.TLSClientCert, &conn.TLSClientKey} {
+		if *f != nil && strings.TrimSpace(**f) == "" {
+			*f = nil
+		}
+	}
+	if conn.Brokers == nil {
+		conn.Brokers = []string{} // NOT NULL; NATS connections have none
+	}
+	if !usesKafkaSASL(conn) {
+		for _, value := range []*string{conn.SASLMechanism, conn.SASLUsername, conn.SASLPassword} {
+			if value != nil && *value != "" {
+				return errors.New("SASL settings require a Kafka connection with SASL_PLAINTEXT or SASL_SSL")
+			}
+		}
+		conn.SASLMechanism, conn.SASLUsername, conn.SASLPassword = nil, nil, nil
+	}
+	if conn.ConnectionType == "nats" {
+		// PLAINTEXT is the legacy database default for all connections.
+		if conn.SecurityProtocol != "" && conn.SecurityProtocol != "PLAINTEXT" {
+			return errors.New("security_protocol is for Kafka. For NATS use nats_tls or tls:// URLs")
+		}
+		return service.ValidateNATSTLS(conn)
+	}
+	if conn.NATSTLS {
+		return errors.New("nats_tls is for NATS. For Kafka use SSL or SASL_SSL")
+	}
+	_, err := service.KafkaSecurityOpts(conn)
+	return err
 }
 
 // DeleteConnection deletes a Kafka connection.

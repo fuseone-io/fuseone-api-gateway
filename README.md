@@ -58,7 +58,7 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 - **Developer Portal (Next.js)** — Self-service portal for API consumers: subscription, API key generation, documentation.
 - **Control plane (Go)** — the backend's `control-plane` command: streams each environment's configuration from PostgreSQL to its data planes over gRPC with mTLS, and reports what each one serves.
 - **fuseone-gw (Rust)** — the data plane, on Cloudflare's Pingora: routing, plugins and TLS, fed by the control plane, with no database credentials and no etcd.
-- **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (PLAINTEXT, SASL_SSL, SCRAM) and NATS (Core, JetStream, TLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs, published through the API Gateway as Event APIs.
+- **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (TLS, mTLS, SASL PLAIN/SCRAM) and NATS (Core, JetStream, TLS, mTLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs, published through the API Gateway as Event APIs.
 - **PostgreSQL** — Gateway configuration, auth, users, roles, audit log, dashboard settings.
 
 ---
@@ -316,6 +316,12 @@ The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the ex
 
 Upgrading from a release that still ran APISIX environments: see [Moving off APISIX](#moving-off-apisix).
 
+**Kafka and NATS connections.** Back up PostgreSQL and check the broker listeners before upgrading. Upgrade the backend first so migration 000056 creates the TLS columns before the new Event Gateway reads them. The migration maps connections that used SASL under `PLAINTEXT` or `SSL` to `SASL_PLAINTEXT` or `SASL_SSL` and clears unused SASL settings.
+
+- `SSL`, `SASL_SSL` and NATS TLS (the switch or a `tls://` URL) now verify the server over TLS 1.2 or later. Set the **CA certificate** for private roots and supply a client certificate and key if required. SASL connections now fail if the mechanism, username or password is missing. Complete all three before resuming traffic.
+- Restart every Event Gateway replica after editing a connection, then check an Event API through the gateway. The console's Kafka topic browser uses a separate client.
+- Before rolling back, check that the old clients can still reach the brokers. Older Kafka clients ignore the TLS setting. The 000056 down script drops the CA, client certificate and private key and leaves the SASL changes in place. Keep a protected backup before reverting the schema.
+
 **Event Gateway internal token.** The Event Gateway no longer starts without `FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN`, and the backend sends it for metrics and consumer groups. With the Helm chart, nothing to do: the chart generates the token for both. With Compose, add it to `.env` (`openssl rand -hex 32`, not the gateway key) and export it for the backend too. The Event Gateway's liveness probe moves to `/health/live`; `/health` answers 503 when it cannot serve.
 
 ---
@@ -359,11 +365,11 @@ FuseOne bridges event streaming platforms with HTTP APIs, enabling any client to
 
 ### Supported Backends
 
-| Backend | Auth Methods | Delivery |
+| Backend | Security | Delivery |
 |---|---|---|
-| **Apache Kafka** | PLAINTEXT, SASL_SSL (SCRAM-SHA-256/512) | Persistent (log-based) |
-| **NATS Core** | Plain, TLS, NKey | Fire-and-forget (at-most-once) |
-| **NATS JetStream** | Plain, TLS, NKey | Persistent (at-least-once) |
+| **Apache Kafka** | PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL; SASL PLAIN, SCRAM-SHA-256/512; TLS with a custom CA and client certificates (mTLS) | Persistent (log-based) |
+| **NATS Core** | Token, NKey, credentials file; TLS with a custom CA and client certificates (mTLS) | Fire-and-forget (at-most-once) |
+| **NATS JetStream** | Token, NKey, credentials file; TLS with a custom CA and client certificates (mTLS) | Persistent (at-least-once) |
 
 ### Event APIs
 

@@ -23,6 +23,8 @@ export const conexoesArticle: DocArticle = {
 5. Preencha os campos específicos do provedor
 6. Clique em **Salvar**
 
+Ao editar uma conexão em uso, reinicie todas as réplicas do Event Gateway para aplicar a alteração. O navegador de tópicos do console abre uma conexão Kafka separada.
+
 > **Nota:** O tipo de conexão não pode ser alterado após a criação. Para trocar de Kafka para NATS (ou vice-versa), crie uma nova conexão.`,
     },
     {
@@ -37,7 +39,9 @@ export const conexoesArticle: DocArticle = {
 | **Brokers** | Sim | Lista de brokers separados por vírgula (ex: \`kafka:9092, kafka2:9092\`) |
 | **Protocolo de Segurança** | Sim | PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL |
 | **Mecanismo SASL** | Condicional | PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 (se SASL) |
-| **Usuário/Senha SASL** | Condicional | Credenciais SASL |
+| **Usuário/Senha SASL** | Condicional | Credenciais SASL (obrigatórias com SASL_PLAINTEXT e SASL_SSL) |
+| **Certificado da CA** | Não | CA em PEM que verifica os brokers (com SSL e SASL_SSL). Vazio usa as CAs do sistema |
+| **Certificado e chave do cliente** | Não | Par em PEM para TLS mútuo (com SSL e SASL_SSL). A chave nunca é exibida depois de salva |
 | **Ativo** | Sim | Toggle para habilitar/desabilitar |
 
 **Protocolos de Segurança:**
@@ -45,15 +49,17 @@ export const conexoesArticle: DocArticle = {
 | Protocolo | Descrição | Quando Usar |
 |-----------|-----------|-------------|
 | **PLAINTEXT** | Sem criptografia nem autenticação | Desenvolvimento local |
-| **SSL** | Criptografia TLS sem autenticação | Redes que requerem criptografia |
-| **SASL_PLAINTEXT** | Autenticação SASL sem criptografia | Redes internas com controle de acesso |
+| **SSL** | TLS com verificação do broker e certificado de cliente opcional (mTLS) | Conexões TLS sem SASL |
+| **SASL_PLAINTEXT** | Autenticação SASL sem criptografia (com PLAIN, a senha passa em texto claro) | Apenas redes internas isoladas; prefira SASL_SSL |
 | **SASL_SSL** | Autenticação SASL + criptografia TLS | **Produção**, clusters na nuvem (AWS MSK, Confluent Cloud) |
 
 **Mecanismos SASL:**
 
 - **PLAIN** — usuário/senha simples (mais comum com MSK, Confluent Cloud)
 - **SCRAM-SHA-256** — challenge-response com hash SHA-256
-- **SCRAM-SHA-512** — challenge-response com hash SHA-512 (mais seguro)`,
+- **SCRAM-SHA-512** — challenge-response com hash SHA-512 (mais seguro)
+
+Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brokers e exigem TLS 1.2 ou superior. Configurações que a conexão não usaria (certificados sem TLS, credenciais SASL sem um protocolo SASL) são recusadas ao salvar.`,
     },
     {
       id: "conexao-nats",
@@ -69,7 +75,9 @@ export const conexoesArticle: DocArticle = {
 | **NKey Seed** | Não | Seed NKey para autenticação Ed25519 (formato \`SUAA...\`) |
 | **Credenciais** | Não | Conteúdo do arquivo \`.creds\` (JWT + NKey) |
 | **JetStream** | Não | Habilita persistência e consumers duráveis |
-| **TLS** | Não | Conecta com criptografia TLS |
+| **TLS** | Não | Conecta com TLS. URLs \`tls://\` também ativam TLS |
+| **Certificado da CA** | Não | CA em PEM que verifica o servidor (com TLS). Vazio usa as CAs do sistema |
+| **Certificado e chave do cliente** | Não | Par em PEM para TLS mútuo (com TLS). A chave nunca é exibida depois de salva |
 | **Ativo** | Sim | Toggle para habilitar/desabilitar |
 
 **NATS Core vs JetStream:**

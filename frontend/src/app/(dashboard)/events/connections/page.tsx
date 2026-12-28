@@ -55,51 +55,17 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { useKafkaStore } from "@/stores/kafka-store"
 import type { KafkaConnection } from "@/types/kafka"
-
-const SECURITY_PROTOCOLS = ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"]
-const SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512", "OAUTHBEARER"]
-
-interface FormState {
-  connection_type: "kafka" | "nats"
-  name: string
-  description: string
-  is_active: boolean
-  // Kafka
-  brokers: string
-  security_protocol: string
-  sasl_mechanism: string
-  sasl_username: string
-  sasl_password: string
-  // NATS
-  nats_urls: string
-  nats_token: string
-  nats_nkey_seed: string
-  nats_credentials: string
-  nats_jetstream: boolean
-  nats_tls: boolean
-}
-
-const emptyForm: FormState = {
-  connection_type: "kafka",
-  name: "",
-  description: "",
-  is_active: true,
-  brokers: "",
-  security_protocol: "PLAINTEXT",
-  sasl_mechanism: "PLAIN",
-  sasl_username: "",
-  sasl_password: "",
-  nats_urls: "",
-  nats_token: "",
-  nats_nkey_seed: "",
-  nats_credentials: "",
-  nats_jetstream: false,
-  nats_tls: false,
-}
-
-function isSaslProtocol(protocol: string): boolean {
-  return protocol === "SASL_PLAINTEXT" || protocol === "SASL_SSL"
-}
+import {
+  SASL_MECHANISMS,
+  SECURITY_PROTOCOLS,
+  buildConnectionPayload,
+  connectionUsesTLS,
+  emptyConnectionForm,
+  formFromConnection,
+  isSaslProtocol,
+  splitList,
+  type ConnectionForm,
+} from "@/lib/connection-form"
 
 export default function KafkaConnectionsPage() {
   const t = useTranslations("kafka.connections")
@@ -108,7 +74,8 @@ export default function KafkaConnectionsPage() {
   const [dialogOpen, setDialogOpen] = useState(false)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<KafkaConnection | null>(null)
-  const [form, setForm] = useState<FormState>(emptyForm)
+  const [form, setForm] = useState<ConnectionForm>(emptyConnectionForm)
+  const [storedClientKey, setStoredClientKey] = useState(false)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -117,29 +84,15 @@ export default function KafkaConnectionsPage() {
 
   const handleOpenCreate = () => {
     setEditingId(null)
-    setForm(emptyForm)
+    setForm(emptyConnectionForm)
+    setStoredClientKey(false)
     setDialogOpen(true)
   }
 
   const handleOpenEdit = (conn: KafkaConnection) => {
     setEditingId(conn.id)
-    setForm({
-      connection_type: conn.connection_type || "kafka",
-      name: conn.name,
-      description: conn.description || "",
-      is_active: conn.is_active,
-      brokers: (conn.brokers || []).join(", "),
-      security_protocol: conn.security_protocol || "PLAINTEXT",
-      sasl_mechanism: conn.sasl_mechanism || "PLAIN",
-      sasl_username: conn.sasl_username || "",
-      sasl_password: conn.sasl_password || "",
-      nats_urls: (conn.nats_urls || []).join(", "),
-      nats_token: conn.nats_token || "",
-      nats_nkey_seed: conn.nats_nkey_seed || "",
-      nats_credentials: conn.nats_credentials || "",
-      nats_jetstream: conn.nats_jetstream || false,
-      nats_tls: conn.nats_tls || false,
-    })
+    setForm(formFromConnection(conn))
+    setStoredClientKey(!!conn.has_tls_client_key)
     setDialogOpen(true)
   }
 
@@ -149,39 +102,15 @@ export default function KafkaConnectionsPage() {
       return
     }
 
-    const payload: Partial<KafkaConnection> = {
-      connection_type: form.connection_type,
-      name: form.name.trim(),
-      description: form.description.trim(),
-      is_active: form.is_active,
+    if (form.connection_type === "kafka" && splitList(form.brokers).length === 0) {
+      toast.error(t("brokersRequired"))
+      return
     }
-
-    if (form.connection_type === "kafka") {
-      const brokers = form.brokers.split(",").map((b) => b.trim()).filter(Boolean)
-      if (brokers.length === 0) {
-        toast.error(t("brokersRequired"))
-        return
-      }
-      payload.brokers = brokers
-      payload.security_protocol = form.security_protocol
-      if (isSaslProtocol(form.security_protocol)) {
-        payload.sasl_mechanism = form.sasl_mechanism
-        payload.sasl_username = form.sasl_username
-        payload.sasl_password = form.sasl_password
-      }
-    } else {
-      const nats_urls = form.nats_urls.split(",").map((u) => u.trim()).filter(Boolean)
-      if (nats_urls.length === 0) {
-        toast.error(t("natsUrlsRequired"))
-        return
-      }
-      payload.nats_urls = nats_urls
-      if (form.nats_token) payload.nats_token = form.nats_token
-      if (form.nats_nkey_seed) payload.nats_nkey_seed = form.nats_nkey_seed
-      if (form.nats_credentials) payload.nats_credentials = form.nats_credentials
-      payload.nats_jetstream = form.nats_jetstream
-      payload.nats_tls = form.nats_tls
+    if (form.connection_type === "nats" && splitList(form.nats_urls).length === 0) {
+      toast.error(t("natsUrlsRequired"))
+      return
     }
+    const payload = buildConnectionPayload(form)
 
     setSaving(true)
     try {
@@ -416,6 +345,9 @@ export default function KafkaConnectionsPage() {
                       ))}
                     </SelectContent>
                   </Select>
+                  {form.security_protocol === "SASL_PLAINTEXT" && (
+                    <p className="text-xs text-amber-600 dark:text-amber-500">{t("saslPlaintextWarning")}</p>
+                  )}
                 </div>
 
                 {isSaslProtocol(form.security_protocol) && (
@@ -532,6 +464,51 @@ export default function KafkaConnectionsPage() {
                   </div>
                 </div>
               </>
+            )}
+
+            {connectionUsesTLS(form) && (
+              <div className="space-y-4 rounded-md border p-3">
+                <p className="text-sm font-medium">{t("tlsSettings")}</p>
+                <div className="space-y-2">
+                  <Label htmlFor="conn-tls-ca">{t("tlsCaCert")}</Label>
+                  <Textarea
+                    id="conn-tls-ca"
+                    className="font-mono text-xs"
+                    placeholder="-----BEGIN CERTIFICATE-----"
+                    rows={3}
+                    value={form.tls_ca_cert}
+                    onChange={(e) => setForm((f) => ({ ...f, tls_ca_cert: e.target.value }))}
+                  />
+                  <p className="text-xs text-muted-foreground">{t("tlsCaCertHint")}</p>
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="conn-tls-cert">{t("tlsClientCert")}</Label>
+                  <Textarea
+                    id="conn-tls-cert"
+                    className="font-mono text-xs"
+                    placeholder="-----BEGIN CERTIFICATE-----"
+                    rows={3}
+                    value={form.tls_client_cert}
+                    onChange={(e) => setForm((f) => ({ ...f, tls_client_cert: e.target.value }))}
+                  />
+                  <p className="text-xs text-muted-foreground">{t("tlsClientCertHint")}</p>
+                </div>
+                {form.tls_client_cert.trim() !== "" && (
+                  <div className="space-y-2">
+                    <Label htmlFor="conn-tls-key">{t("tlsClientKey")}</Label>
+                    <Textarea
+                      id="conn-tls-key"
+                      className="font-mono text-xs"
+                      placeholder={storedClientKey ? t("tlsClientKeyStored") : "-----BEGIN PRIVATE KEY-----"}
+                      rows={3}
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={form.tls_client_key}
+                      onChange={(e) => setForm((f) => ({ ...f, tls_client_key: e.target.value }))}
+                    />
+                  </div>
+                )}
+              </div>
             )}
 
             <div className="flex items-center gap-3">

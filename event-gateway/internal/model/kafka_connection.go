@@ -25,6 +25,12 @@ type StreamConnection struct {
 	NATSCredentials *string  `json:"nats_credentials,omitempty"`
 	NATSJetStream   bool     `json:"nats_jetstream,omitempty"`
 	NATSTLS         bool     `json:"nats_tls,omitempty"`
+
+	// TLS, for Kafka (SSL, SASL_SSL) and NATS: a CA to verify the
+	// servers instead of the system's, and a client certificate (PEM).
+	TLSCACert     string `json:"-"`
+	TLSClientCert string `json:"-"`
+	TLSClientKey  string `json:"-"`
 }
 
 // KafkaConnection is kept for backward-compat with the kafka package internals.
@@ -35,6 +41,9 @@ type KafkaConnection struct {
 	SASLMechanism    *string   `json:"sasl_mechanism,omitempty"`
 	SASLUsername     *string   `json:"sasl_username,omitempty"`
 	SASLPassword     *string   `json:"sasl_password,omitempty"`
+	TLSCACert        string    `json:"-"`
+	TLSClientCert    string    `json:"-"`
+	TLSClientKey     string    `json:"-"`
 }
 
 // KafkaConnectionFrom converts a StreamConnection to the legacy KafkaConnection view.
@@ -46,5 +55,8 @@ func KafkaConnectionFrom(sc StreamConnection) KafkaConnection {
 		SASLMechanism:    sc.SASLMechanism,
 		SASLUsername:     sc.SASLUsername,
 		SASLPassword:     sc.SASLPassword,
+		TLSCACert:        sc.TLSCACert,
+		TLSClientCert:    sc.TLSClientCert,
+		TLSClientKey:     sc.TLSClientKey,
 	}
 }

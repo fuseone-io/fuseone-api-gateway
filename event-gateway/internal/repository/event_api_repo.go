@@ -47,7 +47,8 @@ const eventApiSelectCols = `
 	kc.nats_urls, kc.nats_token, kc.nats_nkey_seed,
 	kc.nats_credentials,
 	COALESCE(kc.nats_jetstream, false),
-	COALESCE(kc.nats_tls, false)
+	COALESCE(kc.nats_tls, false),
+	COALESCE(kc.tls_ca_cert, ''), COALESCE(kc.tls_client_cert, ''), COALESCE(kc.tls_client_key, '')
 `
 
 func scanEventApiWithConnection(scan func(dest ...any) error) (EventApiWithConnection, error) {
@@ -68,6 +69,7 @@ func scanEventApiWithConnection(scan func(dest ...any) error) (EventApiWithConne
 		&eac.Connection.NATSCredentials,
 		&eac.Connection.NATSJetStream,
 		&eac.Connection.NATSTLS,
+		&eac.Connection.TLSCACert, &eac.Connection.TLSClientCert, &eac.Connection.TLSClientKey,
 	)
 	return eac, err
 }

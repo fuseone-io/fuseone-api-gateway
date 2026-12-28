@@ -11,6 +11,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/fuseone/event-gateway/internal/brokertls"
 	"github.com/fuseone/event-gateway/internal/model"
 	nats "github.com/nats-io/nats.go"
 	"github.com/nats-io/nkeys"
@@ -57,6 +58,19 @@ func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProv
 		serverURL = strings.Join(conn.NATSURLs, ",")
 	}
 
+	// TLS when the switch is on or a URL is tls://, verifying the server
+	// against the connection's CA or the system's roots.
+	material := brokertls.Material{CA: conn.TLSCACert, ClientCert: conn.TLSClientCert, ClientKey: conn.TLSClientKey}
+	if conn.NATSTLS || hasTLSURL(conn.NATSURLs) {
+		cfg, err := brokertls.Config(material)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, nats.Secure(cfg))
+	} else if material.Any() {
+		return nil, errors.New("TLS settings need the TLS switch or tls:// URLs")
+	}
+
 	nc, err := nats.Connect(serverURL, opts...)
 	if err != nil {
 		return nil, err
@@ -78,6 +92,15 @@ func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProv
 		zap.Bool("jetstream", conn.NATSJetStream),
 	)
 	return p, nil
+}
+
+func hasTLSURL(urls []string) bool {
+	for _, u := range urls {
+		if len(u) >= 6 && strings.EqualFold(u[:6], "tls://") {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *natsProvider) Type() string { return "nats" }
