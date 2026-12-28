@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,20 +32,34 @@ func readGraphQLMatch(raw json.RawMessage) (*graphqlMatch, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
-	// Unknown conditions must not disappear during deployment. In particular
-	// rootFields is not root_fields, and null is not a blank editor entry.
-	var input struct {
-		Operation  string    `json:"operation"`
-		Name       string    `json:"name"`
-		RootFields []*string `json:"root_fields"`
-	}
-	d := json.NewDecoder(bytes.NewReader(raw))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&input); err != nil {
+	// Struct decoding matches JSON names case-insensitively, even with
+	// DisallowUnknownFields. A later "operation" could erase "Operation".
+	// Read only the exact keys the flow editor writes.
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
 		return nil, fmt.Errorf("unreadable filter: %v", err)
 	}
-	m := graphqlMatch{Operation: strings.TrimSpace(input.Operation), Name: strings.TrimSpace(input.Name)}
-	for i, f := range input.RootFields {
+	var m graphqlMatch
+	var roots []*string
+	for key, value := range fields {
+		var dst any
+		switch key {
+		case "operation":
+			dst = &m.Operation
+		case "name":
+			dst = &m.Name
+		case "root_fields":
+			dst = &roots
+		default:
+			return nil, fmt.Errorf("unreadable filter: unknown field %q", key)
+		}
+		if err := json.Unmarshal(value, dst); err != nil {
+			return nil, fmt.Errorf("unreadable filter: %s: %v", key, err)
+		}
+	}
+	m.Operation = strings.TrimSpace(m.Operation)
+	m.Name = strings.TrimSpace(m.Name)
+	for i, f := range roots {
 		if f == nil {
 			return nil, fmt.Errorf("root_fields[%d] must be a string", i)
 		}

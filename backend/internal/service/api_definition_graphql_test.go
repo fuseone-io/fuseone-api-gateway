@@ -260,6 +260,10 @@ func TestReview153RefusesInvalidGraphQLFields(t *testing.T) {
 		"misspelled only field": `{"rootFields":["users"]}`,
 		"partly recognized":     `{"operation":"query","rootFields":["users"]}`,
 		"null list item":        `{"root_fields":[null]}`,
+		"operation overwritten": `{"Operation":"subscription","operation":""}`,
+		"name overwritten":      `{"NAME":"FindUser","name":""}`,
+		"roots overwritten":     `{"ROOT_FIELDS":["users"],"root_fields":[]}`,
+		"null overwritten":      `{"ROOT_FIELDS":[null],"root_fields":[]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newGraphQLFixture(t)
