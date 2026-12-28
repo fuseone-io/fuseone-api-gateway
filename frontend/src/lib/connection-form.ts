@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import type { KafkaConnection } from "@/types/kafka"
+import type { KafkaConnection, NATSStreamSettings } from "@/types/kafka"
 
 // The settings a Kafka or NATS connection form edits, and the payload the
 // connections API takes. The API refuses settings the connection would not
@@ -28,6 +28,13 @@ export interface ConnectionForm {
   nats_credentials: string
   nats_jetstream: boolean
   nats_tls: boolean
+  // JetStream: settings for the streams the Event Gateway creates, or
+  // the defaults when off.
+  nats_stream_custom: boolean
+  nats_stream_retention: NATSStreamSettings["retention"]
+  nats_stream_storage: NATSStreamSettings["storage"]
+  nats_stream_replicas: string
+  nats_stream_max_age_days: string
   // TLS (PEM). The key is write-only: empty keeps the stored one.
   tls_ca_cert: string
   tls_client_cert: string
@@ -50,6 +57,11 @@ export const emptyConnectionForm: ConnectionForm = {
   nats_credentials: "",
   nats_jetstream: false,
   nats_tls: false,
+  nats_stream_custom: false,
+  nats_stream_retention: "limits",
+  nats_stream_storage: "file",
+  nats_stream_replicas: "1",
+  nats_stream_max_age_days: "7",
   tls_ca_cert: "",
   tls_client_cert: "",
   tls_client_key: "",
@@ -72,7 +84,10 @@ export function connectionUsesTLS(form: ConnectionForm): boolean {
   return form.security_protocol === "SSL" || form.security_protocol === "SASL_SSL"
 }
 
+const DAY = 86400
+
 export function formFromConnection(conn: KafkaConnection): ConnectionForm {
+  const stream = conn.nats_stream
   return {
     connection_type: conn.connection_type || "kafka",
     name: conn.name,
@@ -89,6 +104,11 @@ export function formFromConnection(conn: KafkaConnection): ConnectionForm {
     nats_credentials: conn.nats_credentials || "",
     nats_jetstream: conn.nats_jetstream || false,
     nats_tls: conn.nats_tls || false,
+    nats_stream_custom: !!stream,
+    nats_stream_retention: stream?.retention ?? emptyConnectionForm.nats_stream_retention,
+    nats_stream_storage: stream?.storage ?? emptyConnectionForm.nats_stream_storage,
+    nats_stream_replicas: stream ? String(stream.replicas) : emptyConnectionForm.nats_stream_replicas,
+    nats_stream_max_age_days: stream ? String(stream.max_age_seconds / DAY) : emptyConnectionForm.nats_stream_max_age_days,
     tls_ca_cert: conn.tls_ca_cert || "",
     tls_client_cert: conn.tls_client_cert || "",
     tls_client_key: "",
@@ -118,6 +138,16 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     if (form.nats_credentials) payload.nats_credentials = form.nats_credentials
     payload.nats_jetstream = form.nats_jetstream
     payload.nats_tls = form.nats_tls
+    if (form.nats_jetstream) {
+      payload.nats_stream = form.nats_stream_custom
+        ? {
+            retention: form.nats_stream_retention,
+            storage: form.nats_stream_storage,
+            replicas: Number(form.nats_stream_replicas),
+            max_age_seconds: Math.round(Number(form.nats_stream_max_age_days) * DAY),
+          }
+        : null
+    }
   }
 
   if (!connectionUsesTLS(form)) {
@@ -134,4 +164,14 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     payload.tls_client_key = form.tls_client_key.trim()
   }
   return payload
+}
+
+// natsStreamError names what is wrong in custom stream settings, as a key
+// of the connections messages, or null.
+export function natsStreamError(form: ConnectionForm): "natsStreamReplicasInvalid" | "natsStreamMaxAgeInvalid" | null {
+  if (form.connection_type !== "nats" || !form.nats_jetstream || !form.nats_stream_custom) return null
+  if (!/^[1-5]$/.test(form.nats_stream_replicas.trim())) return "natsStreamReplicasInvalid"
+  const days = form.nats_stream_max_age_days.trim()
+  if (!/^\d+(\.\d+)?$/.test(days)) return "natsStreamMaxAgeInvalid"
+  return null
 }

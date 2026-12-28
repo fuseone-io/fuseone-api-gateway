@@ -6,7 +6,9 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -158,6 +160,10 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		CreatedBy:           createdBy,
 	}
 
+	if !h.validTopic(c, ea) {
+		return
+	}
+
 	if err := h.repo.Create(c.Request.Context(), ea); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
@@ -263,6 +269,11 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	if req.SchemaValidation != nil {
 		existing.SchemaValidation = *req.SchemaValidation
 	}
+	// Checked when the topic, its connection or produce change, so other
+	// edits of an older Event API still save.
+	if (req.TopicName != nil || req.KafkaConnectionID != nil || req.RestProduce != nil) && !h.validTopic(c, existing) {
+		return
+	}
 
 	if err := h.repo.Update(c.Request.Context(), existing); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
@@ -358,4 +369,43 @@ func resolveEnvID(c *gin.Context) uuid.UUID {
 		}
 	}
 	return uuid.Nil
+}
+
+// validTopic checks the topic against its connection: on NATS a subject,
+// without wildcards when the Event API produces. Otherwise it answers.
+func (h *EventApiHandler) validTopic(c *gin.Context, ea *model.EventApi) bool {
+	kind, err := h.repo.ConnectionType(c.Request.Context(), ea.KafkaConnectionID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+		return false
+	}
+	if kind != "nats" {
+		return true
+	}
+	if err := validNATSSubject(ea.TopicName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return false
+	}
+	if ea.RestProduce && strings.ContainsAny(ea.TopicName, "*>") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "a subject with wildcards (* or >) can be read but not produced to: turn REST produce off, or name a subject"}})
+		return false
+	}
+	return true
+}
+
+// validNATSSubject: tokens separated by dots, none empty or with
+// whitespace; * stands for a whole token, > for the last one.
+func validNATSSubject(subject string) error {
+	tokens := strings.Split(subject, ".")
+	for i, t := range tokens {
+		switch {
+		case t == "" || strings.ContainsAny(t, " \t\r\n"):
+			return fmt.Errorf("invalid NATS subject %q: tokens separated by dots, without spaces", subject)
+		case t == ">" && i != len(tokens)-1:
+			return fmt.Errorf("invalid NATS subject %q: > must be the last token", subject)
+		case t != "*" && t != ">" && strings.ContainsAny(t, "*>"):
+			return fmt.Errorf("invalid NATS subject %q: * and > stand for whole tokens", subject)
+		}
+	}
+	return nil
 }
