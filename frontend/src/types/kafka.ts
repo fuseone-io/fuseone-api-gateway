@@ -23,6 +23,12 @@ export interface KafkaConnection {
   nats_credentials?: string
   nats_jetstream?: boolean
   nats_tls?: boolean
+  // TLS (Kafka SSL / SASL_SSL, NATS), PEM. The client key is write-only:
+  // reads say only whether one is stored.
+  tls_ca_cert?: string
+  tls_client_cert?: string
+  tls_client_key?: string
+  has_tls_client_key?: boolean
 }
 
 export interface KafkaTopic {

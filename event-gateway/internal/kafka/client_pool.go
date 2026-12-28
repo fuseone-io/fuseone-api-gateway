@@ -10,8 +10,6 @@ import (
 	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/twmb/franz-go/pkg/sasl/plain"
-	"github.com/twmb/franz-go/pkg/sasl/scram"
 	"go.uber.org/zap"
 )
 
@@ -41,32 +39,11 @@ func (p *ClientPool) GetOrCreate(conn model.KafkaConnection) (*kgo.Client, error
 		return client, nil
 	}
 
-	opts := []kgo.Opt{
-		kgo.SeedBrokers(conn.Brokers...),
+	security, err := SecurityOpts(conn)
+	if err != nil {
+		return nil, err
 	}
-
-	// SASL authentication
-	if conn.SASLMechanism != nil && conn.SASLUsername != nil && conn.SASLPassword != nil {
-		switch *conn.SASLMechanism {
-		case "PLAIN":
-			opts = append(opts, kgo.SASL(plain.Auth{
-				User: *conn.SASLUsername,
-				Pass: *conn.SASLPassword,
-			}.AsMechanism()))
-		case "SCRAM-SHA-256":
-			opts = append(opts, kgo.SASL(scram.Auth{
-				User: *conn.SASLUsername,
-				Pass: *conn.SASLPassword,
-			}.AsSha256Mechanism()))
-		case "SCRAM-SHA-512":
-			opts = append(opts, kgo.SASL(scram.Auth{
-				User: *conn.SASLUsername,
-				Pass: *conn.SASLPassword,
-			}.AsSha512Mechanism()))
-		default:
-			return nil, fmt.Errorf("unsupported SASL mechanism: %s", *conn.SASLMechanism)
-		}
-	}
+	opts := append([]kgo.Opt{kgo.SeedBrokers(conn.Brokers...)}, security...)
 
 	client, err := kgo.NewClient(opts...)
 	if err != nil {

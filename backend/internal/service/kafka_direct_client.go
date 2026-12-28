@@ -12,8 +12,6 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
-	"github.com/twmb/franz-go/pkg/sasl/plain"
-	"github.com/twmb/franz-go/pkg/sasl/scram"
 	"go.uber.org/zap"
 )
 
@@ -72,32 +70,11 @@ func NewKafkaDirectClient(conn *model.KafkaConnection, logger *zap.Logger) *Kafk
 
 // buildClient creates a transient kgo.Client from the connection config.
 func (c *KafkaDirectClient) buildClient(extra ...kgo.Opt) (*kgo.Client, error) {
-	opts := []kgo.Opt{
-		kgo.SeedBrokers(c.conn.Brokers...),
+	security, err := KafkaSecurityOpts(c.conn)
+	if err != nil {
+		return nil, err
 	}
-
-	if c.conn.SASLMechanism != nil && c.conn.SASLUsername != nil && c.conn.SASLPassword != nil {
-		switch *c.conn.SASLMechanism {
-		case "PLAIN":
-			opts = append(opts, kgo.SASL(plain.Auth{
-				User: *c.conn.SASLUsername,
-				Pass: *c.conn.SASLPassword,
-			}.AsMechanism()))
-		case "SCRAM-SHA-256":
-			opts = append(opts, kgo.SASL(scram.Auth{
-				User: *c.conn.SASLUsername,
-				Pass: *c.conn.SASLPassword,
-			}.AsSha256Mechanism()))
-		case "SCRAM-SHA-512":
-			opts = append(opts, kgo.SASL(scram.Auth{
-				User: *c.conn.SASLUsername,
-				Pass: *c.conn.SASLPassword,
-			}.AsSha512Mechanism()))
-		default:
-			return nil, fmt.Errorf("unsupported SASL mechanism: %s", *c.conn.SASLMechanism)
-		}
-	}
-
+	opts := append([]kgo.Opt{kgo.SeedBrokers(c.conn.Brokers...)}, security...)
 	opts = append(opts, extra...)
 	return kgo.NewClient(opts...)
 }
