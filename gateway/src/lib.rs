@@ -31,6 +31,7 @@ pub mod router;
 pub mod secrets;
 pub mod stream;
 pub mod tls;
+pub mod upstream_tls;
 pub mod uri;
 pub mod vars;
 pub mod waf;

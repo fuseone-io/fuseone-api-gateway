@@ -616,6 +616,20 @@ pub mod testcert {
         )
     }
 
+    /// A server certificate named `cn` issued by `ca`, with the subject
+    /// alternative names `san` as OpenSSL writes them
+    /// (`DNS:localhost,IP:127.0.0.1`).
+    pub fn server_with_san(cn: &str, san: &str, ca: &(String, String)) -> (String, String) {
+        issue_with(
+            cn,
+            Some(ca),
+            false,
+            30,
+            3,
+            &[(Nid::SUBJECT_ALT_NAME, san.to_string())],
+        )
+    }
+
     /// An intermediate authority named `cn` issued by `ca`.
     pub fn intermediate(cn: &str, ca: &(String, String)) -> (String, String) {
         issue(cn, Some(ca), true, 3650, 2)

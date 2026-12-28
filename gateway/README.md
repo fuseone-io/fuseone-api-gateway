@@ -1468,6 +1468,9 @@ Priority 450: script's `body` phase (400) and data-masking (110) see the JSON.
 - Upstream TLS certificates are verified unless the upstream sets `tls.verify: false`.
   APISIX does not verify by default, so HTTPS upstreams with self-signed or internal-CA
   certificates need `tls.verify: false` (or a trusted CA) here.
+  A node given as an IP address is checked against the certificate's IP SANs, a node
+  given by name against its DNS names; a DNS name or common name spelling the address
+  does not match it.
 - TLS: `ssl_protocols` per certificate is ignored (TLS 1.2 and 1.3 are allowed).
   `skip_mtls_uri_regex` patterns are Rust regexes, matched against the decoded path and
   the path as sent; APISIX checks the second form only for encoded slashes.
