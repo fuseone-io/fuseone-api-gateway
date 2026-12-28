@@ -111,7 +111,7 @@ Para cada protocolo habilitado, uma rota é criada no API Gateway:
 | WebSocket | \`GET /events/{slug}/ws → event-gateway:8090/topics/{slug}/ws\` (enable_websocket: true) |
 
 Cada rota inclui:
-- **proxy-rewrite** — reescreve a URI pública para a URI interna do Event Gateway
+- **proxy-rewrite** — reescreve a URI pública para a URI interna do Event Gateway e envia a chave do Event Gateway (\`FUSEONE_EVENT_GATEWAY_KEY\`, lida do ambiente do API Gateway)
 - **Plugins configurados** — auth, rate-limit, ou qualquer plugin do API Gateway
 - **Labels** — \`_fuseone_event_api: <id>\` para rastreabilidade
 
@@ -149,7 +149,26 @@ Cada rota inclui:
 }
 \`\`\`
 
-Esses plugins são injetados em **todas as rotas** da Event API junto com o \`proxy-rewrite\`. O API Gateway aplica auth e rate-limit **antes** de encaminhar para o Event Gateway.`,
+Esses plugins são injetados em **todas as rotas** da Event API junto com o \`proxy-rewrite\`. O API Gateway aplica auth e rate-limit **antes** de encaminhar para o Event Gateway.
+
+Para um limite por consumidor, use \`"key": "consumer_name"\` no \`limit-count\`.`,
+    },
+    {
+      id: "access-control",
+      title: "Controle de acesso",
+      body: `Na seção **Access Control** da Event API, cada regra libera um consumidor do API Gateway, pelo username:
+
+| Permissão | Vale para |
+|-----------|-----------|
+| **Can Produce** | REST produce e publicação via WebSocket |
+| **Can Consume** | REST consume |
+| **Can Stream** | SSE e leitura via WebSocket |
+
+- **Sem regras**, a Event API aceita toda requisição que o API Gateway deixa passar.
+- **Com regras**, só os consumidores listados entram, cada um só no que a regra permite. Uma requisição sem consumidor autenticado é recusada (401), e um consumidor fora da lista também (403).
+- O consumidor vem do plugin de autenticação da Event API (por exemplo \`key-auth\`): o API Gateway descarta o header que o cliente manda e envia o consumidor que autenticou.
+- Uma mudança de regra vale para a próxima requisição. Ela também encerra um stream SSE ou WebSocket aberto que perdeu a permissão.
+- O Event Gateway só aceita requisições que trazem a chave do API Gateway. Mantenha a porta 8090 privada mesmo assim.`,
     },
   ],
 }

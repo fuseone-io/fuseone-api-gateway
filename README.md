@@ -366,11 +366,20 @@ Each Event API maps a topic or subject to one or more HTTP protocols:
 
 | Protocol | Description |
 |---|---|
-| **REST Produce** | `POST /events/{api}/produce` — publish messages |
-| **REST Consume** | `GET /events/{api}/consume` — poll messages |
-| **SSE** | `GET /events/{api}/sse` — real-time streaming via Server-Sent Events |
-| **WebSocket** | `WS /events/{api}/ws` — bidirectional messaging |
-| **Webhook** | Push events to external URLs with retries and delivery tracking |
+| **REST Produce** | `POST {context_path}/{slug}/produce` — publish messages |
+| **REST Consume** | `POST {context_path}/{slug}/consume` — poll messages |
+| **SSE** | `GET {context_path}/{slug}/stream` — real-time streaming via Server-Sent Events |
+| **WebSocket** | `GET {context_path}/{slug}/ws` — bidirectional messaging |
+| **Webhook** | Push events to external URLs with delivery tracking |
+
+Deploying an Event API publishes these routes on fuseone-gw (context path `/events` by default). The Event Gateway serves them on port 8090 and keeps that port private.
+
+### Access
+
+- **Gateway key.** fuseone-gw adds `FUSEONE_EVENT_GATEWAY_KEY` to every Event API request. The Event Gateway refuses requests without it, so set the same value on both (`.env.example`, or `eventGateway.secrets.gatewayKey` in the Helm chart).
+- **Authentication.** Add an authentication plugin, such as `key-auth`, to the Event API's plugins. fuseone-gw then sends the consumer it authenticated.
+- **Access rules.** An Event API without rules is open to every request fuseone-gw lets through. With rules, only the consumers listed get in, each only for the actions its rule allows. **Can Produce** covers REST produce and WebSocket publishing, **Can Consume** covers REST consume, and **Can Stream** covers SSE and WebSocket reading. A request without an authenticated consumer is refused. A rule change applies to the next request, and it ends an open stream that loses its right.
+- **Rate limits.** Add a `limit-count` plugin to the Event API's plugins, with `key: consumer_name` for one limit per consumer.
 
 ### Use Cases
 

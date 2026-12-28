@@ -39,6 +39,8 @@ services:
       FUSEONE_GW_CONTROL_PLANE_CERT: /dp/dev-gw.crt
       FUSEONE_GW_CONTROL_PLANE_KEY: /dp/dev-gw.key
       FUSEONE_GW_METRICS_LISTEN: 0.0.0.0:9091
+      # Event API routes send it to the Event Gateway (see .env.example).
+      FUSEONE_EVENT_GATEWAY_KEY: ${FUSEONE_EVENT_GATEWAY_KEY:-}
       RUST_LOG: warn
     volumes:
       - ./.dev/dp:/dp:ro
@@ -115,6 +117,8 @@ services:
       DB_USER: gateway
       DB_PASSWORD: ${DB_PASSWORD:-gateway}
       DB_SSLMODE: disable
+      # Required: requests without it are refused (see .env.example).
+      FUSEONE_EVENT_GATEWAY_KEY: ${FUSEONE_EVENT_GATEWAY_KEY:-}
     healthcheck:
       test: ["CMD", "/usr/local/bin/event-gateway", "healthcheck"]
       interval: 10s

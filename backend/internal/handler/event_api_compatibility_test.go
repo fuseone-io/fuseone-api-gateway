@@ -94,6 +94,20 @@ func TestEventAPIPluginTransition(t *testing.T) {
 		if err != nil || !ok || !bytes.Contains(raw, []byte(`"key-auth"`)) {
 			t.Fatalf("deployed plugin missing: %s %v", raw, err)
 		}
+		// The key is a reference fuseone-gw resolves, never a value.
+		var route struct {
+			Plugins struct {
+				Rewrite struct {
+					Headers struct {
+						Set map[string]string `json:"set"`
+					} `json:"headers"`
+				} `json:"proxy-rewrite"`
+			} `json:"plugins"`
+		}
+		if err := json.Unmarshal(raw, &route); err != nil ||
+			route.Plugins.Rewrite.Headers.Set["X-Fuseone-Event-Gateway-Key"] != "$ENV://FUSEONE_EVENT_GATEWAY_KEY" {
+			t.Fatalf("deployed route without the Event Gateway key: %s %v", raw, err)
+		}
 	})
 	t.Run("legacy_update", func(t *testing.T) {
 		w := credentialsRequest(t, r, "PUT", path, gin.H{legacy: gin.H{"limit-count": gin.H{"count": 5}}})

@@ -22,13 +22,13 @@ func NewEventApiPermissionRepository(pool *pgxpool.Pool) *EventApiPermissionRepo
 }
 
 const permCols = `id, event_api_id, consumer_name, can_produce, can_consume, can_stream,
-	rate_limit, rate_window_sec, created_at, updated_at`
+	created_at, updated_at`
 
 func scanPerm(scan func(dest ...any) error) (model.EventApiPermission, error) {
 	var p model.EventApiPermission
 	err := scan(
 		&p.ID, &p.EventApiID, &p.ConsumerName, &p.CanProduce, &p.CanConsume, &p.CanStream,
-		&p.RateLimit, &p.RateWindowSec, &p.CreatedAt, &p.UpdatedAt,
+		&p.CreatedAt, &p.UpdatedAt,
 	)
 	return p, err
 }
@@ -89,25 +89,23 @@ func (r *EventApiPermissionRepository) GetByID(ctx context.Context, id uuid.UUID
 
 func (r *EventApiPermissionRepository) Upsert(ctx context.Context, p *model.EventApiPermission) error {
 	query := `INSERT INTO event_api_permissions
-		(event_api_id, consumer_name, can_produce, can_consume, can_stream, rate_limit, rate_window_sec)
-		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		(event_api_id, consumer_name, can_produce, can_consume, can_stream)
+		VALUES ($1, $2, $3, $4, $5)
 		ON CONFLICT (event_api_id, consumer_name) DO UPDATE SET
 			can_produce = EXCLUDED.can_produce,
 			can_consume = EXCLUDED.can_consume,
 			can_stream = EXCLUDED.can_stream,
-			rate_limit = EXCLUDED.rate_limit,
-			rate_window_sec = EXCLUDED.rate_window_sec,
 			updated_at = NOW()
 		RETURNING id, created_at, updated_at`
 	return r.pool.QueryRow(ctx, query,
 		p.EventApiID, p.ConsumerName, p.CanProduce, p.CanConsume, p.CanStream,
-		p.RateLimit, p.RateWindowSec,
 	).Scan(&p.ID, &p.CreatedAt, &p.UpdatedAt)
 }
 
-func (r *EventApiPermissionRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, `DELETE FROM event_api_permissions WHERE id = $1`, id)
-	return err
+// Delete removes an Event API's rule and says whether there was one.
+func (r *EventApiPermissionRepository) Delete(ctx context.Context, eventApiID, id uuid.UUID) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM event_api_permissions WHERE id = $1 AND event_api_id = $2`, id, eventApiID)
+	return tag.RowsAffected() == 1, err
 }
 
 // ListAll returns all permissions (used by Event Gateway for caching).

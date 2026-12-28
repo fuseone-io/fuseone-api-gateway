@@ -8,7 +8,6 @@ import (
 	"net/http"
 
 	"github.com/fuseone/event-gateway/internal/repository"
-	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -22,25 +21,30 @@ func EventAPIFromContext(ctx context.Context) *repository.EventApiWithConnection
 	return val
 }
 
+// EventAPILookup finds an Event API by its slug (service.ConfigManager).
+type EventAPILookup interface {
+	GetBySlug(slug string) (*repository.EventApiWithConnection, bool)
+}
+
 // TopicResolver resolves the {topic} URL param to an EventApi config from the ConfigManager.
 // Returns 404 if the slug is unknown or the event API is not active.
-func TopicResolver(configMgr *service.ConfigManager) func(http.Handler) http.Handler {
+func TopicResolver(configMgr EventAPILookup) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			slug := chi.URLParam(r, "topic")
 			if slug == "" {
-				http.Error(w, `{"error":"topic parameter required"}`, http.StatusBadRequest)
+				WriteError(w, http.StatusBadRequest, "topic parameter required")
 				return
 			}
 
 			eventAPI, ok := configMgr.GetBySlug(slug)
 			if !ok {
-				http.Error(w, `{"error":"event api not found"}`, http.StatusNotFound)
+				WriteError(w, http.StatusNotFound, "event api not found")
 				return
 			}
 
 			if eventAPI.Status != "active" {
-				http.Error(w, `{"error":"event api is not active"}`, http.StatusNotFound)
+				WriteError(w, http.StatusNotFound, "event api is not active")
 				return
 			}
 

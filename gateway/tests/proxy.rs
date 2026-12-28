@@ -6644,3 +6644,81 @@ fn data_masking_bounds_the_received_and_the_decoded_document() {
     };
     assert!(sizes("received") > 0.0 && sizes("decoded") > 0.0);
 }
+
+/// The route the backend publishes for an Event API endpoint
+/// (tests/fixtures/event_api_route.json, compared with the deployer's output
+/// in backend/internal/service), on the echo upstream.
+fn event_api_route_config(upstream: u16) -> Value {
+    let raw = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/event_api_route.json"),
+    )
+    .unwrap();
+    let mut route: Value = serde_json::from_str(&raw).unwrap();
+    route["id"] = json!("event-api-orders-produce");
+    route["upstream"]["nodes"] = json!({format!("127.0.0.1:{upstream}"): 1});
+    json!({
+        "routes": [route],
+        "consumers": [{"username": "alice", "plugins": {"key-auth": {"key": "alice-key"}}}]
+    })
+}
+
+/// fuseone-gw sends the Event Gateway its key, resolved from its own
+/// environment, and the consumer it authenticated: never the client's.
+#[test]
+fn event_api_route_sends_the_key_and_the_authenticated_consumer() {
+    let key = "0123456789abcdef0123456789abcdef";
+    let gw = gateway_with_env(
+        event_api_route_config(start_echo_upstream()),
+        &[],
+        Stdio::inherit(),
+        &[("FUSEONE_EVENT_GATEWAY_KEY", Path::new(key))],
+    );
+
+    let resp = client()
+        .post(format!("{}/events/orders/produce", gw.base))
+        .header("apikey", "alice-key")
+        .header("x-consumer-username", "mallory")
+        .header("x-fuseone-event-gateway-key", "forged")
+        .body(r#"{"value":{"n":1}}"#)
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["method"], "POST");
+    assert_eq!(echo["path"], "/topics/orders/produce");
+    assert_eq!(echo["headers"]["x-fuseone-event-gateway-key"], key);
+    assert_eq!(echo["headers"]["x-consumer-username"], "alice");
+
+    // Without a credential the request never reaches the Event Gateway.
+    let resp = client()
+        .post(format!("{}/events/orders/produce", gw.base))
+        .header("x-consumer-username", "alice")
+        .body(r#"{"value":{"n":1}}"#)
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+}
+
+/// A data plane without the key sends the unresolved reference, which the
+/// Event Gateway refuses (event-gateway/internal/middleware/access_test.go).
+#[test]
+fn event_api_route_without_the_key_sends_no_value() {
+    let gw = gateway_with_env(
+        event_api_route_config(start_echo_upstream()),
+        &[],
+        Stdio::inherit(),
+        &[],
+    );
+    let resp = client()
+        .post(format!("{}/events/orders/produce", gw.base))
+        .header("apikey", "alice-key")
+        .body("{}")
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(
+        echo["headers"]["x-fuseone-event-gateway-key"],
+        "$ENV://FUSEONE_EVENT_GATEWAY_KEY"
+    );
+}

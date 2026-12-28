@@ -14,6 +14,7 @@ import (
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/stream"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"nhooyr.io/websocket"
 	"nhooyr.io/websocket/wsjson"
@@ -41,14 +42,22 @@ type WSOutboundMessage struct {
 	Topic     string            `json:"topic,omitempty"`
 }
 
+// PublishCheck says whether a consumer may produce to an Event API
+// (middleware.Access).
+type PublishCheck interface {
+	Check(api uuid.UUID, consumer string, action egmw.Action) *egmw.Denied
+}
+
 type WebSocketHandler struct {
 	collector *metrics.Collector
+	access    PublishCheck
 	logger    *zap.Logger
 }
 
-func NewWebSocketHandler(collector *metrics.Collector, logger *zap.Logger) *WebSocketHandler {
+func NewWebSocketHandler(collector *metrics.Collector, access PublishCheck, logger *zap.Logger) *WebSocketHandler {
 	return &WebSocketHandler{
 		collector: collector,
+		access:    access,
 		logger:    logger,
 	}
 }
@@ -130,7 +139,7 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Reader goroutine — reads WebSocket messages from client (publish + ping)
-	h.readLoop(ctx, cancel, conn, eventAPI.TopicName, eventAPI.Provider, ctr)
+	h.readLoop(ctx, cancel, conn, eventAPI.ID, egmw.ConsumerFromContext(r.Context()), eventAPI.TopicName, eventAPI.Provider, ctr)
 
 	// Wait for writer to finish
 	wg.Wait()
@@ -144,7 +153,8 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 }
 
 // readLoop processes inbound messages from the WebSocket client.
-func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, topic string, provider stream.StreamProvider, ctr *metrics.Counters) {
+// Each publish is checked against the access rules in force when it arrives.
+func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, apiID uuid.UUID, consumer, topic string, provider stream.StreamProvider, ctr *metrics.Counters) {
 	defer cancel()
 
 	for {
@@ -159,6 +169,13 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 
 		switch msg.Action {
 		case "publish":
+			if d := h.access.Check(apiID, consumer, egmw.ActionProduce); d != nil {
+				wsjson.Write(ctx, conn, WSOutboundMessage{
+					Type:    "error",
+					Message: "publish refused: " + d.Msg,
+				})
+				continue
+			}
 			ctr.WSMessagesIn.Add(1)
 			var key *string
 			if msg.Key != nil {

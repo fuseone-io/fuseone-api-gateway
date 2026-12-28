@@ -214,6 +214,14 @@ eventGateway:
   secrets:
     dbUser: ""
     dbPassword: ""
+    # The key fuseone-gw sends with every Event API request: the Event
+    # Gateway refuses requests without it. At least 32 characters, for
+    # example `openssl rand -hex 32`. Required with eventGateway.enabled.
+    # The data planes get it too, as FUSEONE_EVENT_GATEWAY_KEY: in a release
+    # that runs only data planes, set the same value here, or the Secret.
+    gatewayKey: ""
+    # Or an existing Secret with the key in `gateway-key`.
+    gatewayKeySecret: ""
 
   # distroless nonroot (65532); on OpenShift set podSecurityContext.fsGroup to null
   podSecurityContext:

@@ -1,4 +1,7 @@
 {{- if .Values.eventGateway.enabled }}
+{{- if empty (include "fuseone.eventGateway.keySecretName" .) }}
+{{- fail "eventGateway.secrets.gatewayKey (or gatewayKeySecret) is required: the key fuseone-gw sends with every Event API request" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -39,10 +42,13 @@ spec:
                 name: {{ include "fuseone.fullname" . }}-event-gateway
             - secretRef:
                 name: {{ include "fuseone.fullname" . }}-event-gateway
-          {{- with .Values.eventGateway.extraEnv }}
           env:
+            - name: FUSEONE_EVENT_GATEWAY_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ include "fuseone.eventGateway.keySecretName" . }}, key: gateway-key}
+            {{- with .Values.eventGateway.extraEnv }}
             {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- end }}
           livenessProbe:
             httpGet:
               path: /health

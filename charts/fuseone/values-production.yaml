@@ -6,6 +6,7 @@
 #     -f charts/fuseone/values-production.yaml \
 #     --set backend.secrets.dbPassword=CHANGEME \
 #     --set backend.secrets.jwtSecret=CHANGEME \
+#     --set eventGateway.secrets.gatewayKey=CHANGEME \
 #     --set clickhouse.auth.password=CHANGEME
 # =============================================================================
 
@@ -120,6 +121,9 @@ eventGateway:
     pullPolicy: Always
 
   replicas: 3
+
+  secrets:
+    gatewayKey: ""      # --set eventGateway.secrets.gatewayKey=$(openssl rand -hex 32)
 
   resources:
     requests:

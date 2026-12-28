@@ -78,6 +78,12 @@ spec:
               valueFrom:
                 secretKeyRef: {name: {{ include "fuseone.logstore.secretName" . }}, key: ingest-token}
             {{- end }}
+            {{- with include "fuseone.eventGateway.keySecretName" . }}
+            # Event API routes send it to the Event Gateway ($ENV:// reference).
+            - name: FUSEONE_EVENT_GATEWAY_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ . }}, key: gateway-key}
+            {{- end }}
             - name: RUST_LOG
               value: {{ .Values.gateway.logLevel | quote }}
             {{- with .Values.gateway.extraEnv }}

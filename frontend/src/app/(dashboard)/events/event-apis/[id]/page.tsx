@@ -142,8 +142,6 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [permCanProduce, setPermCanProduce] = useState(false)
   const [permCanConsume, setPermCanConsume] = useState(false)
   const [permCanStream, setPermCanStream] = useState(false)
-  const [permRateLimit, setPermRateLimit] = useState(0)
-  const [permRateWindowSec, setPermRateWindowSec] = useState(60)
 
   useEffect(() => {
     fetchEventApi(id)
@@ -283,16 +281,12 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setPermCanProduce(perm.can_produce)
       setPermCanConsume(perm.can_consume)
       setPermCanStream(perm.can_stream)
-      setPermRateLimit(perm.rate_limit)
-      setPermRateWindowSec(perm.rate_window_sec)
     } else {
       setEditingPerm(null)
       setPermConsumerName("")
       setPermCanProduce(false)
       setPermCanConsume(false)
       setPermCanStream(false)
-      setPermRateLimit(0)
-      setPermRateWindowSec(60)
     }
     setPermDialogOpen(true)
   }
@@ -304,8 +298,6 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
         can_produce: permCanProduce,
         can_consume: permCanConsume,
         can_stream: permCanStream,
-        rate_limit: permRateLimit,
-        rate_window_sec: permRateWindowSec,
       })
       toast.success(t("permissionSaved"))
       setPermDialogOpen(false)
@@ -1229,7 +1221,6 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                   <TableHead>{t("produce")}</TableHead>
                   <TableHead>{t("consume")}</TableHead>
                   <TableHead>{t("stream")}</TableHead>
-                  <TableHead>{t("rateLimit")}</TableHead>
                   <TableHead className="w-[100px]">{tc("actions")}</TableHead>
                 </TableRow>
               </TableHeader>
@@ -1257,11 +1248,6 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                       ) : (
                         <Badge variant="secondary">No</Badge>
                       )}
-                    </TableCell>
-                    <TableCell className="text-sm">
-                      {perm.rate_limit > 0
-                        ? `${perm.rate_limit} / ${perm.rate_window_sec}s`
-                        : t("unlimited")}
                     </TableCell>
                     <TableCell>
                       <div className="flex gap-1">
@@ -1309,24 +1295,6 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             <div className="flex items-center justify-between">
               <Label>{t("canStream")}</Label>
               <Switch checked={permCanStream} onCheckedChange={setPermCanStream} />
-            </div>
-            <div className="space-y-2">
-              <Label>{t("rateLimit")}</Label>
-              <Input
-                type="number"
-                min={0}
-                value={permRateLimit}
-                onChange={(e) => setPermRateLimit(Number(e.target.value) || 0)}
-              />
-            </div>
-            <div className="space-y-2">
-              <Label>{t("rateWindowSec")}</Label>
-              <Input
-                type="number"
-                min={1}
-                value={permRateWindowSec}
-                onChange={(e) => setPermRateWindowSec(Number(e.target.value) || 60)}
-              />
             </div>
           </div>
           <DialogFooter>
