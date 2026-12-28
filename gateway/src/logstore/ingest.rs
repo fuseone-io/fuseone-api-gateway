@@ -399,6 +399,15 @@ mod tests {
         n
     }
 
+    /// The files of a test: on tmpfs where there is one. A batch is
+    /// answered once the write-ahead log is synced to disk, and a disk
+    /// busy writing (a build just ended) can take seconds for that.
+    fn scratch_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap()
+    }
+
     fn config(dir: &std::path::Path) -> Config {
         let mut c = Config::new(dir.join("wal"));
         c.instance = "logs-0".into();
@@ -413,7 +422,7 @@ mod tests {
 
     #[tokio::test]
     async fn batches_are_kept_per_environment_and_uploaded_on_stop() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = scratch_dir();
         let ingest = open(tmp.path(), config(tmp.path()));
         ingest
             .accept("prod", (0..3).map(sample).collect())
@@ -430,7 +439,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_restart_uploads_what_an_earlier_run_kept() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = scratch_dir();
         {
             let ingest = open(tmp.path(), config(tmp.path()));
             ingest
@@ -451,7 +460,7 @@ mod tests {
 
     #[tokio::test]
     async fn bad_environments_and_full_logs_are_refused() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = scratch_dir();
         let mut c = config(tmp.path());
         c.max_environments = 1;
         c.max_pending_bytes = 2_000;
@@ -483,37 +492,134 @@ mod tests {
         assert_eq!(ingest.accept("prod", vec![]).await, Ok(()));
     }
 
+    /// A bucket whose writes wait until it is opened: an upload that hangs
+    /// for as long as the test wants. Counts the writes waiting.
+    struct Gate {
+        inner: object_store::local::LocalFileSystem,
+        open: tokio::sync::watch::Sender<bool>,
+        waiting: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Gate {
+        async fn pass(&self) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.waiting.fetch_add(1, SeqCst);
+            let mut open = self.open.subscribe();
+            let _ = open.wait_for(|o| *o).await;
+            self.waiting.fetch_sub(1, SeqCst);
+        }
+
+        fn waiting(&self) -> usize {
+            self.waiting.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl std::fmt::Debug for Gate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Gate")
+        }
+    }
+
+    impl std::fmt::Display for Gate {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "Gate")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for Gate {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.pass().await;
+            self.inner.put_opts(location, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.pass().await;
+            self.inner.put_multipart_opts(location, opts).await
+        }
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.inner.get_opts(location, options).await
+        }
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    // The upload of the first batch hangs until the test lets it go: the
+    // second batch is answered meanwhile, with nothing uploaded yet. The
+    // deadlines only keep a broken build from hanging the suite.
     #[tokio::test]
     async fn batches_are_answered_while_an_upload_hangs() {
-        use object_store::throttle::{ThrottleConfig, ThrottledStore};
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = scratch_dir();
         let dir = tmp.path().join("bucket");
         std::fs::create_dir_all(&dir).unwrap();
-        let local = object_store::local::LocalFileSystem::new_with_prefix(&dir).unwrap();
-        let slow = ThrottledStore::new(
-            local,
-            ThrottleConfig {
-                wait_put_per_call: Duration::from_secs(3),
-                ..Default::default()
-            },
-        );
+        let gate = std::sync::Arc::new(Gate {
+            inner: object_store::local::LocalFileSystem::new_with_prefix(&dir).unwrap(),
+            open: tokio::sync::watch::Sender::new(false),
+            waiting: Default::default(),
+        });
         let bucket = Bucket {
-            store: std::sync::Arc::new(slow),
+            store: gate.clone(),
             prefix: object_store::path::Path::from(""),
-            url: "slow".into(),
+            url: "gate".into(),
         };
         let mut c = config(tmp.path());
         c.flush_interval = Duration::from_millis(50);
         let ingest = Ingest::open(c, bucket).unwrap();
         ingest.accept("prod", vec![sample(0)]).await.unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await; // its upload hangs
-        let t = Instant::now();
-        ingest.accept("prod", vec![sample(1)]).await.unwrap();
-        assert!(
-            t.elapsed() < Duration::from_secs(1),
-            "answered after {:?}: the upload held the batch",
-            t.elapsed()
-        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while gate.waiting() == 0 {
+            assert!(Instant::now() < deadline, "the first batch is not uploaded");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let second = ingest.accept("prod", vec![sample(1)]);
+        tokio::time::timeout(Duration::from_secs(30), second)
+            .await
+            .expect("the hung upload held the second batch")
+            .unwrap();
+        assert_eq!(gate.waiting(), 1, "the upload is still held");
+        assert_eq!(uploaded(&dir, "prod").await, 0);
+        gate.open.send_replace(true);
         ingest.stop(Duration::from_secs(20));
         assert_eq!(uploaded(&dir, "prod").await, 2);
     }
