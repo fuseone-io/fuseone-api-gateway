@@ -1432,8 +1432,9 @@ script's. Priority 395: after http-callout (405) and script (400).
   is not an envelope is converted whole.
 
 Only UTF-8 documents are read, and only XML's predefined entities and character
-references: a document type's own entities are refused, never expanded. Elements nest
-128 deep at most. A compressed answer is decoded first (gzip, deflate, br).
+references: a document type's own entities are refused, never expanded. Text and
+attribute values hold only the characters XML 1.0 allows, whether written as they are or
+as references (`&#1;` is refused). Elements nest 128 deep at most. A compressed answer is decoded first (gzip, deflate, br).
 
 The status is chosen with the headers, before the body is read:
 

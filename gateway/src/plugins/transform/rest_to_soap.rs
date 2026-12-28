@@ -22,6 +22,7 @@
 //! reads it (400 when it is missing or is not JSON). The body read is the
 //! one earlier plugins left (script, request-validation).
 
+use super::xml_char;
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, Reply, RequestInfo,
 };
@@ -280,11 +281,6 @@ fn text(v: &Value) -> Option<String> {
 #[derive(Debug, PartialEq)]
 enum Refusal {
     NotXmlText,
-}
-
-/// XML 1.0's characters (`Char`).
-fn xml_char(c: char) -> bool {
-    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
 }
 
 /// Escaped for text and attribute values alike; tabs and line ends as
