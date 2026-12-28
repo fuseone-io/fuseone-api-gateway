@@ -34,6 +34,14 @@ type KafkaConnection struct {
 	NATSCredentials *string  `json:"nats_credentials"`
 	NATSJetStream   bool     `json:"nats_jetstream"`
 	NATSTLS         bool     `json:"nats_tls"`
+
+	// TLS (Kafka SSL and SASL_SSL, NATS): a CA bundle that replaces the
+	// system's roots, and a client certificate, in PEM. The key is
+	// write-only: answers say whether there is one.
+	TLSCACert       *string `json:"tls_ca_cert"`
+	TLSClientCert   *string `json:"tls_client_cert"`
+	TLSClientKey    *string `json:"-"`
+	HasTLSClientKey bool    `json:"has_tls_client_key"`
 }
 
 // ValidSecurityProtocols defines supported Kafka security protocols.

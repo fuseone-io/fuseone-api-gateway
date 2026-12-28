@@ -38,6 +38,7 @@ const selectCols = `id, name, description,
 	brokers, security_protocol, sasl_mechanism, sasl_username, sasl_password,
 	COALESCE(nats_urls, '{}'), nats_token, nats_nkey_seed, nats_credentials,
 	COALESCE(nats_jetstream, false), COALESCE(nats_tls, false),
+	tls_ca_cert, tls_client_cert, tls_client_key,
 	is_active, created_by, created_at, updated_at`
 
 func scanConn(row interface {
@@ -51,11 +52,13 @@ func scanConn(row interface {
 		&conn.SASLMechanism, &conn.SASLUsername, &conn.SASLPassword,
 		&conn.NATSURLs, &conn.NATSToken, &conn.NATSNKeySeed, &conn.NATSCredentials,
 		&conn.NATSJetStream, &conn.NATSTLS,
+		&conn.TLSCACert, &conn.TLSClientCert, &conn.TLSClientKey,
 		&conn.IsActive, &conn.CreatedBy, &conn.CreatedAt, &conn.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
+	conn.HasTLSClientKey = conn.TLSClientKey != nil && *conn.TLSClientKey != ""
 	return conn, nil
 }
 
@@ -64,15 +67,18 @@ func (r *KafkaConnectionRepository) Create(ctx context.Context, conn *model.Kafk
 		(name, description, connection_type,
 		 brokers, security_protocol, sasl_mechanism, sasl_username, sasl_password,
 		 nats_urls, nats_token, nats_nkey_seed, nats_credentials, nats_jetstream, nats_tls,
+		 tls_ca_cert, tls_client_cert, tls_client_key,
 		 is_active, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
 		RETURNING id, created_at, updated_at`
+	conn.HasTLSClientKey = conn.TLSClientKey != nil && *conn.TLSClientKey != ""
 	return r.pool.QueryRow(ctx, query,
 		conn.Name, conn.Description, conn.ConnectionType,
 		conn.Brokers, conn.SecurityProtocol,
 		conn.SASLMechanism, conn.SASLUsername, conn.SASLPassword,
 		conn.NATSURLs, conn.NATSToken, conn.NATSNKeySeed, conn.NATSCredentials,
 		conn.NATSJetStream, conn.NATSTLS,
+		conn.TLSCACert, conn.TLSClientCert, conn.TLSClientKey,
 		conn.IsActive, conn.CreatedBy,
 	).Scan(&conn.ID, &conn.CreatedAt, &conn.UpdatedAt)
 }
@@ -95,14 +101,17 @@ func (r *KafkaConnectionRepository) Update(ctx context.Context, conn *model.Kafk
 		brokers=$4, security_protocol=$5, sasl_mechanism=$6, sasl_username=$7, sasl_password=$8,
 		nats_urls=$9, nats_token=$10, nats_nkey_seed=$11, nats_credentials=$12,
 		nats_jetstream=$13, nats_tls=$14,
-		is_active=$15, updated_at=NOW()
-		WHERE id=$16`
+		tls_ca_cert=$15, tls_client_cert=$16, tls_client_key=$17,
+		is_active=$18, updated_at=NOW()
+		WHERE id=$19`
+	conn.HasTLSClientKey = conn.TLSClientKey != nil && *conn.TLSClientKey != ""
 	_, err := r.pool.Exec(ctx, query,
 		conn.Name, conn.Description, conn.ConnectionType,
 		conn.Brokers, conn.SecurityProtocol,
 		conn.SASLMechanism, conn.SASLUsername, conn.SASLPassword,
 		conn.NATSURLs, conn.NATSToken, conn.NATSNKeySeed, conn.NATSCredentials,
 		conn.NATSJetStream, conn.NATSTLS,
+		conn.TLSCACert, conn.TLSClientCert, conn.TLSClientKey,
 		conn.IsActive, conn.ID,
 	)
 	return err

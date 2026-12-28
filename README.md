@@ -58,7 +58,7 @@ FuseOne API Gateway is a full-featured, enterprise-grade API management platform
 - **Developer Portal (Next.js)** — Self-service portal for API consumers: subscription, API key generation, documentation.
 - **Control plane (Go)** — the backend's `control-plane` command: streams each environment's configuration from PostgreSQL to its data planes over gRPC with mTLS, and reports what each one serves.
 - **fuseone-gw (Rust)** — the data plane, on Cloudflare's Pingora: routing, plugins and TLS, fed by the control plane, with no database credentials and no etcd.
-- **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (PLAINTEXT, SASL_SSL, SCRAM) and NATS (Core, JetStream, TLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs, published through the API Gateway as Event APIs.
+- **Event Gateway (Go)** — Multi-protocol event mediator supporting Kafka (TLS, mTLS, SASL PLAIN/SCRAM) and NATS (Core, JetStream, TLS, mTLS, NKey). Exposes topics/subjects as REST, SSE, WebSocket, and Webhook APIs, published through the API Gateway as Event APIs.
 - **PostgreSQL** — Gateway configuration, auth, users, roles, audit log, dashboard settings.
 
 ---
@@ -313,6 +313,8 @@ The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the ex
 
 Upgrading from a release that still ran APISIX environments: see [Moving off APISIX](#moving-off-apisix).
 
+Kafka and NATS connections: `SSL`, `SASL_SSL` and the NATS **TLS** switch (or a `tls://` URL) now connect with TLS 1.2 or later and verify the server certificate. A broker with a private or self-signed certificate needs its CA in the connection's **CA certificate**. Migration 000056 moves connections that authenticated with SASL under `PLAINTEXT` or `SSL` to `SASL_PLAINTEXT` or `SASL_SSL`, and clears SASL settings that no client used. A connection set to `SASL_PLAINTEXT` or `SASL_SSL` without a mechanism, a username and a password no longer connects; complete it in the console.
+
 ---
 
 ## Custom Plugins
@@ -354,11 +356,11 @@ FuseOne bridges event streaming platforms with HTTP APIs, enabling any client to
 
 ### Supported Backends
 
-| Backend | Auth Methods | Delivery |
+| Backend | Security | Delivery |
 |---|---|---|
-| **Apache Kafka** | PLAINTEXT, SASL_SSL (SCRAM-SHA-256/512) | Persistent (log-based) |
-| **NATS Core** | Plain, TLS, NKey | Fire-and-forget (at-most-once) |
-| **NATS JetStream** | Plain, TLS, NKey | Persistent (at-least-once) |
+| **Apache Kafka** | PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL; SASL PLAIN, SCRAM-SHA-256/512; TLS with a custom CA and client certificates (mTLS) | Persistent (log-based) |
+| **NATS Core** | Token, NKey, credentials file; TLS with a custom CA and client certificates (mTLS) | Fire-and-forget (at-most-once) |
+| **NATS JetStream** | Token, NKey, credentials file; TLS with a custom CA and client certificates (mTLS) | Persistent (at-least-once) |
 
 ### Event APIs
 

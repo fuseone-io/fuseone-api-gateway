@@ -37,7 +37,9 @@ export const conexoesArticle: DocArticle = {
 | **Brokers** | Sim | Lista de brokers separados por vírgula (ex: \`kafka:9092, kafka2:9092\`) |
 | **Protocolo de Segurança** | Sim | PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL |
 | **Mecanismo SASL** | Condicional | PLAIN, SCRAM-SHA-256, SCRAM-SHA-512 (se SASL) |
-| **Usuário/Senha SASL** | Condicional | Credenciais SASL |
+| **Usuário/Senha SASL** | Condicional | Credenciais SASL (obrigatórias com SASL_PLAINTEXT e SASL_SSL) |
+| **Certificado da CA** | Não | CA em PEM que verifica os brokers (com SSL e SASL_SSL). Vazio usa as CAs do sistema |
+| **Certificado e chave do cliente** | Não | Par em PEM para TLS mútuo (com SSL e SASL_SSL). A chave nunca é exibida depois de salva |
 | **Ativo** | Sim | Toggle para habilitar/desabilitar |
 
 **Protocolos de Segurança:**
@@ -46,14 +48,16 @@ export const conexoesArticle: DocArticle = {
 |-----------|-----------|-------------|
 | **PLAINTEXT** | Sem criptografia nem autenticação | Desenvolvimento local |
 | **SSL** | Criptografia TLS sem autenticação | Redes que requerem criptografia |
-| **SASL_PLAINTEXT** | Autenticação SASL sem criptografia | Redes internas com controle de acesso |
+| **SASL_PLAINTEXT** | Autenticação SASL sem criptografia (com PLAIN, a senha passa em texto claro) | Apenas redes internas isoladas; prefira SASL_SSL |
 | **SASL_SSL** | Autenticação SASL + criptografia TLS | **Produção**, clusters na nuvem (AWS MSK, Confluent Cloud) |
 
 **Mecanismos SASL:**
 
 - **PLAIN** — usuário/senha simples (mais comum com MSK, Confluent Cloud)
 - **SCRAM-SHA-256** — challenge-response com hash SHA-256
-- **SCRAM-SHA-512** — challenge-response com hash SHA-512 (mais seguro)`,
+- **SCRAM-SHA-512** — challenge-response com hash SHA-512 (mais seguro)
+
+Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brokers e exigem TLS 1.2 ou superior. Configurações que a conexão não usaria (certificados sem TLS, credenciais SASL sem um protocolo SASL) são recusadas ao salvar.`,
     },
     {
       id: "conexao-nats",
@@ -69,7 +73,9 @@ export const conexoesArticle: DocArticle = {
 | **NKey Seed** | Não | Seed NKey para autenticação Ed25519 (formato \`SUAA...\`) |
 | **Credenciais** | Não | Conteúdo do arquivo \`.creds\` (JWT + NKey) |
 | **JetStream** | Não | Habilita persistência e consumers duráveis |
-| **TLS** | Não | Conecta com criptografia TLS |
+| **TLS** | Não | Conecta com TLS. URLs \`tls://\` também ativam TLS |
+| **Certificado da CA** | Não | CA em PEM que verifica o servidor (com TLS). Vazio usa as CAs do sistema |
+| **Certificado e chave do cliente** | Não | Par em PEM para TLS mútuo (com TLS). A chave nunca é exibida depois de salva |
 | **Ativo** | Sim | Toggle para habilitar/desabilitar |
 
 **NATS Core vs JetStream:**
