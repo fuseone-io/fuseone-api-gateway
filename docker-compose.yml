@@ -116,7 +116,7 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:-gateway}
       DB_SSLMODE: disable
     healthcheck:
-      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8090/health"]
+      test: ["CMD", "/usr/local/bin/event-gateway", "healthcheck"]
       interval: 10s
       timeout: 5s
       retries: 5

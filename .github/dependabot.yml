@@ -1,0 +1,20 @@
+# Base images of the Dockerfiles: the runtime images are pinned by digest,
+# and these updates move the digest when the tag gets a new build.
+version: 2
+updates:
+  - package-ecosystem: docker
+    directories:
+      - /backend
+      - /developer-portal
+      - /event-gateway
+      - /frontend
+      - /gateway
+    schedule:
+      interval: weekly
+    ignore:
+      # a new major version (Node.js 24...) is a change of its own
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+    groups:
+      base-images:
+        patterns: ["*"]
