@@ -256,10 +256,14 @@ jobs:
           if helm template fuseone . --set eventGateway.enabled=true > /dev/null 2>&1; then
             echo "Event Gateway without its key rendered" >&2; exit 1
           fi
-          if helm template fuseone . --set eventGateway.enabled=true \
-            --set eventGateway.secrets.gatewayKey=short > /dev/null 2>&1; then
-            echo "short Event Gateway key rendered" >&2; exit 1
-          fi
+          for invalid in short " $key" "$key " "éééééééééééééééé" "$key"$'\nnext'; do
+            if helm template fuseone . --set eventGateway.enabled=true \
+              --set-string "eventGateway.secrets.gatewayKey=$invalid" > /dev/null 2>&1; then
+              echo "invalid Event Gateway key rendered" >&2; exit 1
+            fi
+          done
+          helm template fuseone . --set eventGateway.enabled=true \
+            --set-string "eventGateway.secrets.gatewayKey=${key%?}é" > /dev/null
           out=$(helm template staging . -f values-fuseone-gw.yaml \
             --set controlPlane.pki.existingSecret=cp-pki \
             --set gateway.certificate.existingSecret=gw-default \

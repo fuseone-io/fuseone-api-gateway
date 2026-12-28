@@ -24,9 +24,12 @@ func TestGatewayKeyFromTheEnvironment(t *testing.T) {
 
 func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 	for name, key := range map[string]string{
-		"missing":    "",
-		"short":      strings.Repeat("k", 31),
-		"whitespace": " " + strings.Repeat("k", 32),
+		"missing":     "",
+		"short":       strings.Repeat("k", 31),
+		"whitespace":  " " + strings.Repeat("k", 32),
+		"trailing":    strings.Repeat("k", 32) + " ",
+		"short UTF-8": strings.Repeat("é", 31),
+		"line break":  strings.Repeat("k", 32) + "\nnext",
 	} {
 		cfg := Config{Server: ServerConfig{GatewayKey: key}}
 		err := cfg.Validate()
@@ -40,5 +43,12 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 		if key != "" && strings.Contains(err.Error(), key) {
 			t.Errorf("%s: the error shows the key", name)
 		}
+	}
+}
+
+func TestGatewayKeyCountsCharacters(t *testing.T) {
+	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32)}}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("valid 32-character key refused: %v", err)
 	}
 }

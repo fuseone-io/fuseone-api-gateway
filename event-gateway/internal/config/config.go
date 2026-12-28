@@ -5,7 +5,9 @@ package config
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/spf13/viper"
 )
@@ -25,8 +27,11 @@ type ServerConfig struct {
 	GatewayKey string `mapstructure:"gateway_key"`
 }
 
-// MinGatewayKeyLen is the shortest key accepted.
+// MinGatewayKeyLen counts Unicode code points, as in the Helm chart.
 const MinGatewayKeyLen = 32
+
+// The key travels in an HTTP request header.
+var gatewayKeyControl = regexp.MustCompile(`[[:cntrl:]]`)
 
 // Validate checks what the server needs to start.
 func (c *Config) Validate() error {
@@ -36,7 +41,9 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY is required: the key fuseone-gw sends with every Event API request (for example: openssl rand -hex 32)")
 	case strings.TrimSpace(k) != k:
 		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY must not start or end with whitespace")
-	case len(k) < MinGatewayKeyLen:
+	case !utf8.ValidString(k) || gatewayKeyControl.MatchString(k):
+		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY must be valid UTF-8 without ASCII control characters")
+	case utf8.RuneCountInString(k) < MinGatewayKeyLen:
 		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_KEY must be at least %d characters", MinGatewayKeyLen)
 	}
 	return nil

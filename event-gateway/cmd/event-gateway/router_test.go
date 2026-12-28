@@ -358,6 +358,33 @@ func TestWebSocketPublishFollowsCanProduce(t *testing.T) {
 	}
 }
 
+func TestSSEEndsWhenStreamIsRevoked(t *testing.T) {
+	f := newFixture(t)
+	resp := f.do(t, alice, http.MethodGet, "/topics/orders/stream", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("stream: %d", resp.StatusCode)
+	}
+	// The provider leaves the channel open. Wait for the first event so
+	// the test exercises an established stream.
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("first event: %v", err)
+		}
+		if line == "\n" {
+			break
+		}
+	}
+	f.access.Load([]model.EventApiPermission{
+		{ID: uuid.New(), EventApiID: f.orders.ID, ConsumerName: "alice", CanProduce: true},
+	})
+	// The fixture's request deadline returns an error instead of EOF.
+	if _, err := io.Copy(io.Discard, reader); err != nil {
+		t.Fatalf("waiting for the Event Gateway to end the SSE stream: %v", err)
+	}
+}
+
 // A WebSocket session ends when the consumer may no longer stream.
 func TestWebSocketEndsWhenStreamIsRevoked(t *testing.T) {
 	f := newFixture(t)

@@ -68,6 +68,8 @@ nats:
 | \`DB_PASSWORD\` | \`gateway\` | Senha do banco |
 | \`FUSEONE_EVENT_GATEWAY_KEY\` | — | **Obrigatória.** Chave que o API Gateway envia em toda requisição de Event API; o mesmo valor vai no serviço \`fuseone-gw\`. Mínimo de 32 caracteres (\`openssl rand -hex 32\`) |
 
+> **Ao atualizar uma instalação sem a chave**, configure o mesmo valor no Event Gateway e nos data planes. Atualize o backend, reinicie os dois serviços com a chave e publique cada Event API novamente no ambiente de origem. As rotas antigas recebem 401 até a republicação.
+
 > O Event Gateway compartilha o mesmo PostgreSQL do backend. Ele lê as configs das Event APIs e recebe notificações de mudança via \`LISTEN/NOTIFY\`.`,
     },
     {

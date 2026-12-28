@@ -128,8 +128,9 @@ Cada rota inclui:
 
 \`\`\`json
 {
-  "key-auth": {},
+  "key-auth": { "hide_credentials": true },
   "limit-count": {
+    "key": "consumer_name",
     "count": 1000,
     "time_window": 60,
     "rejected_code": 429
@@ -151,7 +152,7 @@ Cada rota inclui:
 
 Esses plugins são injetados em **todas as rotas** da Event API junto com o \`proxy-rewrite\`. O API Gateway aplica auth e rate-limit **antes** de encaminhar para o Event Gateway.
 
-Para um limite por consumidor, use \`"key": "consumer_name"\` no \`limit-count\`.`,
+Com \`"key": "consumer_name"\`, cada rota conta as requisições por consumidor. Para compartilhar o contador entre as rotas desta Event API, defina um \`group\` exclusivo para ela no \`limit-count\`.`,
     },
     {
       id: "access-control",

@@ -20,6 +20,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/event-gateway/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/event-gateway/secret.yaml") . | sha256sum }}
+        {{- with include (print $.Template.BasePath "/event-gateway/key-secret.yaml") . | trim }}
+        checksum/event-gateway-key: {{ . | sha256sum }}
+        {{- end }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
