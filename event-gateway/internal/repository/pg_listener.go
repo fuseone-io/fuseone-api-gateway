@@ -22,6 +22,13 @@ func NewPGListener(pool *pgxpool.Pool, logger *zap.Logger) *PGListener {
 
 // Listen subscribes to a PostgreSQL NOTIFY channel and calls handler for each notification.
 func (l *PGListener) Listen(ctx context.Context, channel string, handler func(payload string)) {
+	l.ListenAndResync(ctx, channel, nil, handler)
+}
+
+// ListenAndResync is Listen that also calls resync, when not nil, each time
+// the channel is subscribed: first, and after every reconnection, as
+// notifications sent while disconnected are lost.
+func (l *PGListener) ListenAndResync(ctx context.Context, channel string, resync func(), handler func(payload string)) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -51,6 +58,9 @@ func (l *PGListener) Listen(ctx context.Context, channel string, handler func(pa
 		}
 
 		l.logger.Info("pg listener: subscribed", zap.String("channel", channel))
+		if resync != nil {
+			resync()
+		}
 
 		for {
 			notification, err := conn.Conn().WaitForNotification(ctx)

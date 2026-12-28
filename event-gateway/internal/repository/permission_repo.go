@@ -23,7 +23,7 @@ func NewPermissionRepository(pool *pgxpool.Pool, logger *zap.Logger) *Permission
 // ListAll returns all event API permissions for caching.
 func (r *PermissionRepository) ListAll(ctx context.Context) ([]model.EventApiPermission, error) {
 	query := `SELECT id, event_api_id, consumer_name, can_produce, can_consume, can_stream,
-		rate_limit, rate_window_sec, created_at, updated_at
+		created_at, updated_at
 		FROM event_api_permissions ORDER BY event_api_id, consumer_name`
 	rows, err := r.pool.Query(ctx, query)
 	if err != nil {
@@ -36,11 +36,11 @@ func (r *PermissionRepository) ListAll(ctx context.Context) ([]model.EventApiPer
 		var p model.EventApiPermission
 		if err := rows.Scan(
 			&p.ID, &p.EventApiID, &p.ConsumerName, &p.CanProduce, &p.CanConsume, &p.CanStream,
-			&p.RateLimit, &p.RateWindowSec, &p.CreatedAt, &p.UpdatedAt,
+			&p.CreatedAt, &p.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, p)
 	}
-	return items, nil
+	return items, rows.Err()
 }

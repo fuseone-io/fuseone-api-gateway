@@ -17,7 +17,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
-// EventApiDeployer manages APISIX route creation for Event APIs.
+// EventApiDeployer publishes the routes of Event APIs on fuseone-gw.
 type EventApiDeployer struct {
 	repo         *repository.EventApiRepository
 	registry     *APISIXClientRegistry
@@ -242,12 +242,36 @@ type routeCreateParams struct {
 	enableWS   bool
 }
 
-func (d *EventApiDeployer) createRoute(ctx context.Context, client *APISIXClient, p routeCreateParams) (string, error) {
-	plugins := copyPlugins(p.plugins)
+const (
+	// EventGatewayKeyHeader carries the key the Event Gateway requires on
+	// every request; only the routes below set it.
+	EventGatewayKeyHeader = "X-Fuseone-Event-Gateway-Key"
+	// eventGatewayKeyRef is resolved by fuseone-gw from its environment, so
+	// the key is never stored in the configuration.
+	eventGatewayKeyRef = "$ENV://FUSEONE_EVENT_GATEWAY_KEY"
+)
 
-	// Inject proxy-rewrite to map public path to Event Gateway internal path
+func (d *EventApiDeployer) createRoute(ctx context.Context, client *APISIXClient, p routeCreateParams) (string, error) {
+	data, _ := json.Marshal(buildEventAPIRoute(p))
+	respBody, err := client.Create(ctx, "routes", data)
+	if err != nil {
+		return "", err
+	}
+
+	return extractID(respBody), nil
+}
+
+// buildEventAPIRoute is the route of one Event API endpoint. Its
+// proxy-rewrite, which replaces any of the Event API's own, maps the public
+// path to the Event Gateway's and adds the key. fuseone-gw sets the
+// consumer header itself after authentication.
+func buildEventAPIRoute(p routeCreateParams) map[string]interface{} {
+	plugins := copyPlugins(p.plugins)
 	plugins["proxy-rewrite"] = map[string]interface{}{
 		"uri": p.rewriteURI,
+		"headers": map[string]interface{}{
+			"set": map[string]string{EventGatewayKeyHeader: eventGatewayKeyRef},
+		},
 	}
 
 	route := map[string]interface{}{
@@ -259,18 +283,10 @@ func (d *EventApiDeployer) createRoute(ctx context.Context, client *APISIXClient
 		"plugins":  plugins,
 		"status":   1,
 	}
-
 	if p.enableWS {
 		route["enable_websocket"] = true
 	}
-
-	data, _ := json.Marshal(route)
-	respBody, err := client.Create(ctx, "routes", data)
-	if err != nil {
-		return "", err
-	}
-
-	return extractID(respBody), nil
+	return route
 }
 
 func copyPlugins(src map[string]interface{}) map[string]interface{} {

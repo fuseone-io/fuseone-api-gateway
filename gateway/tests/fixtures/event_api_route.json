@@ -1,0 +1,20 @@
+{
+  "name": "event-api:orders:produce",
+  "uri": "/events/orders/produce",
+  "methods": ["POST"],
+  "upstream": {"type": "roundrobin", "nodes": {"event-gateway:8090": 1}},
+  "labels": {
+    "_fuseone_event_api": "00000000-0000-0000-0000-000000000001",
+    "_fuseone_managed_by": "event-api-deployer"
+  },
+  "plugins": {
+    "key-auth": {},
+    "proxy-rewrite": {
+      "uri": "/topics/orders/produce",
+      "headers": {
+        "set": {"X-Fuseone-Event-Gateway-Key": "$ENV://FUSEONE_EVENT_GATEWAY_KEY"}
+      }
+    }
+  },
+  "status": 1
+}

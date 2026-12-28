@@ -39,6 +39,9 @@ func main() {
 	if err != nil {
 		logger.Fatal("load config", zap.Error(err))
 	}
+	if err := cfg.Validate(); err != nil {
+		logger.Fatal("invalid config", zap.Error(err))
+	}
 
 	// Database connection pool
 	poolCfg, err := pgxpool.ParseConfig(cfg.Database.DSN())
@@ -76,14 +79,10 @@ func main() {
 	schemaValidator := schema.NewValidator(repo, logger)
 	schemaValidator.LoadAll(context.Background(), configMgr.ListAll())
 
-	// Topic auth (per-topic access control)
+	// Access rules: the key fuseone-gw sends and the rules per consumer.
+	// Until they load, every topic request is refused.
 	permRepo := repository.NewPermissionRepository(pool, logger)
-	topicAuth := egmw.NewTopicAuth(logger)
-	if perms, err := permRepo.ListAll(context.Background()); err == nil {
-		topicAuth.LoadPermissions(perms)
-	} else {
-		logger.Warn("failed to load initial permissions", zap.Error(err))
-	}
+	access := egmw.NewAccess(cfg.Server.GatewayKey, logger)
 
 	// Webhook engine
 	webhookRepo := repository.NewWebhookRepository(pool, logger)
@@ -113,11 +112,10 @@ func main() {
 			}
 		}
 	})
-	go pgListener.Listen(ctx, "event_api_permission_changed", func(payload string) {
-		if perms, err := permRepo.ListAll(ctx); err == nil {
-			topicAuth.LoadPermissions(perms)
-		}
-	})
+	// Each (re)subscription reloads the rules, so a change notified while
+	// the listener was away is not missed. A burst of changes reloads once.
+	reloadAccess := coalesce(ctx, func() { loadAccessRules(ctx, permRepo, access, logger) })
+	go pgListener.ListenAndResync(ctx, "event_api_permission_changed", reloadAccess, func(string) { reloadAccess() })
 
 	// Start webhook delivery engine
 	go webhookEngine.Start(ctx)
@@ -130,7 +128,7 @@ func main() {
 
 	cgHandler := handler.NewConsumerGroupsHandler(configMgr, logger)
 
-	// Internal endpoints (not exposed via APISIX)
+	// Internal endpoints (not published on fuseone-gw)
 	r.Get("/health", handler.NewHealthHandler(pool, providerPool, configMgr).Handle)
 	r.Post("/internal/reload", handler.NewReloadHandler(configMgr).Handle)
 	r.Get("/internal/metrics", handler.NewMetricsHandler(collector).Handle)
@@ -140,13 +138,13 @@ func main() {
 		r.Post("/{groupId}/reset", cgHandler.ResetOffsets)
 	})
 
-	// Topic endpoints (exposed via APISIX with auth)
-	r.Route("/topics/{topic}", func(r chi.Router) {
-		r.Use(egmw.TopicResolver(configMgr))
-		r.With(topicAuth.RequireProduce()).Post("/produce", handler.NewProduceHandler(collector, schemaValidator).Handle)
-		r.With(topicAuth.RequireConsume()).Post("/consume", handler.NewConsumeHandler(collector).Handle)
-		r.With(topicAuth.RequireStream()).Get("/stream", handler.NewStreamHandler(cfg.Kafka.SSEKeepAliveMs, collector, logger).Handle)
-		r.With(topicAuth.RequireStream()).Get("/ws", handler.NewWebSocketHandler(collector, logger).Handle)
+	mountTopics(r, topicDeps{
+		apis:           configMgr,
+		access:         access,
+		collector:      collector,
+		validator:      schemaValidator,
+		sseKeepAliveMs: cfg.Kafka.SSEKeepAliveMs,
+		logger:         logger,
 	})
 
 	// HTTP Server

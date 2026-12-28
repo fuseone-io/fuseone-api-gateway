@@ -277,11 +277,12 @@ The data plane needs a certificate for an existing environment. Start with `gate
 
 ### Production values
 
-Set `DB_HOST` and `DB_PASS` for the `gateway` user of the `fuseone_gateway` database. The production profile requires TLS for PostgreSQL. Supply an existing TLS-enabled database with the schema privileges required by the application. The bundled PostgreSQL image starts without TLS by default.
+Set `DB_HOST` and `DB_PASS` for the `gateway` user of the `fuseone_gateway` database. Set `FUSEONE_EVENT_GATEWAY_KEY` to a value generated once with `openssl rand -hex 32`. Store it and use the same value in every data plane release. The production profile requires TLS for PostgreSQL. Supply an existing TLS-enabled database with the schema privileges required by the application. The bundled PostgreSQL image starts without TLS by default.
 
 ```bash
 helm install fuseone charts/fuseone \
   -f charts/fuseone/values-production.yaml \
+  --set-string eventGateway.secrets.gatewayKey="$FUSEONE_EVENT_GATEWAY_KEY" \
   --set eventGateway.config.dbSSLMode=require \
   --set postgresql.enabled=false \
   --set postgresql.external.host="$DB_HOST" \
@@ -310,6 +311,8 @@ The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the ex
 ---
 
 ## Upgrading
+
+**Existing Event APIs.** Schedule a maintenance window for the first upgrade that requires the gateway key. Set the same `FUSEONE_EVENT_GATEWAY_KEY` on the Event Gateway and every data plane. Upgrade the backend, restart both services with the key, then **redeploy each published Event API** in its original environment. The backend writes the key reference when it builds the routes. Old routes return 401 until replaced. Check a request through fuseone-gw with a permitted consumer.
 
 Upgrading from a release that still ran APISIX environments: see [Moving off APISIX](#moving-off-apisix).
 
@@ -368,11 +371,20 @@ Each Event API maps a topic or subject to one or more HTTP protocols:
 
 | Protocol | Description |
 |---|---|
-| **REST Produce** | `POST /events/{api}/produce` — publish messages |
-| **REST Consume** | `GET /events/{api}/consume` — poll messages |
-| **SSE** | `GET /events/{api}/sse` — real-time streaming via Server-Sent Events |
-| **WebSocket** | `WS /events/{api}/ws` — bidirectional messaging |
-| **Webhook** | Push events to external URLs with retries and delivery tracking |
+| **REST Produce** | `POST {context_path}/{slug}/produce` — publish messages |
+| **REST Consume** | `POST {context_path}/{slug}/consume` — poll messages |
+| **SSE** | `GET {context_path}/{slug}/stream` — real-time streaming via Server-Sent Events |
+| **WebSocket** | `GET {context_path}/{slug}/ws` — bidirectional messaging |
+| **Webhook** | Push events to external URLs with delivery tracking |
+
+Deploying an Event API publishes these routes on fuseone-gw (context path `/events` by default). The Event Gateway serves them on port 8090. Compose publishes this port for development. Keep it private in production.
+
+### Access
+
+- **Gateway key.** fuseone-gw adds `FUSEONE_EVENT_GATEWAY_KEY` to every Event API request. The Event Gateway refuses requests without it, so set the same value on both (`.env.example`, or `eventGateway.secrets.gatewayKey` in the Helm chart).
+- **Authentication.** Add an authentication plugin, such as `key-auth` with `hide_credentials: true`, to the Event API's plugins. fuseone-gw then sends the consumer it authenticated.
+- **Access rules.** An Event API without rules is open to every request fuseone-gw lets through. With rules, only the consumers listed get in, each only for the actions its rule allows. **Can Produce** covers REST produce and WebSocket publishing, **Can Consume** covers REST consume, and **Can Stream** covers SSE and WebSocket reading. A request without an authenticated consumer is refused. A rule change applies to the next request, and it ends an open stream that loses its right.
+- **Rate limits.** Add a `limit-count` plugin to the Event API's plugins, with `key: consumer_name` for a limit per consumer on each route. Use a `group` unique to the Event API to share that counter across its routes.
 
 ### Use Cases
 

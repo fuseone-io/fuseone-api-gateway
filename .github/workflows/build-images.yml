@@ -240,13 +240,43 @@ jobs:
               --set controlPlane.pki.existingSecret=cp-pki \
               --set gateway.certificate.existingSecret=gw-default \
               --set gateway.controlPlane.address=cp.example.com:9443 \
-              --set backend.secrets.gatewayConfigKey=k --debug)
+              --set backend.secrets.gatewayConfigKey=k \
+              --set eventGateway.secrets.gatewayKey=0123456789abcdef0123456789abcdef --debug)
             if grep -qiE 'apisix|etcd' <<<"$out"; then
               echo "$f renders APISIX or etcd:" >&2
               grep -niE 'apisix|etcd' <<<"$out" | head >&2
               exit 1
             fi
           done
+
+      - name: Template test - Event Gateway key (Event Gateway and data planes)
+        run: |
+          cd charts/fuseone
+          key=0123456789abcdef0123456789abcdef
+          if helm template fuseone . --set eventGateway.enabled=true > /dev/null 2>&1; then
+            echo "Event Gateway without its key rendered" >&2; exit 1
+          fi
+          for invalid in short " $key" "$key " "éééééééééééééééé" "$key"$'\nnext'; do
+            if helm template fuseone . --set eventGateway.enabled=true \
+              --set-string "eventGateway.secrets.gatewayKey=$invalid" > /dev/null 2>&1; then
+              echo "invalid Event Gateway key rendered" >&2; exit 1
+            fi
+          done
+          helm template fuseone . --set eventGateway.enabled=true \
+            --set-string "eventGateway.secrets.gatewayKey=${key%?}é" > /dev/null
+          out=$(helm template staging . -f values-fuseone-gw.yaml \
+            --set controlPlane.pki.existingSecret=cp-pki \
+            --set gateway.certificate.existingSecret=gw-default \
+            --set eventGateway.enabled=true --set eventGateway.secrets.gatewayKey=$key)
+          # the Event Gateway and the data planes read the same Secret
+          test "$(grep -c 'secretKeyRef: {name: staging-fuseone-event-gateway-key, key: gateway-key}' <<<"$out")" = 2
+          # a release of data planes only, with the Secret of another release
+          out=$(helm template edge . -f values-gateway-only.yaml \
+            --set gateway.certificate.existingSecret=gw-edge \
+            --set gateway.controlPlane.address=cp.example.com:9443 \
+            --set eventGateway.secrets.gatewayKeySecret=eg-key)
+          grep -q 'secretKeyRef: {name: eg-key, key: gateway-key}' <<<"$out"
+          if grep -q 'event-gateway-key' <<<"$out"; then echo "key Secret rendered" >&2; exit 1; fi
 
       - name: Template test - gateway only (data planes of an external control plane)
         run: |
