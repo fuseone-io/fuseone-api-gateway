@@ -601,6 +601,7 @@ fn main() {
             groups: args.tls_groups.clone(),
             cache: args.control_plane_cache.clone(),
             startup_timeout: Duration::from_secs(args.control_plane_startup_timeout_secs),
+            report_timeout: fuseone_gw::controlplane::REPORT_TIMEOUT,
             // a file of its own wins over the control plane's database
             geoip: args.geoip_database.is_none(),
         }),

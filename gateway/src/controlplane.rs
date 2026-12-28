@@ -64,6 +64,9 @@ pub struct ControlPlane {
     /// How long to wait for the control plane at startup before falling back
     /// to the cache.
     pub startup_timeout: Duration,
+    /// How long a report to the control plane may take (what is served,
+    /// the health of the nodes). [`REPORT_TIMEOUT`] unless testing.
+    pub report_timeout: Duration,
     /// Take the GeoIP database from the control plane.
     pub geoip: bool,
 }
@@ -473,6 +476,7 @@ struct Startup {
 /// One Watch stream, followed until it ends. Returns whether a snapshot came.
 async fn watch(
     channel: Channel,
+    report_timeout: Duration,
     f: &mut Follower,
     tick: &mut tokio::time::Interval,
     startup: &mut Option<Startup>,
@@ -496,7 +500,11 @@ async fn watch(
     // Reports go on their own task: a slow control plane never holds the
     // next snapshot back. Ended with this stream.
     let (reports, latest) = tokio::sync::watch::channel(None);
-    let _reporter = AbortOnDrop(tokio::spawn(report_loop(client.clone(), latest)));
+    let _reporter = AbortOnDrop(tokio::spawn(report_loop(
+        client.clone(),
+        latest,
+        report_timeout,
+    )));
     let mut stream = tokio::select! {
         r = client.watch(request) => match r {
             Ok(r) => r.into_inner(),
@@ -556,7 +564,7 @@ impl Drop for AbortOnDrop {
 }
 
 /// How long a report may take.
-const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+pub const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Tells the control plane what is served, one report at a time, always the
 /// latest state: states that changed meanwhile are skipped. A failed report
@@ -565,6 +573,7 @@ const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
 async fn report_loop(
     mut client: ConfigDiscoveryClient<Channel>,
     mut latest: tokio::sync::watch::Receiver<Option<Report>>,
+    timeout: Duration,
 ) {
     let mut told: Option<Report> = None;
     let mut backoff = Duration::from_secs(1);
@@ -588,7 +597,7 @@ async fn report_loop(
                 sha256: g.sha256.clone(),
             }),
         };
-        match tokio::time::timeout(REPORT_TIMEOUT, client.report(req)).await {
+        match tokio::time::timeout(timeout, client.report(req)).await {
             Ok(Ok(_)) => {
                 told = Some(now);
                 backoff = Duration::from_secs(1);
@@ -637,7 +646,7 @@ async fn follow(
     let mut last_why: Option<String> = None;
     loop {
         let (got, mut why) = match cp.channel(connector.clone()) {
-            Ok(channel) => watch(channel, &mut f, &mut tick, &mut startup).await,
+            Ok(channel) => watch(channel, cp.report_timeout, &mut f, &mut tick, &mut startup).await,
             Err(e) => (false, e),
         };
         if got {
@@ -919,7 +928,7 @@ async fn health_follow(
         let why = match &mut client {
             Some(c) => {
                 let report = health_report(crate::health::states());
-                match tokio::time::timeout(REPORT_TIMEOUT, c.report_health(report)).await {
+                match tokio::time::timeout(cp.report_timeout, c.report_health(report)).await {
                     Ok(Ok(_)) => {
                         sent = Some((generation, Instant::now()));
                         backoff = Duration::from_secs(1);
@@ -1104,6 +1113,7 @@ mod tests {
     use openssl::x509::{X509NameBuilder, X509};
     use std::path::Path;
     use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::task::{Context, Poll};
     use std::time::Instant;
@@ -1203,7 +1213,7 @@ mod tests {
         /// The control plane's CA, its server certificate (signed by
         /// `server_ca`, the same CA unless given) and data plane edge-1's.
         fn new(server_ca: Option<&Ca>) -> Pki {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = scratch_dir();
             let ca = Ca::new("control plane CA");
             let (crt, key) = server_ca.unwrap_or(&ca).issue("control plane", true);
             std::fs::write(dir.path().join("server.crt"), crt).unwrap();
@@ -1229,9 +1239,20 @@ mod tests {
                 groups: crate::tls::DEFAULT_GROUPS.into(),
                 cache: Some(self.path("cache.json")),
                 startup_timeout: timeout,
+                report_timeout: REPORT_TIMEOUT,
                 geoip: false,
             }
         }
+    }
+
+    /// The files of a test: on tmpfs where there is one. The follower
+    /// syncs its cache to disk before it serves a revision; on a disk busy
+    /// writing (a build just ended) one sync took 8 to 21 s, past the
+    /// deadlines of these tests.
+    fn scratch_dir() -> tempfile::TempDir {
+        tempfile::tempdir_in("/dev/shm")
+            .or_else(|_| tempfile::tempdir())
+            .unwrap()
     }
 
     // --- a fake control plane over OpenSSL mutual TLS ----------------------
@@ -1294,8 +1315,20 @@ mod tests {
         /// notified: a slow control plane.
         hold: Arc<Mutex<Option<u64>>>,
         release: Arc<tokio::sync::Notify>,
+        /// Whether the held report is still waiting for `release`: it
+        /// stops when released, or when the data plane gives it up.
+        held: Arc<AtomicBool>,
         geoip: GeoipFake,
         health: HealthFake,
+    }
+
+    /// Clears `held` when the held report ends, however it ends.
+    struct Held(Arc<AtomicBool>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
     }
 
     /// What ReportHealth got, and whether it is unimplemented.
@@ -1386,10 +1419,15 @@ mod tests {
                 return Err(Status::unimplemented("Report"));
             }
             let serving = req.get_ref().serving;
+            // Held and waiting before the test sees the report: it may
+            // check `held` or release it at once.
+            let held = (*self.hold.lock().unwrap() == Some(serving)).then(|| {
+                self.held.store(true, Ordering::SeqCst);
+                (Held(self.held.clone()), self.release.notified())
+            });
             let _ = self.reports.send(req.into_inner());
-            let held = *self.hold.lock().unwrap() == Some(serving);
-            if held {
-                self.release.notified().await;
+            if let Some((_held, released)) = held {
+                released.await;
             }
             Ok(Response::new(ApplyAck {}))
         }
@@ -1403,6 +1441,7 @@ mod tests {
         reports: mpsc::UnboundedReceiver<ApplyReport>,
         hold: Arc<Mutex<Option<u64>>>,
         release: Arc<tokio::sync::Notify>,
+        held: Arc<AtomicBool>,
         geoip: GeoipFake,
         health: HealthFake,
     }
@@ -1472,6 +1511,7 @@ mod tests {
             let (reports_tx, reports) = mpsc::unbounded_channel();
             let hold = Arc::new(Mutex::new(None));
             let release = Arc::new(tokio::sync::Notify::new());
+            let held = Arc::new(AtomicBool::new(false));
             let geoip = GeoipFake::default();
             let health = HealthFake::default();
             let fake = Fake {
@@ -1481,6 +1521,7 @@ mod tests {
                 no_reports,
                 hold: hold.clone(),
                 release: release.clone(),
+                held: held.clone(),
                 geoip: geoip.clone(),
                 health: health.clone(),
             };
@@ -1497,9 +1538,15 @@ mod tests {
                 reports,
                 hold,
                 release,
+                held,
                 geoip,
                 health,
             }
+        }
+
+        /// Whether the held report is still waiting to be released.
+        fn held(&self) -> bool {
+            self.held.load(Ordering::SeqCst)
         }
 
         fn next_report(&mut self) -> ApplyReport {
@@ -1952,29 +1999,30 @@ mod tests {
     }
 
     // A control plane slow to answer a report does not hold the next
-    // revision back: reports go on their own, the latest state first.
+    // revision back: reports go on their own, the latest state first. The
+    // report of 7 never times out here, so it ends only when released: the
+    // newer revisions are served while it is still pending, however long
+    // the host takes to write the cache.
     #[test]
     fn a_slow_report_does_not_hold_the_next_revision() {
         let pki = Pki::new(None);
         let mut cp = Server::start(&pki, None);
         *cp.hold.lock().unwrap() = Some(7);
         *cp.current.lock().unwrap() = Some(routes(7, &["a"]));
-        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let mut dp = pki.data_plane(&cp.addr, Duration::from_secs(10));
+        dp.report_timeout = Duration::from_secs(3600);
+        let store = start_dp(dp).unwrap();
         let call = cp.next_call();
         assert_eq!(cp.next_report().serving, 7, "the report of 7 is held");
-        let before = Instant::now();
         cp.push(&call, routes(8, &["b"]));
         eventually(&store, &["b"]);
-        assert!(
-            before.elapsed() < Duration::from_secs(2),
-            "revision 8 waited {:?} for the report of 7",
-            before.elapsed()
-        );
+        assert!(cp.held(), "revision 8 was served after the report of 7");
         let mut bad = routes(9, &["c"]);
         bad.config = b"{not json".to_vec();
         cp.push(&call, bad);
         cp.push(&call, routes(10, &["d"]));
         eventually(&store, &["d"]);
+        assert!(cp.held(), "revision 10 was served after the report of 7");
         cp.release.notify_waiters();
         // What it serves now is told last, whatever was skipped meanwhile.
         let deadline = Instant::now() + Duration::from_secs(10);
