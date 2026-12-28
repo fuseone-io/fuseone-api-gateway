@@ -48,7 +48,7 @@ type opsDeps struct {
 	token  string
 	health *handler.Health
 	// The operational handlers.
-	reload, metrics                       http.HandlerFunc
+	reload                                http.HandlerFunc
 	listGroups, describeGroup, resetGroup http.HandlerFunc
 	logger                                *zap.Logger
 }
@@ -63,13 +63,32 @@ func mountOps(r chi.Router, d opsDeps) {
 	r.Route("/internal", func(r chi.Router) {
 		r.Use(egmw.InternalAuth(d.token, d.logger))
 		r.Post("/reload", d.reload)
-		r.Get("/metrics", d.metrics)
 		r.Route("/event-apis/{id}/consumer-groups", func(r chi.Router) {
 			r.Get("/", d.listGroups)
 			r.Get("/{groupId}", d.describeGroup)
 			r.Post("/{groupId}/reset", d.resetGroup)
 		})
 	})
+}
+
+// metricsRouter serves the Prometheus exposition at /metrics, on the
+// metrics listener: no authentication, nothing else.
+func metricsRouter(c *metrics.Collector, apis func() []metrics.APIInfo) http.Handler {
+	r := chi.NewRouter()
+	r.Method(http.MethodGet, "/metrics", metrics.Handler(c, apis))
+	return r
+}
+
+// apiInfos names the Event APIs list returns, for the info metric.
+func apiInfos(list func() []repository.EventApiWithConnection) func() []metrics.APIInfo {
+	return func() []metrics.APIInfo {
+		apis := list()
+		out := make([]metrics.APIInfo, len(apis))
+		for i, a := range apis {
+			out[i] = metrics.APIInfo{ID: a.ID, Slug: a.Slug, ConnectionType: a.Connection.ConnectionType}
+		}
+		return out
+	}
 }
 
 // loadAccessRules loads the access rules, retrying until it succeeds or ctx

@@ -117,8 +117,10 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	ctr := h.collector.For(eventAPI.ID)
 	msgCh, closer, err := eventAPI.Provider.Subscribe(ctx, eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
+		ctr.SubscribeErrors.Add(1)
 		wsjson.Write(r.Context(), conn, WSOutboundMessage{
 			Type:    "error",
 			Message: "failed to create stream session: " + err.Error(),
@@ -128,7 +130,7 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closer.Close()
 
-	ctr := h.collector.For(eventAPI.ID)
+	ctr.WSSessions.Add(1)
 	ctr.WSActive.Add(1)
 	defer ctr.WSActive.Add(-1)
 
@@ -212,6 +214,7 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 				Headers: msg.Headers,
 			})
 			if err != nil {
+				ctr.PublishErrors.Add(1)
 				wsjson.Write(ctx, conn, WSOutboundMessage{
 					Type:    "error",
 					Message: "publish failed: " + err.Error(),

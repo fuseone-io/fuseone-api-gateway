@@ -13,6 +13,8 @@ import (
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/stream"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/zap"
 )
 
@@ -89,15 +91,22 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	groupID := fmt.Sprintf("%s-rest-%s", eventAPI.ConsumerGroupPrefix, req.GroupID)
 
+	ctr := h.collector.For(eventAPI.ID)
+	ctx, span := brokerSpan(r.Context(), eventAPI, "receive", trace.SpanKindClient)
 	batch, err := eventAPI.Provider.FetchOnce(
-		r.Context(),
+		ctx,
 		eventAPI.TopicName,
 		groupID,
 		eventAPI.AutoOffsetReset,
 		maxMessages,
 		time.Duration(timeoutMs)*time.Millisecond,
 	)
+	if err == nil {
+		span.SetAttributes(attribute.Int("messaging.batch.message_count", len(batch.Messages)))
+	}
+	endSpan(span, err)
 	if err != nil {
+		ctr.FetchErrors.Add(1)
 		egmw.WriteError(w, http.StatusBadGateway, "consume failed: "+err.Error())
 		return
 	}
@@ -115,7 +124,6 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctr := h.collector.For(eventAPI.ID)
 	ctr.ConsumeTotal.Add(1)
 	ctr.ConsumeMessages.Add(int64(len(messages)))
 

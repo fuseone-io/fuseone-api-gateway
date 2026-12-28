@@ -27,3 +27,19 @@ http:
   max_body_bytes: 1048576
   # most messages a consume call may ask for with max_messages (1-10000)
   max_consume_messages: 1000
+
+metrics:
+  # Prometheus metrics (/metrics, without authentication) on a listener of
+  # its own; 0 turns it off. Keep it private.
+  port: 9464
+  # days the console's per-minute samples stay (1-365)
+  retention_days: 30
+  # names this replica's samples; empty: the host name (the pod's name)
+  instance: ""
+
+log:
+  # a line per request: request id, route, status, duration, trace
+  access: true
+
+# Traces: set OTEL_EXPORTER_OTLP_ENDPOINT (OTLP/HTTP) to send them; the
+# other OTEL_* variables apply.

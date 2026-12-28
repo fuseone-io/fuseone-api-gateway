@@ -67,8 +67,10 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	resume := parseLastEventID(r.Header.Get("Last-Event-ID"))
 
+	ctr := h.collector.For(eventAPI.ID)
 	msgCh, closer, err := eventAPI.Provider.Subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
+		ctr.SubscribeErrors.Add(1)
 		egmw.WriteError(w, http.StatusBadGateway, "create consumer: "+err.Error())
 		return
 	}
@@ -81,7 +83,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Accel-Buffering", "no") // Disable nginx buffering
 	flusher.Flush()
 
-	ctr := h.collector.For(eventAPI.ID)
+	ctr.SSESessions.Add(1)
 	ctr.SSEActive.Add(1)
 	defer ctr.SSEActive.Add(-1)
 

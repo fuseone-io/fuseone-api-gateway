@@ -268,3 +268,12 @@ app.kubernetes.io/component: gateway
 {{- printf "%s-metrics" ($name | trunc 55 | trimSuffix "-") -}}
 {{- end -}}
 {{- end }}
+
+{{/*
+The Event Gateway's metrics port, as a string; "0" when the listener is off.
+A 0 set with --set is an int, which default would replace.
+*/}}
+{{- define "fuseone.eventGateway.metricsPort" -}}
+{{- $p := .Values.eventGateway.config.metricsPort -}}
+{{- if or (kindIs "invalid" $p) (eq (toString $p) "") -}}9464{{- else -}}{{- toString $p -}}{{- end -}}
+{{- end }}

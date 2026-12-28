@@ -67,7 +67,7 @@ nats:
 | \`DB_USER\` | \`gateway\` | Usuário do banco |
 | \`DB_PASSWORD\` | \`gateway\` | Senha do banco |
 | \`FUSEONE_EVENT_GATEWAY_KEY\` | — | **Obrigatória.** Chave que o API Gateway envia em toda requisição de Event API; o mesmo valor vai no serviço \`fuseone-gw\`. Mínimo de 32 caracteres (\`openssl rand -hex 32\`) |
-| \`FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN\` | — | **Obrigatória.** Token que o backend envia aos endpoints operacionais (\`/internal/*\`: métricas, consumer groups, reload); o mesmo valor vai no backend. Mínimo de 32 caracteres e diferente da chave do Event Gateway |
+| \`FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN\` | — | **Obrigatória.** Token que o backend envia aos endpoints operacionais (\`/internal/*\`: consumer groups, reload); o mesmo valor vai no backend. Mínimo de 32 caracteres e diferente da chave do Event Gateway |
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_URL\` | URL do Event Gateway | No Compose, use \`http://127.0.0.1:8090\` no backend executado no host. Recarregue o ambiente e reinicie o backend. As rotas do data plane continuam usando \`event-gateway:8090\` |
 | \`SERVER_IDLE_TIMEOUT\` | \`120\` | Segundos que uma conexão HTTP ociosa fica aberta |
 | \`SERVER_SHUTDOWN_SEC\` | \`30\` | Segundos para as requisições terminarem ao desligar |
@@ -78,6 +78,11 @@ nats:
 | \`KAFKA_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo do lote que o produtor Kafka envia, de 1024 a 67108864 |
 | \`HTTP_MAX_BODY_BYTES\` | \`1048576\` | Tamanho máximo do body de um REST Produce e de um frame WebSocket do cliente, de 1024 a 67108864 |
 | \`HTTP_MAX_CONSUME_MESSAGES\` | \`1000\` | Maior \`max_messages\` que um REST Consume aceita, de 1 a 10000 |
+| \`METRICS_PORT\` | \`9464\` | Porta das métricas Prometheus (\`/metrics\`, sem autenticação); \`0\` desliga. Diferente de \`SERVER_PORT\` |
+| \`METRICS_RETENTION_DAYS\` | \`30\` | Dias que as amostras por minuto do console ficam guardadas, de 1 a 365 |
+| \`METRICS_INSTANCE\` | nome do host | Nome das amostras desta réplica; no Kubernetes, o nome do pod |
+| \`LOG_ACCESS\` | \`true\` | Uma linha de log por requisição |
+| \`OTEL_EXPORTER_OTLP_ENDPOINT\` | — | Endpoint OTLP/HTTP dos traces (por exemplo \`http://otel-collector:4318\`); sem ele, nenhum trace é enviado |
 
 Cada chave do \`config.yaml\` opcional (em \`/etc/event-gateway\`) também vem do ambiente, em maiúsculas e com \`_\` no lugar de \`.\`: \`kafka.sse_keepalive_ms\` é \`KAFKA_SSE_KEEPALIVE_MS\`. O Event Gateway não inicia com um valor fora da faixa.
 
@@ -122,13 +127,51 @@ helm upgrade --install fuseone ./charts/fuseone \\
 
 O chart cria automaticamente:
 - **Deployment** com liveness em \`/health/live\` e readiness em \`/health\`
-- **Service** ClusterIP na porta 8090
+- **Service** ClusterIP na porta 8090, e na 9464 para as métricas
 - **ConfigMap** com variáveis do PostgreSQL
 - **Secret** com credenciais do banco
 - **Secret** \`<release>-event-gateway-key\` com a chave, lida pelo Event Gateway e pelos data planes (ou use \`eventGateway.secrets.gatewayKeySecret\` com um Secret seu, chave \`gateway-key\`). Data planes em outra release recebem o mesmo valor ou o mesmo Secret.
 - **Secret** \`<release>-event-gateway-internal-token\` com o token operacional, gerado na primeira instalação e mantido nas atualizações, lido pelo Event Gateway e pelo backend (ou use \`eventGateway.secrets.internalToken\`, ou \`eventGateway.secrets.internalTokenSecret\` com um Secret seu, chave \`internal-token\`). Ferramentas que renderizam o chart sem acesso ao cluster (GitOps) geram um token novo a cada render: nelas, defina o valor ou o Secret.
 
 > **NATS no Kubernetes:** Use o [NATS Helm chart oficial](https://github.com/nats-io/k8s/tree/main/helm/charts/nats) para deploy do servidor NATS. O Event Gateway se conecta via URL configurada na conexão do dashboard.`,
+    },
+    {
+      id: "observabilidade",
+      title: "Métricas, logs e traces",
+      body: `**Métricas Prometheus.** Cada réplica expõe \`/metrics\` na porta \`METRICS_PORT\` (9464), num listener separado e sem autenticação: mantenha a porta privada. O API Gateway não publica essa porta. No Helm, o pod traz as anotações \`prometheus.io/*\`. Os contadores só crescem e a leitura não os zera. Todas as séries têm o rótulo \`event_api_id\`.
+
+| Família | Tipo | O que mede |
+|---------|------|------------|
+| \`fuseone_event_gateway_produce_requests_total\` | counter | REST Produce enviados ao broker |
+| \`fuseone_event_gateway_produce_errors_total\` | counter | REST Produce que o broker recusou ou não respondeu |
+| \`fuseone_event_gateway_produce_duration_seconds\` | histogram | Tempo de resposta do broker a um REST Produce |
+| \`fuseone_event_gateway_consume_requests_total\` | counter | REST Consume respondidos |
+| \`fuseone_event_gateway_consume_messages_total\` | counter | Mensagens entregues pelo REST Consume |
+| \`fuseone_event_gateway_sse_sessions\` | gauge | Streams SSE abertos agora |
+| \`fuseone_event_gateway_sse_sessions_total\` | counter | Streams SSE abertos |
+| \`fuseone_event_gateway_sse_messages_total\` | counter | Mensagens enviadas por SSE |
+| \`fuseone_event_gateway_websocket_sessions\` | gauge | Sessões WebSocket abertas agora |
+| \`fuseone_event_gateway_websocket_sessions_total\` | counter | Sessões WebSocket abertas |
+| \`fuseone_event_gateway_websocket_messages_total\` | counter | Mensagens WebSocket, por \`direction\`: \`in\` (publicadas pelo cliente) e \`out\` (entregues a ele) |
+| \`fuseone_event_gateway_webhook_deliveries_total\` | counter | Entregas de webhook concluídas, por \`result\`: \`delivered\` ou \`failed\` (após a última tentativa) |
+| \`fuseone_event_gateway_webhook_attempt_duration_seconds\` | histogram | Tempo de resposta do endpoint a cada tentativa |
+| \`fuseone_event_gateway_broker_errors_total\` | counter | Falhas do broker, por \`operation\`: \`publish\` (REST Produce e publicação WebSocket), \`fetch\` (REST Consume) e \`subscribe\` (SSE e WebSocket) |
+| \`fuseone_event_gateway_event_api_info\` | gauge | Vale 1 para cada Event API carregada, com os rótulos \`event_api\` (slug) e \`connection_type\` |
+
+Os histogramas vão de 1 ms a 10 s. Para ver o slug junto da métrica, use \`event_api_info\`:
+
+\`\`\`promql
+sum by (event_api) (
+  rate(fuseone_event_gateway_produce_requests_total[5m])
+  * on (event_api_id) group_left (event_api) fuseone_event_gateway_event_api_info
+)
+\`\`\`
+
+**Gráficos do console.** A cada minuto, cada réplica grava no PostgreSQL o que contou naquele minuto, e o console soma todas as réplicas. Se uma gravação falha, o minuto seguinte leva o que faltou. As amostras ficam \`METRICS_RETENTION_DAYS\` dias (30 por padrão).
+
+**Logs de acesso.** Cada requisição gera uma linha \`request\` com \`request_id\`, \`method\`, \`route\`, \`path\` (sem a query string), \`status\`, \`bytes\`, \`duration\`, \`remote_ip\`, o \`trace_id\` do \`traceparent\` recebido e, com traces ligados, o \`span_id\` da requisição. As sondas \`/health\` não geram linha. O \`X-Request-ID\` do API Gateway é mantido quando tem até 128 caracteres ASCII visíveis, sem espaços. Caso contrário, o Event Gateway gera um novo. Uma sessão SSE ou WebSocket gera a linha ao terminar, com a duração da sessão. \`LOG_ACCESS=false\` desliga essas linhas.
+
+**Traces.** O Event Gateway continua o trace do \`traceparent\` que o API Gateway envia. A requisição vira um span de servidor, e cada chamada ao broker um span filho: \`send <tópico>\` no REST Produce e \`receive <tópico>\` no REST Consume. Os spans saem por OTLP/HTTP quando \`OTEL_EXPORTER_OTLP_ENDPOINT\` (ou \`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT\`) está definida. As outras variáveis \`OTEL_*\` também valem, como \`OTEL_EXPORTER_OTLP_HEADERS\`, \`OTEL_TRACES_SAMPLER\` e \`OTEL_SERVICE_NAME\` (padrão \`fuseone-event-gateway\`). Por padrão, o Event Gateway segue a decisão de amostragem do API Gateway. Sem endpoint, nenhum span é gravado, mas o \`trace_id\` recebido continua no log de acesso.`,
     },
   ],
 }

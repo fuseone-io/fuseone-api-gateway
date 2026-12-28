@@ -11,4 +11,7 @@ data:
   DB_PORT: {{ include "fuseone.postgresql.port" . | quote }}
   DB_NAME: {{ .Values.eventGateway.config.dbName | default .Values.backend.config.dbName | quote }}
   DB_SSLMODE: {{ .Values.eventGateway.config.dbSSLMode | default "disable" | quote }}
+  METRICS_PORT: {{ include "fuseone.eventGateway.metricsPort" . | quote }}
+  METRICS_RETENTION_DAYS: {{ .Values.eventGateway.config.metricsRetentionDays | default "30" | quote }}
+  LOG_ACCESS: {{ .Values.eventGateway.config.accessLog | default "true" | quote }}
 {{- end }}

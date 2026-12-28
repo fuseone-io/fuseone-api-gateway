@@ -16,6 +16,13 @@ spec:
       targetPort: http
       protocol: TCP
       name: http
+    {{- $metricsPort := include "fuseone.eventGateway.metricsPort" . }}
+    {{- if ne $metricsPort "0" }}
+    - port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+      name: metrics
+    {{- end }}
   selector:
     {{- include "fuseone.eventGateway.selectorLabels" . | nindent 4 }}
 {{- end }}

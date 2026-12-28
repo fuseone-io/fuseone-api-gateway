@@ -1,61 +1,63 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+// Package metrics counts each Event API's traffic. The counters only grow:
+// Prometheus reads them from the metrics listener, and the flusher writes
+// each minute's difference to the console's table.
 package metrics
 
 import (
-	"encoding/json"
 	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
 )
 
-// Counters holds atomic counters for a single Event API.
+// Counters are one Event API's metrics in this replica. Every field only
+// grows, except the gauges SSEActive and WSActive: the sessions open now.
 type Counters struct {
-	ProduceTotal      atomic.Int64
-	ProduceErrors     atomic.Int64
-	ProduceLatencyUs  atomic.Int64 // microseconds total (divide by ProduceTotal for avg)
-	ConsumeTotal      atomic.Int64
-	ConsumeMessages   atomic.Int64
-	SSEActive         atomic.Int64
-	SSEMessagesSent   atomic.Int64
-	WSActive          atomic.Int64
-	WSMessagesIn      atomic.Int64
-	WSMessagesOut     atomic.Int64
-	WebhookTotal      atomic.Int64
-	WebhookSuccess    atomic.Int64
-	WebhookFailed     atomic.Int64
+	// ProduceTotal counts the REST produce requests sent to the broker;
+	// ProduceErrors, those it refused or did not answer.
+	ProduceTotal   atomic.Int64
+	ProduceErrors  atomic.Int64
+	ProduceLatency Histogram
+
+	ConsumeTotal    atomic.Int64
+	ConsumeMessages atomic.Int64
+
+	SSEActive       atomic.Int64
+	SSESessions     atomic.Int64
+	SSEMessagesSent atomic.Int64
+
+	WSActive      atomic.Int64
+	WSSessions    atomic.Int64
+	WSMessagesIn  atomic.Int64
+	WSMessagesOut atomic.Int64
+
+	// WebhookTotal counts the deliveries started (first attempts); their
+	// results are WebhookSuccess and WebhookFailed. WebhookLatency times
+	// every attempt.
+	WebhookTotal   atomic.Int64
+	WebhookSuccess atomic.Int64
+	WebhookFailed  atomic.Int64
+	WebhookLatency Histogram
+
+	// The broker's failures, in every protocol: publishing (REST produce and
+	// WebSocket publish), fetching (REST consume) and subscribing (SSE and
+	// WebSocket).
+	PublishErrors   atomic.Int64
+	FetchErrors     atomic.Int64
+	SubscribeErrors atomic.Int64
 }
 
-// Snapshot is the JSON-serializable view of counters.
-type Snapshot struct {
-	EventApiID       string  `json:"event_api_id"`
-	ProduceTotal     int64   `json:"produce_total"`
-	ProduceErrors    int64   `json:"produce_errors"`
-	ProduceLatencyUs int64   `json:"produce_latency_us"`
-	ConsumeTotal     int64   `json:"consume_total"`
-	ConsumeMessages  int64   `json:"consume_messages"`
-	SSEActive        int64   `json:"sse_active"`
-	SSEMessagesSent  int64   `json:"sse_messages_sent"`
-	WSActive         int64   `json:"ws_active"`
-	WSMessagesIn     int64   `json:"ws_messages_in"`
-	WSMessagesOut    int64   `json:"ws_messages_out"`
-	WebhookTotal     int64   `json:"webhook_total"`
-	WebhookSuccess   int64   `json:"webhook_success"`
-	WebhookFailed    int64   `json:"webhook_failed"`
-}
-
-// Collector manages per-Event-API metrics counters.
+// Collector holds the counters of every Event API this replica served.
 type Collector struct {
 	mu       sync.RWMutex
 	counters map[uuid.UUID]*Counters
 }
 
 func NewCollector() *Collector {
-	return &Collector{
-		counters: make(map[uuid.UUID]*Counters),
-	}
+	return &Collector{counters: make(map[uuid.UUID]*Counters)}
 }
 
 // For returns (or creates) the counters for a given event API.
@@ -69,7 +71,6 @@ func (c *Collector) For(eventApiID uuid.UUID) *Counters {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	// Double-check after write lock
 	if ctr, ok = c.counters[eventApiID]; ok {
 		return ctr
 	}
@@ -78,37 +79,17 @@ func (c *Collector) For(eventApiID uuid.UUID) *Counters {
 	return ctr
 }
 
-// SnapshotAndReset returns current values for all event APIs and resets cumulative counters.
-// Gauge-like values (SSEActive, WSActive) are NOT reset.
-func (c *Collector) SnapshotAndReset() []Snapshot {
+// each calls fn for every Event API's counters, outside the lock.
+func (c *Collector) each(fn func(uuid.UUID, *Counters)) {
 	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	snapshots := make([]Snapshot, 0, len(c.counters))
+	ids := make([]uuid.UUID, 0, len(c.counters))
+	ctrs := make([]*Counters, 0, len(c.counters))
 	for id, ctr := range c.counters {
-		s := Snapshot{
-			EventApiID:       id.String(),
-			ProduceTotal:     ctr.ProduceTotal.Swap(0),
-			ProduceErrors:    ctr.ProduceErrors.Swap(0),
-			ProduceLatencyUs: ctr.ProduceLatencyUs.Swap(0),
-			ConsumeTotal:     ctr.ConsumeTotal.Swap(0),
-			ConsumeMessages:  ctr.ConsumeMessages.Swap(0),
-			SSEActive:        ctr.SSEActive.Load(),
-			SSEMessagesSent:  ctr.SSEMessagesSent.Swap(0),
-			WSActive:         ctr.WSActive.Load(),
-			WSMessagesIn:     ctr.WSMessagesIn.Swap(0),
-			WSMessagesOut:    ctr.WSMessagesOut.Swap(0),
-			WebhookTotal:     ctr.WebhookTotal.Swap(0),
-			WebhookSuccess:   ctr.WebhookSuccess.Swap(0),
-			WebhookFailed:    ctr.WebhookFailed.Swap(0),
-		}
-		snapshots = append(snapshots, s)
+		ids = append(ids, id)
+		ctrs = append(ctrs, ctr)
 	}
-	return snapshots
-}
-
-// SnapshotJSON returns the current snapshot as JSON bytes.
-func (c *Collector) SnapshotJSON() ([]byte, error) {
-	snap := c.SnapshotAndReset()
-	return json.Marshal(snap)
+	c.mu.RUnlock()
+	for i, id := range ids {
+		fn(id, ctrs[i])
+	}
 }

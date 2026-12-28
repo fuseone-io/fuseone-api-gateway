@@ -278,6 +278,23 @@ jobs:
           grep -q 'secretKeyRef: {name: eg-key, key: gateway-key}' <<<"$out"
           if grep -q 'event-gateway-key' <<<"$out"; then echo "key Secret rendered" >&2; exit 1; fi
 
+      - name: Template test - Event Gateway metrics listener
+        run: |
+          cd charts/fuseone
+          eg="--set eventGateway.enabled=true --set eventGateway.secrets.gatewayKey=0123456789abcdef0123456789abcdef"
+          only="--show-only templates/event-gateway/deployment.yaml --show-only templates/event-gateway/service.yaml --show-only templates/event-gateway/configmap.yaml"
+          # on by default: a container port, a Service port, scrape annotations
+          out=$(helm template fuseone . $eg $only)
+          grep -q 'prometheus.io/port: "9464"' <<<"$out"
+          grep -q 'containerPort: 9464' <<<"$out"
+          grep -q 'targetPort: metrics' <<<"$out"
+          grep -q 'METRICS_PORT: "9464"' <<<"$out"
+          # off: no port, no prometheus.io annotations; the others stay
+          out=$(helm template fuseone . $eg $only --set eventGateway.config.metricsPort=0 --set eventGateway.podAnnotations.team=events)
+          if grep -qE 'prometheus.io|name: metrics' <<<"$out"; then echo "metrics rendered while off" >&2; exit 1; fi
+          grep -q '"team": "events"' <<<"$out"
+          grep -q 'METRICS_PORT: "0"' <<<"$out"
+
       - name: Template test - Event Gateway internal token (Event Gateway and backend)
         run: |
           cd charts/fuseone
