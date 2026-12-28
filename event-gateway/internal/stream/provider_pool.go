@@ -13,7 +13,7 @@ import (
 )
 
 // ProviderPool manages StreamProvider instances keyed by connection ID.
-// It replaces kafka.ClientPool as the central connection registry.
+// It is the central connection registry: one provider, and one broker client, per connection.
 type ProviderPool struct {
 	mu        sync.RWMutex
 	providers map[uuid.UUID]StreamProvider

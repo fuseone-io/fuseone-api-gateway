@@ -15,36 +15,33 @@ import (
 	"go.uber.org/zap"
 )
 
+// kafkaProvider publishes, runs the admin calls and pings with one client
+// for its lifetime; consumers have their own.
 type kafkaProvider struct {
 	conn   model.StreamConnection
-	pool   *kafka.ClientPool
+	client *kgo.Client
 	logger *zap.Logger
 }
 
 func newKafkaProvider(conn model.StreamConnection, logger *zap.Logger) (*kafkaProvider, error) {
-	// Build a KafkaConnection view for the existing kafka package
-	kconn := model.KafkaConnectionFrom(conn)
-
-	pool := kafka.NewClientPool(logger)
-	if _, err := pool.GetOrCreate(kconn); err != nil {
+	client, err := kafka.NewClient(model.KafkaConnectionFrom(conn))
+	if err != nil {
 		return nil, fmt.Errorf("connect to kafka: %w", err)
 	}
-	pool.Release(conn.ID)
-
-	return &kafkaProvider{conn: conn, pool: pool, logger: logger}, nil
+	logger.Info("kafka client created",
+		zap.String("connection_id", conn.ID.String()), zap.Strings("brokers", conn.Brokers))
+	return &kafkaProvider{conn: conn, client: client, logger: logger}, nil
 }
 
 func (p *kafkaProvider) Type() string { return "kafka" }
 
-// Ping asks the connection's shared client whether a broker answers.
+// Ping asks the provider's client whether a broker answers.
 func (p *kafkaProvider) Ping(ctx context.Context) error {
-	return p.pool.Ping(ctx, model.KafkaConnectionFrom(p.conn))
+	return p.client.Ping(ctx)
 }
 
 func (p *kafkaProvider) Publish(ctx context.Context, topic string, req PublishRequest) (*PublishResponse, error) {
-	kconn := model.KafkaConnectionFrom(p.conn)
-	producer := kafka.NewProducer(p.pool)
-	resp, err := producer.Produce(ctx, kconn, topic, kafka.ProduceRequest{
+	resp, err := kafka.Produce(ctx, p.client, topic, kafka.ProduceRequest{
 		Key:     req.Key,
 		Value:   req.Value,
 		Headers: req.Headers,
@@ -117,9 +114,7 @@ func (p *kafkaProvider) Subscribe(ctx context.Context, topic, groupID, offsetRes
 }
 
 func (p *kafkaProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {
-	kconn := model.KafkaConnectionFrom(p.conn)
-	admin := kafka.NewAdminClient(p.pool)
-	kafkaGroups, err := admin.ListConsumerGroups(ctx, kconn, prefix)
+	kafkaGroups, err := kafka.NewAdminClient(p.client).ListConsumerGroups(ctx, prefix)
 	if err != nil {
 		return nil, err
 	}
@@ -127,9 +122,7 @@ func (p *kafkaProvider) ListGroups(ctx context.Context, topic, prefix string) ([
 }
 
 func (p *kafkaProvider) DescribeGroup(ctx context.Context, topic, groupID string) (*GroupInfo, error) {
-	kconn := model.KafkaConnectionFrom(p.conn)
-	admin := kafka.NewAdminClient(p.pool)
-	info, err := admin.DescribeConsumerGroup(ctx, kconn, topic, groupID)
+	info, err := kafka.NewAdminClient(p.client).DescribeConsumerGroup(ctx, topic, groupID)
 	if err != nil {
 		return nil, err
 	}
@@ -138,13 +131,12 @@ func (p *kafkaProvider) DescribeGroup(ctx context.Context, topic, groupID string
 }
 
 func (p *kafkaProvider) ResetGroup(ctx context.Context, topic, groupID, strategy string) error {
-	kconn := model.KafkaConnectionFrom(p.conn)
-	admin := kafka.NewAdminClient(p.pool)
-	return admin.ResetOffsets(ctx, kconn, topic, groupID, strategy)
+	return kafka.NewAdminClient(p.client).ResetOffsets(ctx, topic, groupID, strategy)
 }
 
 func (p *kafkaProvider) Close() error {
-	p.pool.Close()
+	p.client.Close()
+	p.logger.Info("kafka client closed", zap.String("connection_id", p.conn.ID.String()))
 	return nil
 }
 
