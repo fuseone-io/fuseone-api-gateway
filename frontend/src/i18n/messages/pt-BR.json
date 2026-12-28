@@ -2196,7 +2196,22 @@
     "permissionSaved": "Permissao salva com sucesso",
     "permissionSaveFailed": "Falha ao salvar permissao",
     "permissionDeleted": "Permissao removida com sucesso",
-    "permissionDeleteFailed": "Falha ao remover permissao"
+    "permissionDeleteFailed": "Falha ao remover permissao",
+    "policies": {
+      "title": "Políticas",
+      "description": "Plugins em cada rota da Event API, como autenticação e limites de requisições. Valem quando a Event API é publicada: depois de uma mudança, publique de novo em cada ambiente.",
+      "empty": "Nenhuma política: toda requisição que o gateway recebe chega ao Event Gateway.",
+      "add": "Adicionar política",
+      "edit": "Editar {plugin}",
+      "remove": "Remover {plugin}",
+      "configure": "Configurar {plugin}",
+      "configurationJson": "Configuração (JSON)",
+      "apply": "Aplicar",
+      "invalidJson": "A configuração não é um JSON válido.",
+      "notObject": "A configuração deve ser um objeto JSON.",
+      "unsaved": "Mudanças nas políticas ainda não salvas: salve para mantê-las.",
+      "outdated": "As configurações mudaram desde a publicação em {env}: publique de novo para aplicá-las."
+    }
   },
   "mesh": {
     "title": "Service Mesh",

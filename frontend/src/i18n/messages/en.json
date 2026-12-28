@@ -2196,7 +2196,22 @@
     "permissionSaved": "Permission saved successfully",
     "permissionSaveFailed": "Failed to save permission",
     "permissionDeleted": "Permission deleted successfully",
-    "permissionDeleteFailed": "Failed to delete permission"
+    "permissionDeleteFailed": "Failed to delete permission",
+    "policies": {
+      "title": "Policies",
+      "description": "Plugins on each of the Event API's routes, such as authentication and rate limits. They apply when the Event API is deployed: redeploy in each environment after a change.",
+      "empty": "No policies: every request the gateway receives reaches the Event Gateway.",
+      "add": "Add policy",
+      "edit": "Edit {plugin}",
+      "remove": "Remove {plugin}",
+      "configure": "Configure {plugin}",
+      "configurationJson": "Configuration (JSON)",
+      "apply": "Apply",
+      "invalidJson": "The configuration is not valid JSON.",
+      "notObject": "The configuration must be a JSON object.",
+      "unsaved": "Unsaved policy changes: save to keep them.",
+      "outdated": "The settings changed since the deploy in {env}: redeploy to apply them."
+    }
   },
   "mesh": {
     "title": "Service Mesh",

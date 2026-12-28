@@ -13,7 +13,7 @@ const env = (id: string, sort_order: number, is_default = false): Environment =>
 })
 const dep = (environment_id: string): EventApiDeployment => ({
   id: `d-${environment_id}`, event_api_id: "ea", environment_id, route_ids: [], snapshot: {},
-  deployed_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z",
+  deployed_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z", outdated: false,
 })
 const envs = [env("prod", 2), env("dev", 0, true), env("staging", 1)]
 

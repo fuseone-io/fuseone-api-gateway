@@ -9,7 +9,7 @@ import { useRouter } from "next/navigation"
 import {
   Zap, Save, Trash2, Rocket, CloudOff, ArrowLeft, ExternalLink,
   Webhook, Plus, Eye, Pencil, CheckCircle2, XCircle, Clock, BarChart3,
-  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield, ArrowRightLeft,
+  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield, ShieldCheck, ArrowRightLeft, AlertTriangle,
 } from "lucide-react"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -71,6 +71,8 @@ import { useKafkaStore } from "@/stores/kafka-store"
 import { useWebhookStore } from "@/stores/webhook-store"
 import type { WebhookDelivery, WebhookSubscription } from "@/types/webhook"
 import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
+import { EventApiPolicies } from "@/components/events/event-api-policies"
+import { samePolicies, toPolicies, type Policies } from "@/lib/event-api-policies"
 import {
   DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
   type HeaderRow,
@@ -84,6 +86,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const { id } = use(params)
   const t = useTranslations("eventApis")
   const tf = useTranslations("eventApis.form")
+  const tp = useTranslations("eventApis.policies")
   const tc = useTranslations("common")
   const router = useRouter()
 
@@ -109,6 +112,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [websocketEnabled, setWebsocketEnabled] = useState(false)
   const [webhookEnabled, setWebhookEnabled] = useState(false)
   const [schemaValidation, setSchemaValidation] = useState(false)
+  const [plugins, setPlugins] = useState<Policies>({})
   const [saving, setSaving] = useState(false)
 
   // Webhook state
@@ -360,6 +364,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setWebsocketEnabled(currentEventApi.websocket_enabled)
       setWebhookEnabled(currentEventApi.webhook_enabled)
       setSchemaValidation(currentEventApi.schema_validation)
+      setPlugins(toPolicies(currentEventApi.plugins))
     }
   }, [currentEventApi])
 
@@ -383,6 +388,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
         websocket_enabled: websocketEnabled,
         webhook_enabled: webhookEnabled,
         schema_validation: schemaValidation,
+        plugins,
       })
       toast.success(tf("updated"))
     } catch {
@@ -587,6 +593,12 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             {here
               ? t("deployedHere", { env: environment.name, date: new Date(here.deployed_at).toLocaleString() })
               : t("notDeployedHere", { env: environment.name })}
+          </span>
+        )}
+        {environment && here?.outdated && (
+          <span role="status" className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-500">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {tp("outdated", { env: environment.name })}
           </span>
         )}
         {deployedIn.length > 0 && environments.length > 1 && (
@@ -970,6 +982,23 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </CardContent>
         </Card>
       </div>
+
+      {/* Policies: plugins on the Event API's routes */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4" />
+            {tp("title")}
+          </CardTitle>
+          <CardDescription>{tp("description")}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <EventApiPolicies value={plugins} onChange={setPlugins} disabled={saving} />
+          {!samePolicies(plugins, toPolicies(currentEventApi.plugins)) && (
+            <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{tp("unsaved")}</p>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Webhooks section */}
       {webhookEnabled && (

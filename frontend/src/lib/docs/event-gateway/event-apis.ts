@@ -191,7 +191,14 @@ Cada rota inclui:
     {
       id: "plugins-auth",
       title: "Auth e Rate Limiting",
-      body: `O campo \`plugins\` permite configurar qualquer plugin do API Gateway nas rotas da Event API:
+      body: `O campo \`plugins\` permite configurar qualquer plugin do API Gateway nas rotas da Event API. No console, use o card **Políticas** da página da Event API:
+
+1. Clique em **Adicionar política** e escolha o plugin na galeria
+2. Preencha o formulário do plugin (ou o JSON, para plugins sem formulário) e clique em **Aplicar**
+3. Clique em **Salvar**: enquanto a Event API não for salva, o card avisa que há mudanças não salvas
+4. **Republique** em cada ambiente. Enquanto o deployment do ambiente selecionado tiver sido feito com outras configurações, a página avisa que ele está desatualizado
+
+Cada plugin precisa de uma configuração em objeto JSON (\`{}\` usa os padrões do plugin). O \`proxy-rewrite\` não pode ser configurado: as rotas usam o seu próprio, que mapeia o caminho para o Event Gateway e envia a chave dele. A galeria também não oferece plugins que mudam o destino da requisição (\`redirect\`, \`traffic-split\`, \`grpc-transcode\`).
 
 **Exemplo — Key Auth + Rate Limit:**
 
