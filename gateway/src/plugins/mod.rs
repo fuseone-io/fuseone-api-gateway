@@ -891,6 +891,12 @@ pub fn build(
         "degraphql" => Ok(Some(Box::new(transform::degraphql::Degraphql::from_conf(
             conf,
         )?))),
+        "rest-to-soap" => Ok(Some(Box::new(
+            transform::rest_to_soap::RestToSoap::from_conf(conf)?,
+        ))),
+        "xml-json" => Ok(Some(Box::new(transform::xml_json::XmlJson::from_conf(
+            conf,
+        )?))),
         "graphql-allowlist" => Ok(Some(Box::new(graphql::allowlist::Allowlist::from_conf(
             conf,
         )?))),

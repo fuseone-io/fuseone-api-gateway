@@ -100,6 +100,8 @@ export const PLUGINS: PluginDefinition[] = [
   { name: "redirect", label: "Redirect", description: "HTTP redirect to another URI", category: "transformation", phase: "request", icon: "ExternalLink" },
   { name: "mocking", label: "Mock Response", description: "Return mock responses without hitting upstream", category: "transformation", phase: "request", icon: "FlaskConical" },
   { name: "gzip", label: "Gzip", description: "Compress response body with gzip", category: "transformation", phase: "response", icon: "FileArchive" },
+  { name: "rest-to-soap", label: "REST to SOAP", description: "Call a SOAP service with an envelope filled from the JSON request", category: "transformation", phase: "request", icon: "ArrowRightLeft", gatewayOnly: true },
+  { name: "xml-json", label: "XML to JSON", description: "Answer clients with JSON when the upstream answers XML or SOAP", category: "transformation", phase: "response", icon: "FileOutput", gatewayOnly: true },
   { name: "grpc-web", label: "gRPC-Web", description: "Enable gRPC-Web protocol for browser clients", category: "transformation", phase: "request", icon: "ArrowLeftRight" },
   { name: "script", label: "Script", description: "JavaScript on the request, the answer, its body and after it", category: "transformation", phase: "request", icon: "Code", gatewayOnly: true },
   { name: "http-callout", label: "HTTP Callout", description: "Call external services during request processing for enrichment or validation", category: "transformation", phase: "request", icon: "Globe" },

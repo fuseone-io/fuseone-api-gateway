@@ -5198,6 +5198,61 @@
       },
       "type": "object"
     },
+    "rest-to-soap": {
+      "additionalProperties": false,
+      "properties": {
+        "_meta": {
+          "type": "object"
+        },
+        "charset": {
+          "default": "utf-8",
+          "description": "The rendered XML is always sent as UTF-8.",
+          "pattern": "^[uU][tT][fF]-8$",
+          "type": "string"
+        },
+        "envelope": {
+          "description": "Template of the SOAP envelope sent upstream.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "escape": {
+          "default": true,
+          "description": "XML-escape the values written into the envelope.",
+          "type": "boolean"
+        },
+        "max_body_size": {
+          "default": 1048576,
+          "description": "Largest request body read, in bytes.",
+          "format": "int64",
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "preserve_query": {
+          "default": false,
+          "description": "Keep the request's query string.",
+          "type": "boolean"
+        },
+        "soap_action": {
+          "description": "Template of the SOAP action.",
+          "minLength": 1,
+          "type": "string"
+        },
+        "soap_version": {
+          "default": "1.1",
+          "description": "`1.1` (text/xml and SOAPAction) or `1.2` (application/soap+xml).",
+          "enum": [
+            "1.1",
+            "1.2"
+          ],
+          "type": "string"
+        }
+      },
+      "required": [
+        "envelope"
+      ],
+      "type": "object"
+    },
     "rocketmq-logger": {
       "properties": {
         "access_key": {
@@ -6065,6 +6120,41 @@
       "required": [
         "block_rules"
       ],
+      "type": "object"
+    },
+    "xml-json": {
+      "additionalProperties": false,
+      "properties": {
+        "_meta": {
+          "type": "object"
+        },
+        "fault_status": {
+          "default": 502,
+          "description": "Status of an XML answer the upstream sent with status 500 (a SOAP\nfault).",
+          "format": "int64",
+          "maximum": 599,
+          "minimum": 200,
+          "type": "integer"
+        },
+        "max_body_size": {
+          "default": 8388608,
+          "description": "Largest answer converted, in bytes, after decompression.",
+          "format": "int64",
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "strip_namespaces": {
+          "default": true,
+          "description": "Drop namespace prefixes from names, and the `xmlns` attributes.",
+          "type": "boolean"
+        },
+        "unwrap_envelope": {
+          "default": false,
+          "description": "Answer with the content of a SOAP envelope's `Body` only.",
+          "type": "boolean"
+        }
+      },
       "type": "object"
     },
     "zipkin": {
