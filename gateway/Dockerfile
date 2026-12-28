@@ -19,7 +19,7 @@ RUN cargo build --release --locked && cp target/release/fuseone-gw /fuseone-gw
 # used (OpenSSL is static, see above). No shell, no package
 # manager; runs as uid 65532. For debugging use the :debug-nonroot variant or
 # an ephemeral container (kubectl debug).
-FROM gcr.io/distroless/cc-debian13:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=build /fuseone-gw /usr/local/bin/fuseone-gw
 EXPOSE 9080 9443 9091
 ENTRYPOINT ["/usr/local/bin/fuseone-gw"]

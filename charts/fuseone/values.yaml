@@ -80,6 +80,17 @@ backend:
     # without their keys.
     gatewayConfigKey: ""
 
+  # distroless nonroot (65532); on OpenShift set podSecurityContext to {}.
+  # Backups clone into /tmp, an emptyDir.
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
+
   nodeSelector: {}
   tolerations: []
   affinity: {}
@@ -120,6 +131,17 @@ frontend:
 
   env:
     apiURL: ""    # auto-detected when backend.enabled=true
+
+  # distroless nonroot (65532); on OpenShift set podSecurityContext to {}.
+  # Next.js keeps its cache in /app/.next/cache, an emptyDir.
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
   nodeSelector: {}
   tolerations: []
@@ -192,6 +214,16 @@ eventGateway:
   secrets:
     dbUser: ""
     dbPassword: ""
+
+  # distroless nonroot (65532); on OpenShift set podSecurityContext to {}
+  podSecurityContext:
+    runAsNonRoot: true
+    fsGroup: 65532
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: ["ALL"]
 
   nodeSelector: {}
   tolerations: []

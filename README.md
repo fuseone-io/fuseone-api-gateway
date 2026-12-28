@@ -125,12 +125,27 @@ Update clients to read `service_id`, `route_ids` and `plugins` in place of `apis
 
 The following images are published to Docker Hub under `devopsfuseone/`:
 
-| Image | Description |
-|---|---|
-| `devopsfuseone/fuseone-api-gateway-backend` | Go backend API |
-| `devopsfuseone/fuseone-api-gateway-frontend` | Next.js management console |
-| `devopsfuseone/fuseone-developer-portal` | Next.js developer portal |
-| `devopsfuseone/fuseone-event-gateway` | Event gateway (Kafka + NATS) |
+| Image | Description | Runtime base |
+|---|---|---|
+| `devopsfuseone/fuseone-api-gateway-backend` | Go backend API | `gcr.io/distroless/static-debian12:nonroot` |
+| `devopsfuseone/fuseone-api-gateway-frontend` | Next.js management console | `gcr.io/distroless/nodejs22-debian12:nonroot` |
+| `devopsfuseone/fuseone-developer-portal` | Next.js developer portal | `gcr.io/distroless/nodejs22-debian12:nonroot` |
+| `devopsfuseone/fuseone-event-gateway` | Event gateway (Kafka + NATS) | `gcr.io/distroless/static-debian12:nonroot` |
+
+The images run as uid 65532 and have no shell or package manager. The runtime bases, the
+control plane's and fuseone-gw's included, are pinned by digest; Dependabot proposes new
+digests weekly.
+
+- **Health checks** are HTTP: the chart's probes use `httpGet`, and the event gateway's
+  container healthcheck is `event-gateway healthcheck`.
+- **Writable paths:** the backend clones backups into `/tmp`, and Next.js keeps its cache in
+  `/app/.next/cache`. The chart mounts an `emptyDir` on each and keeps the root
+  filesystem read-only.
+- **Debugging:** attach an ephemeral container with the tools you need, for example
+  `kubectl debug -it <pod> --image=busybox --target=<container>`, or in Docker
+  `docker run --rm -it --pid=container:<name> --network=container:<name> busybox`. For a
+  shell in the image itself, rebuild it on the base's `:debug-nonroot` tag, which adds
+  busybox.
 
 ---
 

@@ -22,6 +22,10 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- with .Values.eventGateway.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       containers:
         - name: event-gateway
           image: "{{ .Values.global.imageRegistry }}{{ .Values.eventGateway.image.repository }}:{{ .Values.eventGateway.image.tag }}"
@@ -55,6 +59,10 @@ spec:
             timeoutSeconds: 3
           resources:
             {{- toYaml .Values.eventGateway.resources | nindent 12 }}
+          {{- with .Values.eventGateway.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
       {{- with .Values.eventGateway.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}

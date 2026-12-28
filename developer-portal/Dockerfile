@@ -1,4 +1,6 @@
-FROM node:22-alpine AS base
+# Built on Debian 12 for the glibc the runtime image has: the standalone
+# output carries native modules (sharp).
+FROM node:22-bookworm-slim AS base
 
 RUN corepack enable && corepack prepare pnpm@12.30.1 --activate
 
@@ -22,24 +24,23 @@ ENV NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
 RUN pnpm build
 
 # ---------- Runtime ----------
-FROM base AS runner
+# Distroless Node.js 22: no shell, no package manager; runs as uid 65532.
+# The entrypoint is node. For debugging use the :debug-nonroot variant or an
+# ephemeral container (kubectl debug).
+FROM gcr.io/distroless/nodejs22-debian12:nonroot@sha256:13593b7570658e8477de39e2f4a1dd25db2f836d68a0ba771251572d23bb4f8e AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV NEXT_TELEMETRY_DISABLED=1
 
-RUN addgroup --system --gid 1001 nodejs && \
-    adduser --system --uid 1001 nextjs
-
 COPY --from=builder /app/public ./public
 
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-
-USER nextjs
+# Next.js standalone output; it writes its cache under .next
+COPY --from=builder --chown=65532:65532 /app/.next/standalone ./
+COPY --from=builder --chown=65532:65532 /app/.next/static ./.next/static
 
 EXPOSE 3000
 ENV PORT=3000
 ENV HOSTNAME="0.0.0.0"
 
-CMD ["node", "server.js"]
+CMD ["server.js"]
