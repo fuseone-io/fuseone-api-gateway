@@ -24,7 +24,11 @@ type topicDeps struct {
 	collector      *metrics.Collector
 	validator      *schema.Validator
 	sseKeepAliveMs int
-	logger         *zap.Logger
+	// maxBody caps a produce body and a WebSocket frame; maxConsume, the
+	// messages of a consume call.
+	maxBody    int64
+	maxConsume int
+	logger     *zap.Logger
 }
 
 // mountTopics serves the Event APIs' endpoints. fuseone-gw publishes them
@@ -33,10 +37,10 @@ func mountTopics(r chi.Router, d topicDeps) {
 	r.Route("/topics/{topic}", func(r chi.Router) {
 		r.Use(d.access.Gate)
 		r.Use(egmw.TopicResolver(d.apis))
-		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator).Handle)
-		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector, d.logger).Handle)
+		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator, d.maxBody).Handle)
+		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector, d.maxConsume, d.logger).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/stream", handler.NewStreamHandler(d.sseKeepAliveMs, d.collector, d.logger).Handle)
-		r.With(d.access.Require(egmw.ActionStream)).Get("/ws", handler.NewWebSocketHandler(d.collector, d.access, d.logger).Handle)
+		r.With(d.access.Require(egmw.ActionStream)).Get("/ws", handler.NewWebSocketHandler(d.collector, d.access, d.maxBody, d.logger).Handle)
 	})
 }
 

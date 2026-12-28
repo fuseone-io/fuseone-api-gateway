@@ -155,14 +155,14 @@ func TestRESTConsumeCommitsWhatItReturned(t *testing.T) {
 	a := &acks{}
 	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0), a.msg(1)}}
 	rec := httptest.NewRecorder()
-	NewConsumeHandler(metrics.NewCollector(), zap.NewNop()).Handle(rec, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
+	NewConsumeHandler(metrics.NewCollector(), 1000, zap.NewNop()).Handle(rec, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
 	if rec.Code != http.StatusOK || !a.committed || !a.closed {
 		t.Fatalf("HTTP %d, committed %v, closed %v", rec.Code, a.committed, a.closed)
 	}
 
 	a = &acks{}
 	p = &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0), a.msg(1)}}
-	NewConsumeHandler(metrics.NewCollector(), zap.NewNop()).Handle(&failingWriter{}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
+	NewConsumeHandler(metrics.NewCollector(), 1000, zap.NewNop()).Handle(&failingWriter{}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
 	if a.committed || !a.closed {
 		t.Fatalf("a response that was not written committed %v, closed %v", a.committed, a.closed)
 	}
@@ -175,7 +175,7 @@ func (allowAll) Check(uuid.UUID, string, egmw.Action) *egmw.Denied { return nil 
 func TestWebSocketAcknowledgesWhatItWrote(t *testing.T) {
 	a := &acks{}
 	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0), a.msg(1), a.msg(2)}}
-	h := NewWebSocketHandler(metrics.NewCollector(), allowAll{}, zap.NewNop())
+	h := NewWebSocketHandler(metrics.NewCollector(), allowAll{}, 1<<20, zap.NewNop())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := deliveryRequest(t, http.MethodGet, "", p)
 		api := egmw.EventAPIFromContext(req.Context())

@@ -173,7 +173,7 @@ def verify_signature(body: bytes, secret: str, signature: str) -> bool:
   "value": { "event": "order.created", "data": { "amount": 99.90 } },
   "partition": 0,
   "offset": 42,
-  "timestamp": "2024-01-15T10:30:00Z",
+  "timestamp": "2024-01-15T10:30:00.123Z",
   "headers": { "source": "checkout-service" },
   "topic": "prod.events.orders.v2",
   "slug": "orders"
@@ -183,15 +183,16 @@ def verify_signature(body: bytes, secret: str, signature: str) -> bool:
 | Campo | Tipo | Descrição |
 |-------|------|-----------|
 | \`key\` | string | Chave da mensagem |
-| \`value\` | any | Valor da mensagem (JSON); \`null\` para uma mensagem sem valor |
+| \`value\` | any | Valor da mensagem (JSON); \`null\` para uma mensagem sem valor; string base64 quando o valor não é JSON |
+| \`encoding\` | string | \`"base64"\` quando o valor não é JSON; ausente nos demais casos |
 | \`partition\` | number | Partição (0 para NATS) |
 | \`offset\` | number | Offset/sequence (-1 para NATS Core) |
-| \`timestamp\` | string | Timestamp ISO 8601 |
+| \`timestamp\` | string | RFC 3339 em UTC, com milissegundos |
 | \`headers\` | object | Headers da mensagem |
 | \`topic\` | string | Nome do tópico/subject |
 | \`slug\` | string | Slug da Event API |
 
-O valor precisa ser JSON: uma mensagem cujo valor não é JSON não gera entregas, e o Event Gateway registra um aviso no log.
+Um valor que não é JSON chega em base64, com \`"encoding": "base64"\`.
 
 > **Resposta esperada:** O receiver deve retornar status **2xx** para confirmar o recebimento. Qualquer outro status ou timeout (30s) é tratado como falha e dispara retry.`,
     },

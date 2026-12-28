@@ -114,6 +114,8 @@ func newFixture(t *testing.T) *fixture {
 		collector:      metrics.NewCollector(),
 		validator:      schema.NewValidator(nil, zap.NewNop()),
 		sseKeepAliveMs: 15000,
+		maxBody:        1 << 20,
+		maxConsume:     1000,
 		logger:         zap.NewNop(),
 	})
 	f.srv = httptest.NewServer(r)

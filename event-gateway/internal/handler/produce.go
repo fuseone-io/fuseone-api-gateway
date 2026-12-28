@@ -5,7 +5,10 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/fuseone/event-gateway/internal/metrics"
@@ -17,10 +20,12 @@ import (
 type ProduceHandler struct {
 	collector *metrics.Collector
 	validator *schema.Validator
+	maxBody   int64
 }
 
-func NewProduceHandler(collector *metrics.Collector, validator *schema.Validator) *ProduceHandler {
-	return &ProduceHandler{collector: collector, validator: validator}
+// NewProduceHandler refuses request bodies over maxBody bytes.
+func NewProduceHandler(collector *metrics.Collector, validator *schema.Validator, maxBody int64) *ProduceHandler {
+	return &ProduceHandler{collector: collector, validator: validator, maxBody: maxBody}
 }
 
 type produceRequest struct {
@@ -32,30 +37,45 @@ type produceRequest struct {
 func (h *ProduceHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	eventAPI := egmw.EventAPIFromContext(r.Context())
 	if eventAPI == nil {
-		http.Error(w, `{"error":"event api not resolved"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "event api not resolved")
 		return
 	}
 
 	if !eventAPI.RestProduce {
-		http.Error(w, `{"error":"REST produce is not enabled for this event API"}`, http.StatusForbidden)
+		egmw.WriteError(w, http.StatusForbidden, "REST produce is not enabled for this event API")
 		return
 	}
 
 	var req produceRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body: `+err.Error()+`"}`, http.StatusBadRequest)
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxBody))
+	err := dec.Decode(&req)
+	if err == nil {
+		// Nothing but space may follow the object.
+		if err = dec.Decode(&struct{}{}); err == io.EOF {
+			err = nil
+		} else if err == nil {
+			err = errors.New("one JSON object expected")
+		}
+	}
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			egmw.WriteError(w, http.StatusRequestEntityTooLarge, "request body over "+strconv.FormatInt(h.maxBody, 10)+" bytes")
+			return
+		}
+		egmw.WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 
 	if len(req.Value) == 0 {
-		http.Error(w, `{"error":"value is required"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "value is required")
 		return
 	}
 
 	// Schema validation (if enabled for this Event API)
 	if eventAPI.SchemaValidation {
 		if err := h.validator.Validate(eventAPI.ID, req.Value); err != nil {
-			http.Error(w, `{"error":"`+err.Error()+`"}`, http.StatusUnprocessableEntity)
+			egmw.WriteError(w, http.StatusUnprocessableEntity, err.Error())
 			return
 		}
 	}
@@ -74,7 +94,7 @@ func (h *ProduceHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		ctr.ProduceErrors.Add(1)
-		http.Error(w, `{"error":"produce failed: `+err.Error()+`"}`, http.StatusBadGateway)
+		egmw.WriteError(w, http.StatusBadGateway, "produce failed: "+err.Error())
 		return
 	}
 
@@ -84,7 +104,7 @@ func (h *ProduceHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		"data": map[string]interface{}{
 			"partition": resp.Partition,
 			"offset":    resp.Offset,
-			"timestamp": resp.Timestamp.UTC().Format(time.RFC3339),
+			"timestamp": stream.FormatTime(resp.Timestamp),
 		},
 	})
 }

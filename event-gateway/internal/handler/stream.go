@@ -37,18 +37,18 @@ func NewStreamHandler(keepAliveMs int, collector *metrics.Collector, logger *zap
 func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	eventAPI := egmw.EventAPIFromContext(r.Context())
 	if eventAPI == nil {
-		http.Error(w, `{"error":"event api not resolved"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "event api not resolved")
 		return
 	}
 
 	if !eventAPI.SSEEnabled {
-		http.Error(w, `{"error":"SSE is not enabled for this event API"}`, http.StatusForbidden)
+		egmw.WriteError(w, http.StatusForbidden, "SSE is not enabled for this event API")
 		return
 	}
 
 	flusher, ok := w.(http.Flusher)
 	if !ok {
-		http.Error(w, `{"error":"streaming not supported"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "streaming not supported")
 		return
 	}
 
@@ -69,7 +69,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 
 	msgCh, closer, err := eventAPI.Provider.Subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
-		http.Error(w, `{"error":"create consumer: `+err.Error()+`"}`, http.StatusBadGateway)
+		egmw.WriteError(w, http.StatusBadGateway, "create consumer: "+err.Error())
 		return
 	}
 	defer closer.Close()
@@ -156,18 +156,6 @@ func (l lastEvent) covers(m stream.Message) bool {
 }
 
 func formatSSEMessage(m stream.Message) string {
-	msg := map[string]interface{}{
-		"key":       string(m.Key),
-		"value":     json.RawMessage(m.Value),
-		"partition": m.Partition,
-		"offset":    m.Offset,
-		"timestamp": m.Timestamp.UTC().Format(time.RFC3339),
-	}
-
-	if len(m.Headers) > 0 {
-		msg["headers"] = m.Headers
-	}
-
-	data, _ := json.Marshal(msg)
+	data, _ := json.Marshal(m.Wire())
 	return string(data)
 }

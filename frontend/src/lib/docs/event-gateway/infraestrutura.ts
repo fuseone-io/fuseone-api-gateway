@@ -76,6 +76,8 @@ nats:
 | \`KAFKA_SESSION_TIMEOUT_MS\` | \`30000\` | Timeout de sessão dos grupos de consumo Kafka, de 1000 a 3600000 |
 | \`KAFKA_HEARTBEAT_MS\` | \`3000\` | Intervalo de heartbeat dos grupos de consumo Kafka, menor que o timeout de sessão |
 | \`KAFKA_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo do lote que o produtor Kafka envia, de 1024 a 67108864 |
+| \`HTTP_MAX_BODY_BYTES\` | \`1048576\` | Tamanho máximo do body de um REST Produce e de um frame WebSocket do cliente, de 1024 a 67108864 |
+| \`HTTP_MAX_CONSUME_MESSAGES\` | \`1000\` | Maior \`max_messages\` que um REST Consume aceita, de 1 a 10000 |
 
 Cada chave do \`config.yaml\` opcional (em \`/etc/event-gateway\`) também vem do ambiente, em maiúsculas e com \`_\` no lugar de \`.\`: \`kafka.sse_keepalive_ms\` é \`KAFKA_SSE_KEEPALIVE_MS\`. O Event Gateway não inicia com um valor fora da faixa.
 

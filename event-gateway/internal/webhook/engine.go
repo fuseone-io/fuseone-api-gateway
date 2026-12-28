@@ -293,9 +293,9 @@ func (e *Engine) enqueue(ctx context.Context, eventApiID uuid.UUID, slug string,
 		}
 		if body == nil {
 			if body, err = payloadOf(msg, slug); err != nil {
-				// Not a message the webhook body can carry: there is
-				// nothing to retry.
-				e.logger.Warn("webhook message dropped", zap.Error(err),
+				// A body json.Marshal cannot write, which a retry would
+				// not change.
+				e.logger.Error("webhook message dropped", zap.Error(err),
 					zap.String("slug", slug), zap.Int32("partition", msg.Partition), zap.Int64("offset", msg.Offset))
 				return nil
 			}
@@ -324,22 +324,7 @@ func (e *Engine) enqueue(ctx context.Context, eventApiID uuid.UUID, slug string,
 }
 
 func payloadOf(msg stream.Message, slug string) ([]byte, error) {
-	payload := WebhookPayload{
-		Key:       string(msg.Key),
-		Value:     msg.Value,
-		Partition: msg.Partition,
-		Offset:    msg.Offset,
-		Timestamp: msg.Timestamp.UTC().Format(time.RFC3339),
-		Topic:     msg.Topic,
-		Slug:      slug,
-	}
-	if len(msg.Value) == 0 {
-		payload.Value = json.RawMessage("null")
-	}
-	if len(msg.Headers) > 0 {
-		payload.Headers = msg.Headers
-	}
-	return json.Marshal(payload)
+	return json.Marshal(WebhookPayload{WireMessage: msg.Wire(), Topic: msg.Topic, Slug: slug})
 }
 
 func (e *Engine) stopWorker(id uuid.UUID) {

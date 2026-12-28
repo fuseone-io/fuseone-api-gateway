@@ -17,6 +17,17 @@ type Config struct {
 	Database DatabaseConfig `mapstructure:"database"`
 	Kafka    StreamDefaults `mapstructure:"kafka"` // key kept as "kafka" for backward compat with existing config files
 	Webhook  WebhookConfig  `mapstructure:"webhook"`
+	HTTP     HTTPConfig     `mapstructure:"http"`
+}
+
+// HTTPConfig bounds what the Event API protocols take in one request.
+type HTTPConfig struct {
+	// MaxBodyBytes caps a produce request body and a WebSocket frame
+	// (HTTP_MAX_BODY_BYTES).
+	MaxBodyBytes int64 `mapstructure:"max_body_bytes"`
+	// MaxConsumeMessages caps the max_messages of a consume call
+	// (HTTP_MAX_CONSUME_MESSAGES).
+	MaxConsumeMessages int `mapstructure:"max_consume_messages"`
 }
 
 type WebhookConfig struct {
@@ -64,6 +75,12 @@ func (c *Config) Validate() error {
 	}
 	if d := c.Webhook.DeliveryRetentionDays; d < 1 || d > 365 {
 		return fmt.Errorf("WEBHOOK_DELIVERY_RETENTION_DAYS must be between 1 and 365, got %d", d)
+	}
+	if b := c.HTTP.MaxBodyBytes; b < 1024 || b > 64<<20 {
+		return fmt.Errorf("HTTP_MAX_BODY_BYTES must be between 1024 and %d, got %d", 64<<20, b)
+	}
+	if n := c.HTTP.MaxConsumeMessages; n < 1 || n > 10000 {
+		return fmt.Errorf("HTTP_MAX_CONSUME_MESSAGES must be between 1 and 10000, got %d", n)
 	}
 	return nil
 }
@@ -162,6 +179,8 @@ func Load() (*Config, error) {
 	v.SetDefault("kafka.max_message_bytes", 1048576)
 	v.SetDefault("kafka.sse_keepalive_ms", 15000)
 	v.SetDefault("webhook.delivery_retention_days", 7)
+	v.SetDefault("http.max_body_bytes", 1<<20)
+	v.SetDefault("http.max_consume_messages", 1000)
 
 	// Every key can be set from the environment, in upper case with "_"
 	// for "." (KAFKA_SSE_KEEPALIVE_MS for kafka.sse_keepalive_ms). Keys

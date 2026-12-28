@@ -18,6 +18,8 @@ var testKafka = StreamDefaults{
 
 var testWebhook = WebhookConfig{DeliveryRetentionDays: 7}
 
+var testHTTP = HTTPConfig{MaxBodyBytes: 1 << 20, MaxConsumeMessages: 1000}
+
 func TestGatewayKeyFromTheEnvironment(t *testing.T) {
 	t.Setenv("FUSEONE_EVENT_GATEWAY_KEY", strings.Repeat("k", 32))
 	t.Setenv("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN", testToken)
@@ -45,7 +47,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 		"short UTF-8": strings.Repeat("é", 31),
 		"line break":  strings.Repeat("k", 32) + "\nnext",
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook, HTTP: testHTTP}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -61,7 +63,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 }
 
 func TestGatewayKeyCountsCharacters(t *testing.T) {
-	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook}
+	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook, HTTP: testHTTP}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid 32-character key refused: %v", err)
 	}
@@ -191,6 +193,38 @@ func TestWebhookDeliveryRetention(t *testing.T) {
 		cfg.Webhook.DeliveryRetentionDays = days
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_DELIVERY_RETENTION_DAYS") {
 			t.Fatalf("%d days: %v", days, err)
+		}
+	}
+}
+
+// A produce body or WebSocket frame takes up to 1 MiB by default, and a
+// consume call up to 1000 messages.
+func TestHTTPLimits(t *testing.T) {
+	setSecrets(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HTTP != testHTTP {
+		t.Fatalf("defaults %+v, want %+v", cfg.HTTP, testHTTP)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HTTP_MAX_BODY_BYTES", "2048")
+	t.Setenv("HTTP_MAX_CONSUME_MESSAGES", "50")
+	if cfg, err = Load(); err != nil || cfg.HTTP != (HTTPConfig{MaxBodyBytes: 2048, MaxConsumeMessages: 50}) {
+		t.Fatalf("limits from the environment: %+v (%v)", cfg.HTTP, err)
+	}
+	for name, h := range map[string]HTTPConfig{
+		"HTTP_MAX_BODY_BYTES":        {MaxBodyBytes: 1023, MaxConsumeMessages: 1},
+		"HTTP_MAX_BODY_BYTES ":       {MaxBodyBytes: 64<<20 + 1, MaxConsumeMessages: 1},
+		"HTTP_MAX_CONSUME_MESSAGES":  {MaxBodyBytes: 1024, MaxConsumeMessages: 0},
+		"HTTP_MAX_CONSUME_MESSAGES ": {MaxBodyBytes: 1024, MaxConsumeMessages: 10001},
+	} {
+		cfg.HTTP = h
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(name)) {
+			t.Errorf("%+v: %v", h, err)
 		}
 	}
 }

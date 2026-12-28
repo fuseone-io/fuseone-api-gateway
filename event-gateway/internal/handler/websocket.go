@@ -48,16 +48,27 @@ type PublishCheck interface {
 	Check(api uuid.UUID, consumer string, action egmw.Action) *egmw.Denied
 }
 
+// wsMessage is a stream message sent to the WebSocket client: the same
+// fields as the other protocols, with its type.
+type wsMessage struct {
+	Type string `json:"type"`
+	stream.WireMessage
+}
+
 type WebSocketHandler struct {
 	collector *metrics.Collector
 	access    PublishCheck
+	maxFrame  int64
 	logger    *zap.Logger
 }
 
-func NewWebSocketHandler(collector *metrics.Collector, access PublishCheck, logger *zap.Logger) *WebSocketHandler {
+// NewWebSocketHandler closes a connection whose client sends a frame over
+// maxFrame bytes.
+func NewWebSocketHandler(collector *metrics.Collector, access PublishCheck, maxFrame int64, logger *zap.Logger) *WebSocketHandler {
 	return &WebSocketHandler{
 		collector: collector,
 		access:    access,
+		maxFrame:  maxFrame,
 		logger:    logger,
 	}
 }
@@ -65,12 +76,12 @@ func NewWebSocketHandler(collector *metrics.Collector, access PublishCheck, logg
 func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	eventAPI := egmw.EventAPIFromContext(r.Context())
 	if eventAPI == nil {
-		http.Error(w, `{"error":"event api not resolved"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "event api not resolved")
 		return
 	}
 
 	if !eventAPI.WebsocketEnabled {
-		http.Error(w, `{"error":"WebSocket is not enabled for this event API"}`, http.StatusForbidden)
+		egmw.WriteError(w, http.StatusForbidden, "WebSocket is not enabled for this event API")
 		return
 	}
 
@@ -83,6 +94,7 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(h.maxFrame)
 
 	// Consumer group
 	group := r.URL.Query().Get("group")
@@ -176,6 +188,13 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 				})
 				continue
 			}
+			if len(msg.Value) == 0 {
+				wsjson.Write(ctx, conn, WSOutboundMessage{
+					Type:    "error",
+					Message: "publish refused: value is required",
+				})
+				continue
+			}
 			ctr.WSMessagesIn.Add(1)
 			var key *string
 			if msg.Key != nil {
@@ -198,13 +217,13 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 				Type:      "published",
 				Partition: resp.Partition,
 				Offset:    resp.Offset,
-				Timestamp: resp.Timestamp.UTC().Format(time.RFC3339),
+				Timestamp: stream.FormatTime(resp.Timestamp),
 			})
 
 		case "ping":
 			wsjson.Write(ctx, conn, WSOutboundMessage{
 				Type:      "pong",
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Timestamp: stream.FormatTime(time.Now()),
 			})
 
 		default:
@@ -232,18 +251,10 @@ func (h *WebSocketHandler) writeLoop(ctx context.Context, cancel context.CancelF
 			if !ok {
 				return
 			}
-			out := WSOutboundMessage{
-				Type:      "message",
-				Key:       string(m.Key),
-				Value:     m.Value,
-				Partition: m.Partition,
-				Offset:    m.Offset,
-				Timestamp: m.Timestamp.UTC().Format(time.RFC3339),
-				Headers:   m.Headers,
-			}
-			data, err := json.Marshal(out)
+			data, err := json.Marshal(wsMessage{Type: "message", WireMessage: m.Wire()})
 			if err != nil {
-				continue
+				h.logger.Error("encode websocket message", zap.Error(err))
+				return
 			}
 			if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
 				h.logger.Debug("websocket write error", zap.Error(err))

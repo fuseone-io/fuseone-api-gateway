@@ -59,6 +59,7 @@ interface WSOutboundMessage {
   type: "connected" | "message" | "published" | "pong" | "error";
   key?: string;
   value?: any;
+  encoding?: "base64";
   partition?: number;
   offset?: number;
   timestamp?: string;
@@ -75,7 +76,11 @@ interface WSOutboundMessage {
 2. Mensagens chegam → recebe \`{ type: "message", key: "...", value: {...}, ... }\`
 3. Cliente publica → envia \`{ action: "publish", key: "...", value: {...} }\`
 4. Confirmação → recebe \`{ type: "published", partition: 0, offset: 42 }\`
-5. Keepalive — servidor envia ping WebSocket a cada 30s`,
+5. Keepalive — servidor envia ping WebSocket a cada 30s
+
+Uma mensagem \`message\` traz sempre \`key\`, \`value\`, \`partition\`, \`offset\` e \`timestamp\`, nos formatos da seção *Formato das Mensagens e Erros* das Event APIs: um valor que não é JSON chega em base64, com \`encoding: "base64"\`.
+
+Um \`publish\` precisa de \`value\`. Um frame do cliente acima de \`HTTP_MAX_BODY_BYTES\` (padrão 1 MiB) encerra a conexão com o código 1009.`,
     },
     {
       id: "exemplos-ws",

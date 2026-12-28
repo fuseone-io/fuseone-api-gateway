@@ -9,7 +9,6 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +23,7 @@ import (
 	"github.com/fuseone/event-gateway/internal/metrics"
 	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/fuseone/event-gateway/internal/repository"
+	"github.com/fuseone/event-gateway/internal/stream"
 )
 
 const (
@@ -42,15 +42,12 @@ const (
 )
 
 // WebhookPayload is the JSON body POSTed to webhook URLs.
+// It carries the message as the other protocols do, with its topic and
+// the Event API's slug.
 type WebhookPayload struct {
-	Key       string            `json:"key"`
-	Value     json.RawMessage   `json:"value"`
-	Partition int32             `json:"partition"`
-	Offset    int64             `json:"offset"`
-	Timestamp string            `json:"timestamp"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Topic     string            `json:"topic"`
-	Slug      string            `json:"slug"`
+	stream.WireMessage
+	Topic string `json:"topic"`
+	Slug  string `json:"slug"`
 }
 
 // outbox is what the sender needs from the delivery log.

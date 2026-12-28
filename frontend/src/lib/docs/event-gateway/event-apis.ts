@@ -61,15 +61,19 @@ POST /events/orders/produce
 }
 \`\`\`
 
-**REST Produce — Response:**
+**REST Produce — Response (201):**
 
 \`\`\`json
 {
-  "partition": 0,
-  "offset": 42,
-  "timestamp": "2024-01-15T10:30:00Z"
+  "data": {
+    "partition": 0,
+    "offset": 42,
+    "timestamp": "2024-01-15T10:30:00.123Z"
+  }
 }
 \`\`\`
+
+O body aceita um único objeto JSON de até \`HTTP_MAX_BODY_BYTES\` (padrão 1 MiB); acima disso a resposta é \`413\`.
 
 > **Para NATS Core:** \`partition\` é sempre \`0\` e \`offset\` é \`-1\` (sem persistência). Para NATS JetStream: \`offset\` é o sequence number do stream.
 
@@ -79,7 +83,27 @@ POST /events/orders/produce
 POST /events/orders/consume
 {
   "group_id": "my-consumer",
+  "max_messages": 100,
   "timeout_ms": 5000
+}
+\`\`\`
+
+\`max_messages\` vai de 1 a \`HTTP_MAX_CONSUME_MESSAGES\` (padrão 1000; sem o campo, 100). \`timeout_ms\` é a espera por mensagens, até 30000 (padrão 5000).
+
+**REST Consume — Response:**
+
+\`\`\`json
+{
+  "data": [
+    {
+      "key": "user-123",
+      "value": { "event": "order.created" },
+      "partition": 0,
+      "offset": 42,
+      "timestamp": "2024-01-15T10:30:00.123Z",
+      "headers": { "source": "checkout-service" }
+    }
+  ]
 }
 \`\`\`
 
@@ -89,6 +113,42 @@ POST /events/orders/consume
 curl -N -H "Authorization: Bearer <token>" \\
   "https://api.example.com/events/orders/stream?group=my-group&offset=latest"
 \`\`\``,
+    },
+    {
+      id: "formato-mensagens",
+      title: "Formato das Mensagens e Erros",
+      body: `REST Consume, SSE, WebSocket e Webhook entregam cada mensagem com os mesmos campos:
+
+| Campo | Tipo | Descrição |
+|-------|------|-----------|
+| \`key\` | string | Chave da mensagem (\`""\` sem chave) |
+| \`value\` | any | O valor, como JSON; \`null\` para uma mensagem sem valor |
+| \`encoding\` | string | \`"base64"\` quando o valor não é JSON: \`value\` é então uma string base64 com os bytes da mensagem. Ausente para valores JSON |
+| \`partition\` | number | Partição (0 para NATS) |
+| \`offset\` | number | Offset ou sequence do stream (-1 para NATS Core) |
+| \`timestamp\` | string | RFC 3339 em UTC, com milissegundos. Kafka: o timestamp do record; JetStream: quando o stream gravou a mensagem; NATS Core: quando o Event Gateway a recebeu |
+| \`headers\` | object | Headers da mensagem, quando houver |
+
+Um valor publicado como objeto JSON chega como objeto; publicado como string JSON (\`JSON.stringify(...)\`), chega como string.
+
+**Erros:** todo erro dos endpoints é JSON, com um código estável e uma mensagem:
+
+\`\`\`json
+{ "error": { "code": "invalid_request", "message": "group_id is required" } }
+\`\`\`
+
+| HTTP | \`code\` |
+|------|--------|
+| 400 | \`invalid_request\` |
+| 401 | \`unauthorized\` |
+| 403 | \`forbidden\` |
+| 404 | \`not_found\` |
+| 413 | \`payload_too_large\` |
+| 422 | \`schema_validation_failed\` |
+| 500 | \`internal_error\` |
+| 501 | \`not_supported\` |
+| 502 | \`broker_error\` |
+| 503 | \`unavailable\` |`,
     },
     {
       id: "deploy-undeploy",

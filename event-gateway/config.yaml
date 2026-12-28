@@ -21,3 +21,9 @@ kafka:
 webhook:
   # finished deliveries kept in the delivery log, in days (1-365)
   delivery_retention_days: 7
+
+http:
+  # largest produce request body or WebSocket frame, in bytes (1024-67108864)
+  max_body_bytes: 1048576
+  # most messages a consume call may ask for with max_messages (1-10000)
+  max_consume_messages: 1000
