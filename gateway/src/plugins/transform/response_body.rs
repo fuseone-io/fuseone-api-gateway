@@ -4,11 +4,51 @@
 //! A single decoding decision for response-rewrite, script and data-masking.
 //! Header filters all run before body filters. Removing Content-Encoding
 //! must not hide the pending decoder from a later masking rule.
+use crate::metrics::metrics;
 use crate::plugins::{PluginCtx, ResponseHeader};
 use std::io::Read;
 
-// Match response-rewrite's default without adding a new configuration field.
+/// The largest body a filter that needs it whole may take: response-rewrite's
+/// default, and the most data-masking and xml-json accept.
 pub(crate) const MASK_LIMIT: usize = 64 << 20;
+
+/// Why a response body was discarded, as `fuseone_gw_response_body_discarded_total`
+/// labels it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Discard {
+    /// An encoding the gateway does not decode.
+    UnsupportedEncoding,
+    /// More bytes came than the filters' limit.
+    TooLarge,
+    /// The decoded body would pass the limit.
+    DecodedTooLarge,
+    /// The body does not decode (truncated or corrupt).
+    Undecodable,
+}
+
+impl Discard {
+    pub fn label(self) -> &'static str {
+        match self {
+            Discard::UnsupportedEncoding => "unsupported_encoding",
+            Discard::TooLarge => "too_large",
+            Discard::DecodedTooLarge => "decoded_too_large",
+            Discard::Undecodable => "undecodable",
+        }
+    }
+}
+
+/// Discards the response body: later filters get nothing. Counted and
+/// logged once, by reason; the content is never logged.
+pub(crate) fn discard(ctx: &mut PluginCtx, why: Discard) {
+    if ctx.response_body_discarded.is_none() {
+        ctx.response_body_discarded = Some(why);
+        metrics()
+            .response_body_discarded
+            .with_label_values(&[why.label()])
+            .inc();
+        log::warn!("response body discarded: {}", why.label());
+    }
+}
 
 pub(super) fn remember(resp: &ResponseHeader, ctx: &mut PluginCtx) {
     let mut values = resp.headers.get_all("content-encoding").iter();
@@ -34,23 +74,27 @@ pub(super) fn supported(ctx: &PluginCtx) -> bool {
     )
 }
 
-fn bounded(mut reader: impl Read, limit: usize) -> Option<Vec<u8>> {
+fn bounded(mut reader: impl Read, limit: usize) -> Result<Vec<u8>, Discard> {
     let mut out = Vec::new();
     reader
         .by_ref()
         .take(limit as u64)
         .read_to_end(&mut out)
-        .ok()?;
+        .map_err(|_| Discard::Undecodable)?;
     // Check the end marker without growing a full buffer by one byte.
-    if out.len() == limit && reader.read(&mut [0]).ok()? != 0 {
-        return None;
+    if out.len() == limit {
+        match reader.read(&mut [0]) {
+            Ok(0) => {}
+            Ok(_) => return Err(Discard::DecodedTooLarge),
+            Err(_) => return Err(Discard::Undecodable),
+        }
     }
-    Some(out)
+    Ok(out)
 }
 
 // The Read adapters can report EOF on a truncated deflate stream. Require
 // an actual end marker and keep the decompressed output within the limit.
-fn inflate(input: &[u8], zlib: bool, limit: usize) -> Option<Vec<u8>> {
+fn inflate(input: &[u8], zlib: bool, limit: usize) -> Result<Vec<u8>, Discard> {
     use flate2::{Decompress, FlushDecompress, Status};
     let mut decoder = Decompress::new(zlib);
     let mut chunk = [0; 8192];
@@ -64,24 +108,27 @@ fn inflate(input: &[u8], zlib: bool, limit: usize) -> Option<Vec<u8>> {
                 // Some servers omit the zlib wrapper. Retry only on a format error,
                 // never on overflow or after decoding part of the wrapped stream.
                 Err(_) if zlib && decoder.total_out() == 0 => return inflate(input, false, limit),
-                Err(_) => return None,
+                Err(_) => return Err(Discard::Undecodable),
             };
         let produced = decoder.total_out() as usize - out.len();
         if produced > limit - out.len() {
-            return None;
+            return Err(Discard::DecodedTooLarge);
         }
         out.extend_from_slice(&chunk[..produced]);
         if status == Status::StreamEnd {
-            return (decoder.total_in() as usize == input.len()).then_some(out);
+            if decoder.total_in() as usize == input.len() {
+                return Ok(out);
+            }
+            return Err(Discard::Undecodable);
         }
         if produced == 0 && decoder.total_in() as usize == offset {
-            return None;
+            return Err(Discard::Undecodable);
         }
     }
 }
 
 pub(super) fn decode_once(body: &mut Vec<u8>, ctx: &mut PluginCtx, max: usize) -> bool {
-    if ctx.response_body_failed {
+    if ctx.response_body_discarded.is_some() {
         body.clear();
         return false;
     }
@@ -91,20 +138,25 @@ pub(super) fn decode_once(body: &mut Vec<u8>, ctx: &mut PluginCtx, max: usize) -
     let limit = ctx.response_mask_limit.map_or(max, |bound| max.min(bound));
     let input = body.as_slice();
     let result = match encoding.as_str() {
+        // nothing to decode, nothing to count as decoded
         "identity" if input.len() <= limit => return true,
+        "identity" => Err(Discard::TooLarge),
         "gzip" | "x-gzip" => bounded(flate2::read::MultiGzDecoder::new(input), limit),
         "br" => bounded(brotli::Decompressor::new(input, 4096), limit),
         "deflate" => inflate(input, true, limit),
-        _ => None,
+        _ => Err(Discard::UnsupportedEncoding),
     };
     match result {
-        Some(plain) => {
+        Ok(plain) => {
             *body = plain;
+            metrics()
+                .response_body_size
+                .with_label_values(&["decoded"])
+                .observe(body.len() as f64);
             true
         }
-        None => {
-            log::warn!("response body could not be decoded within its limit");
-            ctx.response_body_failed = true;
+        Err(why) => {
+            discard(ctx, why);
             body.clear();
             false
         }
@@ -150,7 +202,7 @@ mod tests {
                 };
                 let mut out = input.clone();
                 assert_eq!(decode_once(&mut out, &mut ctx, max), ok, "{name}");
-                assert_eq!(ctx.response_body_failed, !ok);
+                assert_eq!(ctx.response_body_discarded.is_some(), !ok);
                 if ok {
                     assert_eq!(out, plain);
                 } else {

@@ -288,7 +288,7 @@ pub struct Ctx {
     /// Request body bytes proxied so far (client-control).
     body_bytes: u64,
     /// Body being buffered for the plugins' body filters.
-    body: Option<(BodyFilters, Vec<u8>)>,
+    body: Option<(BodyFilters, pipeline::Held)>,
     /// Encoder of a response being compressed (gzip plugin).
     gzip: Option<Gzip>,
     /// Copy of the request being put together (proxy-mirror).
@@ -811,19 +811,17 @@ async fn send_streamed(
     merge_vary(&mut h, &ctx.plugin.response_vary)?;
     note_response_encoding(&mut ctx.plugin, &h);
     if let Some(filters) = filters {
-        let mut whole = Vec::new();
+        let mut held = filters.hold();
         while let Some(part) = body.next(&mut ctx.plugin).await {
             match part {
-                Ok(b) => {
-                    let room = filters.limit().saturating_sub(whole.len());
-                    whole.extend_from_slice(&b[..room.min(b.len())]);
-                }
+                Ok(b) => held.push(&b, filters.limit()),
                 Err(e) => {
                     warn!("response body: {e}");
                     break;
                 }
             }
         }
+        let mut whole = held.take();
         filters.run(&mut whole, &mut ctx.plugin);
         if let Some(web) = ctx.plugin.grpc_web.as_deref().filter(|w| w.active()) {
             whole = web.whole(&whole);
@@ -1601,7 +1599,8 @@ impl ProxyHttp for Gateway {
             // The body changes: its length is known only once filtered.
             resp.remove_header("content-length");
             resp.insert_header("transfer-encoding", "chunked")?;
-            ctx.body = Some((filters, Vec::new()));
+            let held = filters.hold();
+            ctx.body = Some((filters, held));
         } else if ctx.plugin.grpc_web.as_deref().is_some_and(|w| w.active()) {
             // gRPC-Web adds the trailer frame: the length is not the upstream's
             resp.remove_header("content-length");
@@ -1643,11 +1642,11 @@ impl ProxyHttp for Gateway {
         }
         if let Some((filters, buf)) = ctx.body.as_mut() {
             if let Some(chunk) = body.take() {
-                let room = filters.limit().saturating_sub(buf.len());
-                buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                buf.push(&chunk, filters.limit());
             }
             if end_of_stream {
-                let (filters, mut buf) = ctx.body.take().expect("checked above");
+                let (filters, held) = ctx.body.take().expect("checked above");
+                let mut buf = held.take();
                 filters.run(&mut buf, &mut ctx.plugin);
                 *body = Some(Bytes::from(buf));
             }

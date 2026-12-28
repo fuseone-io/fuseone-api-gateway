@@ -76,6 +76,9 @@ pub struct Metrics {
     pub geoip_reloads: IntCounterVec,
     pub client_ip_allowlist: IntCounterVec,
     pub hmac_signatures: IntCounterVec,
+    pub response_body_discarded: IntCounterVec,
+    pub response_body_size: HistogramVec,
+    pub response_body_buffered: IntGauge,
 }
 
 pub fn metrics() -> &'static Metrics {
@@ -327,6 +330,28 @@ pub fn metrics() -> &'static Metrics {
             "Time http-callout calls took, by route",
             &["route"],
             vec![0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+        )
+        .unwrap(),
+        response_body_discarded: register_int_counter_vec!(
+            "fuseone_gw_response_body_discarded_total",
+            "Response bodies the transforming filters (data-masking, xml-json, \
+             response-rewrite, script) discarded, by reason: unsupported_encoding, \
+             too_large, decoded_too_large or undecodable",
+            &["reason"]
+        )
+        .unwrap(),
+        response_body_size: register_histogram_vec!(
+            "fuseone_gw_response_body_size_bytes",
+            "Sizes of the response bodies the filters buffered: received (as buffered, \
+             at most the limit and one byte) and decoded (compressed bodies, once decoded)",
+            &["stage"],
+            vec![1024.0, 16384.0, 262144.0, 1048576.0, 4194304.0, 16777216.0, 67108864.0]
+        )
+        .unwrap(),
+        response_body_buffered: register_int_gauge!(
+            "fuseone_gw_response_body_buffered_bytes",
+            "Bytes of upstream response bodies held for the filters right now, all \
+             requests together"
         )
         .unwrap(),
     })

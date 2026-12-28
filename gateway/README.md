@@ -121,6 +121,17 @@ consumer; with many consumers, `--metrics-consumer-label false`
 `fuseone_gw_requests_total` (`route`, `status`) and
 `fuseone_gw_request_duration_seconds` (`route`) stay as before.
 
+Plugins that read the whole response body (data-masking, response-rewrite
+filters, script's `body` phase, xml-json) report it too:
+
+| Family | Labels |
+|---|---|
+| `fuseone_gw_response_body_discarded_total` | `reason`: `too_large` (as received), `decoded_too_large`, `unsupported_encoding`, `undecodable` |
+| `fuseone_gw_response_body_size_bytes` | `stage`: `received` (as buffered, at most the limit and a byte) and `decoded`; buckets 1 KiB to 64 MiB |
+| `fuseone_gw_response_body_buffered_bytes` | none: response bytes held by the gateway now |
+
+A discarded body is logged as a warning with its reason, never its content.
+
 ## Request paths
 
 As APISIX (nginx with `merge_slashes on`), routes are matched on the
@@ -1007,7 +1018,7 @@ and deny cases when an attribute is missing. The consumer object contains only
 | degraphql | ✅ | as APISIX 3.21: the route holds a query (`operation_name` required with multiple definitions, including fragments); a GET's arguments are replaced by `query`, `operationName` and `variables` (the named arguments: text, `true` without a value, an array when repeated), a POST's JSON body by the GraphQL body (`variables` picked from it); other methods get 405. At least one operation is required. Selected JSON numbers keep their digits. A POST over `max_req_body_size` gets 503 even without `variables` |
 | threat-protection | ✅ | FuseOne's own (wave 2): body size, SQL injection and XSS patterns in query arguments, headers (opt-in) and body, JSON depth, array length, object entries and string length; reject or log |
 | client-cert | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's certificate policies: the client's certificate from the handshake, a proxy's header or the body, chained to `ca`, valid, allowed and blocked CNs, the CN matched with a variable or a body field, revocation by CRL or OCSP (cached), tokens bound to it (RFC 8705 `cnf.x5t#S256`); see below |
-| data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths, `$[*]` / `$[*].c` for a top-level array; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip, deflate and brotli bodies decoded and masked, other encodings refused with 502, a body that fails to decode not sent |
+| data-masking | ✅ | FuseOne's own (wave 2): JSON response fields by `$.a.b` / `$.list[*].c` paths, `$[*]` / `$[*].c` for a top-level array; full, partial, hash, email and phone strategies; content_types, debug bypass header; gzip, deflate and brotli bodies decoded and masked, other encodings refused with 502, a body that fails to decode not sent; `max_body_size` (64 MiB, the most) |
 | hmac-signature | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's HMAC signature policy: webhook bodies signed with a shared secret; `plain` (header, prefix, SHA-1/256/384/512, hex/base64/base64url) or the `github`, `stripe`, `slack` and `shopify` schemes; timestamps of Stripe and Slack checked against replays; several secrets while one is rotated; see below |
 | http-callout | ✅ | FuseOne's own (wave 2): calls a service (`$var` in uri, headers and body), copies JSON fields of the answer into request headers (`extract`) or context variables (`variables`); ignore errors, exit_on_error (with an `error_condition`, and `ignore_timeouts`) or exit_on_status; fire_and_forget; cache_ttl; the Lua plugin's private-IPv4 SSRF check; an event per call (see below) |
 | rest-to-soap, xml-json | ✅ | FuseOne's own (fuseone-gw only), after Gravitee's REST to SOAP and XML to JSON policies: a SOAP envelope rendered from the JSON body and the gateway's variables (XML-escaped), SOAP 1.1 or 1.2 headers; XML answers as JSON (attributes `@name`, repeats as lists, values as text), the envelope's Body only, faults with their own status, no entity expansion; see below |
@@ -1577,9 +1588,21 @@ Priority 450: script's `body` phase (400) and data-masking (110) see the JSON.
   with 502, and a body that fails to decode is not sent, since its headers are
   already gone. `$[*]` reaches the elements of a top-level array (the Lua plugin
   masks nothing there). Use `$.[*]` for a literal key named `[*]`.
-  Active masking limits input to 64 MiB before and after decoding. This
-  applies to plain responses too. Malformed JSON still passes through with
-  a warning. Check the upstream content type and JSON format.
+  `max_body_size` (64 MiB, the most) bounds the document masked, as received
+  and once decoded, plain responses too; the smallest limit of the route's
+  masking plugins applies, whichever plugin reads the body first. A longer
+  Content-Length is answered with 502 before the headers go; a longer body
+  found later (chunked, or once decoded) reaches the client empty, with the
+  status already sent. No prefix is ever sent unmasked. Malformed JSON still
+  passes through with a warning. Check the upstream content type and JSON
+  format.
+  Masking parses the whole document into a tree: measured on the release
+  build (mimalloc), a 60 MiB answer of small objects peaked at about 590 MiB
+  over idle (10 times its size), one of a single long string at 240 MiB (4
+  times), gzip or plain alike, and concurrent answers add up. Budget about 10
+  times `max_body_size` for each answer masked at once, and set it near the
+  largest document the route returns. A refused Content-Length costs nothing;
+  a chunked body past the limit is held up to the limit, then dropped.
 - response-rewrite filters, script body hooks and data-masking share one
   decoder for gzip, x-gzip, Brotli and deflate (zlib or raw). Identity
   passes through. Both the encoded input and the decoded body must fit the

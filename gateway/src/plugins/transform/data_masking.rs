@@ -10,6 +10,10 @@
 //! local part masked after its first character) and `phone` (digits
 //! masked but the country code and the last four). Masked values become
 //! strings; values are turned to text as Lua's `tostring` does.
+//!
+//! A document is masked whole or not sent: past `max_body_size` (as received
+//! and once decoded) it is discarded. A longer Content-Length is refused
+//! with 502 before the headers go; otherwise the client gets an empty body.
 
 use super::response_body;
 use crate::plugins::{
@@ -50,6 +54,10 @@ struct Conf {
     content_types: Option<Vec<String>>,
     #[serde(default)]
     enabled_for_debug: bool,
+    /// Largest document masked, in bytes, as received and once decoded;
+    /// larger ones are discarded, never sent unmasked.
+    #[schemars(range(min = 1, max = 67108864), extend("default" = 67108864, "examples" = [1048576]))]
+    max_body_size: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,6 +88,7 @@ pub struct DataMasking {
     rules: Vec<Rule>,
     content_types: Vec<String>,
     debug_bypass: bool,
+    max_body: usize,
 }
 
 /// `$.a.b[*].c` as segments (`$.` or `$` dropped, empty parts skipped);
@@ -120,6 +129,16 @@ impl DataMasking {
         if c.rules.is_empty() {
             return Err(invalid(NAME, "rules must not be empty"));
         }
+        let max_body = c.max_body_size.unwrap_or(response_body::MASK_LIMIT as i64);
+        if !(1..=response_body::MASK_LIMIT as i64).contains(&max_body) {
+            return Err(invalid(
+                NAME,
+                format!(
+                    "max_body_size must be from 1 to {}",
+                    response_body::MASK_LIMIT
+                ),
+            ));
+        }
         let mut rules = Vec::new();
         for r in c.rules {
             let strategy = match r.strategy.as_deref().unwrap_or("full") {
@@ -146,6 +165,7 @@ impl DataMasking {
                 .content_types
                 .unwrap_or_else(|| vec!["application/json".into()]),
             debug_bypass: c.enabled_for_debug,
+            max_body: max_body as usize,
         })
     }
 
@@ -300,16 +320,18 @@ impl Plugin for DataMasking {
         }
         response_body::remember(resp, ctx);
         resp.remove_header("content-encoding");
-        ctx.response_mask_limit = Some(response_body::MASK_LIMIT);
+        let limit = ctx
+            .response_mask_limit
+            .map_or(self.max_body, |l| l.min(self.max_body));
+        ctx.response_mask_limit = Some(limit);
         if !response_body::supported(ctx) {
-            log::warn!("{NAME}: unsupported response encoding");
-            ctx.response_body_failed = true;
+            response_body::discard(ctx, response_body::Discard::UnsupportedEncoding);
             let _ = resp.set_status(502);
         }
-        Some(response_body::MASK_LIMIT)
+        Some(self.max_body)
     }
     fn body_filter(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
-        if !response_body::decode_once(body, ctx, response_body::MASK_LIMIT) {
+        if !response_body::decode_once(body, ctx, self.max_body) {
             return;
         }
         if body.is_empty() {
@@ -459,5 +481,100 @@ mod tests {
         assert!(
             DataMasking::from_conf(&json!({"rules": [{"path": "$.a", "strategy": "x"}]})).is_err()
         );
+    }
+
+    #[test]
+    fn max_body_size_is_from_one_byte_to_64_mib() {
+        let conf = |v: Value| json!({"rules": [{"path": "$.a"}], "max_body_size": v});
+        let built = |v: Value| DataMasking::from_conf(&conf(v)).map(|p| p.max_body);
+        assert_eq!(built(json!(1)).unwrap(), 1);
+        assert_eq!(built(json!(67108864)).unwrap(), 67108864);
+        for bad in [json!(0), json!(67108865), json!(-1), json!(1.5), json!("1")] {
+            assert!(built(bad.clone()).is_err(), "{bad}");
+        }
+        let default = DataMasking::from_conf(&json!({"rules": [{"path": "$.a"}]})).unwrap();
+        assert_eq!(default.max_body, response_body::MASK_LIMIT);
+    }
+
+    /// header_filter for a JSON answer to a GET with these headers.
+    fn headed(
+        p: &DataMasking,
+        headers: &[(&str, &str)],
+        ctx: &mut PluginCtx,
+    ) -> (u16, Option<usize>) {
+        let mut resp = ResponseHeader::build(200, None).unwrap();
+        resp.insert_header("content-type", "application/json")
+            .unwrap();
+        for (k, v) in headers {
+            resp.insert_header(k.to_string(), v.to_string()).unwrap();
+        }
+        let req = crate::plugins::testutil::Req::get("/");
+        let wanted = p.header_filter(&req.info(), &mut resp, ctx);
+        (resp.status.as_u16(), wanted)
+    }
+
+    #[test]
+    fn the_smaller_limit_wins_and_an_unsupported_encoding_is_refused_at_once() {
+        let p = DataMasking::from_conf(&json!({"rules": [{"path": "$.a"}], "max_body_size": 10}))
+            .unwrap();
+        let mut ctx = PluginCtx::default();
+        assert_eq!(
+            headed(&p, &[("content-length", "10")], &mut ctx),
+            (200, Some(10))
+        );
+        assert_eq!(ctx.response_mask_limit, Some(10));
+        assert_eq!(ctx.response_body_discarded, None);
+
+        let mut ctx = PluginCtx {
+            response_mask_limit: Some(4),
+            ..PluginCtx::default()
+        };
+        headed(&p, &[], &mut ctx);
+        assert_eq!(
+            ctx.response_mask_limit,
+            Some(4),
+            "an earlier, smaller limit"
+        );
+
+        // a longer Content-Length is refused by the pipeline, once every
+        // plugin set its limit
+        let mut ctx = PluginCtx::default();
+        assert_eq!(headed(&p, &[("content-length", "11")], &mut ctx).0, 200);
+        let mut ctx = PluginCtx::default();
+        assert_eq!(
+            headed(&p, &[("content-encoding", "compress")], &mut ctx).0,
+            502
+        );
+        assert_eq!(
+            ctx.response_body_discarded,
+            Some(response_body::Discard::UnsupportedEncoding)
+        );
+    }
+
+    #[test]
+    fn bodies_past_the_limit_are_discarded_by_reason() {
+        use std::io::Write;
+        let p = DataMasking::from_conf(&json!({"rules": [{"path": "$.a"}], "max_body_size": 16}))
+            .unwrap();
+        let doc = br#"{"a":"123456789"}"#; // 17 bytes
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(doc).unwrap();
+        let gzip = gz.finish().unwrap();
+        for (encoding, body, why) in [
+            ("identity", doc.to_vec(), response_body::Discard::TooLarge),
+            ("gzip", gzip, response_body::Discard::DecodedTooLarge),
+            (
+                "gzip",
+                b"not gzip".to_vec(),
+                response_body::Discard::Undecodable,
+            ),
+        ] {
+            let mut ctx = PluginCtx::default();
+            headed(&p, &[("content-encoding", encoding)], &mut ctx);
+            let mut body = body;
+            p.body_filter(&mut body, &mut ctx);
+            assert!(body.is_empty(), "{encoding}");
+            assert_eq!(ctx.response_body_discarded, Some(why), "{encoding}");
+        }
     }
 }
