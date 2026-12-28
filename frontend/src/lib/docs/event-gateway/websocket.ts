@@ -34,7 +34,17 @@ export const websocketArticle: DocArticle = {
 
 **Query params:**
 - \`group\` — nome do consumer group (opcional, gera sessão única se omitido)
-- \`offset\` — \`latest\` ou \`earliest\` (padrão: configurado na Event API)`,
+- \`offset\` — \`latest\` ou \`earliest\` (padrão: configurado na Event API)
+- \`mode=publish\` — sessão só de publicação: não abre consumer e pede **Can Produce** em vez de **Can Stream**`,
+    },
+    {
+      id: "publicacao-origens-ws",
+      title: "Publicação, origens e limites",
+      body: `**Publicação.** As sessões só publicam com **Publicação via WebSocket** ligada na Event API, independente de REST Produce. Cada \`publish\` segue as regras do REST produce no momento em que chega: o switch, a permissão **Can Produce**, um \`value\` presente e o schema ativo, quando a validação está ligada. Uma recusa responde \`{ type: "error" }\` e a sessão continua.
+
+**Origens.** Navegadores só conectam a partir da própria origem do gateway ou das **origens de navegador permitidas** da Event API (\`https://app.example.com\`, uma por linha, sem curingas). Os demais recebem 403 antes do upgrade. Clientes que não mandam \`Origin\` (backends, CLIs) não são navegadores e são aceitos; a autenticação da Event API continua valendo para eles.
+
+**Tamanho do frame.** Um frame acima de \`WEBSOCKET_MAX_MESSAGE_BYTES\` (padrão 1 MiB) encerra a sessão com o código 1009.`,
     },
     {
       id: "protocolo-ws",

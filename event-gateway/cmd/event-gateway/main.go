@@ -144,12 +144,13 @@ func main() {
 	})
 
 	mountTopics(r, topicDeps{
-		apis:           configMgr,
-		access:         access,
-		collector:      collector,
-		validator:      schemaValidator,
-		sseKeepAliveMs: cfg.Kafka.SSEKeepAliveMs,
-		logger:         logger,
+		apis:              configMgr,
+		access:            access,
+		collector:         collector,
+		validator:         schemaValidator,
+		sseKeepAliveMs:    cfg.Kafka.SSEKeepAliveMs,
+		wsMaxMessageBytes: cfg.Server.WebSocketMaxMessageBytes,
+		logger:            logger,
 	})
 
 	// HTTP Server

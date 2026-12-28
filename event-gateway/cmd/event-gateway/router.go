@@ -24,7 +24,9 @@ type topicDeps struct {
 	collector      *metrics.Collector
 	validator      *schema.Validator
 	sseKeepAliveMs int
-	logger         *zap.Logger
+	// wsMaxMessageBytes is the largest frame a WebSocket client may send.
+	wsMaxMessageBytes int
+	logger            *zap.Logger
 }
 
 // mountTopics serves the Event APIs' endpoints. fuseone-gw publishes them
@@ -36,8 +38,27 @@ func mountTopics(r chi.Router, d topicDeps) {
 		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator).Handle)
 		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/stream", handler.NewStreamHandler(d.sseKeepAliveMs, d.collector, d.logger).Handle)
-		r.With(d.access.Require(egmw.ActionStream)).Get("/ws", handler.NewWebSocketHandler(d.collector, d.access, d.logger).Handle)
+		r.Get("/ws", wsRoute(d))
 	})
+}
+
+// wsRoute asks a session for the right to stream, or with mode=publish,
+// which opens no consumer, for the right to produce. Each publish is
+// checked again when it arrives.
+func wsRoute(d topicDeps) http.HandlerFunc {
+	ws := http.HandlerFunc(handler.NewWebSocketHandler(d.apis, d.collector, d.access, d.validator, d.wsMaxMessageBytes, d.logger).Handle)
+	subscribe := d.access.Require(egmw.ActionStream)(ws)
+	publish := d.access.Require(egmw.ActionProduce)(ws)
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("mode") {
+		case "":
+			subscribe.ServeHTTP(w, r)
+		case handler.WSModePublish:
+			publish.ServeHTTP(w, r)
+		default:
+			egmw.WriteError(w, http.StatusBadRequest, `mode must be "publish" or left out`)
+		}
+	}
 }
 
 type opsDeps struct {
