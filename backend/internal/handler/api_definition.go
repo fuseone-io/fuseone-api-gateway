@@ -135,8 +135,8 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		return
 	}
-	if errors.Is(err, service.ErrGraphQLMatchUnsupported) {
-		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
+	if errors.Is(err, service.ErrGraphQLMatchInvalid) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
 		return
 	}
 	if err != nil {

@@ -68,6 +68,8 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
             .as_ref()
             .map(|r| String::from_utf8_lossy(&r.data)),
         "mqtt_client_id" => ctx.mqtt_client_id.as_deref().map(b),
+        "graphql_operation" => ctx.graphql(req).map(|g| b(g.kind)),
+        "graphql_name" => ctx.graphql(req).map(|g| b(g.name.as_str())),
         "remote_user" => remote_user(req).map(Cow::Owned),
         "consumer_group_id" => ctx.consumer.as_deref()?.group_id.as_deref().map(b),
         // declared by APISIX's nginx.conf, set by opentelemetry's set_ngx_var
@@ -83,6 +85,23 @@ pub fn get<'a>(name: &str, req: &'a RequestInfo, ctx: &'a PluginCtx) -> Option<C
         }
         _ => crate::plugins::ai::var(name, ctx).map(Cow::Owned),
     }
+}
+
+/// The value of list variable `name` (`graphql_root_fields`), which
+/// [`get`] does not give.
+pub fn list<'a>(name: &str, req: &RequestInfo, ctx: &'a PluginCtx) -> Option<&'a [String]> {
+    match name {
+        "graphql_root_fields" => ctx.graphql(req).map(|g| &g.root_fields[..]),
+        _ => None,
+    }
+}
+
+/// Whether the request meets `expr`, with the variables of the request
+/// phase.
+pub fn matches(expr: &crate::expr::Expr, req: &RequestInfo, ctx: &PluginCtx) -> bool {
+    expr.eval_lists(&|name| get(name, req, ctx).map(Cow::into_owned), &|name| {
+        list(name, req, ctx)
+    })
 }
 
 /// Like [`get`], plus the variables of the response phases: `status`,

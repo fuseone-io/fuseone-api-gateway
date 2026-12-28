@@ -19,8 +19,9 @@ import (
 	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
-// A flow with a GraphQL filter is the user's to change: 422, not 500.
-func TestDeployWithGraphQLMatchingIsUnprocessable(t *testing.T) {
+// A GraphQL filter the gateway cannot apply is the user's to change: 422,
+// not 500.
+func TestDeployWithInvalidGraphQLMatchingIsUnprocessable(t *testing.T) {
 	pool, _ := testdb.Pool(t)
 	ctx := context.Background()
 	env := testdb.Env(t, pool, "gql")
@@ -31,7 +32,7 @@ func TestDeployWithGraphQLMatchingIsUnprocessable(t *testing.T) {
 	h := NewApiDefinitionHandler(svc, middleware.NewAuditLogger(repository.NewAuditRepository(pool), zap.NewNop()))
 	api := &model.ApiDefinition{Name: "example", SyncStatus: "draft", Version: "v1", LifecycleStatus: model.LifecycleDraft,
 		Definition: json.RawMessage(`{"name":"example","endpoint":{"nodes":{"example:80":1}},"flows":[{"id":"f1","name":"query",` +
-			`"entrypoint":{"uri":"/graphql","methods":["POST"],"graphql":{"operation":"query"}},"policies":[]}]}`)}
+			`"entrypoint":{"uri":"/graphql","methods":["POST"],"graphql":{"operation":"subscription"}},"policies":[]}]}`)}
 	if err := defs.Create(ctx, api); err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +40,7 @@ func TestDeployWithGraphQLMatchingIsUnprocessable(t *testing.T) {
 	r.Use(func(c *gin.Context) { c.Set(middleware.EnvironmentIDKey, env) })
 	r.POST("/api/apis/:id/deploy", h.Deploy)
 	w := credentialsRequest(t, r, "POST", "/api/apis/"+api.ID.String()+"/deploy", map[string]any{})
-	if w.Code != 422 || !strings.Contains(w.Body.String(), "GRAPHQL_MATCH_UNSUPPORTED") || !strings.Contains(w.Body.String(), "GraphQL") {
+	if w.Code != 422 || !strings.Contains(w.Body.String(), "GRAPHQL_MATCH_INVALID") || !strings.Contains(w.Body.String(), "subscription") {
 		t.Fatalf("deploy: %d %s", w.Code, w.Body)
 	}
 }

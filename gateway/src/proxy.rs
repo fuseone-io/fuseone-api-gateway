@@ -104,6 +104,27 @@ async fn read_body(session: &mut Session, limit: usize) -> Result<(RequestBody, 
     Ok((body, replay))
 }
 
+/// Keeps a body read for the plugins, to be sent on as [`read_body`] says.
+fn keep_body(ctx: &mut Ctx, body: RequestBody, replay: Replay) {
+    if replay == Replay::Tail {
+        ctx.replay_whole = Some(body.data.clone());
+    }
+    ctx.body_replay = replay;
+    ctx.plugin.request_body = Some(body);
+}
+
+/// Reads the body of a request whose GraphQL operation is in it, before
+/// routes or flows match on the operation. A body declaring more than the
+/// operation may take is left unread: the operation is then unknown, and
+/// the plugins read the body as they would have.
+async fn read_graphql_body(session: &mut Session, ctx: &mut Ctx) -> Result<()> {
+    let (body, replay) = read_body(session, crate::graphql::MAX_SIZE).await?;
+    if replay != Replay::Untouched {
+        keep_body(ctx, body, replay);
+    }
+    Ok(())
+}
+
 /// The request declares a body.
 fn has_body(req: &RequestHeader) -> bool {
     req.headers.contains_key("transfer-encoding")
@@ -987,26 +1008,44 @@ impl ProxyHttp for Gateway {
                 return Ok(true);
             }
         }
-        let req = session.req_header();
-        let method = req.method.as_str();
-        let path = ctx.path.as_str();
-
         let cfg = ctx.cfg.clone();
-        let routing = RequestInfo {
-            method,
-            path,
-            query: req.uri.query(),
-            host: &host,
-            headers: &req.headers,
-            client_ip: &ctx.client_ip,
-            https: ctx.https,
-            http10: req.version < http::Version::HTTP_11,
-            route_id: "",
-            service_id: None,
-        };
-        let found = cfg.router.match_where(&host, path, method, |i| {
-            cfg.routes[i].accepts(&routing, &ctx.plugin)
-        });
+        let routing = request_info(
+            session.req_header(),
+            &cfg,
+            None,
+            &ctx.path,
+            &host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        // A POST carrying its GraphQL operation in the body: the body is read
+        // before the first route that may match on the operation is looked at
+        let graphql = cfg.has_graphql && crate::graphql::wants_body(&routing);
+        if graphql {
+            let first = cfg
+                .router
+                .match_where(&host, routing.path, routing.method, |i| {
+                    let r = &cfg.routes[i];
+                    r.graphql || r.accepts(&routing, &ctx.plugin)
+                });
+            if first.is_some_and(|f| cfg.routes[f.index].graphql) {
+                read_graphql_body(session, ctx).await?;
+            }
+        }
+        let routing = request_info(
+            session.req_header(),
+            &cfg,
+            None,
+            &ctx.path,
+            &host,
+            &ctx.client_ip,
+            ctx.https,
+        );
+        let found = cfg
+            .router
+            .match_where(&host, routing.path, routing.method, |i| {
+                cfg.routes[i].accepts(&routing, &ctx.plugin)
+            });
         let Some(found) = found else {
             send_reply(session, Reply::error(404, "404 Route Not Found"), ctx).await?;
             return Ok(true);
@@ -1016,16 +1055,26 @@ impl ProxyHttp for Gateway {
         ctx.plugin.uri_params = found.params;
         ctx.plugin.route_uri = Some(found.uri);
         let route = &cfg.routes[index];
+        let routing = RequestInfo {
+            route_id: &route.id,
+            service_id: route.service_id.as_deref(),
+            ..routing
+        };
+        if graphql && ctx.plugin.request_body.is_none() && cfg.flows_match_graphql(&routing) {
+            read_graphql_body(session, ctx).await?;
+        }
         // The platform flows of this request, chosen once: they decide, with
         // the route, whether the body is read, then run.
-        let flows = cfg.flows_for(
-            &RequestInfo {
-                route_id: &route.id,
-                service_id: route.service_id.as_deref(),
-                ..routing
-            },
-            &ctx.plugin,
+        let routing = request_info(
+            session.req_header(),
+            &cfg,
+            Some(index),
+            &ctx.path,
+            &host,
+            &ctx.client_ip,
+            ctx.https,
         );
+        let flows = cfg.flows_for(&routing, &ctx.plugin);
         // The WAF profile bound to the request, if any, inspects it before
         // any plugin, as the client sent it
         if let Some(waf) = cfg.waf(route, &flows) {
@@ -1055,17 +1104,17 @@ impl ProxyHttp for Gateway {
             .as_ref()
             .and_then(|i| i.body_limit())
             .filter(|_| has_body(session.req_header()));
-        let limit = match (cfg.body_limit(route, &flows), waf_limit) {
-            (Some(a), Some(b)) => Some(a.max(b)),
-            (a, b) => a.or(b),
-        };
-        if let Some(limit) = limit {
+        // and the GraphQL variables, when a plugin may read them
+        let graphql_limit =
+            (graphql && cfg.graphql_body(route, &flows)).then_some(crate::graphql::MAX_SIZE);
+        let limit = [cfg.body_limit(route, &flows), waf_limit, graphql_limit]
+            .into_iter()
+            .flatten()
+            .max();
+        // (unless it was read for the routes or flows)
+        if let Some(limit) = limit.filter(|_| ctx.plugin.request_body.is_none()) {
             let (body, replay) = read_body(session, limit).await?;
-            if replay == Replay::Tail {
-                ctx.replay_whole = Some(body.data.clone());
-            }
-            ctx.body_replay = replay;
-            ctx.plugin.request_body = Some(body);
+            keep_body(ctx, body, replay);
         }
         if let Some(inspection) = ctx.waf.as_mut() {
             let body = ctx.plugin.request_body.as_ref().map(|b| &b.data[..]);

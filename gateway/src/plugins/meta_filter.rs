@@ -42,6 +42,7 @@ impl Filtered {
     /// `lookup` (the current phase's variables).
     fn matches(
         &self,
+        req: &RequestInfo,
         ctx: &mut PluginCtx,
         lookup: impl Fn(&str, &PluginCtx) -> Option<String>,
     ) -> bool {
@@ -49,7 +50,12 @@ impl Filtered {
         if let Some(&(_, decided)) = ctx.meta_filter.iter().find(|(k, _)| *k == key) {
             return decided;
         }
-        let decided = self.filter.eval(&|name| lookup(name, ctx));
+        let ctx_ref: &PluginCtx = ctx;
+        let decided = self
+            .filter
+            .eval_lists(&|name| lookup(name, ctx_ref), &|name| {
+                crate::vars::list(name, req, ctx_ref)
+            });
         ctx.meta_filter.push((key, decided));
         decided
     }
@@ -80,7 +86,7 @@ impl Plugin for Filtered {
     }
     fn access(&self, req: &RequestInfo, ctx: &mut PluginCtx, consumers: &Consumers) -> Outcome {
         if self.inner.request_phase()
-            && self.matches(ctx, |n, c| {
+            && self.matches(req, ctx, |n, c| {
                 crate::vars::get(n, req, c).map(|v| v.into_owned())
             })
         {
@@ -99,7 +105,7 @@ impl Plugin for Filtered {
         consumers: &'a Consumers,
     ) -> IoFuture<'a> {
         if self.inner.request_phase()
-            && self.matches(ctx, |n, c| {
+            && self.matches(req, ctx, |n, c| {
                 crate::vars::get(n, req, c).map(|v| v.into_owned())
             })
         {
@@ -122,7 +128,7 @@ impl Plugin for Filtered {
     ) -> Option<usize> {
         let matched = {
             let resp: &ResponseHeader = resp;
-            self.matches(ctx, |n, c| crate::vars::get_response(n, req, c, resp))
+            self.matches(req, ctx, |n, c| crate::vars::get_response(n, req, c, resp))
         };
         if matched {
             self.inner.header_filter(req, resp, ctx)
@@ -136,7 +142,7 @@ impl Plugin for Filtered {
         }
     }
     fn log(&self, req: &RequestInfo, ctx: &mut PluginCtx) {
-        if self.matches(ctx, |n, c| var_text(n, req, c)) {
+        if self.matches(req, ctx, |n, c| var_text(n, req, c)) {
             self.inner.log(req, ctx);
         }
     }

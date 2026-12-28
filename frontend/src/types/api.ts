@@ -4,6 +4,7 @@
 // Unified "API" abstraction that maps to APISIX Service + N Routes + Upstream + Plugins
 
 import { getPluginDef } from "@/lib/constants"
+import { graphqlFromVars, graphqlVars } from "@/lib/graphql-match"
 
 // --- Secrets ---
 
@@ -93,7 +94,8 @@ export interface ApiFlow {
     uri: string
     hosts: string[]
     methods: string[]
-    // GraphQL-specific matching (maps to APISIX vars: graphql_operation, graphql_name, graphql_root_fields)
+    // GraphQL matching, published as route vars on graphql_operation, graphql_name and
+    // graphql_root_fields (see lib/graphql-match.ts)
     graphql?: {
       operation?: "query" | "mutation" | "subscription"
       name?: string
@@ -343,46 +345,6 @@ function parseEndpoint(upstream: Record<string, unknown>): ApiDefinition["endpoi
   }
 }
 
-// --- GraphQL vars helpers ---
-
-type GraphQLMatch = NonNullable<ApiFlow["entrypoint"]["graphql"]>
-
-function buildGraphQLVars(graphql?: GraphQLMatch): unknown[][] {
-  if (!graphql) return []
-  const vars: unknown[][] = []
-  if (graphql.operation) {
-    vars.push(["graphql_operation", "==", graphql.operation])
-  }
-  if (graphql.name) {
-    vars.push(["graphql_name", "==", graphql.name])
-  }
-  if (graphql.root_fields && graphql.root_fields.length > 0) {
-    vars.push(["graphql_root_fields", "has", graphql.root_fields[0]])
-  }
-  return vars
-}
-
-function parseGraphQLVars(vars?: unknown[][]): GraphQLMatch | undefined {
-  if (!vars || !Array.isArray(vars)) return undefined
-  const graphql: GraphQLMatch = {}
-  for (const v of vars) {
-    if (!Array.isArray(v) || v.length < 3) continue
-    const [field, op, value] = v as [string, string, string]
-    if (field === "graphql_operation" && op === "==") {
-      graphql.operation = value as "query" | "mutation" | "subscription"
-    } else if (field === "graphql_name" && op === "==") {
-      graphql.name = value
-    } else if (field === "graphql_root_fields" && op === "has") {
-      graphql.root_fields = graphql.root_fields || []
-      graphql.root_fields.push(value)
-    }
-  }
-  if (graphql.operation || graphql.name || (graphql.root_fields && graphql.root_fields.length > 0)) {
-    return graphql
-  }
-  return undefined
-}
-
 // Convert ApiDefinition to APISIX Service + N Routes
 export function apiToAPISIX(api: ApiDefinition) {
   const ep = api.endpoint
@@ -415,7 +377,7 @@ export function apiToAPISIX(api: ApiDefinition) {
 
   const routes = api.flows.map((flow) => {
     // Build APISIX vars for GraphQL matching
-    const vars = buildGraphQLVars(flow.entrypoint.graphql)
+    const vars = graphqlVars(flow.entrypoint.graphql)
 
     return {
       flowId: flow.id,
@@ -460,7 +422,7 @@ export function apisixToApi(route: Record<string, unknown>): ApiDefinition {
           uri: (route.uri as string) || "",
           hosts: (route.hosts as string[]) || (route.host ? [route.host as string] : []),
           methods: (route.methods as string[]) || [],
-          graphql: parseGraphQLVars(route.vars as unknown[][] | undefined),
+          graphql: graphqlFromVars(route.vars as unknown[][] | undefined),
         },
         policies: parsePlugins(plugins),
         policyTemplateId: route.plugin_config_id as string | undefined,
@@ -490,7 +452,7 @@ export function apisixServiceToApi(
         uri: (route.uri as string) || "",
         hosts: (route.hosts as string[]) || (route.host ? [route.host as string] : []),
         methods: (route.methods as string[]) || [],
-        graphql: parseGraphQLVars(route.vars as unknown[][] | undefined),
+        graphql: graphqlFromVars(route.vars as unknown[][] | undefined),
       },
       policies: parsePlugins(plugins),
       policyTemplateId: route.plugin_config_id as string | undefined,

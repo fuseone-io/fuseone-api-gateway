@@ -263,15 +263,14 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 
 **Goal**: First-class GraphQL API management.
 
-> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw has the four governance plugins and `graphql-proxy-cache`, and `degraphql`, but not yet the GraphQL route variables: see the open item in 8.1.
+> Built first on APISIX's GraphQL-aware routing (`graphql_operation`, `graphql_name`, `graphql_root_fields`) and its `degraphql` plugin. fuseone-gw supports the GraphQL route variables (`graphql_operation`, `graphql_name`, `graphql_root_fields`), the four governance plugins, `graphql-proxy-cache` and `degraphql`.
 
 ### 8.1 GraphQL-Aware Routing
 - [x] Flow editor: GraphQL match conditions (operation type, operation name, root fields)
 - [ ] Route queries vs mutations to different upstreams (read replicas vs primary)
 - [ ] Per-operation policy assignment (different rate limits for queries vs mutations)
 - [x] GraphQL introspection toggle (block in production, allow in dev)
-- [x] Reject unsupported `entrypoint.graphql` predicates during deployment (422 `GRAPHQL_MATCH_UNSUPPORTED`), instead of publishing a broader HTTP route.
-- [ ] Translate the predicates on deploy and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw (#115), then lift the refusal.
+- [x] Translate `entrypoint.graphql` into route `vars` on deploy, and evaluate `graphql_operation`, `graphql_name` and `graphql_root_fields` in fuseone-gw (#115). Filters the gateway cannot apply (`subscription`, invalid names) are refused with 422 `GRAPHQL_MATCH_INVALID`.
 
 ### 8.2 REST-to-GraphQL Bridge
 - [x] Visual configurator for `degraphql` plugin (convert REST endpoints into GraphQL queries)
@@ -460,7 +459,7 @@ Make FuseOne a **full-lifecycle API management platform** that competes with Sen
 | **Phase 5** | Developer Portal | ✅ Complete | Required for external API programs |
 | **Phase 6** | Advanced Features | ✅ Complete | Differentiation & polish |
 | **Phase 7** | AI Gateway | ✅ Complete | Next-gen AI/LLM capabilities |
-| **Phase 8** | GraphQL Gateway | Partial | Operation routing and REST bridge pending |
+| **Phase 8** | GraphQL Gateway | Partial | Upstreams and policies per operation, and REST response flattening, pending |
 | **Phase 9** | Event-Native APIs (Kafka) | ✅ Complete | Async/event-driven API products |
 | **Phase 10** | API Monetization | Pending | API-as-a-product business model |
 | **Phase 11** | API Testing & Quality | ✅ Complete | Automated quality assurance |

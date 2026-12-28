@@ -142,8 +142,8 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 	}
 
 	promo, err := h.svc.Execute(c.Request.Context(), id, userID)
-	if errors.Is(err, service.ErrGraphQLMatchUnsupported) {
-		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
+	if errors.Is(err, service.ErrGraphQLMatchInvalid) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
 		return
 	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
@@ -205,8 +205,8 @@ func (h *PromotionHandler) Rollback(c *gin.Context) {
 			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
 		case errors.Is(err, service.ErrRollbackUnavailable):
 			c.JSON(http.StatusConflict, model.NewErrorResponse("ROLLBACK_UNAVAILABLE", err.Error()))
-		case errors.Is(err, service.ErrGraphQLMatchUnsupported):
-			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_UNSUPPORTED", err.Error()))
+		case errors.Is(err, service.ErrGraphQLMatchInvalid):
+			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
 		case errors.Is(err, service.ErrUnsupportedPlugin):
 			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		default:

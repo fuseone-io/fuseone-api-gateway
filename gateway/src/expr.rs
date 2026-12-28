@@ -8,6 +8,10 @@
 //! means `==`. Operators: `==`, `~=`, `>`, `>=`, `<`, `<=`, `~~` (regex),
 //! `~*` (case-insensitive regex), `in`, `has`, `ipmatch` (an address or
 //! network, or a list of them).
+//!
+//! Most variables are strings. A list variable (`graphql_root_fields`)
+//! takes `has` (the list holds the value) and `in` (every element is in
+//! the operand, and there is one); to the other operators it is missing.
 
 use crate::ipmatch::IpMatcher;
 use regex::Regex;
@@ -25,9 +29,9 @@ enum Op {
     In(Vec<Value>),
     /// The variable is an address in one of the networks.
     IpMatch(IpMatcher),
-    /// The variable is a list containing the value. Variables are single
-    /// strings here, so this never holds (as in APISIX for single values).
-    Has,
+    /// The variable is a list containing the value: never for a string
+    /// variable (as in APISIX).
+    Has(Value),
 }
 
 #[derive(Debug, Clone)]
@@ -71,9 +75,27 @@ impl Expr {
         })
     }
 
+    /// With string variables only.
     pub fn eval(&self, var: &dyn Fn(&str) -> Option<String>) -> bool {
-        self.root.as_ref().is_none_or(|n| eval(n, var))
+        self.eval_lists(var, &|_| None)
     }
+
+    /// With string variables (`var`) and list ones (`list`).
+    pub fn eval_lists<'a>(
+        &self,
+        var: &dyn Fn(&str) -> Option<String>,
+        list: &dyn Fn(&str) -> Option<&'a [String]>,
+    ) -> bool {
+        self.root
+            .as_ref()
+            .is_none_or(|n| eval(n, &Vars { var, list }))
+    }
+}
+
+/// The variables an expression is evaluated with.
+struct Vars<'v, 'a> {
+    var: &'v dyn Fn(&str) -> Option<String>,
+    list: &'v dyn Fn(&str) -> Option<&'a [String]>,
 }
 
 fn logic(v: &Value) -> Option<Logic> {
@@ -150,7 +172,7 @@ fn cond(c: &[Value]) -> Result<Cond, String> {
         "~~" => pattern(false)?,
         "~*" => pattern(true)?,
         "in" => Op::In(value.as_array().cloned().unwrap_or_default()),
-        "has" => Op::Has,
+        "has" => Op::Has(value),
         "ipmatch" => {
             // one address or network, or a list of them; none is an error
             let entries: Vec<&str> = match &value {
@@ -191,8 +213,23 @@ fn equals(l: Option<&str>, r: &Value) -> bool {
     }
 }
 
-fn holds(c: &Cond, var: &dyn Fn(&str) -> Option<String>) -> bool {
-    let l = var(&c.var);
+fn holds(c: &Cond, vars: &Vars) -> bool {
+    if let Op::Has(_) | Op::In(_) = &c.op {
+        if let Some(items) = (vars.list)(&c.var) {
+            let result = match &c.op {
+                Op::Has(r) => items.iter().any(|i| r.as_str() == Some(i)),
+                Op::In(r) => {
+                    !items.is_empty()
+                        && items
+                            .iter()
+                            .all(|i| r.iter().any(|v| v.as_str() == Some(i)))
+                }
+                _ => unreachable!(),
+            };
+            return result != c.negate;
+        }
+    }
+    let l = (vars.var)(&c.var);
     let l = l.as_deref();
     let ord = |r: &Value, f: fn(f64, f64) -> bool| match (l.and_then(number), value_number(r)) {
         (Some(l), Some(r)) => f(l, r),
@@ -208,12 +245,12 @@ fn holds(c: &Cond, var: &dyn Fn(&str) -> Option<String>) -> bool {
         Op::Regex(re) => l.is_some_and(|l| re.is_match(l)),
         Op::In(list) => l.is_some_and(|l| list.iter().any(|v| v.as_str() == Some(l))),
         Op::IpMatch(m) => l.is_some_and(|l| m.matches(l)),
-        Op::Has => false,
+        Op::Has(_) => false,
     };
     result != c.negate
 }
 
-fn eval(n: &Node, var: &dyn Fn(&str) -> Option<String>) -> bool {
+fn eval(n: &Node, var: &Vars) -> bool {
     match n {
         Node::Cond(c) => holds(c, var),
         Node::Group(logic, nodes) => {
@@ -307,6 +344,49 @@ mod tests {
         // as APISIX: `in` without an array never holds, a numeric pattern is text
         assert!(!eval(json!([["arg_c", "in", "x"]]), &[("arg_c", "x")]));
         assert!(eval(json!([["arg_c", "~~", 12]]), &[("arg_c", "a12")]));
+    }
+
+    #[test]
+    fn list_variables_take_has_and_in() {
+        let fields = vec!["users".to_string(), "me".to_string()];
+        let none: Vec<String> = Vec::new();
+        let run = |rule: Value, items: &[String]| {
+            Expr::compile(&rule).unwrap().eval_lists(
+                &|name| (name == "arg_a").then(|| "users".to_string()),
+                &|name| (name == "graphql_root_fields").then_some(items),
+            )
+        };
+        let has = |v: &str| json!([["graphql_root_fields", "has", v]]);
+        assert!(run(has("me"), &fields));
+        assert!(!run(has("other"), &fields));
+        assert!(!run(json!([["graphql_root_fields", "has", 1]]), &fields));
+        assert!(run(
+            json!([["graphql_root_fields", "!", "has", "other"]]),
+            &fields
+        ));
+        // `in`: every root field is allowed
+        let within = |l: Value| json!([["graphql_root_fields", "in", l]]);
+        assert!(run(within(json!(["me", "users", "posts"])), &fields));
+        assert!(!run(within(json!(["users"])), &fields));
+        assert!(!run(within(json!(["users", "me"])), &none));
+        assert!(run(
+            json!([["graphql_root_fields", "!", "in", ["users"]]]),
+            &fields
+        ));
+        // a string variable keeps its meaning; to other operators the list is missing
+        assert!(run(json!([["arg_a", "in", ["users"]]]), &fields));
+        assert!(!run(json!([["arg_a", "has", "users"]]), &fields));
+        assert!(!run(
+            json!([["graphql_root_fields", "==", "users"]]),
+            &fields
+        ));
+        assert!(run(
+            json!([["graphql_root_fields", "~=", "users"]]),
+            &fields
+        ));
+        // without list variables (`eval`), nothing is a list
+        let e = Expr::compile(&has("me")).unwrap();
+        assert!(!e.eval(&|_| None));
     }
 
     #[test]

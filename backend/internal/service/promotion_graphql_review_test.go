@@ -12,14 +12,14 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-func reviewAddGraphQL(t *testing.T, def string) string {
+func reviewAddGraphQL(t *testing.T, def, operation string) string {
 	t.Helper()
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(def), &obj); err != nil {
 		t.Fatal(err)
 	}
 	entry := obj["flows"].([]any)[0].(map[string]any)["entrypoint"].(map[string]any)
-	entry["graphql"] = map[string]any{"operation": "query", "name": "GetUser", "root_fields": []string{"user"}}
+	entry["graphql"] = map[string]any{"operation": operation, "name": "GetUser", "root_fields": []string{"user"}}
 	out, err := json.Marshal(obj)
 	if err != nil {
 		t.Fatal(err)
@@ -27,15 +27,16 @@ func reviewAddGraphQL(t *testing.T, def string) string {
 	return string(out)
 }
 
-// A legacy source can hold a deployment from before the refusal was added.
-// Clearing the editor does not make that stored snapshot safe to publish.
+// A legacy source can hold a deployment from before the refusal was added,
+// with a filter the gateway cannot apply. Clearing the editor does not make
+// that stored snapshot safe to publish.
 func TestReviewGraphQLInSnapshotOnly(t *testing.T) {
 	f, _ := newPromotionFixture(t)
 	dep, err := f.deps.GetByAPIAndEnv(f.ctx, f.api.ID, f.src)
 	if err != nil || dep == nil {
 		t.Fatal(err)
 	}
-	unsafe := reviewAddGraphQL(t, string(dep.DefinitionSnapshot))
+	unsafe := reviewAddGraphQL(t, string(dep.DefinitionSnapshot), "subscription")
 	if _, err = f.pool.Exec(f.ctx, "UPDATE api_deployments SET definition_snapshot=$1::jsonb WHERE id=$2", unsafe, dep.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -47,7 +48,7 @@ func TestReviewGraphQLInSnapshotOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = f.promotions.Execute(f.ctx, p.ID, f.user)
-	if !errors.Is(err, ErrGraphQLMatchUnsupported) {
+	if !errors.Is(err, ErrGraphQLMatchInvalid) {
 		t.Errorf("expected refused GraphQL snapshot, got %v", err)
 	}
 	if r, s := f.list(t, f.dst, "routes"), f.list(t, f.dst, "services"); len(r) != 0 || len(s) != 0 {
@@ -63,7 +64,7 @@ func TestReviewGraphQLInSnapshotOnly(t *testing.T) {
 
 func TestReviewGraphQLInEditorOnly(t *testing.T) {
 	f, p := newPromotionFixture(t)
-	f.edit(t, func(def string) string { return reviewAddGraphQL(t, def) })
+	f.edit(t, func(def string) string { return reviewAddGraphQL(t, def, "subscription") })
 	if _, err := f.promotions.Execute(f.ctx, p.ID, f.user); err != nil {
 		t.Fatal(err)
 	}

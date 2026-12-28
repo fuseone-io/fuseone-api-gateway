@@ -22,7 +22,7 @@ export const graphqlGatewayCategory: DocCategory = {
         {
           id: "o-que-e",
           title: "O que é o GraphQL Gateway",
-          body: `O gateway pode encaminhar chamadas HTTP ao seu servidor GraphQL e aplicar políticas na rota. O servidor continua responsável por autorizar cada operação e cada campo. Os filtros de operação do editor ainda não oferecem essa separação.`,
+          body: `O gateway pode encaminhar chamadas HTTP ao seu servidor GraphQL e aplicar políticas na rota. O servidor continua responsável por autorizar cada operação e cada campo. Os filtros por operação selecionam o flow e suas políticas.`,
         },
         {
           id: "como-funciona",
@@ -43,28 +43,59 @@ Use os plugins \`graphql-depth-limit\` e \`graphql-complexity\` para limitar o c
       slug: "roteamento-graphql",
       title: "Roteamento por Operação GraphQL",
       description:
-        "Entenda por que o deploy recusa, por enquanto, os filtros de operação do editor.",
+        "Direcione cada operação GraphQL a um flow pelo tipo, nome e campos raiz.",
       icon: "GitBranch",
       tags: ["graphql", "roteamento", "operação", "vars", "matching"],
       content: [
         {
           id: "matching-graphql",
           title: "Matching de Operações GraphQL",
-          body: `> **O deploy recusa filtros GraphQL.** O editor permite definir operação, nome e campos raiz, mas o API Gateway ainda não aplica esses filtros. O deploy de uma API com um flow que use algum deles falha com o erro \`GRAPHQL_MATCH_UNSUPPORTED\` (HTTP 422), e nada é publicado no ambiente. Em uma promoção, o backend valida o snapshot aprovado. Se ele contiver filtros GraphQL, a execução falha mesmo que os campos já tenham sido limpos no editor. Um filtro adicionado só ao rascunho depois da aprovação não bloqueia um snapshot sem filtros.
+          body: `Em **GraphQL Matching**, um flow aceita só as operações que você descreve:
 
-Para implantar, limpe os campos de GraphQL Matching do flow. Não use esses campos para conceder acesso, separar tráfego de leitura e escrita, escolher um upstream ou decidir o que armazenar em cache.`,
+- **Operation**: \`query\` ou \`mutation\`. *Any* deixa o tipo livre e aplica as outras condições preenchidas.
+- **Operation Name**: o nome da operação, como \`GetUser\` em \`query GetUser { ... }\`.
+- **Root Fields**: os campos que a operação pode selecionar na raiz. A operação é aceita só se **todos** os campos raiz dela estiverem na lista. Os fragments da raiz contam pelos campos que selecionam, e os aliases não mudam o nome do campo.
+
+Os campos preenchidos precisam valer juntos. Um flow com filtro é avaliado antes dos flows sem filtro no mesmo caminho. A requisição que ele não aceita segue para esses flows, ou recebe 404 se não houver nenhum. Assim, um flow sem filtro funciona como o padrão do caminho.
+
+O API Gateway lê a operação:
+
+- dos parâmetros \`query\` e \`operationName\` de um \`GET\` sem corpo e sem Content-Type \`application/json\` ou \`application/graphql\`;
+- do corpo de um \`POST\` \`application/json\` (campos \`query\` e \`operationName\`) ou \`application/graphql\`, até 1 MiB.
+
+Com várias operações no documento, vale a que o \`operationName\` indica. Uma requisição que o servidor poderia ler de outro jeito não é aceita por nenhum filtro. Isso vale para várias operações sem \`operationName\`, um \`query\` ou \`operationName\` repetido, um \`POST\` que também os traga na URL, um lote (array JSON) e um documento que não é GraphQL válido.
+
+O deploy recusa o filtro explícito \`subscription\`, nomes inválidos e campos de filtro desconhecidos com HTTP 422 (\`GRAPHQL_MATCH_INVALID\`). Use \`root_fields\` no JSON. Em *Any*, uma operação \`subscription\` enviada por HTTP também pode satisfazer as condições de nome e campos raiz.`,
         },
         {
           id: "exemplos-roteamento",
           title: "Exemplos de Roteamento",
-          body: `Um fluxo para \`POST /graphql\` com operação \`query\`, nome \`GetUser\` e campo raiz \`user\` é recusado no deploy. Sem os filtros, a rota \`POST /graphql\` recebe qualquer operação, inclusive uma \`mutation\`.
+          body: `Leitura e escrita com políticas diferentes no mesmo \`POST /graphql\`:
 
-Para separar os casos, exponha endpoints HTTP distintos e faça o servidor GraphQL validar as operações permitidas em cada um. Em homologação, confira a rota publicada e teste tanto uma consulta autorizada quanto uma operação que o servidor deve recusar.`,
+| Flow | Operation | Root Fields | Políticas |
+|------|-----------|-------------|-----------|
+| Leitura | query | \`users, posts\` | cache, limite alto |
+| Cadastro | mutation | \`addUser\` | autenticação, limite baixo |
+| Padrão | (sem filtro) | | autenticação, limite baixo |
+
+\`{ users { id } }\` vai para **Leitura**. \`{ users { id } secret }\` seleciona um campo fora da lista e vai para **Padrão**. \`mutation { addUser(name: "a") { id } }\` vai para **Cadastro**.
+
+Os filtros escolhem o flow e as políticas dele. Quem decide se a operação pode ser executada continua sendo o servidor GraphQL. Combine os filtros com \`graphql-allowlist\`, \`graphql-depth-limit\` e a autorização do servidor.`,
         },
         {
           id: "como-funciona-vars",
           title: "Como Funciona Internamente",
-          body: `A definição pode conter \`entrypoint.graphql\`. O backend ainda não traduz esses campos em condições de rota, e o data plane não calcula as variáveis \`graphql_operation\`, \`graphql_name\` e \`graphql_root_fields\`. Por isso o deploy recusa um flow com filtros, em vez de publicar uma rota mais ampla que o flow. O suporte exige mudanças nas duas etapas.`,
+          body: `No deploy, o backend traduz \`entrypoint.graphql\` em condições \`vars\` da rota, somadas às de versão:
+
+\`\`\`json
+[["graphql_operation", "==", "query"],
+ ["graphql_name", "==", "GetUser"],
+ ["graphql_root_fields", "in", ["users", "posts"]]]
+\`\`\`
+
+A rota de um flow com filtro recebe prioridade 1 (ou -1, na versão padrão), à frente da prioridade 0 (ou -2) dos flows sem filtro.
+
+O data plane calcula as variáveis \`graphql_operation\`, \`graphql_name\` (vazio para uma operação anônima) e \`graphql_root_fields\` (uma lista) uma vez por requisição. Elas também podem ser usadas em \`vars\` de rotas, de platform flows e de plugins como \`traffic-split\`. Em uma lista, \`has\` verifica se ela contém o valor, e \`in\` verifica se todos os elementos dela estão no valor. Para ler um \`POST\`, o API Gateway lê o corpo antes de escolher a rota, só quando uma rota ou flow do caminho usa essas variáveis. Nesses caminhos, um \`POST\` GraphQL enviado sem Content-Length (chunked) com mais de 64 KiB recebe 413, como nas rotas cujos plugins leem o corpo.`,
         },
       ],
     },
