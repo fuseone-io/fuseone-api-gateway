@@ -5886,6 +5886,53 @@ fn encoding_review_exact_limit_and_regular_rewrite() {
 }
 
 #[test]
+fn review154_preserves_json_number_tokens_in_selected_variables() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "set", "uri": "/set", "upstream": up, "plugins": {
+            "degraphql": {"query": "mutation Set($input: Input!) { set(input: $input) { id } }",
+                          "variables": ["input"]}
+        }}
+    ]}));
+    let r = client()
+        .post(format!("{}/set", gw.base))
+        .body(r#"{"input":{"id":18446744073709551617,"price":0.1234567890123456789},"ignored":4}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    let raw = echo["body"].as_str().unwrap();
+    assert!(
+        raw.contains("18446744073709551617")
+            && raw.contains("0.1234567890123456789")
+            && !raw.contains("ignored"),
+        "{raw}"
+    );
+}
+
+#[test]
+fn review154_plain_graphql_replacement_has_no_stale_content_encoding() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "ping", "uri": "/ping", "upstream": up,
+         "plugins": {"degraphql": {"query": "{ ping }"}}}
+    ]}));
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(b"{}").unwrap();
+    let r = client()
+        .post(format!("{}/ping?tag=1", gw.base))
+        .header("Content-Encoding", "gzip")
+        .body(enc.finish().unwrap())
+        .send()
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let echo: Value = r.json().unwrap();
+    assert_eq!(echo["path"], "/ping?tag=1");
+    assert_eq!(echo["body"], r#"{"query":"{ ping }"}"#);
+    assert!(echo["headers"]["content-encoding"].is_null(), "{echo}");
+}
+
+#[test]
 fn review_clickhouse_keeps_quoted_table_routes_available() {
     let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
     let sink = format!("http://127.0.0.1:{}", start_echo_upstream());
@@ -5968,7 +6015,7 @@ fn degraphql_sends_rest_requests_as_graphql() {
     );
     assert_eq!(
         echo["headers"]["content-length"],
-        sent.to_string().len().to_string().as_str()
+        echo["body"].as_str().unwrap().len().to_string().as_str()
     );
 
     let r = c

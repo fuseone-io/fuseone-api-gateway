@@ -24,7 +24,9 @@ use crate::plugins::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
+use std::collections::BTreeMap;
 
 const NAME: &str = "degraphql";
 
@@ -51,6 +53,17 @@ struct Conf {
     /// Largest request body read, in bytes.
     #[schemars(range(min = 1), extend("default" = 67108864))]
     max_req_body_size: Option<i64>,
+}
+
+// Keep the selected JSON values byte for byte. Decoding into Value would
+// turn large integers and precise decimals into rounded floating point.
+#[derive(serde::Serialize)]
+struct Post<'a> {
+    query: &'a str,
+    #[serde(rename = "operationName", skip_serializing_if = "Option::is_none")]
+    operation_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variables: Option<BTreeMap<String, &'a RawValue>>,
 }
 
 pub struct Degraphql {
@@ -92,10 +105,16 @@ impl Degraphql {
         let Some(defs) = graphql_parse::parse(&query) else {
             return Err(invalid(NAME, "failed to parse query"));
         };
+        if defs
+            .iter()
+            .all(|d| matches!(d, graphql_parse::Definition::Fragment))
+        {
+            return Err(invalid(NAME, "query must contain an operation"));
+        }
         if defs.len() > 1 && c.operation_name.is_none() {
             return Err(invalid(
                 NAME,
-                "operation_name is required if multiple operations are present in the query",
+                "operation_name is required for multiple definitions, including fragments",
             ));
         }
         Ok(Degraphql {
@@ -107,7 +126,11 @@ impl Degraphql {
     }
 
     /// The variables of a POST, from its JSON body; else its status.
-    fn post_variables(&self, names: &[String], ctx: &PluginCtx) -> Result<Map<String, Value>, u16> {
+    fn post_variables<'a>(
+        &self,
+        names: &[String],
+        ctx: &'a PluginCtx,
+    ) -> Result<BTreeMap<String, &'a RawValue>, u16> {
         let body = match ctx.body(self.max_body) {
             Ok(Some(b)) => b,
             Ok(None) => {
@@ -119,21 +142,21 @@ impl Degraphql {
                 return Err(503);
             }
         };
-        let picked = |o: &Map<String, Value>| {
-            names
-                .iter()
-                .filter_map(|n| o.get(n).map(|v| (n.clone(), v.clone())))
-                .collect()
-        };
-        match serde_json::from_slice::<Value>(body) {
-            Ok(Value::Object(o)) => Ok(picked(&o)),
-            // a Lua table too, without these keys
-            Ok(Value::Array(_)) => Ok(Map::new()),
-            Ok(_) | Err(_) => {
-                log::error!("{NAME}: invalid request body can't be decoded");
-                Err(400)
-            }
+        // An array is also a Lua table, but has no named fields.
+        if body.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'[')
+            && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
+        {
+            return Ok(BTreeMap::new());
         }
+        let mut fields: BTreeMap<String, &RawValue> =
+            serde_json::from_slice(body).map_err(|_| {
+                log::error!("{NAME}: invalid request body can't be decoded");
+                400u16
+            })?;
+        Ok(names
+            .iter()
+            .filter_map(|key| fields.remove_entry(key))
+            .collect())
     }
 }
 
@@ -201,43 +224,31 @@ impl Plugin for Degraphql {
             "GET" => false,
             _ => return Outcome::Reply(Reply::status_page(405)),
         };
-        let variables = match &self.variables {
-            None => None,
-            Some(names) if post => match self.post_variables(names, ctx) {
-                Ok(v) => Some(v),
-                Err(status) => return Outcome::Reply(Reply::status_page(status)),
-            },
-            Some(names) => {
-                let args = uri_args(req.query.unwrap_or(""));
-                Some(
-                    names
-                        .iter()
-                        .filter_map(|n| {
-                            let v = args.iter().find(|(k, _)| k == n)?;
-                            Some((n.clone(), v.1.clone()))
-                        })
-                        .collect(),
-                )
-            }
-        };
         if post {
-            // the body is replaced: it must have been read whole
-            if variables.is_none() {
-                if let Err(e) = ctx.body(self.max_body) {
-                    log::error!("{NAME}: failed to get request body: {e}");
-                    return Outcome::Reply(Reply::status_page(503));
+            let variables = match &self.variables {
+                Some(names) => match self.post_variables(names, ctx) {
+                    Ok(fields) => Some(fields),
+                    Err(status) => return Outcome::Reply(Reply::status_page(status)),
+                },
+                None => {
+                    // Even when no variables are selected, the body being
+                    // replaced must have been read in full.
+                    if let Err(e) = ctx.body(self.max_body) {
+                        log::error!("{NAME}: failed to get request body: {e}");
+                        return Outcome::Reply(Reply::status_page(503));
+                    }
+                    None
                 }
-            }
-            let mut body = Map::new();
-            body.insert("query".into(), Value::String(self.query.clone()));
-            if let Some(name) = &self.operation_name {
-                body.insert("operationName".into(), Value::String(name.clone()));
-            }
-            if let Some(v) = variables {
-                body.insert("variables".into(), Value::Object(v));
-            }
+            };
+            let body = serde_json::to_vec(&Post {
+                query: &self.query,
+                operation_name: self.operation_name.as_deref(),
+                variables,
+            })
+            .expect("strings and validated JSON values");
+            ctx.set_request_header("Content-Encoding", &[]);
             ctx.set_request_header("Content-Type", &["application/json".to_string()]);
-            ctx.upstream_body = Some(Value::Object(body).to_string().into());
+            ctx.upstream_body = Some(body.into());
         } else {
             let mut args = String::new();
             encode_arg(&mut args, "query", &self.query);
@@ -245,7 +256,15 @@ impl Plugin for Degraphql {
                 args.push('&');
                 encode_arg(&mut args, "operationName", name);
             }
-            if let Some(v) = variables {
+            if let Some(names) = &self.variables {
+                let source = uri_args(req.query.unwrap_or(""));
+                let v: Map<String, Value> = names
+                    .iter()
+                    .filter_map(|n| {
+                        let v = source.iter().find(|(key, _)| key == n)?;
+                        Some((n.clone(), v.1.clone()))
+                    })
+                    .collect();
                 args.push('&');
                 encode_arg(&mut args, "variables", &Value::Object(v).to_string());
             }
@@ -313,6 +332,16 @@ mod tests {
             build(json!({"query": "{ a }"})).request_body_limit(),
             Some(64 << 20)
         );
+    }
+
+    #[test]
+    fn review154_requires_an_executable_operation() {
+        for query in ["   ", "# just a comment", "fragment F on User { id }"] {
+            assert!(
+                Degraphql::from_conf(&json!({"query": query})).is_err(),
+                "{query}"
+            );
+        }
     }
 
     #[test]

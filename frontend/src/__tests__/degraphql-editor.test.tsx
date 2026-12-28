@@ -123,3 +123,19 @@ describe("degraphql in the console", () => {
     expect(canOfferPlugin("degraphql")).toBe(true)
   })
 })
+
+describe("degraphql variable detection", () => {
+  it("ignores strings, comments and block strings", () => {
+    const query = [
+      'query Search($id: ID!) {',
+      '  # $retired: ID!',
+      '  find(id: $id, text: "price $usd: 5", more: """$note: text""")',
+      '}',
+    ].join("\n")
+    expect(declaredVariables(query)).toEqual(["id"])
+  })
+
+  it("accepts a comment between the name and colon", () => {
+    expect(declaredVariables("query Q($code # filter\n: ID!) { find(code: $code) }")).toEqual(["code"])
+  })
+})

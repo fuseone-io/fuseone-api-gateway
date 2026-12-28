@@ -55,7 +55,10 @@ export const DEGRAPHQL_TEMPLATES: DegraphqlTemplate[] = [
 
 /** The variables the query's operations declare (`$name:`), in order, once each. */
 export function declaredVariables(query: string): string[] {
-  const names = [...query.matchAll(/\$([_A-Za-z][_0-9A-Za-z]*)\s*:/g)].map((m) => m[1])
+  // Dollar signs and colons in example text are not declarations.
+  // Leave whitespace in place of comments between tokens.
+  const code = query.replace(/"""(?:\\"""|(?!""")[\s\S])*"""|"(?:\\.|[^"\\\r\n])*"|#[^\r\n]*/g, " ")
+  const names = [...code.matchAll(/\$([_A-Za-z][_0-9A-Za-z]*)\s*:/g)].map((m) => m[1])
   return [...new Set(names)]
 }
 
