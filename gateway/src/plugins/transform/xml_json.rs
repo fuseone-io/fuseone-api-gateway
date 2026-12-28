@@ -428,8 +428,7 @@ impl Plugin for XmlJson {
                 .map_or(self.max_body, |limit| limit.min(self.max_body)),
         );
         if !response_body::supported(ctx) {
-            log::warn!("{NAME}: unsupported response encoding");
-            ctx.response_body_failed = true;
+            response_body::discard(ctx, response_body::Discard::UnsupportedEncoding);
             let _ = resp.set_status(502);
         }
         Some(self.max_body)
@@ -751,7 +750,10 @@ mod tests {
             "GET",
         );
         assert_eq!(resp.status.as_u16(), 502);
-        assert!(ctx.response_body_failed);
+        assert_eq!(
+            ctx.response_body_discarded,
+            Some(response_body::Discard::UnsupportedEncoding)
+        );
     }
 
     #[test]

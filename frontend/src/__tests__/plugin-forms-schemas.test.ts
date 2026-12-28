@@ -8,6 +8,9 @@ import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 
 interface Schema {
   type?: string | string[]
+  minimum?: number
+  maximum?: number
+  default?: unknown
   properties?: Record<string, Schema>
   additionalProperties?: boolean | Schema
 }
@@ -69,5 +72,17 @@ describe("plugin forms and the gateway's schemas", () => {
 
   it("forms ask for the fields the gateway reads, but for the known ones", () => {
     expect(mismatches()).toEqual(Object.values(KNOWN).flat().sort())
+  })
+
+  it("asks for the response document limits within the gateway's bounds", () => {
+    for (const plugin of ["data-masking", "xml-json"]) {
+      const field = PLUGIN_FORM_REGISTRY[plugin].groups.flatMap((g) => g.fields).find((f) => f.key === "max_body_size")
+      const schema = artifact.plugins[plugin].properties?.max_body_size
+      expect(field, plugin).toBeDefined()
+      expect(
+        { type: field?.type, min: field?.min, max: field?.max, defaultValue: field?.defaultValue },
+        plugin,
+      ).toEqual({ type: "integer", min: schema?.minimum, max: schema?.maximum, defaultValue: schema?.default })
+    }
   })
 })

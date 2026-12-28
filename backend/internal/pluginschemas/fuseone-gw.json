@@ -2483,6 +2483,17 @@
           "default": false,
           "type": "boolean"
         },
+        "max_body_size": {
+          "default": 67108864,
+          "description": "Largest document masked, in bytes, as received and once decoded;\nlarger ones are discarded, never sent unmasked.",
+          "examples": [
+            1048576
+          ],
+          "format": "int64",
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
         "rules": {
           "items": {
             "properties": {

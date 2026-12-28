@@ -2535,6 +2535,7 @@ const DATA_MASKING: PluginFormDef = {
       fields: [
         { key: "content_types", label: "Content Types (JSON array)", type: "json", placeholder: "[\"application/json\"]", description: "Response content-types to process. Defaults to application/json." },
         { key: "enabled_for_debug", label: "Debug Bypass", type: "boolean", defaultValue: false, description: "Skip masking when X-FuseOne-Debug header is present." },
+        { key: "max_body_size", label: "Max document size", type: "integer", defaultValue: 67108864, min: 1, max: 67108864, suffix: "bytes", description: "Largest response masked, as received and after decompression. A larger declared length is answered with 502; a larger body found later reaches the client empty, never unmasked." },
       ],
     },
   ],

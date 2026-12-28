@@ -17,6 +17,8 @@
 
 use crate::engine::{Compiled, CompiledFlow, CompiledRoute};
 use crate::plugins::observability::fuseone_timing;
+use crate::plugins::transform::data_masking;
+use crate::plugins::transform::response_body::{self, Discard};
 use crate::plugins::{
     Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo, ResponseHeader,
 };
@@ -198,11 +200,53 @@ pub async fn run(
     step(post(), Phase::Access, req, ctx, consumers).await
 }
 
+/// A response body held for the filters, counted in
+/// `fuseone_gw_response_body_buffered_bytes` until it is taken or dropped.
+pub struct Held(Vec<u8>);
+
+impl Held {
+    /// Keeps what of `chunk` fits within `limit` bytes in all.
+    pub fn push(&mut self, chunk: &[u8], limit: usize) {
+        let room = limit.saturating_sub(self.0.len());
+        let kept = &chunk[..chunk.len().min(room)];
+        let (len, capacity) = (self.0.len(), self.0.capacity());
+        if capacity - len < kept.len() {
+            // doubling, but never past the limit
+            let want = capacity.saturating_mul(2).max(len + kept.len()).min(limit);
+            self.0.reserve_exact(want - len);
+        }
+        self.0.extend_from_slice(kept);
+        crate::metrics::metrics()
+            .response_body_buffered
+            .add(kept.len() as i64);
+    }
+
+    /// The body, no longer counted.
+    pub fn take(mut self) -> Vec<u8> {
+        let body = std::mem::take(&mut self.0);
+        crate::metrics::metrics()
+            .response_body_buffered
+            .sub(body.len() as i64);
+        body
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::metrics::metrics()
+            .response_body_buffered
+            .sub(self.0.len() as i64);
+    }
+}
+
 /// The body filters a response needs: (responder index, byte limit).
 #[derive(Debug)]
 pub struct BodyFilters {
     steps: Vec<(usize, usize)>,
     buffer_limit: usize,
+    /// Bytes the upstream declared, within the buffer: held in one
+    /// allocation rather than grown by doubling.
+    expected: usize,
 }
 
 impl BodyFilters {
@@ -211,24 +255,40 @@ impl BodyFilters {
         self.buffer_limit
     }
 
+    /// An empty body to hold, sized for what the upstream declared.
+    pub fn hold(&self) -> Held {
+        Held(Vec::with_capacity(self.expected))
+    }
+
     /// Runs the body filters over the whole (buffered) body.
     pub fn run(&self, body: &mut Vec<u8>, ctx: &mut PluginCtx) {
+        // as buffered: at most the limit and one byte
+        crate::metrics::metrics()
+            .response_body_size
+            .with_label_values(&["received"])
+            .observe(body.len() as f64);
+        // A masking filter needs the whole document, whichever step reads
+        // it first; the buffer holds a byte more to tell.
+        if self.buffer_limit != 0 && ctx.response_mask_limit.is_some_and(|m| body.len() > m) {
+            response_body::discard(ctx, Discard::TooLarge);
+        }
         let plugins = std::mem::take(&mut ctx.responders);
         for &(i, limit) in &self.steps {
             // Zero is a deliberate replacement. Other filters cannot mask
             // a partial document or decode a truncated compressed stream.
-            if ctx.response_body_failed
-                || (limit != 0
-                    && body.len() > limit
-                    && (ctx.response_mask_limit.is_some() || ctx.response_encoding.is_some()))
+            if limit != 0
+                && body.len() > limit
+                && (ctx.response_mask_limit.is_some() || ctx.response_encoding.is_some())
             {
-                ctx.response_body_failed = true;
+                response_body::discard(ctx, Discard::TooLarge);
+            }
+            if ctx.response_body_discarded.is_some() {
                 body.clear();
                 break;
             }
             body.truncate(limit);
             plugins[i].body_filter(body, ctx);
-            if ctx.response_body_failed {
+            if ctx.response_body_discarded.is_some() {
                 body.clear();
                 break;
             }
@@ -244,6 +304,13 @@ pub async fn header_filters(
     resp: &mut ResponseHeader,
     ctx: &mut PluginCtx,
 ) -> Option<BodyFilters> {
+    // The upstream's length, as sent: a plugin may drop the header.
+    let bodiless = req.method == "HEAD" || matches!(resp.status.as_u16(), 204 | 304);
+    let declared = resp
+        .headers
+        .get("content-length")
+        .filter(|_| !bodiless)
+        .and_then(|v| v.to_str().ok()?.trim().parse::<u64>().ok());
     let plugins = std::mem::take(&mut ctx.responders);
     let mut wanted = Vec::new();
     for (i, p) in plugins.iter().enumerate() {
@@ -260,8 +327,19 @@ pub async fn header_filters(
     }
     ctx.responders = plugins;
     let first = wanted.first()?.1;
+    // Only active data-masking filters reject a declared length before
+    // headers. xml-json shares the whole-body buffer limit but keeps its
+    // chosen status on overflow. A literal replacement reads no input.
+    if let Some(n) = declared.filter(|_| first != 0 && ctx.response_body_discarded.is_none()) {
+        if wanted
+            .iter()
+            .any(|&(i, limit)| n > limit as u64 && ctx.responders[i].name() == data_masking::NAME)
+        {
+            response_body::discard(ctx, Discard::TooLarge);
+        }
+    }
     // A single spare byte distinguishes an exact fit from a longer body.
-    let buffer_limit = if ctx.response_body_failed {
+    let buffer_limit = if ctx.response_body_discarded.is_some() {
         let _ = resp.set_status(502);
         0
     } else if first == 0 {
@@ -273,9 +351,11 @@ pub async fn header_filters(
     } else {
         wanted.iter().map(|(_, limit)| *limit).max()?
     };
+    let expected = declared.map_or(0, |n| n.min(buffer_limit as u64) as usize);
     Some(BodyFilters {
         steps: wanted,
         buffer_limit,
+        expected,
     })
 }
 
@@ -791,6 +871,182 @@ mod tests {
         ))
         .is_none());
         assert_eq!(resp_order(&resp), ["global", "pre", "route", "post"]);
+    }
+
+    #[test]
+    fn a_declared_length_past_the_mask_limit_is_refused_before_the_headers() {
+        // response-rewrite runs first and drops the upstream Content-Length
+        let snap = json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+            "data-masking": {"rules": [{"path": "$.a"}], "max_body_size": 10},
+            "response-rewrite": {"filters": [{"regex": "x", "replace": "y"}]}}}]});
+        let respond = |method: &str, status: u16, headers: &[(&str, &str)]| {
+            let req = || {
+                let mut req = Req::get("/x");
+                req.method = method.into();
+                req
+            };
+            let (_, mut ctx) = exec(snap.clone(), req());
+            let mut resp = ResponseHeader::build(status, None).unwrap();
+            resp.insert_header("content-type", "application/json")
+                .unwrap();
+            for (k, v) in headers {
+                resp.insert_header(k.to_string(), v.to_string()).unwrap();
+            }
+            let filters = crate::plugins::testutil::block_on(header_filters(
+                &req().info(),
+                &mut resp,
+                &mut ctx,
+            ));
+            (
+                resp.status.as_u16(),
+                filters.map(|f| f.buffer_limit),
+                ctx.response_body_discarded,
+            )
+        };
+        assert_eq!(
+            respond("GET", 200, &[("content-length", "10")]),
+            (200, Some(11), None)
+        );
+        assert_eq!(respond("GET", 200, &[]), (200, Some(11), None));
+        // compressed or not, more bytes than the limit will come
+        for encoding in ["identity", "gzip"] {
+            let headers = [("content-length", "11"), ("content-encoding", encoding)];
+            assert_eq!(
+                respond("GET", 200, &headers),
+                (502, Some(0), Some(Discard::TooLarge)),
+                "{encoding}"
+            );
+        }
+        // no body comes: the length is the document's
+        for (method, status) in [("HEAD", 200), ("GET", 204), ("GET", 304)] {
+            let got = respond(method, status, &[("content-length", "11")]);
+            assert_eq!((got.0, got.2), (status, None), "{method} {status}");
+        }
+    }
+
+    #[test]
+    fn xml_json_keeps_its_status_unless_masking_refuses_the_declared_length() {
+        let check = |status: u16, mask: Option<usize>| {
+            let mut plugins = json!({"xml-json": {"max_body_size": 10, "fault_status": 422}});
+            if let Some(limit) = mask {
+                plugins["data-masking"] =
+                    json!({"max_body_size": limit, "rules": [{"path": "$.a"}]});
+            }
+            let snap = json!({"routes": [{"id": "r", "uri": "/x", "plugins": plugins}]});
+            let (_, mut ctx) = exec(snap, Req::get("/x"));
+            let mut resp = ResponseHeader::build(status, None).unwrap();
+            resp.insert_header("content-type", "application/xml")
+                .unwrap();
+            resp.insert_header("content-length", "11").unwrap();
+            let filters = crate::plugins::testutil::block_on(header_filters(
+                &Req::get("/x").info(),
+                &mut resp,
+                &mut ctx,
+            ))
+            .unwrap();
+            let mut body = b"<a>xxxx</a>".to_vec();
+            body.truncate(filters.limit());
+            filters.run(&mut body, &mut ctx);
+            assert!(body.is_empty());
+            assert_eq!(ctx.response_body_discarded, Some(Discard::TooLarge));
+            resp.status.as_u16()
+        };
+        assert_eq!(check(200, None), 200);
+        assert_eq!(check(500, None), 422);
+        assert_eq!(check(500, Some(11)), 422);
+        assert_eq!(check(500, Some(10)), 502);
+    }
+
+    #[test]
+    fn the_mask_limit_bounds_the_received_body_for_every_step() {
+        let filtered = json!({"filters": [{"regex": "x", "replace": "y"}]});
+        let replaced = json!({"body": r#"{"a":"x"}"#});
+        let run = |rewrite: &Value, body: &[u8], length: Option<usize>| {
+            let snap = json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+                "data-masking": {"rules": [{"path": "$.a"}], "max_body_size": 10},
+                "response-rewrite": rewrite}}]});
+            let (_, mut ctx) = exec(snap, Req::get("/x"));
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "application/json")
+                .unwrap();
+            if let Some(n) = length {
+                resp.insert_header("content-length", n.to_string()).unwrap();
+            }
+            let req = Req::get("/x");
+            let filters = crate::plugins::testutil::block_on(header_filters(
+                &req.info(),
+                &mut resp,
+                &mut ctx,
+            ))
+            .unwrap();
+            let mut body = body[..body.len().min(filters.limit())].to_vec();
+            filters.run(&mut body, &mut ctx);
+            (resp.status.as_u16(), body, ctx.response_body_discarded)
+        };
+        let fits = br#"{"a":"xx"}"#; // 10 bytes
+        let over = br#"{"a":"xxx"}"#;
+        assert_eq!(
+            run(&filtered, fits, None),
+            (200, br#"{"a":"***"}"#.to_vec(), None)
+        );
+        // the rewrite, run first, has a longer limit of its own
+        assert_eq!(
+            run(&filtered, over, None),
+            (200, vec![], Some(Discard::TooLarge))
+        );
+        // a body replaced before any step reads it is not the upstream's
+        for length in [None, Some(over.len())] {
+            let (status, body, discarded) = run(&replaced, over, length);
+            assert_eq!((status, discarded), (200, None), "{length:?}");
+            assert_eq!(body, br#"{"a":"***"}"#, "{length:?}");
+        }
+    }
+
+    #[test]
+    fn the_held_body_is_sized_from_the_declared_length_within_the_limit() {
+        let snap = json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+            "data-masking": {"rules": [{"path": "$.a"}], "max_body_size": 1000}}}]});
+        let rewrite = json!({"routes": [{"id": "r", "uri": "/x", "plugins": {
+            "response-rewrite": {"filters": [{"regex": "x", "replace": "y"}],
+                                 "max_resp_body_size": 1000}}}]});
+        let hold_for = |snap: &Value, length: Option<&str>| {
+            let (_, mut ctx) = exec(snap.clone(), Req::get("/x"));
+            let mut resp = ResponseHeader::build(200, None).unwrap();
+            resp.insert_header("content-type", "application/json")
+                .unwrap();
+            if let Some(n) = length {
+                resp.insert_header("content-length", n).unwrap();
+            }
+            crate::plugins::testutil::block_on(header_filters(
+                &Req::get("/x").info(),
+                &mut resp,
+                &mut ctx,
+            ))
+            .unwrap()
+            .hold()
+        };
+        let hold = |length| hold_for(&snap, length);
+        let mut held = hold(Some("600"));
+        assert_eq!(held.0.capacity(), 600);
+        for _ in 0..6 {
+            held.push(&[b'x'; 100], 1001);
+        }
+        assert_eq!(
+            (held.0.len(), held.0.capacity()),
+            (600, 600),
+            "no reallocation"
+        );
+        assert_eq!(hold(Some("1000")).0.capacity(), 1000);
+        // never past the buffer, whatever the upstream claims
+        assert_eq!(hold_for(&rewrite, Some("1000000000000")).0.capacity(), 1000);
+        assert!(hold(None).0.capacity() == 0 && hold(Some("x")).0.capacity() == 0);
+        // grown, but never past the limit
+        let mut held = hold(None);
+        for _ in 0..20 {
+            held.push(&[b'x'; 70], 1001);
+            assert!(held.0.capacity() <= 1001, "{}", held.0.capacity());
+        }
+        assert_eq!(held.0.len(), 1001);
     }
 
     #[test]

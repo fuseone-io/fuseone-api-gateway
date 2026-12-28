@@ -6436,3 +6436,211 @@ fn rest_to_soap_and_xml_json_round_trip() {
         .unwrap();
     assert_eq!(r.status(), 413);
 }
+
+/// The limit of the data-masking routes below, in bytes.
+const MASK_LIMIT: usize = 64;
+
+/// A JSON document of `len` bytes: `{"a":"<pad>"}`, the pad `x`s, or
+/// letters gzip and Brotli barely shrink.
+fn masking_doc(len: usize, incompressible: bool) -> Vec<u8> {
+    let mut seed = 0x2545_f491_u32;
+    let pad: String = (0..len - 8)
+        .map(|_| {
+            if !incompressible {
+                return 'x';
+            }
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (b'a' + (seed >> 16) as u8 % 26) as char
+        })
+        .collect();
+    format!(r#"{{"a":"{pad}"}}"#).into_bytes()
+}
+
+fn encode(encoding: &str, plain: &[u8]) -> Vec<u8> {
+    use flate2::write::{DeflateEncoder, GzEncoder, ZlibEncoder};
+    let level = flate2::Compression::default();
+    match encoding {
+        "plain" => plain.to_vec(),
+        "gzip" | "x-gzip" => {
+            let mut e = GzEncoder::new(Vec::new(), level);
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        }
+        "deflate-zlib" => {
+            let mut e = ZlibEncoder::new(Vec::new(), level);
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        }
+        "deflate-raw" => {
+            let mut e = DeflateEncoder::new(Vec::new(), level);
+            e.write_all(plain).unwrap();
+            e.finish().unwrap()
+        }
+        "br" => {
+            let mut e = brotli::CompressorWriter::new(Vec::new(), 4096, 5, 22);
+            e.write_all(plain).unwrap();
+            e.into_inner()
+        }
+        other => panic!("{other}"),
+    }
+}
+
+/// Answers `/<route>/<encoding>/<length|chunked>/<exact|over|big>` with a
+/// JSON document of [`MASK_LIMIT`] bytes, one more, or four times as many
+/// barely compressible, in that encoding, with a Content-Length or chunked.
+fn start_encoding_upstream() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            thread::spawn(move || {
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split(' ').nth(1).unwrap_or_default().to_string();
+                loop {
+                    let mut h = String::new();
+                    if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                        break;
+                    }
+                }
+                let parts: Vec<&str> = path.split('/').collect();
+                let (encoding, framing, kind) = (parts[2], parts[3], parts[4]);
+                let plain = match kind {
+                    "exact" => masking_doc(MASK_LIMIT, false),
+                    "over" => masking_doc(MASK_LIMIT + 1, false),
+                    _ => masking_doc(4 * MASK_LIMIT, true),
+                };
+                let body = encode(encoding, &plain);
+                let mut head =
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n"
+                        .to_string();
+                if encoding != "plain" {
+                    let name = encoding
+                        .strip_prefix("deflate-")
+                        .map_or(encoding, |_| "deflate");
+                    head += &format!("content-encoding: {name}\r\n");
+                }
+                if framing == "length" {
+                    head += &format!("content-length: {}\r\n\r\n", body.len());
+                    let _ = stream.write_all(head.as_bytes());
+                    let _ = stream.write_all(&body);
+                } else {
+                    head += "transfer-encoding: chunked\r\n\r\n";
+                    let _ = stream.write_all(head.as_bytes());
+                    let (a, b) = body.split_at(body.len() / 2);
+                    for chunk in [a, b] {
+                        let _ = write!(stream, "{:x}\r\n", chunk.len());
+                        let _ = stream.write_all(chunk);
+                        let _ = stream.write_all(b"\r\n");
+                    }
+                    let _ = stream.write_all(b"0\r\n\r\n");
+                }
+            });
+        }
+    });
+    port
+}
+
+// data-masking takes the whole document within max_body_size, as received
+// and once decoded, alone or after response-rewrite (#142). A longer
+// Content-Length is refused before the headers go; a body found too long
+// later is not sent. The metrics count each discard by reason.
+#[test]
+fn data_masking_bounds_the_received_and_the_decoded_document() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_encoding_upstream()): 1}});
+    let masking = json!({"rules": [{"path": "$.a", "strategy": "partial", "visible_chars": 1}],
+        "max_body_size": MASK_LIMIT});
+    let gw = start_gateway(json!({"routes": [
+        {"id": "mask", "uri": "/mask/*", "upstream": up, "plugins": {"data-masking": masking}},
+        {"id": "seq", "uri": "/seq/*", "upstream": up, "plugins": {
+            "data-masking": masking,
+            "response-rewrite": {"filters": [{"regex": "x", "replace": "y", "options": "jo", "scope": "global"}]}
+        }}
+    ]}));
+    let c = client();
+    let mut expected: std::collections::BTreeMap<&str, f64> = Default::default();
+    for route in ["mask", "seq"] {
+        for encoding in [
+            "plain",
+            "gzip",
+            "x-gzip",
+            "br",
+            "deflate-zlib",
+            "deflate-raw",
+        ] {
+            for framing in ["length", "chunked"] {
+                for kind in ["exact", "over", "big"] {
+                    let case = format!("{route} {encoding} {framing} {kind}");
+                    let compressed = encoding != "plain";
+                    let declared_over =
+                        framing == "length" && (kind == "big" || (kind == "over" && !compressed));
+                    let why = match kind {
+                        "exact" => None,
+                        "over" if compressed => Some("decoded_too_large"),
+                        _ => Some("too_large"),
+                    };
+                    let r = c
+                        .get(format!("{}/{route}/{encoding}/{framing}/{kind}", gw.base))
+                        .send()
+                        .unwrap();
+                    let status = r.status().as_u16();
+                    assert!(r.headers().get("content-encoding").is_none(), "{case}");
+                    let body = r.bytes().unwrap();
+                    match why {
+                        None => {
+                            assert_eq!(status, 200, "{case}");
+                            let doc: Value = serde_json::from_slice(&body).unwrap();
+                            let a = doc["a"].as_str().unwrap();
+                            // masked, after the rewrite on the seq route
+                            let last = if route == "seq" { 'y' } else { 'x' };
+                            assert_eq!(a.len(), MASK_LIMIT - 8, "{case}");
+                            assert!(
+                                a.ends_with(last) && a[..a.len() - 1].bytes().all(|b| b == b'*'),
+                                "{case}: {a}"
+                            );
+                        }
+                        Some(why) => {
+                            assert_eq!(status, if declared_over { 502 } else { 200 }, "{case}");
+                            if !declared_over {
+                                assert!(body.is_empty(), "{case}: {body:?}");
+                            }
+                            *expected.entry(why).or_default() += 1.0;
+                            let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+                            for (why, n) in &expected {
+                                let family = "fuseone_gw_response_body_discarded_total";
+                                let got = sample(&metrics, family, &[("reason", why)]);
+                                assert_eq!(got, Some(*n), "{case}: {why}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let metrics = c.get(&gw.metrics).send().unwrap().text().unwrap();
+    for (why, n) in &expected {
+        let got = sample(
+            &metrics,
+            "fuseone_gw_response_body_discarded_total",
+            &[("reason", why)],
+        );
+        assert_eq!(got, Some(*n), "{why}");
+    }
+    assert!(sample(
+        &metrics,
+        "fuseone_gw_response_body_discarded_total",
+        &[("reason", "undecodable")]
+    )
+    .is_none());
+    // every buffer was given back
+    assert!(
+        metrics.contains("fuseone_gw_response_body_buffered_bytes 0\n"),
+        "{metrics}"
+    );
+    let sizes = |stage| {
+        let family = "fuseone_gw_response_body_size_bytes_count";
+        sample(&metrics, family, &[("stage", stage)]).unwrap_or_default()
+    };
+    assert!(sizes("received") > 0.0 && sizes("decoded") > 0.0);
+}

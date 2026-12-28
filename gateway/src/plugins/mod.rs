@@ -248,8 +248,9 @@ pub struct PluginCtx {
     pub response_encoding: Option<String>,
     /// A masking filter requires the complete response, never a prefix.
     pub response_mask_limit: Option<usize>,
-    /// Stop later filters from recovering or replacing a refused body.
-    pub response_body_failed: bool,
+    /// Why the response body was discarded, if it was: later filters
+    /// neither recover nor replace it.
+    pub response_body_discarded: Option<crate::plugins::transform::response_body::Discard>,
     /// Compression level asked by the gzip plugin for the response; the
     /// proxy compresses when nginx's gzip filter would.
     pub gzip: Option<u32>,
