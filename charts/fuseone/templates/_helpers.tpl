@@ -151,6 +151,27 @@ Secret with the Event Gateway key (`gateway-key`), "" when none is set.
 {{- end }}
 
 {{/*
+Secret with the Event Gateway's internal token (`internal-token`).
+*/}}
+{{- define "fuseone.eventGateway.internalTokenSecretName" -}}
+{{- if .Values.eventGateway.secrets.internalTokenSecret -}}
+{{- .Values.eventGateway.secrets.internalTokenSecret -}}
+{{- else -}}
+{{- printf "%s-event-gateway-internal-token" (include "fuseone.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Checksum of the generated internal token Secret, "" when an existing Secret
+is used: a change of the token restarts the pods that read it.
+*/}}
+{{- define "fuseone.eventGateway.internalTokenChecksum" -}}
+{{- with include (print .Template.BasePath "/event-gateway/internal-token-secret.yaml") . | trim -}}
+{{- . | sha256sum -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Event Gateway internal URL
 */}}
 {{- define "fuseone.eventGateway.url" -}}

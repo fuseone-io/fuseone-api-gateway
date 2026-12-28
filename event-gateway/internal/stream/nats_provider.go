@@ -323,6 +323,14 @@ func (p *natsProvider) DescribeGroup(ctx context.Context, topic, groupID string)
 }
 
 // ResetGroup resets a JetStream consumer to "earliest" (DeliverAllPolicy) or "latest" (DeliverNewPolicy).
+// Ping does a round trip to the server.
+func (p *natsProvider) Ping(ctx context.Context) error {
+	if !p.nc.IsConnected() {
+		return errors.New("nats: " + p.nc.Status().String())
+	}
+	return p.nc.FlushWithContext(ctx)
+}
+
 func (p *natsProvider) ResetGroup(ctx context.Context, topic, groupID, strategy string) error {
 	if p.js == nil {
 		return ErrNotSupported

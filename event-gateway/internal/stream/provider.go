@@ -84,6 +84,9 @@ type StreamProvider interface {
 	// Returns ErrNotSupported for backends that do not implement this.
 	ResetGroup(ctx context.Context, topic, groupID, strategy string) error
 
+	// Ping checks that the brokers answer, within ctx's deadline.
+	Ping(ctx context.Context) error
+
 	// Close releases all resources held by this provider.
 	Close() error
 }

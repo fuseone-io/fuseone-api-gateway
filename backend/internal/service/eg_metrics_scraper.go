@@ -6,6 +6,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -38,14 +39,17 @@ type EGMetricsSnapshot struct {
 type EGMetricsScraper struct {
 	pool       *pgxpool.Pool
 	egURL      string
+	token      string
 	httpClient *http.Client
 	logger     *zap.Logger
 }
 
-func NewEGMetricsScraper(pool *pgxpool.Pool, eventGatewayURL string, logger *zap.Logger) *EGMetricsScraper {
+// token is the Event Gateway's internal token (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN).
+func NewEGMetricsScraper(pool *pgxpool.Pool, eventGatewayURL, token string, logger *zap.Logger) *EGMetricsScraper {
 	return &EGMetricsScraper{
 		pool:       pool,
 		egURL:      eventGatewayURL,
+		token:      token,
 		httpClient: &http.Client{Timeout: 10 * time.Second},
 		logger:     logger,
 	}
@@ -59,13 +63,23 @@ func (s *EGMetricsScraper) Start(ctx context.Context, interval time.Duration) {
 	defer ticker.Stop()
 
 	reachable := false
+	tokenRefused := false
 	for {
 		select {
 		case <-ctx.Done():
 			s.logger.Info("event gateway metrics scraper stopped")
 			return
 		case <-ticker.C:
-			if err := s.scrape(ctx); err != nil {
+			err := s.scrape(ctx)
+			// A refused token stops the metrics until someone fixes the
+			// configuration: say so once, even if it was never reachable.
+			if refused := err != nil && err.Error() == ErrEventGatewayToken; refused != tokenRefused {
+				tokenRefused = refused
+				if refused {
+					s.logger.Error(ErrEventGatewayToken)
+				}
+			}
+			if err != nil {
 				if !reachable {
 					// Only log once while unreachable
 					continue
@@ -83,8 +97,7 @@ func (s *EGMetricsScraper) Start(ctx context.Context, interval time.Duration) {
 }
 
 func (s *EGMetricsScraper) scrape(ctx context.Context) error {
-	url := fmt.Sprintf("%s/internal/metrics", s.egURL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := NewEventGatewayRequest(ctx, http.MethodGet, s.egURL, s.token, nil, "metrics")
 	if err != nil {
 		return err
 	}
@@ -95,6 +108,9 @@ func (s *EGMetricsScraper) scrape(ctx context.Context) error {
 	}
 	defer resp.Body.Close()
 
+	if resp.StatusCode == http.StatusUnauthorized {
+		return errors.New(ErrEventGatewayToken)
+	}
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return fmt.Errorf("unexpected status %d: %s", resp.StatusCode, body)

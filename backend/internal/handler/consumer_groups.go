@@ -5,25 +5,30 @@ package handler
 
 import (
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
+
+	"github.com/fuseone/api-gateway/internal/service"
 )
 
 // ConsumerGroupsHandler proxies consumer group operations to the Event Gateway.
 type ConsumerGroupsHandler struct {
 	egURL      string
+	token      string
 	httpClient *http.Client
 	logger     *zap.Logger
 }
 
-func NewConsumerGroupsHandler(eventGatewayURL string, logger *zap.Logger) *ConsumerGroupsHandler {
+// token is the Event Gateway's internal token (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN).
+func NewConsumerGroupsHandler(eventGatewayURL, token string, logger *zap.Logger) *ConsumerGroupsHandler {
 	return &ConsumerGroupsHandler{
 		egURL:      eventGatewayURL,
+		token:      token,
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 		logger:     logger,
 	}
@@ -31,30 +36,33 @@ func NewConsumerGroupsHandler(eventGatewayURL string, logger *zap.Logger) *Consu
 
 // List proxies GET /internal/event-apis/:id/consumer-groups from Event Gateway.
 func (h *ConsumerGroupsHandler) List(c *gin.Context) {
-	id := c.Param("id")
-	h.proxy(c, http.MethodGet, fmt.Sprintf("%s/internal/event-apis/%s/consumer-groups", h.egURL, id), nil)
+	h.proxy(c, http.MethodGet, nil, "consumer-groups")
 }
 
 // Describe proxies GET /internal/event-apis/:id/consumer-groups/:groupId from Event Gateway.
 func (h *ConsumerGroupsHandler) Describe(c *gin.Context) {
-	id := c.Param("id")
-	groupID := c.Param("groupId")
-	h.proxy(c, http.MethodGet, fmt.Sprintf("%s/internal/event-apis/%s/consumer-groups/%s", h.egURL, id, groupID), nil)
+	h.proxy(c, http.MethodGet, nil, "consumer-groups", c.Param("groupId"))
 }
 
 // ResetOffsets proxies POST /internal/event-apis/:id/consumer-groups/:groupId/reset from Event Gateway.
 func (h *ConsumerGroupsHandler) ResetOffsets(c *gin.Context) {
-	id := c.Param("id")
-	groupID := c.Param("groupId")
-	h.proxy(c, http.MethodPost, fmt.Sprintf("%s/internal/event-apis/%s/consumer-groups/%s/reset", h.egURL, id, groupID), c.Request.Body)
+	h.proxy(c, http.MethodPost, c.Request.Body, "consumer-groups", c.Param("groupId"), "reset")
 }
 
-func (h *ConsumerGroupsHandler) proxy(c *gin.Context, method, url string, body io.Reader) {
-	req, err := http.NewRequestWithContext(c.Request.Context(), method, url, body)
+// proxy calls /internal/event-apis/<id>/<segments...> on the Event Gateway.
+func (h *ConsumerGroupsHandler) proxy(c *gin.Context, method string, body io.Reader, segments ...string) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid event api id"})
+		return
+	}
+	req, err := service.NewEventGatewayRequest(c.Request.Context(), method, h.egURL, h.token, body,
+		append([]string{"event-apis", id.String()}, segments...)...)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to create request"})
 		return
 	}
+	url := req.URL.String()
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -66,6 +74,13 @@ func (h *ConsumerGroupsHandler) proxy(c *gin.Context, method, url string, body i
 		return
 	}
 	defer resp.Body.Close()
+	// The Event Gateway refusing the backend is not the user's session
+	// ending: never pass its 401 on.
+	if resp.StatusCode == http.StatusUnauthorized {
+		h.logger.Error(service.ErrEventGatewayToken)
+		c.JSON(http.StatusBadGateway, gin.H{"error": service.ErrEventGatewayToken})
+		return
+	}
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // 1MB limit
 	if err != nil {

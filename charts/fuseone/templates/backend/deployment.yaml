@@ -17,6 +17,11 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/backend/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/backend/secret.yaml") . | sha256sum }}
+        {{- if .Values.eventGateway.enabled }}
+        {{- with include "fuseone.eventGateway.internalTokenChecksum" . }}
+        checksum/event-gateway-internal-token: {{ . }}
+        {{- end }}
+        {{- end }}
     spec:
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -39,9 +44,16 @@ spec:
                 name: {{ include "fuseone.fullname" . }}-backend
             - secretRef:
                 name: {{ include "fuseone.fullname" . }}-backend
-          {{- with .Values.backend.extraEnv }}
+          {{- if or .Values.eventGateway.enabled .Values.backend.extraEnv }}
           env:
+            {{- if .Values.eventGateway.enabled }}
+            - name: FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ include "fuseone.eventGateway.internalTokenSecretName" . }}, key: internal-token}
+            {{- end }}
+            {{- with .Values.backend.extraEnv }}
             {{- toYaml . | nindent 12 }}
+            {{- end }}
           {{- end }}
           livenessProbe:
             httpGet:

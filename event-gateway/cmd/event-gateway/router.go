@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -36,6 +37,34 @@ func mountTopics(r chi.Router, d topicDeps) {
 		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/stream", handler.NewStreamHandler(d.sseKeepAliveMs, d.collector, d.logger).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/ws", handler.NewWebSocketHandler(d.collector, d.access, d.logger).Handle)
+	})
+}
+
+type opsDeps struct {
+	token  string
+	health *handler.Health
+	// The operational handlers.
+	reload, metrics                       http.HandlerFunc
+	listGroups, describeGroup, resetGroup http.HandlerFunc
+	logger                                *zap.Logger
+}
+
+// mountOps serves the probes, open to the kubelet and the container
+// runtime, and the operational endpoints, for the backend only: they take
+// its token (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN). fuseone-gw publishes
+// none of them.
+func mountOps(r chi.Router, d opsDeps) {
+	r.Get("/health", d.health.Ready)
+	r.Get("/health/live", d.health.Live)
+	r.Route("/internal", func(r chi.Router) {
+		r.Use(egmw.InternalAuth(d.token, d.logger))
+		r.Post("/reload", d.reload)
+		r.Get("/metrics", d.metrics)
+		r.Route("/event-apis/{id}/consumer-groups", func(r chi.Router) {
+			r.Get("/", d.listGroups)
+			r.Get("/{groupId}", d.describeGroup)
+			r.Post("/{groupId}/reset", d.resetGroup)
+		})
 	})
 }
 

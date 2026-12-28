@@ -4,6 +4,7 @@
 package kafka
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -81,6 +82,22 @@ func (p *ClientPool) GetOrCreate(conn model.KafkaConnection) (*kgo.Client, error
 	)
 
 	return client, nil
+}
+
+// Ping asks the connection's client whether a broker answers, creating
+// the client as GetOrCreate does. It takes no reference.
+func (p *ClientPool) Ping(ctx context.Context, conn model.KafkaConnection) error {
+	p.mu.Lock()
+	client, ok := p.clients[conn.ID]
+	p.mu.Unlock()
+	if !ok {
+		c, err := p.GetOrCreate(conn)
+		if err != nil {
+			return err
+		}
+		client = c
+	}
+	return client.Ping(ctx)
 }
 
 // Release decrements the reference count for a connection. Closes client if count reaches 0.

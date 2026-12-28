@@ -228,12 +228,15 @@ func main() {
 	// Event Gateway Metrics
 	egMetricsHandler := handler.NewEGMetricsHandler(pool, logger)
 	if cfg.Kafka.EventGatewayURL != "" {
-		egScraper := service.NewEGMetricsScraper(pool, cfg.Kafka.EventGatewayURL, logger)
+		if cfg.Kafka.EventGatewayToken == "" {
+			logger.Warn("no " + service.EventGatewayTokenEnv + ": the Event Gateway will refuse metrics and consumer group calls")
+		}
+		egScraper := service.NewEGMetricsScraper(pool, cfg.Kafka.EventGatewayURL, cfg.Kafka.EventGatewayToken, logger)
 		go egScraper.Start(context.Background(), 60*time.Second)
 	}
 
 	// Consumer Groups (proxy to Event Gateway)
-	cgHandler := handler.NewConsumerGroupsHandler(cfg.Kafka.EventGatewayURL, logger)
+	cgHandler := handler.NewConsumerGroupsHandler(cfg.Kafka.EventGatewayURL, cfg.Kafka.EventGatewayToken, logger)
 
 	// Event Schemas
 	eventSchemaRepo := repository.NewEventSchemaRepository(pool)

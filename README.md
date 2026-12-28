@@ -316,6 +316,8 @@ The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the ex
 
 Upgrading from a release that still ran APISIX environments: see [Moving off APISIX](#moving-off-apisix).
 
+**Event Gateway internal token.** The Event Gateway no longer starts without `FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN`, and the backend sends it for metrics and consumer groups. With the Helm chart, nothing to do: the chart generates the token for both. With Compose, add it to `.env` (`openssl rand -hex 32`, not the gateway key) and export it for the backend too. The Event Gateway's liveness probe moves to `/health/live`; `/health` answers 503 when it cannot serve.
+
 ---
 
 ## Custom Plugins
@@ -375,11 +377,13 @@ Each Event API maps a topic or subject to one or more HTTP protocols:
 | **WebSocket** | `GET {context_path}/{slug}/ws` — bidirectional messaging |
 | **Webhook** | Push events to external URLs with delivery tracking |
 
-Deploying an Event API publishes these routes on fuseone-gw (context path `/events` by default). The Event Gateway serves them on port 8090. Compose publishes this port for development. Keep it private in production.
+Deploying an Event API publishes these routes on fuseone-gw (context path `/events` by default). The Event Gateway serves them on port 8090. Compose publishes this port on `127.0.0.1` only, for the local backend. Keep it private in production.
 
 ### Access
 
 - **Gateway key.** fuseone-gw adds `FUSEONE_EVENT_GATEWAY_KEY` to every Event API request. The Event Gateway refuses requests without it, so set the same value on both (`.env.example`, or `eventGateway.secrets.gatewayKey` in the Helm chart).
+- **Internal token.** The backend sends `FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN` to the Event Gateway's operational endpoints (`/internal/*`: metrics, consumer groups, reload), which refuse requests without it. Set the same value on both with Compose (`.env.example`); it must differ from the gateway key. The Helm chart generates it and keeps it across upgrades (`eventGateway.secrets.internalToken` or `internalTokenSecret` to set it, for example with GitOps tools that render without the cluster).
+- **Health checks.** `/health/live` answers while the process serves HTTP. `/health` is readiness: 503 while PostgreSQL does not answer, the access rules are not loaded, or no connection in use reaches its brokers. One connection down out of several leaves it ready; the answer counts the reachable connections.
 - **Authentication.** Add an authentication plugin, such as `key-auth` with `hide_credentials: true`, to the Event API's plugins. fuseone-gw then sends the consumer it authenticated.
 - **Access rules.** An Event API without rules is open to every request fuseone-gw lets through. With rules, only the consumers listed get in, each only for the actions its rule allows. **Can Produce** covers REST produce and WebSocket publishing, **Can Consume** covers REST consume, and **Can Stream** covers SSE and WebSocket reading. A request without an authenticated consumer is refused. A rule change applies to the next request, and it ends an open stream that loses its right.
 - **Rate limits.** Add a `limit-count` plugin to the Event API's plugins, with `key: consumer_name` for a limit per consumer on each route. Use a `group` unique to the Event API to share that counter across its routes.

@@ -21,6 +21,7 @@ import (
 	"nhooyr.io/websocket"
 	"nhooyr.io/websocket/wsjson"
 
+	"github.com/fuseone/event-gateway/internal/handler"
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/model"
@@ -58,6 +59,7 @@ func (p *fakeProvider) DescribeGroup(context.Context, string, string) (*stream.G
 	return nil, nil
 }
 func (p *fakeProvider) ResetGroup(context.Context, string, string, string) error { return nil }
+func (p *fakeProvider) Ping(context.Context) error                               { return nil }
 func (p *fakeProvider) Close() error                                             { return nil }
 
 func (p *fakeProvider) count() int {
@@ -451,3 +453,71 @@ func TestCoalesceRunsOncePerBurst(t *testing.T) {
 		t.Fatalf("%d runs, want 2", runs)
 	}
 }
+
+// Every operational endpoint takes the backend's token and nothing else;
+// the probes need none.
+func TestOperationalEndpointsNeedTheToken(t *testing.T) {
+	token := strings.Repeat("t", 32)
+	reached := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }
+	r := chi.NewRouter()
+	mountOps(r, opsDeps{
+		token: token,
+		health: handler.NewHealth(handler.HealthDeps{
+			DB:          okPinger{},
+			RulesLoaded: func() bool { return true },
+			EventAPIs:   func() []repository.EventApiWithConnection { return nil },
+		}),
+		reload: reached, metrics: reached,
+		listGroups: reached, describeGroup: reached, resetGroup: reached,
+		logger: zap.NewNop(),
+	})
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+
+	call := func(method, path, auth string) int {
+		req, _ := http.NewRequest(method, srv.URL+path, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if strings.HasSuffix(auth, "key") {
+			req.Header.Set("X-Fuseone-Event-Gateway-Key", testKey)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	id := uuid.New().String()
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodPost, "/internal/reload"},
+		{http.MethodGet, "/internal/metrics"},
+		{http.MethodGet, "/internal/event-apis/" + id + "/consumer-groups"},
+		{http.MethodGet, "/internal/event-apis/" + id + "/consumer-groups/g1"},
+		{http.MethodPost, "/internal/event-apis/" + id + "/consumer-groups/g1/reset"},
+	} {
+		if got := call(ep.method, ep.path, "Bearer "+token); got != http.StatusNoContent {
+			t.Errorf("%s %s with the token: %d", ep.method, ep.path, got)
+		}
+		for name, auth := range map[string]string{
+			"no token":    "",
+			"wrong token": "Bearer " + strings.Repeat("x", 32),
+			"gateway key": "Bearer " + testKey,
+			"key header":  "with the gateway key",
+		} {
+			if got := call(ep.method, ep.path, auth); got != http.StatusUnauthorized {
+				t.Errorf("%s %s, %s: %d", ep.method, ep.path, name, got)
+			}
+		}
+	}
+	for _, path := range []string{"/health", "/health/live"} {
+		if got := call(http.MethodGet, path, ""); got != http.StatusOK {
+			t.Errorf("%s: %d", path, got)
+		}
+	}
+}
+
+type okPinger struct{}
+
+func (okPinger) Ping(context.Context) error { return nil }

@@ -36,6 +36,11 @@ func newKafkaProvider(conn model.StreamConnection, logger *zap.Logger) (*kafkaPr
 
 func (p *kafkaProvider) Type() string { return "kafka" }
 
+// Ping asks the connection's shared client whether a broker answers.
+func (p *kafkaProvider) Ping(ctx context.Context) error {
+	return p.pool.Ping(ctx, model.KafkaConnectionFrom(p.conn))
+}
+
 func (p *kafkaProvider) Publish(ctx context.Context, topic string, req PublishRequest) (*PublishResponse, error) {
 	kconn := model.KafkaConnectionFrom(p.conn)
 	producer := kafka.NewProducer(p.pool)

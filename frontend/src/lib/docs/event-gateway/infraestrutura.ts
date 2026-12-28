@@ -67,8 +67,13 @@ nats:
 | \`DB_USER\` | \`gateway\` | Usuário do banco |
 | \`DB_PASSWORD\` | \`gateway\` | Senha do banco |
 | \`FUSEONE_EVENT_GATEWAY_KEY\` | — | **Obrigatória.** Chave que o API Gateway envia em toda requisição de Event API; o mesmo valor vai no serviço \`fuseone-gw\`. Mínimo de 32 caracteres (\`openssl rand -hex 32\`) |
+| \`FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN\` | — | **Obrigatória.** Token que o backend envia aos endpoints operacionais (\`/internal/*\`: métricas, consumer groups, reload); o mesmo valor vai no backend. Mínimo de 32 caracteres e diferente da chave do Event Gateway |
 
 > **Ao atualizar uma instalação sem a chave**, configure o mesmo valor no Event Gateway e nos data planes. Atualize o backend, reinicie os dois serviços com a chave e publique cada Event API novamente no ambiente de origem. As rotas antigas recebem 401 até a republicação.
+
+**Health checks:** \`/health/live\` responde enquanto o processo atende HTTP. \`/health\` é a prontidão: responde 503 quando o PostgreSQL não responde, as regras de acesso ainda não carregaram ou nenhuma conexão em uso alcança seus brokers. Com várias conexões, uma fora do ar não tira o Event Gateway de serviço; a resposta conta as conexões alcançáveis.
+
+> No Docker Compose, a porta 8090 fica só em \`127.0.0.1\`, para o backend local. Em produção, mantenha-a privada.
 
 > O Event Gateway compartilha o mesmo PostgreSQL do backend. Ele lê as configs das Event APIs e recebe notificações de mudança via \`LISTEN/NOTIFY\`.`,
     },
@@ -104,11 +109,12 @@ helm upgrade --install fuseone ./charts/fuseone \\
 \`\`\`
 
 O chart cria automaticamente:
-- **Deployment** com liveness/readiness probes em \`/health\`
+- **Deployment** com liveness em \`/health/live\` e readiness em \`/health\`
 - **Service** ClusterIP na porta 8090
 - **ConfigMap** com variáveis do PostgreSQL
 - **Secret** com credenciais do banco
 - **Secret** \`<release>-event-gateway-key\` com a chave, lida pelo Event Gateway e pelos data planes (ou use \`eventGateway.secrets.gatewayKeySecret\` com um Secret seu, chave \`gateway-key\`). Data planes em outra release recebem o mesmo valor ou o mesmo Secret.
+- **Secret** \`<release>-event-gateway-internal-token\` com o token operacional, gerado na primeira instalação e mantido nas atualizações, lido pelo Event Gateway e pelo backend (ou use \`eventGateway.secrets.internalToken\`, ou \`eventGateway.secrets.internalTokenSecret\` com um Secret seu, chave \`internal-token\`). Ferramentas que renderizam o chart sem acesso ao cluster (GitOps) geram um token novo a cada render: nelas, defina o valor ou o Secret.
 
 > **NATS no Kubernetes:** Use o [NATS Helm chart oficial](https://github.com/nats-io/k8s/tree/main/helm/charts/nats) para deploy do servidor NATS. O Event Gateway se conecta via URL configurada na conexão do dashboard.`,
     },

@@ -59,6 +59,10 @@ type TracingConfig struct {
 type KafkaConfig struct {
 	Enabled         bool   `mapstructure:"enabled"`
 	EventGatewayURL string `mapstructure:"event_gateway_url"` // e.g. http://event-gateway:8090
+	// EventGatewayToken is the bearer token for the Event Gateway's
+	// operational endpoints (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN, the
+	// same value in both).
+	EventGatewayToken string `mapstructure:"event_gateway_token"`
 }
 
 type TestingConfig struct {
@@ -231,6 +235,7 @@ func Load() (*Config, error) {
 	v.SetDefault("kafka.enabled", false)
 	v.SetDefault("kafka.event_gateway_url", "http://event-gateway:8090")
 	v.BindEnv("kafka.enabled", "KAFKA_ENABLED")
+	v.BindEnv("kafka.event_gateway_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")
 
 	if err := v.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); !ok {
