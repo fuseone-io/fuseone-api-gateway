@@ -1675,7 +1675,9 @@
     "failedToRollback": "Falha ao reverter a promoção",
     "rollbackFirstDeployment": "Esta promoção foi a primeira publicação da API no destino: não há para onde voltar. Remova a publicação da API lá.",
     "rollbackNotRecorded": "A publicação anterior do destino não foi registrada para esta promoção, então ela não pode ser revertida.",
-    "rolledBackAt": "Revertida em {date}"
+    "rolledBackAt": "Revertida em {date}",
+    "eventApi": "Event API",
+    "eventApiNamed": "Event API: {name}"
   },
   "secrets": {
     "title": "Segredos",
@@ -2048,6 +2050,14 @@
     "undeployed": "Event API despublicada com sucesso",
     "deployFailed": "Falha ao publicar Event API",
     "undeployFailed": "Falha ao despublicar Event API",
+    "redeploy": "Republicar",
+    "promote": "Promover",
+    "promoteTo": "Promover para {env}",
+    "promotionRequested": "Promoção para {env} solicitada: revise-a em Promoções",
+    "promotionFailed": "Não foi possível solicitar a promoção",
+    "deployedHere": "Publicada em {env} em {date}",
+    "notDeployedHere": "Não publicada em {env}",
+    "deployedEnvironments": "Ambientes em que está publicada",
     "deleteTitle": "Remover Event API",
     "deleteConfirm": "Tem certeza que deseja remover a Event API \"{name}\"? Esta ação não pode ser desfeita.",
     "deleted": "Event API removida com sucesso",

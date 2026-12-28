@@ -9,8 +9,14 @@ import { useRouter } from "next/navigation"
 import {
   Zap, Save, Trash2, Rocket, CloudOff, ArrowLeft, ExternalLink,
   Webhook, Plus, Eye, Pencil, CheckCircle2, XCircle, Clock, BarChart3,
-  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield,
+  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield, ArrowRightLeft,
 } from "lucide-react"
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { useEnvironmentStore } from "@/stores/environment-store"
+import { currentEnvironment, deployedEnvironments, deploymentIn, promotionTargets } from "@/lib/event-api-deployments"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
@@ -87,6 +93,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     deployEventApi, undeployEventApi,
   } = useEventApiStore()
   const { connections, fetchConnections } = useKafkaStore()
+  const { environments, activeEnvironmentId, fetchEnvironments } = useEnvironmentStore()
 
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
@@ -327,6 +334,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   }
 
   useEffect(() => {
+    if (environments.length === 0) fetchEnvironments()
+  }, [environments.length, fetchEnvironments])
+
+  useEffect(() => {
     if (currentEventApi?.status === "active") {
       fetchMetricsSummary()
       fetchConsumerGroups()
@@ -385,8 +396,8 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     try {
       await deployEventApi(id)
       toast.success(t("deployed"))
-    } catch {
-      toast.error(t("deployFailed"))
+    } catch (err) {
+      toast.error(t("deployFailed"), { description: err instanceof Error ? err.message : undefined })
     }
   }
 
@@ -394,8 +405,17 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     try {
       await undeployEventApi(id)
       toast.success(t("undeployed"))
-    } catch {
-      toast.error(t("undeployFailed"))
+    } catch (err) {
+      toast.error(t("undeployFailed"), { description: err instanceof Error ? err.message : undefined })
+    }
+  }
+
+  async function handlePromote(sourceId: string, targetId: string, targetName: string) {
+    try {
+      await api.createPromotion({ event_api_id: id, source_env_id: sourceId, target_env_id: targetId })
+      toast.success(t("promotionRequested", { env: targetName }))
+    } catch (err) {
+      toast.error(t("promotionFailed"), { description: err instanceof Error ? err.message : undefined })
     }
   }
 
@@ -498,6 +518,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   }
 
   const isActive = currentEventApi.status === "active"
+  const environment = currentEnvironment(environments, activeEnvironmentId)
+  const here = deploymentIn(currentEventApi.deployments, environment?.id)
+  const deployedIn = deployedEnvironments(currentEventApi.deployments, environments)
+  const targets = here ? promotionTargets(environments, environment?.id) : []
 
   return (
     <div className="space-y-6">
@@ -513,17 +537,34 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                 {tc("back")}
               </Link>
             </Button>
-            {isActive ? (
+            {here && targets.length > 0 && environment && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline">
+                    <ArrowRightLeft className="mr-2 h-4 w-4" />
+                    {t("promote")}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {targets.map((target) => (
+                    <DropdownMenuItem key={target.id} onClick={() => handlePromote(environment.id, target.id, target.name)}>
+                      <span className="mr-2 h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: target.color }} />
+                      {t("promoteTo", { env: target.name })}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            {here && (
               <Button variant="outline" onClick={handleUndeploy} disabled={deploying}>
                 <CloudOff className="mr-2 h-4 w-4" />
                 {deploying ? t("undeploying") : t("undeploy")}
               </Button>
-            ) : (
-              <Button onClick={handleDeploy} disabled={deploying}>
-                <Rocket className="mr-2 h-4 w-4" />
-                {deploying ? t("deploying") : t("deploy")}
-              </Button>
             )}
+            <Button onClick={handleDeploy} disabled={deploying}>
+              <Rocket className="mr-2 h-4 w-4" />
+              {deploying ? t("deploying") : here ? t("redeploy") : t("deploy")}
+            </Button>
           </div>
         }
       />
@@ -541,15 +582,34 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             Draft
           </Badge>
         )}
-        {currentEventApi.deployed_at && (
+        {environment && (
           <span className="text-xs text-muted-foreground">
-            Deployed {new Date(currentEventApi.deployed_at).toLocaleString()}
+            {here
+              ? t("deployedHere", { env: environment.name, date: new Date(here.deployed_at).toLocaleString() })
+              : t("notDeployedHere", { env: environment.name })}
           </span>
+        )}
+        {deployedIn.length > 0 && environments.length > 1 && (
+          <TooltipProvider delayDuration={200}>
+            <div className="flex items-center gap-1" aria-label={t("deployedEnvironments")}>
+              {deployedIn.map(({ env, deployment }) => (
+                <Tooltip key={deployment.id}>
+                  <TooltipTrigger asChild>
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-border" style={{ backgroundColor: env.color }} />
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" className="text-xs">
+                    <p className="font-medium">{env.name}</p>
+                    <p className="text-muted-foreground">{new Date(deployment.deployed_at).toLocaleString()}</p>
+                  </TooltipContent>
+                </Tooltip>
+              ))}
+            </div>
+          </TooltipProvider>
         )}
       </div>
 
-      {/* Endpoints card (visible when active) */}
-      {isActive && (
+      {/* Endpoints card (visible when deployed in this environment) */}
+      {here && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{t("endpointsTitle")}</CardTitle>

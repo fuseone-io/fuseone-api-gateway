@@ -15,7 +15,9 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-const promotionRequestColumns = `id, api_definition_id, source_env_id, target_env_id,
+// An Event API's promotion has no API: uuid.Nil.
+const promotionRequestColumns = `id, COALESCE(api_definition_id, '00000000-0000-0000-0000-000000000000'), event_api_id,
+	source_env_id, target_env_id,
 	status, definition_snapshot, diff_summary, requested_by,
 	reviewed_by, review_comment, requested_at, reviewed_at, deployed_at,
 	target_previous_state, target_previous_snapshot, target_previous_promotion_id,
@@ -31,7 +33,7 @@ func NewPromotionRequestRepository(pool *pgxpool.Pool) *PromotionRequestReposito
 
 func scanPromotionRequest(row pgx.Row) (*model.PromotionRequest, error) {
 	var p model.PromotionRequest
-	err := row.Scan(&p.ID, &p.ApiDefinitionID, &p.SourceEnvID, &p.TargetEnvID,
+	err := row.Scan(&p.ID, &p.ApiDefinitionID, &p.EventApiID, &p.SourceEnvID, &p.TargetEnvID,
 		&p.Status, &p.DefinitionSnapshot, &p.DiffSummary, &p.RequestedBy,
 		&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt,
 		&p.TargetPrevious, &p.TargetPreviousSnapshot, &p.TargetPreviousPromotionID,
@@ -43,7 +45,7 @@ func scanPromotionRequests(rows pgx.Rows) ([]model.PromotionRequest, error) {
 	var result []model.PromotionRequest
 	for rows.Next() {
 		var p model.PromotionRequest
-		if err := rows.Scan(&p.ID, &p.ApiDefinitionID, &p.SourceEnvID, &p.TargetEnvID,
+		if err := rows.Scan(&p.ID, &p.ApiDefinitionID, &p.EventApiID, &p.SourceEnvID, &p.TargetEnvID,
 			&p.Status, &p.DefinitionSnapshot, &p.DiffSummary, &p.RequestedBy,
 			&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt,
 			&p.TargetPrevious, &p.TargetPreviousSnapshot, &p.TargetPreviousPromotionID,
@@ -65,13 +67,17 @@ func (r *PromotionRequestRepository) Create(ctx context.Context, p *model.Promot
 	if p.DiffSummary != nil {
 		diffJSON = p.DiffSummary
 	}
+	var apiDefinition *uuid.UUID
+	if p.ApiDefinitionID != uuid.Nil {
+		apiDefinition = &p.ApiDefinitionID
+	}
 
 	err := r.pool.QueryRow(ctx,
-		`INSERT INTO promotion_requests (api_definition_id, source_env_id, target_env_id, status, definition_snapshot, diff_summary, requested_by)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7)
+		`INSERT INTO promotion_requests (api_definition_id, event_api_id, source_env_id, target_env_id, status, definition_snapshot, diff_summary, requested_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		 RETURNING `+promotionRequestColumns,
-		p.ApiDefinitionID, p.SourceEnvID, p.TargetEnvID, p.Status, snapshotJSON, diffJSON, p.RequestedBy,
-	).Scan(&p.ID, &p.ApiDefinitionID, &p.SourceEnvID, &p.TargetEnvID,
+		apiDefinition, p.EventApiID, p.SourceEnvID, p.TargetEnvID, p.Status, snapshotJSON, diffJSON, p.RequestedBy,
+	).Scan(&p.ID, &p.ApiDefinitionID, &p.EventApiID, &p.SourceEnvID, &p.TargetEnvID,
 		&p.Status, &p.DefinitionSnapshot, &p.DiffSummary, &p.RequestedBy,
 		&p.ReviewedBy, &p.ReviewComment, &p.RequestedAt, &p.ReviewedAt, &p.DeployedAt,
 		&p.TargetPrevious, &p.TargetPreviousSnapshot, &p.TargetPreviousPromotionID,
@@ -95,8 +101,9 @@ func (r *PromotionRequestRepository) GetByID(ctx context.Context, id uuid.UUID) 
 	return p, nil
 }
 
-// List returns promotion requests with optional filters.
-func (r *PromotionRequestRepository) List(ctx context.Context, status string, apiDefID *uuid.UUID) ([]model.PromotionRequest, error) {
+// List returns promotion requests with optional filters: an API's, an
+// Event API's.
+func (r *PromotionRequestRepository) List(ctx context.Context, status string, apiDefID, eventApiID *uuid.UUID) ([]model.PromotionRequest, error) {
 	query := `SELECT ` + promotionRequestColumns + ` FROM promotion_requests WHERE 1=1`
 	args := []interface{}{}
 	argIdx := 1
@@ -109,6 +116,11 @@ func (r *PromotionRequestRepository) List(ctx context.Context, status string, ap
 	if apiDefID != nil {
 		query += fmt.Sprintf(` AND api_definition_id = $%d`, argIdx)
 		args = append(args, *apiDefID)
+		argIdx++
+	}
+	if eventApiID != nil {
+		query += fmt.Sprintf(` AND event_api_id = $%d`, argIdx)
+		args = append(args, *eventApiID)
 		argIdx++
 	}
 
@@ -144,16 +156,26 @@ func (r *PromotionRequestRepository) SetReviewed(ctx context.Context, id uuid.UU
 // previous is the API's deployment there before it, nil without one. It
 // reports false, changing nothing, when the promotion is no longer approved.
 func (r *PromotionRequestRepository) MarkDeployed(ctx context.Context, tx pgx.Tx, id uuid.UUID, previous *model.ApiDeployment) (bool, error) {
+	if previous == nil {
+		return r.MarkDeployedOver(ctx, tx, id, false, nil, nil)
+	}
+	return r.MarkDeployedOver(ctx, tx, id, true, previous.DefinitionSnapshot, previous.PromotionRequestID)
+}
+
+// MarkDeployedOver is MarkDeployed with what the target held before given
+// as it is: whether it had a deployment, the deployment's snapshot (nil:
+// not known) and the promotion it was of.
+func (r *PromotionRequestRepository) MarkDeployedOver(ctx context.Context, tx pgx.Tx, id uuid.UUID, deployed bool, previousSnapshot json.RawMessage, previousPromotion *uuid.UUID) (bool, error) {
 	var state *string
 	var snapshot []byte
 	var promotion *uuid.UUID
 	switch {
-	case previous == nil:
+	case !deployed:
 		s := model.TargetPreviousNone
 		state = &s
-	case previous.DefinitionSnapshot != nil:
+	case previousSnapshot != nil:
 		s := model.TargetPreviousSnapshot
-		state, snapshot, promotion = &s, previous.DefinitionSnapshot, previous.PromotionRequestID
+		state, snapshot, promotion = &s, previousSnapshot, previousPromotion
 	}
 	tag, err := tx.Exec(ctx, `UPDATE promotion_requests
 		SET status = 'deployed', deployed_at = NOW(), target_previous_state = $2,

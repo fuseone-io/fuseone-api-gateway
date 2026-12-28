@@ -25,12 +25,19 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { useEventApiStore } from "@/stores/event-api-store"
+import { useEnvironmentStore } from "@/stores/environment-store"
+import { deployedEnvironments } from "@/lib/event-api-deployments"
 
 export default function EventApisPage() {
   const t = useTranslations("eventApis")
   const tc = useTranslations("common")
   const router = useRouter()
   const { eventApis, loading, fetchEventApis } = useEventApiStore()
+  const { environments, fetchEnvironments } = useEnvironmentStore()
+
+  useEffect(() => {
+    if (environments.length === 0) fetchEnvironments()
+  }, [environments.length, fetchEnvironments])
 
   useEffect(() => {
     fetchEventApis()
@@ -179,9 +186,15 @@ export default function EventApisPage() {
                   </TableCell>
                   <TableCell className="text-center">
                     {ea.status === "active" ? (
-                      <Badge className="bg-emerald-600 hover:bg-emerald-700">
+                      <Badge
+                        className="bg-emerald-600 hover:bg-emerald-700"
+                        title={deployedEnvironments(ea.deployments, environments).map(({ env }) => env.name).join(", ")}
+                      >
                         <Rocket className="mr-1 h-3 w-3" />
                         {tc("active")}
+                        {deployedEnvironments(ea.deployments, environments).map(({ env }) => (
+                          <span key={env.id} className="ml-1 h-2 w-2 rounded-full ring-1 ring-white/60" style={{ backgroundColor: env.color }} />
+                        ))}
                       </Badge>
                     ) : (
                       <Badge variant="secondary">

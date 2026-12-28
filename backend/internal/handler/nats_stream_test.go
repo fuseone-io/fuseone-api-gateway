@@ -103,7 +103,7 @@ func TestEventAPINATSSubjects(t *testing.T) {
 	repo := repository.NewEventApiRepository(pool)
 	reg := service.NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), log)
 	reg.SetStore(repository.NewGatewayConfigRepository(pool))
-	h := NewEventApiHandler(repo, service.NewEventApiDeployer(repo, reg, "", log), middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
+	h := NewEventApiHandler(repo, service.NewEventApiDeployer(repo, repository.NewApiDeploymentRepository(pool), reg, "", log), middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
 	r := gin.New()
 	r.Use(func(c *gin.Context) { c.Set(string(middleware.UserIDKey), user) })
 	r.POST("/events", h.Create)

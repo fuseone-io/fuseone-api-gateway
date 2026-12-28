@@ -1675,7 +1675,9 @@
     "failedToRollback": "Failed to roll back promotion",
     "rollbackFirstDeployment": "This promotion was the API's first deployment to the target: there is nothing to roll back to. Remove the API's deployment there instead.",
     "rollbackNotRecorded": "The target's previous deployment was not recorded for this promotion, so it cannot be rolled back.",
-    "rolledBackAt": "Rolled back {date}"
+    "rolledBackAt": "Rolled back {date}",
+    "eventApi": "Event API",
+    "eventApiNamed": "Event API: {name}"
   },
   "secrets": {
     "title": "Secrets",
@@ -2048,6 +2050,14 @@
     "undeployed": "Event API undeployed successfully",
     "deployFailed": "Failed to deploy Event API",
     "undeployFailed": "Failed to undeploy Event API",
+    "redeploy": "Redeploy",
+    "promote": "Promote",
+    "promoteTo": "Promote to {env}",
+    "promotionRequested": "Promotion to {env} requested: review it in Promotions",
+    "promotionFailed": "Could not request the promotion",
+    "deployedHere": "Deployed in {env} on {date}",
+    "notDeployedHere": "Not deployed in {env}",
+    "deployedEnvironments": "Environments it is deployed in",
     "deleteTitle": "Delete Event API",
     "deleteConfirm": "Are you sure you want to delete the Event API \"{name}\"? This action cannot be undone.",
     "deleted": "Event API deleted successfully",

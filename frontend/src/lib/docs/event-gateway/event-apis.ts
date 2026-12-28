@@ -153,11 +153,14 @@ Um valor publicado como objeto JSON chega como objeto; publicado como string JSO
     {
       id: "deploy-undeploy",
       title: "Deploy e Undeploy",
-      body: `Após criar e configurar uma Event API, você precisa **publicá-la** para que fique acessível:
+      body: `Após criar e configurar uma Event API, você precisa **publicá-la** em cada ambiente em que ela deve ficar acessível:
 
-1. Acesse a página de detalhes da Event API
-2. Clique em **Publicar**
-3. O sistema cria automaticamente rotas no API Gateway para cada protocolo habilitado
+1. Escolha o ambiente no seletor do console
+2. Acesse a página de detalhes da Event API
+3. Clique em **Publicar** (ou **Republicar**, para aplicar mudanças de plugins, context path ou protocolos)
+4. O sistema cria as rotas daquele ambiente no API Gateway, uma por protocolo habilitado
+
+Cada ambiente tem o seu deployment: rotas, quem publicou e quando. Publicar ou despublicar em um ambiente não muda os outros. Os pontos coloridos ao lado do status mostram em que ambientes a Event API está publicada; ela fica **Active** enquanto estiver publicada em algum.
 
 **O que acontece no deploy:**
 
@@ -175,7 +178,13 @@ Cada rota inclui:
 - **Plugins configurados** — auth, rate-limit, ou qualquer plugin do API Gateway
 - **Labels** — \`_fuseone_event_api: <id>\` para rastreabilidade
 
-**Undeploy:** Remove todas as rotas da Event API no API Gateway e volta o status para "Draft".
+**Despublicar:** remove as rotas da Event API no ambiente selecionado. Sem deployment em nenhum ambiente, o status volta para "Draft" e o Event Gateway deixa de atendê-la.
+
+**Promover:** com a Event API publicada no ambiente selecionado, **Promover** pede a promoção para outro ambiente. A promoção segue o fluxo de **Promoções**, como a de uma API: revisão, execução e rollback. Ela publica no destino as rotas como estão na origem, e exige também a permissão \`kafka:write\`.
+
+**Slug:** enquanto a Event API estiver publicada em algum ambiente, o slug não muda (as rotas o mapeiam para o tópico). Despublique em todos os ambientes antes de trocá-lo.
+
+**Excluir:** remove as rotas da Event API em todos os ambientes e depois a Event API. Uma conexão usada por Event APIs não é excluída: a resposta 409 lista as Event APIs que a usam.
 
 > **Nenhum plugin custom é necessário.** O API Gateway funciona como proxy reverso normal — a inteligência está no deployer que cria as rotas automaticamente.`,
     },

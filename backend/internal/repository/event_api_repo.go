@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -25,107 +26,257 @@ func NewEventApiRepository(pool *pgxpool.Pool) *EventApiRepository {
 	return &EventApiRepository{pool: pool}
 }
 
+// ErrEventApiSlugDeployed: the slug of an Event API changes only while it
+// is deployed nowhere, since its routes map it to the Event Gateway's topic.
+var ErrEventApiSlugDeployed = errors.New("the slug cannot change while the Event API is deployed: remove its deployments first")
+
+const eventApiColumns = `id, name, description, slug, kafka_connection_id, topic_name,
+	rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
+	context_path, plugins, consumer_group_prefix, auto_offset_reset,
+	schema_validation, status, created_by, created_at, updated_at`
+
+func scanEventApi(row pgx.Row, ea *model.EventApi) error {
+	return row.Scan(
+		&ea.ID, &ea.Name, &ea.Description, &ea.Slug, &ea.KafkaConnectionID, &ea.TopicName,
+		&ea.RestProduce, &ea.RestConsume, &ea.SSEEnabled, &ea.WebsocketEnabled, &ea.WebhookEnabled,
+		&ea.ContextPath, &ea.Plugins, &ea.ConsumerGroupPrefix, &ea.AutoOffsetReset,
+		&ea.SchemaValidation, &ea.Status, &ea.CreatedBy, &ea.CreatedAt, &ea.UpdatedAt,
+	)
+}
+
 func (r *EventApiRepository) Create(ctx context.Context, ea *model.EventApi) error {
 	query := `INSERT INTO event_apis (name, description, slug, kafka_connection_id, topic_name,
 		rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
 		context_path, plugins, consumer_group_prefix, auto_offset_reset, schema_validation, status, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
-		RETURNING id, route_ids, created_at, updated_at`
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'draft', $16)
+		RETURNING id, status, created_at, updated_at`
+	ea.Deployments = []model.EventApiDeployment{}
 	return r.pool.QueryRow(ctx, query,
 		ea.Name, ea.Description, ea.Slug, ea.KafkaConnectionID, ea.TopicName,
 		ea.RestProduce, ea.RestConsume, ea.SSEEnabled, ea.WebsocketEnabled, ea.WebhookEnabled,
-		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.Status, ea.CreatedBy,
-	).Scan(&ea.ID, &ea.RouteIDs, &ea.CreatedAt, &ea.UpdatedAt)
+		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.CreatedBy,
+	).Scan(&ea.ID, &ea.Status, &ea.CreatedAt, &ea.UpdatedAt)
 }
 
+// GetByID is the Event API with its deployments; nil when there is none.
 func (r *EventApiRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.EventApi, error) {
-	query := `SELECT id, name, description, slug, kafka_connection_id, topic_name,
-		rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
-		context_path, route_ids, plugins, consumer_group_prefix, auto_offset_reset,
-		schema_validation, status, deployed_at, deployed_by, created_by, created_at, updated_at
-		FROM event_apis WHERE id = $1`
 	ea := &model.EventApi{}
-	err := r.pool.QueryRow(ctx, query, id).Scan(
-		&ea.ID, &ea.Name, &ea.Description, &ea.Slug, &ea.KafkaConnectionID, &ea.TopicName,
-		&ea.RestProduce, &ea.RestConsume, &ea.SSEEnabled, &ea.WebsocketEnabled, &ea.WebhookEnabled,
-		&ea.ContextPath, &ea.RouteIDs, &ea.Plugins, &ea.ConsumerGroupPrefix, &ea.AutoOffsetReset,
-		&ea.SchemaValidation, &ea.Status, &ea.DeployedAt, &ea.DeployedBy, &ea.CreatedBy, &ea.CreatedAt, &ea.UpdatedAt,
-	)
+	err := scanEventApi(r.pool.QueryRow(ctx, `SELECT `+eventApiColumns+` FROM event_apis WHERE id = $1`, id), ea)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
-		if err == pgx.ErrNoRows {
-			return nil, nil
-		}
+		return nil, err
+	}
+	if ea.Deployments, err = r.ListDeployments(ctx, id); err != nil {
 		return nil, err
 	}
 	return ea, nil
 }
 
+// List is every Event API, the newest first, with its deployments.
 func (r *EventApiRepository) List(ctx context.Context) ([]model.EventApi, error) {
-	query := `SELECT id, name, description, slug, kafka_connection_id, topic_name,
-		rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
-		context_path, route_ids, plugins, consumer_group_prefix, auto_offset_reset,
-		schema_validation, status, deployed_at, deployed_by, created_by, created_at, updated_at
-		FROM event_apis ORDER BY created_at DESC`
-	return r.scanEventApis(ctx, query)
+	rows, err := r.pool.Query(ctx, `SELECT `+eventApiColumns+` FROM event_apis ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []model.EventApi
+	for rows.Next() {
+		var ea model.EventApi
+		if err := scanEventApi(rows, &ea); err != nil {
+			return nil, err
+		}
+		ea.Deployments = []model.EventApiDeployment{}
+		items = append(items, ea)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	deployments, err := r.listDeployments(ctx, `ORDER BY deployed_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	index := make(map[uuid.UUID]int, len(items))
+	for i := range items {
+		index[items[i].ID] = i
+	}
+	for _, d := range deployments {
+		if i, ok := index[d.EventApiID]; ok {
+			items[i].Deployments = append(items[i].Deployments, d)
+		}
+	}
+	return items, nil
 }
 
+// Update saves the Event API's settings. Its slug changes only while it is
+// deployed nowhere (ErrEventApiSlugDeployed): the row lock orders the
+// check with a deployment's, which holds it too.
 func (r *EventApiRepository) Update(ctx context.Context, ea *model.EventApi) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	var slug string
+	if err := tx.QueryRow(ctx, `SELECT slug FROM event_apis WHERE id = $1 FOR UPDATE`, ea.ID).Scan(&slug); err != nil {
+		return err
+	}
+	if slug != ea.Slug {
+		var deployed bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = $1)`, ea.ID).Scan(&deployed); err != nil {
+			return err
+		}
+		if deployed {
+			return ErrEventApiSlugDeployed
+		}
+	}
 	query := `UPDATE event_apis SET name=$1, description=$2, slug=$3, kafka_connection_id=$4, topic_name=$5,
 		rest_produce=$6, rest_consume=$7, sse_enabled=$8, websocket_enabled=$9, webhook_enabled=$10,
 		context_path=$11, plugins=$12, consumer_group_prefix=$13, auto_offset_reset=$14,
 		schema_validation=$15, updated_at=NOW()
 		WHERE id=$16
 		RETURNING updated_at`
-	return r.pool.QueryRow(ctx, query,
+	if err := tx.QueryRow(ctx, query,
 		ea.Name, ea.Description, ea.Slug, ea.KafkaConnectionID, ea.TopicName,
 		ea.RestProduce, ea.RestConsume, ea.SSEEnabled, ea.WebsocketEnabled, ea.WebhookEnabled,
 		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.ID,
-	).Scan(&ea.UpdatedAt)
+	).Scan(&ea.UpdatedAt); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
-func (r *EventApiRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, `DELETE FROM event_apis WHERE id = $1`, id)
-	return err
+// DeleteIfUndeployed deletes the Event API when it is deployed nowhere,
+// and reports whether it did.
+func (r *EventApiRepository) DeleteIfUndeployed(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM event_apis WHERE id = $1
+		AND NOT EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = $1)`, id)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
-// UpdateDeployState updates the APISIX route IDs and deployment status.
-func (r *EventApiRepository) UpdateDeployState(ctx context.Context, id uuid.UUID, routeIDs json.RawMessage, status string, deployedBy *uuid.UUID) error {
-	query := `UPDATE event_apis SET route_ids=$1, status=$2, deployed_at=NOW(), deployed_by=$3, updated_at=NOW() WHERE id=$4`
-	_, err := r.pool.Exec(ctx, query, routeIDs, status, deployedBy, id)
-	return err
+// LockForDeployment reads the Event API's slug in tx, a deployment's,
+// and holds its row until tx ends; "" when there is no such Event API.
+func (r *EventApiRepository) LockForDeployment(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, error) {
+	var slug string
+	err := tx.QueryRow(ctx, `SELECT slug FROM event_apis WHERE id = $1 FOR UPDATE`, id).Scan(&slug)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return slug, err
 }
 
-// ClearDeployState clears deployment data (undeploy).
-func (r *EventApiRepository) ClearDeployState(ctx context.Context, id uuid.UUID) error {
-	query := `UPDATE event_apis SET route_ids='[]', status='draft', deployed_at=NULL, deployed_by=NULL, updated_at=NOW() WHERE id=$1`
-	_, err := r.pool.Exec(ctx, query, id)
-	return err
+const eventApiDeploymentColumns = `id, event_api_id, environment_id, route_ids, snapshot,
+	deployed_at, deployed_by, promotion_request_id, updated_at`
+
+func scanEventApiDeployment(row pgx.Row) (*model.EventApiDeployment, error) {
+	var d model.EventApiDeployment
+	err := row.Scan(&d.ID, &d.EventApiID, &d.EnvironmentID, &d.RouteIDs, &d.Snapshot,
+		&d.DeployedAt, &d.DeployedBy, &d.PromotionRequestID, &d.UpdatedAt)
+	return &d, err
 }
 
-func (r *EventApiRepository) scanEventApis(ctx context.Context, query string, args ...any) ([]model.EventApi, error) {
-	rows, err := r.pool.Query(ctx, query, args...)
+func (r *EventApiRepository) listDeployments(ctx context.Context, rest string, args ...any) ([]model.EventApiDeployment, error) {
+	rows, err := r.pool.Query(ctx, `SELECT `+eventApiDeploymentColumns+` FROM event_api_deployments `+rest, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	var items []model.EventApi
+	list := []model.EventApiDeployment{}
 	for rows.Next() {
-		var ea model.EventApi
-		if err := rows.Scan(
-			&ea.ID, &ea.Name, &ea.Description, &ea.Slug, &ea.KafkaConnectionID, &ea.TopicName,
-			&ea.RestProduce, &ea.RestConsume, &ea.SSEEnabled, &ea.WebsocketEnabled, &ea.WebhookEnabled,
-			&ea.ContextPath, &ea.RouteIDs, &ea.Plugins, &ea.ConsumerGroupPrefix, &ea.AutoOffsetReset,
-			&ea.SchemaValidation, &ea.Status, &ea.DeployedAt, &ea.DeployedBy, &ea.CreatedBy, &ea.CreatedAt, &ea.UpdatedAt,
-		); err != nil {
+		d, err := scanEventApiDeployment(rows)
+		if err != nil {
 			return nil, err
 		}
-		items = append(items, ea)
+		list = append(list, *d)
 	}
-	if err := rows.Err(); err != nil {
+	return list, rows.Err()
+}
+
+// ListDeployments is the Event API's deployment in each environment it is
+// deployed in, the latest first.
+func (r *EventApiRepository) ListDeployments(ctx context.Context, id uuid.UUID) ([]model.EventApiDeployment, error) {
+	return r.listDeployments(ctx, `WHERE event_api_id = $1 ORDER BY deployed_at DESC`, id)
+}
+
+// GetDeployment is the Event API's deployment in env; nil without one.
+func (r *EventApiRepository) GetDeployment(ctx context.Context, id, env uuid.UUID) (*model.EventApiDeployment, error) {
+	return getEventApiDeployment(ctx, r.pool, id, env)
+}
+
+// GetDeploymentTx is GetDeployment in tx.
+func (r *EventApiRepository) GetDeploymentTx(ctx context.Context, tx pgx.Tx, id, env uuid.UUID) (*model.EventApiDeployment, error) {
+	return getEventApiDeployment(ctx, tx, id, env)
+}
+
+func getEventApiDeployment(ctx context.Context, q rowQuerier, id, env uuid.UUID) (*model.EventApiDeployment, error) {
+	d, err := scanEventApiDeployment(q.QueryRow(ctx, `SELECT `+eventApiDeploymentColumns+`
+		FROM event_api_deployments WHERE event_api_id = $1 AND environment_id = $2`, id, env))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	return d, err
+}
+
+// UpsertDeployment records, in tx, the Event API's deployment in env: its
+// routes and the snapshot they were built from. It is of no promotion.
+func (r *EventApiRepository) UpsertDeployment(ctx context.Context, tx pgx.Tx, id, env uuid.UUID, routeIDs []string, snapshot json.RawMessage, by *uuid.UUID) (*model.EventApiDeployment, error) {
+	if routeIDs == nil {
+		routeIDs = []string{}
+	}
+	routes, err := json.Marshal(routeIDs)
+	if err != nil {
 		return nil, err
 	}
-	return items, nil
+	return scanEventApiDeployment(tx.QueryRow(ctx, `INSERT INTO event_api_deployments
+		(event_api_id, environment_id, route_ids, snapshot, deployed_by)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (event_api_id, environment_id) DO UPDATE SET
+			route_ids = EXCLUDED.route_ids, snapshot = EXCLUDED.snapshot,
+			deployed_at = NOW(), deployed_by = EXCLUDED.deployed_by,
+			promotion_request_id = NULL, updated_at = NOW()
+		RETURNING `+eventApiDeploymentColumns, id, env, routes, snapshot, by))
+}
+
+// DeleteDeployment removes, in tx, the Event API's deployment in env.
+func (r *EventApiRepository) DeleteDeployment(ctx context.Context, tx pgx.Tx, id, env uuid.UUID) error {
+	_, err := tx.Exec(ctx, `DELETE FROM event_api_deployments WHERE event_api_id = $1 AND environment_id = $2`, id, env)
+	return err
+}
+
+// SetDeploymentPromotion records, in tx, that the Event API's deployment
+// in env is of promotion (nil: of none).
+func (r *EventApiRepository) SetDeploymentPromotion(ctx context.Context, tx pgx.Tx, id, env uuid.UUID, promotion *uuid.UUID) error {
+	tag, err := tx.Exec(ctx, `UPDATE event_api_deployments SET promotion_request_id = $3
+		WHERE event_api_id = $1 AND environment_id = $2`, id, env, promotion)
+	if err != nil {
+		return fmt.Errorf("recording the deployment's promotion: %w", err)
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("recording the deployment's promotion: no deployment")
+	}
+	return nil
+}
+
+// NamesUsingConnection are the names of the Event APIs on the connection.
+func (r *EventApiRepository) NamesUsingConnection(ctx context.Context, conn uuid.UUID) ([]string, error) {
+	rows, err := r.pool.Query(ctx, `SELECT name FROM event_apis WHERE kafka_connection_id = $1 ORDER BY name`, conn)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names := []string{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			return nil, err
+		}
+		names = append(names, n)
+	}
+	return names, rows.Err()
 }
 
 // ConnectionType is the kind of a connection, kafka or nats; "" when there

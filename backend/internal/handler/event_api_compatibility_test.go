@@ -45,7 +45,7 @@ func TestEventAPIPluginTransition(t *testing.T) {
 	configs := repository.NewGatewayConfigRepository(pool)
 	reg := service.NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), log)
 	reg.SetStore(configs)
-	h := NewEventApiHandler(repo, service.NewEventApiDeployer(repo, reg, "", log), middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
+	h := NewEventApiHandler(repo, service.NewEventApiDeployer(repo, repository.NewApiDeploymentRepository(pool), reg, "", log), middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
 	r := gin.New()
 	r.Use(gin.CustomRecoveryWithWriter(nil, func(c *gin.Context, err any) {
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"panic": fmt.Sprint(err)})
@@ -83,12 +83,13 @@ func TestEventAPIPluginTransition(t *testing.T) {
 			t.Fatalf("deploy: %d %s", w.Code, w.Body)
 		}
 		ea, err := repo.GetByID(ctx, id)
-		if err != nil || ea == nil || ea.DeployedBy == nil || *ea.DeployedBy != user {
-			t.Fatalf("deployed_by: %+v %v", ea, err)
+		if err != nil || ea == nil || len(ea.Deployments) != 1 || ea.Deployments[0].EnvironmentID != env ||
+			ea.Deployments[0].DeployedBy == nil || *ea.Deployments[0].DeployedBy != user {
+			t.Fatalf("deployment: %+v %v", ea, err)
 		}
 		var ids []string
-		if err := json.Unmarshal(ea.RouteIDs, &ids); err != nil || len(ids) != 1 {
-			t.Fatalf("route IDs: %s", ea.RouteIDs)
+		if err := json.Unmarshal(ea.Deployments[0].RouteIDs, &ids); err != nil || len(ids) != 1 {
+			t.Fatalf("route IDs: %s", ea.Deployments[0].RouteIDs)
 		}
 		raw, ok, err := configs.Get(ctx, env, "routes", ids[0])
 		if err != nil || !ok || !bytes.Contains(raw, []byte(`"key-auth"`)) {

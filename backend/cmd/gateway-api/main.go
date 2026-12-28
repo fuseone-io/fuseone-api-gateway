@@ -209,8 +209,9 @@ func main() {
 
 	// Event APIs
 	eventApiRepo := repository.NewEventApiRepository(pool)
-	eventApiDeployer := service.NewEventApiDeployer(eventApiRepo, registry, cfg.Kafka.EventGatewayURL, logger)
+	eventApiDeployer := service.NewEventApiDeployer(eventApiRepo, deployRepo, registry, cfg.Kafka.EventGatewayURL, logger)
 	eventApiHandler := handler.NewEventApiHandler(eventApiRepo, eventApiDeployer, auditLogger)
+	promotionService.UseEventApis(eventApiDeployer)
 
 	// Webhooks
 	webhookRepo := repository.NewWebhookRepository(pool)
