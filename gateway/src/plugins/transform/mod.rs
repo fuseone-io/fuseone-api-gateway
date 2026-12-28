@@ -19,3 +19,8 @@ pub mod response_rewrite;
 pub mod rest_to_soap;
 pub mod script;
 pub mod xml_json;
+
+/// Whether XML 1.0 allows `c` in a document (its `Char` production).
+pub(crate) fn xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..='\u{10FFFF}')
+}

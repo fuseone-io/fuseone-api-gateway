@@ -16,11 +16,11 @@
 //! limited to [`MAX_DEPTH`] elements.
 //!
 //! The status is chosen with the headers, before the body is read: an
-//! XML answer with status 500 (SOAP's faults) gets `fault_status`. A body
-//! that is not well-formed XML is answered with `{"error_msg": ...}` and
-//! the status already chosen.
+//! XML answer with status 500 (SOAP's faults) gets `fault_status`. If conversion
+//! fails, the client gets `{"error_msg": ...}` with the status already chosen.
+//! The converter checks only some XML rules. It accepts invalid element names.
 
-use super::response_body;
+use super::{response_body, xml_char};
 use crate::plugins::{
     invalid, parse, BuildError, Consumers, Outcome, Plugin, PluginCtx, RequestInfo, ResponseHeader,
 };
@@ -29,6 +29,7 @@ use quick_xml::{Reader, XmlVersion};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 const NAME: &str = "xml-json";
 
@@ -210,6 +211,7 @@ pub(crate) enum XmlError {
     SeveralRoots,
     TextOutsideRoot,
     Truncated,
+    NotXmlChar,
 }
 
 impl std::fmt::Display for XmlError {
@@ -223,6 +225,7 @@ impl std::fmt::Display for XmlError {
             XmlError::SeveralRoots => f.write_str("more than one root element"),
             XmlError::TextOutsideRoot => f.write_str("text outside the root element"),
             XmlError::Truncated => f.write_str("the document ends inside an element"),
+            XmlError::NotXmlChar => f.write_str("a character XML 1.0 does not allow"),
         }
     }
 }
@@ -271,7 +274,7 @@ pub(crate) fn convert(xml: &[u8], options: Options) -> Result<Value, XmlError> {
                 }
             }
             Event::Text(t) => {
-                let text = t.xml_content(XmlVersion::Implicit1_0);
+                let text = xml_text(t.xml_content(XmlVersion::Implicit1_0))?;
                 match stack.last_mut() {
                     Some(frame) => frame.text.push_str(&text),
                     None if text.trim_matches(is_xml_space).is_empty() => {}
@@ -279,12 +282,15 @@ pub(crate) fn convert(xml: &[u8], options: Options) -> Result<Value, XmlError> {
                 }
             }
             Event::CData(t) => match stack.last_mut() {
-                Some(frame) => frame.text.push_str(&t.xml_content(XmlVersion::Implicit1_0)),
+                Some(frame) => frame
+                    .text
+                    .push_str(&xml_text(t.xml_content(XmlVersion::Implicit1_0))?),
                 None => return Err(XmlError::TextOutsideRoot),
             },
             Event::GeneralRef(r) => {
                 let resolved = match r.resolve_char_ref().map_err(malformed)? {
-                    Some(c) => c.to_string(),
+                    Some(c) if xml_char(c) => c.to_string(),
+                    Some(_) => return Err(XmlError::NotXmlChar),
                     None => quick_xml::escape::resolve_predefined_entity(&r)
                         .ok_or(XmlError::UnknownEntity)?
                         .to_string(),
@@ -312,6 +318,17 @@ pub(crate) fn convert(xml: &[u8], options: Options) -> Result<Value, XmlError> {
     Ok(Value::Object(doc))
 }
 
+/// `text`, a run of text or an attribute's value once its references are
+/// resolved, unless it holds a character XML 1.0 does not allow: whether
+/// written as it is or as a reference (`&#1;`).
+fn xml_text(text: Cow<'_, str>) -> Result<Cow<'_, str>, XmlError> {
+    if text.chars().all(xml_char) {
+        Ok(text)
+    } else {
+        Err(XmlError::NotXmlChar)
+    }
+}
+
 /// A frame for an element: its name and attributes.
 fn open(e: &quick_xml::events::BytesStart, options: Options) -> Result<Frame, XmlError> {
     let malformed = |e: String| XmlError::Malformed(e);
@@ -322,9 +339,6 @@ fn open(e: &quick_xml::events::BytesStart, options: Options) -> Result<Frame, Xm
     for attr in e.attributes() {
         let attr = attr.map_err(|e| malformed(e.to_string()))?;
         let key: &str = attr.key.as_ref();
-        if options.strip_namespaces && (key == "xmlns" || key.starts_with("xmlns:")) {
-            continue;
-        }
         let value = attr
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|e| match e {
@@ -333,6 +347,11 @@ fn open(e: &quick_xml::events::BytesStart, options: Options) -> Result<Frame, Xm
                 )) => XmlError::UnknownEntity,
                 e => malformed(e.to_string()),
             })?;
+        let value = xml_text(value)?;
+        // Check namespace declarations even when the JSON omits them.
+        if options.strip_namespaces && (key == "xmlns" || key.starts_with("xmlns:")) {
+            continue;
+        }
         frame.add(
             format!("@{}", name(key, options)),
             Value::String(value.into_owned()),
@@ -573,6 +592,64 @@ mod tests {
             "</a>".repeat(MAX_DEPTH)
         );
         assert_eq!(err(deep_empty.as_bytes()), XmlError::TooDeep);
+    }
+
+    #[test]
+    fn characters_xml_1_0_forbids_are_refused() {
+        let err = |xml: &[u8]| convert(xml, STRIP).unwrap_err();
+        // by reference, in text and in attributes
+        for xml in [
+            &b"<a>&#1;</a>"[..],
+            b"<a>&#x1;</a>",
+            b"<a>&#xFFFE;</a>",
+            b"<a t=\"&#1;\"/>",
+            b"<a><b t=\"x&#x1F;\">ok</b></a>",
+            // and as they are
+            b"<a>\x01</a>",
+            b"<a t=\"\x0b\"/>",
+            b"<a><![CDATA[\x02]]></a>",
+        ] {
+            assert_eq!(
+                err(xml),
+                XmlError::NotXmlChar,
+                "{}",
+                String::from_utf8_lossy(xml)
+            );
+        }
+        // the characters XML allows, referenced or not
+        let ok = convert(
+            "<a t=\"&#9;&#xA;\">&#xD7FF;&#x10FFFF;\u{E000}\t</a>".as_bytes(),
+            STRIP,
+        )
+        .unwrap();
+        assert_eq!(ok["a"]["#text"], "\u{D7FF}\u{10FFFF}\u{E000}");
+        assert_eq!(ok["a"]["@t"], "\t\n");
+    }
+
+    #[test]
+    fn stripped_namespace_declarations_are_checked() {
+        for xml in [
+            r#"<a xmlns="urn:x&#1;"/>"#,
+            "<a xmlns=\"urn:x\x01\"/>",
+            r#"<a><p:b xmlns:p="urn:x&#xFFFE;">ok</p:b></a>"#,
+            "<a><p:b xmlns:p=\"urn:x\x1F\">ok</p:b></a>",
+        ] {
+            for strip_namespaces in [false, true] {
+                let options = Options {
+                    strip_namespaces,
+                    ..STRIP
+                };
+                assert_eq!(
+                    convert(xml.as_bytes(), options),
+                    Err(XmlError::NotXmlChar),
+                    "{xml:?}, strip_namespaces={strip_namespaces}"
+                );
+            }
+        }
+        assert_eq!(
+            json(r#"<a xmlns="urn:x" xmlns:p="urn:y"><p:b>ok</p:b></a>"#),
+            json!({"a": {"b": "ok"}})
+        );
     }
 
     #[test]
