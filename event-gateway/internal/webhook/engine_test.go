@@ -5,9 +5,12 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,6 +26,7 @@ import (
 type subscription struct {
 	topic, group string
 	closed       chan struct{}
+	ch           chan stream.Message
 }
 
 type fakeProvider struct {
@@ -38,13 +42,12 @@ func (f *fakeProvider) FetchOnce(context.Context, string, string, string, int, t
 	return &stream.Batch{}, nil
 }
 func (f *fakeProvider) Subscribe(ctx context.Context, topic, group, _ string) (<-chan stream.Message, io.Closer, error) {
-	s := &subscription{topic: topic, group: group, closed: make(chan struct{})}
+	s := &subscription{topic: topic, group: group, closed: make(chan struct{}), ch: make(chan stream.Message)}
 	f.mu.Lock()
 	f.subs = append(f.subs, s)
 	f.mu.Unlock()
-	ch := make(chan stream.Message)
 	var once sync.Once
-	return ch, stream.NewCloser(func() { once.Do(func() { close(s.closed) }) }), nil
+	return s.ch, stream.NewCloser(func() { once.Do(func() { close(s.closed) }) }), nil
 }
 func (f *fakeProvider) ListGroups(context.Context, string, string) ([]stream.GroupInfo, error) {
 	return nil, nil
@@ -99,10 +102,12 @@ func (f *fakeAPIs) GetByID(id uuid.UUID) (*repository.EventApiWithConnection, bo
 	return &api, ok
 }
 
-// fakeSubs answers each Event API with one subscription, or with err.
+// fakeSubs answers each Event API with list, or one subscription without
+// it, or with err.
 type fakeSubs struct {
-	mu  sync.Mutex
-	err error
+	mu   sync.Mutex
+	err  error
+	list []model.WebhookSubscription
 }
 
 func (f *fakeSubs) fail(err error) {
@@ -116,6 +121,9 @@ func (f *fakeSubs) ListActiveByEventApiID(context.Context, uuid.UUID) ([]model.W
 	defer f.mu.Unlock()
 	if f.err != nil {
 		return nil, f.err
+	}
+	if f.list != nil {
+		return f.list, nil
 	}
 	return []model.WebhookSubscription{{ID: uuid.New()}}, nil
 }
@@ -147,7 +155,7 @@ func webhookAPI(provider stream.StreamProvider, topic string) repository.EventAp
 func TestWebhookWorkerFollowsItsEventAPI(t *testing.T) {
 	apis := &fakeAPIs{apis: map[uuid.UUID]repository.EventApiWithConnection{}}
 	subs := &fakeSubs{}
-	e := newEngine(apis, subs, nil, zap.NewNop())
+	e := newEngine(apis, subs, &fakeQueue{}, nil, zap.NewNop())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -211,7 +219,7 @@ func TestWebhookWorkerFollowsItsEventAPI(t *testing.T) {
 // concurrent reloads start one worker per Event API.
 func TestWebhookReloadsStartOneWorker(t *testing.T) {
 	apis := &fakeAPIs{apis: map[uuid.UUID]repository.EventApiWithConnection{}}
-	e := newEngine(apis, &fakeSubs{}, nil, zap.NewNop())
+	e := newEngine(apis, &fakeSubs{}, &fakeQueue{}, nil, zap.NewNop())
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -234,5 +242,165 @@ func TestWebhookReloadsStartOneWorker(t *testing.T) {
 	e.OnSubscriptionChanged(ctx, api.ID.String())
 	if got := p.opened(); len(got) != 2 || !isClosed(got[0]) || got[1].topic != "orders-v2" {
 		t.Fatal("subscription change: the worker kept its old topic")
+	}
+}
+
+// fakeQueue records what the engine enqueues, failing the first fails
+// calls.
+type fakeQueue struct {
+	mu    sync.Mutex
+	fails int
+	calls int
+	got   [][]repository.NewDelivery
+}
+
+func (q *fakeQueue) Enqueue(_ context.Context, ds []repository.NewDelivery) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.calls++
+	if q.fails > 0 {
+		q.fails--
+		return errors.New("database down")
+	}
+	q.got = append(q.got, ds)
+	return nil
+}
+
+func (q *fakeQueue) enqueued() [][]repository.NewDelivery {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return append([][]repository.NewDelivery(nil), q.got...)
+}
+
+// A message is acknowledged once its deliveries are recorded, one per
+// subscription its filter lets through, and the sender is woken. A failed
+// write is retried, and the message is not acknowledged meanwhile.
+func TestWebhookEngineRecordsBeforeAcking(t *testing.T) {
+	apis := &fakeAPIs{apis: map[uuid.UUID]repository.EventApiWithConnection{}}
+	all, paid := uuid.New(), uuid.New()
+	subs := &fakeSubs{list: []model.WebhookSubscription{
+		{ID: all},
+		{ID: paid, FilterExpression: `status == paid`},
+	}}
+	q := &fakeQueue{fails: 2}
+	var pokes atomic.Int32
+	e := newEngine(apis, subs, q, func() { pokes.Add(1) }, zap.NewNop())
+	e.retryMin = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	p := &fakeProvider{}
+	api := webhookAPI(p, "orders")
+	apis.put(api)
+	e.OnConfigChanged(ctx)
+	sub := p.opened()[0]
+
+	acked := make(chan int64, 4)
+	send := func(key string, offset int64, value string) {
+		var k []byte
+		if key != "" {
+			k = []byte(key)
+		}
+		msg := stream.Message{Key: k, Value: []byte(value), Partition: 2, Offset: offset, Topic: "orders",
+			Timestamp: time.Unix(1700000000, 0)}
+		sub.ch <- msg.WithAck(func() { acked <- offset })
+	}
+	send("o-1", 10, `{"status":"paid"}`)
+	select {
+	case off := <-acked:
+		if off != 10 {
+			t.Fatalf("acked %d", off)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the message was not acknowledged after the write succeeded")
+	}
+	q.mu.Lock()
+	calls := q.calls
+	q.mu.Unlock()
+	if calls != 3 {
+		t.Fatalf("%d writes, want 2 failed and 1 that succeeded", calls)
+	}
+	got := q.enqueued()
+	if len(got) != 1 || len(got[0]) != 2 {
+		t.Fatalf("enqueued %+v, want one write of two deliveries", got)
+	}
+	for _, d := range got[0] {
+		if d.EventApiID != api.ID || d.Partition != 2 || d.Offset != 10 || string(d.OrderingKey) != "o-1" {
+			t.Fatalf("delivery %+v", d)
+		}
+		var body WebhookPayload
+		if err := json.Unmarshal(d.Payload, &body); err != nil || body.Key != "o-1" || body.Slug != "orders" ||
+			body.Topic != "orders" || string(body.Value) != `{"status":"paid"}` || body.Timestamp != "2023-11-14T22:13:20Z" {
+			t.Fatalf("payload %s (%v)", d.Payload, err)
+		}
+	}
+	if pokes.Load() != 1 {
+		t.Fatalf("%d pokes, want 1", pokes.Load())
+	}
+
+	// Filtered out everywhere but one subscription; no key, no lane key.
+	send("", 11, `{"status":"open"}`)
+	if off := <-acked; off != 11 {
+		t.Fatalf("acked %d", off)
+	}
+	got = q.enqueued()
+	if len(got) != 2 || len(got[1]) != 1 || got[1][0].SubscriptionID != all || got[1][0].OrderingKey != nil {
+		t.Fatalf("enqueued %+v", got)
+	}
+}
+
+// A message no subscription takes is acknowledged without a write, and a
+// worker that stops while the write fails leaves its message unacknowledged.
+func TestWebhookEngineAcks(t *testing.T) {
+	apis := &fakeAPIs{apis: map[uuid.UUID]repository.EventApiWithConnection{}}
+	subs := &fakeSubs{list: []model.WebhookSubscription{{ID: uuid.New(), FilterExpression: `status == paid`}}}
+	q := &fakeQueue{fails: 1 << 30}
+	e := newEngine(apis, subs, q, nil, zap.NewNop())
+	e.retryMin = time.Millisecond
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	p := &fakeProvider{}
+	api := webhookAPI(p, "orders")
+	apis.put(api)
+	e.OnConfigChanged(ctx)
+	sub := p.opened()[0]
+
+	acked := make(chan int64, 2)
+	sub.ch <- stream.Message{Value: []byte(`{"status":"open"}`), Offset: 1}.WithAck(func() { acked <- 1 })
+	if off := <-acked; off != 1 {
+		t.Fatalf("acked %d", off)
+	}
+	q.mu.Lock()
+	calls := q.calls
+	q.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("%d writes for a message nobody takes", calls)
+	}
+
+	sub.ch <- stream.Message{Value: []byte(`{"status":"paid"}`), Offset: 2}.WithAck(func() { acked <- 2 })
+	time.Sleep(20 * time.Millisecond)
+	apis.remove(api.ID)
+	e.OnConfigChanged(ctx)
+	if !isClosed(sub) {
+		t.Fatal("the worker did not stop")
+	}
+	select {
+	case off := <-acked:
+		t.Fatalf("acked %d without recording it", off)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+// A message without a value, such as a tombstone, is sent with a null
+// value; one whose value is not JSON cannot be.
+func TestWebhookPayloadValues(t *testing.T) {
+	for _, v := range [][]byte{nil, {}} {
+		body, err := payloadOf(stream.Message{Value: v}, "orders")
+		if err != nil || !strings.Contains(string(body), `"value":null`) {
+			t.Fatalf("value %q: %s (%v)", v, body, err)
+		}
+	}
+	if _, err := payloadOf(stream.Message{Value: []byte("not json")}, "orders"); err == nil {
+		t.Fatal("a value that is not JSON was accepted")
 	}
 }

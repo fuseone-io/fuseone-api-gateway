@@ -5,6 +5,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -15,6 +16,9 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
+
+// maxDeliveriesListed caps a page of the delivery log.
+const maxDeliveriesListed = 500
 
 // WebhookHandler handles webhook subscription CRUD and delivery log retrieval.
 type WebhookHandler struct {
@@ -47,22 +51,49 @@ func (h *WebhookHandler) List(c *gin.Context) {
 
 // Get returns a single webhook subscription by ID.
 func (h *WebhookHandler) Get(c *gin.Context) {
-	whID, err := uuid.Parse(c.Param("whId"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid webhook ID"}})
-		return
-	}
-
-	sub, err := h.repo.GetByID(c.Request.Context(), whID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
-		return
-	}
-	if sub == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "webhook not found"}})
+	sub, ok := h.subscription(c)
+	if !ok {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"data": sub})
+}
+
+// subscription loads the subscription the path names, under its Event
+// API, or answers the request.
+func (h *WebhookHandler) subscription(c *gin.Context) (*model.WebhookSubscription, bool) {
+	eventApiID, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid event api ID"}})
+		return nil, false
+	}
+	whID, err := uuid.Parse(c.Param("whId"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid webhook ID"}})
+		return nil, false
+	}
+	sub, err := h.repo.GetByID(c.Request.Context(), eventApiID, whID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+		return nil, false
+	}
+	if sub == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "webhook not found"}})
+		return nil, false
+	}
+	return sub, true
+}
+
+// validWebhookFields checks the headers and retry policy a request sets.
+func validWebhookFields(headers, policy json.RawMessage) error {
+	if headers != nil {
+		if err := validWebhookHeaders(headers); err != nil {
+			return err
+		}
+	}
+	if policy != nil {
+		return validRetryPolicy(policy)
+	}
+	return nil
 }
 
 type createWebhookRequest struct {
@@ -72,6 +103,7 @@ type createWebhookRequest struct {
 	Headers                 json.RawMessage `json:"headers"`
 	RetryPolicy             json.RawMessage `json:"retry_policy"`
 	IsActive                *bool           `json:"is_active"`
+	Ordered                 bool            `json:"ordered"`
 	FilterExpression        string          `json:"filter_expression"`
 	CircuitBreakerThreshold *int            `json:"circuit_breaker_threshold"`
 }
@@ -89,6 +121,10 @@ func (h *WebhookHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
+	if err := validWebhookFields(req.Headers, req.RetryPolicy); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
 
 	cbThreshold := 5
 	if req.CircuitBreakerThreshold != nil {
@@ -103,6 +139,7 @@ func (h *WebhookHandler) Create(c *gin.Context) {
 		Headers:                 req.Headers,
 		RetryPolicy:             req.RetryPolicy,
 		IsActive:                boolDefault(req.IsActive, true),
+		Ordered:                 req.Ordered,
 		FilterExpression:        req.FilterExpression,
 		CircuitBreakerThreshold: cbThreshold,
 	}
@@ -124,30 +161,24 @@ type updateWebhookRequest struct {
 	Headers                 json.RawMessage `json:"headers"`
 	RetryPolicy             json.RawMessage `json:"retry_policy"`
 	IsActive                *bool           `json:"is_active"`
+	Ordered                 *bool           `json:"ordered"`
 	FilterExpression        *string         `json:"filter_expression"`
 	CircuitBreakerThreshold *int            `json:"circuit_breaker_threshold"`
 }
 
 // Update updates an existing webhook subscription.
 func (h *WebhookHandler) Update(c *gin.Context) {
-	whID, err := uuid.Parse(c.Param("whId"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid webhook ID"}})
-		return
-	}
-
-	existing, err := h.repo.GetByID(c.Request.Context(), whID)
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
-		return
-	}
-	if existing == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "webhook not found"}})
+	existing, ok := h.subscription(c)
+	if !ok {
 		return
 	}
 
 	var req updateWebhookRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	if err := validWebhookFields(req.Headers, req.RetryPolicy); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -170,6 +201,9 @@ func (h *WebhookHandler) Update(c *gin.Context) {
 	if req.IsActive != nil {
 		existing.IsActive = *req.IsActive
 	}
+	if req.Ordered != nil {
+		existing.Ordered = *req.Ordered
+	}
 	if req.FilterExpression != nil {
 		existing.FilterExpression = *req.FilterExpression
 	}
@@ -182,20 +216,20 @@ func (h *WebhookHandler) Update(c *gin.Context) {
 		return
 	}
 
-	idStr := whID.String()
+	idStr := existing.ID.String()
 	h.auditLogger.LogSuccess(c, "update", "webhook_subscription", &idStr, "")
 	c.JSON(http.StatusOK, gin.H{"data": existing})
 }
 
 // Delete deletes a webhook subscription.
 func (h *WebhookHandler) Delete(c *gin.Context) {
-	whID, err := uuid.Parse(c.Param("whId"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid webhook ID"}})
+	sub, ok := h.subscription(c)
+	if !ok {
 		return
 	}
+	whID := sub.ID
 
-	if err := h.repo.Delete(c.Request.Context(), whID); err != nil {
+	if err := h.repo.Delete(c.Request.Context(), sub.EventApiID, whID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -207,20 +241,19 @@ func (h *WebhookHandler) Delete(c *gin.Context) {
 
 // ListDeliveries returns the delivery log for a webhook subscription.
 func (h *WebhookHandler) ListDeliveries(c *gin.Context) {
-	whID, err := uuid.Parse(c.Param("whId"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid webhook ID"}})
+	sub, ok := h.subscription(c)
+	if !ok {
 		return
 	}
 
 	limit := 50
 	if l := c.Query("limit"); l != "" {
 		if parsed, err := strconv.Atoi(l); err == nil && parsed > 0 {
-			limit = parsed
+			limit = min(parsed, maxDeliveriesListed)
 		}
 	}
 
-	items, err := h.repo.ListDeliveries(c.Request.Context(), whID, limit)
+	items, err := h.repo.ListDeliveries(c.Request.Context(), sub.ID, limit)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
@@ -233,13 +266,13 @@ func (h *WebhookHandler) ListDeliveries(c *gin.Context) {
 
 // ResetCircuitBreaker resets the circuit breaker for a webhook subscription.
 func (h *WebhookHandler) ResetCircuitBreaker(c *gin.Context) {
-	whID, err := uuid.Parse(c.Param("whId"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid webhook ID"}})
+	sub, ok := h.subscription(c)
+	if !ok {
 		return
 	}
+	whID := sub.ID
 
-	if err := h.repo.ResetCircuitBreaker(c.Request.Context(), whID); err != nil {
+	if err := h.repo.ResetCircuitBreaker(c.Request.Context(), sub.EventApiID, whID); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -249,18 +282,32 @@ func (h *WebhookHandler) ResetCircuitBreaker(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }
 
-// RetryDelivery re-queues a failed delivery for retry.
+// RetryDelivery sends a failed or skipped delivery again, with its
+// policy's attempts anew.
 func (h *WebhookHandler) RetryDelivery(c *gin.Context) {
+	sub, ok := h.subscription(c)
+	if !ok {
+		return
+	}
 	dlvID, err := uuid.Parse(c.Param("dlvId"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid delivery ID"}})
 		return
 	}
 
-	if err := h.repo.RetryDelivery(c.Request.Context(), dlvID); err != nil {
+	switch err := h.repo.RetryDelivery(c.Request.Context(), sub.ID, dlvID); {
+	case errors.Is(err, repository.ErrDeliveryNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	case errors.Is(err, repository.ErrDeliveryNotRetryable):
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	case err != nil:
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
 
+	idStr := sub.ID.String()
+	h.auditLogger.LogSuccess(c, "retry_delivery", "webhook_subscription", &idStr, "delivery "+dlvID.String())
 	c.JSON(http.StatusOK, gin.H{"ok": true})
 }

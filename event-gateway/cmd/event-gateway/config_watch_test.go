@@ -122,10 +122,11 @@ func TestConnectionEditTakesEffectWithoutRestart(t *testing.T) {
 	if !ok {
 		t.Fatal("not routed")
 	}
+	webhooks := repository.NewWebhookRepository(db, log)
 	w := configWatch{
 		listener: repository.NewPGListener(db, log),
 		configs:  configs,
-		webhooks: webhook.NewEngine(configs, repository.NewWebhookRepository(db, log), metrics.NewCollector(), log),
+		webhooks: webhook.NewEngine(configs, webhooks, webhook.NewSender(webhooks, metrics.NewCollector(), log), log),
 		schemas:  schema.NewValidator(repo, log),
 		logger:   log,
 	}

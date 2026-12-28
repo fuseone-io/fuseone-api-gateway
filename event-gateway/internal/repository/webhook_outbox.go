@@ -1,0 +1,188 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+package repository
+
+import (
+	"context"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+)
+
+// The delivery log is also the webhooks' outbox: each message becomes one
+// pending delivery per subscription, with the body to send, before its
+// position is committed. Senders claim due deliveries, and a delivery
+// stays pending, holding its lane on ordered subscriptions, until it
+// succeeds, fails for good or is skipped.
+
+// NewDelivery is a message to send to one subscription.
+type NewDelivery struct {
+	SubscriptionID uuid.UUID
+	EventApiID     uuid.UUID
+	Partition      int32
+	Offset         int64
+	// OrderingKey is the message key: an ordered subscription sends one
+	// message at a time per key, and per subscription without one (nil).
+	OrderingKey []byte
+	Payload     []byte
+}
+
+// OutboxDelivery is a claimed delivery.
+type OutboxDelivery struct {
+	ID             uuid.UUID
+	SubscriptionID uuid.UUID
+	EventApiID     uuid.UUID
+	// Attempts made before this one.
+	Attempts int
+	Payload  []byte
+}
+
+// Enqueue records a message's deliveries in one transaction, due now.
+func (r *WebhookRepository) Enqueue(ctx context.Context, deliveries []NewDelivery) error {
+	if len(deliveries) == 0 {
+		return nil
+	}
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		batch := &pgx.Batch{}
+		for _, d := range deliveries {
+			batch.Queue(`INSERT INTO webhook_deliveries
+				(subscription_id, event_api_id, kafka_partition, kafka_offset, status, attempts,
+				 next_retry_at, payload, ordering_key)
+				VALUES ($1, $2, $3, $4, 'pending', 0, now(), $5, $6)`,
+				d.SubscriptionID, d.EventApiID, d.Partition, d.Offset, d.Payload, d.OrderingKey)
+		}
+		return tx.SendBatch(ctx, batch).Close()
+	})
+}
+
+// ClaimDue takes up to limit pending deliveries that are due, and holds
+// them for lease: a sender that stops before marking one leaves it due
+// again after the lease. On ordered subscriptions only the oldest pending
+// delivery of each lane is due.
+func (r *WebhookRepository) ClaimDue(ctx context.Context, limit int, lease time.Duration) ([]OutboxDelivery, error) {
+	rows, err := r.pool.Query(ctx, `
+		UPDATE webhook_deliveries d SET next_retry_at = now() + make_interval(secs => $2)
+		WHERE d.id IN (
+			SELECT c.id FROM webhook_deliveries c
+			JOIN webhook_subscriptions s ON s.id = c.subscription_id
+			WHERE c.status = 'pending' AND c.next_retry_at <= now()
+			  AND (NOT s.ordered OR NOT EXISTS (
+				SELECT 1 FROM webhook_deliveries e
+				WHERE e.subscription_id = c.subscription_id AND e.status = 'pending'
+				  AND e.ordering_key IS NOT DISTINCT FROM c.ordering_key AND e.seq < c.seq))
+			ORDER BY c.next_retry_at, c.seq
+			LIMIT $1
+			FOR UPDATE OF c SKIP LOCKED)
+		RETURNING d.id, d.subscription_id, d.event_api_id, d.attempts, d.payload`,
+		limit, lease.Seconds())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OutboxDelivery
+	for rows.Next() {
+		var d OutboxDelivery
+		if err := rows.Scan(&d.ID, &d.SubscriptionID, &d.EventApiID, &d.Attempts, &d.Payload); err != nil {
+			return nil, err
+		}
+		out = append(out, d)
+	}
+	return out, rows.Err()
+}
+
+func statusOrNull(code int) *int {
+	if code == 0 {
+		return nil
+	}
+	return &code
+}
+
+// MarkDelivered records a successful attempt. The body is dropped: a
+// delivered message is not sent again.
+func (r *WebhookRepository) MarkDelivered(ctx context.Context, id uuid.UUID, statusCode int) error {
+	_, err := r.pool.Exec(ctx, `UPDATE webhook_deliveries
+		SET status = 'success', attempts = attempts + 1, last_status_code = $2, last_error = NULL,
+		    next_retry_at = NULL, completed_at = now(), payload = NULL
+		WHERE id = $1`, id, statusOrNull(statusCode))
+	return err
+}
+
+// MarkRetry records a failed attempt and when to try again.
+func (r *WebhookRepository) MarkRetry(ctx context.Context, id uuid.UUID, statusCode int, errMsg string, at time.Time) error {
+	_, err := r.pool.Exec(ctx, `UPDATE webhook_deliveries
+		SET attempts = attempts + 1, last_status_code = $2, last_error = $3, next_retry_at = $4
+		WHERE id = $1`, id, statusOrNull(statusCode), errMsg, at)
+	return err
+}
+
+// MarkFailed records the last failed attempt. The body stays for a
+// manual retry.
+func (r *WebhookRepository) MarkFailed(ctx context.Context, id uuid.UUID, statusCode int, errMsg string) error {
+	_, err := r.pool.Exec(ctx, `UPDATE webhook_deliveries
+		SET status = 'failed', attempts = attempts + 1, last_status_code = $2, last_error = $3,
+		    next_retry_at = NULL, completed_at = now()
+		WHERE id = $1`, id, statusOrNull(statusCode), errMsg)
+	return err
+}
+
+// MarkSkipped records a delivery that was not attempted, and why. The
+// body stays for a manual retry.
+func (r *WebhookRepository) MarkSkipped(ctx context.Context, id uuid.UUID, reason string) error {
+	_, err := r.pool.Exec(ctx, `UPDATE webhook_deliveries
+		SET status = 'skipped', reason = $2, next_retry_at = NULL, completed_at = now()
+		WHERE id = $1`, id, reason)
+	return err
+}
+
+// RecordFailure counts a delivery that failed for good. At the
+// subscription's threshold the circuit opens, or opens again after a
+// failed probe, for a new cooldown.
+func (r *WebhookRepository) RecordFailure(ctx context.Context, subID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE webhook_subscriptions SET
+		consecutive_failures = consecutive_failures + 1,
+		circuit_status = CASE WHEN consecutive_failures + 1 >= COALESCE(NULLIF(circuit_breaker_threshold, 0), 5)
+			THEN 'open' ELSE circuit_status END,
+		circuit_opened_at = CASE WHEN consecutive_failures + 1 >= COALESCE(NULLIF(circuit_breaker_threshold, 0), 5)
+			THEN now() ELSE circuit_opened_at END
+		WHERE id = $1`, subID)
+	return err
+}
+
+// RecordSuccess closes the circuit.
+func (r *WebhookRepository) RecordSuccess(ctx context.Context, subID uuid.UUID) error {
+	_, err := r.pool.Exec(ctx, `UPDATE webhook_subscriptions
+		SET consecutive_failures = 0, circuit_status = 'closed', circuit_opened_at = NULL
+		WHERE id = $1 AND (consecutive_failures <> 0 OR circuit_status <> 'closed')`, subID)
+	return err
+}
+
+// TryProbe lets one delivery through a circuit that is open, or half-open
+// with no answer from its probe, once the cooldown is over. The circuit
+// becomes half-open with a new cooldown, so a probe that never reports
+// is replaced after it. It reports whether this caller got the probe.
+func (r *WebhookRepository) TryProbe(ctx context.Context, subID uuid.UUID, cooldown time.Duration) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE webhook_subscriptions
+		SET circuit_status = 'half-open', circuit_opened_at = now()
+		WHERE id = $1 AND circuit_status IN ('open', 'half-open')
+		  AND (circuit_opened_at IS NULL OR circuit_opened_at <= now() - make_interval(secs => $2))`,
+		subID, cooldown.Seconds())
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// PurgeCompleted deletes up to limit deliveries that ended before before.
+// Pending deliveries stay.
+func (r *WebhookRepository) PurgeCompleted(ctx context.Context, before time.Time, limit int) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `DELETE FROM webhook_deliveries WHERE id IN (
+		SELECT id FROM webhook_deliveries
+		WHERE status <> 'pending' AND completed_at < $1
+		LIMIT $2)`, before, limit)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}

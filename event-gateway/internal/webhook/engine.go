@@ -5,10 +5,11 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"sync"
+	"time"
 
-	"github.com/fuseone/event-gateway/internal/metrics"
 	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/service"
@@ -28,14 +29,25 @@ type subscriptionSource interface {
 	ListActiveByEventApiID(ctx context.Context, eventApiID uuid.UUID) ([]model.WebhookSubscription, error)
 }
 
+// deliveryQueue records the deliveries the Sender sends.
+type deliveryQueue interface {
+	Enqueue(ctx context.Context, deliveries []repository.NewDelivery) error
+}
+
+const enqueueRetryMax = 5 * time.Second
+
 // Engine manages webhook delivery for all active Event APIs.
-// It runs one stream consumer per webhook-enabled Event API and dispatches
-// messages to all active webhook subscriptions.
+// It runs one stream consumer per webhook-enabled Event API, and records
+// each message as a delivery to each active webhook subscription before
+// it acknowledges the message; the Sender sends them.
 type Engine struct {
-	apis       apiSource
-	subs       subscriptionSource
-	dispatcher *Dispatcher
-	logger     *zap.Logger
+	apis   apiSource
+	subs   subscriptionSource
+	queue  deliveryQueue
+	poke   func()
+	logger *zap.Logger
+	// retryMin is the first wait after a failed write.
+	retryMin time.Duration
 
 	// reconciling serializes the changes to workers; mu guards the map,
 	// which a worker also updates when its stream ends.
@@ -70,19 +82,24 @@ func specOf(api *repository.EventApiWithConnection) workerSpec {
 func NewEngine(
 	configMgr *service.ConfigManager,
 	webhookRepo *repository.WebhookRepository,
-	collector *metrics.Collector,
+	sender *Sender,
 	logger *zap.Logger,
 ) *Engine {
-	return newEngine(configMgr, webhookRepo, NewDispatcher(webhookRepo, collector, logger), logger)
+	return newEngine(configMgr, webhookRepo, webhookRepo, sender.Poke, logger)
 }
 
-func newEngine(apis apiSource, subs subscriptionSource, dispatcher *Dispatcher, logger *zap.Logger) *Engine {
+func newEngine(apis apiSource, subs subscriptionSource, queue deliveryQueue, poke func(), logger *zap.Logger) *Engine {
+	if poke == nil {
+		poke = func() {}
+	}
 	return &Engine{
-		apis:       apis,
-		subs:       subs,
-		dispatcher: dispatcher,
-		logger:     logger,
-		workers:    make(map[uuid.UUID]*worker),
+		apis:     apis,
+		subs:     subs,
+		queue:    queue,
+		poke:     poke,
+		logger:   logger,
+		retryMin: 100 * time.Millisecond,
+		workers:  make(map[uuid.UUID]*worker),
 	}
 }
 
@@ -228,36 +245,101 @@ func (e *Engine) startWorker(parentCtx context.Context, api *repository.EventApi
 				if !ok {
 					return
 				}
-				e.dispatchToSubscribers(ctx, id, slug, msg)
-				// Deliveries run on their own: the group moves on once
-				// they started.
+				if !e.record(ctx, id, slug, msg) {
+					// Stopped before the deliveries were recorded: the
+					// message comes again to the next worker.
+					return
+				}
 				msg.Ack()
 			}
 		}
 	}()
 }
 
-// dispatchToSubscribers sends a message to all active webhook subscribers for the Event API.
-func (e *Engine) dispatchToSubscribers(ctx context.Context, eventApiID uuid.UUID, slug string, msg stream.Message) {
+// record writes a message's deliveries, one per active subscription its
+// filter lets through, retrying until the write succeeds. It reports
+// false when ctx ended first.
+func (e *Engine) record(ctx context.Context, eventApiID uuid.UUID, slug string, msg stream.Message) bool {
+	wait := e.retryMin
+	for {
+		err := e.enqueue(ctx, eventApiID, slug, msg)
+		if err == nil {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		e.logger.Error("record webhook deliveries", zap.Error(err),
+			zap.String("slug", slug), zap.Int32("partition", msg.Partition), zap.Int64("offset", msg.Offset))
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(wait):
+		}
+		wait = min(2*wait, enqueueRetryMax)
+	}
+}
+
+func (e *Engine) enqueue(ctx context.Context, eventApiID uuid.UUID, slug string, msg stream.Message) error {
 	subs, err := e.subs.ListActiveByEventApiID(ctx, eventApiID)
 	if err != nil {
-		e.logger.Error("list subscribers for dispatch", zap.Error(err))
-		return
+		return fmt.Errorf("list subscriptions: %w", err)
 	}
-
+	var deliveries []repository.NewDelivery
+	var body []byte
 	for _, sub := range subs {
-		// Apply event filter if configured
 		if sub.FilterExpression != "" && !MatchesFilter(sub.FilterExpression, msg.Value) {
-			e.logger.Debug("event filtered out",
-				zap.String("subscription_id", sub.ID.String()),
-				zap.String("filter", sub.FilterExpression),
-			)
 			continue
 		}
-		// Dispatch each subscriber in its own goroutine for parallelism
-		sub := sub
-		go e.dispatcher.Deliver(ctx, sub, msg, slug)
+		if body == nil {
+			if body, err = payloadOf(msg, slug); err != nil {
+				// Not a message the webhook body can carry: there is
+				// nothing to retry.
+				e.logger.Warn("webhook message dropped", zap.Error(err),
+					zap.String("slug", slug), zap.Int32("partition", msg.Partition), zap.Int64("offset", msg.Offset))
+				return nil
+			}
+		}
+		var key []byte
+		if len(msg.Key) > 0 {
+			key = msg.Key
+		}
+		deliveries = append(deliveries, repository.NewDelivery{
+			SubscriptionID: sub.ID,
+			EventApiID:     eventApiID,
+			Partition:      msg.Partition,
+			Offset:         msg.Offset,
+			OrderingKey:    key,
+			Payload:        body,
+		})
 	}
+	if len(deliveries) == 0 {
+		return nil
+	}
+	if err := e.queue.Enqueue(ctx, deliveries); err != nil {
+		return err
+	}
+	e.poke()
+	return nil
+}
+
+func payloadOf(msg stream.Message, slug string) ([]byte, error) {
+	payload := WebhookPayload{
+		Key:       string(msg.Key),
+		Value:     msg.Value,
+		Partition: msg.Partition,
+		Offset:    msg.Offset,
+		Timestamp: msg.Timestamp.UTC().Format(time.RFC3339),
+		Topic:     msg.Topic,
+		Slug:      slug,
+	}
+	if len(msg.Value) == 0 {
+		payload.Value = json.RawMessage("null")
+	}
+	if len(msg.Headers) > 0 {
+		payload.Headers = msg.Headers
+	}
+	return json.Marshal(payload)
 }
 
 func (e *Engine) stopWorker(id uuid.UUID) {

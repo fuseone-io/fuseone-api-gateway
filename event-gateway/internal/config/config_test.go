@@ -16,6 +16,8 @@ var testKafka = StreamDefaults{
 	MaxMessageBytes: 1048576, SSEKeepAliveMs: 15000,
 }
 
+var testWebhook = WebhookConfig{DeliveryRetentionDays: 7}
+
 func TestGatewayKeyFromTheEnvironment(t *testing.T) {
 	t.Setenv("FUSEONE_EVENT_GATEWAY_KEY", strings.Repeat("k", 32))
 	t.Setenv("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN", testToken)
@@ -43,7 +45,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 		"short UTF-8": strings.Repeat("é", 31),
 		"line break":  strings.Repeat("k", 32) + "\nnext",
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}, Kafka: testKafka}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -59,7 +61,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 }
 
 func TestGatewayKeyCountsCharacters(t *testing.T) {
-	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}, Kafka: testKafka}
+	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid 32-character key refused: %v", err)
 	}
@@ -166,6 +168,29 @@ func TestValidateChecksTheStreamSettings(t *testing.T) {
 		}
 		if !strings.Contains(err.Error(), tc.env) {
 			t.Errorf("%s: %v does not name %s", name, err, tc.env)
+		}
+	}
+}
+
+// Finished webhook deliveries are kept a week by default, between a day
+// and a year.
+func TestWebhookDeliveryRetention(t *testing.T) {
+	setSecrets(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Webhook.DeliveryRetentionDays != 7 {
+		t.Fatalf("default retention %d days, want 7", cfg.Webhook.DeliveryRetentionDays)
+	}
+	t.Setenv("WEBHOOK_DELIVERY_RETENTION_DAYS", "30")
+	if cfg, err = Load(); err != nil || cfg.Webhook.DeliveryRetentionDays != 30 {
+		t.Fatalf("retention from the environment: %+v (%v)", cfg.Webhook, err)
+	}
+	for _, days := range []int{0, 366} {
+		cfg.Webhook.DeliveryRetentionDays = days
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_DELIVERY_RETENTION_DAYS") {
+			t.Fatalf("%d days: %v", days, err)
 		}
 	}
 }
