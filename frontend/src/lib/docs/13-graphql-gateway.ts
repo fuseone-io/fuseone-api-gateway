@@ -22,7 +22,7 @@ export const graphqlGatewayCategory: DocCategory = {
         {
           id: "o-que-e",
           title: "O que é o GraphQL Gateway",
-          body: `O gateway pode encaminhar chamadas HTTP ao seu servidor GraphQL e aplicar políticas na rota. O servidor continua responsável por autorizar cada operação e cada campo. Os filtros de operação do editor ainda não oferecem essa separação.`,
+          body: `O gateway pode encaminhar chamadas HTTP ao seu servidor GraphQL e aplicar políticas na rota. O servidor continua responsável por autorizar cada operação e cada campo. Os filtros por operação selecionam o flow e suas políticas.`,
         },
         {
           id: "como-funciona",
@@ -52,7 +52,7 @@ Use os plugins \`graphql-depth-limit\` e \`graphql-complexity\` para limitar o c
           title: "Matching de Operações GraphQL",
           body: `Em **GraphQL Matching**, um flow aceita só as operações que você descreve:
 
-- **Operation**: \`query\` ou \`mutation\`. *Any* aceita as duas.
+- **Operation**: \`query\` ou \`mutation\`. *Any* deixa o tipo livre e aplica as outras condições preenchidas.
 - **Operation Name**: o nome da operação, como \`GetUser\` em \`query GetUser { ... }\`.
 - **Root Fields**: os campos que a operação pode selecionar na raiz. A operação é aceita só se **todos** os campos raiz dela estiverem na lista. Os fragments da raiz contam pelos campos que selecionam, e os aliases não mudam o nome do campo.
 
@@ -60,12 +60,12 @@ Os campos preenchidos precisam valer juntos. Um flow com filtro é avaliado ante
 
 O API Gateway lê a operação:
 
-- dos parâmetros \`query\` e \`operationName\` de um \`GET\`;
+- dos parâmetros \`query\` e \`operationName\` de um \`GET\` sem corpo e sem Content-Type \`application/json\` ou \`application/graphql\`;
 - do corpo de um \`POST\` \`application/json\` (campos \`query\` e \`operationName\`) ou \`application/graphql\`, até 1 MiB.
 
 Com várias operações no documento, vale a que o \`operationName\` indica. Uma requisição que o servidor poderia ler de outro jeito não é aceita por nenhum filtro. Isso vale para várias operações sem \`operationName\`, um \`query\` ou \`operationName\` repetido, um \`POST\` que também os traga na URL, um lote (array JSON) e um documento que não é GraphQL válido.
 
-Subscriptions não são filtradas. O deploy recusa um flow com a operação \`subscription\`, ou com um nome que não seja um nome GraphQL válido, com o erro \`GRAPHQL_MATCH_INVALID\` (HTTP 422), e nada é publicado.`,
+O deploy recusa o filtro explícito \`subscription\`, nomes inválidos e campos de filtro desconhecidos com HTTP 422 (\`GRAPHQL_MATCH_INVALID\`). Use \`root_fields\` no JSON. Em *Any*, uma operação \`subscription\` enviada por HTTP também pode satisfazer as condições de nome e campos raiz.`,
         },
         {
           id: "exemplos-roteamento",

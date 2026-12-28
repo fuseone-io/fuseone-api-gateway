@@ -86,7 +86,7 @@ export function GraphQLMatchFields({ value, onChange, readOnly = false }: GraphQ
       {value?.operation === "subscription" && (
         <p className="flex items-start gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-700 dark:text-amber-400">
           <TriangleAlert className="h-3.5 w-3.5 shrink-0 mt-px" />
-          Subscriptions nao sao filtradas: o deploy recusa este flow. Escolha Query, Mutation ou Any.
+          O deploy recusa o filtro explicito de subscription. Escolha Query, Mutation ou Any.
         </p>
       )}
     </div>

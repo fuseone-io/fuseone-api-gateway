@@ -252,3 +252,32 @@ func TestDeployAcceptsAnEmptyGraphQLMatch(t *testing.T) {
 		})
 	}
 }
+
+// API clients may use JSON directly. A bad filter must never turn into a
+// successful deployment with a missing or incomplete condition.
+func TestReview153RefusesInvalidGraphQLFields(t *testing.T) {
+	for name, filter := range map[string]string{
+		"misspelled only field": `{"rootFields":["users"]}`,
+		"partly recognized":     `{"operation":"query","rootFields":["users"]}`,
+		"null list item":        `{"root_fields":[null]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newGraphQLFixture(t)
+			api := f.api(t, filter)
+			_, err := f.svc.Deploy(f.ctx, api.ID, f.env, nil)
+			if !errors.Is(err, ErrGraphQLMatchInvalid) || f.count(t, "routes") != 0 || f.count(t, "services") != 0 {
+				t.Fatalf("deploy error=%v, services=%d, routes=%s", err, f.count(t, "services"), jsonOf(t, f.routes(t)))
+			}
+		})
+	}
+}
+
+func TestReview153FilterKeyMatchesPublishedKey(t *testing.T) {
+	f := newGraphQLFixture(t)
+	api := f.api(t, `{"operation":"query"}`)
+	edited := strings.Replace(string(api.Definition), `"graphql":`, `"GraphQL":`, 1)
+	_, err := f.svc.DeploySnapshot(f.ctx, api.ID, f.env, nil, json.RawMessage(edited))
+	if !errors.Is(err, ErrGraphQLMatchInvalid) || f.count(t, "routes") != 0 || f.count(t, "services") != 0 {
+		t.Fatalf("deploy error=%v, services=%d, routes=%s", err, f.count(t, "services"), jsonOf(t, f.routes(t)))
+	}
+}

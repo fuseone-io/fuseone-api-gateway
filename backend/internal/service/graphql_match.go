@@ -4,6 +4,7 @@
 package service
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,11 +20,11 @@ var ErrGraphQLMatchInvalid = errors.New("invalid GraphQL filter")
 // graphqlName is a GraphQL Name, as operation names and fields are written.
 var graphqlName = regexp.MustCompile(`^[_A-Za-z][_0-9A-Za-z]*$`)
 
-// graphqlMatch is a flow entrypoint's GraphQL filter, as the editor saves it.
+// graphqlMatch contains the normalized conditions to publish.
 type graphqlMatch struct {
-	Operation  string   `json:"operation"`
-	Name       string   `json:"name"`
-	RootFields []string `json:"root_fields"`
+	Operation  string
+	Name       string
+	RootFields []string
 }
 
 // readGraphQLMatch reads and checks a flow's filter, nil when it sets
@@ -32,19 +33,27 @@ func readGraphQLMatch(raw json.RawMessage) (*graphqlMatch, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil, nil
 	}
-	var m graphqlMatch
-	if err := json.Unmarshal(raw, &m); err != nil {
+	// Unknown conditions must not disappear during deployment. In particular
+	// rootFields is not root_fields, and null is not a blank editor entry.
+	var input struct {
+		Operation  string    `json:"operation"`
+		Name       string    `json:"name"`
+		RootFields []*string `json:"root_fields"`
+	}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&input); err != nil {
 		return nil, fmt.Errorf("unreadable filter: %v", err)
 	}
-	m.Operation = strings.TrimSpace(m.Operation)
-	m.Name = strings.TrimSpace(m.Name)
-	fields := make([]string, 0, len(m.RootFields))
-	for _, f := range m.RootFields {
-		if f = strings.TrimSpace(f); f != "" {
-			fields = append(fields, f)
+	m := graphqlMatch{Operation: strings.TrimSpace(input.Operation), Name: strings.TrimSpace(input.Name)}
+	for i, f := range input.RootFields {
+		if f == nil {
+			return nil, fmt.Errorf("root_fields[%d] must be a string", i)
+		}
+		if name := strings.TrimSpace(*f); name != "" {
+			m.RootFields = append(m.RootFields, name)
 		}
 	}
-	m.RootFields = fields
 	switch m.Operation {
 	case "", "query", "mutation":
 	case "subscription":
@@ -88,17 +97,22 @@ func (m *graphqlMatch) vars() [][]interface{} {
 func refuseInvalidGraphQLMatch(definition json.RawMessage) error {
 	var def struct {
 		Flows []struct {
-			Name       string `json:"name"`
-			Entrypoint struct {
-				GraphQL json.RawMessage `json:"graphql"`
-			} `json:"entrypoint"`
+			Name       string                     `json:"name"`
+			Entrypoint map[string]json.RawMessage `json:"entrypoint"`
 		} `json:"flows"`
 	}
 	if err := json.Unmarshal(definition, &def); err != nil {
 		return fmt.Errorf("parsing definition: %w", err)
 	}
 	for _, f := range def.Flows {
-		if _, err := readGraphQLMatch(f.Entrypoint.GraphQL); err != nil {
+		// Publication reads the case-sensitive map key "graphql". A struct
+		// field here would validate "GraphQL" and then lose it on publication.
+		for key := range f.Entrypoint {
+			if strings.EqualFold(key, "graphql") && key != "graphql" {
+				return fmt.Errorf("flow %q: %w: use graphql instead of %q", f.Name, ErrGraphQLMatchInvalid, key)
+			}
+		}
+		if _, err := readGraphQLMatch(f.Entrypoint["graphql"]); err != nil {
 			return fmt.Errorf("flow %q: %w: %v", f.Name, ErrGraphQLMatchInvalid, err)
 		}
 	}
