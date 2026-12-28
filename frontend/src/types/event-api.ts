@@ -129,8 +129,6 @@ export interface EventApiPermission {
   can_produce: boolean
   can_consume: boolean
   can_stream: boolean
-  rate_limit: number
-  rate_window_sec: number
   created_at: string
   updated_at: string
 }
@@ -140,6 +138,4 @@ export interface UpsertPermissionRequest {
   can_produce?: boolean
   can_consume?: boolean
   can_stream?: boolean
-  rate_limit?: number
-  rate_window_sec?: number
 }

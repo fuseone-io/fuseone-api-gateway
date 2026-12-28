@@ -140,6 +140,17 @@ engine URL.
 {{- end }}
 
 {{/*
+Secret with the Event Gateway key (`gateway-key`), "" when none is set.
+*/}}
+{{- define "fuseone.eventGateway.keySecretName" -}}
+{{- if .Values.eventGateway.secrets.gatewayKeySecret -}}
+{{- .Values.eventGateway.secrets.gatewayKeySecret -}}
+{{- else if .Values.eventGateway.secrets.gatewayKey -}}
+{{- printf "%s-event-gateway-key" (include "fuseone.fullname" .) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Event Gateway internal URL
 */}}
 {{- define "fuseone.eventGateway.url" -}}

@@ -66,6 +66,9 @@ nats:
 | \`DB_NAME\` | \`fuseone_gateway\` | Nome do banco de dados |
 | \`DB_USER\` | \`gateway\` | Usuário do banco |
 | \`DB_PASSWORD\` | \`gateway\` | Senha do banco |
+| \`FUSEONE_EVENT_GATEWAY_KEY\` | — | **Obrigatória.** Chave que o API Gateway envia em toda requisição de Event API; o mesmo valor vai no serviço \`fuseone-gw\`. Mínimo de 32 caracteres (\`openssl rand -hex 32\`) |
+
+> **Ao atualizar uma instalação sem a chave**, configure o mesmo valor no Event Gateway e nos data planes. Atualize o backend, reinicie os dois serviços com a chave e publique cada Event API novamente no ambiente de origem. As rotas antigas recebem 401 até a republicação.
 
 > O Event Gateway compartilha o mesmo PostgreSQL do backend. Ele lê as configs das Event APIs e recebe notificações de mudança via \`LISTEN/NOTIFY\`.`,
     },
@@ -96,7 +99,8 @@ eventGateway:
 
 \`\`\`bash
 helm upgrade --install fuseone ./charts/fuseone \\
-  --set eventGateway.enabled=true
+  --set eventGateway.enabled=true \\
+  --set eventGateway.secrets.gatewayKey=$(openssl rand -hex 32)
 \`\`\`
 
 O chart cria automaticamente:
@@ -104,6 +108,7 @@ O chart cria automaticamente:
 - **Service** ClusterIP na porta 8090
 - **ConfigMap** com variáveis do PostgreSQL
 - **Secret** com credenciais do banco
+- **Secret** \`<release>-event-gateway-key\` com a chave, lida pelo Event Gateway e pelos data planes (ou use \`eventGateway.secrets.gatewayKeySecret\` com um Secret seu, chave \`gateway-key\`). Data planes em outra release recebem o mesmo valor ou o mesmo Secret.
 
 > **NATS no Kubernetes:** Use o [NATS Helm chart oficial](https://github.com/nats-io/k8s/tree/main/helm/charts/nats) para deploy do servidor NATS. O Event Gateway se conecta via URL configurada na conexão do dashboard.`,
     },
