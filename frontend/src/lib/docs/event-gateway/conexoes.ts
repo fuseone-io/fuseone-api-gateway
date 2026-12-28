@@ -73,9 +73,10 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | **Nome** | Sim | Nome identificador da conexão |
 | **Descrição** | Não | Descrição do servidor |
 | **URLs NATS** | Sim | Lista de URLs separadas por vírgula (ex: \`nats://server:4222\`) |
-| **Token** | Não | Token de autenticação simples |
-| **NKey Seed** | Não | Seed NKey para autenticação Ed25519 (formato \`SUAA...\`) |
-| **Credenciais** | Não | Conteúdo do arquivo \`.creds\` (JWT + NKey) |
+| **Autenticação** | Sim | Nenhuma, Token, NKey seed ou Credenciais (.creds): uma por conexão |
+| **Token** | Com Token | Token de autenticação simples |
+| **NKey Seed** | Com NKey seed | Seed NKey de usuário para autenticação Ed25519 (formato \`SUAA...\`) |
+| **Credenciais** | Com Credenciais | Conteúdo do arquivo \`.creds\` (JWT do usuário + NKey seed) |
 | **JetStream** | Não | Habilita persistência e consumers duráveis |
 | **TLS** | Não | Conecta com TLS. URLs \`tls://\` também ativam TLS |
 | **Certificado da CA** | Não | CA em PEM que verifica o servidor (com TLS). Vazio usa as CAs do sistema |
@@ -100,6 +101,10 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 1. **Token** — autenticação simples com string compartilhada
 2. **NKey** — autenticação Ed25519 com par de chaves (mais seguro, sem compartilhar segredos)
 3. **Credentials (.creds)** — arquivo que combina JWT do usuário + NKey (para NATS com Account Server)
+
+Cada conexão usa um só método. Ao trocar de método e salvar, o valor guardado do método anterior é apagado.
+
+**Credenciais (.creds):** cole o arquivo inteiro, como o \`nsc\` gera, com o bloco do JWT e o da NKey seed. O backend confere que o JWT é do usuário da seed. O Event Gateway usa o conteúdo em memória, então não há arquivo para montar no container. Como os outros segredos da conexão, ele nunca é exibido depois de salvo e é guardado selado quando \`GATEWAY_CONFIG_KEY\` está definida. Conexões que guardavam um caminho de arquivo precisam do conteúdo colado de novo: até lá, o Event Gateway não conecta por elas, e o erro diz o que falta.
 
 > **Auto-criação de streams:** Quando JetStream está habilitado, o Event Gateway cria automaticamente o stream NATS se ele não existir. O nome é derivado do subject: \`orders.events\` → stream \`ORDERS_EVENTS\`.`,
     },

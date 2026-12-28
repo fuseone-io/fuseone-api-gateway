@@ -57,15 +57,18 @@ import { useKafkaStore } from "@/stores/kafka-store"
 import type { KafkaConnection } from "@/types/kafka"
 import {
   SASL_MECHANISMS,
+  NATS_AUTH_METHODS,
   SECURITY_PROTOCOLS,
   buildConnectionPayload,
   connectionUsesTLS,
   emptyConnectionForm,
   formFromConnection,
   isSaslProtocol,
+  natsAuthMissing,
   splitList,
   storedSecrets,
   type ConnectionForm,
+  type NatsAuth,
 } from "@/lib/connection-form"
 
 export default function KafkaConnectionsPage() {
@@ -109,6 +112,10 @@ export default function KafkaConnectionsPage() {
     }
     if (form.connection_type === "nats" && splitList(form.nats_urls).length === 0) {
       toast.error(t("natsUrlsRequired"))
+      return
+    }
+    if (natsAuthMissing(form, stored)) {
+      toast.error(t("natsAuthRequired"))
       return
     }
     const payload = buildConnectionPayload(form)
@@ -412,39 +419,66 @@ export default function KafkaConnectionsPage() {
                 </div>
 
                 <div className="space-y-2">
-                  <Label htmlFor="conn-nats-token">{t("natsToken")}</Label>
-                  <Input
-                    id="conn-nats-token"
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder={stored.nats_token ? t("secretStored") : t("natsTokenPlaceholder")}
-                    value={form.nats_token}
-                    onChange={(e) => setForm((f) => ({ ...f, nats_token: e.target.value }))}
-                  />
+                  <Label htmlFor="conn-nats-auth">{t("natsAuth")}</Label>
+                  <Select
+                    value={form.nats_auth}
+                    onValueChange={(v) => setForm((f) => ({ ...f, nats_auth: v as NatsAuth }))}
+                  >
+                    <SelectTrigger id="conn-nats-auth">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {NATS_AUTH_METHODS.map((m) => (
+                        <SelectItem key={m} value={m}>{t(`natsAuthMethods.${m}`)}</SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
                 </div>
 
-                <div className="space-y-2">
-                  <Label htmlFor="conn-nats-nkey">{t("natsNkeySeed")}</Label>
-                  <Input
-                    id="conn-nats-nkey"
-                    type="password"
-                    autoComplete="new-password"
-                    placeholder={stored.nats_nkey_seed ? t("secretStored") : t("natsNkeySeedPlaceholder")}
-                    value={form.nats_nkey_seed}
-                    onChange={(e) => setForm((f) => ({ ...f, nats_nkey_seed: e.target.value }))}
-                  />
-                </div>
+                {form.nats_auth === "token" && (
+                  <div className="space-y-2">
+                    <Label htmlFor="conn-nats-token">{t("natsToken")}</Label>
+                    <Input
+                      id="conn-nats-token"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={stored.nats_token ? t("secretStored") : undefined}
+                      value={form.nats_token}
+                      onChange={(e) => setForm((f) => ({ ...f, nats_token: e.target.value }))}
+                    />
+                  </div>
+                )}
 
-                <div className="space-y-2">
-                  <Label htmlFor="conn-nats-creds">{t("natsCredentials")}</Label>
-                  <Textarea
-                    id="conn-nats-creds"
-                    placeholder={stored.nats_credentials ? t("secretStored") : t("natsCredentialsPlaceholder")}
-                    rows={3}
-                    value={form.nats_credentials}
-                    onChange={(e) => setForm((f) => ({ ...f, nats_credentials: e.target.value }))}
-                  />
-                </div>
+                {form.nats_auth === "nkey" && (
+                  <div className="space-y-2">
+                    <Label htmlFor="conn-nats-nkey">{t("natsNkeySeed")}</Label>
+                    <Input
+                      id="conn-nats-nkey"
+                      type="password"
+                      autoComplete="new-password"
+                      placeholder={stored.nats_nkey_seed ? t("secretStored") : t("natsNkeySeedPlaceholder")}
+                      value={form.nats_nkey_seed}
+                      onChange={(e) => setForm((f) => ({ ...f, nats_nkey_seed: e.target.value }))}
+                    />
+                  </div>
+                )}
+
+                {form.nats_auth === "credentials" && (
+                  <div className="space-y-2">
+                    <Label htmlFor="conn-nats-creds">{t("natsCredentials")}</Label>
+                    <Textarea
+                      id="conn-nats-creds"
+                      className="font-mono text-xs"
+                      placeholder={stored.nats_credentials ? t("secretStored") : t("natsCredentialsPlaceholder")}
+                      rows={6}
+                      spellCheck={false}
+                      autoComplete="off"
+                      value={form.nats_credentials}
+                      onChange={(e) => setForm((f) => ({ ...f, nats_credentials: e.target.value }))}
+                    />
+                    <p className="text-xs text-muted-foreground">{t("natsCredentialsHelp")}</p>
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-3">
                   <div className="flex items-center gap-3">

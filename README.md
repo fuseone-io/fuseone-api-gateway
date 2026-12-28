@@ -370,8 +370,8 @@ FuseOne bridges event streaming platforms with HTTP APIs, enabling any client to
 | Backend | Security | Delivery |
 |---|---|---|
 | **Apache Kafka** | PLAINTEXT, SSL, SASL_PLAINTEXT, SASL_SSL; SASL PLAIN, SCRAM-SHA-256/512; TLS with a custom CA and client certificates (mTLS) | Persistent (log-based) |
-| **NATS Core** | Token, NKey, credentials file; TLS with a custom CA and client certificates (mTLS) | Fire-and-forget (at-most-once) |
-| **NATS JetStream** | Token, NKey, credentials file; TLS with a custom CA and client certificates (mTLS) | Persistent (at-least-once) |
+| **NATS Core** | Token, NKey seed or a pasted `.creds` file; TLS with a custom CA and client certificates (mTLS) | Fire-and-forget (at-most-once) |
+| **NATS JetStream** | Token, NKey seed or a pasted `.creds` file; TLS with a custom CA and client certificates (mTLS) | Persistent (at-least-once) |
 
 ### Event APIs
 

@@ -7,6 +7,7 @@ import {
   connectionUsesTLS,
   emptyConnectionForm,
   formFromConnection,
+  natsAuthMissing,
   storedSecrets,
   type ConnectionForm,
 } from "@/lib/connection-form"
@@ -119,5 +120,49 @@ describe("write-only credentials", () => {
     const p = buildConnectionPayload(kafka({ security_protocol: "SASL_SSL", sasl_username: "u", sasl_password: "" }))
     expect(p).toMatchObject({ sasl_mechanism: "PLAIN", sasl_username: "u" })
     expect(p).not.toHaveProperty("sasl_password")
+  })
+})
+
+describe("NATS authentication", () => {
+  const stored = (over: Partial<KafkaConnection>) => ({
+    id: "c", name: "n", description: "", connection_type: "nats", is_active: true,
+    created_at: "", updated_at: "", brokers: [], security_protocol: "", nats_urls: ["nats://n:4222"],
+    nats_token_set: false, nats_nkey_seed_set: false, nats_credentials_set: false,
+    sasl_password_set: false, has_tls_client_key: false, ...over,
+  }) as KafkaConnection
+
+  it("starts on the stored method", () => {
+    expect(emptyConnectionForm.nats_auth).toBe("none")
+    expect(formFromConnection(stored({})).nats_auth).toBe("none")
+    expect(formFromConnection(stored({ nats_token_set: true })).nats_auth).toBe("token")
+    expect(formFromConnection(stored({ nats_nkey_seed_set: true })).nats_auth).toBe("nkey")
+    expect(formFromConnection(stored({ nats_credentials_set: true })).nats_auth).toBe("credentials")
+  })
+
+  it("sends the chosen method and clears the others", () => {
+    const creds = "-----BEGIN NATS USER JWT-----\nj\n------END NATS USER JWT------"
+    const p = buildConnectionPayload(nats({ nats_auth: "credentials", nats_credentials: creds, nats_token: "left over" }))
+    expect(p).toMatchObject({ nats_credentials: creds, nats_token: "", nats_nkey_seed: "" })
+  })
+
+  it("keeps the stored value of the chosen method when none is typed", () => {
+    const p = buildConnectionPayload(nats({ nats_auth: "token" }))
+    expect(p).not.toHaveProperty("nats_token")
+    expect(p).toMatchObject({ nats_nkey_seed: "", nats_credentials: "" })
+  })
+
+  it("clears them all without authentication", () => {
+    const p = buildConnectionPayload(nats({ nats_auth: "none", nats_token: "typed" }))
+    expect(p).toMatchObject({ nats_token: "", nats_nkey_seed: "", nats_credentials: "" })
+  })
+
+  it("needs a value for a method without one stored", () => {
+    const conn = stored({ nats_token_set: true })
+    expect(natsAuthMissing(nats({ nats_auth: "token" }), storedSecrets(conn))).toBe(false)
+    expect(natsAuthMissing(nats({ nats_auth: "credentials" }), storedSecrets(conn))).toBe(true)
+    expect(natsAuthMissing(nats({ nats_auth: "credentials", nats_credentials: " " }), storedSecrets(conn))).toBe(true)
+    expect(natsAuthMissing(nats({ nats_auth: "credentials", nats_credentials: "c" }), storedSecrets(conn))).toBe(false)
+    expect(natsAuthMissing(nats({ nats_auth: "none" }), storedSecrets(undefined))).toBe(false)
+    expect(natsAuthMissing(kafka({}), storedSecrets(undefined))).toBe(false)
   })
 })

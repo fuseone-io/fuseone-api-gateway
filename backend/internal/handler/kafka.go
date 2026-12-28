@@ -355,6 +355,9 @@ func normalizeConnection(conn *model.KafkaConnection) error {
 		if conn.SecurityProtocol != "" && conn.SecurityProtocol != "PLAINTEXT" {
 			return errors.New("security_protocol is for Kafka. For NATS use nats_tls or tls:// URLs")
 		}
+		if err := service.ValidateNATSAuth(conn); err != nil {
+			return err
+		}
 		return service.ValidateNATSTLS(conn)
 	}
 	if conn.NATSTLS {

@@ -11,6 +11,7 @@ require (
 	github.com/golang-jwt/jwt/v5 v5.3.0
 	github.com/google/uuid v1.6.0
 	github.com/jackc/pgx/v5 v5.7.4
+	github.com/nats-io/nkeys v0.4.12
 	github.com/pquerna/otp v1.5.0
 	github.com/prometheus/client_model v0.6.1
 	github.com/prometheus/common v0.55.0

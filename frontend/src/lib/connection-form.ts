@@ -10,6 +10,16 @@ import type { KafkaConnection } from "@/types/kafka"
 export const SECURITY_PROTOCOLS = ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"]
 export const SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"]
 
+// A NATS connection authenticates one way: a token, a user nkey seed, or
+// the content of a .creds file.
+export const NATS_AUTH_METHODS = ["none", "token", "nkey", "credentials"] as const
+export type NatsAuth = (typeof NATS_AUTH_METHODS)[number]
+const NATS_AUTH_FIELDS = {
+  token: "nats_token",
+  nkey: "nats_nkey_seed",
+  credentials: "nats_credentials",
+} as const
+
 export interface ConnectionForm {
   connection_type: "kafka" | "nats"
   name: string
@@ -23,6 +33,7 @@ export interface ConnectionForm {
   sasl_password: string
   // NATS
   nats_urls: string
+  nats_auth: NatsAuth
   nats_token: string
   nats_nkey_seed: string
   nats_credentials: string
@@ -46,6 +57,7 @@ export const emptyConnectionForm: ConnectionForm = {
   sasl_username: "",
   sasl_password: "",
   nats_urls: "",
+  nats_auth: "none",
   nats_token: "",
   nats_nkey_seed: "",
   nats_credentials: "",
@@ -85,6 +97,7 @@ export function formFromConnection(conn: KafkaConnection): ConnectionForm {
     sasl_username: conn.sasl_username || "",
     sasl_password: "",
     nats_urls: (conn.nats_urls || []).join(", "),
+    nats_auth: conn.nats_credentials_set ? "credentials" : conn.nats_nkey_seed_set ? "nkey" : conn.nats_token_set ? "token" : "none",
     nats_token: "",
     nats_nkey_seed: "",
     nats_credentials: "",
@@ -127,9 +140,12 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     }
   } else {
     payload.nats_urls = splitList(form.nats_urls)
-    if (form.nats_token) payload.nats_token = form.nats_token
-    if (form.nats_nkey_seed) payload.nats_nkey_seed = form.nats_nkey_seed
-    if (form.nats_credentials) payload.nats_credentials = form.nats_credentials
+    // The chosen method's value, if typed (empty keeps the stored one);
+    // the other methods are cleared.
+    for (const [method, field] of Object.entries(NATS_AUTH_FIELDS)) {
+      if (method !== form.nats_auth) payload[field] = ""
+      else if (form[field].trim()) payload[field] = form[field]
+    }
     payload.nats_jetstream = form.nats_jetstream
     payload.nats_tls = form.nats_tls
   }
@@ -148,4 +164,12 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     payload.tls_client_key = form.tls_client_key.trim()
   }
   return payload
+}
+
+// natsAuthMissing says whether the chosen NATS method has no value: none
+// typed and none stored.
+export function natsAuthMissing(form: ConnectionForm, stored: Record<SecretField, boolean>): boolean {
+  if (form.connection_type !== "nats" || form.nats_auth === "none") return false
+  const field = NATS_AUTH_FIELDS[form.nats_auth]
+  return !form[field].trim() && !stored[field]
 }

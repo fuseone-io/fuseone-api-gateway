@@ -50,7 +50,11 @@ func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProv
 		}))
 	}
 	if conn.NATSCredentials != nil && *conn.NATSCredentials != "" {
-		opts = append(opts, nats.UserCredentials(*conn.NATSCredentials))
+		creds, err := natsUserCredentials(*conn.NATSCredentials)
+		if err != nil {
+			return nil, err
+		}
+		opts = append(opts, creds)
 	}
 
 	serverURL := nats.DefaultURL
