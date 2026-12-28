@@ -206,6 +206,15 @@ fn start_gateway_with(config: Value, extra: &[&str]) -> Gateway {
 }
 
 fn gateway_with_stderr(config: Value, extra: &[&str], stderr: Stdio) -> Gateway {
+    gateway_with_env(config, extra, stderr, &[])
+}
+
+fn gateway_with_env(
+    config: Value,
+    extra: &[&str],
+    stderr: Stdio,
+    env: &[(&str, &Path)],
+) -> Gateway {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("config.json");
     write_config(&path, &config);
@@ -222,6 +231,7 @@ fn gateway_with_stderr(config: Value, extra: &[&str], stderr: Stdio) -> Gateway 
             "100",
         ])
         .args(extra)
+        .envs(env.iter().copied())
         .stdout(Stdio::null())
         .stderr(stderr)
         .spawn()
@@ -1286,6 +1296,135 @@ fn upstream_tls_uses_post_quantum_key_exchange() {
         .send()
         .unwrap();
     assert_eq!(resp.status(), 502, "self-signed backend rejected");
+}
+
+/// HTTPS upstream on `bind` with `cert`, answering 200 on connections
+/// kept alive. Returns its port, and the connections and requests it got.
+fn start_https_upstream(bind: &str, cert: &(String, String)) -> (u16, Counts) {
+    use openssl::ssl::SslAcceptor;
+    let mut b = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+    b.set_certificate(&openssl::x509::X509::from_pem(cert.0.as_bytes()).unwrap())
+        .unwrap();
+    b.set_private_key(&openssl::pkey::PKey::private_key_from_pem(cert.1.as_bytes()).unwrap())
+        .unwrap();
+    let acceptor = std::sync::Arc::new(b.build());
+    let listener = TcpListener::bind(bind).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let counts = Counts::default();
+    let count = counts.clone();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let acceptor = acceptor.clone();
+            let count = count.clone();
+            thread::spawn(move || {
+                let Ok(tls) = acceptor.accept(stream) else {
+                    return;
+                };
+                count.0.fetch_add(1, Ordering::SeqCst);
+                let mut tls = BufReader::new(tls);
+                loop {
+                    let mut line = String::new();
+                    let mut ended = false;
+                    while tls.read_line(&mut line).is_ok_and(|n| n > 0) {
+                        if line == "\r\n" {
+                            ended = true;
+                            break;
+                        }
+                        line.clear();
+                    }
+                    let answered = ended
+                        && tls
+                            .get_mut()
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                            .is_ok();
+                    if !answered {
+                        return;
+                    }
+                    count.1.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    (port, counts)
+}
+
+/// Connections and requests an upstream got.
+#[derive(Clone, Default)]
+struct Counts(std::sync::Arc<AtomicUsize>, std::sync::Arc<AtomicUsize>);
+
+impl Counts {
+    fn get(&self) -> (usize, usize) {
+        (self.0.load(Ordering::SeqCst), self.1.load(Ordering::SeqCst))
+    }
+}
+
+// A node given as an address is checked against the certificate's IP
+// SANs, a node given by name against its DNS names, as before (#138).
+#[test]
+fn upstream_tls_verifies_address_nodes_against_the_ip_sans() {
+    let ca = testcert::ca("upstream CA");
+    let dir = tempfile::tempdir().unwrap();
+    let bundle = dir.path().join("ca.pem");
+    std::fs::write(&bundle, &ca.0).unwrap();
+    let issued = |san: &str| testcert::server_with_san("backend", san, &ca);
+    let both = issued("DNS:localhost,IP:127.0.0.1,IP:::1");
+    let (v4, v4_conns) = start_https_upstream("127.0.0.1:0", &both);
+    let (v6, _) = start_https_upstream("[::1]:0", &both);
+    let (other_ip, other_ip_got) =
+        start_https_upstream("127.0.0.1:0", &issued("DNS:localhost,IP:127.0.0.2"));
+    let (ip_only, _) = start_https_upstream("127.0.0.1:0", &issued("IP:127.0.0.1"));
+    // a DNS name spelling the address is not an IP SAN
+    let (dns_spelling, dns_spelling_got) =
+        start_https_upstream("127.0.0.1:0", &issued("DNS:127.0.0.1"));
+    let unknown_ca =
+        testcert::server_with_san("backend", "IP:127.0.0.1", &testcert::ca("other CA"));
+    let (unknown, _) = start_https_upstream("127.0.0.1:0", &unknown_ca);
+    let route = |id: &str, node: String, verify: bool| {
+        json!({"id": id, "uri": format!("/{id}"), "upstream": {"scheme": "https",
+            "nodes": {node: 1}, "retries": 0, "tls": {"verify": verify}}})
+    };
+    let gw = gateway_with_env(
+        json!({"routes": [
+            route("v4", format!("127.0.0.1:{v4}"), true),
+            route("v6", format!("[::1]:{v6}"), true),
+            route("name", format!("localhost:{v4}"), true),
+            route("other-ip", format!("127.0.0.1:{other_ip}"), true),
+            route("name-not-in-cert", format!("localhost:{ip_only}"), true),
+            route("dns-spelling", format!("127.0.0.1:{dns_spelling}"), true),
+            route("unknown-ca", format!("127.0.0.1:{unknown}"), true),
+            route("unverified", format!("127.0.0.1:{unknown}"), false),
+        ]}),
+        &[],
+        Stdio::inherit(),
+        &[("SSL_CERT_FILE", &bundle)],
+    );
+    let status = |id: &str| {
+        client()
+            .get(format!("{}/{id}", gw.base))
+            .send()
+            .unwrap()
+            .status()
+            .as_u16()
+    };
+    for (id, want) in [
+        ("v4", 200),
+        ("v4", 200),
+        ("v6", 200),
+        ("name", 200),
+        ("other-ip", 502),
+        ("other-ip", 502),
+        ("name-not-in-cert", 502),
+        ("dns-spelling", 502),
+        ("unknown-ca", 502),
+        ("unverified", 200),
+    ] {
+        assert_eq!(status(id), want, "{id}");
+    }
+    // the second request to v4 went on the connection of the first
+    assert_eq!(v4_conns.get(), (2, 3), "v4 and name, one connection each");
+    // refused before anything was sent
+    assert_eq!(other_ip_got.get(), (2, 0));
+    assert_eq!(dns_spelling_got.get(), (1, 0));
 }
 
 fn wave1_config(upstream: u16) -> Value {

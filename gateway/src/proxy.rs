@@ -17,6 +17,7 @@ use crate::plugins::{observability, PluginCtx, Reply, RequestBody, RequestInfo};
 use crate::provider::Store;
 use crate::router::normalize_host;
 use crate::tls::{normalize_sni, CertStore, ClientTls};
+use crate::upstream_tls;
 use async_trait::async_trait;
 use bytes::Bytes;
 use log::warn;
@@ -1257,6 +1258,11 @@ impl ProxyHttp for Gateway {
         }
         peer.options.verify_cert = balancer.verify;
         peer.options.verify_hostname = balancer.verify;
+        if upstream_tls::checked_address(balancer.tls, balancer.verify, &node.host).is_some() {
+            // the address is checked against the IP SANs once connected
+            peer.options.verify_hostname = false;
+            peer.options.upstream_tls_handshake_complete_hook = Some(upstream_tls::keep_ip_sans());
+        }
         // nginx gives up on a silent upstream after 60 s by default
         let or_default = |t: Option<Duration>| t.or(Some(self.upstream_timeout));
         peer.options.connection_timeout = or_default(balancer.timeouts.connect);
@@ -1300,10 +1306,35 @@ impl ProxyHttp for Gateway {
         _peer: &HttpPeer,
         #[cfg(unix)] _fd: std::os::unix::io::RawFd,
         #[cfg(windows)] _sock: std::os::windows::io::RawSocket,
-        _digest: Option<&pingora::protocols::Digest>,
+        digest: Option<&pingora::protocols::Digest>,
         ctx: &mut Ctx,
     ) -> Result<()> {
         ctx.upstream_connect = ctx.upstream_started.map(|t| t.elapsed());
+        let (Some(balancer), Some(node)) = (&ctx.balancer, &ctx.node) else {
+            return Ok(());
+        };
+        // checked on every request, the connection reused or not
+        use pingora::ErrorSource;
+        if let Some(address) =
+            upstream_tls::checked_address(balancer.tls, balancer.verify, &node.host)
+        {
+            if !upstream_tls::valid_for(digest, address) {
+                warn!(
+                    "route {}: upstream certificate of {address}:{} not valid for its address",
+                    ctx.route
+                        .map(|r| ctx.cfg.routes[r].id.as_str())
+                        .unwrap_or_default(),
+                    node.port
+                );
+                // as Pingora's refusal of a certificate in the handshake
+                return Err(Error::create(
+                    ErrorType::InvalidCert,
+                    ErrorSource::Upstream,
+                    Some("upstream certificate not valid for the node's address".into()),
+                    None,
+                ));
+            }
+        }
         Ok(())
     }
 
