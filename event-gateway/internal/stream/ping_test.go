@@ -49,9 +49,9 @@ func TestKafkaPing(t *testing.T) {
 	}
 }
 
-// natsServer speaks just enough NATS for a connection and its pings, until
+// natsPingServer speaks just enough NATS for a connection and its pings, until
 // stop is closed.
-func natsServer(t *testing.T) (url string, stop func()) {
+func natsPingServer(t *testing.T) (url string, stop func()) {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -94,7 +94,7 @@ func natsServer(t *testing.T) (url string, stop func()) {
 }
 
 func TestNATSPing(t *testing.T) {
-	url, stop := natsServer(t)
+	url, stop := natsPingServer(t)
 	p, err := newNATSProvider(model.StreamConnection{
 		ID: uuid.New(), ConnectionType: "nats", NATSURLs: []string{url},
 	}, zap.NewNop())

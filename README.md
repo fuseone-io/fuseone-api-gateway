@@ -322,7 +322,7 @@ Upgrading from a release that still ran APISIX environments: see [Moving off API
 - Restart every Event Gateway replica after editing a connection, then check an Event API through the gateway. The console's Kafka topic browser uses a separate client.
 - Before rolling back, check that the old clients can still reach the brokers. Older Kafka clients ignore the TLS setting. The 000056 down script drops the CA, client certificate and private key and leaves the SASL changes in place. Keep a protected backup before reverting the schema.
 
-**Event Gateway internal token.** The Event Gateway no longer starts without `FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN`, and the backend sends it for metrics and consumer groups. With the Helm chart, nothing to do: the chart generates the token for both. With Compose, add it to `.env` (`openssl rand -hex 32`, not the gateway key) and export it for the backend too. The Event Gateway's liveness probe moves to `/health/live`; `/health` answers 503 when it cannot serve.
+**Event Gateway internal token.** The Event Gateway requires `FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN`, shared with the backend for metrics and consumer groups. Helm generates the token for both. For offline rendering, set `eventGateway.secrets.internalToken` or `internalTokenSecret`. With Compose, generate a separate value with `openssl rand -hex 32` and put it in `.env`. Set `FUSEONE_EVENT_GATEWAY_INTERNAL_URL=http://127.0.0.1:8090` for the backend on the host. Reload the environment and restart the backend. Routes on the data plane keep using `event-gateway:8090`. Use `/health/live` for liveness and `/health` for readiness.
 
 ---
 

@@ -114,7 +114,7 @@ func (r *EventApiRepository) GetByID(ctx context.Context, id uuid.UUID) (*EventA
 	query := `SELECT ` + eventApiSelectCols + `
 		FROM event_apis ea
 		JOIN kafka_connections kc ON kc.id = ea.kafka_connection_id
-		WHERE ea.id = $1`
+		WHERE ea.id = $1 AND ea.status = 'active' AND kc.is_active = true`
 	eac, err := scanEventApiWithConnection(func(dest ...any) error {
 		return r.pool.QueryRow(ctx, query, id).Scan(dest...)
 	})

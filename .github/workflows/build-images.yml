@@ -291,6 +291,10 @@ jobs:
           test "$(grep -c "$ref" <<<"$out")" = 2
           test "$(grep -oE 'internal-token: "[A-Za-z0-9]{64}"' <<<"$out" | wc -l)" = 1
           test "$(grep -c 'checksum/event-gateway-internal-token' <<<"$out")" = 2
+          # Both annotations must describe the one generated Secret.
+          generated=$(sed -n 's/^  internal-token: "\([A-Za-z0-9]*\)"$/\1/p' <<<"$out")
+          replay=$(helm template fuseone . $eg --set-string "eventGateway.secrets.internalToken=$generated")
+          test "$(grep 'checksum/event-gateway-internal-token:' <<<"$out")" = "$(grep 'checksum/event-gateway-internal-token:' <<<"$replay")"
           # probes: a cheap liveness check, readiness on /health
           grep -q 'path: /health/live' <<<"$out"
           # set by the operator: the same rules as the key, and not the key

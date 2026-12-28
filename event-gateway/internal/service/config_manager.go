@@ -5,11 +5,13 @@ package service
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 )
 
@@ -20,9 +22,12 @@ type ConfigManager struct {
 	providerPool *stream.ProviderPool
 	logger       *zap.Logger
 
-	mu     sync.RWMutex
-	bySlug map[string]*repository.EventApiWithConnection
-	byID   map[uuid.UUID]*repository.EventApiWithConnection
+	// Serialize writers, but let probes and requests read the previous
+	// snapshot while providers connect.
+	updates sync.Mutex
+	mu      sync.RWMutex
+	bySlug  map[string]*repository.EventApiWithConnection
+	byID    map[uuid.UUID]*repository.EventApiWithConnection
 }
 
 func NewConfigManager(repo *repository.EventApiRepository, providerPool *stream.ProviderPool, logger *zap.Logger) *ConfigManager {
@@ -37,19 +42,20 @@ func NewConfigManager(repo *repository.EventApiRepository, providerPool *stream.
 
 // LoadAll reads all active event APIs from the database and populates the in-memory map.
 func (cm *ConfigManager) LoadAll(ctx context.Context) error {
+	cm.updates.Lock()
+	defer cm.updates.Unlock()
 	apis, err := cm.repo.ListActive(ctx)
 	if err != nil {
 		return err
 	}
 
-	cm.mu.Lock()
-	defer cm.mu.Unlock()
-
-	cm.bySlug = make(map[string]*repository.EventApiWithConnection, len(apis))
-	cm.byID = make(map[uuid.UUID]*repository.EventApiWithConnection, len(apis))
+	bySlug := make(map[string]*repository.EventApiWithConnection, len(apis))
+	byID := make(map[uuid.UUID]*repository.EventApiWithConnection, len(apis))
 
 	for i := range apis {
 		api := &apis[i]
+		// Readiness must count even the connections we could not open.
+		byID[api.ID] = api
 		provider, err := cm.providerPool.GetOrCreate(api.Connection)
 		if err != nil {
 			cm.logger.Error("failed to create stream provider for event api",
@@ -60,11 +66,13 @@ func (cm *ConfigManager) LoadAll(ctx context.Context) error {
 			continue
 		}
 		api.Provider = provider
-		cm.bySlug[api.Slug] = api
-		cm.byID[api.ID] = api
+		bySlug[api.Slug] = api
 	}
 
-	cm.logger.Info("loaded event api configs", zap.Int("count", len(cm.byID)))
+	cm.mu.Lock()
+	cm.byID, cm.bySlug = byID, bySlug
+	cm.mu.Unlock()
+	cm.logger.Info("loaded event api configs", zap.Int("configured", len(byID)), zap.Int("available", len(bySlug)))
 	return nil
 }
 
@@ -81,7 +89,10 @@ func (cm *ConfigManager) GetByID(id uuid.UUID) (*repository.EventApiWithConnecti
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 	api, ok := cm.byID[id]
-	return api, ok
+	if !ok || api.Provider == nil {
+		return nil, false
+	}
+	return api, true
 }
 
 // OnConfigChanged handles PostgreSQL NOTIFY for event_api_config_changed.
@@ -97,9 +108,15 @@ func (cm *ConfigManager) OnConfigChanged(payload string) {
 		return
 	}
 
+	cm.updates.Lock()
+	defer cm.updates.Unlock()
 	api, err := cm.repo.GetByID(context.Background(), id)
 	if err != nil {
-		// Might have been deleted — remove from map
+		if !errors.Is(err, pgx.ErrNoRows) {
+			cm.logger.Error("reload event api", zap.Error(err))
+			return
+		}
+		// Deleted, unpublished or its connection is disabled.
 		cm.mu.Lock()
 		for slug, existing := range cm.bySlug {
 			if existing.ID == id {
@@ -128,7 +145,9 @@ func (cm *ConfigManager) OnConfigChanged(payload string) {
 			break
 		}
 	}
-	cm.bySlug[api.Slug] = api
+	if api.Provider != nil {
+		cm.bySlug[api.Slug] = api
+	}
 	cm.byID[api.ID] = api
 	cm.mu.Unlock()
 
@@ -138,14 +157,14 @@ func (cm *ConfigManager) OnConfigChanged(payload string) {
 	)
 }
 
-// Count returns the number of active event APIs.
+// Count returns the number of routable event APIs.
 func (cm *ConfigManager) Count() int {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
 	return len(cm.bySlug)
 }
 
-// ListAll returns all active Event APIs.
+// ListAll includes active APIs awaiting a provider, for readiness and schema loading.
 func (cm *ConfigManager) ListAll() []repository.EventApiWithConnection {
 	cm.mu.RLock()
 	defer cm.mu.RUnlock()
@@ -164,7 +183,7 @@ func (cm *ConfigManager) ListWebhookEnabled() []repository.EventApiWithConnectio
 
 	var result []repository.EventApiWithConnection
 	for _, api := range cm.byID {
-		if api.WebhookEnabled {
+		if api.WebhookEnabled && api.Provider != nil {
 			result = append(result, *api)
 		}
 	}

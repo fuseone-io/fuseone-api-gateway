@@ -8,13 +8,19 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"go.uber.org/zap"
+
+	"github.com/fuseone/event-gateway/internal/service"
 
 	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/fuseone/event-gateway/internal/repository"
@@ -175,4 +181,84 @@ func TestLiveness(t *testing.T) {
 	if w.Code != http.StatusOK || db.calls.Load() != 0 {
 		t.Fatalf("%d %s, db pings %d", w.Code, body, db.calls.Load())
 	}
+}
+
+// A failed initial dial must not turn an active connection into an empty
+// deployment. Exercise the actual repository and config manager, not just
+// a hand-built slice of providers.
+func TestReadinessWithUnavailableNATSAtStartup(t *testing.T) {
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg, err := pgxpool.ParseConfig(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.MaxConns = 1 // Use the same session for all temporary tables.
+	db, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	url := "nats://" + ln.Addr().String()
+	ln.Close()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(ctx, q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	id := uuid.New()
+	exec(`CREATE TEMP TABLE kafka_connections AS SELECT
+        gen_random_uuid() AS id, 'nats' AS connection_type, '{}'::text[] AS brokers,
+        '' AS security_protocol, NULL::text AS sasl_mechanism, NULL::text AS sasl_username,
+        NULL::text AS sasl_password, ARRAY[$1::text] AS nats_urls, NULL::text AS nats_token,
+        NULL::text AS nats_nkey_seed, NULL::text AS nats_credentials, false AS nats_jetstream,
+        false AS nats_tls, true AS is_active, NULL::text AS tls_ca_cert,
+        NULL::text AS tls_client_cert, NULL::text AS tls_client_key`, url)
+	exec(`CREATE TEMP TABLE event_apis AS SELECT
+        $1::uuid AS id, 'orders' AS name, '' AS description, 'orders' AS slug,
+        id AS kafka_connection_id, 'orders' AS topic_name, true AS rest_produce,
+        false AS rest_consume, false AS sse_enabled, false AS websocket_enabled,
+        true AS webhook_enabled, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
+        false AS schema_validation, 'active' AS status, now() AS created_at, now() AS updated_at
+        FROM pg_temp.kafka_connections`, id)
+	log := zap.NewNop()
+	pool := stream.NewProviderPool(log)
+	defer pool.Close()
+	cm := service.NewConfigManager(repository.NewEventApiRepository(db, log), pool, log)
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check := func(stage string, want, total int) {
+		t.Helper()
+		h := NewHealth(HealthDeps{DB: db, RulesLoaded: func() bool { return true }, EventAPIs: cm.ListAll})
+		status, body := ready(t, h)
+		if status != want || body.Connections.Total != total || body.Connections.Reachable != 0 {
+			t.Errorf("%s: got HTTP %d and %+v, want HTTP %d with %d in use", stage, status, body.Connections, want, total)
+		}
+		if _, ok := cm.GetBySlug("orders"); ok {
+			t.Errorf("%s: unavailable API was routed", stage)
+		}
+		if _, ok := cm.GetByID(id); ok || len(cm.ListWebhookEnabled()) != 0 {
+			t.Errorf("%s: handed out an unavailable provider", stage)
+		}
+	}
+	check("startup", http.StatusServiceUnavailable, 1)
+	cm.OnConfigChanged(id.String())
+	check("reload", http.StatusServiceUnavailable, 1)
+	exec("UPDATE pg_temp.event_apis SET status='draft'")
+	cm.OnConfigChanged(id.String())
+	check("draft", http.StatusOK, 0)
+	exec("UPDATE pg_temp.event_apis SET status='active'")
+	exec("UPDATE pg_temp.kafka_connections SET is_active=false")
+	cm.OnConfigChanged(id.String())
+	check("disabled connection", http.StatusOK, 0)
 }

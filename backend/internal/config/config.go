@@ -59,6 +59,9 @@ type TracingConfig struct {
 type KafkaConfig struct {
 	Enabled         bool   `mapstructure:"enabled"`
 	EventGatewayURL string `mapstructure:"event_gateway_url"` // e.g. http://event-gateway:8090
+	// EventGatewayInternalURL is the address the backend can reach. The
+	// data plane still uses EventGatewayURL in its published routes.
+	EventGatewayInternalURL string `mapstructure:"event_gateway_internal_url"`
 	// EventGatewayToken is the bearer token for the Event Gateway's
 	// operational endpoints (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN, the
 	// same value in both).
@@ -235,6 +238,7 @@ func Load() (*Config, error) {
 	v.SetDefault("kafka.enabled", false)
 	v.SetDefault("kafka.event_gateway_url", "http://event-gateway:8090")
 	v.BindEnv("kafka.enabled", "KAFKA_ENABLED")
+	v.BindEnv("kafka.event_gateway_internal_url", "FUSEONE_EVENT_GATEWAY_INTERNAL_URL")
 	v.BindEnv("kafka.event_gateway_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")
 
 	if err := v.ReadInConfig(); err != nil {
@@ -246,6 +250,10 @@ func Load() (*Config, error) {
 	var cfg Config
 	if err := v.Unmarshal(&cfg); err != nil {
 		return nil, fmt.Errorf("unmarshaling config: %w", err)
+	}
+
+	if cfg.Kafka.EventGatewayInternalURL == "" {
+		cfg.Kafka.EventGatewayInternalURL = cfg.Kafka.EventGatewayURL
 	}
 
 	if cfg.Auth.JWTSecret == "" {
