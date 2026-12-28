@@ -28,18 +28,15 @@ type WSInboundMessage struct {
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-// WSOutboundMessage is a message sent to the WebSocket client.
+// WSOutboundMessage is a frame of the session sent to the WebSocket
+// client: connected, pong or error. Messages go as wsMessage, publish
+// answers as wsPublished.
 type WSOutboundMessage struct {
-	Type      string            `json:"type"`
-	Key       string            `json:"key,omitempty"`
-	Value     json.RawMessage   `json:"value,omitempty"`
-	Partition int32             `json:"partition,omitempty"`
-	Offset    int64             `json:"offset,omitempty"`
-	Timestamp string            `json:"timestamp,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Message   string            `json:"message,omitempty"`
-	Group     string            `json:"group,omitempty"`
-	Topic     string            `json:"topic,omitempty"`
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Group     string `json:"group,omitempty"`
+	Topic     string `json:"topic,omitempty"`
 }
 
 // PublishCheck says whether a consumer may produce to an Event API
@@ -53,6 +50,14 @@ type PublishCheck interface {
 type wsMessage struct {
 	Type string `json:"type"`
 	stream.WireMessage
+}
+
+// wsPublished answers a publish with where the broker stored the message.
+type wsPublished struct {
+	Type      string `json:"type"`
+	Partition int32  `json:"partition"`
+	Offset    int64  `json:"offset"`
+	Timestamp string `json:"timestamp"`
 }
 
 type WebSocketHandler struct {
@@ -213,7 +218,7 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 				})
 				continue
 			}
-			wsjson.Write(ctx, conn, WSOutboundMessage{
+			wsjson.Write(ctx, conn, wsPublished{
 				Type:      "published",
 				Partition: resp.Partition,
 				Offset:    resp.Offset,

@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -225,5 +226,56 @@ func TestReloadErrorIsJSON(t *testing.T) {
 		Handle(rec, httptest.NewRequest(http.MethodPost, "/internal/reload", nil))
 	if code, msg := errorOf(t, rec); rec.Code != http.StatusInternalServerError || code != "internal_error" || msg != "reload failed: db down" {
 		t.Fatalf("HTTP %d %s %q", rec.Code, code, msg)
+	}
+}
+
+// publishOnly keeps its stream open with nothing to read, and stores
+// each message at partition 0, offset 0.
+type publishOnly struct{ deliveryProvider }
+
+func (publishOnly) Subscribe(context.Context, string, string, string) (<-chan stream.Message, io.Closer, error) {
+	return make(chan stream.Message), stream.NewCloser(func() {}), nil
+}
+
+func (publishOnly) Publish(context.Context, string, stream.PublishRequest) (*stream.PublishResponse, error) {
+	return &stream.PublishResponse{Timestamp: time.Date(2026, 12, 28, 10, 0, 0, 250e6, time.UTC)}, nil
+}
+
+// A publish answers its partition and offset, 0 included.
+func TestWebSocketPublishedFrame(t *testing.T) {
+	p := &publishOnly{}
+	h := NewWebSocketHandler(metrics.NewCollector(), allowAll{}, 1<<20, zap.NewNop())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req := deliveryRequest(t, http.MethodGet, "", p)
+		api := egmw.EventAPIFromContext(req.Context())
+		api.WebsocketEnabled = true
+		h.Handle(w, r.WithContext(context.WithValue(r.Context(), egmw.CtxKeyEventAPI, api)))
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	for _, frame := range []string{`{"action":"publish"}`, `{"action":"publish","value":{"a":1}}`} {
+		if err := conn.Write(ctx, websocket.MessageText, []byte(frame)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var got []string
+	for len(got) < 2 {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), `"connected"`) {
+			got = append(got, strings.TrimSpace(string(data)))
+		}
+	}
+	if got[0] != `{"type":"error","message":"publish refused: value is required"}` ||
+		got[1] != `{"type":"published","partition":0,"offset":0,"timestamp":"2026-12-28T10:00:00.250Z"}` {
+		t.Fatalf("frames %q", got)
 	}
 }
