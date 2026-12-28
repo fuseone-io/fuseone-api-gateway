@@ -23,6 +23,8 @@ export const conexoesArticle: DocArticle = {
 5. Preencha os campos específicos do provedor
 6. Clique em **Salvar**
 
+Ao editar uma conexão em uso, reinicie todas as réplicas do Event Gateway para aplicar a alteração. O navegador de tópicos do console abre uma conexão Kafka separada.
+
 > **Nota:** O tipo de conexão não pode ser alterado após a criação. Para trocar de Kafka para NATS (ou vice-versa), crie uma nova conexão.`,
     },
     {
@@ -47,7 +49,7 @@ export const conexoesArticle: DocArticle = {
 | Protocolo | Descrição | Quando Usar |
 |-----------|-----------|-------------|
 | **PLAINTEXT** | Sem criptografia nem autenticação | Desenvolvimento local |
-| **SSL** | Criptografia TLS sem autenticação | Redes que requerem criptografia |
+| **SSL** | TLS com verificação do broker e certificado de cliente opcional (mTLS) | Conexões TLS sem SASL |
 | **SASL_PLAINTEXT** | Autenticação SASL sem criptografia (com PLAIN, a senha passa em texto claro) | Apenas redes internas isoladas; prefira SASL_SSL |
 | **SASL_SSL** | Autenticação SASL + criptografia TLS | **Produção**, clusters na nuvem (AWS MSK, Confluent Cloud) |
 

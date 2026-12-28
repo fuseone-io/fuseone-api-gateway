@@ -316,7 +316,11 @@ The [Secure Deployment Model](docs/SECURITY-ARCHITECTURE.md) guide covers the ex
 
 Upgrading from a release that still ran APISIX environments: see [Moving off APISIX](#moving-off-apisix).
 
-Kafka and NATS connections: `SSL`, `SASL_SSL` and the NATS **TLS** switch (or a `tls://` URL) now connect with TLS 1.2 or later and verify the server certificate. A broker with a private or self-signed certificate needs its CA in the connection's **CA certificate**. Migration 000056 moves connections that authenticated with SASL under `PLAINTEXT` or `SSL` to `SASL_PLAINTEXT` or `SASL_SSL`, and clears SASL settings that no client used. A connection set to `SASL_PLAINTEXT` or `SASL_SSL` without a mechanism, a username and a password no longer connects; complete it in the console.
+**Kafka and NATS connections.** Back up PostgreSQL and check the broker listeners before upgrading. Upgrade the backend first so migration 000056 creates the TLS columns before the new Event Gateway reads them. The migration maps connections that used SASL under `PLAINTEXT` or `SSL` to `SASL_PLAINTEXT` or `SASL_SSL` and clears unused SASL settings.
+
+- `SSL`, `SASL_SSL` and NATS TLS (the switch or a `tls://` URL) now verify the server over TLS 1.2 or later. Set the **CA certificate** for private roots and supply a client certificate and key if required. SASL connections now fail if the mechanism, username or password is missing. Complete all three before resuming traffic.
+- Restart every Event Gateway replica after editing a connection, then check an Event API through the gateway. The console's Kafka topic browser uses a separate client.
+- Before rolling back, check that the old clients can still reach the brokers. Older Kafka clients ignore the TLS setting. The 000056 down script drops the CA, client certificate and private key and leaves the SASL changes in place. Keep a protected backup before reverting the schema.
 
 ---
 

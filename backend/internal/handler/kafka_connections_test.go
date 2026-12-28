@@ -116,18 +116,62 @@ func TestConnectionTLSSettings(t *testing.T) {
 	}
 }
 
-// Protocols without SASL keep no SASL settings.
-func TestConnectionWithoutSASLDropsSASLFields(t *testing.T) {
+// Reject settings the selected transport would silently ignore.
+func TestConnectionRejectsUnusedSecuritySettings(t *testing.T) {
+	r := connectionsRouter(t)
+	for name, body := range map[string]gin.H{
+		"default protocol":       {"brokers": []string{"k:1"}, "sasl_mechanism": "PLAIN", "sasl_username": "u", "sasl_password": "test-password"},
+		"SSL and mechanism":      {"brokers": []string{"k:1"}, "security_protocol": "SSL", "sasl_mechanism": "PLAIN"},
+		"plaintext and username": {"brokers": []string{"k:1"}, "security_protocol": "PLAINTEXT", "sasl_username": "u"},
+		"SSL and password":       {"brokers": []string{"k:1"}, "security_protocol": "SSL", "sasl_password": "test-password"},
+		"Kafka and NATS TLS":     {"brokers": []string{"k:1"}, "nats_tls": true},
+		"NATS and Kafka SSL":     {"connection_type": "nats", "nats_urls": []string{"nats://n:4222"}, "security_protocol": "SSL"},
+		"NATS and SASL":          {"connection_type": "nats", "nats_urls": []string{"nats://n:4222"}, "sasl_mechanism": "PLAIN"},
+	} {
+		body["name"] = name
+		w := credentialsRequest(t, r, "POST", "/connections", body)
+		if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "test-password") {
+			t.Errorf("%s: want 400 without credentials, got %d", name, w.Code)
+		}
+	}
+}
+
+func TestConnectionSwitchingOffSASL(t *testing.T) {
 	r := connectionsRouter(t)
 	w := credentialsRequest(t, r, "POST", "/connections", gin.H{
-		"name": "plain", "brokers": []string{"k:1"}, "security_protocol": "PLAINTEXT",
-		"sasl_mechanism": "PLAIN", "sasl_username": "u", "sasl_password": "s3cr3t-pw",
+		"name": "secure", "brokers": []string{"k:1"}, "security_protocol": "SASL_SSL",
+		"sasl_mechanism": "PLAIN", "sasl_username": "u", "sasl_password": "test-password",
 	})
 	if w.Code != http.StatusCreated {
-		t.Fatalf("create: %d %s", w.Code, w.Body)
+		t.Fatalf("create: %d", w.Code)
 	}
+	path := "/connections/" + decodeConn(t, w.Body.Bytes())["id"].(string)
+	// A partial edit keeps the current protocol and its credentials.
+	w = credentialsRequest(t, r, "PUT", path, gin.H{"description": "edited"})
+	if w.Code != http.StatusOK || decodeConn(t, w.Body.Bytes())["sasl_mechanism"] != "PLAIN" {
+		t.Fatalf("partial update: %d", w.Code)
+	}
+	// An explicit conflict must leave the saved connection unchanged.
+	w = credentialsRequest(t, r, "PUT", path, gin.H{"security_protocol": "SSL", "sasl_username": "u"})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("conflicting update: got %d, want 400", w.Code)
+	}
+	w = credentialsRequest(t, r, "GET", path, nil)
+	if decodeConn(t, w.Body.Bytes())["security_protocol"] != "SASL_SSL" {
+		t.Error("conflicting update changed the saved protocol")
+	}
+	// The console leaves out SASL fields on a real protocol change.
+	w = credentialsRequest(t, r, "PUT", path, gin.H{"security_protocol": "SSL"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("switch to SSL: %d", w.Code)
+	}
+	w = credentialsRequest(t, r, "GET", path, nil)
 	conn := decodeConn(t, w.Body.Bytes())
-	if conn["sasl_mechanism"] != nil || conn["sasl_username"] != nil || strings.Contains(w.Body.String(), "s3cr3t-pw") {
-		t.Fatalf("SASL kept on PLAINTEXT: %s", w.Body)
+	if conn["security_protocol"] != "SSL" || conn["sasl_mechanism"] != nil || conn["sasl_username"] != nil || conn["sasl_password"] != nil {
+		t.Fatal("switch did not clear stored SASL fields")
+	}
+	w = credentialsRequest(t, r, "PUT", path, gin.H{"sasl_password": "test-password"})
+	if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "test-password") {
+		t.Errorf("password without SASL: got %d, want 400 without credentials", w.Code)
 	}
 }
