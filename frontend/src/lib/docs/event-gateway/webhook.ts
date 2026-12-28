@@ -78,6 +78,8 @@ Para cada mensagem, para cada subscriber ativo:
       title: "Assinatura HMAC",
       body: `Se um webhook tem \`secret\` configurado, cada request inclui o header \`X-Webhook-Signature-256\` com a assinatura HMAC-SHA256 do body.
 
+O secret é write-only: a API e o console nunca o mostram de volta (\`secret_set\` diz se há um), e deixar o campo vazio ao editar mantém o atual. Com \`GATEWAY_CONFIG_KEY\` definida, ele é armazenado selado.
+
 **Formato:** \`sha256=<hex-encoded-hmac>\`
 
 **Verificação (Node.js):**

@@ -86,3 +86,16 @@ func TestValidateRequiresAStrongInternalToken(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayConfigKeyFromTheEnvironment(t *testing.T) {
+	t.Setenv("FUSEONE_EVENT_GATEWAY_KEY", strings.Repeat("k", 32))
+	t.Setenv("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN", testToken)
+	t.Setenv("GATEWAY_CONFIG_KEY", "config-key")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.GatewayConfigKey != "config-key" {
+		t.Fatalf("GATEWAY_CONFIG_KEY %q", cfg.Server.GatewayConfigKey)
+	}
+}

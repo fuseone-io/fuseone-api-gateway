@@ -18,6 +18,7 @@ import (
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/schema"
+	"github.com/fuseone/event-gateway/internal/sealing"
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/fuseone/event-gateway/internal/webhook"
@@ -64,6 +65,15 @@ func main() {
 
 	// Initialize components
 	repo := repository.NewEventApiRepository(pool, logger)
+	// The backend seals broker credentials and webhook secrets with
+	// GATEWAY_CONFIG_KEY when it has one.
+	var sealer *sealing.Sealer
+	if cfg.Server.GatewayConfigKey != "" {
+		sealer = sealing.New(cfg.Server.GatewayConfigKey)
+	} else {
+		logger.Warn("GATEWAY_CONFIG_KEY is not set: connections and webhooks whose secrets the backend sealed cannot be used")
+	}
+	repo.SetSealer(sealer)
 	providerPool := stream.NewProviderPool(logger)
 	configMgr := service.NewConfigManager(repo, providerPool, logger)
 
@@ -86,6 +96,7 @@ func main() {
 
 	// Webhook engine
 	webhookRepo := repository.NewWebhookRepository(pool, logger)
+	webhookRepo.SetSealer(sealer)
 	webhookEngine := webhook.NewEngine(configMgr, webhookRepo, collector, logger)
 
 	// Start PostgreSQL LISTEN for config changes

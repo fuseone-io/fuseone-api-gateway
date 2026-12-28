@@ -74,10 +74,11 @@ backend:
     dbUser: "gateway"
     dbPassword: "gateway"
     jwtSecret: ""          # auto-generated if empty
-    # GATEWAY_CONFIG_KEY (32 bytes, base64 or hex): seals certificate keys
-    # and secret credentials in Postgres. The control plane uses the same
-    # one to stream them; without it, certificates reach the data planes
-    # without their keys.
+    # GATEWAY_CONFIG_KEY (32 bytes, base64 or hex): seals certificate keys,
+    # secret credentials, broker credentials and webhook secrets in
+    # Postgres. The control plane and the Event Gateway use the same one to
+    # open them; without it, certificates reach the data planes without
+    # their keys and the other secrets are stored in clear.
     gatewayConfigKey: ""
 
   # distroless nonroot (65532); on OpenShift set podSecurityContext.fsGroup to null.

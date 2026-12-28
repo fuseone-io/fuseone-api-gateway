@@ -20,6 +20,9 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/event-gateway/configmap.yaml") . | sha256sum }}
         checksum/secret: {{ include (print $.Template.BasePath "/event-gateway/secret.yaml") . | sha256sum }}
+        {{- if and .Values.backend.enabled .Values.backend.secrets.gatewayConfigKey }}
+        checksum/gateway-config-key: {{ .Values.backend.secrets.gatewayConfigKey | sha256sum }}
+        {{- end }}
         {{- with include (print $.Template.BasePath "/event-gateway/key-secret.yaml") . | trim }}
         checksum/event-gateway-key: {{ . | sha256sum }}
         {{- end }}
@@ -55,6 +58,12 @@ spec:
             - name: FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN
               valueFrom:
                 secretKeyRef: {name: {{ include "fuseone.eventGateway.internalTokenSecretName" . }}, key: internal-token}
+            {{- if and .Values.backend.enabled .Values.backend.secrets.gatewayConfigKey }}
+            # opens the broker credentials and webhook secrets the backend seals
+            - name: GATEWAY_CONFIG_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ include "fuseone.fullname" . }}-backend, key: GATEWAY_CONFIG_KEY}
+            {{- end }}
             {{- with .Values.eventGateway.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}

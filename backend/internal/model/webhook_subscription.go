@@ -12,10 +12,13 @@ import (
 
 // WebhookSubscription represents a URL endpoint that receives Kafka messages via HTTP POST.
 type WebhookSubscription struct {
-	ID          uuid.UUID       `json:"id"`
-	EventApiID  uuid.UUID       `json:"event_api_id"`
-	URL         string          `json:"url"`
-	Secret      string          `json:"secret,omitempty"`
+	ID         uuid.UUID `json:"id"`
+	EventApiID uuid.UUID `json:"event_api_id"`
+	URL        string    `json:"url"`
+	// Secret signs the deliveries. It is write-only, and stored sealed
+	// with GATEWAY_CONFIG_KEY when it is set.
+	Secret      string          `json:"-"`
+	SecretSet   bool            `json:"secret_set"`
 	Description string          `json:"description"`
 	Headers     json.RawMessage `json:"headers"`
 	RetryPolicy json.RawMessage `json:"retry_policy"`

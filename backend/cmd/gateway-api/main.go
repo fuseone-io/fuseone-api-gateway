@@ -103,9 +103,10 @@ func main() {
 		sealer = sealing.New(cfg.Secrets.GatewayConfigKey)
 		registry.SetSealer(sealer)
 		sealStoredSecretCredentials(ctx, envRepo, gatewayConfigRepo, sealer, logger)
+		sealStoredEventSecrets(ctx, pool, sealer, logger)
 	} else {
 		logger.Warn("GATEWAY_CONFIG_KEY is not set: certificates reach fuseone-gw data planes without their keys, " +
-			"and secret manager credentials are stored in clear")
+			"and secret manager credentials, broker credentials and webhook secrets are stored in clear")
 	}
 
 	// Initialize services (domain)
@@ -205,6 +206,7 @@ func main() {
 
 	// Kafka
 	kafkaConnRepo := repository.NewKafkaConnectionRepository(pool)
+	kafkaConnRepo.SetSealer(sealer)
 	kafkaHandler := handler.NewKafkaHandler(kafkaConnRepo, auditLogger, logger)
 
 	// Event APIs
@@ -214,6 +216,7 @@ func main() {
 
 	// Webhooks
 	webhookRepo := repository.NewWebhookRepository(pool)
+	webhookRepo.SetSealer(sealer)
 	webhookHandler := handler.NewWebhookHandler(webhookRepo, auditLogger)
 
 	// Event API Permissions
@@ -974,6 +977,20 @@ func sealStoredSecretCredentials(ctx context.Context, envs *repository.Environme
 	}
 	if n > 0 {
 		logger.Info("sealed the credentials of secret managers stored in clear", zap.Int("managers", n))
+	}
+}
+
+// sealStoredEventSecrets seals the broker credentials and webhook secrets
+// recorded in clear. A failure is logged: they keep working, in clear,
+// until the next start.
+func sealStoredEventSecrets(ctx context.Context, pool *pgxpool.Pool, sealer *sealing.Sealer, logger *zap.Logger) {
+	n, err := repository.SealStoredEventSecrets(ctx, pool, sealer)
+	if err != nil {
+		logger.Error("sealing stored broker credentials and webhook secrets", zap.Int("sealed", n), zap.Error(err))
+		return
+	}
+	if n > 0 {
+		logger.Info("sealed broker credentials and webhook secrets stored in clear", zap.Int("rows", n))
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/fuseone/event-gateway/internal/model"
+	"github.com/fuseone/event-gateway/internal/sealing"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
@@ -17,6 +18,7 @@ import (
 type WebhookRepository struct {
 	pool   *pgxpool.Pool
 	logger *zap.Logger
+	sealer *sealing.Sealer
 }
 
 func NewWebhookRepository(pool *pgxpool.Pool, logger *zap.Logger) *WebhookRepository {
@@ -75,6 +77,11 @@ func (r *WebhookRepository) ListActiveByEventApiID(ctx context.Context, eventApi
 		sub, err := scanWebhookSub(rows.Scan)
 		if err != nil {
 			return nil, err
+		}
+		if sub.Secret, err = open(r.sealer, "webhook subscription "+sub.ID.String()+" secret", sub.Secret); err != nil {
+			// Never deliver unsigned what should be signed.
+			r.logger.Error("webhook subscription skipped", zap.Error(err))
+			continue
 		}
 		subs = append(subs, sub)
 	}
@@ -168,6 +175,9 @@ func (r *WebhookRepository) GetSubscriptionByID(ctx context.Context, id uuid.UUI
 		return r.pool.QueryRow(ctx, query, id).Scan(dest...)
 	})
 	if err != nil {
+		return nil, err
+	}
+	if sub.Secret, err = open(r.sealer, "webhook subscription "+sub.ID.String()+" secret", sub.Secret); err != nil {
 		return nil, err
 	}
 	return &sub, nil

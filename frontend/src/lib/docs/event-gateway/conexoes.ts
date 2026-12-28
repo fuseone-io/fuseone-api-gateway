@@ -59,7 +59,9 @@ Ao editar uma conexão em uso, reinicie todas as réplicas do Event Gateway para
 - **SCRAM-SHA-256** — challenge-response com hash SHA-256
 - **SCRAM-SHA-512** — challenge-response com hash SHA-512 (mais seguro)
 
-Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brokers e exigem TLS 1.2 ou superior. Configurações que a conexão não usaria (certificados sem TLS, credenciais SASL sem um protocolo SASL) são recusadas ao salvar.`,
+Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brokers e exigem TLS 1.2 ou superior. Configurações que a conexão não usaria (certificados sem TLS, credenciais SASL sem um protocolo SASL) são recusadas ao salvar.
+
+**Credenciais write-only.** A senha SASL, o token, a NKey seed, as credentials NATS e a chave TLS do cliente nunca são exibidos depois de salvos: o formulário mostra apenas que há um valor armazenado, e deixar o campo vazio mantém esse valor. Com \`GATEWAY_CONFIG_KEY\` definida, o backend os armazena selados e o Event Gateway os abre com a mesma chave.`,
     },
     {
       id: "conexao-nats",

@@ -12,11 +12,13 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/sealing"
 )
 
 // WebhookRepository handles database operations for webhook_subscriptions and webhook_deliveries.
 type WebhookRepository struct {
-	pool *pgxpool.Pool
+	pool   *pgxpool.Pool
+	sealer *sealing.Sealer
 }
 
 func NewWebhookRepository(pool *pgxpool.Pool) *WebhookRepository {
@@ -35,6 +37,7 @@ func scanWebhook(scan func(dest ...any) error) (model.WebhookSubscription, error
 		&s.IsActive, &s.FilterExpression, &s.CircuitBreakerThreshold, &s.CircuitStatus,
 		&s.CircuitOpenedAt, &s.ConsecutiveFailures, &s.CreatedAt, &s.UpdatedAt,
 	)
+	s.SecretSet = s.Secret != ""
 	return s, err
 }
 
@@ -87,8 +90,13 @@ func (r *WebhookRepository) Create(ctx context.Context, s *model.WebhookSubscrip
 		 filter_expression, circuit_breaker_threshold)
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING id, circuit_status, consecutive_failures, created_at, updated_at`
+	secret, err := sealValue(r.sealer, s.Secret)
+	if err != nil {
+		return err
+	}
+	s.SecretSet = s.Secret != ""
 	return r.pool.QueryRow(ctx, query,
-		s.EventApiID, s.URL, s.Secret, s.Description, headers, retryPolicy, s.IsActive,
+		s.EventApiID, s.URL, secret, s.Description, headers, retryPolicy, s.IsActive,
 		s.FilterExpression, s.CircuitBreakerThreshold,
 	).Scan(&s.ID, &s.CircuitStatus, &s.ConsecutiveFailures, &s.CreatedAt, &s.UpdatedAt)
 }
@@ -99,8 +107,13 @@ func (r *WebhookRepository) Update(ctx context.Context, s *model.WebhookSubscrip
 		    filter_expression=$7, circuit_breaker_threshold=$8, updated_at=NOW()
 		WHERE id=$9
 		RETURNING updated_at`
+	secret, err := sealValue(r.sealer, s.Secret)
+	if err != nil {
+		return err
+	}
+	s.SecretSet = s.Secret != ""
 	return r.pool.QueryRow(ctx, query,
-		s.URL, s.Secret, s.Description, s.Headers, s.RetryPolicy, s.IsActive,
+		s.URL, secret, s.Description, s.Headers, s.RetryPolicy, s.IsActive,
 		s.FilterExpression, s.CircuitBreakerThreshold, s.ID,
 	).Scan(&s.UpdatedAt)
 }

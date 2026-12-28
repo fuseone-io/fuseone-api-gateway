@@ -66,6 +66,7 @@ import { useWebhookStore } from "@/stores/webhook-store"
 import type { WebhookSubscription } from "@/types/webhook"
 import type { EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
 import { api } from "@/lib/api-client"
+import { webhookPayload } from "@/lib/webhook-form"
 import { toast } from "sonner"
 import Link from "next/link"
 
@@ -404,7 +405,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     if (wh) {
       setWhEditing(wh)
       setWhUrl(wh.url)
-      setWhSecret(wh.secret || "")
+      setWhSecret("")
       setWhDescription(wh.description)
       setWhActive(wh.is_active)
       setWhFilterExpression(wh.filter_expression || "")
@@ -424,11 +425,11 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   async function handleWhSave() {
     if (!whUrl.trim()) { toast.error(t("webhookUrlRequired")); return }
     try {
-      const payload = {
+      const payload = webhookPayload({
         url: whUrl, secret: whSecret, description: whDescription, is_active: whActive,
-        filter_expression: whFilterExpression || undefined,
+        filter_expression: whFilterExpression,
         circuit_breaker_threshold: whCircuitThreshold,
-      }
+      })
       if (whEditing) {
         await updateWebhook(id, whEditing.id, payload)
         toast.success(t("webhookUpdated"))
@@ -994,7 +995,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             </div>
             <div className="space-y-2">
               <Label>Secret (HMAC-SHA256)</Label>
-              <Input value={whSecret} onChange={(e) => setWhSecret(e.target.value)} placeholder={t("webhookSecretPlaceholder")} type="password" />
+              <Input value={whSecret} onChange={(e) => setWhSecret(e.target.value)} placeholder={whEditing?.secret_set ? t("webhookSecretStored") : t("webhookSecretPlaceholder")} type="password" autoComplete="new-password" />
               <p className="text-xs text-muted-foreground">{t("webhookSecretHelp")}</p>
             </div>
             <div className="space-y-2">

@@ -5,7 +5,8 @@ export interface WebhookSubscription {
   id: string
   event_api_id: string
   url: string
-  secret: string
+  // The signing secret is write-only: reads say whether one is set.
+  secret_set: boolean
   description: string
   headers: Record<string, string>
   retry_policy: RetryPolicy

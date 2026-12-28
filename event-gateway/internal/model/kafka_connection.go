@@ -31,6 +31,10 @@ type StreamConnection struct {
 	TLSCACert     string `json:"-"`
 	TLSClientCert string `json:"-"`
 	TLSClientKey  string `json:"-"`
+
+	// SealErr says why the credentials could not be opened: the
+	// connection cannot be used, and its credentials are left out.
+	SealErr error `json:"-"`
 }
 
 // KafkaConnection is kept for backward-compat with the kafka package internals.

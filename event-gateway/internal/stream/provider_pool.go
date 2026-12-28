@@ -38,6 +38,9 @@ func (p *ProviderPool) GetOrCreate(conn model.StreamConnection) (StreamProvider,
 		p.refCount[conn.ID]++
 		return prov, nil
 	}
+	if conn.SealErr != nil {
+		return nil, fmt.Errorf("open %s credentials: %w", conn.ConnectionType, conn.SealErr)
+	}
 
 	var (
 		prov StreamProvider
