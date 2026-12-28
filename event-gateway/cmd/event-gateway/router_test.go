@@ -44,8 +44,8 @@ func (p *fakeProvider) Publish(ctx context.Context, topic string, req stream.Pub
 	p.mu.Unlock()
 	return &stream.PublishResponse{Partition: 0, Offset: 7, Timestamp: time.Now()}, nil
 }
-func (p *fakeProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, max int, timeout time.Duration) ([]stream.Message, error) {
-	return []stream.Message{{Value: []byte(`{"n":1}`), Timestamp: time.Now()}}, nil
+func (p *fakeProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, max int, timeout time.Duration) (*stream.Batch, error) {
+	return stream.NewBatch([]stream.Message{{Value: []byte(`{"n":1}`), Timestamp: time.Now()}}, nil, nil), nil
 }
 func (p *fakeProvider) Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan stream.Message, io.Closer, error) {
 	ch := make(chan stream.Message, 1)

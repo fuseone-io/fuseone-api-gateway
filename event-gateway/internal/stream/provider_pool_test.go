@@ -27,8 +27,8 @@ func (f *fakeProvider) Type() string { return f.conn.ConnectionType }
 func (f *fakeProvider) Publish(context.Context, string, PublishRequest) (*PublishResponse, error) {
 	return nil, nil
 }
-func (f *fakeProvider) FetchOnce(context.Context, string, string, string, int, time.Duration) ([]Message, error) {
-	return nil, nil
+func (f *fakeProvider) FetchOnce(context.Context, string, string, string, int, time.Duration) (*Batch, error) {
+	return &Batch{}, nil
 }
 func (f *fakeProvider) Subscribe(context.Context, string, string, string) (<-chan Message, io.Closer, error) {
 	return nil, nil, ErrNotSupported

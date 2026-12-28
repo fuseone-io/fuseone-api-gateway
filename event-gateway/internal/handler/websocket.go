@@ -245,11 +245,13 @@ func (h *WebSocketHandler) writeLoop(ctx context.Context, cancel context.CancelF
 			if err != nil {
 				continue
 			}
-			ctr.WSMessagesOut.Add(1)
 			if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
 				h.logger.Debug("websocket write error", zap.Error(err))
 				return
 			}
+			// Written: the group moves past it.
+			m.Ack()
+			ctr.WSMessagesOut.Add(1)
 
 		case <-keepAlive.C:
 			if err := conn.Ping(ctx); err != nil {

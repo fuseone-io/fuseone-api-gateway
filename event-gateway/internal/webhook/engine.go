@@ -229,6 +229,9 @@ func (e *Engine) startWorker(parentCtx context.Context, api *repository.EventApi
 					return
 				}
 				e.dispatchToSubscribers(ctx, id, slug, msg)
+				// Deliveries run on their own: the group moves on once
+				// they started.
+				msg.Ack()
 			}
 		}
 	}()

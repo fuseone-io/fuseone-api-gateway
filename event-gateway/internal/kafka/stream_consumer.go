@@ -43,17 +43,32 @@ func (s Settings) consumerOpts() []kgo.Opt {
 	return opts
 }
 
+// Commits says when a consumer commits its group's position.
+type Commits int
+
+const (
+	// CommitMarks commits the records marked with Mark, every few seconds
+	// and when the consumer stops.
+	CommitMarks Commits = iota
+	// CommitManual commits only on Commit.
+	CommitManual
+)
+
+// commitOnStop bounds the last commit of a stopping consumer.
+const commitOnStop = 5 * time.Second
+
 // StreamConsumer is a long-lived Kafka consumer that pushes messages to a channel.
 type StreamConsumer struct {
 	client   *kgo.Client
 	topic    string
 	maxPoll  int
+	commits  Commits
 	messages chan *kgo.Record
 	logger   *zap.Logger
 }
 
 // NewStreamConsumer creates a consumer with its own dedicated client and consumer group.
-func NewStreamConsumer(conn model.KafkaConnection, settings Settings, topic, groupID, offsetReset string, logger *zap.Logger) (*StreamConsumer, error) {
+func NewStreamConsumer(conn model.KafkaConnection, settings Settings, commits Commits, topic, groupID, offsetReset string, logger *zap.Logger) (*StreamConsumer, error) {
 	offset := kgo.NewOffset().AtEnd()
 	if offsetReset == "earliest" {
 		offset = kgo.NewOffset().AtStart()
@@ -70,6 +85,11 @@ func NewStreamConsumer(conn model.KafkaConnection, settings Settings, topic, gro
 		kgo.ConsumeResetOffset(offset),
 		kgo.FetchMaxBytes(1 << 20), // 1MB
 	}, settings.consumerOpts()...)
+	if commits == CommitManual {
+		opts = append(opts, kgo.DisableAutoCommit())
+	} else {
+		opts = append(opts, kgo.AutoCommitMarks())
+	}
 	opts = append(opts, security...)
 
 	client, err := kgo.NewClient(opts...)
@@ -81,6 +101,7 @@ func NewStreamConsumer(conn model.KafkaConnection, settings Settings, topic, gro
 		client:   client,
 		topic:    topic,
 		maxPoll:  settings.MaxPollRecords,
+		commits:  commits,
 		messages: make(chan *kgo.Record, 64),
 		logger:   logger,
 	}, nil
@@ -92,11 +113,22 @@ func (sc *StreamConsumer) Client() *kgo.Client { return sc.client }
 // MaxPollRecords is the most records one poll takes; 0 is no limit.
 func (sc *StreamConsumer) MaxPollRecords() int { return sc.maxPoll }
 
+// Mark records r as delivered: a CommitMarks consumer commits it.
+func (sc *StreamConsumer) Mark(r *kgo.Record) { sc.client.MarkCommitRecords(r) }
+
+// Commit commits the group's position past records, which must come from
+// this consumer.
+func (sc *StreamConsumer) Commit(ctx context.Context, records []*kgo.Record) error {
+	return sc.client.CommitRecords(ctx, records...)
+}
+
 // Start begins consuming and pushing records to the Messages channel.
-// Blocks until context is cancelled, then closes the client.
+// Blocks until context is cancelled, then commits what was marked and
+// closes the client.
 func (sc *StreamConsumer) Start(ctx context.Context) {
 	defer close(sc.messages)
 	defer sc.client.Close()
+	defer sc.commitMarks()
 
 	for {
 		var fetches kgo.Fetches
@@ -125,6 +157,17 @@ func (sc *StreamConsumer) Start(ctx context.Context) {
 				return
 			}
 		})
+	}
+}
+
+func (sc *StreamConsumer) commitMarks() {
+	if sc.commits != CommitMarks {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), commitOnStop)
+	defer cancel()
+	if err := sc.client.CommitMarkedOffsets(ctx); err != nil {
+		sc.logger.Warn("commit delivered offsets", zap.String("topic", sc.topic), zap.Error(err))
 	}
 }
 

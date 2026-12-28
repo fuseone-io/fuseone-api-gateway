@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,14 +13,20 @@ import (
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/stream"
+	"go.uber.org/zap"
 )
+
+// commitTimeout bounds the commit after a response, which a client that
+// left right after reading does not cancel.
+const commitTimeout = 5 * time.Second
 
 type ConsumeHandler struct {
 	collector *metrics.Collector
+	logger    *zap.Logger
 }
 
-func NewConsumeHandler(collector *metrics.Collector) *ConsumeHandler {
-	return &ConsumeHandler{collector: collector}
+func NewConsumeHandler(collector *metrics.Collector, logger *zap.Logger) *ConsumeHandler {
+	return &ConsumeHandler{collector: collector, logger: logger}
 }
 
 type consumeRequest struct {
@@ -67,7 +74,7 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		timeoutMs = 5000
 	}
 
-	msgs, err := eventAPI.Provider.FetchOnce(
+	batch, err := eventAPI.Provider.FetchOnce(
 		r.Context(),
 		eventAPI.TopicName,
 		groupID,
@@ -79,20 +86,37 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, `{"error":"consume failed: `+err.Error()+`"}`, http.StatusBadGateway)
 		return
 	}
+	defer batch.Close()
 
-	messages := make([]consumedMessage, len(msgs))
-	for i, m := range msgs {
+	messages := make([]consumedMessage, len(batch.Messages))
+	for i, m := range batch.Messages {
 		messages[i] = streamMsgToConsumed(m)
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"data": messages,
+	})
+	if err != nil {
+		http.Error(w, `{"error":"encode messages"}`, http.StatusInternalServerError)
+		return
 	}
 
 	ctr := h.collector.For(eventAPI.ID)
 	ctr.ConsumeTotal.Add(1)
 	ctr.ConsumeMessages.Add(int64(len(messages)))
 
+	// The group moves past the messages once the response is written. A
+	// response that did not reach the client leaves them to the group's
+	// next call.
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"data": messages,
-	})
+	if _, err := w.Write(append(body, '\n')); err != nil {
+		return
+	}
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
+	defer cancel()
+	if err := batch.Commit(commitCtx); err != nil {
+		h.logger.Warn("commit consumed messages: the group's next call gets them again",
+			zap.String("group_id", groupID), zap.Error(err))
+	}
 }
 
 func streamMsgToConsumed(m stream.Message) consumedMessage {

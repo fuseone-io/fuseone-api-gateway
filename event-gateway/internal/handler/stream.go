@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/fuseone/event-gateway/internal/metrics"
@@ -63,6 +65,8 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		offsetReset = eventAPI.AutoOffsetReset
 	}
 
+	resume := parseLastEventID(r.Header.Get("Last-Event-ID"))
+
 	msgCh, closer, err := eventAPI.Provider.Subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
 		http.Error(w, `{"error":"create consumer: `+err.Error()+`"}`, http.StatusBadGateway)
@@ -103,9 +107,17 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if resume.covers(msg) {
+				msg.Ack()
+				continue
+			}
 			data := formatSSEMessage(msg)
-			fmt.Fprintf(w, "id: %d-%d\nevent: message\ndata: %s\n\n", msg.Partition, msg.Offset, data)
+			if _, err := fmt.Fprintf(w, "id: %d-%d\nevent: message\ndata: %s\n\n", msg.Partition, msg.Offset, data); err != nil {
+				return
+			}
 			flusher.Flush()
+			// Written: the group moves past it.
+			msg.Ack()
 			ctr.SSEMessagesSent.Add(1)
 
 		case <-keepAlive.C:
@@ -113,6 +125,34 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+// lastEvent is the event a reconnecting client saw last: "partition-offset",
+// the id of each event.
+type lastEvent struct {
+	partition int32
+	offset    int64
+	ok        bool
+}
+
+func parseLastEventID(id string) lastEvent {
+	p, o, found := strings.Cut(id, "-")
+	if !found {
+		return lastEvent{}
+	}
+	partition, err1 := strconv.ParseInt(p, 10, 32)
+	offset, err2 := strconv.ParseInt(o, 10, 64)
+	if err1 != nil || err2 != nil || partition < 0 || offset < 0 {
+		return lastEvent{}
+	}
+	return lastEvent{partition: int32(partition), offset: offset, ok: true}
+}
+
+// covers tells a message the client already received: in its last event's
+// partition, at or before it. Messages the group committed meanwhile do
+// not come again; this skips those written but not yet committed.
+func (l lastEvent) covers(m stream.Message) bool {
+	return l.ok && m.Offset >= 0 && m.Partition == l.partition && m.Offset <= l.offset
 }
 
 func formatSSEMessage(m stream.Message) string {

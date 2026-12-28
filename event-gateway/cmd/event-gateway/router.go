@@ -34,7 +34,7 @@ func mountTopics(r chi.Router, d topicDeps) {
 		r.Use(d.access.Gate)
 		r.Use(egmw.TopicResolver(d.apis))
 		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator).Handle)
-		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector).Handle)
+		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector, d.logger).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/stream", handler.NewStreamHandler(d.sseKeepAliveMs, d.collector, d.logger).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/ws", handler.NewWebSocketHandler(d.collector, d.access, d.logger).Handle)
 	})
