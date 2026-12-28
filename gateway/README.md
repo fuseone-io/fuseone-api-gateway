@@ -1434,13 +1434,17 @@ script's. Priority 395: after http-callout (405) and script (400).
 Only UTF-8 documents are read, and only XML's predefined entities and character
 references: a document type's own entities are refused, never expanded. Text and
 attribute values hold only the characters XML 1.0 allows, whether written as they are or
-as references (`&#1;` is refused). Elements nest 128 deep at most. A compressed answer is decoded first (gzip, deflate, br).
+as references (`&#1;` is refused). Elements nest 128 deep at most. A compressed
+answer is decoded first (gzip, deflate, br).
+
+The converter checks only some XML rules. For example, it converts `<1bad/>` even
+though an element name cannot start with a digit.
 
 The status is chosen with the headers, before the body is read:
 
 - An XML answer with status 500 (a SOAP fault) gets `fault_status`: 502 by default,
   200 to 599.
-- When the XML reader reports a parse error, the response keeps its status, with
+- If conversion fails, the response keeps the status chosen above, with
   `{"error_msg": "the upstream's answer is not valid XML: ..."}` as its body, and a
   warning in the log.
 - An answer over `max_body_size` (8 MiB by default, up to 64 MiB, counted after

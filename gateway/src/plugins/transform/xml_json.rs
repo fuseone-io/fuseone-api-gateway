@@ -16,9 +16,9 @@
 //! limited to [`MAX_DEPTH`] elements.
 //!
 //! The status is chosen with the headers, before the body is read: an
-//! XML answer with status 500 (SOAP's faults) gets `fault_status`. A body
-//! that is not well-formed XML is answered with `{"error_msg": ...}` and
-//! the status already chosen.
+//! XML answer with status 500 (SOAP's faults) gets `fault_status`. If conversion
+//! fails, the client gets `{"error_msg": ...}` with the status already chosen.
+//! The converter checks only some XML rules. It accepts invalid element names.
 
 use super::{response_body, xml_char};
 use crate::plugins::{
@@ -339,9 +339,6 @@ fn open(e: &quick_xml::events::BytesStart, options: Options) -> Result<Frame, Xm
     for attr in e.attributes() {
         let attr = attr.map_err(|e| malformed(e.to_string()))?;
         let key: &str = attr.key.as_ref();
-        if options.strip_namespaces && (key == "xmlns" || key.starts_with("xmlns:")) {
-            continue;
-        }
         let value = attr
             .normalized_value(XmlVersion::Implicit1_0)
             .map_err(|e| match e {
@@ -351,6 +348,10 @@ fn open(e: &quick_xml::events::BytesStart, options: Options) -> Result<Frame, Xm
                 e => malformed(e.to_string()),
             })?;
         let value = xml_text(value)?;
+        // Check namespace declarations even when the JSON omits them.
+        if options.strip_namespaces && (key == "xmlns" || key.starts_with("xmlns:")) {
+            continue;
+        }
         frame.add(
             format!("@{}", name(key, options)),
             Value::String(value.into_owned()),
@@ -623,6 +624,32 @@ mod tests {
         .unwrap();
         assert_eq!(ok["a"]["#text"], "\u{D7FF}\u{10FFFF}\u{E000}");
         assert_eq!(ok["a"]["@t"], "\t\n");
+    }
+
+    #[test]
+    fn stripped_namespace_declarations_are_checked() {
+        for xml in [
+            r#"<a xmlns="urn:x&#1;"/>"#,
+            "<a xmlns=\"urn:x\x01\"/>",
+            r#"<a><p:b xmlns:p="urn:x&#xFFFE;">ok</p:b></a>"#,
+            "<a><p:b xmlns:p=\"urn:x\x1F\">ok</p:b></a>",
+        ] {
+            for strip_namespaces in [false, true] {
+                let options = Options {
+                    strip_namespaces,
+                    ..STRIP
+                };
+                assert_eq!(
+                    convert(xml.as_bytes(), options),
+                    Err(XmlError::NotXmlChar),
+                    "{xml:?}, strip_namespaces={strip_namespaces}"
+                );
+            }
+        }
+        assert_eq!(
+            json(r#"<a xmlns="urn:x" xmlns:p="urn:y"><p:b>ok</p:b></a>"#),
+            json!({"a": {"b": "ok"}})
+        );
     }
 
     #[test]
