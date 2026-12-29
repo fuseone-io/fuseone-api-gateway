@@ -16,7 +16,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 )
 
-const subscriptionColumns = `id, consumer_username, api_definition_id, plan_id,
+const subscriptionColumns = `id, consumer_username, api_definition_id, plan_id, origin,
 	status, requested_by, approved_by, requested_at, approved_at,
 	revoked_at, notes, created_at, updated_at`
 
@@ -34,7 +34,7 @@ func NewSubscriptionRepository(pool *pgxpool.Pool) *SubscriptionRepository {
 
 func scanSubscription(row pgx.Row) (*model.Subscription, error) {
 	var s model.Subscription
-	err := row.Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID,
+	err := row.Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID, &s.Origin,
 		&s.Status, &s.RequestedBy, &s.ApprovedBy, &s.RequestedAt, &s.ApprovedAt,
 		&s.RevokedAt, &s.Notes, &s.CreatedAt, &s.UpdatedAt)
 	return &s, err
@@ -44,7 +44,7 @@ func scanSubscriptions(rows pgx.Rows) ([]model.Subscription, error) {
 	var result []model.Subscription
 	for rows.Next() {
 		var s model.Subscription
-		if err := rows.Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID,
+		if err := rows.Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID, &s.Origin,
 			&s.Status, &s.RequestedBy, &s.ApprovedBy, &s.RequestedAt, &s.ApprovedAt,
 			&s.RevokedAt, &s.Notes, &s.CreatedAt, &s.UpdatedAt); err != nil {
 			return nil, fmt.Errorf("scanning subscription: %w", err)
@@ -54,16 +54,33 @@ func scanSubscriptions(rows pgx.Rows) ([]model.Subscription, error) {
 	return result, nil
 }
 
-// Create inserts a new subscription.
+var ErrPortalOwnerInactive = errors.New("the portal account is not active")
+
+// Create inserts a new subscription: with s.ID when set (a portal one is
+// named by its id), from the console unless s.Origin says otherwise.
 func (r *SubscriptionRepository) Create(ctx context.Context, s *model.Subscription) error {
+	id := s.ID
+	if id == uuid.Nil {
+		id = uuid.New()
+	}
+	origin := s.Origin
+	if origin == "" {
+		origin = model.SubscriptionFromConsole
+	}
 	err := r.pool.QueryRow(ctx,
-		`INSERT INTO subscriptions (consumer_username, api_definition_id, plan_id, status, requested_by, notes)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+		`INSERT INTO subscriptions (id, consumer_username, api_definition_id, plan_id, origin, status, requested_by, notes)
+		 SELECT $1, $2, $3, $4, $5, $6, $7, $8
+		 WHERE $5::text <> 'portal' OR EXISTS (
+		     SELECT 1 FROM users WHERE id = $7 AND is_active FOR SHARE
+		 )
 		 RETURNING `+subscriptionColumns,
-		s.ConsumerUsername, s.ApiDefinitionID, s.PlanID, s.Status, s.RequestedBy, s.Notes,
-	).Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID,
+		id, s.ConsumerUsername, s.ApiDefinitionID, s.PlanID, origin, s.Status, s.RequestedBy, s.Notes,
+	).Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID, &s.Origin,
 		&s.Status, &s.RequestedBy, &s.ApprovedBy, &s.RequestedAt, &s.ApprovedAt,
 		&s.RevokedAt, &s.Notes, &s.CreatedAt, &s.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrPortalOwnerInactive
+	}
 	if err != nil {
 		return fmt.Errorf("creating subscription: %w", err)
 	}
@@ -136,7 +153,10 @@ func (r *SubscriptionRepository) transition(ctx context.Context, sql string, arg
 func (r *SubscriptionRepository) SetApproved(ctx context.Context, id uuid.UUID, approvedBy uuid.UUID) error {
 	return r.transition(ctx,
 		`UPDATE subscriptions SET status = 'active', approved_by = $1, approved_at = NOW(), updated_at = NOW()
-		 WHERE id = $2 AND status = 'pending'`,
+		 WHERE id = $2 AND status = 'pending'
+		 AND (origin <> 'portal' OR EXISTS (
+		     SELECT 1 FROM users u WHERE u.id = subscriptions.requested_by AND u.is_active FOR SHARE
+		 ))`,
 		approvedBy, id)
 }
 
@@ -157,17 +177,22 @@ func (r *SubscriptionRepository) SetSuspended(ctx context.Context, id uuid.UUID)
 // SetReactivated makes a suspended subscription active again.
 func (r *SubscriptionRepository) SetReactivated(ctx context.Context, id uuid.UUID) error {
 	return r.transition(ctx,
-		`UPDATE subscriptions SET status = 'active', updated_at = NOW() WHERE id = $1 AND status = 'suspended'`, id)
+		`UPDATE subscriptions SET status = 'active', updated_at = NOW() WHERE id = $1 AND status = 'suspended'
+		 AND (origin <> 'portal' OR EXISTS (
+		     SELECT 1 FROM users u WHERE u.id = subscriptions.requested_by AND u.is_active FOR SHARE
+		 ))`, id)
 }
 
 // DesiredPlan is the plan the consumer's group should be in env: that of
-// its latest approved active subscription whose API is deployed there (in
-// the default environment while it is deployed nowhere); "" for none.
+// its latest approved active console subscription whose API is deployed
+// there (in the default environment while it is deployed nowhere); "" for
+// none. A portal subscription's consumer is its own, written whole by the
+// portal credentials: its group is never managed here.
 func (r *SubscriptionRepository) DesiredPlan(ctx context.Context, consumer string, env uuid.UUID) (string, error) {
 	var plan string
 	err := r.pool.QueryRow(ctx,
 		`SELECT s.plan_id FROM subscriptions s
-		 WHERE s.consumer_username = $1 AND s.status = 'active' AND s.plan_id <> ''
+		 WHERE s.consumer_username = $1 AND s.status = 'active' AND s.plan_id <> '' AND s.origin = 'console'
 		   AND (EXISTS (SELECT 1 FROM api_deployments d
 		                WHERE d.api_definition_id = s.api_definition_id AND d.environment_id = $2)
 		        OR (NOT EXISTS (SELECT 1 FROM api_deployments d WHERE d.api_definition_id = s.api_definition_id)
@@ -180,13 +205,13 @@ func (r *SubscriptionRepository) DesiredPlan(ctx context.Context, consumer strin
 	return plan, err
 }
 
-// PlanWanted tells whether an active subscription of the consumer to plan
-// gives it in env.
+// PlanWanted tells whether an active console subscription of the consumer
+// to plan gives it in env.
 func (r *SubscriptionRepository) PlanWanted(ctx context.Context, consumer string, env uuid.UUID, plan string) (bool, error) {
 	var wanted bool
 	err := r.pool.QueryRow(ctx,
 		`SELECT EXISTS (SELECT 1 FROM subscriptions s
-		 WHERE s.consumer_username = $1 AND s.status = 'active' AND s.plan_id = $3
+		 WHERE s.consumer_username = $1 AND s.status = 'active' AND s.plan_id = $3 AND s.origin = 'console'
 		   AND (EXISTS (SELECT 1 FROM api_deployments d
 		                WHERE d.api_definition_id = s.api_definition_id AND d.environment_id = $2)
 		        OR (NOT EXISTS (SELECT 1 FROM api_deployments d WHERE d.api_definition_id = s.api_definition_id)
@@ -372,6 +397,11 @@ func (r *SubscriptionRepository) lockPool(ctx context.Context) (*pgxpool.Pool, e
 // LockGrants holds, across replicas, the consumer's group in env: it is
 // reconciled there by one caller at a time. unlock lets it go.
 func (r *SubscriptionRepository) LockGrants(ctx context.Context, consumer string, env uuid.UUID) (unlock func(), err error) {
+	return r.lock(ctx, "subscription-grants:"+consumer+":"+env.String())
+}
+
+// lock holds the advisory lock key names until unlock.
+func (r *SubscriptionRepository) lock(ctx context.Context, key string) (unlock func(), err error) {
 	locks, err := r.lockPool(ctx)
 	if err != nil {
 		return nil, err
@@ -380,7 +410,6 @@ func (r *SubscriptionRepository) LockGrants(ctx context.Context, consumer string
 	if err != nil {
 		return nil, err
 	}
-	key := "subscription-grants:" + consumer + ":" + env.String()
 	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, key); err != nil {
 		// a wait cut short may still be queued: the connection goes with it
 		_ = conn.Conn().Close(context.WithoutCancel(ctx))

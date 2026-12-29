@@ -1,0 +1,14 @@
+DROP TRIGGER IF EXISTS portal_owner_deleted ON users;
+DROP TRIGGER IF EXISTS portal_owner_disabled ON users;
+DROP FUNCTION IF EXISTS retire_portal_keys();
+DROP TRIGGER IF EXISTS api_deployments_portal_moved ON api_deployments;
+DROP TRIGGER IF EXISTS api_deployments_portal_added ON api_deployments;
+DROP FUNCTION IF EXISTS api_deployments_mark_portal_credentials();
+DROP TRIGGER IF EXISTS subscriptions_portal_deleted ON subscriptions;
+DROP TRIGGER IF EXISTS subscriptions_portal_changed ON subscriptions;
+DROP TRIGGER IF EXISTS subscriptions_portal_created ON subscriptions;
+DROP FUNCTION IF EXISTS subscriptions_portal_credentials();
+DROP FUNCTION IF EXISTS mark_portal_credential(UUID);
+DROP TABLE IF EXISTS portal_credentials;
+ALTER TABLE subscriptions DROP COLUMN IF EXISTS origin;
+DROP TABLE IF EXISTS api_plans;

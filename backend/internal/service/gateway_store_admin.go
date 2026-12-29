@@ -346,6 +346,15 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 		if patch && !found {
 			return nil, refuse(http.StatusNotFound, "Key not found")
 		}
+		if t.kind == "consumers" {
+			var before json.RawMessage
+			if present {
+				before = previous
+			}
+			if err := guardPortalConsumer(ctx, id, before, sent); err != nil {
+				return nil, err
+			}
+		}
 		var prev map[string]any
 		_ = json.Unmarshal(previous, &prev)
 		value := sent
@@ -454,11 +463,17 @@ func references(kind string, value map[string]any, store repository.Reader) erro
 func (a *storeAdmin) delete(ctx context.Context, t target) (int, any, error) {
 	stored := t.prefix + t.id
 	prepare := func(r repository.Reader) (json.RawMessage, error) {
-		if _, found, err := r.Get(t.kind, stored); err != nil || !found {
+		previous, found, err := r.Get(t.kind, stored)
+		if err != nil || !found {
 			if err == nil {
 				err = refuse(http.StatusNotFound, "Key not found")
 			}
 			return nil, err
+		}
+		if t.kind == "consumers" {
+			if err := guardPortalConsumer(ctx, t.id, previous, nil); err != nil {
+				return nil, err
+			}
 		}
 		for _, kind := range repository.ConfigKinds {
 			for _, ref := range refs[kind] {

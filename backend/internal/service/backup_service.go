@@ -52,6 +52,9 @@ type BackupService struct {
 	envs    BackupEnvironments
 	store   BackupStore
 	clients BackupClients
+
+	// onRestored runs after a restore (OnRestored).
+	onRestored func(ctx context.Context)
 }
 
 func NewBackupService(

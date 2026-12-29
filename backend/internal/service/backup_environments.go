@@ -243,6 +243,18 @@ func readRegular(path string) ([]byte, error) {
 // a version 1 into the default environment. A resource is written, none
 // deleted.
 func (s *BackupService) apply(ctx context.Context, dir string) (*RestoreResult, error) {
+	result, err := s.applyBackup(ctx, dir)
+	if err == nil && s.onRestored != nil {
+		s.onRestored(ctx)
+	}
+	return result, err
+}
+
+// OnRestored calls f after each restore: the portal subscriptions' consumers,
+// which a restore leaves alone, are reconciled from their subscriptions.
+func (s *BackupService) OnRestored(f func(ctx context.Context)) { s.onRestored = f }
+
+func (s *BackupService) applyBackup(ctx context.Context, dir string) (*RestoreResult, error) {
 	result := &RestoreResult{Skipped: []string{}}
 	manifest, err := readManifest(dir)
 	if err != nil {
@@ -474,6 +486,12 @@ func (s *BackupService) restoreGateway(ctx context.Context, env model.Environmen
 					}
 					if !hasSSLKey(value) {
 						keptOut = append(keptOut, env.Slug+"/ssls/"+id+": the backup has no private key for it, the stored certificate is kept")
+						continue
+					}
+				case "consumers":
+					var consumer map[string]any
+					if json.Unmarshal(value, &consumer) == nil && portalManaged(consumer) {
+						keptOut = append(keptOut, env.Slug+"/consumers/"+id+": managed by its developer portal subscription, which reconciles it")
 						continue
 					}
 				case "secrets":

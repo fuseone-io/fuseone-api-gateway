@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
@@ -23,6 +24,7 @@ type PortalHandler struct {
 	userRepo   *repository.UserRepository
 	subService *service.SubscriptionService
 	auth       *service.AuthService
+	auditor    Auditor
 	logger     *zap.Logger
 }
 
@@ -31,6 +33,7 @@ func NewPortalHandler(
 	userRepo *repository.UserRepository,
 	subService *service.SubscriptionService,
 	auth *service.AuthService,
+	auditor Auditor,
 	logger *zap.Logger,
 ) *PortalHandler {
 	return &PortalHandler{
@@ -38,6 +41,7 @@ func NewPortalHandler(
 		userRepo:   userRepo,
 		subService: subService,
 		auth:       auth,
+		auditor:    auditor,
 		logger:     logger,
 	}
 }
@@ -89,6 +93,14 @@ func (h *PortalHandler) GetAPI(c *gin.Context) {
 
 	// Don't send the full spec in the detail response (it can be large)
 	detail.OpenAPISpec = ""
+
+	plans, err := h.subService.PortalPlans(c.Request.Context(), id)
+	if err != nil {
+		h.logger.Error("getting portal API plans", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to get API"}})
+		return
+	}
+	detail.Plans = plans
 
 	c.JSON(http.StatusOK, gin.H{"data": detail})
 }
@@ -326,28 +338,57 @@ func (h *PortalHandler) Subscribe(c *gin.Context) {
 		return
 	}
 
-	// Get the developer's username for the consumer
-	user, err := h.userRepo.GetByID(ctx, userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "user not found"}})
+	sub, err := h.subService.SubscribeFromPortal(ctx, apiID, req.PlanID, req.Notes, userID)
+	switch {
+	case errors.Is(err, service.ErrPlanNotOffered):
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "choose one of the plans the API offers"}})
 		return
-	}
-
-	// Create subscription using the existing subscription service
-	subReq := &model.CreateSubscriptionRequest{
-		ConsumerUsername: "dev-" + user.Username,
-		ApiDefinitionID: apiID,
-		PlanID:          req.PlanID,
-		Notes:           req.Notes,
-	}
-
-	sub, err := h.subService.Create(ctx, subReq, userID)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+	case errors.Is(err, repository.ErrPortalOwnerInactive):
+		c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"message": "the portal account is not active"}})
+		return
+	case errors.Is(err, service.ErrAlreadySubscribed):
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "you already have a subscription to this API"}})
+		return
+	case err != nil:
+		h.logger.Error("subscribing from the portal", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to subscribe"}})
 		return
 	}
 
 	c.JSON(http.StatusCreated, gin.H{"data": sub})
+}
+
+// IssueKey issues a new key for the developer's active subscription: the
+// one before stops working. The key is in this answer alone.
+func (h *PortalHandler) IssueKey(c *gin.Context) {
+	userID, ok := middleware.GetUserID(c)
+	if !ok {
+		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"message": "not authenticated"}})
+		return
+	}
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "subscription not found"}})
+		return
+	}
+	issued, err := h.subService.IssueKey(c.Request.Context(), id, userID)
+	switch {
+	case errors.Is(err, service.ErrSubscriptionNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "subscription not found"}})
+		return
+	case errors.Is(err, service.ErrSubscriptionNotActive):
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "the subscription is not active"}})
+		return
+	case err != nil:
+		h.logger.Error("issuing a portal key", zap.String("subscription", id.String()), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to issue the key"}})
+		return
+	}
+	idStr := id.String()
+	h.auditor.LogSuccess(c, "issue_key", "subscription", &idStr, "")
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
+	c.JSON(http.StatusCreated, gin.H{"data": issued})
 }
 
 // ──────── Admin: Portal Settings ────────
@@ -371,10 +412,17 @@ func (h *PortalHandler) GetPortalSettings(c *gin.Context) {
 		return
 	}
 
+	plans, err := h.subService.OfferedPlans(c.Request.Context(), apiID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to get portal settings"}})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{
 		"portal_visible":    visible,
 		"portal_categories": categories,
 		"openapi_spec":      spec,
+		"plans":             plans,
 	}})
 }
 
@@ -392,20 +440,21 @@ func (h *PortalHandler) UpdatePortalSettings(c *gin.Context) {
 		return
 	}
 
-	visible := false
-	if req.PortalVisible != nil {
-		visible = *req.PortalVisible
-	}
-	categories := req.PortalCategories
-	if categories == nil {
-		categories = []string{}
-	}
-	spec := ""
-	if req.OpenAPISpec != nil {
-		spec = *req.OpenAPISpec
+	if req.Plans != nil {
+		clean, err := h.subService.ValidateOfferedPlans(c.Request.Context(), apiID, *req.Plans)
+		if errors.Is(err, service.ErrPlanMissing) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		if err != nil {
+			h.logger.Error("setting the API's portal plans", zap.Error(err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update portal settings"}})
+			return
+		}
+		req.Plans = &clean
 	}
 
-	if err := h.portalRepo.UpdatePortalSettings(c.Request.Context(), apiID, visible, categories, spec); err != nil {
+	if err := h.portalRepo.UpdatePortalSettings(c.Request.Context(), apiID, req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update portal settings"}})
 		return
 	}

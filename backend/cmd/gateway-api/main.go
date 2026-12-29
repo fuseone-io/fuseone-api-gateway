@@ -159,7 +159,9 @@ func main() {
 	promotionHandler := handler.NewPromotionHandler(promotionService, auditLogger)
 
 	// Subscription service + handler
-	subscriptionService := service.NewSubscriptionService(subRepo, deployRepo, envRepo, registry, logger)
+	// portal subscriptions' keys are sealed with the secrets' key
+	subscriptionService := service.NewSubscriptionService(subRepo, deployRepo, envRepo, registry, logger).
+		WithPortalKeys(cryptoService)
 	subscriptionHandler := handler.NewSubscriptionHandler(subscriptionService, auditLogger)
 	// a deployment gives the API's subscribers their plan in its environment
 	// (and takes it from one the API left): at once, off the request; what
@@ -176,6 +178,7 @@ func main() {
 
 	// User & Role management handlers
 	userHandler := handler.NewUserHandler(userRepo, auditLogger)
+	userHandler.OnAccountDisabled(subscriptionService.RetirePortalConsumers)
 	roleHandler := handler.NewRoleHandler(userRepo, auditLogger)
 
 	// Settings handler
@@ -189,7 +192,7 @@ func main() {
 
 	// Portal
 	portalRepo := repository.NewPortalRepository(pool)
-	portalHandler := handler.NewPortalHandler(portalRepo, userRepo, subscriptionService, authService, logger)
+	portalHandler := handler.NewPortalHandler(portalRepo, userRepo, subscriptionService, authService, auditLogger, logger)
 
 	// Testing services
 	testExecutor := service.NewTestExecutor(logger)
@@ -246,6 +249,13 @@ func main() {
 	// every environment, from the store
 	backupService := service.NewBackupService(settingsRepo, cryptoService, logger)
 	backupService.SetEnvironments(envRepo, gatewayConfigRepo, registry)
+	// A restore leaves the portal subscriptions' consumers out: they are
+	// written again from the subscriptions, what fails left to the worker.
+	backupService.OnRestored(func(ctx context.Context) {
+		if err := subscriptionService.ReconcilePortalConsumers(context.WithoutCancel(ctx)); err != nil {
+			logger.Warn("portal consumers left to retry after the restore", zap.Error(err))
+		}
+	})
 	backupHandler := handler.NewBackupHandler(backupService, settingsRepo, cryptoService, auditLogger, logger)
 
 	// Platform flows: fuseone-gw only, kept in the control plane's store.
@@ -401,6 +411,7 @@ func main() {
 		portalAuth.PUT("/my/profile", portalHandler.UpdateProfile)
 		portalAuth.GET("/my/subscriptions", portalHandler.ListMySubscriptions)
 		portalAuth.POST("/apis/:id/subscribe", portalHandler.Subscribe)
+		portalAuth.POST("/my/subscriptions/:id/key", portalHandler.IssueKey)
 	}
 
 	// Authenticated endpoints

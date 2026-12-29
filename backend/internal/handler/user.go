@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 
@@ -17,12 +18,18 @@ import (
 )
 
 type UserHandler struct {
-	userRepo *repository.UserRepository
-	auditor  *middleware.AuditLogger
+	userRepo              *repository.UserRepository
+	auditor               *middleware.AuditLogger
+	retirePortalConsumers func(context.Context, uuid.UUID)
 }
 
 func NewUserHandler(userRepo *repository.UserRepository, auditor *middleware.AuditLogger) *UserHandler {
 	return &UserHandler{userRepo: userRepo, auditor: auditor}
+}
+
+// OnAccountDisabled schedules portal cleanup after a deactivation or deletion.
+func (h *UserHandler) OnAccountDisabled(f func(context.Context, uuid.UUID)) {
+	h.retirePortalConsumers = f
 }
 
 // List returns paginated users with optional search.
@@ -182,6 +189,9 @@ func (h *UserHandler) Update(c *gin.Context) {
 		return
 	}
 
+	if !existing.IsActive && h.retirePortalConsumers != nil {
+		h.retirePortalConsumers(c.Request.Context(), id)
+	}
 	updated, err := h.userRepo.GetByID(c.Request.Context(), id)
 	if err != nil || updated == nil {
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "user updated but failed to fetch"))
@@ -261,6 +271,9 @@ func (h *UserHandler) Delete(c *gin.Context) {
 		return
 	}
 
+	if h.retirePortalConsumers != nil {
+		h.retirePortalConsumers(c.Request.Context(), id)
+	}
 	idStr := id.String()
 	h.auditor.LogSuccess(c, "delete", "user", &idStr, "")
 
