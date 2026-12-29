@@ -1,3 +1,6 @@
+DROP TRIGGER IF EXISTS portal_owner_deleted ON users;
+DROP TRIGGER IF EXISTS portal_owner_disabled ON users;
+DROP FUNCTION IF EXISTS retire_portal_keys();
 DROP TRIGGER IF EXISTS api_deployments_portal_moved ON api_deployments;
 DROP TRIGGER IF EXISTS api_deployments_portal_added ON api_deployments;
 DROP FUNCTION IF EXISTS api_deployments_mark_portal_credentials();

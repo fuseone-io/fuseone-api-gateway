@@ -124,9 +124,44 @@ CREATE TRIGGER api_deployments_portal_moved
 -- consumer nothing created: they become portal subscriptions, each with
 -- its own consumer and no key yet.
 UPDATE subscriptions s
-SET origin = 'portal', consumer_username = 'dev-' || s.id::text
+SET origin = 'portal', consumer_username = 'dev-' || s.id::text,
+    status = CASE WHEN NOT u.is_active AND s.status = 'active'
+                  THEN 'suspended' ELSE s.status END
 FROM users u JOIN roles r ON r.id = u.role_id
 WHERE u.id = s.requested_by AND r.name = 'developer';
 
 INSERT INTO portal_credentials (subscription_id, consumer_username)
 SELECT id, consumer_username FROM subscriptions WHERE origin = 'portal';
+
+-- Queue removal with the account change. Do this before a deletion clears
+-- requested_by. A failed user change also rolls back the subscription changes.
+CREATE FUNCTION retire_portal_keys() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        UPDATE subscriptions SET status = 'revoked', revoked_at = NOW(), updated_at = NOW()
+        WHERE requested_by = OLD.id AND origin = 'portal' AND status <> 'revoked';
+        RETURN OLD;
+    END IF;
+
+    UPDATE subscriptions SET status = 'suspended', updated_at = NOW()
+    WHERE requested_by = OLD.id AND origin = 'portal' AND status = 'active';
+
+    -- Include manually suspended subscriptions. Re-enabling a person must
+    -- never bring back any of their former keys.
+    UPDATE portal_credentials c SET key_sealed = NULL, key_issued_at = NULL,
+        dirty = TRUE, version = c.version + 1, updated_at = NOW()
+    FROM subscriptions s
+    WHERE s.id = c.subscription_id AND s.requested_by = OLD.id
+      AND s.origin = 'portal' AND c.key_sealed IS NOT NULL;
+    RETURN NEW;
+END
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER portal_owner_disabled
+    AFTER UPDATE OF is_active ON users FOR EACH ROW
+    WHEN (OLD.is_active AND NOT NEW.is_active)
+    EXECUTE FUNCTION retire_portal_keys();
+
+CREATE TRIGGER portal_owner_deleted
+    BEFORE DELETE ON users FOR EACH ROW
+    EXECUTE FUNCTION retire_portal_keys();

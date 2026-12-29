@@ -343,6 +343,9 @@ func (h *PortalHandler) Subscribe(c *gin.Context) {
 	case errors.Is(err, service.ErrPlanNotOffered):
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "choose one of the plans the API offers"}})
 		return
+	case errors.Is(err, repository.ErrPortalOwnerInactive):
+		c.JSON(http.StatusForbidden, gin.H{"error": gin.H{"message": "the portal account is not active"}})
+		return
 	case errors.Is(err, service.ErrAlreadySubscribed):
 		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "you already have a subscription to this API"}})
 		return
@@ -437,21 +440,8 @@ func (h *PortalHandler) UpdatePortalSettings(c *gin.Context) {
 		return
 	}
 
-	visible := false
-	if req.PortalVisible != nil {
-		visible = *req.PortalVisible
-	}
-	categories := req.PortalCategories
-	if categories == nil {
-		categories = []string{}
-	}
-	spec := ""
-	if req.OpenAPISpec != nil {
-		spec = *req.OpenAPISpec
-	}
-
 	if req.Plans != nil {
-		err := h.subService.SetOfferedPlans(c.Request.Context(), apiID, *req.Plans)
+		clean, err := h.subService.ValidateOfferedPlans(c.Request.Context(), apiID, *req.Plans)
 		if errors.Is(err, service.ErrPlanMissing) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 			return
@@ -461,9 +451,10 @@ func (h *PortalHandler) UpdatePortalSettings(c *gin.Context) {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update portal settings"}})
 			return
 		}
+		req.Plans = &clean
 	}
 
-	if err := h.portalRepo.UpdatePortalSettings(c.Request.Context(), apiID, visible, categories, spec); err != nil {
+	if err := h.portalRepo.UpdatePortalSettings(c.Request.Context(), apiID, req); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update portal settings"}})
 		return
 	}

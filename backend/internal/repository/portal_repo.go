@@ -140,8 +140,10 @@ func (r *PortalRepository) GetDeveloperProfile(ctx context.Context, userID uuid.
 	var p model.DeveloperProfile
 	err := r.pool.QueryRow(ctx, `
 		SELECT u.id, u.username, u.email, u.display_name, u.last_login_at, u.created_at,
-			(SELECT COUNT(*) FROM subscriptions s WHERE s.requested_by = u.id AND s.status = 'active') as active_subs,
-			(SELECT COUNT(*) FROM subscriptions s WHERE s.requested_by = u.id AND s.status = 'active') as total_keys
+			(SELECT COUNT(*) FROM subscriptions s WHERE s.requested_by = u.id AND s.origin = 'portal' AND s.status = 'active') as active_subs,
+			(SELECT COUNT(*) FROM subscriptions s JOIN portal_credentials c ON c.subscription_id = s.id
+		    WHERE s.requested_by = u.id AND s.origin = 'portal' AND s.status = 'active'
+		      AND c.key_sealed IS NOT NULL) as total_keys
 		FROM users u WHERE u.id = $1`, userID,
 	).Scan(&p.ID, &p.Username, &p.Email, &p.DisplayName, &p.LastLoginAt, &p.CreatedAt,
 		&p.ActiveSubscriptions, &p.TotalAPIKeys)
@@ -192,16 +194,28 @@ func (r *PortalRepository) ListDeveloperSubscriptions(ctx context.Context, userI
 	return result, nil
 }
 
-// UpdatePortalSettings updates the portal visibility, categories, and spec for an API.
-func (r *PortalRepository) UpdatePortalSettings(ctx context.Context, apiID uuid.UUID, visible bool, categories []string, spec string) error {
-	_, err := r.pool.Exec(ctx,
-		`UPDATE api_definitions SET portal_visible = $2, portal_categories = $3, openapi_spec = $4, updated_at = NOW()
-		 WHERE id = $1`,
-		apiID, visible, categories, spec)
-	if err != nil {
-		return fmt.Errorf("updating portal settings: %w", err)
-	}
-	return nil
+// UpdatePortalSettings applies a single PATCH. Omitted fields are unchanged,
+// and the plan list is replaced in the same transaction as the metadata.
+func (r *PortalRepository) UpdatePortalSettings(ctx context.Context, apiID uuid.UUID, req model.UpdatePortalSettingsRequest) error {
+	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE api_definitions
+		     SET portal_visible = COALESCE($2, portal_visible),
+		         portal_categories = COALESCE($3, portal_categories),
+		         openapi_spec = COALESCE($4, openapi_spec), updated_at = NOW()
+		     WHERE id = $1`,
+			apiID, req.PortalVisible, req.PortalCategories, req.OpenAPISpec)
+		if err != nil {
+			return fmt.Errorf("updating portal settings: %w", err)
+		}
+		if tag.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		if req.Plans != nil {
+			return replaceOfferedPlans(ctx, tx, apiID, *req.Plans)
+		}
+		return nil
+	})
 }
 
 // GetPortalStats returns aggregate stats for the landing page.

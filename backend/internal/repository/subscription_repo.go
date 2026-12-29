@@ -54,6 +54,8 @@ func scanSubscriptions(rows pgx.Rows) ([]model.Subscription, error) {
 	return result, nil
 }
 
+var ErrPortalOwnerInactive = errors.New("the portal account is not active")
+
 // Create inserts a new subscription: with s.ID when set (a portal one is
 // named by its id), from the console unless s.Origin says otherwise.
 func (r *SubscriptionRepository) Create(ctx context.Context, s *model.Subscription) error {
@@ -67,12 +69,18 @@ func (r *SubscriptionRepository) Create(ctx context.Context, s *model.Subscripti
 	}
 	err := r.pool.QueryRow(ctx,
 		`INSERT INTO subscriptions (id, consumer_username, api_definition_id, plan_id, origin, status, requested_by, notes)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		 SELECT $1, $2, $3, $4, $5, $6, $7, $8
+		 WHERE $5::text <> 'portal' OR EXISTS (
+		     SELECT 1 FROM users WHERE id = $7 AND is_active FOR SHARE
+		 )
 		 RETURNING `+subscriptionColumns,
 		id, s.ConsumerUsername, s.ApiDefinitionID, s.PlanID, origin, s.Status, s.RequestedBy, s.Notes,
 	).Scan(&s.ID, &s.ConsumerUsername, &s.ApiDefinitionID, &s.PlanID, &s.Origin,
 		&s.Status, &s.RequestedBy, &s.ApprovedBy, &s.RequestedAt, &s.ApprovedAt,
 		&s.RevokedAt, &s.Notes, &s.CreatedAt, &s.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrPortalOwnerInactive
+	}
 	if err != nil {
 		return fmt.Errorf("creating subscription: %w", err)
 	}
@@ -145,7 +153,10 @@ func (r *SubscriptionRepository) transition(ctx context.Context, sql string, arg
 func (r *SubscriptionRepository) SetApproved(ctx context.Context, id uuid.UUID, approvedBy uuid.UUID) error {
 	return r.transition(ctx,
 		`UPDATE subscriptions SET status = 'active', approved_by = $1, approved_at = NOW(), updated_at = NOW()
-		 WHERE id = $2 AND status = 'pending'`,
+		 WHERE id = $2 AND status = 'pending'
+		 AND (origin <> 'portal' OR EXISTS (
+		     SELECT 1 FROM users u WHERE u.id = subscriptions.requested_by AND u.is_active FOR SHARE
+		 ))`,
 		approvedBy, id)
 }
 
@@ -166,7 +177,10 @@ func (r *SubscriptionRepository) SetSuspended(ctx context.Context, id uuid.UUID)
 // SetReactivated makes a suspended subscription active again.
 func (r *SubscriptionRepository) SetReactivated(ctx context.Context, id uuid.UUID) error {
 	return r.transition(ctx,
-		`UPDATE subscriptions SET status = 'active', updated_at = NOW() WHERE id = $1 AND status = 'suspended'`, id)
+		`UPDATE subscriptions SET status = 'active', updated_at = NOW() WHERE id = $1 AND status = 'suspended'
+		 AND (origin <> 'portal' OR EXISTS (
+		     SELECT 1 FROM users u WHERE u.id = subscriptions.requested_by AND u.is_active FOR SHARE
+		 ))`, id)
 }
 
 // DesiredPlan is the plan the consumer's group should be in env: that of

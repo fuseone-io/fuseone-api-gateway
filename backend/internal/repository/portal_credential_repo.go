@@ -56,11 +56,15 @@ func (r *SubscriptionRepository) PortalCredential(ctx context.Context, sub uuid.
 func (r *SubscriptionRepository) SetPortalKey(ctx context.Context, sub, developer uuid.UUID, sealed string) (time.Time, error) {
 	var issued time.Time
 	err := r.pool.QueryRow(ctx,
-		`UPDATE portal_credentials c
+		`WITH eligible AS (
+		     SELECT s.id FROM subscriptions s JOIN users u ON u.id = s.requested_by
+		     WHERE s.id = $1 AND u.id = $2 AND u.is_active
+		       AND s.origin = 'portal' AND s.status = 'active'
+		     FOR SHARE OF s
+		 )
+		 UPDATE portal_credentials c
 		 SET key_sealed = $3, key_issued_at = NOW(), dirty = TRUE, version = c.version + 1, updated_at = NOW()
-		 FROM subscriptions s
-		 WHERE c.subscription_id = $1 AND s.id = c.subscription_id
-		   AND s.requested_by = $2 AND s.origin = 'portal' AND s.status = 'active'
+		 FROM eligible WHERE c.subscription_id = eligible.id
 		 RETURNING c.key_issued_at`, sub, developer, sealed).Scan(&issued)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return time.Time{}, ErrPortalKeyRefused
@@ -80,6 +84,15 @@ func (r *SubscriptionRepository) PortalCredentialReconciled(ctx context.Context,
 // MarkPortalCredential leaves the consumers to reconcile, to the worker.
 func (r *SubscriptionRepository) MarkPortalCredential(ctx context.Context, sub uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, `SELECT mark_portal_credential($1)`, sub)
+	return err
+}
+
+// DeferPortalCredential moves a failed attempt behind work that has not
+// run yet, without marking an already settled credential dirty again.
+func (r *SubscriptionRepository) DeferPortalCredential(ctx context.Context, sub uuid.UUID) error {
+	_, err := r.pool.Exec(ctx,
+		`UPDATE portal_credentials SET updated_at = NOW()
+		 WHERE subscription_id = $1 AND dirty`, sub)
 	return err
 }
 
@@ -106,6 +119,20 @@ func (r *SubscriptionRepository) DeletePortalCredential(ctx context.Context, sub
 func (r *SubscriptionRepository) DuePortalCredentials(ctx context.Context) ([]uuid.UUID, error) {
 	rows, err := r.pool.Query(ctx,
 		`SELECT subscription_id FROM portal_credentials WHERE dirty ORDER BY updated_at LIMIT 500`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}
+
+// RetiredPortalCredentials finds outstanding removals after a user change.
+// A deleted user has already been detached by ON DELETE SET NULL.
+func (r *SubscriptionRepository) RetiredPortalCredentials(ctx context.Context, owner uuid.UUID) ([]uuid.UUID, error) {
+	rows, err := r.pool.Query(ctx,
+		`SELECT c.subscription_id FROM portal_credentials c
+		 JOIN subscriptions s ON s.id = c.subscription_id
+		 WHERE c.dirty AND s.origin = 'portal' AND s.status IN ('suspended', 'revoked')
+		   AND (s.requested_by = $1 OR s.requested_by IS NULL)`, owner)
 	if err != nil {
 		return nil, err
 	}
@@ -169,16 +196,20 @@ func (r *SubscriptionRepository) OfferedPlans(ctx context.Context, api uuid.UUID
 // SetOfferedPlans replaces the plans api offers, in the order given.
 func (r *SubscriptionRepository) SetOfferedPlans(ctx context.Context, api uuid.UUID, plans []string) error {
 	return pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM api_plans WHERE api_definition_id = $1`, api); err != nil {
+		return replaceOfferedPlans(ctx, tx, api, plans)
+	})
+}
+
+func replaceOfferedPlans(ctx context.Context, tx pgx.Tx, api uuid.UUID, plans []string) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM api_plans WHERE api_definition_id = $1`, api); err != nil {
+		return err
+	}
+	for i, plan := range plans {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO api_plans (api_definition_id, plan_id, position) VALUES ($1, $2, $3)`,
+			api, plan, i); err != nil {
 			return err
 		}
-		for i, plan := range plans {
-			if _, err := tx.Exec(ctx,
-				`INSERT INTO api_plans (api_definition_id, plan_id, position) VALUES ($1, $2, $3)`,
-				api, plan, i); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
+	}
+	return nil
 }

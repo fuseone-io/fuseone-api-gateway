@@ -161,16 +161,23 @@ func (s *SubscriptionService) openKey(sealed string) (string, error) {
 // must exist where the API is published (in the default environment while
 // it is published nowhere).
 func (s *SubscriptionService) SetOfferedPlans(ctx context.Context, api uuid.UUID, plans []string) error {
+	clean, err := s.ValidateOfferedPlans(ctx, api, plans)
+	if err != nil {
+		return err
+	}
+	return s.subRepo.SetOfferedPlans(ctx, api, clean)
+}
+
+// ValidateOfferedPlans normalizes plan IDs and checks their availability
+// before starting the transaction that saves the portal settings.
+func (s *SubscriptionService) ValidateOfferedPlans(ctx context.Context, api uuid.UUID, plans []string) ([]string, error) {
 	var clean []string
 	for _, p := range plans {
 		if p = strings.TrimSpace(p); p != "" && !slices.Contains(clean, p) {
 			clean = append(clean, p)
 		}
 	}
-	if err := s.checkPlans(ctx, api, clean); err != nil {
-		return err
-	}
-	return s.subRepo.SetOfferedPlans(ctx, api, clean)
+	return clean, s.checkPlans(ctx, api, clean)
 }
 
 // OfferedPlans are the plans api offers on the portal.
@@ -313,7 +320,17 @@ func readValue(ctx context.Context, client *APISIXClient, kind, id string) (map[
 	return v, err == nil, err
 }
 
-// retryCredentials reconciles the portal credentials left to reconcile.
+// RetirePortalConsumers attempts removal immediately after an account
+// change commits. The worker owns any remaining or interrupted work.
+func (s *SubscriptionService) RetirePortalConsumers(ctx context.Context, owner uuid.UUID) {
+	due, err := s.subRepo.RetiredPortalCredentials(ctx, owner)
+	if err != nil {
+		s.logger.Warn("portal account cleanup left to retry", zap.Error(err))
+		return
+	}
+	s.retryCredentials(ctx, due)
+}
+
 // ReconcilePortalConsumers writes the consumers of every portal
 // subscription again from the subscription, as after a restore. What fails
 // stays marked, to the retry worker.
@@ -342,6 +359,10 @@ func (s *SubscriptionService) retryCredentials(ctx context.Context, due []uuid.U
 	var failed int
 	for _, id := range due {
 		if len(s.reconcileCredential(ctx, id)) > 0 {
+			// Move this attempt behind untried work in the bounded queue.
+			if err := s.subRepo.DeferPortalCredential(ctx, id); err != nil {
+				s.logger.Warn("failed to reschedule portal credential", zap.Error(err))
+			}
 			failed++
 		}
 	}
@@ -375,9 +396,11 @@ func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.U
 		return []uuid.UUID{uuid.Nil}
 	}
 	var key string
+	unreadable := false
 	wanted := map[uuid.UUID]string{}
 	if sub != nil && sub.Status == model.SubscriptionActive && cred.KeySealed != "" {
 		if key, err = s.openKey(cred.KeySealed); err != nil {
+			unreadable = true
 			log.Warn("the portal key cannot be opened: its consumers are taken away", zap.Error(err))
 		} else if wanted, err = s.subRepo.PublishedServices(ctx, sub.ApiDefinitionID); err != nil {
 			log.Warn("failed to read where the API is published", zap.Error(err))
@@ -400,6 +423,10 @@ func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.U
 			log.Warn("failed to reconcile the portal consumer",
 				zap.String("environment", env.ID.String()), zap.String("reason", adminBackupError(err)))
 		}
+	}
+	// Keep the key sealed and queued while the backend cannot open it.
+	if unreadable && len(failed) == 0 {
+		failed = append(failed, uuid.Nil)
 	}
 	if len(failed) > 0 {
 		return failed

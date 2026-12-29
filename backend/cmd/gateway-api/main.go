@@ -178,6 +178,7 @@ func main() {
 
 	// User & Role management handlers
 	userHandler := handler.NewUserHandler(userRepo, auditLogger)
+	userHandler.OnAccountDisabled(subscriptionService.RetirePortalConsumers)
 	roleHandler := handler.NewRoleHandler(userRepo, auditLogger)
 
 	// Settings handler

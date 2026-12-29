@@ -279,6 +279,11 @@ func (s *SubscriptionService) Reactivate(ctx context.Context, id uuid.UUID) (*mo
 	if sub.Status != model.SubscriptionSuspended {
 		return nil, fmt.Errorf("subscription is not suspended (current: %s)", sub.Status)
 	}
+	if sub.Origin == model.SubscriptionFromPortal {
+		if err := s.checkPortalPlan(ctx, sub); err != nil {
+			return nil, err
+		}
+	}
 	if err := s.subRepo.SetReactivated(ctx, id); err != nil {
 		return nil, transitionError(err, "suspended")
 	}
