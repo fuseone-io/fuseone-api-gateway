@@ -30,7 +30,7 @@ func NewConsumeHandler(collector *metrics.Collector, logger *zap.Logger) *Consum
 }
 
 type consumeRequest struct {
-	GroupID    string `json:"group_id"`
+	GroupID   string `json:"group_id"`
 	MaxBytes  int    `json:"max_bytes,omitempty"`
 	TimeoutMs int    `json:"timeout_ms,omitempty"`
 }
@@ -104,11 +104,13 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	ctr.ConsumeTotal.Add(1)
 	ctr.ConsumeMessages.Add(int64(len(messages)))
 
-	// The group moves past the messages once the response is written. A
-	// response that did not reach the client leaves them to the group's
-	// next call.
+	// A buffered Write may succeed before the transport reports an error.
+	// Flush before committing. This cannot confirm receipt by the client.
 	w.Header().Set("Content-Type", "application/json")
 	if _, err := w.Write(append(body, '\n')); err != nil {
+		return
+	}
+	if err := deliveryController(w).Flush(); err != nil {
 		return
 	}
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
