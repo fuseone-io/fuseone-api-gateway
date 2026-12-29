@@ -45,7 +45,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 		"short UTF-8": strings.Repeat("é", 31),
 		"line break":  strings.Repeat("k", 32) + "\nnext",
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka, Webhook: testWebhook}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -61,7 +61,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 }
 
 func TestGatewayKeyCountsCharacters(t *testing.T) {
-	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken}, Kafka: testKafka, Webhook: testWebhook}
+	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka, Webhook: testWebhook}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid 32-character key refused: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestValidateRequiresAStrongInternalToken(t *testing.T) {
 		"line break":      testToken + "\nnext",
 		"the gateway key": key,
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: token}, Kafka: testKafka}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: token, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -160,7 +160,7 @@ func TestValidateChecksTheStreamSettings(t *testing.T) {
 	} {
 		k := testKafka
 		tc.edit(&k)
-		cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("k", 32), InternalToken: testToken}, Kafka: k}
+		cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("k", 32), InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: k}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -191,6 +191,40 @@ func TestWebhookDeliveryRetention(t *testing.T) {
 		cfg.Webhook.DeliveryRetentionDays = days
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "WEBHOOK_DELIVERY_RETENTION_DAYS") {
 			t.Fatalf("%d days: %v", days, err)
+		}
+	}
+}
+
+func TestWebSocketFrameLimit(t *testing.T) {
+	t.Setenv("FUSEONE_EVENT_GATEWAY_KEY", strings.Repeat("k", 32))
+	t.Setenv("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN", testToken)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.WebSocketMaxMessageBytes != 1<<20 {
+		t.Fatalf("default %d", cfg.Server.WebSocketMaxMessageBytes)
+	}
+	t.Setenv("WEBSOCKET_MAX_MESSAGE_BYTES", "65536")
+	if cfg, err = Load(); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.WebSocketMaxMessageBytes != 65536 {
+		t.Fatalf("from the environment %d", cfg.Server.WebSocketMaxMessageBytes)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []int{0, -1, 1023, 64<<20 + 1} {
+		cfg.Server.WebSocketMaxMessageBytes = n
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "WEBSOCKET_MAX_MESSAGE_BYTES") {
+			t.Errorf("%d: %v", n, err)
+		}
+	}
+	for _, n := range []int{1024, 64 << 20} {
+		cfg.Server.WebSocketMaxMessageBytes = n
+		if err := cfg.Validate(); err != nil {
+			t.Errorf("%d: %v", n, err)
 		}
 	}
 }

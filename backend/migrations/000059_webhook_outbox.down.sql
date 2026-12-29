@@ -1,4 +1,5 @@
 DROP INDEX IF EXISTS idx_webhook_deliveries_completed;
+DROP INDEX IF EXISTS idx_webhook_deliveries_holder;
 DROP INDEX IF EXISTS idx_webhook_deliveries_lane;
 DROP INDEX IF EXISTS idx_webhook_deliveries_due;
 CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending
@@ -6,6 +7,7 @@ CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_pending
 
 ALTER TABLE webhook_deliveries
     DROP COLUMN reason,
+    DROP COLUMN holds_lane,
     DROP COLUMN ordering_key,
     DROP COLUMN payload,
     DROP COLUMN seq;

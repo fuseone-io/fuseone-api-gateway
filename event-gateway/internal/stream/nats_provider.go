@@ -200,14 +200,20 @@ func (p *natsProvider) FetchOnce(ctx context.Context, topic, groupID, offsetRese
 	return &Batch{Messages: msgs}, nil
 }
 
+// sessionConsumerIdle is how long the server keeps the consumer of a
+// session without a group once nothing uses it, should the gateway stop
+// before removing it.
+const sessionConsumerIdle = time.Hour
+
 // pullSubscribe binds a pull subscription to the group's durable
 // consumer, creating the consumer first when it does not exist. Binding
 // matters: nats.go deletes a consumer it created itself when the
-// subscription ends, and the group's position with it.
-func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string) (*nats.Subscription, error) {
+// subscription ends, and the group's position with it. A session's
+// consumer expires once idle. It returns the subject's stream.
+func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string, session bool) (*nats.Subscription, string, error) {
 	streamName, err := p.streamFor(topic, true)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	durableName := sanitizeName(groupID)
 
@@ -216,7 +222,7 @@ func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string) (*nats.
 		// Deleted since it was looked up.
 		p.streams.Delete(topic)
 		if streamName, err = p.streamFor(topic, true); err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		_, err = p.js.ConsumerInfo(streamName, durableName)
 	}
@@ -226,26 +232,31 @@ func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string) (*nats.
 		if offsetReset == "earliest" {
 			policy = nats.DeliverAllPolicy
 		}
-		_, err = p.js.AddConsumer(streamName, &nats.ConsumerConfig{
+		cfg := &nats.ConsumerConfig{
 			Durable:       durableName,
 			DeliverPolicy: policy,
 			AckPolicy:     nats.AckExplicitPolicy,
 			FilterSubject: topic,
-		})
+		}
+		if session {
+			cfg.InactiveThreshold = sessionConsumerIdle
+		}
+		_, err = p.js.AddConsumer(streamName, cfg)
 		// A session of the same group may have created it meanwhile.
 		if err != nil && !errors.Is(err, nats.ErrConsumerNameAlreadyInUse) {
 			if _, again := p.js.ConsumerInfo(streamName, durableName); again != nil {
-				return nil, err
+				return nil, "", err
 			}
 		}
 	} else if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return p.js.PullSubscribe(topic, durableName, nats.Bind(streamName, durableName))
+	sub, err := p.js.PullSubscribe(topic, durableName, nats.Bind(streamName, durableName))
+	return sub, streamName, err
 }
 
 func (p *natsProvider) jsFetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) (*Batch, error) {
-	sub, err := p.pullSubscribe(topic, groupID, offsetReset)
+	sub, _, err := p.pullSubscribe(topic, groupID, offsetReset, false)
 	if err != nil {
 		return nil, err
 	}
@@ -263,12 +274,14 @@ func (p *natsProvider) jsFetchOnce(ctx context.Context, topic, groupID, offsetRe
 	var committed bool
 	return &Batch{
 		Messages: out,
-		commit: func(context.Context) error {
-			if p.life.closed() {
-				return ErrClosed
+		commit: func(ctx context.Context) error {
+			ctx, stop, err := p.life.bind(ctx)
+			if err != nil {
+				return err
 			}
+			defer stop()
 			for _, m := range msgs {
-				if err := m.AckSync(); err != nil {
+				if err := m.AckSync(nats.Context(ctx)); err != nil {
 					return p.life.fail(err)
 				}
 			}
@@ -318,6 +331,16 @@ func (p *natsProvider) coreFetchOnce(ctx context.Context, topic, groupID string,
 
 // Subscribe opens a continuous message stream (SSE / WebSocket).
 func (p *natsProvider) Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
+	return p.subscribe(ctx, topic, groupID, offsetReset, false)
+}
+
+// SubscribeSession is Subscribe for a session without a group. On
+// JetStream its consumer is removed when the session ends.
+func (p *natsProvider) SubscribeSession(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
+	return p.subscribe(ctx, topic, groupID, offsetReset, true)
+}
+
+func (p *natsProvider) subscribe(ctx context.Context, topic, groupID, offsetReset string, session bool) (<-chan Message, io.Closer, error) {
 	subCtx, cancel, err := p.life.bind(ctx)
 	if err != nil {
 		return nil, nil, err
@@ -325,7 +348,7 @@ func (p *natsProvider) Subscribe(ctx context.Context, topic, groupID, offsetRese
 	outCh := make(chan Message, 64)
 
 	if p.js != nil {
-		sub, err := p.jsSubscribe(subCtx, topic, groupID, offsetReset, outCh)
+		sub, err := p.jsSubscribe(subCtx, topic, groupID, offsetReset, session, outCh)
 		if err != nil {
 			cancel()
 			return nil, nil, err
@@ -375,11 +398,12 @@ func (p *natsProvider) Subscribe(ctx context.Context, topic, groupID, offsetRese
 	return outCh, closer, nil
 }
 
-func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetReset string, outCh chan<- Message) (*nats.Subscription, error) {
-	sub, err := p.pullSubscribe(topic, groupID, offsetReset)
+func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetReset string, session bool, outCh chan<- Message) (*nats.Subscription, error) {
+	sub, streamName, err := p.pullSubscribe(topic, groupID, offsetReset, session)
 	if err != nil {
 		return nil, err
 	}
+	durableName := sanitizeName(groupID)
 
 	// Messages handed out and not acknowledged go back to the group when
 	// the session ends: at once, instead of after the ack wait. An ack
@@ -419,6 +443,9 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 				}
 			}
 			mu.Unlock()
+			if session {
+				p.deleteSessionConsumer(streamName, durableName)
+			}
 		}()
 		for {
 			// The fetch ends with the session, so the messages go back
@@ -433,14 +460,22 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 				if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
 					continue
 				}
+				// The consumer was removed: a group deleted or reset, or
+				// a session's consumer that expired. The session ends.
+				if errors.Is(err, nats.ErrConsumerDeleted) {
+					return
+				}
 				// Other errors, a closed connection among them, come
 				// back at once: wait before fetching again.
 				select {
 				case <-ctx.Done():
 					return
 				case <-time.After(time.Second):
-					continue
 				}
+				if _, err := p.js.ConsumerInfo(streamName, durableName, nats.Context(ctx)); errors.Is(err, nats.ErrConsumerNotFound) {
+					return
+				}
+				continue
 			}
 			mu.Lock()
 			pending = append(pending, msgs...)
@@ -464,6 +499,18 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 // has exactly one filter, equal to the Event API's subject.
 func forSubject(info *nats.ConsumerInfo, topic string) bool {
 	return info != nil && info.Config.FilterSubject == topic && len(info.Config.FilterSubjects) == 0
+}
+
+// deleteSessionConsumer removes the consumer of a session that ended. If
+// it cannot, the server removes it once idle.
+func (p *natsProvider) deleteSessionConsumer(streamName, durableName string) {
+	ctx, cancel := context.WithTimeout(p.life.ctx, 5*time.Second)
+	defer cancel()
+	err := p.js.DeleteConsumer(streamName, durableName, nats.Context(ctx))
+	if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
+		p.logger.Debug("delete session consumer: the server removes it once idle",
+			zap.String("stream", streamName), zap.String("consumer", durableName), zap.Error(err))
+	}
 }
 
 // ListGroups returns the subject's durable consumers matching prefix.

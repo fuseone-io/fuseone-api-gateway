@@ -168,6 +168,12 @@ func (p *kafkaProvider) Subscribe(ctx context.Context, topic, groupID, offsetRes
 	return outCh, NewCloser(cancel), nil
 }
 
+// SubscribeSession is Subscribe: the group's offsets expire with the
+// broker's offset retention.
+func (p *kafkaProvider) SubscribeSession(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
+	return p.Subscribe(ctx, topic, groupID, offsetReset)
+}
+
 func (p *kafkaProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {
 	ctx, done, err := p.life.bind(ctx)
 	if err != nil {

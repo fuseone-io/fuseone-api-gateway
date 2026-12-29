@@ -93,8 +93,11 @@ type createEventApiRequest struct {
 	RestConsume       *bool     `json:"rest_consume"`
 	SSEEnabled        *bool     `json:"sse_enabled"`
 	WebsocketEnabled  *bool     `json:"websocket_enabled"`
-	WebhookEnabled    *bool     `json:"webhook_enabled"`
-	ContextPath       string    `json:"context_path"`
+	WebsocketPublish  *bool     `json:"websocket_publish"`
+	// WebsocketAllowedOrigins: see normalizeWebSocketOrigins.
+	WebsocketAllowedOrigins []string `json:"websocket_allowed_origins"`
+	WebhookEnabled          *bool    `json:"webhook_enabled"`
+	ContextPath             string   `json:"context_path"`
 	eventPluginFields
 	ConsumerGroupPrefix string `json:"consumer_group_prefix"`
 	AutoOffsetReset     string `json:"auto_offset_reset"`
@@ -130,6 +133,12 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	origins, err := normalizeWebSocketOrigins(req.WebsocketAllowedOrigins)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
 	plugins := req.Plugins
 	if plugins == nil {
 		plugins = json.RawMessage(`{}`)
@@ -141,23 +150,25 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 	}
 
 	ea := &model.EventApi{
-		Name:                req.Name,
-		Description:         req.Description,
-		Slug:                req.Slug,
-		KafkaConnectionID:   req.KafkaConnectionID,
-		TopicName:           req.TopicName,
-		RestProduce:         boolDefault(req.RestProduce, true),
-		RestConsume:         boolDefault(req.RestConsume, false),
-		SSEEnabled:          boolDefault(req.SSEEnabled, true),
-		WebsocketEnabled:    boolDefault(req.WebsocketEnabled, false),
-		WebhookEnabled:      boolDefault(req.WebhookEnabled, false),
-		ContextPath:         contextPath,
-		Plugins:             plugins,
-		ConsumerGroupPrefix: consumerGroupPrefix,
-		AutoOffsetReset:     autoOffsetReset,
-		SchemaValidation:    boolDefault(req.SchemaValidation, false),
-		Status:              "draft",
-		CreatedBy:           createdBy,
+		Name:                    req.Name,
+		Description:             req.Description,
+		Slug:                    req.Slug,
+		KafkaConnectionID:       req.KafkaConnectionID,
+		TopicName:               req.TopicName,
+		RestProduce:             boolDefault(req.RestProduce, true),
+		RestConsume:             boolDefault(req.RestConsume, false),
+		SSEEnabled:              boolDefault(req.SSEEnabled, true),
+		WebsocketEnabled:        boolDefault(req.WebsocketEnabled, false),
+		WebsocketPublish:        boolDefault(req.WebsocketPublish, false),
+		WebsocketAllowedOrigins: origins,
+		WebhookEnabled:          boolDefault(req.WebhookEnabled, false),
+		ContextPath:             contextPath,
+		Plugins:                 plugins,
+		ConsumerGroupPrefix:     consumerGroupPrefix,
+		AutoOffsetReset:         autoOffsetReset,
+		SchemaValidation:        boolDefault(req.SchemaValidation, false),
+		Status:                  "draft",
+		CreatedBy:               createdBy,
 	}
 
 	if !h.validTopic(c, ea) {
@@ -184,8 +195,11 @@ type updateEventApiRequest struct {
 	RestConsume       *bool      `json:"rest_consume"`
 	SSEEnabled        *bool      `json:"sse_enabled"`
 	WebsocketEnabled  *bool      `json:"websocket_enabled"`
-	WebhookEnabled    *bool      `json:"webhook_enabled"`
-	ContextPath       *string    `json:"context_path"`
+	WebsocketPublish  *bool      `json:"websocket_publish"`
+	// WebsocketAllowedOrigins replaces the list when present.
+	WebsocketAllowedOrigins *[]string `json:"websocket_allowed_origins"`
+	WebhookEnabled          *bool     `json:"webhook_enabled"`
+	ContextPath             *string   `json:"context_path"`
 	eventPluginFields
 	ConsumerGroupPrefix *string `json:"consumer_group_prefix"`
 	AutoOffsetReset     *string `json:"auto_offset_reset"`
@@ -246,6 +260,17 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	}
 	if req.WebsocketEnabled != nil {
 		existing.WebsocketEnabled = *req.WebsocketEnabled
+	}
+	if req.WebsocketPublish != nil {
+		existing.WebsocketPublish = *req.WebsocketPublish
+	}
+	if req.WebsocketAllowedOrigins != nil {
+		origins, err := normalizeWebSocketOrigins(*req.WebsocketAllowedOrigins)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		existing.WebsocketAllowedOrigins = origins
 	}
 	if req.WebhookEnabled != nil {
 		existing.WebhookEnabled = *req.WebhookEnabled

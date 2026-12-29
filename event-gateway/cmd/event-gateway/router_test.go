@@ -33,14 +33,17 @@ import (
 const testKey = "0123456789abcdef0123456789abcdef"
 
 type fakeProvider struct {
-	mu        sync.Mutex
-	published []stream.PublishRequest
+	mu         sync.Mutex
+	published  []stream.PublishRequest
+	lastTopic  string
+	subscribed int
 }
 
 func (p *fakeProvider) Type() string { return "kafka" }
 func (p *fakeProvider) Publish(ctx context.Context, topic string, req stream.PublishRequest) (*stream.PublishResponse, error) {
 	p.mu.Lock()
 	p.published = append(p.published, req)
+	p.lastTopic = topic
 	p.mu.Unlock()
 	return &stream.PublishResponse{Partition: 0, Offset: 7, Timestamp: time.Now()}, nil
 }
@@ -48,9 +51,16 @@ func (p *fakeProvider) FetchOnce(ctx context.Context, topic, groupID, offsetRese
 	return stream.NewBatch([]stream.Message{{Value: []byte(`{"n":1}`), Timestamp: time.Now()}}, nil, nil), nil
 }
 func (p *fakeProvider) Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan stream.Message, io.Closer, error) {
+	p.mu.Lock()
+	p.subscribed++
+	p.mu.Unlock()
 	ch := make(chan stream.Message, 1)
 	ch <- stream.Message{Value: []byte(`{"n":1}`), Offset: 1, Timestamp: time.Now()}
 	return ch, stream.NewCloser(func() {}), nil
+}
+
+func (p *fakeProvider) SubscribeSession(ctx context.Context, topic, group, offsetReset string) (<-chan stream.Message, io.Closer, error) {
+	return p.Subscribe(ctx, topic, group, offsetReset)
 }
 func (p *fakeProvider) ListGroups(context.Context, string, string) ([]stream.GroupInfo, error) {
 	return nil, nil
@@ -68,16 +78,31 @@ func (p *fakeProvider) count() int {
 	return len(p.published)
 }
 
-type lookup map[string]*repository.EventApiWithConnection
+func (p *fakeProvider) subscriptions() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.subscribed
+}
 
-func (l lookup) GetBySlug(slug string) (*repository.EventApiWithConnection, bool) {
-	api, ok := l[slug]
+// lookup serves the Event APIs as the ConfigManager does: a change
+// replaces an Event API, it never edits one in place.
+type lookup struct {
+	mu   sync.Mutex
+	apis map[string]*repository.EventApiWithConnection
+}
+
+func (l *lookup) GetBySlug(slug string) (*repository.EventApiWithConnection, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	api, ok := l.apis[slug]
 	return api, ok
 }
 
 type fixture struct {
 	srv      *httptest.Server
+	apis     *lookup
 	access   *egmw.Access
+	schemas  *schema.Validator
 	provider *fakeProvider
 	open     *repository.EventApiWithConnection
 	orders   *repository.EventApiWithConnection
@@ -90,6 +115,7 @@ func newAPI(slug string, p stream.StreamProvider) *repository.EventApiWithConnec
 	api.TopicName = slug
 	api.Status = "active"
 	api.RestProduce, api.RestConsume, api.SSEEnabled, api.WebsocketEnabled = true, true, true, true
+	api.WebsocketPublish = true
 	api.ConsumerGroupPrefix = "fo"
 	api.AutoOffsetReset = "latest"
 	return api
@@ -107,14 +133,17 @@ func newFixture(t *testing.T) *fixture {
 		{ID: uuid.New(), EventApiID: f.orders.ID, ConsumerName: "alice", CanProduce: true, CanStream: true},
 		{ID: uuid.New(), EventApiID: f.orders.ID, ConsumerName: "bob", CanConsume: true},
 	})
+	f.apis = &lookup{apis: map[string]*repository.EventApiWithConnection{"open": f.open, "orders": f.orders}}
+	f.schemas = schema.NewValidator(nil, zap.NewNop())
 	r := chi.NewRouter()
 	mountTopics(r, topicDeps{
-		apis:           lookup{"open": f.open, "orders": f.orders},
-		access:         f.access,
-		collector:      metrics.NewCollector(),
-		validator:      schema.NewValidator(nil, zap.NewNop()),
-		sseKeepAliveMs: 15000,
-		logger:         zap.NewNop(),
+		apis:              f.apis,
+		access:            f.access,
+		collector:         metrics.NewCollector(),
+		validator:         f.schemas,
+		sseKeepAliveMs:    15000,
+		wsMaxMessageBytes: testWSLimit,
+		logger:            zap.NewNop(),
 	})
 	f.srv = httptest.NewServer(r)
 	t.Cleanup(f.srv.Close)
