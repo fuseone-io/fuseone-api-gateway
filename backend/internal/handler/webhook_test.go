@@ -115,6 +115,8 @@ func TestWebhookValidation(t *testing.T) {
 	for name, body := range map[string]gin.H{
 		"headers not an object":  {"headers": []string{"a"}},
 		"header value a number":  {"headers": gin.H{"X-A": 1}},
+		"header value null":      {"headers": gin.H{"X-A": nil}},
+		"duplicate header":       {"headers": gin.H{"X-Team": "a", "x-team": "b"}},
 		"header name with space": {"headers": gin.H{"X A": "1"}},
 		"empty header name":      {"headers": gin.H{"": "1"}},
 		"line break in value":    {"headers": gin.H{"X-A": "1\r\nX-B: 2"}},

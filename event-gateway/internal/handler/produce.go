@@ -5,10 +5,7 @@ package handler
 
 import (
 	"encoding/json"
-	"errors"
-	"io"
 	"net/http"
-	"strconv"
 	"time"
 
 	"github.com/fuseone/event-gateway/internal/metrics"
@@ -48,23 +45,7 @@ func (h *ProduceHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req produceRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxBody))
-	err := dec.Decode(&req)
-	if err == nil {
-		// Nothing but space may follow the object.
-		if err = dec.Decode(&struct{}{}); err == io.EOF {
-			err = nil
-		} else if err == nil {
-			err = errors.New("one JSON object expected")
-		}
-	}
-	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			egmw.WriteError(w, http.StatusRequestEntityTooLarge, "request body over "+strconv.FormatInt(h.maxBody, 10)+" bytes")
-			return
-		}
-		egmw.WriteError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+	if !readMessageRequest(w, r, h.maxBody, &req) {
 		return
 	}
 

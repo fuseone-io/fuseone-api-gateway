@@ -1,0 +1,20 @@
+{{- $metricsPort := include "fuseone.eventGateway.metricsPort" . -}}
+{{- if and .Values.eventGateway.enabled (ne $metricsPort "0") (ne .Values.eventGateway.service.type "ClusterIP") }}
+# Keep the unauthenticated listener off external Services. Only the HTTP
+# Service inherits the operator's load balancer annotations.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ printf "%s-event-gateway-metrics" (include "fuseone.fullname" . | trunc 41 | trimSuffix "-") }}
+  labels:
+    {{- include "fuseone.eventGateway.labels" . | nindent 4 }}
+spec:
+  type: ClusterIP
+  ports:
+    - name: metrics
+      port: {{ $metricsPort }}
+      targetPort: metrics
+      protocol: TCP
+  selector:
+    {{- include "fuseone.eventGateway.selectorLabels" . | nindent 4 }}
+{{- end }}

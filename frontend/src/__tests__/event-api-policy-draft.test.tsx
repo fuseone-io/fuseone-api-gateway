@@ -12,15 +12,19 @@ const store = vi.hoisted(() => ({
     id: "orders", name: "Orders", description: "", slug: "orders", status: "draft",
     kafka_connection_id: "k", topic_name: "orders", context_path: "/events", consumer_group_prefix: "g",
     auto_offset_reset: "latest", plugins: {}, rest_produce: true, rest_consume: false, sse_enabled: true,
-    websocket_enabled: false, webhook_enabled: false, schema_validation: false, deployments: [] as unknown[],
+    websocket_enabled: false, websocket_publish: false, websocket_allowed_origins: [] as string[], webhook_enabled: false, schema_validation: false, deployments: [] as unknown[],
   },
   fetchEventApi: vi.fn(),
-  updateEventApi: vi.fn(),
+  // Like the store, a save answers the saved Event API.
+  updateEventApi: vi.fn(async (_id: string, data: Record<string, unknown>) => ({ ...store.currentEventApi, ...data })),
 }))
 
 vi.mock("next/navigation", () => ({ useRouter: () => ({}) }))
 vi.mock("next-intl", () => ({ useTranslations: () => (name: string) => name }))
-vi.mock("@/lib/api-client", () => ({ api: { listPermissions: async () => ({ data: [] }) } }))
+vi.mock("@/lib/api-client", () => ({
+  api: { listPermissions: async () => ({ data: [] }) },
+  ApiError: class ApiError extends Error { status = 0 },
+}))
 vi.mock("@/stores/event-api-store", () => ({ useEventApiStore: () => store }))
 vi.mock("@/stores/kafka-store", () => ({ useKafkaStore: () => ({ connections: [], fetchConnections: vi.fn() }) }))
 vi.mock("@/stores/environment-store", () => ({

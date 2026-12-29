@@ -18,6 +18,8 @@ export interface EventApiForm {
   rest_consume: boolean
   sse_enabled: boolean
   websocket_enabled: boolean
+  websocket_publish: boolean
+  websocket_allowed_origins: string[]
   webhook_enabled: boolean
   schema_validation: boolean
   plugins: Policies
@@ -37,6 +39,8 @@ export function eventApiForm(ea: EventApi): EventApiForm {
     rest_consume: ea.rest_consume,
     sse_enabled: ea.sse_enabled,
     websocket_enabled: ea.websocket_enabled,
+    websocket_publish: ea.websocket_publish,
+    websocket_allowed_origins: ea.websocket_allowed_origins ?? [],
     webhook_enabled: ea.webhook_enabled,
     schema_validation: ea.schema_validation,
     plugins: toPolicies(ea.plugins),
@@ -45,9 +49,11 @@ export function eventApiForm(ea: EventApi): EventApiForm {
 
 /** Whether two forms hold the same settings. */
 export function sameEventApiForm(a: EventApiForm, b: EventApiForm): boolean {
-  const { plugins: pa, ...ra } = a
-  const { plugins: pb, ...rb } = b
-  return samePolicies(pa, pb) && (Object.keys(ra) as (keyof typeof ra)[]).every((k) => ra[k] === rb[k])
+  const { plugins: pa, websocket_allowed_origins: oa, ...ra } = a
+  const { plugins: pb, websocket_allowed_origins: ob, ...rb } = b
+  return samePolicies(pa, pb) &&
+    oa.length === ob.length && oa.every((o, i) => o === ob[i]) &&
+    (Object.keys(ra) as (keyof typeof ra)[]).every((k) => ra[k] === rb[k])
 }
 
 /**

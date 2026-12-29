@@ -89,6 +89,11 @@ type StreamProvider interface {
 	// The returned io.Closer unsubscribes and releases resources.
 	Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error)
 
+	// SubscribeSession is Subscribe for a group only this session uses
+	// (SSE and WebSocket without a group): its position ends with it.
+	// JetStream removes the session's consumer when the session ends.
+	SubscribeSession(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error)
+
 	// ListGroups returns consumer groups matching the given prefix for the topic.
 	ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error)
 

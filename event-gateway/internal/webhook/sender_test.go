@@ -68,12 +68,12 @@ func (m *memOutbox) GetSubscriptionByID(context.Context, uuid.UUID) (*model.Webh
 	return &s, nil
 }
 
-func (m *memOutbox) MarkDelivered(_ context.Context, _ uuid.UUID, code int) error {
+func (m *memOutbox) MarkDelivered(_ context.Context, _ repository.OutboxDelivery, code int) error {
 	m.log("delivered %d", code)
 	return nil
 }
 
-func (m *memOutbox) MarkRetry(_ context.Context, _ uuid.UUID, code int, msg string, at time.Time) error {
+func (m *memOutbox) MarkRetry(_ context.Context, _ repository.OutboxDelivery, code int, msg string, at time.Time) error {
 	m.mu.Lock()
 	m.retryAt = at
 	m.mu.Unlock()
@@ -81,12 +81,12 @@ func (m *memOutbox) MarkRetry(_ context.Context, _ uuid.UUID, code int, msg stri
 	return nil
 }
 
-func (m *memOutbox) MarkFailed(_ context.Context, _ uuid.UUID, code int, msg string) error {
+func (m *memOutbox) MarkFailed(_ context.Context, _ repository.OutboxDelivery, code int, msg string) error {
 	m.log("failed %d %s", code, msg)
 	return nil
 }
 
-func (m *memOutbox) MarkSkipped(_ context.Context, _ uuid.UUID, reason string) error {
+func (m *memOutbox) MarkSkipped(_ context.Context, _ repository.OutboxDelivery, reason string) error {
 	m.log("skipped %s", reason)
 	return nil
 }

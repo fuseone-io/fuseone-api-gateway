@@ -42,22 +42,29 @@ var reservedWebhookHeaders = map[string]bool{
 // validWebhookHeaders checks the headers a subscription adds to each
 // delivery: an object of names to values the Event Gateway can send.
 func validWebhookHeaders(raw json.RawMessage) error {
-	var headers map[string]string
+	var headers map[string]*string
 	if err := strictJSON(raw, &headers); err != nil || headers == nil {
 		return errors.New("headers must be an object of header names to string values")
 	}
 	if len(headers) > maxWebhookHeaders {
 		return fmt.Errorf("at most %d headers", maxWebhookHeaders)
 	}
+	seen := make(map[string]bool, len(headers))
 	for name, value := range headers {
+		canonical := http.CanonicalHeaderKey(name)
 		switch {
 		case !validHeaderName(name) || len(name) > maxWebhookHeaderName:
 			return fmt.Errorf("header %q: not a valid header name", name)
-		case reservedWebhookHeaders[http.CanonicalHeaderKey(name)] || strings.HasPrefix(http.CanonicalHeaderKey(name), "Proxy-"):
+		case reservedWebhookHeaders[canonical] || strings.HasPrefix(canonical, "Proxy-"):
 			return fmt.Errorf("header %q is set by the gateway", name)
-		case !validHeaderValue(value) || len(value) > maxWebhookHeaderValue:
+		case seen[canonical]:
+			return fmt.Errorf("header %q appears more than once", name)
+		case value == nil:
+			return fmt.Errorf("header %q must have a string value", name)
+		case !validHeaderValue(*value) || len(*value) > maxWebhookHeaderValue:
 			return fmt.Errorf("header %q: the value must be at most %d characters, without line breaks or control characters", name, maxWebhookHeaderValue)
 		}
+		seen[canonical] = true
 	}
 	return nil
 }

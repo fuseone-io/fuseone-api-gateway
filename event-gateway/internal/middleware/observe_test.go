@@ -276,3 +276,26 @@ func TestProbesAreNotTraced(t *testing.T) {
 		t.Fatalf("a probe made %d spans and %d lines", n, logs.Len())
 	}
 }
+
+func TestOnlyProbeRoutesSkipObservation(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	t.Cleanup(func() { _ = tp.Shutdown(context.Background()) })
+	h, logs := observed(t, tp.Tracer("test"), true)
+	for _, target := range []string{"/health", "/health/live"} {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, target, nil))
+	}
+	if len(rec.Ended()) != 0 || logs.Len() != 0 {
+		t.Fatal("observed a probe")
+	}
+	for _, r := range []*http.Request{
+		httptest.NewRequest(http.MethodGet, "/healthy", nil),
+		httptest.NewRequest(http.MethodGet, "/health/missing", nil),
+		httptest.NewRequest(http.MethodPost, "/health", nil),
+	} {
+		h.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	if len(rec.Ended()) != 3 || logs.Len() != 3 {
+		t.Fatalf("non-probes: %d spans, %d access lines, want 3 each", len(rec.Ended()), logs.Len())
+	}
+}

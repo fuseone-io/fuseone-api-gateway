@@ -5,6 +5,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -138,10 +139,21 @@ func (r *EnvironmentRepository) Update(ctx context.Context, env *model.Environme
 	return err
 }
 
+// ErrEnvironmentNotFound also covers an environment removed between
+// client lookup and publication.
+var ErrEnvironmentNotFound = errors.New("environment not found")
+
 func (r *EnvironmentRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	// Prevent deleting the default environment
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	// Lock the environment first, as publications do, and check the
+	// default flag after any concurrent switch has finished.
 	var isDefault bool
-	err := r.pool.QueryRow(ctx, `SELECT is_default FROM environments WHERE id = $1`, id).Scan(&isDefault)
+	err = tx.QueryRow(ctx, `SELECT is_default FROM environments WHERE id = $1 FOR UPDATE`, id).Scan(&isDefault)
 	if err != nil {
 		return err
 	}
@@ -149,8 +161,18 @@ func (r *EnvironmentRepository) Delete(ctx context.Context, id uuid.UUID) error 
 		return fmt.Errorf("cannot delete the default environment")
 	}
 
-	_, err = r.pool.Exec(ctx, `DELETE FROM environments WHERE id = $1`, id)
-	return err
+	// Cascade order depends on deployment history. Two environments can
+	// share several Event APIs, so take the status trigger's locks in a
+	// consistent order before starting either cascade.
+	if _, err := tx.Exec(ctx, `SELECT a.id FROM event_apis a
+		JOIN event_api_deployments d ON d.event_api_id = a.id
+		WHERE d.environment_id = $1 ORDER BY a.id FOR NO KEY UPDATE OF a`, id); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM environments WHERE id = $1`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *EnvironmentRepository) SetDefault(ctx context.Context, id uuid.UUID) error {

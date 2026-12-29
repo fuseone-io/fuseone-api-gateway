@@ -61,8 +61,7 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req consumeRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsumeBody)).Decode(&req); err != nil {
-		egmw.WriteError(w, http.StatusBadRequest, "invalid request body")
+	if !readMessageRequest(w, r, maxConsumeBody, &req) {
 		return
 	}
 
@@ -124,9 +123,6 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctr.ConsumeTotal.Add(1)
-	ctr.ConsumeMessages.Add(int64(len(messages)))
-
 	// A buffered Write may succeed before the transport reports an error.
 	// Flush before committing. This cannot confirm receipt by the client.
 	w.Header().Set("Content-Type", "application/json")
@@ -136,6 +132,9 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	if err := deliveryController(w).Flush(); err != nil {
 		return
 	}
+	// Count the flushed response even if the later broker commit fails.
+	ctr.ConsumeTotal.Add(1)
+	ctr.ConsumeMessages.Add(int64(len(messages)))
 	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
 	defer cancel()
 	if err := batch.Commit(commitCtx); err != nil {

@@ -32,7 +32,8 @@ type EventApiDeployer struct {
 var (
 	ErrEventApiNotFound = errors.New("event api not found")
 	// ErrEnvironmentNotFound: the environment named does not exist.
-	ErrEnvironmentNotFound = errors.New("environment not found")
+	ErrEnvironmentNotFound = repository.ErrEnvironmentNotFound
+	ErrEventApiBlankSlug   = errors.New("an Event API needs a non-blank slug")
 	// ErrEventApiSnapshotSlug: a promotion's routes would map another slug
 	// than the Event API's to its topic.
 	ErrEventApiSnapshotSlug = errors.New("the Event API's slug changed since this was deployed: request a new promotion")
@@ -115,6 +116,9 @@ func (d *EventApiDeployer) deploy(ctx context.Context, id, envID uuid.UUID, depl
 	if err := json.Unmarshal(snapshot, &snap); err != nil {
 		return nil, fmt.Errorf("reading the Event API's snapshot: %w", err)
 	}
+	if strings.TrimSpace(snap.Slug) == "" {
+		return nil, ErrEventApiBlankSlug
+	}
 	// Validate before removing a live route.
 	var plugins map[string]interface{}
 	if len(snap.Plugins) > 0 {
@@ -142,10 +146,10 @@ func (d *EventApiDeployer) deploy(ctx context.Context, id, envID uuid.UUID, depl
 		tx := d.deployRepo.PublicationTx(ctx, envID)
 		slug, err := d.repo.LockForDeployment(ctx, tx, id)
 		switch {
+		case errors.Is(err, repository.ErrEventApiGone):
+			return ErrEventApiNotFound
 		case err != nil:
 			return err
-		case slug == "":
-			return ErrEventApiNotFound
 		case slug != snap.Slug:
 			return ErrEventApiSnapshotSlug
 		}
@@ -198,7 +202,9 @@ func (d *EventApiDeployer) undeploy(ctx context.Context, id, envID uuid.UUID) er
 	}
 	return d.deployRepo.Publish(ctx, envID, func(ctx context.Context) error {
 		tx := d.deployRepo.PublicationTx(ctx, envID)
-		if _, err := d.repo.LockForDeployment(ctx, tx, id); err != nil {
+		if _, err := d.repo.LockForDeployment(ctx, tx, id); errors.Is(err, repository.ErrEventApiGone) {
+			return ErrEventApiNotFound
+		} else if err != nil {
 			return err
 		}
 		current, err := d.repo.GetDeploymentTx(ctx, tx, id, envID)
@@ -229,6 +235,9 @@ func (d *EventApiDeployer) Delete(ctx context.Context, id uuid.UUID) error {
 		}
 	}
 	removed, err := d.repo.DeleteIfUndeployed(ctx, id)
+	if errors.Is(err, repository.ErrEventApiGone) {
+		return ErrEventApiNotFound
+	}
 	if err != nil {
 		return err
 	}

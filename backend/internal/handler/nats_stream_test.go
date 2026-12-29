@@ -145,7 +145,31 @@ func TestEventAPINATSSubjects(t *testing.T) {
 	if w := credentialsRequest(t, r, "PUT", "/events/"+body.Data.ID.String(), gin.H{"rest_produce": true}); w.Code != http.StatusBadRequest {
 		t.Errorf("turn produce on for a wildcard: %d %s", w.Code, w.Body)
 	}
+	// Before validation, wildcard subjects could have REST produce on.
+	// The console resends these fields even when only the description changes.
+	if _, err := pool.Exec(ctx, "UPDATE event_apis SET rest_produce=true WHERE id=$1", body.Data.ID); err != nil {
+		t.Fatal(err)
+	}
+	edit := gin.H{"description": "updated", "kafka_connection_id": nats, "topic_name": "orders.>", "rest_produce": true}
+	if w := credentialsRequest(t, r, "PUT", "/events/"+body.Data.ID.String(), edit); w.Code != http.StatusOK {
+		t.Errorf("resend unchanged legacy settings: %d %s", w.Code, w.Body)
+	}
+	edit["topic_name"] = "orders.*"
+	if w := credentialsRequest(t, r, "PUT", "/events/"+body.Data.ID.String(), edit); w.Code != http.StatusBadRequest {
+		t.Errorf("switch to another wildcard with produce enabled: %d %s", w.Code, w.Body)
+	}
 	if w := credentialsRequest(t, r, "PUT", "/events/"+body.Data.ID.String(), gin.H{"topic_name": "orders.new", "rest_produce": true}); w.Code != http.StatusOK {
 		t.Errorf("plain subject: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestNATSStreamAgeFitsDuration(t *testing.T) {
+	if _, err := parseNATSStream(json.RawMessage(`{"max_age_seconds":9223372036}`)); err != nil {
+		t.Error(err)
+	}
+	for _, raw := range []string{`{"max_age_seconds":9223372037}`, `{"max_age_seconds":18446744074}`} {
+		if _, err := parseNATSStream(json.RawMessage(raw)); err == nil {
+			t.Errorf("accepted %s, which overflows a duration", raw)
+		}
 	}
 }
