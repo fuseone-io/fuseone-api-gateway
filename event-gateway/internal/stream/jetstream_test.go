@@ -247,3 +247,46 @@ func TestJetStreamReadAfterTheStreamWasDeleted(t *testing.T) {
 	}
 	b.Close()
 }
+
+// A preprovisioned stream may cover more than one Event API's subject.
+func TestJetStreamGroupsFollowTheFilterSubject(t *testing.T) {
+	p, prefix := jetStream(t, nil)
+	name := "SHARED_" + prefix
+	if _, err := p.js.AddStream(&nats.StreamConfig{
+		Name: name, Subjects: []string{prefix + ".>"}, Storage: nats.MemoryStorage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.js.DeleteStream(name) })
+	for _, suffix := range []string{"a", "b"} {
+		sub, err := p.pullSubscribe(prefix+"."+suffix, "eg-"+suffix, "earliest")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sub.Unsubscribe()
+	}
+	groups, err := p.ListGroups(context.Background(), prefix+".a", "eg-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(groups) != 1 || groups[0].GroupID != "eg-a" {
+		t.Errorf("groups for subject a: %+v", groups)
+	}
+	ctx := context.Background()
+	a, b := prefix+".a", prefix+".b"
+	if _, err := p.DescribeGroup(ctx, a, "eg-b"); !errors.Is(err, ErrGroupNotFound) {
+		t.Errorf("describe with a different filter: %v", err)
+	}
+	if err := p.ResetGroup(ctx, a, "eg-b", "latest"); !errors.Is(err, ErrGroupOfOtherSubject) {
+		t.Errorf("reset with a different filter: %v", err)
+	}
+	if _, err := p.DescribeGroup(ctx, b, "eg-b"); err != nil {
+		t.Errorf("original group is no longer available: %v", err)
+	}
+	if err := p.ResetGroup(ctx, a, "eg-a", "latest"); err != nil {
+		t.Errorf("reset with the correct filter: %v", err)
+	}
+	if info, err := p.js.ConsumerInfo(name, "eg-b"); err != nil || info.Config.FilterSubject != b || info.Config.DeliverPolicy != nats.DeliverAllPolicy {
+		t.Error("the other group's filter or delivery policy changed")
+	}
+}
