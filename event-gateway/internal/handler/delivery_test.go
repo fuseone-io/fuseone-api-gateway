@@ -176,7 +176,8 @@ func (allowAll) Check(uuid.UUID, string, egmw.Action) *egmw.Denied { return nil 
 func TestWebSocketAcknowledgesWhatItWrote(t *testing.T) {
 	a := &acks{}
 	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0), a.msg(1), a.msg(2)}}
-	h := NewWebSocketHandler(metrics.NewCollector(), allowAll{}, zap.NewNop())
+	// The session only reads: publishing needs neither the lookup nor the validator.
+	h := NewWebSocketHandler(nil, metrics.NewCollector(), allowAll{}, nil, 1<<20, zap.NewNop())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := deliveryRequest(t, http.MethodGet, "", p)
 		api := egmw.EventAPIFromContext(req.Context())

@@ -67,7 +67,8 @@ func watchDB(t *testing.T) (*pgxpool.Pool, string) {
 			gen_random_uuid() AS id, 'orders' AS name, '' AS description, 'orders' AS slug,
 			id AS kafka_connection_id, 'orders' AS topic_name, true AS rest_produce,
 			false AS rest_consume, false AS sse_enabled, false AS websocket_enabled,
-			false AS webhook_enabled, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
+			false AS webhook_enabled, false AS websocket_publish, '{}'::text[] AS websocket_allowed_origins,
+			'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
 			false AS schema_validation, 'active' AS status, now() AS created_at, now() AS updated_at
 			FROM kafka_connections`,
 	} {
@@ -192,5 +193,59 @@ func TestRefreshLoadsSchemaWhenConnectionReturns(t *testing.T) {
 	}
 	if err := w.schemas.Validate(api.ID, []byte("false")); err == nil {
 		t.Fatal("active schema missing after refresh")
+	}
+}
+
+// The connection is active but the provider cannot open. The Event API
+// still counts for readiness, so the schema may already be cached. A
+// change made before the provider opens must be picked up on recovery.
+func TestRefreshReloadsSchemaWhenProviderRecovers(t *testing.T) {
+	db, _ := watchDB(t)
+	ctx := context.Background()
+	log := zap.NewNop()
+	repo := repository.NewEventApiRepository(db, log)
+	pool := stream.NewProviderPool(stream.Settings{}, log)
+	defer pool.Close()
+	configs := service.NewConfigManager(repo, pool, log)
+	w := configWatch{
+		configs: configs, logger: log, schemas: schema.NewValidator(repo, log),
+		webhooks: webhook.NewEngine(configs, repository.NewWebhookRepository(db, log), metrics.NewCollector(), log),
+	}
+
+	// An invalid CA makes opening the provider fail deterministically.
+	if _, err := db.Exec(ctx, `UPDATE kafka_connections SET security_protocol='SSL', tls_ca_cert='invalid';
+	    UPDATE event_apis SET schema_validation=true;
+	    CREATE TABLE event_schemas AS SELECT id AS event_api_id, true AS is_active, 1 AS version,
+	    '{"type":"boolean"}'::jsonb AS schema_content FROM event_apis`); err != nil {
+		t.Fatal(err)
+	}
+	if err := configs.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if configs.Unavailable() != 1 {
+		t.Fatal("expected one active Event API without a provider")
+	}
+	apis := configs.ListAll()
+	w.schemas.LoadAll(ctx, apis)
+	if err := w.schemas.Validate(apis[0].ID, []byte("42")); err == nil {
+		t.Fatal("expected the initial boolean schema")
+	}
+
+	if _, err := db.Exec(ctx, `UPDATE event_schemas SET schema_content='{"type":"integer"}', version=2;
+	    UPDATE kafka_connections SET tls_ca_cert=NULL`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api, ok := configs.GetBySlug("orders")
+	if !ok {
+		t.Fatal("expected the provider to recover")
+	}
+	if err := w.schemas.Validate(api.ID, []byte("false")); err == nil {
+		t.Error("boolean accepted after the active schema changed to integer")
+	}
+	if err := w.schemas.Validate(api.ID, []byte("42")); err != nil {
+		t.Errorf("valid integer refused after recovery: %v", err)
 	}
 }

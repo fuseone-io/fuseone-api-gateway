@@ -29,11 +29,21 @@ type ServerConfig struct {
 	// operational endpoints, /internal/* (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN,
 	// the same value in both). It must differ from GatewayKey.
 	InternalToken string `mapstructure:"internal_token"`
+	// WebSocketMaxMessageBytes is the largest message a WebSocket client may
+	// send (WEBSOCKET_MAX_MESSAGE_BYTES); a larger one closes the session.
+	WebSocketMaxMessageBytes int `mapstructure:"websocket_max_message_bytes"`
 }
 
 // MinGatewayKeyLen counts Unicode code points, as in the Helm chart. The
 // internal token has the same minimum.
 const MinGatewayKeyLen = 32
+
+// The WebSocket message limit: the default, and the range accepted.
+const (
+	DefaultWebSocketMaxMessageBytes = 1 << 20
+	MinWebSocketMaxMessageBytes     = 1 << 10
+	MaxWebSocketMaxMessageBytes     = 64 << 20
+)
 
 // The key and the token travel in HTTP request headers.
 var gatewayKeyControl = regexp.MustCompile(`[[:cntrl:]]`)
@@ -50,6 +60,10 @@ func (c *Config) Validate() error {
 	}
 	if c.Server.InternalToken == c.Server.GatewayKey {
 		return fmt.Errorf("FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN must differ from FUSEONE_EVENT_GATEWAY_KEY")
+	}
+	if n := c.Server.WebSocketMaxMessageBytes; n < MinWebSocketMaxMessageBytes || n > MaxWebSocketMaxMessageBytes {
+		return fmt.Errorf("WEBSOCKET_MAX_MESSAGE_BYTES must be between %d and %d, not %d",
+			MinWebSocketMaxMessageBytes, MaxWebSocketMaxMessageBytes, n)
 	}
 	return c.Kafka.validate()
 }
@@ -136,6 +150,7 @@ func Load() (*Config, error) {
 	v.SetDefault("server.port", 8090)
 	v.SetDefault("server.idle_timeout", 120)
 	v.SetDefault("server.shutdown_sec", 30)
+	v.SetDefault("server.websocket_max_message_bytes", DefaultWebSocketMaxMessageBytes)
 	v.SetDefault("database.host", "localhost")
 	v.SetDefault("database.port", 5432)
 	v.SetDefault("database.name", "fuseone_gateway")
@@ -156,6 +171,7 @@ func Load() (*Config, error) {
 	_ = v.BindEnv("server.port", "SERVER_PORT")
 	_ = v.BindEnv("server.gateway_key", "FUSEONE_EVENT_GATEWAY_KEY")
 	_ = v.BindEnv("server.internal_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")
+	_ = v.BindEnv("server.websocket_max_message_bytes", "WEBSOCKET_MAX_MESSAGE_BYTES")
 	_ = v.BindEnv("database.host", "DB_HOST")
 	_ = v.BindEnv("database.port", "DB_PORT")
 	_ = v.BindEnv("database.name", "DB_NAME")
