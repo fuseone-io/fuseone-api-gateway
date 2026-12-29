@@ -53,6 +53,9 @@ func (h *ConsumerGroupsHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if groups == nil {
+		groups = []stream.GroupInfo{} // an empty list, not null
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"data": groups})
 }

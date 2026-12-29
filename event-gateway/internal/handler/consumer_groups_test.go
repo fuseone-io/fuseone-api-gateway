@@ -101,3 +101,31 @@ func TestConsumerGroupsOfASharedStream(t *testing.T) {
 		t.Errorf("reset of its own group: %d", got)
 	}
 }
+
+// An Event API whose subject has no durable consumer yet answers an empty
+// list, not null: the console reads the list's length.
+func TestConsumerGroupsOfASubjectWithoutGroups(t *testing.T) {
+	url := os.Getenv("TEST_NATS_URL")
+	if url == "" {
+		t.Skip("TEST_NATS_URL not set")
+	}
+	subject := "cgnone" + strings.ReplaceAll(uuid.NewString()[:8], "-", "") + ".orders"
+	api := repository.EventApiWithConnection{
+		EventApi:   model.EventApi{ID: uuid.New(), Slug: "orders", TopicName: subject, ConsumerGroupPrefix: "eg-", Status: "active"},
+		Connection: model.StreamConnection{ID: uuid.New(), ConnectionType: "nats", NATSURLs: []string{url}, NATSJetStream: true},
+	}
+	pool := stream.NewProviderPool(stream.Settings{}, zap.NewNop())
+	defer pool.Close()
+	configs := service.NewConfigManager(staticAPIs{api}, pool, zap.NewNop())
+	if err := configs.LoadAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	r := chi.NewRouter()
+	r.Get("/event-apis/{id}/consumer-groups", NewConsumerGroupsHandler(configs, zap.NewNop()).List)
+
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/event-apis/"+api.ID.String()+"/consumer-groups", nil))
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"data":[]}` {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+}
