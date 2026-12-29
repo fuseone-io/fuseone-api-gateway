@@ -10,17 +10,17 @@ import ptBR from "@/i18n/messages/pt-BR.json"
 import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
 import { rowsToHeaders, type HeaderRow } from "@/lib/webhook-form"
 
-let latest: HeaderRow[] = []
-
-function Form() {
+function Form({ onChange }: { onChange: (rows: HeaderRow[]) => void }) {
   const [headers, setHeaders] = useState<HeaderRow[]>([{ name: "X-Team", value: "billing" }])
   const [attempts, setAttempts] = useState("4")
   const [backoff, setBackoff] = useState("10, 30, 90")
   const [ordered, setOrdered] = useState(false)
-  latest = headers
   return (
     <WebhookDeliveryFields
-      headers={headers} onHeadersChange={setHeaders}
+      headers={headers} onHeadersChange={(rows) => {
+        setHeaders(rows)
+        onChange(rows)
+      }}
       attempts={attempts} onAttemptsChange={setAttempts}
       backoff={backoff} onBackoffChange={setBackoff}
       ordered={ordered} onOrderedChange={setOrdered}
@@ -30,9 +30,10 @@ function Form() {
 
 describe("webhook delivery fields", () => {
   it("adds, edits and removes headers", () => {
+    let latest: HeaderRow[] = []
     render(
       <NextIntlClientProvider locale="en" timeZone="UTC" messages={en}>
-        <Form />
+        <Form onChange={(rows) => { latest = rows }} />
       </NextIntlClientProvider>,
     )
     fireEvent.click(screen.getByText("Add header"))

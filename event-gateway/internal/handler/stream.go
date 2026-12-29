@@ -11,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	chimw "github.com/go-chi/chi/v5/middleware"
+
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/stream"
@@ -46,7 +48,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	flusher, ok := w.(http.Flusher)
+	_, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, `{"error":"streaming not supported"}`, http.StatusInternalServerError)
 		return
@@ -65,7 +67,12 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		offsetReset = eventAPI.AutoOffsetReset
 	}
 
-	resume := parseLastEventID(r.Header.Get("Last-Event-ID"))
+	// Only Kafka promises partition order. JetStream may redeliver an
+	// unseen lower sequence after a later message.
+	var resume lastEvent
+	if eventAPI.Connection.ConnectionType != "nats" {
+		resume = parseLastEventID(r.Header.Get("Last-Event-ID"))
+	}
 
 	msgCh, closer, err := eventAPI.Provider.Subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
@@ -74,12 +81,15 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 	defer closer.Close()
 
+	rc := deliveryController(w)
 	// Set SSE headers
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // Disable nginx buffering
-	flusher.Flush()
+	if err := rc.Flush(); err != nil {
+		return
+	}
 
 	ctr := h.collector.For(eventAPI.ID)
 	ctr.SSEActive.Add(1)
@@ -115,14 +125,20 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 			if _, err := fmt.Fprintf(w, "id: %d-%d\nevent: message\ndata: %s\n\n", msg.Partition, msg.Offset, data); err != nil {
 				return
 			}
-			flusher.Flush()
+			if err := rc.Flush(); err != nil {
+				return
+			}
 			// Written: the group moves past it.
 			msg.Ack()
 			ctr.SSEMessagesSent.Add(1)
 
 		case <-keepAlive.C:
-			fmt.Fprintf(w, ": keepalive\n\n")
-			flusher.Flush()
+			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
+				return
+			}
+			if err := rc.Flush(); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -170,4 +186,13 @@ func formatSSEMessage(m stream.Message) string {
 
 	data, _ := json.Marshal(msg)
 	return string(data)
+}
+
+// chi's access logger counts writes but its Flush method returns no error.
+// Flush the underlying transport and keep all writes on the logger.
+func deliveryController(w http.ResponseWriter) *http.ResponseController {
+	if ww, ok := w.(chimw.WrapResponseWriter); ok {
+		w = ww.Unwrap()
+	}
+	return http.NewResponseController(w)
 }

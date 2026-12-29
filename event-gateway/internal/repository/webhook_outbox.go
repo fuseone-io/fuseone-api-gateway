@@ -71,6 +71,7 @@ func (r *WebhookRepository) ClaimDue(ctx context.Context, limit int, lease time.
 			  AND (NOT s.ordered OR NOT EXISTS (
 				SELECT 1 FROM webhook_deliveries e
 				WHERE e.subscription_id = c.subscription_id AND e.status = 'pending'
+				  AND sha256(coalesce(e.ordering_key, ''::bytea)) = sha256(coalesce(c.ordering_key, ''::bytea))
 				  AND e.ordering_key IS NOT DISTINCT FROM c.ordering_key AND e.seq < c.seq))
 			ORDER BY c.next_retry_at, c.seq
 			LIMIT $1
