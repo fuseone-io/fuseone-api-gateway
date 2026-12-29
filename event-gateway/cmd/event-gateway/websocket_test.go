@@ -251,3 +251,47 @@ func TestWebSocketFrameLimit(t *testing.T) {
 		t.Fatalf("%d published, want 1", n)
 	}
 }
+
+// Publish uses the same configuration snapshot as the checks on that message.
+func TestWebSocketPublishAfterDestinationChange(t *testing.T) {
+	for _, query := range []string{"", "?mode=publish"} {
+		t.Run("ws"+query, func(t *testing.T) {
+			f := newFixture(t)
+			conn, _, err := f.dialWith(t, anonymous, "open", dialOpts{query: query})
+			if err != nil {
+				t.Fatal(err)
+			}
+			readUntil(t, conn, "connected")
+			next := &fakeProvider{}
+			f.change("open", func(a *repository.EventApiWithConnection) {
+				a.KafkaConnectionID = uuid.New()
+				a.Connection.ID = a.KafkaConnectionID
+				a.TopicName = "orders.v2"
+				a.Provider = next
+			})
+			publish(t, conn)
+			readUntil(t, conn, "published")
+			if old, current := f.provider.count(), next.count(); old != 0 || current != 1 {
+				t.Fatalf("published to old provider %d times and new provider %d times", old, current)
+			}
+			next.mu.Lock()
+			defer next.mu.Unlock()
+			if next.lastTopic != "orders.v2" {
+				t.Fatalf("published to topic %q", next.lastTopic)
+			}
+		})
+	}
+}
+
+func TestWebSocketModeMustBeUniqueAndNonempty(t *testing.T) {
+	f := newFixture(t)
+	for _, query := range []string{"?mode=", "?mode=publish&mode=listen"} {
+		conn, resp, err := f.dialWith(t, anonymous, "open", dialOpts{query: query})
+		if conn != nil {
+			conn.CloseNow()
+		}
+		if err == nil || status(resp) != http.StatusBadRequest {
+			t.Errorf("%s got %d, want 400", query, status(resp))
+		}
+	}
+}

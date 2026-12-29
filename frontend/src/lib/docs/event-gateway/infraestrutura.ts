@@ -68,7 +68,7 @@ nats:
 | \`DB_PASSWORD\` | \`gateway\` | Senha do banco |
 | \`FUSEONE_EVENT_GATEWAY_KEY\` | — | **Obrigatória.** Chave que o API Gateway envia em toda requisição de Event API; o mesmo valor vai no serviço \`fuseone-gw\`. Mínimo de 32 caracteres (\`openssl rand -hex 32\`) |
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN\` | — | **Obrigatória.** Token que o backend envia aos endpoints operacionais (\`/internal/*\`: métricas, consumer groups, reload); o mesmo valor vai no backend. Mínimo de 32 caracteres e diferente da chave do Event Gateway |
-| \`WEBSOCKET_MAX_MESSAGE_BYTES\` | \`1048576\` | Maior frame que um cliente WebSocket pode enviar (de 1 KiB a 64 MiB). Um frame maior encerra a sessão com 1009 |
+| \`WEBSOCKET_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo da mensagem WebSocket recebida (de 1 KiB a 64 MiB). Uma mensagem maior encerra a sessão com 1009 |
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_URL\` | URL do Event Gateway | No Compose, use \`http://127.0.0.1:8090\` no backend executado no host. Recarregue o ambiente e reinicie o backend. As rotas do data plane continuam usando \`event-gateway:8090\` |
 
 > **Ao atualizar uma instalação sem a chave**, configure o mesmo valor no Event Gateway e nos data planes. Atualize o backend, reinicie os dois serviços com a chave e publique cada Event API novamente no ambiente de origem. As rotas antigas recebem 401 até a republicação.

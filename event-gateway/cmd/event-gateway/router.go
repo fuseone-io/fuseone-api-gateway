@@ -24,7 +24,7 @@ type topicDeps struct {
 	collector      *metrics.Collector
 	validator      *schema.Validator
 	sseKeepAliveMs int
-	// wsMaxMessageBytes is the largest frame a WebSocket client may send.
+	// wsMaxMessageBytes is the largest message a WebSocket client may send.
 	wsMaxMessageBytes int
 	logger            *zap.Logger
 }
@@ -50,10 +50,11 @@ func wsRoute(d topicDeps) http.HandlerFunc {
 	subscribe := d.access.Require(egmw.ActionStream)(ws)
 	publish := d.access.Require(egmw.ActionProduce)(ws)
 	return func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Query().Get("mode") {
-		case "":
+		modes, present := r.URL.Query()["mode"]
+		switch {
+		case !present:
 			subscribe.ServeHTTP(w, r)
-		case handler.WSModePublish:
+		case len(modes) == 1 && modes[0] == handler.WSModePublish:
 			publish.ServeHTTP(w, r)
 		default:
 			egmw.WriteError(w, http.StatusBadRequest, `mode must be "publish" or left out`)

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -67,7 +66,7 @@ type WebSocketHandler struct {
 
 // NewWebSocketHandler serves the sessions. Each publish is checked against
 // the Event API in force when it arrives (apis), like a REST produce.
-// maxMessageBytes is the largest frame a client may send.
+// maxMessageBytes is the largest message a client may send.
 func NewWebSocketHandler(apis egmw.EventAPILookup, collector *metrics.Collector, access PublishCheck, validator *schema.Validator, maxMessageBytes int, logger *zap.Logger) *WebSocketHandler {
 	return &WebSocketHandler{
 		apis:            apis,
@@ -79,21 +78,45 @@ func NewWebSocketHandler(apis egmw.EventAPILookup, collector *metrics.Collector,
 	}
 }
 
-// originAllowed takes clients that send no Origin, which are not
-// browsers, and browsers on the gateway's own host (fuseone-gw passes the
-// Host header) or on one of the Event API's origins.
+// Gate has authenticated fuseone-gw, which sets the public scheme and
+// authority before proxying. Browsers serialize origins without default ports.
 func originAllowed(r *http.Request, allowed []string) bool {
-	origin := r.Header.Get("Origin")
-	if origin == "" {
+	origins := r.Header.Values("Origin")
+	if len(origins) == 0 {
 		return true
 	}
+	if len(origins) != 1 || origins[0] == "" {
+		return false
+	}
 	for _, o := range allowed {
-		if strings.EqualFold(origin, o) {
+		if strings.EqualFold(origins[0], o) {
 			return true
 		}
 	}
-	u, err := url.Parse(origin)
-	return err == nil && u.Host != "" && strings.EqualFold(u.Host, r.Host)
+
+	proto, host := r.Header.Values("X-Forwarded-Proto"), r.Header.Values("X-Forwarded-Host")
+	if len(proto) > 1 || len(host) > 1 {
+		return false
+	}
+	scheme, authority := "http", r.Host
+	if len(proto) == 1 {
+		scheme = strings.ToLower(proto[0])
+	} else if r.TLS != nil {
+		scheme = "https"
+	}
+	if len(host) == 1 {
+		authority = host[0]
+	}
+	switch scheme {
+	case "http":
+		authority = strings.TrimSuffix(authority, ":80")
+	case "https":
+		authority = strings.TrimSuffix(authority, ":443")
+	default:
+		return false
+	}
+	return authority != "" && !strings.ContainsAny(authority, ", /?#@") &&
+		strings.EqualFold(origins[0], scheme+"://"+authority)
 }
 
 func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
@@ -198,29 +221,28 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	conn.Close(websocket.StatusNormalClosure, "session ended")
 }
 
-// refusePublish says why a publish may not go through, "" when it may. It
-// follows the REST produce rules, with the Event API and the access rules
-// in force now: the session's api only names it.
-func (h *WebSocketHandler) refusePublish(api *repository.EventApiWithConnection, consumer string, value json.RawMessage) string {
+// publishTarget returns the exact configuration checked for this message.
+// A reload can change both the provider and the topic during a session.
+func (h *WebSocketHandler) publishTarget(api *repository.EventApiWithConnection, consumer string, value json.RawMessage) (*repository.EventApiWithConnection, string) {
 	cur, ok := h.apis.GetBySlug(api.Slug)
 	if !ok || cur.ID != api.ID || !cur.WebsocketEnabled || !cur.WebsocketPublish {
-		return "publishing is not enabled for this event API's WebSocket"
+		return nil, "publishing is not enabled for this event API's WebSocket"
 	}
 	if d := h.access.Check(cur.ID, consumer, egmw.ActionProduce); d != nil {
-		return "publish refused: " + d.Msg
+		return nil, "publish refused: " + d.Msg
 	}
 	if len(value) == 0 {
-		return "value is required"
+		return nil, "value is required"
 	}
 	if cur.SchemaValidation {
 		if err := h.validator.Validate(cur.ID, value); err != nil {
-			return err.Error()
+			return nil, err.Error()
 		}
 	}
-	return ""
+	return cur, ""
 }
 
-// readLoop processes inbound messages from the WebSocket client. A frame
+// readLoop processes inbound messages from the WebSocket client. A message
 // over the read limit ends the session with 1009.
 func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, api *repository.EventApiWithConnection, consumer string, ctr *metrics.Counters) {
 	defer cancel()
@@ -237,12 +259,13 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 
 		switch msg.Action {
 		case "publish":
-			if why := h.refusePublish(api, consumer, msg.Value); why != "" {
+			target, why := h.publishTarget(api, consumer, msg.Value)
+			if why != "" {
 				wsjson.Write(ctx, conn, WSOutboundMessage{Type: "error", Message: why})
 				continue
 			}
 			ctr.WSMessagesIn.Add(1)
-			resp, err := api.Provider.Publish(ctx, api.TopicName, stream.PublishRequest{
+			resp, err := target.Provider.Publish(ctx, target.TopicName, stream.PublishRequest{
 				Key:     msg.Key,
 				Value:   msg.Value,
 				Headers: msg.Headers,

@@ -35,6 +35,7 @@ const testKey = "0123456789abcdef0123456789abcdef"
 type fakeProvider struct {
 	mu         sync.Mutex
 	published  []stream.PublishRequest
+	lastTopic  string
 	subscribed int
 }
 
@@ -42,6 +43,7 @@ func (p *fakeProvider) Type() string { return "kafka" }
 func (p *fakeProvider) Publish(ctx context.Context, topic string, req stream.PublishRequest) (*stream.PublishResponse, error) {
 	p.mu.Lock()
 	p.published = append(p.published, req)
+	p.lastTopic = topic
 	p.mu.Unlock()
 	return &stream.PublishResponse{Partition: 0, Offset: 7, Timestamp: time.Now()}, nil
 }

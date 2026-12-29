@@ -42,9 +42,11 @@ export const websocketArticle: DocArticle = {
       title: "Publicação, origens e limites",
       body: `**Publicação.** As sessões só publicam com **Publicação via WebSocket** ligada na Event API, independente de REST Produce. Cada \`publish\` segue as regras do REST produce no momento em que chega: o switch, a permissão **Can Produce**, um \`value\` presente e o schema ativo, quando a validação está ligada. Uma recusa responde \`{ type: "error" }\` e a sessão continua.
 
-**Origens.** Navegadores só conectam a partir da própria origem do gateway ou das **origens de navegador permitidas** da Event API (\`https://app.example.com\`, uma por linha, sem curingas). Os demais recebem 403 antes do upgrade. Clientes que não mandam \`Origin\` (backends, CLIs) não são navegadores e são aceitos; a autenticação da Event API continua valendo para eles.
+**Origens.** Navegadores só conectam a partir da própria origem do gateway (esquema, host e porta efetiva) ou das **origens de navegador permitidas** da Event API (\`https://app.example.com\`, uma por linha, sem curingas). Os demais recebem 403 antes do upgrade. Clientes que não mandam \`Origin\` (backends, CLIs) não são navegadores e são aceitos; a autenticação da Event API continua valendo para eles.
 
-**Tamanho do frame.** Um frame acima de \`WEBSOCKET_MAX_MESSAGE_BYTES\` (padrão 1 MiB) encerra a sessão com o código 1009.`,
+A origem do gateway vem do \`X-Forwarded-Proto\` e do \`X-Forwarded-Host\` que o API Gateway define. Se o TLS termina antes dele (um balanceador na frente), liste esse proxy em \`FUSEONE_GW_TRUSTED_ADDRESSES\` para que o esquema e o host públicos cheguem ao Event Gateway. Sem isso, a página servida em \`https://\` é recusada, e a alternativa é listar a origem nas origens permitidas.
+
+**Tamanho da mensagem.** O limite inclui todo o JSON enviado pelo cliente, mesmo quando dividido em vários frames. Uma mensagem acima de \`WEBSOCKET_MAX_MESSAGE_BYTES\` (padrão 1 MiB) encerra a sessão com o código 1009.`,
     },
     {
       id: "protocolo-ws",

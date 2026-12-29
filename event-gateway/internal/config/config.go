@@ -29,7 +29,7 @@ type ServerConfig struct {
 	// operational endpoints, /internal/* (FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN,
 	// the same value in both). It must differ from GatewayKey.
 	InternalToken string `mapstructure:"internal_token"`
-	// WebSocketMaxMessageBytes is the largest frame a WebSocket client may
+	// WebSocketMaxMessageBytes is the largest message a WebSocket client may
 	// send (WEBSOCKET_MAX_MESSAGE_BYTES); a larger one closes the session.
 	WebSocketMaxMessageBytes int `mapstructure:"websocket_max_message_bytes"`
 }
@@ -38,7 +38,7 @@ type ServerConfig struct {
 // internal token has the same minimum.
 const MinGatewayKeyLen = 32
 
-// The WebSocket frame limit: the default, and the range accepted.
+// The WebSocket message limit: the default, and the range accepted.
 const (
 	DefaultWebSocketMaxMessageBytes = 1 << 20
 	MinWebSocketMaxMessageBytes     = 1 << 10
