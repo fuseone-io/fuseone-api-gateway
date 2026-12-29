@@ -9,9 +9,36 @@ import (
 	"github.com/google/uuid"
 )
 
+// RetryPolicy says how often a delivery is attempted. MaxAttempts counts
+// every attempt, the first included. BackoffSeconds[i] is the wait after
+// attempt i+1; the last value repeats.
 type RetryPolicy struct {
 	MaxAttempts    int   `json:"max_attempts"`
 	BackoffSeconds []int `json:"backoff_seconds"`
+}
+
+// DefaultRetryPolicy makes four attempts, 10, 30 and 90 seconds apart.
+func DefaultRetryPolicy() RetryPolicy {
+	return RetryPolicy{MaxAttempts: 4, BackoffSeconds: []int{10, 30, 90}}
+}
+
+// Normalized fills in what the policy leaves out from the default.
+func (p RetryPolicy) Normalized() RetryPolicy {
+	def := DefaultRetryPolicy()
+	if p.MaxAttempts <= 0 {
+		p.MaxAttempts = def.MaxAttempts
+	}
+	if len(p.BackoffSeconds) == 0 {
+		p.BackoffSeconds = def.BackoffSeconds
+	}
+	return p
+}
+
+// Backoff is the wait after attempt n, counted from 1.
+func (p RetryPolicy) Backoff(n int) time.Duration {
+	waits := p.Normalized().BackoffSeconds
+	i := min(max(n-1, 0), len(waits)-1)
+	return time.Duration(max(waits[i], 1)) * time.Second
 }
 
 type WebhookSubscription struct {
@@ -29,6 +56,9 @@ type WebhookSubscription struct {
 	CircuitStatus          string     `json:"circuit_status"` // closed, open, half-open
 	CircuitOpenedAt        *time.Time `json:"circuit_opened_at,omitempty"`
 	ConsecutiveFailures    int        `json:"consecutive_failures"`
+	// Ordered sends one message at a time per message key, and per
+	// subscription for messages without a key.
+	Ordered                bool       `json:"ordered"`
 	CreatedAt              time.Time  `json:"created_at"`
 	UpdatedAt              time.Time  `json:"updated_at"`
 }

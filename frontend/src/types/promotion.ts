@@ -1,9 +1,11 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+/** A promotion of an API (api_definition_id) or of an Event API (event_api_id). */
 export interface PromotionRequest {
   id: string
-  api_definition_id: string
+  api_definition_id?: string
+  event_api_id?: string
   source_env_id: string
   target_env_id: string
   status: "pending" | "approved" | "rejected" | "deployed" | "failed" | "rolled_back"
@@ -25,8 +27,10 @@ export interface PromotionRequest {
   rolled_back_at?: string
 }
 
-export interface CreatePromotionRequest {
-  api_definition_id: string
+export type CreatePromotionRequest = (
+  | { api_definition_id: string; event_api_id?: never }
+  | { event_api_id: string; api_definition_id?: never }
+) & {
   source_env_id: string
   target_env_id: string
 }

@@ -53,13 +53,14 @@ func tempTables(t *testing.T, secret string) (*pgxpool.Pool, uuid.UUID) {
         'SASL_SSL' AS security_protocol, 'PLAIN'::text AS sasl_mechanism, 'app'::text AS sasl_username,
         $1::text AS sasl_password, '{}'::text[] AS nats_urls, $1::text AS nats_token,
         $1::text AS nats_nkey_seed, $1::text AS nats_credentials, false AS nats_jetstream,
-        false AS nats_tls, true AS is_active, NULL::text AS tls_ca_cert,
+        false AS nats_tls, NULL::jsonb AS nats_stream, true AS is_active, NULL::text AS tls_ca_cert,
         NULL::text AS tls_client_cert, $1::text AS tls_client_key`, []any{secret}},
 		{`CREATE TEMP TABLE event_apis AS SELECT
         $1::uuid AS id, 'orders' AS name, '' AS description, 'orders' AS slug,
         id AS kafka_connection_id, 'orders' AS topic_name, true AS rest_produce,
         false AS rest_consume, false AS sse_enabled, false AS websocket_enabled,
-        true AS webhook_enabled, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
+        true AS webhook_enabled, false AS websocket_publish, '{}'::text[] AS websocket_allowed_origins,
+        'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
         false AS schema_validation, 'active' AS status, now() AS created_at, now() AS updated_at
         FROM pg_temp.kafka_connections`, []any{api}},
 		{`CREATE TEMP TABLE webhook_subscriptions AS SELECT
@@ -67,7 +68,7 @@ func tempTables(t *testing.T, secret string) (*pgxpool.Pool, uuid.UUID) {
         $1::text AS secret, '' AS description, '{}'::jsonb AS headers, NULL::jsonb AS retry_policy,
         true AS is_active, '' AS filter_expression, 5 AS circuit_breaker_threshold,
         'closed' AS circuit_status, NULL::timestamptz AS circuit_opened_at, 0 AS consecutive_failures,
-        now() AS created_at, now() AS updated_at`, []any{secret, api}},
+        false AS ordered, now() AS created_at, now() AS updated_at`, []any{secret, api}},
 	} {
 		if _, err := db.Exec(ctx, q.sql, q.args...); err != nil {
 			t.Fatal(err)

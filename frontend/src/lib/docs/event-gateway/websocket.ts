@@ -34,12 +34,24 @@ export const websocketArticle: DocArticle = {
 
 **Query params:**
 - \`group\` — nome do consumer group (opcional, gera sessão única se omitido)
-- \`offset\` — \`latest\` ou \`earliest\` (padrão: configurado na Event API)`,
+- \`offset\` — \`latest\` ou \`earliest\` (padrão: configurado na Event API)
+- \`mode=publish\` — sessão só de publicação: não abre consumer e pede **Can Produce** em vez de **Can Stream**`,
+    },
+    {
+      id: "publicacao-origens-ws",
+      title: "Publicação, origens e limites",
+      body: `**Publicação.** As sessões só publicam com **Publicação via WebSocket** ligada na Event API, independente de REST Produce. Cada \`publish\` segue as regras do REST produce no momento em que chega: o switch, a permissão **Can Produce**, um \`value\` presente e o schema ativo, quando a validação está ligada. Uma recusa responde \`{ type: "error" }\` e a sessão continua.
+
+**Origens.** Navegadores só conectam a partir da própria origem do gateway (esquema, host e porta efetiva) ou das **origens de navegador permitidas** da Event API (\`https://app.example.com\`, uma por linha, sem curingas). Os demais recebem 403 antes do upgrade. Clientes que não mandam \`Origin\` (backends, CLIs) não são navegadores e são aceitos; a autenticação da Event API continua valendo para eles.
+
+A origem do gateway vem do \`X-Forwarded-Proto\` e do \`X-Forwarded-Host\` que o API Gateway define. Se o TLS termina antes dele (um balanceador na frente), liste esse proxy em \`FUSEONE_GW_TRUSTED_ADDRESSES\` para que o esquema e o host públicos cheguem ao Event Gateway. Sem isso, a página servida em \`https://\` é recusada, e a alternativa é listar a origem nas origens permitidas.
+
+**Tamanho da mensagem.** O limite inclui todo o JSON enviado pelo cliente, mesmo quando dividido em vários frames. Uma mensagem acima de \`WEBSOCKET_MAX_MESSAGE_BYTES\` (padrão 1 MiB) encerra a sessão com o código 1009.`,
     },
     {
       id: "protocolo-ws",
       title: "Protocolo de Mensagens",
-      body: `O WebSocket usa JSON para todas as mensagens.
+      body: `Envie um objeto JSON em UTF-8 por mensagem. JSON malformado ou UTF-8 inválido encerra a conexão com o código 1007.
 
 **Mensagens do cliente → servidor (inbound):**
 
@@ -59,6 +71,7 @@ interface WSOutboundMessage {
   type: "connected" | "message" | "published" | "pong" | "error";
   key?: string;
   value?: any;
+  encoding?: "base64";
   partition?: number;
   offset?: number;
   timestamp?: string;
@@ -75,7 +88,11 @@ interface WSOutboundMessage {
 2. Mensagens chegam → recebe \`{ type: "message", key: "...", value: {...}, ... }\`
 3. Cliente publica → envia \`{ action: "publish", key: "...", value: {...} }\`
 4. Confirmação → recebe \`{ type: "published", partition: 0, offset: 42 }\`
-5. Keepalive — servidor envia ping WebSocket a cada 30s`,
+5. Keepalive — servidor envia ping WebSocket a cada 30s
+
+Uma mensagem \`message\` traz sempre \`key\`, \`value\`, \`partition\`, \`offset\` e \`timestamp\` (e \`published\`, sempre \`partition\`, \`offset\` e \`timestamp\`), nos formatos da seção *Formato das Mensagens e Erros* das Event APIs: um valor que não é JSON chega em base64, com \`encoding: "base64"\`.
+
+Um \`publish\` precisa de \`value\`; o tamanho de uma mensagem do cliente segue \`WEBSOCKET_MAX_MESSAGE_BYTES\` (veja *Publicação, origens e limites*).`,
     },
     {
       id: "exemplos-ws",

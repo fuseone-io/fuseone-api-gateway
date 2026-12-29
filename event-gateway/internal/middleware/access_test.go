@@ -129,12 +129,15 @@ func errorBody(t *testing.T, rec *httptest.ResponseRecorder) string {
 		t.Errorf("content type %q", ct)
 	}
 	var body struct {
-		Error string `json:"error"`
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Error == "" {
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Error.Message == "" || body.Error.Code == "" {
 		t.Fatalf("body %q is not a JSON error", rec.Body.String())
 	}
-	return body.Error
+	return body.Error.Message
 }
 
 func TestGateRequiresTheGatewayKey(t *testing.T) {

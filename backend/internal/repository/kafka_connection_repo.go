@@ -5,10 +5,13 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -40,7 +43,7 @@ const selectCols = `id, name, description,
 	COALESCE(connection_type, 'kafka'),
 	brokers, security_protocol, sasl_mechanism, sasl_username, sasl_password,
 	COALESCE(nats_urls, '{}'), nats_token, nats_nkey_seed, nats_credentials,
-	COALESCE(nats_jetstream, false), COALESCE(nats_tls, false),
+	COALESCE(nats_jetstream, false), COALESCE(nats_tls, false), nats_stream,
 	tls_ca_cert, tls_client_cert, tls_client_key,
 	is_active, created_by, created_at, updated_at`
 
@@ -54,7 +57,7 @@ func scanConn(row interface {
 		&conn.Brokers, &conn.SecurityProtocol,
 		&conn.SASLMechanism, &conn.SASLUsername, &conn.SASLPassword,
 		&conn.NATSURLs, &conn.NATSToken, &conn.NATSNKeySeed, &conn.NATSCredentials,
-		&conn.NATSJetStream, &conn.NATSTLS,
+		&conn.NATSJetStream, &conn.NATSTLS, &conn.NATSStream,
 		&conn.TLSCACert, &conn.TLSClientCert, &conn.TLSClientKey,
 		&conn.IsActive, &conn.CreatedBy, &conn.CreatedAt, &conn.UpdatedAt,
 	)
@@ -102,10 +105,10 @@ func (r *KafkaConnectionRepository) Create(ctx context.Context, conn *model.Kafk
 	query := `INSERT INTO kafka_connections
 		(name, description, connection_type,
 		 brokers, security_protocol, sasl_mechanism, sasl_username, sasl_password,
-		 nats_urls, nats_token, nats_nkey_seed, nats_credentials, nats_jetstream, nats_tls,
+		 nats_urls, nats_token, nats_nkey_seed, nats_credentials, nats_jetstream, nats_tls, nats_stream,
 		 tls_ca_cert, tls_client_cert, tls_client_key,
 		 is_active, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
 		RETURNING id, created_at, updated_at`
 	s, err := r.sealed(conn)
 	if err != nil {
@@ -116,7 +119,7 @@ func (r *KafkaConnectionRepository) Create(ctx context.Context, conn *model.Kafk
 		s.Brokers, s.SecurityProtocol,
 		s.SASLMechanism, s.SASLUsername, s.SASLPassword,
 		s.NATSURLs, s.NATSToken, s.NATSNKeySeed, s.NATSCredentials,
-		s.NATSJetStream, s.NATSTLS,
+		s.NATSJetStream, s.NATSTLS, s.NATSStream,
 		s.TLSCACert, s.TLSClientCert, s.TLSClientKey,
 		s.IsActive, s.CreatedBy,
 	).Scan(&conn.ID, &conn.CreatedAt, &conn.UpdatedAt)
@@ -142,10 +145,10 @@ func (r *KafkaConnectionRepository) Update(ctx context.Context, conn *model.Kafk
 		name=$1, description=$2, connection_type=$3,
 		brokers=$4, security_protocol=$5, sasl_mechanism=$6, sasl_username=$7, sasl_password=$8,
 		nats_urls=$9, nats_token=$10, nats_nkey_seed=$11, nats_credentials=$12,
-		nats_jetstream=$13, nats_tls=$14,
-		tls_ca_cert=$15, tls_client_cert=$16, tls_client_key=$17,
-		is_active=$18, updated_at=NOW()
-		WHERE id=$19`
+		nats_jetstream=$13, nats_tls=$14, nats_stream=$15,
+		tls_ca_cert=$16, tls_client_cert=$17, tls_client_key=$18,
+		is_active=$19, updated_at=NOW()
+		WHERE id=$20`
 	s, err := r.sealed(conn)
 	if err != nil {
 		return err
@@ -155,16 +158,38 @@ func (r *KafkaConnectionRepository) Update(ctx context.Context, conn *model.Kafk
 		s.Brokers, s.SecurityProtocol,
 		s.SASLMechanism, s.SASLUsername, s.SASLPassword,
 		s.NATSURLs, s.NATSToken, s.NATSNKeySeed, s.NATSCredentials,
-		s.NATSJetStream, s.NATSTLS,
+		s.NATSJetStream, s.NATSTLS, s.NATSStream,
 		s.TLSCACert, s.TLSClientCert, s.TLSClientKey,
 		s.IsActive, s.ID,
 	)
 	return err
 }
 
+// foreignKeyViolation is PostgreSQL's foreign_key_violation.
+const foreignKeyViolation = "23503"
+
+// ConnectionInUseError refuses the deletion of a connection Event APIs use.
+type ConnectionInUseError struct {
+	EventApis []string
+}
+
+func (e *ConnectionInUseError) Error() string {
+	return "the connection is used by Event APIs: " + strings.Join(e.EventApis, ", ") + "; delete them or move them to another connection first"
+}
+
+// Delete deletes the connection; a *ConnectionInUseError while Event APIs
+// use it.
 func (r *KafkaConnectionRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, `DELETE FROM kafka_connections WHERE id = $1`, id)
-	return err
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != foreignKeyViolation {
+		return err
+	}
+	names, nerr := NewEventApiRepository(r.pool).NamesUsingConnection(ctx, id)
+	if nerr != nil || len(names) == 0 {
+		return err
+	}
+	return &ConnectionInUseError{EventApis: names}
 }
 
 func (r *KafkaConnectionRepository) List(ctx context.Context) ([]model.KafkaConnection, error) {

@@ -221,17 +221,17 @@ func TestReadinessWithUnavailableNATSAtStartup(t *testing.T) {
         '' AS security_protocol, NULL::text AS sasl_mechanism, NULL::text AS sasl_username,
         NULL::text AS sasl_password, ARRAY[$1::text] AS nats_urls, NULL::text AS nats_token,
         NULL::text AS nats_nkey_seed, NULL::text AS nats_credentials, false AS nats_jetstream,
-        false AS nats_tls, true AS is_active, NULL::text AS tls_ca_cert,
+        false AS nats_tls, NULL::jsonb AS nats_stream, true AS is_active, NULL::text AS tls_ca_cert,
         NULL::text AS tls_client_cert, NULL::text AS tls_client_key`, url)
 	exec(`CREATE TEMP TABLE event_apis AS SELECT
         $1::uuid AS id, 'orders' AS name, '' AS description, 'orders' AS slug,
         id AS kafka_connection_id, 'orders' AS topic_name, true AS rest_produce,
         false AS rest_consume, false AS sse_enabled, false AS websocket_enabled,
-        true AS webhook_enabled, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
+        true AS webhook_enabled, false AS websocket_publish, '{}'::text[] AS websocket_allowed_origins, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
         false AS schema_validation, 'active' AS status, now() AS created_at, now() AS updated_at
         FROM pg_temp.kafka_connections`, id)
 	log := zap.NewNop()
-	pool := stream.NewProviderPool(log)
+	pool := stream.NewProviderPool(stream.Settings{}, log)
 	defer pool.Close()
 	cm := service.NewConfigManager(repository.NewEventApiRepository(db, log), pool, log)
 	if err := cm.LoadAll(ctx); err != nil {
@@ -252,13 +252,19 @@ func TestReadinessWithUnavailableNATSAtStartup(t *testing.T) {
 		}
 	}
 	check("startup", http.StatusServiceUnavailable, 1)
-	cm.OnConfigChanged(id.String())
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	check("reload", http.StatusServiceUnavailable, 1)
 	exec("UPDATE pg_temp.event_apis SET status='draft'")
-	cm.OnConfigChanged(id.String())
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	check("draft", http.StatusOK, 0)
 	exec("UPDATE pg_temp.event_apis SET status='active'")
 	exec("UPDATE pg_temp.kafka_connections SET is_active=false")
-	cm.OnConfigChanged(id.String())
+	if err := cm.LoadAll(ctx); err != nil {
+		t.Fatal(err)
+	}
 	check("disabled connection", http.StatusOK, 0)
 }

@@ -211,8 +211,9 @@ func main() {
 
 	// Event APIs
 	eventApiRepo := repository.NewEventApiRepository(pool)
-	eventApiDeployer := service.NewEventApiDeployer(eventApiRepo, registry, cfg.Kafka.EventGatewayURL, logger)
+	eventApiDeployer := service.NewEventApiDeployer(eventApiRepo, deployRepo, registry, cfg.Kafka.EventGatewayURL, logger)
 	eventApiHandler := handler.NewEventApiHandler(eventApiRepo, eventApiDeployer, auditLogger)
+	promotionService.UseEventApis(eventApiDeployer)
 
 	// Webhooks
 	webhookRepo := repository.NewWebhookRepository(pool)
@@ -228,14 +229,10 @@ func main() {
 	llmSvc := service.NewLLMService(llmRepo, cryptoService, logger)
 	llmHandler := handler.NewLLMHandler(llmRepo, llmSvc, cryptoService, auditLogger)
 
-	// Event Gateway Metrics
+	// Event Gateway metrics: every replica writes its own rows each minute.
 	egMetricsHandler := handler.NewEGMetricsHandler(pool, logger)
-	if cfg.Kafka.EventGatewayInternalURL != "" {
-		if cfg.Kafka.EventGatewayToken == "" {
-			logger.Warn("no " + service.EventGatewayTokenEnv + ": the Event Gateway will refuse metrics and consumer group calls")
-		}
-		egScraper := service.NewEGMetricsScraper(pool, cfg.Kafka.EventGatewayInternalURL, cfg.Kafka.EventGatewayToken, logger)
-		go egScraper.Start(context.Background(), 60*time.Second)
+	if cfg.Kafka.EventGatewayInternalURL != "" && cfg.Kafka.EventGatewayToken == "" {
+		logger.Warn("no " + service.EventGatewayTokenEnv + ": the Event Gateway will refuse consumer group calls")
 	}
 
 	// Consumer Groups (proxy to Event Gateway)

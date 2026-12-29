@@ -8,8 +8,8 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/twmb/franz-go/pkg/kadm"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 // ConsumerGroupInfo holds summary info about a consumer group.
@@ -32,21 +32,17 @@ type PartitionLagInfo struct {
 
 // AdminClient wraps kadm for consumer group operations.
 type AdminClient struct {
-	pool *ClientPool
+	client *kgo.Client
 }
 
-func NewAdminClient(pool *ClientPool) *AdminClient {
-	return &AdminClient{pool: pool}
+// NewAdminClient runs admin calls on client, which the caller owns.
+func NewAdminClient(client *kgo.Client) *AdminClient {
+	return &AdminClient{client: client}
 }
 
 // ListConsumerGroups returns groups that match the given prefix for a connection.
-func (a *AdminClient) ListConsumerGroups(ctx context.Context, conn model.KafkaConnection, prefix string) ([]ConsumerGroupInfo, error) {
-	client, err := a.pool.GetOrCreate(conn)
-	if err != nil {
-		return nil, err
-	}
-
-	adm := kadm.NewClient(client)
+func (a *AdminClient) ListConsumerGroups(ctx context.Context, prefix string) ([]ConsumerGroupInfo, error) {
+	adm := kadm.NewClient(a.client)
 
 	groups, err := adm.ListGroups(ctx)
 	if err != nil {
@@ -72,13 +68,8 @@ func (a *AdminClient) ListConsumerGroups(ctx context.Context, conn model.KafkaCo
 }
 
 // DescribeConsumerGroup returns detailed info about a specific consumer group.
-func (a *AdminClient) DescribeConsumerGroup(ctx context.Context, conn model.KafkaConnection, topic, groupID string) (*ConsumerGroupInfo, error) {
-	client, err := a.pool.GetOrCreate(conn)
-	if err != nil {
-		return nil, err
-	}
-
-	adm := kadm.NewClient(client)
+func (a *AdminClient) DescribeConsumerGroup(ctx context.Context, topic, groupID string) (*ConsumerGroupInfo, error) {
+	adm := kadm.NewClient(a.client)
 
 	described, err := adm.DescribeGroups(ctx, groupID)
 	if err != nil {
@@ -151,13 +142,8 @@ func (a *AdminClient) DescribeConsumerGroup(ctx context.Context, conn model.Kafk
 
 // ResetOffsets resets the consumer group offsets for the given topic.
 // Strategy: "earliest" or "latest".
-func (a *AdminClient) ResetOffsets(ctx context.Context, conn model.KafkaConnection, topic, groupID, strategy string) error {
-	client, err := a.pool.GetOrCreate(conn)
-	if err != nil {
-		return err
-	}
-
-	adm := kadm.NewClient(client)
+func (a *AdminClient) ResetOffsets(ctx context.Context, topic, groupID, strategy string) error {
+	adm := kadm.NewClient(a.client)
 
 	var offsets kadm.Offsets
 	switch strategy {
@@ -177,8 +163,7 @@ func (a *AdminClient) ResetOffsets(ctx context.Context, conn model.KafkaConnecti
 		return fmt.Errorf("unsupported strategy: %s (use earliest or latest)", strategy)
 	}
 
-	_, err = adm.CommitOffsets(ctx, groupID, offsets)
-	if err != nil {
+	if _, err := adm.CommitOffsets(ctx, groupID, offsets); err != nil {
 		return fmt.Errorf("commit offsets: %w", err)
 	}
 

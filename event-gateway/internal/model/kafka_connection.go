@@ -25,6 +25,9 @@ type StreamConnection struct {
 	NATSCredentials *string  `json:"nats_credentials,omitempty"`
 	NATSJetStream   bool     `json:"nats_jetstream,omitempty"`
 	NATSTLS         bool     `json:"nats_tls,omitempty"`
+	// NATSStream sets up the JetStream streams the Event Gateway creates;
+	// nil keeps the defaults. An existing stream is used as it is.
+	NATSStream *NATSStreamSettings `json:"nats_stream,omitempty"`
 
 	// TLS, for Kafka (SSL, SASL_SSL) and NATS: a CA to verify the
 	// servers instead of the system's, and a client certificate (PEM).
@@ -35,6 +38,15 @@ type StreamConnection struct {
 	// SealErr says why the credentials could not be opened: the
 	// connection cannot be used, and its credentials are left out.
 	SealErr error `json:"-"`
+}
+
+// NATSStreamSettings configures a JetStream stream the Event Gateway
+// creates for a subject.
+type NATSStreamSettings struct {
+	Retention     string `json:"retention,omitempty"` // limits (default) | interest
+	Storage       string `json:"storage,omitempty"`   // file (default) | memory
+	Replicas      int    `json:"replicas,omitempty"`  // 1 to 5, default 1
+	MaxAgeSeconds int64  `json:"max_age_seconds"`     // 0 keeps messages without an age limit
 }
 
 // KafkaConnection is kept for backward-compat with the kafka package internals.

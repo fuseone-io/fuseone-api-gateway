@@ -4,10 +4,12 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 )
@@ -30,9 +32,9 @@ type egMetricsRow struct {
 	ProduceLatency  float64   `json:"produce_latency_avg"`
 	ConsumeTotal    int64     `json:"consume_total"`
 	ConsumeMessages int64     `json:"consume_messages"`
-	SSEConnections  int       `json:"sse_connections"`
+	SSEConnections  int64     `json:"sse_connections"`
 	SSEMessages     int64     `json:"sse_messages"`
-	WSConnections   int       `json:"ws_connections"`
+	WSConnections   int64     `json:"ws_connections"`
 	WSMessagesIn    int64     `json:"ws_messages_in"`
 	WSMessagesOut   int64     `json:"ws_messages_out"`
 	WebhookTotal    int64     `json:"webhook_total"`
@@ -46,9 +48,9 @@ type egMetricsSummary struct {
 	ProduceLatency  float64 `json:"produce_latency_avg"`
 	ConsumeTotal    int64   `json:"consume_total"`
 	ConsumeMessages int64   `json:"consume_messages"`
-	SSEConnections  int     `json:"sse_connections"`
+	SSEConnections  int64   `json:"sse_connections"`
 	SSEMessages     int64   `json:"sse_messages"`
-	WSConnections   int     `json:"ws_connections"`
+	WSConnections   int64   `json:"ws_connections"`
 	WSMessagesIn    int64   `json:"ws_messages_in"`
 	WSMessagesOut   int64   `json:"ws_messages_out"`
 	WebhookTotal    int64   `json:"webhook_total"`
@@ -64,34 +66,70 @@ var egValidRanges = map[string]string{
 	"30d": "30 days",
 }
 
-func (h *EGMetricsHandler) TimeSeries(c *gin.Context) {
-	id := c.Param("id")
-	rangeStr := c.DefaultQuery("range", "24h")
-
-	interval, ok := egValidRanges[rangeStr]
+// egMetricsArgs reads the Event API and the range of a metrics request.
+func egMetricsArgs(c *gin.Context) (id uuid.UUID, interval string, ok bool) {
+	id, err := uuid.Parse(c.Param("id"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid event API ID"}})
+		return uuid.Nil, "", false
+	}
+	interval, ok = egValidRanges[c.DefaultQuery("range", "24h")]
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid range"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid range"}})
+		return uuid.Nil, "", false
+	}
+	return id, interval, true
+}
+
+// egMinutes adds up, per minute, the rows every Event Gateway replica
+// wrote: the counters, and the sessions open in all of them. The latency
+// is the minute's average over every replica's requests.
+const egMinutes = `
+	SELECT ts,
+		sum(produce_total)::bigint AS produce_total,
+		sum(produce_errors)::bigint AS produce_errors,
+		sum(produce_latency_us)::bigint AS produce_latency_us,
+		sum(consume_total)::bigint AS consume_total,
+		sum(consume_messages)::bigint AS consume_messages,
+		sum(sse_connections)::bigint AS sse_connections,
+		sum(sse_messages)::bigint AS sse_messages,
+		sum(ws_connections)::bigint AS ws_connections,
+		sum(ws_messages_in)::bigint AS ws_messages_in,
+		sum(ws_messages_out)::bigint AS ws_messages_out,
+		sum(webhook_total)::bigint AS webhook_total,
+		sum(webhook_success)::bigint AS webhook_success,
+		sum(webhook_failed)::bigint AS webhook_failed
+	FROM event_gateway_metrics
+	WHERE event_api_id = $1 AND ts >= NOW() - $2::interval
+	GROUP BY ts`
+
+// egLatencyMs is the average produce latency, in milliseconds, of a
+// total in microseconds over a request count.
+const egLatencyMs = `COALESCE(%s::double precision / NULLIF(%s, 0) / 1000, 0)`
+
+func (h *EGMetricsHandler) TimeSeries(c *gin.Context) {
+	id, interval, ok := egMetricsArgs(c)
+	if !ok {
 		return
 	}
 
 	rows, err := h.pool.Query(c.Request.Context(), `
-		SELECT ts, produce_total, produce_errors, produce_latency_avg,
+		SELECT ts, produce_total, produce_errors, `+fmt.Sprintf(egLatencyMs, "produce_latency_us", "produce_total")+`,
 			consume_total, consume_messages,
 			sse_connections, sse_messages,
 			ws_connections, ws_messages_in, ws_messages_out,
 			webhook_total, webhook_success, webhook_failed
-		FROM event_gateway_metrics
-		WHERE event_api_id = $1 AND ts >= NOW() - $2::interval
+		FROM (`+egMinutes+`) m
 		ORDER BY ts ASC
 	`, id, interval)
 	if err != nil {
 		h.logger.Error("query eg metrics timeseries", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "query failed"}})
 		return
 	}
 	defer rows.Close()
 
-	var result []egMetricsRow
+	result := []egMetricsRow{}
 	for rows.Next() {
 		var r egMetricsRow
 		if err := rows.Scan(
@@ -102,46 +140,44 @@ func (h *EGMetricsHandler) TimeSeries(c *gin.Context) {
 			&r.WebhookTotal, &r.WebhookSuccess, &r.WebhookFailed,
 		); err != nil {
 			h.logger.Error("scan eg metrics row", zap.Error(err))
-			continue
+			c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "query failed"}})
+			return
 		}
 		result = append(result, r)
 	}
-
-	if result == nil {
-		result = []egMetricsRow{}
+	if err := rows.Err(); err != nil {
+		h.logger.Error("read eg metrics timeseries", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "query failed"}})
+		return
 	}
 
 	c.JSON(http.StatusOK, gin.H{"data": result})
 }
 
+// Summary adds up the range. The sessions are the most open in one minute.
 func (h *EGMetricsHandler) Summary(c *gin.Context) {
-	id := c.Param("id")
-	rangeStr := c.DefaultQuery("range", "24h")
-
-	interval, ok := egValidRanges[rangeStr]
+	id, interval, ok := egMetricsArgs(c)
 	if !ok {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid range"})
 		return
 	}
 
 	var s egMetricsSummary
 	err := h.pool.QueryRow(c.Request.Context(), `
 		SELECT
-			COALESCE(SUM(produce_total), 0),
-			COALESCE(SUM(produce_errors), 0),
-			COALESCE(AVG(NULLIF(produce_latency_avg, 0)), 0),
-			COALESCE(SUM(consume_total), 0),
-			COALESCE(SUM(consume_messages), 0),
-			COALESCE(MAX(sse_connections), 0),
-			COALESCE(SUM(sse_messages), 0),
-			COALESCE(MAX(ws_connections), 0),
-			COALESCE(SUM(ws_messages_in), 0),
-			COALESCE(SUM(ws_messages_out), 0),
-			COALESCE(SUM(webhook_total), 0),
-			COALESCE(SUM(webhook_success), 0),
-			COALESCE(SUM(webhook_failed), 0)
-		FROM event_gateway_metrics
-		WHERE event_api_id = $1 AND ts >= NOW() - $2::interval
+			COALESCE(sum(produce_total), 0)::bigint,
+			COALESCE(sum(produce_errors), 0)::bigint,
+			`+fmt.Sprintf(egLatencyMs, "sum(produce_latency_us)", "sum(produce_total)")+`,
+			COALESCE(sum(consume_total), 0)::bigint,
+			COALESCE(sum(consume_messages), 0)::bigint,
+			COALESCE(max(sse_connections), 0)::bigint,
+			COALESCE(sum(sse_messages), 0)::bigint,
+			COALESCE(max(ws_connections), 0)::bigint,
+			COALESCE(sum(ws_messages_in), 0)::bigint,
+			COALESCE(sum(ws_messages_out), 0)::bigint,
+			COALESCE(sum(webhook_total), 0)::bigint,
+			COALESCE(sum(webhook_success), 0)::bigint,
+			COALESCE(sum(webhook_failed), 0)::bigint
+		FROM (`+egMinutes+`) m
 	`, id, interval).Scan(
 		&s.ProduceTotal, &s.ProduceErrors, &s.ProduceLatency,
 		&s.ConsumeTotal, &s.ConsumeMessages,
@@ -151,7 +187,7 @@ func (h *EGMetricsHandler) Summary(c *gin.Context) {
 	)
 	if err != nil {
 		h.logger.Error("query eg metrics summary", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "query failed"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "query failed"}})
 		return
 	}
 
