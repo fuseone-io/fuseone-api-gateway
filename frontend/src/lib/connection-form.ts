@@ -10,6 +10,16 @@ import type { KafkaConnection, NATSStreamSettings } from "@/types/kafka"
 export const SECURITY_PROTOCOLS = ["PLAINTEXT", "SSL", "SASL_PLAINTEXT", "SASL_SSL"]
 export const SASL_MECHANISMS = ["PLAIN", "SCRAM-SHA-256", "SCRAM-SHA-512"]
 
+// A NATS connection authenticates one way: a token, a user nkey seed, or
+// the content of a .creds file.
+export const NATS_AUTH_METHODS = ["none", "token", "nkey", "credentials"] as const
+export type NatsAuth = (typeof NATS_AUTH_METHODS)[number]
+const NATS_AUTH_FIELDS = {
+  token: "nats_token",
+  nkey: "nats_nkey_seed",
+  credentials: "nats_credentials",
+} as const
+
 export interface ConnectionForm {
   connection_type: "kafka" | "nats"
   name: string
@@ -23,6 +33,8 @@ export interface ConnectionForm {
   sasl_password: string
   // NATS
   nats_urls: string
+  // An empty selection requires a choice. "none" explicitly clears all methods.
+  nats_auth: NatsAuth | ""
   nats_token: string
   nats_nkey_seed: string
   nats_credentials: string
@@ -53,6 +65,7 @@ export const emptyConnectionForm: ConnectionForm = {
   sasl_username: "",
   sasl_password: "",
   nats_urls: "",
+  nats_auth: "none",
   nats_token: "",
   nats_nkey_seed: "",
   nats_credentials: "",
@@ -91,6 +104,7 @@ const MAX_AGE_SECONDS = 9_223_372_036
 
 export function formFromConnection(conn: KafkaConnection): ConnectionForm {
   const stream = conn.nats_stream
+  const methods = storedNatsMethods(storedSecrets(conn))
   return {
     connection_type: conn.connection_type || "kafka",
     name: conn.name,
@@ -102,6 +116,7 @@ export function formFromConnection(conn: KafkaConnection): ConnectionForm {
     sasl_username: conn.sasl_username || "",
     sasl_password: "",
     nats_urls: (conn.nats_urls || []).join(", "),
+    nats_auth: methods.length > 1 ? "" : methods[0] ?? "none",
     nats_token: "",
     nats_nkey_seed: "",
     nats_credentials: "",
@@ -131,6 +146,11 @@ export function storedSecrets(conn: KafkaConnection | undefined): Record<SecretF
   }
 }
 
+// Older connections can have more than one method stored.
+export function storedNatsMethods(stored: Record<SecretField, boolean>) {
+  return NATS_AUTH_METHODS.filter((method) => method !== "none" && stored[NATS_AUTH_FIELDS[method]])
+}
+
 export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConnection> {
   const payload: Partial<KafkaConnection> = {
     connection_type: form.connection_type,
@@ -149,9 +169,14 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     }
   } else {
     payload.nats_urls = splitList(form.nats_urls)
-    if (form.nats_token) payload.nats_token = form.nats_token
-    if (form.nats_nkey_seed) payload.nats_nkey_seed = form.nats_nkey_seed
-    if (form.nats_credentials) payload.nats_credentials = form.nats_credentials
+    // The chosen method's value, if typed (empty keeps the stored one);
+    // the other methods are cleared.
+    if (form.nats_auth) {
+      for (const [method, field] of Object.entries(NATS_AUTH_FIELDS)) {
+        if (method !== form.nats_auth) payload[field] = ""
+        else if (form[field].trim()) payload[field] = form[field]
+      }
+    }
     payload.nats_jetstream = form.nats_jetstream
     payload.nats_tls = form.nats_tls
     if (form.nats_jetstream) {
@@ -180,6 +205,15 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     payload.tls_client_key = form.tls_client_key.trim()
   }
   return payload
+}
+
+// Require an explicit choice for legacy connections and a typed or stored
+// value for any method that uses a secret.
+export function natsAuthMissing(form: ConnectionForm, stored: Record<SecretField, boolean>): boolean {
+  if (form.connection_type !== "nats" || form.nats_auth === "none") return false
+  if (!form.nats_auth) return true
+  const field = NATS_AUTH_FIELDS[form.nats_auth]
+  return !form[field].trim() && !stored[field]
 }
 
 // natsStreamError names what is wrong in custom stream settings, as a key

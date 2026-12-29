@@ -417,6 +417,11 @@ func normalizeConnection(conn *model.KafkaConnection) error {
 			*f = nil
 		}
 	}
+	// A seed is one word: spaces and line ends pasted around it go.
+	if conn.NATSNKeySeed != nil {
+		seed := strings.TrimSpace(*conn.NATSNKeySeed)
+		conn.NATSNKeySeed = &seed
+	}
 	if conn.Brokers == nil {
 		conn.Brokers = []string{} // NOT NULL; NATS connections have none
 	}
@@ -432,6 +437,9 @@ func normalizeConnection(conn *model.KafkaConnection) error {
 		// PLAINTEXT is the legacy database default for all connections.
 		if conn.SecurityProtocol != "" && conn.SecurityProtocol != "PLAINTEXT" {
 			return errors.New("security_protocol is for Kafka. For NATS use nats_tls or tls:// URLs")
+		}
+		if err := service.ValidateNATSAuth(conn); err != nil {
+			return err
 		}
 		return service.ValidateNATSTLS(conn)
 	}

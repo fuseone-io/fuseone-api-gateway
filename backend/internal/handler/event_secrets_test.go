@@ -25,11 +25,12 @@ import (
 const (
 	saslPassword = "sasl-password-marker"
 	natsToken    = "nats-token-marker"
-	natsSeed     = "SUAnkey-seed-marker"
-	natsCreds    = "-----BEGIN NATS USER JWT-----creds-marker"
 	hookSecret   = "webhook-secret-marker"
 	tlsKey       = "tls-key-marker"
 )
+
+// A user seed and its .creds file, as NATS connections take them.
+var natsSeed, natsCreds = newNATSUser()
 
 var allSecrets = []string{saslPassword, natsToken, natsSeed, natsCreds, hookSecret, tlsKey}
 
@@ -127,20 +128,19 @@ func TestConnectionSecretsAreWriteOnlyAndSealed(t *testing.T) {
 	flags(t, kafka, map[string]bool{"sasl_password_set": true})
 	kid := kafka["id"].(string)
 
-	nats := f.call(t, "POST", "/connections", gin.H{
-		"name": "n", "connection_type": "nats", "nats_urls": []string{"nats://n:4222"},
-		"nats_token": natsToken, "nats_nkey_seed": natsSeed, "nats_credentials": natsCreds,
-	}, http.StatusCreated)
-	flags(t, nats, map[string]bool{"nats_token_set": true, "nats_nkey_seed_set": true, "nats_credentials_set": true})
-	nid := nats["id"].(string)
-
-	f.call(t, "GET", "/connections", nil, http.StatusOK)
-	flags(t, f.call(t, "GET", "/connections/"+nid, nil, http.StatusOK),
-		map[string]bool{"nats_token_set": true, "nats_nkey_seed_set": true, "nats_credentials_set": true})
-
-	// Stored sealed, and opened for connecting.
+	// A NATS connection takes one way to authenticate: one of each.
+	nats := map[string]string{}
 	for col, want := range map[string]string{"nats_token": natsToken, "nats_nkey_seed": natsSeed, "nats_credentials": natsCreds} {
-		raw := f.column(t, "kafka_connections", col, nid)
+		conn := f.call(t, "POST", "/connections", gin.H{
+			"name": col, "connection_type": "nats", "nats_urls": []string{"nats://n:4222"}, col: want,
+		}, http.StatusCreated)
+		flags(t, conn, map[string]bool{col + "_set": true})
+		id := conn["id"].(string)
+		nats[col] = id
+		flags(t, f.call(t, "GET", "/connections/"+id, nil, http.StatusOK), map[string]bool{col + "_set": true})
+
+		// Stored sealed, and opened for connecting.
+		raw := f.column(t, "kafka_connections", col, id)
 		if !sealing.IsSealed(raw) {
 			t.Fatalf("%s stored as %q", col, raw)
 		}
@@ -148,6 +148,8 @@ func TestConnectionSecretsAreWriteOnlyAndSealed(t *testing.T) {
 			t.Fatalf("%s opens to %q (%v)", col, got, err)
 		}
 	}
+	f.call(t, "GET", "/connections", nil, http.StatusOK)
+	nid := nats["nats_token"]
 	if raw := f.column(t, "kafka_connections", "sasl_password", kid); !sealing.IsSealed(raw) {
 		t.Fatalf("sasl_password stored as %q", raw)
 	}
@@ -158,17 +160,20 @@ func TestConnectionSecretsAreWriteOnlyAndSealed(t *testing.T) {
 
 	// An update without the fields keeps them; "" clears one.
 	flags(t, f.call(t, "PUT", "/connections/"+nid, gin.H{"description": "edited"}, http.StatusOK),
-		map[string]bool{"nats_token_set": true, "nats_nkey_seed_set": true, "nats_credentials_set": true})
+		map[string]bool{"nats_token_set": true})
 	if got, _ := f.sealer.Open(f.column(t, "kafka_connections", "nats_token", nid)); got != natsToken {
 		t.Fatalf("token after an unrelated edit: %q", got)
 	}
 	flags(t, f.call(t, "PUT", "/connections/"+nid, gin.H{"nats_token": ""}, http.StatusOK),
-		map[string]bool{"nats_token_set": false, "nats_nkey_seed_set": true})
+		map[string]bool{"nats_token_set": false})
 	if raw := f.column(t, "kafka_connections", "nats_token", nid); raw != "" {
 		t.Fatalf("cleared token stored as %q", raw)
 	}
 	flags(t, f.call(t, "PUT", "/connections/"+kid, gin.H{"sasl_username": "other"}, http.StatusOK),
 		map[string]bool{"sasl_password_set": true})
+	// Stored credentials are opened and checked again on an edit.
+	flags(t, f.call(t, "PUT", "/connections/"+nats["nats_credentials"], gin.H{"description": "edited"}, http.StatusOK),
+		map[string]bool{"nats_credentials_set": true})
 }
 
 // A webhook's signing secret is write-only and stored sealed.
