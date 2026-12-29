@@ -67,6 +67,7 @@ import {
   natsAuthMissing,
   natsStreamError,
   splitList,
+  storedNatsMethods,
   storedSecrets,
   type ConnectionForm,
   type NatsAuth,
@@ -81,6 +82,7 @@ export default function KafkaConnectionsPage() {
   const [deleteTarget, setDeleteTarget] = useState<KafkaConnection | null>(null)
   const [form, setForm] = useState<ConnectionForm>(emptyConnectionForm)
   const [stored, setStored] = useState(storedSecrets(undefined))
+  const storedMethods = storedNatsMethods(stored)
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -116,7 +118,7 @@ export default function KafkaConnectionsPage() {
       return
     }
     if (natsAuthMissing(form, stored)) {
-      toast.error(t("natsAuthRequired"))
+      toast.error(t(form.nats_auth ? "natsAuthRequired" : "natsAuthChoose"))
       return
     }
     const streamError = natsStreamError(form)
@@ -430,8 +432,11 @@ export default function KafkaConnectionsPage() {
                     value={form.nats_auth}
                     onValueChange={(v) => setForm((f) => ({ ...f, nats_auth: v as NatsAuth }))}
                   >
-                    <SelectTrigger id="conn-nats-auth">
-                      <SelectValue />
+                    <SelectTrigger
+                      id="conn-nats-auth"
+                      aria-describedby={storedMethods.length > 1 ? "conn-nats-auth-warning" : undefined}
+                    >
+                      <SelectValue placeholder={t("natsAuthChoose")} />
                     </SelectTrigger>
                     <SelectContent>
                       {NATS_AUTH_METHODS.map((m) => (
@@ -439,6 +444,11 @@ export default function KafkaConnectionsPage() {
                       ))}
                     </SelectContent>
                   </Select>
+                  {storedMethods.length > 1 && (
+                    <p id="conn-nats-auth-warning" className="text-xs text-muted-foreground">
+                      {t("natsAuthMultiple", { methods: storedMethods.map((m) => t(`natsAuthMethods.${m}`)).join(", ") })}
+                    </p>
+                  )}
                 </div>
 
                 {form.nats_auth === "token" && (

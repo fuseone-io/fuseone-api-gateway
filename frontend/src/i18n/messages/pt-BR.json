@@ -1909,6 +1909,8 @@
         "credentials": "Credenciais (.creds)"
       },
       "natsAuthRequired": "Informe o valor da autenticação",
+      "natsAuthChoose": "Escolha um método de autenticação",
+      "natsAuthMultiple": "Esta conexão tem vários métodos salvos ({methods}). Escolha qual manter. Ao salvar, os demais serão apagados. A opção Nenhuma apaga todos.",
       "natsToken": "Token de Autenticação",
       "natsNkeySeed": "NKey Seed",
       "natsNkeySeedPlaceholder": "SUAA...",

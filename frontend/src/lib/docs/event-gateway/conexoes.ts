@@ -103,7 +103,7 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 2. **NKey** — autenticação Ed25519 com par de chaves (mais seguro, sem compartilhar segredos)
 3. **Credentials (.creds)** — arquivo que combina JWT do usuário + NKey (para NATS com Account Server)
 
-Cada conexão usa um só método. Ao trocar de método e salvar, o valor guardado do método anterior é apagado.
+Cada conexão usa um só método. Ao trocar de método e salvar, o valor guardado do método anterior é apagado. Se uma conexão antiga tiver vários métodos salvos, escolha qual manter antes de salvar. A opção **Nenhuma** apaga todos.
 
 **Credenciais (.creds):** cole o arquivo inteiro, como o \`nsc\` gera, com o bloco do JWT e o da NKey seed. O backend confere que o JWT é do usuário da seed. O Event Gateway usa o conteúdo em memória, então não há arquivo para montar no container. Como os outros segredos da conexão, ele nunca é exibido depois de salvo e é guardado selado quando \`GATEWAY_CONFIG_KEY\` está definida. Conexões que guardavam um caminho de arquivo precisam do conteúdo colado de novo: até lá, o Event Gateway não conecta por elas, e o erro diz o que falta.
 

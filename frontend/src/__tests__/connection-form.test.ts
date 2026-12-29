@@ -140,6 +140,38 @@ describe("NATS authentication", () => {
     expect(formFromConnection(stored({ nats_credentials_set: true })).nats_auth).toBe("credentials")
   })
 
+  it.each([
+    { nats_token_set: true, nats_nkey_seed_set: true },
+    { nats_token_set: true, nats_credentials_set: true },
+    { nats_nkey_seed_set: true, nats_credentials_set: true },
+    { nats_token_set: true, nats_nkey_seed_set: true, nats_credentials_set: true },
+  ])("requires a choice before editing a legacy connection with %o", (flags) => {
+    const conn = stored(flags)
+    const form = { ...formFromConnection(conn), description: "edited" }
+    expect(natsAuthMissing(form, storedSecrets(conn))).toBe(true)
+    const payload = buildConnectionPayload(form)
+    for (const key of ["nats_token", "nats_nkey_seed", "nats_credentials"]) {
+      expect(payload).not.toHaveProperty(key)
+    }
+  })
+
+  it("lets an explicit choice resolve stored methods without changing JetStream", () => {
+    const conn = stored({
+      nats_token_set: true, nats_nkey_seed_set: true, nats_jetstream: true,
+      nats_stream: { storage: "memory", retention: "limits", replicas: 2, max_age_seconds: 3600 },
+    })
+    const form = formFromConnection(conn)
+    const keepToken = { ...form, nats_auth: "token" as const }
+    expect(natsAuthMissing(keepToken, storedSecrets(conn))).toBe(false)
+    const payload = buildConnectionPayload(keepToken)
+    expect(payload).not.toHaveProperty("nats_token")
+    expect(payload).toMatchObject({ nats_nkey_seed: "", nats_credentials: "", nats_stream: conn.nats_stream })
+    expect(natsAuthMissing({ ...form, nats_auth: "credentials" }, storedSecrets(conn))).toBe(true)
+    expect(buildConnectionPayload({ ...form, nats_auth: "none" })).toMatchObject({
+      nats_token: "", nats_nkey_seed: "", nats_credentials: "",
+    })
+  })
+
   it("sends the chosen method and clears the others", () => {
     const creds = "-----BEGIN NATS USER JWT-----\nj\n------END NATS USER JWT------"
     const p = buildConnectionPayload(nats({ nats_auth: "credentials", nats_credentials: creds, nats_token: "left over" }))
