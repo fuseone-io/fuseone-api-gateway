@@ -61,7 +61,8 @@ func (r *PortalRepository) ListVisibleAPIs(ctx context.Context, search, category
 
 	// List
 	listQuery := `SELECT a.id, a.name, a.description, a.version, a.lifecycle_status,
-		a.portal_categories, (a.openapi_spec != '') as has_openapi_spec, a.created_at
+		a.portal_categories, (a.openapi_spec != '') as has_openapi_spec, a.created_at,
+		(SELECT count(*) FROM api_plans p WHERE p.api_definition_id = a.id) as plan_count
 		FROM api_definitions a ` + baseWhere + `
 		ORDER BY a.name ASC
 		LIMIT $` + fmt.Sprintf("%d", argIdx) + ` OFFSET $` + fmt.Sprintf("%d", argIdx+1)
@@ -77,7 +78,7 @@ func (r *PortalRepository) ListVisibleAPIs(ctx context.Context, search, category
 	for rows.Next() {
 		var a model.PortalApiSummary
 		if err := rows.Scan(&a.ID, &a.Name, &a.Description, &a.Version,
-			&a.LifecycleStatus, &a.Categories, &a.HasOpenAPISpec, &a.CreatedAt); err != nil {
+			&a.LifecycleStatus, &a.Categories, &a.HasOpenAPISpec, &a.CreatedAt, &a.PlanCount); err != nil {
 			return nil, 0, fmt.Errorf("scanning portal API: %w", err)
 		}
 		apis = append(apis, a)
@@ -153,16 +154,20 @@ func (r *PortalRepository) GetDeveloperProfile(ctx context.Context, userID uuid.
 	return &p, nil
 }
 
-// ListDeveloperSubscriptions returns subscriptions for a specific developer.
+// ListDeveloperSubscriptions returns the portal subscriptions a developer
+// asked for, and whether each has a key (never the key).
 func (r *PortalRepository) ListDeveloperSubscriptions(ctx context.Context, userID uuid.UUID) ([]model.PortalSubscription, error) {
-	query := `SELECT s.id, s.consumer_username, s.api_definition_id, s.plan_id,
+	query := `SELECT s.id, s.consumer_username, s.api_definition_id, s.plan_id, s.origin,
 		s.status, s.requested_by, s.approved_by, s.requested_at, s.approved_at,
 		s.revoked_at, s.notes, s.created_at, s.updated_at,
 		COALESCE(a.name, 'Unknown API') as api_name,
-		COALESCE(s.plan_id, 'default') as plan_name
+		s.plan_id as plan_name,
+		COALESCE(c.key_sealed IS NOT NULL, false) as has_key,
+		c.key_issued_at
 		FROM subscriptions s
 		LEFT JOIN api_definitions a ON a.id = s.api_definition_id
-		WHERE s.requested_by = $1
+		LEFT JOIN portal_credentials c ON c.subscription_id = s.id
+		WHERE s.requested_by = $1 AND s.origin = 'portal'
 		ORDER BY s.created_at DESC`
 
 	rows, err := r.pool.Query(ctx, query, userID)
@@ -175,10 +180,10 @@ func (r *PortalRepository) ListDeveloperSubscriptions(ctx context.Context, userI
 	for rows.Next() {
 		var ps model.PortalSubscription
 		if err := rows.Scan(
-			&ps.ID, &ps.ConsumerUsername, &ps.ApiDefinitionID, &ps.PlanID,
+			&ps.ID, &ps.ConsumerUsername, &ps.ApiDefinitionID, &ps.PlanID, &ps.Origin,
 			&ps.Status, &ps.RequestedBy, &ps.ApprovedBy, &ps.RequestedAt, &ps.ApprovedAt,
 			&ps.RevokedAt, &ps.Notes, &ps.CreatedAt, &ps.UpdatedAt,
-			&ps.ApiName, &ps.PlanName,
+			&ps.ApiName, &ps.PlanName, &ps.HasKey, &ps.KeyIssuedAt,
 		); err != nil {
 			return nil, fmt.Errorf("scanning developer subscription: %w", err)
 		}

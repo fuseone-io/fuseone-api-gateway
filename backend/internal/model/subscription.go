@@ -17,11 +17,20 @@ const (
 	SubscriptionRevoked   = "revoked"
 )
 
+// Where a subscription was asked for: from the console, for a consumer the
+// operator manages; or from the developer portal, with a consumer of its
+// own, dev-<subscription id>, bound to the API (see the portal credentials).
+const (
+	SubscriptionFromConsole = "console"
+	SubscriptionFromPortal  = "portal"
+)
+
 type Subscription struct {
 	ID               uuid.UUID  `db:"id" json:"id"`
 	ConsumerUsername  string     `db:"consumer_username" json:"consumer_username"`
 	ApiDefinitionID  uuid.UUID  `db:"api_definition_id" json:"api_definition_id"`
 	PlanID           string     `db:"plan_id" json:"plan_id"`
+	Origin           string     `db:"origin" json:"origin"`
 	Status           string     `db:"status" json:"status"`
 	RequestedBy      *uuid.UUID `db:"requested_by" json:"requested_by,omitempty"`
 	ApprovedBy       *uuid.UUID `db:"approved_by" json:"approved_by,omitempty"`

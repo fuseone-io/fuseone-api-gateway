@@ -61,22 +61,15 @@ type DeveloperProfile struct {
 	CreatedAt           time.Time  `json:"created_at"`
 }
 
-// PortalSubscription enriches a subscription with API and plan names for display.
+// PortalSubscription enriches a subscription with API and plan names for
+// display, and whether a key was issued for it (the key itself is shown
+// once, when issued, and never listed).
 type PortalSubscription struct {
 	Subscription
-	ApiName  string `json:"api_name"`
-	PlanName string `json:"plan_name"`
-}
-
-// PortalAPIKey represents a developer's API key from an active subscription.
-type PortalAPIKey struct {
-	SubscriptionID uuid.UUID `json:"subscription_id"`
-	ApiName        string    `json:"api_name"`
-	PlanName       string    `json:"plan_name"`
-	ConsumerName   string    `json:"consumer_name"`
-	APIKey         string    `json:"api_key"`
-	Status         string    `json:"status"`
-	CreatedAt      time.Time `json:"created_at"`
+	ApiName     string     `json:"api_name"`
+	PlanName    string     `json:"plan_name"`
+	HasKey      bool       `json:"has_key"`
+	KeyIssuedAt *time.Time `json:"key_issued_at,omitempty"`
 }
 
 // PortalSubscribeRequest is the request body for self-service subscription.
@@ -90,4 +83,6 @@ type UpdatePortalSettingsRequest struct {
 	PortalVisible    *bool    `json:"portal_visible"`
 	PortalCategories []string `json:"portal_categories"`
 	OpenAPISpec      *string  `json:"openapi_spec"`
+	// Plans the API offers on the portal, in order; nil leaves them.
+	Plans *[]string `json:"plans"`
 }

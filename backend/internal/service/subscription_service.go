@@ -24,9 +24,10 @@ type SubscriptionDeployments interface {
 	ListByAPI(ctx context.Context, apiDefID uuid.UUID) ([]model.ApiDeployment, error)
 }
 
-// SubscriptionEnvironments gives the default environment.
+// SubscriptionEnvironments gives the default environment, and all of them.
 type SubscriptionEnvironments interface {
 	GetDefault(ctx context.Context) (*model.Environment, error)
+	List(ctx context.Context) ([]model.Environment, error)
 }
 
 // SubscriptionClients gives an environment's Admin API client.
@@ -42,6 +43,8 @@ type SubscriptionService struct {
 	envs        SubscriptionEnvironments
 	clients     SubscriptionClients
 	logger      *zap.Logger
+	// crypto seals the portal subscriptions' keys (WithPortalKeys).
+	crypto *CryptoService
 }
 
 func NewSubscriptionService(
@@ -85,13 +88,24 @@ func (s *SubscriptionService) Create(ctx context.Context, req *model.CreateSubsc
 // Manual: environments where the plan was not given because the consumer
 // has another group there, set by hand and left as it is (told on approval
 // and reactivation only).
+//
+// Portal: the subscription is a portal one; Failed are the environments
+// where its consumer could not be given or taken away.
 type PlanSyncError struct {
 	Releasing bool
+	Portal    bool
 	Failed    []uuid.UUID
 	Manual    []uuid.UUID
 }
 
 func (e *PlanSyncError) Error() string {
+	if e.Portal {
+		what := "given"
+		if e.Releasing {
+			what = "taken away"
+		}
+		return fmt.Sprintf("the subscription's key could not be %s in %d environment(s): retried every minute", what, len(e.Failed))
+	}
 	if len(e.Failed) == 0 {
 		return fmt.Sprintf("the plan was not given in %d environment(s): the consumer has a group set by hand there", len(e.Manual))
 	}
@@ -124,6 +138,17 @@ func transitionError(err error, want string) error {
 
 // synced reconciles sub's consumer after a transition, and answers it.
 func (s *SubscriptionService) synced(ctx context.Context, sub *model.Subscription, releasing bool) (*model.Subscription, error) {
+	if sub.Origin == model.SubscriptionFromPortal {
+		failed := s.reconcileCredential(ctx, sub.ID)
+		got, err := s.subRepo.GetByID(ctx, sub.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(failed) > 0 {
+			return got, &PlanSyncError{Releasing: releasing, Portal: true, Failed: failed}
+		}
+		return got, nil
+	}
 	failed, manual := s.reconcileFor(ctx, sub)
 	got, err := s.subRepo.GetByID(ctx, sub.ID)
 	if err != nil {
@@ -156,6 +181,11 @@ func (s *SubscriptionService) Approve(ctx context.Context, id uuid.UUID, approve
 	}
 	if sub.Status != model.SubscriptionPending {
 		return nil, fmt.Errorf("subscription is not pending (current: %s)", sub.Status)
+	}
+	if sub.Origin == model.SubscriptionFromPortal {
+		if err := s.checkPortalPlan(ctx, sub); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.subRepo.SetApproved(ctx, id, approvedBy); err != nil {
 		return nil, transitionError(err, "pending")
@@ -208,6 +238,16 @@ func (s *SubscriptionService) Revoke(ctx context.Context, id uuid.UUID, notes st
 	}
 	switch sub.Status {
 	case model.SubscriptionRevoked:
+		if sub.Origin == model.SubscriptionFromPortal {
+			cred, err := s.subRepo.PortalCredential(ctx, id)
+			if err != nil {
+				return nil, err
+			}
+			if cred == nil || !cred.Dirty {
+				return nil, fmt.Errorf("subscription must be active or suspended to revoke (current: %s)", sub.Status)
+			}
+			break
+		}
 		granted, err := s.subRepo.GrantedEnvironments(ctx, id)
 		if err != nil {
 			return nil, err
@@ -246,7 +286,8 @@ func (s *SubscriptionService) Reactivate(ctx context.Context, id uuid.UUID) (*mo
 }
 
 // RetryReleases settles the consumers' groups left pending: a release or a
-// write that failed, or whose outcome is unknown.
+// write that failed, or whose outcome is unknown; and the portal
+// subscriptions' consumers left to reconcile.
 func (s *SubscriptionService) RetryReleases(ctx context.Context) error {
 	pending, err := s.subRepo.PendingGrants(ctx)
 	if err != nil {
@@ -255,6 +296,11 @@ func (s *SubscriptionService) RetryReleases(ctx context.Context) error {
 	for _, p := range pending {
 		_ = s.reconcile(ctx, p.Consumer, p.Environment) // failures stay marked
 	}
+	due, err := s.subRepo.DuePortalCredentials(ctx)
+	if err != nil {
+		return err
+	}
+	s.retryCredentials(ctx, due) // failures stay marked
 	return nil
 }
 
@@ -273,6 +319,11 @@ func (s *SubscriptionService) ProvisionAPI(ctx context.Context, api uuid.UUID) e
 			failed++
 		}
 	}
+	due, err := s.subRepo.DuePortalCredentialsForAPI(ctx, api)
+	if err != nil {
+		return err
+	}
+	failed += s.retryCredentials(ctx, due)
 	if failed > 0 {
 		return fmt.Errorf("%d of the API's subscribers' groups left to retry", failed)
 	}
