@@ -32,6 +32,7 @@ var ErrEventApiSlugDeployed = errors.New("the slug cannot change while the Event
 
 const eventApiColumns = `id, name, description, slug, kafka_connection_id, topic_name,
 	rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
+	websocket_publish, websocket_allowed_origins,
 	context_path, plugins, consumer_group_prefix, auto_offset_reset,
 	schema_validation, status, created_by, created_at, updated_at`
 
@@ -39,6 +40,7 @@ func scanEventApi(row pgx.Row, ea *model.EventApi) error {
 	return row.Scan(
 		&ea.ID, &ea.Name, &ea.Description, &ea.Slug, &ea.KafkaConnectionID, &ea.TopicName,
 		&ea.RestProduce, &ea.RestConsume, &ea.SSEEnabled, &ea.WebsocketEnabled, &ea.WebhookEnabled,
+		&ea.WebsocketPublish, &ea.WebsocketAllowedOrigins,
 		&ea.ContextPath, &ea.Plugins, &ea.ConsumerGroupPrefix, &ea.AutoOffsetReset,
 		&ea.SchemaValidation, &ea.Status, &ea.CreatedBy, &ea.CreatedAt, &ea.UpdatedAt,
 	)
@@ -47,14 +49,16 @@ func scanEventApi(row pgx.Row, ea *model.EventApi) error {
 func (r *EventApiRepository) Create(ctx context.Context, ea *model.EventApi) error {
 	query := `INSERT INTO event_apis (name, description, slug, kafka_connection_id, topic_name,
 		rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
-		context_path, plugins, consumer_group_prefix, auto_offset_reset, schema_validation, status, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'draft', $16)
+		context_path, plugins, consumer_group_prefix, auto_offset_reset, schema_validation, status, created_by,
+		websocket_publish, websocket_allowed_origins)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'draft', $16, $17, $18)
 		RETURNING id, status, created_at, updated_at`
 	ea.Deployments = []model.EventApiDeployment{}
 	return r.pool.QueryRow(ctx, query,
 		ea.Name, ea.Description, ea.Slug, ea.KafkaConnectionID, ea.TopicName,
 		ea.RestProduce, ea.RestConsume, ea.SSEEnabled, ea.WebsocketEnabled, ea.WebhookEnabled,
 		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.CreatedBy,
+		ea.WebsocketPublish, origins(ea.WebsocketAllowedOrigins),
 	).Scan(&ea.ID, &ea.Status, &ea.CreatedAt, &ea.UpdatedAt)
 }
 
@@ -134,17 +138,26 @@ func (r *EventApiRepository) Update(ctx context.Context, ea *model.EventApi) err
 	query := `UPDATE event_apis SET name=$1, description=$2, slug=$3, kafka_connection_id=$4, topic_name=$5,
 		rest_produce=$6, rest_consume=$7, sse_enabled=$8, websocket_enabled=$9, webhook_enabled=$10,
 		context_path=$11, plugins=$12, consumer_group_prefix=$13, auto_offset_reset=$14,
-		schema_validation=$15, updated_at=NOW()
+		schema_validation=$15, websocket_publish=$17, websocket_allowed_origins=$18, updated_at=NOW()
 		WHERE id=$16
 		RETURNING updated_at`
 	if err := tx.QueryRow(ctx, query,
 		ea.Name, ea.Description, ea.Slug, ea.KafkaConnectionID, ea.TopicName,
 		ea.RestProduce, ea.RestConsume, ea.SSEEnabled, ea.WebsocketEnabled, ea.WebhookEnabled,
 		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.ID,
+		ea.WebsocketPublish, origins(ea.WebsocketAllowedOrigins),
 	).Scan(&ea.UpdatedAt); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// origins stores no list as an empty one: the column is NOT NULL.
+func origins(o []string) []string {
+	if o == nil {
+		return []string{}
+	}
+	return o
 }
 
 // DeleteIfUndeployed deletes the Event API when it is deployed nowhere,

@@ -28,7 +28,7 @@ func TestWireValues(t *testing.T) {
 		{[]byte{0xff, 0x00, 0x01}, `"/wAB"`, "base64"},
 		{[]byte(`{"a":`), `"eyJhIjo="`, "base64"},
 		{nil, `null`, ""},
-		{[]byte{}, `null`, ""},
+		{[]byte{}, `""`, "base64"},
 	} {
 		w := Message{Value: tc.value}.Wire()
 		raw, err := json.Marshal(w)

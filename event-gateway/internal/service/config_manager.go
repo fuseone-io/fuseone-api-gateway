@@ -57,6 +57,13 @@ func NewConfigManager(repo apiSource, providerPool *stream.ProviderPool, logger 
 // the providers it replaces, and those no Event API uses, close once the
 // new configuration is in place, ending their sessions.
 func (cm *ConfigManager) LoadAll(ctx context.Context) error {
+	return cm.Refresh(ctx, nil)
+}
+
+// Refresh is like LoadAll, but reloads the schema of each newly routable
+// Event API before publishing it. This includes active APIs whose provider
+// failed to open on a previous load. Startup loads all schemas separately.
+func (cm *ConfigManager) Refresh(ctx context.Context, reloadSchema func(context.Context, uuid.UUID, bool)) error {
 	cm.updates.Lock()
 	defer cm.updates.Unlock()
 	apis, err := cm.repo.ListActive(ctx)
@@ -84,6 +91,14 @@ func (cm *ConfigManager) LoadAll(ctx context.Context) error {
 		}
 		api.Provider = provider
 		bySlug[api.Slug] = api
+	}
+
+	if reloadSchema != nil {
+		for _, api := range bySlug {
+			if _, wasRoutable := cm.GetByID(api.ID); !wasRoutable {
+				reloadSchema(ctx, api.ID, api.SchemaValidation)
+			}
+		}
 	}
 
 	cm.mu.Lock()

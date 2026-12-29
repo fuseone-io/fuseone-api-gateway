@@ -13,22 +13,28 @@ import (
 // EventApi represents a managed Event API that exposes a Kafka topic
 // through REST, SSE, WebSocket, and Webhook protocols.
 type EventApi struct {
-	ID                  uuid.UUID       `json:"id"`
-	Name                string          `json:"name"`
-	Description         string          `json:"description"`
-	Slug                string          `json:"slug"`
-	KafkaConnectionID   uuid.UUID       `json:"kafka_connection_id"`
-	TopicName           string          `json:"topic_name"`
-	RestProduce         bool            `json:"rest_produce"`
-	RestConsume         bool            `json:"rest_consume"`
-	SSEEnabled          bool            `json:"sse_enabled"`
-	WebsocketEnabled    bool            `json:"websocket_enabled"`
-	WebhookEnabled      bool            `json:"webhook_enabled"`
-	ContextPath         string          `json:"context_path"`
-	Plugins             json.RawMessage `json:"plugins"`
-	ConsumerGroupPrefix string          `json:"consumer_group_prefix"`
-	AutoOffsetReset     string          `json:"auto_offset_reset"`
-	SchemaValidation    bool            `json:"schema_validation"`
+	ID                uuid.UUID `json:"id"`
+	Name              string    `json:"name"`
+	Description       string    `json:"description"`
+	Slug              string    `json:"slug"`
+	KafkaConnectionID uuid.UUID `json:"kafka_connection_id"`
+	TopicName         string    `json:"topic_name"`
+	RestProduce       bool      `json:"rest_produce"`
+	RestConsume       bool      `json:"rest_consume"`
+	SSEEnabled        bool      `json:"sse_enabled"`
+	WebsocketEnabled  bool      `json:"websocket_enabled"`
+	// WebsocketPublish lets WebSocket sessions publish, under the same
+	// rules as REST produce.
+	WebsocketPublish bool `json:"websocket_publish"`
+	// WebsocketAllowedOrigins are the browser origins, besides the
+	// gateway's own, that may open a WebSocket session.
+	WebsocketAllowedOrigins []string        `json:"websocket_allowed_origins"`
+	WebhookEnabled          bool            `json:"webhook_enabled"`
+	ContextPath             string          `json:"context_path"`
+	Plugins                 json.RawMessage `json:"plugins"`
+	ConsumerGroupPrefix     string          `json:"consumer_group_prefix"`
+	AutoOffsetReset         string          `json:"auto_offset_reset"`
+	SchemaValidation        bool            `json:"schema_validation"`
 	// Status is "active" while the Event API is deployed in an
 	// environment, "draft" otherwise.
 	Status    string     `json:"status"`

@@ -22,7 +22,6 @@ import (
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/fuseone/event-gateway/internal/webhook"
-	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -134,7 +133,7 @@ func main() {
 	go webhookEngine.Start(ctx)
 
 	// HTTP Router
-	r := chi.NewRouter()
+	r := newHTTPRouter()
 	r.Use(chimw.RealIP)
 	r.Use(chimw.Recoverer)
 	r.Use(egmw.RequestID)
@@ -157,14 +156,15 @@ func main() {
 	})
 
 	mountTopics(r, topicDeps{
-		apis:           configMgr,
-		access:         access,
-		collector:      collector,
-		validator:      schemaValidator,
-		sseKeepAliveMs: cfg.Kafka.SSEKeepAliveMs,
-		maxBody:        cfg.HTTP.MaxBodyBytes,
-		maxConsume:     cfg.HTTP.MaxConsumeMessages,
-		logger:         logger,
+		apis:              configMgr,
+		access:            access,
+		collector:         collector,
+		validator:         schemaValidator,
+		sseKeepAliveMs:    cfg.Kafka.SSEKeepAliveMs,
+		maxBody:           cfg.HTTP.MaxBodyBytes,
+		maxConsume:        cfg.HTTP.MaxConsumeMessages,
+		wsMaxMessageBytes: cfg.Server.WebSocketMaxMessageBytes,
+		logger:            logger,
 	})
 
 	// HTTP Server

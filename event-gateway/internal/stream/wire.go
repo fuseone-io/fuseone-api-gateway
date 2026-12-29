@@ -48,7 +48,9 @@ func (m Message) Wire() WireMessage {
 // string, with its encoding, and no value as null.
 func EncodeValue(v []byte) (json.RawMessage, string) {
 	switch {
-	case len(v) == 0:
+	case v == nil:
+		// A Kafka tombstone has no value. An empty but non-nil value
+		// still carries bytes and uses the base64 representation.
 		return jsonNull, ""
 	case utf8.Valid(v) && json.Valid(v):
 		return json.RawMessage(v), ""

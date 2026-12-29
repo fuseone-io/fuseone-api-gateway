@@ -83,7 +83,11 @@ func outboxDB(t *testing.T) *pgxpool.Pool {
 			seq BIGSERIAL,
 			payload BYTEA,
 			ordering_key BYTEA,
-			reason TEXT)`); err != nil {
+			holds_lane BOOLEAN NOT NULL DEFAULT false,
+			reason TEXT);
+		CREATE UNIQUE INDEX idx_webhook_deliveries_holder
+			ON webhook_deliveries (subscription_id, sha256(coalesce(ordering_key, ''::bytea)))
+			WHERE holds_lane`); err != nil {
 		t.Fatal(err)
 	}
 	return db
@@ -213,11 +217,11 @@ func TestOutboxKeepsOrderPerKey(t *testing.T) {
 	for _, d := range ds {
 		switch string(d.Payload) {
 		case `{"offset":1}`:
-			if err := r.MarkRetry(ctx, d.ID, 500, "HTTP 500", time.Now().Add(-time.Second)); err != nil {
+			if err := r.MarkRetry(ctx, d, 500, "HTTP 500", time.Now().Add(-time.Second)); err != nil {
 				t.Fatal(err)
 			}
 		default:
-			if err := r.MarkDelivered(ctx, d.ID, 200); err != nil {
+			if err := r.MarkDelivered(ctx, d, 200); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -227,7 +231,7 @@ func TestOutboxKeepsOrderPerKey(t *testing.T) {
 		t.Fatalf("claimed %v: a retry must hold its lane", got)
 	}
 	for _, d := range ds {
-		if err := r.MarkDelivered(ctx, d.ID, 200); err != nil {
+		if err := r.MarkDelivered(ctx, d, 200); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -243,7 +247,7 @@ func TestOutboxRetryWaitsForItsTime(t *testing.T) {
 	sub, api := newSub(t, db, false)
 	enqueue(t, r, sub, api, 1, nil)
 	_, ds := claimed(t, r, time.Minute)
-	if err := r.MarkRetry(ctx, ds[0].ID, 503, "HTTP 503", time.Now().Add(time.Hour)); err != nil {
+	if err := r.MarkRetry(ctx, ds[0], 503, "HTTP 503", time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := claimed(t, r, time.Minute); len(got) != 0 {
@@ -269,13 +273,13 @@ func TestOutboxFinalStates(t *testing.T) {
 	}
 	_, ds := claimed(t, r, time.Minute)
 	sort.Slice(ds, func(i, j int) bool { return string(ds[i].Payload) < string(ds[j].Payload) })
-	if err := r.MarkDelivered(ctx, ds[0].ID, 204); err != nil {
+	if err := r.MarkDelivered(ctx, ds[0], 204); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.MarkFailed(ctx, ds[1].ID, 500, "HTTP 500"); err != nil {
+	if err := r.MarkFailed(ctx, ds[1], 500, "HTTP 500"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.MarkSkipped(ctx, ds[2].ID, "circuit_open"); err != nil {
+	if err := r.MarkSkipped(ctx, ds[2], "circuit_open"); err != nil {
 		t.Fatal(err)
 	}
 	type row struct {

@@ -12,6 +12,8 @@ export interface EventApi {
   rest_consume: boolean
   sse_enabled: boolean
   websocket_enabled: boolean
+  websocket_publish: boolean
+  websocket_allowed_origins: string[]
   webhook_enabled: boolean
   context_path: string
   plugins: Record<string, unknown>
@@ -52,6 +54,8 @@ export interface CreateEventApiRequest {
   rest_consume?: boolean
   sse_enabled?: boolean
   websocket_enabled?: boolean
+  websocket_publish?: boolean
+  websocket_allowed_origins?: string[]
   webhook_enabled?: boolean
   context_path?: string
   plugins?: Record<string, unknown>
@@ -118,6 +122,8 @@ export interface UpdateEventApiRequest {
   rest_consume?: boolean
   sse_enabled?: boolean
   websocket_enabled?: boolean
+  websocket_publish?: boolean
+  websocket_allowed_origins?: string[]
   webhook_enabled?: boolean
   context_path?: string
   plugins?: Record<string, unknown>
