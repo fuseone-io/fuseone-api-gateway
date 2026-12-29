@@ -157,16 +157,19 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	var msgCh <-chan stream.Message
 	var groupID string
 	if !publishOnly {
+		// Without a group, the session has its own, which ends with it.
 		group := r.URL.Query().Get("group")
+		subscribe := eventAPI.Provider.SubscribeSession
 		groupID = fmt.Sprintf("%s-ws-%s", eventAPI.ConsumerGroupPrefix, stream.GenerateSessionID())
 		if group != "" {
+			subscribe = eventAPI.Provider.Subscribe
 			groupID = fmt.Sprintf("%s-ws-%s", eventAPI.ConsumerGroupPrefix, group)
 		}
 		offsetReset := r.URL.Query().Get("offset")
 		if offsetReset == "" {
 			offsetReset = eventAPI.AutoOffsetReset
 		}
-		ch, closer, err := eventAPI.Provider.Subscribe(ctx, eventAPI.TopicName, groupID, offsetReset)
+		ch, closer, err := subscribe(ctx, eventAPI.TopicName, groupID, offsetReset)
 		if err != nil {
 			wsjson.Write(r.Context(), conn, WSOutboundMessage{
 				Type:    "error",
@@ -327,13 +330,21 @@ func (h *WebSocketHandler) writeLoop(ctx context.Context, cancel context.CancelF
 			}
 			data, err := json.Marshal(out)
 			if err != nil {
-				continue
+				// Not acknowledged: it goes back to the group, and nothing
+				// after it in its partition is acknowledged.
+				h.logger.Error("encode WebSocket message: the session ends",
+					zap.String("topic", m.Topic), zap.Int32("partition", m.Partition),
+					zap.Int64("offset", m.Offset), zap.Error(err))
+				conn.Close(websocket.StatusInternalError, "message encoding failed")
+				return
 			}
-			ctr.WSMessagesOut.Add(1)
 			if err := conn.Write(ctx, websocket.MessageText, data); err != nil {
 				h.logger.Debug("websocket write error", zap.Error(err))
 				return
 			}
+			// Written: the group moves past it.
+			m.Ack()
+			ctr.WSMessagesOut.Add(1)
 
 		case <-keepAlive.C:
 			if err := conn.Ping(ctx); err != nil {

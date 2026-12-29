@@ -85,11 +85,11 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | Feature | NATS Core | NATS JetStream |
 |---------|-----------|----------------|
 | **Persistência** | ❌ Efêmero | ✅ Persistente em disco |
-| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset) |
+| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset). Sem \`group\`, a sessão SSE ou WebSocket tem um consumidor só dela, removido quando ela termina |
 | **Replay** | ❌ Apenas mensagens futuras | ✅ Replay desde qualquer ponto |
-| **Exactly-Once** | ❌ At-most-once | ✅ Suportado |
-| **REST Consume** | Timeout-based (best effort) | Pull-based (confiável) |
-| **Webhook** | ✅ Funciona | ✅ Funciona (com garantia de entrega) |
+| **Entrega (SSE, WebSocket, REST Consume)** | No máximo uma vez: só quem está conectado recebe | Pelo menos uma vez com um grupo nomeado: a confirmação vem depois da entrega, e o que não foi entregue volta ao grupo (às vezes fora de ordem) |
+| **REST Consume** | Timeout-based (best effort) | Pull-based: confirma o que a resposta levou |
+| **Webhook** | ✅ Funciona | ✅ Funciona |
 
 > **Recomendação:** Habilite **JetStream** para Event APIs que usam REST Consume, Webhook ou qualquer cenário que exija persistência e replay de mensagens. Use NATS Core apenas para pub/sub efêmero e baixa latência.
 

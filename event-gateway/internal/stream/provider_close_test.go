@@ -14,6 +14,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.uber.org/zap"
 
+	"github.com/fuseone/event-gateway/internal/kafka"
 	"github.com/fuseone/event-gateway/internal/model"
 )
 
@@ -141,7 +142,7 @@ func TestKafkaSettingsReachTheClients(t *testing.T) {
 	if got := p.client.OptValue(kgo.ProducerBatchMaxBytes); got != int32(2<<20) {
 		t.Errorf("producer batch max bytes = %v", got)
 	}
-	consumer, err := p.newConsumer("orders", "fo", "latest")
+	consumer, err := p.newConsumer(kafka.CommitMarks, "orders", "fo", "latest")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -34,8 +34,8 @@ func (f *fakeProvider) Type() string { return "kafka" }
 func (f *fakeProvider) Publish(context.Context, string, stream.PublishRequest) (*stream.PublishResponse, error) {
 	return nil, nil
 }
-func (f *fakeProvider) FetchOnce(context.Context, string, string, string, int, time.Duration) ([]stream.Message, error) {
-	return nil, nil
+func (f *fakeProvider) FetchOnce(context.Context, string, string, string, int, time.Duration) (*stream.Batch, error) {
+	return &stream.Batch{}, nil
 }
 func (f *fakeProvider) Subscribe(ctx context.Context, topic, group, _ string) (<-chan stream.Message, io.Closer, error) {
 	s := &subscription{topic: topic, group: group, closed: make(chan struct{})}
@@ -45,6 +45,10 @@ func (f *fakeProvider) Subscribe(ctx context.Context, topic, group, _ string) (<
 	ch := make(chan stream.Message)
 	var once sync.Once
 	return ch, stream.NewCloser(func() { once.Do(func() { close(s.closed) }) }), nil
+}
+
+func (f *fakeProvider) SubscribeSession(ctx context.Context, topic, group, offsetReset string) (<-chan stream.Message, io.Closer, error) {
+	return f.Subscribe(ctx, topic, group, offsetReset)
 }
 func (f *fakeProvider) ListGroups(context.Context, string, string) ([]stream.GroupInfo, error) {
 	return nil, nil

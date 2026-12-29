@@ -75,53 +75,72 @@ func (p *kafkaProvider) Publish(ctx context.Context, topic string, req PublishRe
 }
 
 // newConsumer opens a consumer with the provider's connection and settings.
-func (p *kafkaProvider) newConsumer(topic, groupID, offsetReset string) (*kafka.StreamConsumer, error) {
-	consumer, err := kafka.NewStreamConsumer(model.KafkaConnectionFrom(p.conn), p.settings, topic, groupID, offsetReset, p.logger)
+func (p *kafkaProvider) newConsumer(commits kafka.Commits, topic, groupID, offsetReset string) (*kafka.StreamConsumer, error) {
+	consumer, err := kafka.NewStreamConsumer(model.KafkaConnectionFrom(p.conn), p.settings, commits, topic, groupID, offsetReset, p.logger)
 	if err != nil {
 		return nil, fmt.Errorf("create kafka consumer: %w", err)
 	}
 	return consumer, nil
 }
 
-func (p *kafkaProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) ([]Message, error) {
-	ctx, done, err := p.life.bind(ctx)
+// FetchOnce polls up to maxMessages within timeout. The batch keeps its
+// consumer, which commits nothing on its own, until Close.
+func (p *kafkaProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) (*Batch, error) {
+	bound, done, err := p.life.bind(ctx)
 	if err != nil {
 		return nil, err
 	}
-	defer done()
-	tctx, cancel := context.WithTimeout(ctx, timeout)
+	consumer, err := p.newConsumer(kafka.CommitManual, topic, groupID, offsetReset)
+	if err != nil {
+		done()
+		return nil, err
+	}
+	release := func() { consumer.Client().Close(); done() }
+
+	tctx, cancel := context.WithTimeout(bound, timeout)
 	defer cancel()
-
-	consumer, err := p.newConsumer(topic, groupID, offsetReset)
-	if err != nil {
-		return nil, err
-	}
-
-	go consumer.Start(tctx)
-
-	var msgs []Message
-	for {
-		select {
-		case rec, ok := <-consumer.Messages():
-			if !ok {
-				return msgs, nil
-			}
-			msgs = append(msgs, kgoRecordToMessage(rec, topic))
-			if len(msgs) >= maxMessages {
-				return msgs, nil
-			}
-		case <-tctx.Done():
-			return msgs, nil
+	var records []*kgo.Record
+	for len(records) < maxMessages {
+		fetches := consumer.Client().PollRecords(tctx, maxMessages-len(records))
+		if tctx.Err() != nil {
+			break
 		}
+		for _, e := range fetches.Errors() {
+			p.logger.Warn("fetch error", zap.String("topic", e.Topic), zap.Int32("partition", e.Partition), zap.Error(e.Err))
+		}
+		records = append(records, fetches.Records()...)
 	}
+	if p.life.closed() {
+		release()
+		return nil, ErrClosed
+	}
+
+	msgs := make([]Message, len(records))
+	for i, r := range records {
+		msgs[i] = kgoRecordToMessage(r, topic)
+	}
+	return &Batch{
+		Messages: msgs,
+		commit: func(ctx context.Context) error {
+			ctx, stop, err := p.life.bind(ctx)
+			if err != nil {
+				return err
+			}
+			defer stop()
+			return p.life.fail(consumer.Commit(ctx, records))
+		},
+		close: release,
+	}, nil
 }
 
+// Subscribe streams the topic to the group. The group's position follows
+// the messages acknowledged, and is committed when the session ends.
 func (p *kafkaProvider) Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
 	subCtx, cancel, err := p.life.bind(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
-	consumer, err := p.newConsumer(topic, groupID, offsetReset)
+	consumer, err := p.newConsumer(kafka.CommitMarks, topic, groupID, offsetReset)
 	if err != nil {
 		cancel()
 		return nil, nil, err
@@ -130,17 +149,29 @@ func (p *kafkaProvider) Subscribe(ctx context.Context, topic, groupID, offsetRes
 
 	outCh := make(chan Message, 64)
 	go func() {
+		// outCh closes once the consumer stopped and committed, so a
+		// reader that reconnects resumes after what it acknowledged.
 		defer close(outCh)
 		for rec := range consumer.Messages() {
+			m := kgoRecordToMessage(rec, topic)
+			m.ack = func() { consumer.Mark(rec) }
 			select {
-			case outCh <- kgoRecordToMessage(rec, topic):
+			case outCh <- m:
 			case <-subCtx.Done():
+				for range consumer.Messages() {
+				}
 				return
 			}
 		}
 	}()
 
 	return outCh, NewCloser(cancel), nil
+}
+
+// SubscribeSession is Subscribe: the group's offsets expire with the
+// broker's offset retention.
+func (p *kafkaProvider) SubscribeSession(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
+	return p.Subscribe(ctx, topic, groupID, offsetReset)
 }
 
 func (p *kafkaProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {

@@ -48,11 +48,12 @@ func roundTrip(t *testing.T, conn model.StreamConnection) error {
 	if _, err := p.Publish(ctx, "orders", PublishRequest{Value: []byte(`{"n":1}`)}); err != nil {
 		return err
 	}
-	msgs, err := p.FetchOnce(ctx, "orders", "g-"+conn.ID.String(), "earliest", 1, 3*time.Second)
+	batch, err := p.FetchOnce(ctx, "orders", "g-"+conn.ID.String(), "earliest", 1, 3*time.Second)
 	if err != nil {
 		return err
 	}
-	if len(msgs) != 1 || string(msgs[0].Value) != `{"n":1}` {
+	defer batch.Close()
+	if msgs := batch.Messages; len(msgs) != 1 || string(msgs[0].Value) != `{"n":1}` {
 		t.Fatalf("read back %d messages", len(msgs))
 	}
 	return nil
