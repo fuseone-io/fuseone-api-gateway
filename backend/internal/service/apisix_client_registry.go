@@ -153,7 +153,7 @@ func (r *APISIXClientRegistry) GetClient(ctx context.Context, envID uuid.UUID) (
 		return nil, fmt.Errorf("loading environment %s: %w", envID, err)
 	}
 	if env == nil {
-		return nil, fmt.Errorf("environment %s not found", envID)
+		return nil, fmt.Errorf("%w: %s", ErrEnvironmentNotFound, envID)
 	}
 	return r.ClientFor(ctx, *env)
 }

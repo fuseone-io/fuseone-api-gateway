@@ -16,16 +16,33 @@ export interface EventApi {
   websocket_allowed_origins: string[]
   webhook_enabled: boolean
   context_path: string
-  route_ids: string[]
   plugins: Record<string, unknown>
   consumer_group_prefix: string
   auto_offset_reset: string
   schema_validation: boolean
+  /** "active" while the Event API is deployed in an environment. */
   status: string
-  deployed_at?: string
-  deployed_by?: string
   created_by?: string
   created_at: string
+  updated_at: string
+  /** Its deployment in each environment it is deployed in. */
+  deployments: EventApiDeployment[]
+}
+
+/** An Event API's routes in an environment. */
+export interface EventApiDeployment {
+  id: string
+  event_api_id: string
+  environment_id: string
+  route_ids: string[]
+  /** The settings the routes were built from. */
+  snapshot: Pick<EventApi,
+    "slug" | "context_path" | "plugins" | "rest_produce" | "rest_consume" | "sse_enabled" | "websocket_enabled"
+  >
+  deployed_at: string
+  deployed_by?: string
+  /** The promotion the deployment is of, if any. */
+  promotion_request_id?: string
   updated_at: string
 }
 

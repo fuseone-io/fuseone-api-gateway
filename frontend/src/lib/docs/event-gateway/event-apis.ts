@@ -158,15 +158,26 @@ O Event Gateway interpreta os bytes como JSON sempre que eles formam um valor JS
     {
       id: "deploy-undeploy",
       title: "Deploy e Undeploy",
-      body: `Após criar e configurar uma Event API, você precisa **publicá-la** para que fique acessível:
+      body: `Após criar e configurar uma Event API, você precisa **publicá-la** em cada ambiente em que ela deve ficar acessível:
 
-1. Acesse a página de detalhes da Event API
-2. Clique em **Publicar**
-3. O sistema cria automaticamente rotas no API Gateway para cada protocolo habilitado
+1. Escolha o ambiente no seletor do console
+2. Acesse a página de detalhes da Event API
+3. Clique em **Publicar** (ou **Republicar**, para aplicar mudanças de plugins, context path ou protocolos)
+4. O sistema cria as rotas de REST Produce, REST Consume, SSE e WebSocket habilitadas naquele ambiente
+
+Cada ambiente tem o seu deployment: rotas, quem publicou e quando. Publicar ou despublicar em um ambiente não muda os outros. Os pontos coloridos ao lado do status mostram em que ambientes a Event API está publicada; ela fica **Active** enquanto estiver publicada em algum.
+
+O campo \`X-Environment-ID\` da API administrativa seleciona um ambiente. Omita o header para usar o padrão. Um valor vazio, inválido, repetido ou um UUID de valor zero resulta em \`400\`. Um UUID válido que não identifica um ambiente resulta em \`404\`.
+
+**Publicação via WebSocket**, as **origens de navegador permitidas** e a validação de schema valem em todos os ambientes após a atualização do Event Gateway. As origens são verificadas ao abrir a sessão. O gateway verifica a permissão e o schema a cada publicação.
+
+Desligar um protocolo bloqueia novas requisições em todos os ambientes. Religá-lo libera as rotas que ainda existem. Para criar uma rota que falta ou mudar o caminho publicado, republique naquele ambiente. O painel **Endpoints** mostra os caminhos da publicação selecionada para os protocolos ainda habilitados.
+
+O **Webhook** lê do broker e dispensa rota pública. Uma Event API só com webhooks continua ativa enquanto houver pelo menos um deployment. Publicá-la em dois ambientes não duplica as assinaturas.
 
 **O que acontece no deploy:**
 
-Para cada protocolo habilitado, uma rota é criada no API Gateway:
+Cada protocolo de entrada habilitado ganha uma rota no API Gateway.
 
 | Protocolo | Rota no API Gateway |
 |-----------|-------------|
@@ -180,7 +191,13 @@ Cada rota inclui:
 - **Plugins configurados** — auth, rate-limit, ou qualquer plugin do API Gateway
 - **Labels** — \`_fuseone_event_api: <id>\` para rastreabilidade
 
-**Undeploy:** Remove todas as rotas da Event API no API Gateway e volta o status para "Draft".
+**Despublicar:** remove as rotas da Event API no ambiente selecionado. Sem deployment em nenhum ambiente, o status volta para "Draft" e o Event Gateway deixa de atendê-la.
+
+**Promover** solicita a publicação em outro ambiente das configurações das rotas registradas na origem no momento do pedido. O fluxo de **Promoções** exige \`apis:write\` e \`kafka:write\`. O rollback exige uma publicação anterior no destino e que a promoção ainda seja a última publicação lá.
+
+**Slug:** enquanto a Event API estiver publicada em algum ambiente, o slug não muda (as rotas o mapeiam para o tópico). Despublique em todos os ambientes antes de trocá-lo.
+
+**Excluir:** remove as rotas da Event API em todos os ambientes e depois a Event API. Uma conexão usada por Event APIs não é excluída: a resposta 409 lista as Event APIs que a usam.
 
 > **Nenhum plugin custom é necessário.** O API Gateway funciona como proxy reverso normal — a inteligência está no deployer que cria as rotas automaticamente.`,
     },

@@ -116,6 +116,10 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(req.Slug) == "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+		return
+	}
 	contextPath := req.ContextPath
 	if contextPath == "" {
 		contextPath = "/events"
@@ -241,6 +245,10 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 		existing.Description = *req.Description
 	}
 	if req.Slug != nil {
+		if strings.TrimSpace(*req.Slug) == "" {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+			return
+		}
 		existing.Slug = *req.Slug
 	}
 	previousConnection, previousTopic, previousProduce := existing.KafkaConnectionID, existing.TopicName, existing.RestProduce
@@ -302,7 +310,10 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.Update(c.Request.Context(), existing); err != nil {
+	if err := h.repo.Update(c.Request.Context(), existing); errors.Is(err, repository.ErrEventApiSlugDeployed) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("SLUG_DEPLOYED", err.Error()))
+		return
+	} else if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -312,72 +323,112 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"data": existing})
 }
 
-// Delete deletes an Event API.
+// deploymentError answers an error of a deployment, an undeployment or a
+// deletion, and reports whether there was one.
+func deploymentError(c *gin.Context, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, service.ErrEventApiNotFound):
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
+	case errors.Is(err, service.ErrEnvironmentNotFound):
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("ENVIRONMENT_NOT_FOUND", err.Error()))
+	case errors.Is(err, service.ErrEventApiBlankSlug):
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", err.Error()))
+	case errors.Is(err, service.ErrUnsupportedPlugin):
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+	case errors.Is(err, service.ErrEventApiSnapshotSlug):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("SLUG_CHANGED", err.Error()))
+	case errors.Is(err, service.ErrEventApiDeployedMeanwhile):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("DEPLOYED_MEANWHILE", err.Error()))
+	default:
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DEPLOYMENT_ERROR", err.Error()))
+	}
+	return true
+}
+
+// Delete removes the Event API's routes in every environment, then the
+// Event API.
 func (h *EventApiHandler) Delete(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid ID"}})
 		return
 	}
-
-	if err := h.repo.Delete(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+	idStr := id.String()
+	if err := h.deployer.Delete(c.Request.Context(), id); deploymentError(c, err) {
+		h.auditLogger.LogError(c, "delete", "event_api", &idStr, "", err.Error())
 		return
 	}
-
-	idStr := id.String()
 	h.auditLogger.LogSuccess(c, "delete", "event_api", &idStr, "")
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"message": "deleted"}})
 }
 
-// Deploy creates APISIX routes for the Event API.
+// Deploy publishes the Event API's routes in the request's environment
+// (X-Environment-ID; the default one without it), and answers the Event
+// API with its deployments.
 func (h *EventApiHandler) Deploy(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid ID"}})
 		return
 	}
-
-	envID := resolveEnvID(c)
-
 	var deployedBy *uuid.UUID
 	if uid, ok := middleware.GetUserID(c); ok {
 		deployedBy = &uid
 	}
-
-	ea, err := h.deployer.Deploy(c.Request.Context(), id, envID, deployedBy)
-	if errors.Is(err, service.ErrUnsupportedPlugin) {
-		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
-		return
-	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
-		return
-	}
-
 	idStr := id.String()
-	h.auditLogger.LogSuccess(c, "deploy", "event_api", &idStr, "")
-	c.JSON(http.StatusOK, gin.H{"data": ea})
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
+	d, err := h.deployer.Deploy(c.Request.Context(), id, env, deployedBy)
+	if deploymentError(c, err) {
+		h.auditLogger.LogError(c, "deploy", "event_api", &idStr, "", err.Error())
+		return
+	}
+	h.auditLogger.LogSuccess(c, "deploy", "event_api", &idStr, environmentDetails(d.EnvironmentID))
+	h.answerEventApi(c, id)
 }
 
-// Undeploy removes APISIX routes for the Event API.
+// Undeploy removes the Event API's routes from the request's environment.
 func (h *EventApiHandler) Undeploy(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid ID"}})
 		return
 	}
+	idStr := id.String()
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
+	if err := h.deployer.Undeploy(c.Request.Context(), id, env); deploymentError(c, err) {
+		h.auditLogger.LogError(c, "undeploy", "event_api", &idStr, "", err.Error())
+		return
+	}
+	h.auditLogger.LogSuccess(c, "undeploy", "event_api", &idStr, environmentDetails(env))
+	h.answerEventApi(c, id)
+}
 
-	envID := resolveEnvID(c)
+func environmentDetails(env uuid.UUID) string {
+	if env == uuid.Nil {
+		return `{"environment_id":"default"}`
+	}
+	return `{"environment_id":"` + env.String() + `"}`
+}
 
-	ea, err := h.deployer.Undeploy(c.Request.Context(), id, envID)
+// answerEventApi answers the Event API as it is now.
+func (h *EventApiHandler) answerEventApi(c *gin.Context, id uuid.UUID) {
+	ea, err := h.repo.GetByID(c.Request.Context(), id)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
-
-	idStr := id.String()
-	h.auditLogger.LogSuccess(c, "undeploy", "event_api", &idStr, "")
+	if ea == nil {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", service.ErrEventApiNotFound.Error()))
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": ea})
 }
 
@@ -388,14 +439,20 @@ func boolDefault(v *bool, def bool) bool {
 	return *v
 }
 
-func resolveEnvID(c *gin.Context) uuid.UUID {
-	envHeader := c.GetHeader("X-Environment-ID")
-	if envHeader != "" {
-		if parsed, err := uuid.Parse(envHeader); err == nil {
-			return parsed
+// Only an omitted header selects the default environment. A malformed
+// selection must never replace or remove the default environment's routes.
+func resolveEnvID(c *gin.Context) (uuid.UUID, bool) {
+	values := c.Request.Header.Values("X-Environment-ID")
+	switch len(values) {
+	case 0:
+		return uuid.Nil, true
+	case 1:
+		if id, err := uuid.Parse(values[0]); err == nil && id != uuid.Nil {
+			return id, true
 		}
 	}
-	return uuid.Nil
+	c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_ENVIRONMENT_ID", "X-Environment-ID must be a single non-zero UUID"))
+	return uuid.Nil, false
 }
 
 // validTopic checks the topic against its connection: on NATS a subject,

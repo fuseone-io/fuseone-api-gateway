@@ -88,13 +88,19 @@ func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
 // change. The caller defers rollback for failures and unchanged resources.
 func changeAndCommit(ctx context.Context, tx pgx.Tx, env uuid.UUID,
 	fn func(tx pgx.Tx, next int64) (bool, error)) (int64, error) {
+	// Lock the parent before the revision. ON CONFLICT alone skips the FK
+	// check for an existing revision, so a concurrent environment deletion
+	// could hold the parent while waiting for our revision to cascade.
 	if _, err := tx.Exec(ctx, `INSERT INTO gateway_config_revisions (environment_id)
-		VALUES ($1) ON CONFLICT DO NOTHING`, env); err != nil {
+		SELECT id FROM environments WHERE id = $1 FOR KEY SHARE
+		ON CONFLICT DO NOTHING`, env); err != nil {
 		return 0, err
 	}
 	var current int64
 	if err := tx.QueryRow(ctx, `SELECT revision FROM gateway_config_revisions
-		WHERE environment_id = $1 FOR UPDATE`, env).Scan(&current); err != nil {
+		WHERE environment_id = $1 FOR UPDATE`, env).Scan(&current); errors.Is(err, pgx.ErrNoRows) {
+		return 0, fmt.Errorf("%w: %s", ErrEnvironmentNotFound, env)
+	} else if err != nil {
 		return 0, err
 	}
 	changed, err := fn(tx, current+1)

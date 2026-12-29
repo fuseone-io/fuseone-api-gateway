@@ -33,9 +33,14 @@ const (
 	TargetPreviousNone = "none"
 )
 
+// PromotionRequest promotes an API (ApiDefinitionID) or an Event API
+// (EventApiID) from an environment to another. DefinitionSnapshot is the
+// API's definition, or the Event API's EventApiSnapshot.
 type PromotionRequest struct {
-	ID                 uuid.UUID       `db:"id" json:"id"`
-	ApiDefinitionID    uuid.UUID       `db:"api_definition_id" json:"api_definition_id"`
+	ID uuid.UUID `db:"id" json:"id"`
+	// uuid.Nil, left out, for an Event API's promotion.
+	ApiDefinitionID    uuid.UUID       `db:"api_definition_id" json:"api_definition_id,omitzero"`
+	EventApiID         *uuid.UUID      `db:"event_api_id" json:"event_api_id,omitempty"`
 	SourceEnvID        uuid.UUID       `db:"source_env_id" json:"source_env_id"`
 	TargetEnvID        uuid.UUID       `db:"target_env_id" json:"target_env_id"`
 	Status             string          `db:"status" json:"status"`
@@ -56,10 +61,12 @@ type PromotionRequest struct {
 	RolledBackAt              *time.Time      `db:"rolled_back_at" json:"rolled_back_at,omitempty"`
 }
 
+// CreatePromotionRequest names an API or an Event API.
 type CreatePromotionRequest struct {
-	ApiDefinitionID uuid.UUID `json:"api_definition_id" binding:"required"`
-	SourceEnvID     uuid.UUID `json:"source_env_id" binding:"required"`
-	TargetEnvID     uuid.UUID `json:"target_env_id" binding:"required"`
+	ApiDefinitionID uuid.UUID  `json:"api_definition_id"`
+	EventApiID      *uuid.UUID `json:"event_api_id"`
+	SourceEnvID     uuid.UUID  `json:"source_env_id" binding:"required"`
+	TargetEnvID     uuid.UUID  `json:"target_env_id" binding:"required"`
 }
 
 type ReviewPromotionRequest struct {

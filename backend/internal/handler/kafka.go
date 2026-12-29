@@ -448,7 +448,11 @@ func (h *KafkaHandler) DeleteConnection(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.Delete(c.Request.Context(), id); err != nil {
+	var inUse *repository.ConnectionInUseError
+	if err := h.repo.Delete(c.Request.Context(), id); errors.As(err, &inUse) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("CONNECTION_IN_USE", err.Error()))
+		return
+	} else if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}

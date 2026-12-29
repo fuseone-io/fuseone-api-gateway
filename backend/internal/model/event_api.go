@@ -31,17 +31,57 @@ type EventApi struct {
 	WebsocketAllowedOrigins []string        `json:"websocket_allowed_origins"`
 	WebhookEnabled          bool            `json:"webhook_enabled"`
 	ContextPath             string          `json:"context_path"`
-	RouteIDs                json.RawMessage `json:"route_ids"`
 	Plugins                 json.RawMessage `json:"plugins"`
 	ConsumerGroupPrefix     string          `json:"consumer_group_prefix"`
 	AutoOffsetReset         string          `json:"auto_offset_reset"`
 	SchemaValidation        bool            `json:"schema_validation"`
-	Status                  string          `json:"status"`
-	DeployedAt              *time.Time      `json:"deployed_at"`
-	DeployedBy              *uuid.UUID      `json:"deployed_by"`
-	CreatedBy               *uuid.UUID      `json:"created_by"`
-	CreatedAt               time.Time       `json:"created_at"`
-	UpdatedAt               time.Time       `json:"updated_at"`
+	// Status is "active" while the Event API is deployed in an
+	// environment, "draft" otherwise.
+	Status    string     `json:"status"`
+	CreatedBy *uuid.UUID `json:"created_by"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+	// Deployments are the environments the Event API is deployed in.
+	Deployments []EventApiDeployment `json:"deployments"`
+}
+
+// Snapshot is what the Event API's routes are built from.
+func (ea *EventApi) Snapshot() EventApiSnapshot {
+	plugins := ea.Plugins
+	if len(plugins) == 0 {
+		plugins = json.RawMessage("{}")
+	}
+	return EventApiSnapshot{
+		Slug: ea.Slug, ContextPath: ea.ContextPath, Plugins: plugins,
+		RestProduce: ea.RestProduce, RestConsume: ea.RestConsume,
+		SSEEnabled: ea.SSEEnabled, WebsocketEnabled: ea.WebsocketEnabled,
+	}
+}
+
+// EventApiSnapshot holds the settings of an Event API its routes are built
+// from: a deployment's, and a promotion's.
+type EventApiSnapshot struct {
+	Slug             string          `json:"slug"`
+	ContextPath      string          `json:"context_path"`
+	Plugins          json.RawMessage `json:"plugins"`
+	RestProduce      bool            `json:"rest_produce"`
+	RestConsume      bool            `json:"rest_consume"`
+	SSEEnabled       bool            `json:"sse_enabled"`
+	WebsocketEnabled bool            `json:"websocket_enabled"`
+}
+
+// EventApiDeployment is an Event API's deployment in an environment.
+type EventApiDeployment struct {
+	ID            uuid.UUID       `json:"id"`
+	EventApiID    uuid.UUID       `json:"event_api_id"`
+	EnvironmentID uuid.UUID       `json:"environment_id"`
+	RouteIDs      json.RawMessage `json:"route_ids"`
+	Snapshot      json.RawMessage `json:"snapshot"`
+	DeployedAt    time.Time       `json:"deployed_at"`
+	DeployedBy    *uuid.UUID      `json:"deployed_by"`
+	// The promotion this deployment is of; nil for a deploy.
+	PromotionRequestID *uuid.UUID `json:"promotion_request_id,omitempty"`
+	UpdatedAt          time.Time  `json:"updated_at"`
 }
 
 // EventApiWithConnection enriches an EventApi with the associated KafkaConnection details.

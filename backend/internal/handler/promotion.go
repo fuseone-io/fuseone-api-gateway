@@ -37,8 +37,17 @@ func (h *PromotionHandler) List(c *gin.Context) {
 		}
 		apiDefID = &parsed
 	}
+	var eventApiID *uuid.UUID
+	if raw := c.Query("event_api_id"); raw != "" {
+		parsed, err := uuid.Parse(raw)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid event_api_id"}})
+			return
+		}
+		eventApiID = &parsed
+	}
 
-	promos, err := h.svc.List(c.Request.Context(), status, apiDefID)
+	promos, err := h.svc.List(c.Request.Context(), status, apiDefID, eventApiID)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
@@ -82,9 +91,19 @@ func (h *PromotionHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusUnauthorized, gin.H{"error": gin.H{"message": "user not authenticated"}})
 		return
 	}
+	if req.EventApiID != nil && !eventApiPromotionAllowed(c) {
+		return
+	}
 
 	promo, err := h.svc.Create(c.Request.Context(), &req, userID)
-	if err != nil {
+	switch {
+	case errors.Is(err, service.ErrEventApiNotFound):
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
+		return
+	case errors.Is(err, service.ErrEnvironmentNotFound):
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("ENVIRONMENT_NOT_FOUND", err.Error()))
+		return
+	case err != nil:
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
@@ -115,6 +134,9 @@ func (h *PromotionHandler) Review(c *gin.Context) {
 		return
 	}
 
+	if !h.subjectAllowed(c, id) {
+		return
+	}
 	promo, err := h.svc.Review(c.Request.Context(), id, req.Action, userID, req.Comment)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
@@ -141,6 +163,9 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 		return
 	}
 
+	if !h.subjectAllowed(c, id) {
+		return
+	}
 	promo, err := h.svc.Execute(c.Request.Context(), id, userID)
 	if errors.Is(err, service.ErrGraphQLMatchInvalid) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
@@ -148,6 +173,10 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+		return
+	}
+	if errors.Is(err, service.ErrEventApiSnapshotSlug) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("SLUG_CHANGED", err.Error()))
 		return
 	}
 	if err != nil {
@@ -191,11 +220,15 @@ func (h *PromotionHandler) Rollback(c *gin.Context) {
 		return
 	}
 
-	details, _ := json.Marshal(gin.H{
-		"api_definition_id": promo.ApiDefinitionID,
-		"source_env_id":     promo.SourceEnvID,
-		"target_env_id":     promo.TargetEnvID,
-	})
+	if promo.EventApiID != nil && !eventApiPromotionAllowed(c) {
+		return
+	}
+	subject := gin.H{"api_definition_id": promo.ApiDefinitionID}
+	if promo.EventApiID != nil {
+		subject = gin.H{"event_api_id": *promo.EventApiID}
+	}
+	subject["source_env_id"], subject["target_env_id"] = promo.SourceEnvID, promo.TargetEnvID
+	details, _ := json.Marshal(subject)
 
 	rolledBack, err := h.svc.Rollback(ctx, id, userID)
 	if err != nil {
@@ -209,6 +242,8 @@ func (h *PromotionHandler) Rollback(c *gin.Context) {
 			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
 		case errors.Is(err, service.ErrUnsupportedPlugin):
 			c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+		case errors.Is(err, service.ErrEventApiSnapshotSlug):
+			c.JSON(http.StatusConflict, model.NewErrorResponse("SLUG_CHANGED", err.Error()))
 		default:
 			c.JSON(http.StatusInternalServerError, model.NewErrorResponse("ROLLBACK_ERROR", err.Error()))
 		}
@@ -217,4 +252,25 @@ func (h *PromotionHandler) Rollback(c *gin.Context) {
 
 	h.auditor.LogSuccess(c, "rollback", "promotion_request", &idStr, string(details))
 	c.JSON(http.StatusOK, gin.H{"data": rolledBack})
+}
+
+// eventApiPromotionAllowed answers 403 unless the user may also change Event
+// APIs (kafka:write), which an Event API's promotion deploys.
+func eventApiPromotionAllowed(c *gin.Context) bool {
+	if middleware.HasPermission(c, "kafka:write") {
+		return true
+	}
+	c.JSON(http.StatusForbidden, model.NewErrorResponse("FORBIDDEN", "Insufficient permissions: promoting an Event API takes kafka:write"))
+	return false
+}
+
+// subjectAllowed checks the permission the promotion id's subject takes,
+// answering otherwise. An unknown promotion is left to the service.
+func (h *PromotionHandler) subjectAllowed(c *gin.Context, id uuid.UUID) bool {
+	promo, err := h.svc.GetByID(c.Request.Context(), id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+		return false
+	}
+	return promo == nil || promo.EventApiID == nil || eventApiPromotionAllowed(c)
 }

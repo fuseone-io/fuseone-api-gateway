@@ -49,7 +49,9 @@ import { DiffViewer } from "@/components/diff-viewer"
 import { api } from "@/lib/api-client"
 import { rollbackAvailability } from "@/lib/promotions"
 import { useEnvironmentStore } from "@/stores/environment-store"
+import { useEventApiStore } from "@/stores/event-api-store"
 import type { PromotionRequest } from "@/types/promotion"
+import Link from "next/link"
 
 const STATUS_BADGE: Record<string, { labelKey: string; className: string; icon: typeof Clock }> = {
   pending: { labelKey: "statusPending", className: "bg-amber-500/15 text-amber-600 border-amber-500/30", icon: Clock },
@@ -72,10 +74,30 @@ export default function PromotionsPage() {
   const [confirmRollback, setConfirmRollback] = useState(false)
   const [rollingBack, setRollingBack] = useState(false)
   const { environments, fetchEnvironments } = useEnvironmentStore()
+  const { eventApis, fetchEventApis } = useEventApiStore()
+  const hasEventApiPromotions = promotions.some((p) => p.event_api_id)
 
   useEffect(() => {
     fetchEnvironments()
   }, [fetchEnvironments])
+
+  useEffect(() => {
+    // Names for the Event APIs' promotions; without kafka:read they show
+    // as Event APIs, unnamed.
+    if (hasEventApiPromotions && eventApis.length === 0) fetchEventApis().catch(() => {})
+  }, [hasEventApiPromotions, eventApis.length, fetchEventApis])
+
+  const eventApiSubject = (promo: PromotionRequest) => {
+    if (!promo.event_api_id) return null
+    const name = eventApis.find((e) => e.id === promo.event_api_id)?.name
+    return (
+      <Badge variant="outline" className="text-[10px]">
+        <Link href={`/events/event-apis/${promo.event_api_id}`} onClick={(e) => e.stopPropagation()}>
+          {name ? t("eventApiNamed", { name }) : t("eventApi")}
+        </Link>
+      </Badge>
+    )
+  }
 
   useEffect(() => {
     loadPromotions()
@@ -228,6 +250,7 @@ export default function PromotionsPage() {
                           style={{ backgroundColor: getEnvColor(promo.target_env_id) }}
                         />
                         <span className="text-sm font-medium">{getEnvName(promo.target_env_id)}</span>
+                        {eventApiSubject(promo)}
                       </div>
                     </TableCell>
                     <TableCell>
@@ -307,8 +330,9 @@ export default function PromotionsPage() {
                   />
                   {getEnvName(selectedPromo.target_env_id)}
                 </DialogTitle>
-                <DialogDescription>
+                <DialogDescription className="flex items-center gap-2">
                   {t("requestedAt", { date: new Date(selectedPromo.requested_at).toLocaleString() })}
+                  {eventApiSubject(selectedPromo)}
                 </DialogDescription>
               </DialogHeader>
 

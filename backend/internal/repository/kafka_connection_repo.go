@@ -5,9 +5,12 @@ package repository
 
 import (
 	"context"
+	"errors"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -117,9 +120,31 @@ func (r *KafkaConnectionRepository) Update(ctx context.Context, conn *model.Kafk
 	return err
 }
 
+// foreignKeyViolation is PostgreSQL's foreign_key_violation.
+const foreignKeyViolation = "23503"
+
+// ConnectionInUseError refuses the deletion of a connection Event APIs use.
+type ConnectionInUseError struct {
+	EventApis []string
+}
+
+func (e *ConnectionInUseError) Error() string {
+	return "the connection is used by Event APIs: " + strings.Join(e.EventApis, ", ") + "; delete them or move them to another connection first"
+}
+
+// Delete deletes the connection; a *ConnectionInUseError while Event APIs
+// use it.
 func (r *KafkaConnectionRepository) Delete(ctx context.Context, id uuid.UUID) error {
 	_, err := r.pool.Exec(ctx, `DELETE FROM kafka_connections WHERE id = $1`, id)
-	return err
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) || pg.Code != foreignKeyViolation {
+		return err
+	}
+	names, nerr := NewEventApiRepository(r.pool).NamesUsingConnection(ctx, id)
+	if nerr != nil || len(names) == 0 {
+		return err
+	}
+	return &ConnectionInUseError{EventApis: names}
 }
 
 func (r *KafkaConnectionRepository) List(ctx context.Context) ([]model.KafkaConnection, error) {
