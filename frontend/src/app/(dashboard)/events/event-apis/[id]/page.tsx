@@ -72,8 +72,8 @@ import { useWebhookStore } from "@/stores/webhook-store"
 import type { WebhookDelivery, WebhookSubscription } from "@/types/webhook"
 import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
 import { EventApiPolicies } from "@/components/events/event-api-policies"
-import { samePolicies, toPolicies, type Policies } from "@/lib/event-api-policies"
-import { eventApiForm, shouldLoadForm, type EventApiForm } from "@/lib/event-api-form"
+import type { Policies } from "@/lib/event-api-policies"
+import { eventApiForm, eventApiChanges, refreshEventApiForm, type EventApiForm } from "@/lib/event-api-form"
 import {
   DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
   type HeaderRow,
@@ -370,8 +370,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     schema_validation: schemaValidation,
     plugins,
   }
-  function loadForm(ea: EventApi) {
-    const f = eventApiForm(ea)
+  function loadForm(f: EventApiForm) {
     setName(f.name)
     setDescription(f.description)
     setSlug(f.slug)
@@ -390,13 +389,13 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     setSchemaValidation(f.schema_validation)
     setPlugins(f.plugins)
   }
-  // A deploy, an undeploy or a promotion replace the stored Event API: the
-  // form loads it only while it has no edits, or when it is another one.
+  // A deployment can refresh settings we did not edit.
   const [loaded, setLoaded] = useState<EventApi | null>(null)
   if (currentEventApi && currentEventApi !== loaded) {
     setLoaded(currentEventApi)
-    if (shouldLoadForm(currentEventApi, loaded, form)) loadForm(currentEventApi)
+    loadForm(refreshEventApiForm(currentEventApi, loaded, form))
   }
+  const changes = loaded ? eventApiChanges(form, eventApiForm(loaded)) : {}
 
   async function handleSave() {
     if (!name.trim()) { toast.error(tf("nameRequired")); return }
@@ -405,10 +404,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
 
     setSaving(true)
     try {
-      const saved = await updateEventApi(id, form)
+      const saved = await updateEventApi(id, changes)
       // The form now holds what was saved.
       setLoaded(saved)
-      loadForm(saved)
+      loadForm(eventApiForm(saved))
       toast.success(tf("updated"))
     } catch (err) {
       toast.error(tf("saveFailed"), err instanceof ApiError && err.status === 400 ? { description: err.message } : undefined)
@@ -589,12 +588,12 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
               </DropdownMenu>
             )}
             {here && (
-              <Button variant="outline" onClick={handleUndeploy} disabled={deploying}>
+              <Button variant="outline" onClick={handleUndeploy} disabled={deploying || saving}>
                 <CloudOff className="mr-2 h-4 w-4" />
                 {deploying ? t("undeploying") : t("undeploy")}
               </Button>
             )}
-            <Button onClick={handleDeploy} disabled={deploying}>
+            <Button onClick={handleDeploy} disabled={deploying || saving}>
               <Rocket className="mr-2 h-4 w-4" />
               {deploying ? t("deploying") : here ? t("redeploy") : t("deploy")}
             </Button>
@@ -897,7 +896,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       )}
 
       {/* Form */}
-      <div className="grid gap-6 md:grid-cols-2">
+      <fieldset disabled={saving} className="grid min-w-0 gap-6 md:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{tf("editTitle")}</CardTitle>
@@ -1031,7 +1030,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
-      </div>
+      </fieldset>
 
       {/* Policies: plugins on the Event API's routes */}
       <Card>
@@ -1044,7 +1043,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
         </CardHeader>
         <CardContent className="space-y-3">
           <EventApiPolicies value={plugins} onChange={setPlugins} disabled={saving} />
-          {!samePolicies(plugins, toPolicies(currentEventApi.plugins)) && (
+          {changes.plugins && (
             <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{tp("unsaved")}</p>
           )}
         </CardContent>
@@ -1506,7 +1505,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </AlertDialogContent>
         </AlertDialog>
 
-        <Button onClick={handleSave} disabled={saving}>
+        {Object.keys(changes).some((key) => key !== "plugins") && (
+          <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{t("unsavedSettings")}</p>
+        )}
+        <Button onClick={handleSave} disabled={saving || deploying}>
           <Save className="mr-2 h-4 w-4" />
           {saving ? tc("saving") : tc("save")}
         </Button>

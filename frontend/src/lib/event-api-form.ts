@@ -47,21 +47,38 @@ export function eventApiForm(ea: EventApi): EventApiForm {
   }
 }
 
-/** Whether two forms hold the same settings. */
-export function sameEventApiForm(a: EventApiForm, b: EventApiForm): boolean {
-  const { plugins: pa, websocket_allowed_origins: oa, ...ra } = a
-  const { plugins: pb, websocket_allowed_origins: ob, ...rb } = b
-  return samePolicies(pa, pb) &&
-    oa.length === ob.length && oa.every((o, i) => o === ob[i]) &&
-    (Object.keys(ra) as (keyof typeof ra)[]).every((k) => ra[k] === rb[k])
+/** An omitted field stays unchanged on the server. In particular, sending
+ * plugins: {} or websocket_allowed_origins: [] clears the whole collection. */
+export function eventApiChanges(form: EventApiForm, base: EventApiForm): Partial<EventApiForm> {
+  const { plugins, websocket_allowed_origins: origins, ...settings } = form
+  const changes: Partial<EventApiForm> = {}
+  for (const key of Object.keys(settings) as (keyof typeof settings)[]) {
+    if (settings[key] !== base[key]) Object.assign(changes, { [key]: settings[key] })
+  }
+  const saved = base.websocket_allowed_origins
+  if (origins.length !== saved.length || origins.some((origin, i) => origin !== saved[i])) {
+    changes.websocket_allowed_origins = origins
+  }
+  if (!samePolicies(plugins, base.plugins)) changes.plugins = plugins
+  return changes
 }
 
-/**
- * Whether the form should load the stored Event API: when it is another
- * Event API, or when the form has no edits since it loaded `loaded`. A
- * deploy, an undeploy or a promotion replace the stored Event API, and
- * the edits in progress are kept.
- */
-export function shouldLoadForm(current: EventApi, loaded: EventApi | null, form: EventApiForm): boolean {
-  return !loaded || loaded.id !== current.id || sameEventApiForm(form, eventApiForm(loaded))
+/** Reapply local edits to the latest server response, including individual
+ * plugin additions, edits and removals. */
+export function refreshEventApiForm(current: EventApi, loaded: EventApi | null, form: EventApiForm): EventApiForm {
+  const latest = eventApiForm(current)
+  if (!loaded || loaded.id !== current.id) return latest
+  const base = eventApiForm(loaded)
+  const changes = eventApiChanges(form, base)
+  if (changes.plugins) {
+    const merged = { ...latest.plugins }
+    for (const name of Object.keys(base.plugins)) {
+      if (!Object.hasOwn(form.plugins, name)) delete merged[name]
+    }
+    for (const [name, config] of Object.entries(form.plugins)) {
+      if (!samePolicies({ [name]: config }, { [name]: base.plugins[name] })) merged[name] = config
+    }
+    changes.plugins = merged
+  }
+  return { ...latest, ...changes }
 }

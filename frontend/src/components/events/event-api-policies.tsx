@@ -3,19 +3,19 @@
 
 "use client"
 
-import { useState } from "react"
+import { useRef, useState } from "react"
 import { useTranslations } from "next-intl"
 import { Pencil, Plus, Trash2 } from "lucide-react"
 
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
-import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
 import { PLUGINS, getCategoryMeta } from "@/lib/constants"
-import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
+import { PLUGIN_FORM_REGISTRY, type PluginFieldDef, type PluginFormDef } from "@/lib/plugin-forms"
 import {
   EVENT_API_EXCLUDED_PLUGINS,
   parsePolicyConfig,
@@ -30,6 +30,49 @@ interface EventApiPoliciesProps {
   disabled?: boolean
 }
 
+// The shared auth forms include application credentials. Only the route
+// settings belong on an Event API and in its deployment snapshots.
+function routeForm(name: string): PluginFormDef | undefined {
+  let fields: PluginFieldDef[]
+  switch (name) {
+    case "key-auth":
+      fields = [
+        { key: "header", label: "Header Name", type: "string", placeholder: "apikey" },
+        { key: "query", label: "Query Param", type: "string", placeholder: "apikey" },
+      ]
+      break
+    case "basic-auth":
+      fields = []
+      break
+    case "jwt-auth":
+      fields = [
+        { key: "header", label: "Header Name", type: "string", placeholder: "authorization" },
+        { key: "query", label: "Query Param", type: "string", placeholder: "jwt" },
+        { key: "cookie", label: "Cookie", type: "string", placeholder: "jwt" },
+        { key: "key_claim_name", label: "Key Claim Name", type: "string", placeholder: "key" },
+        { key: "claims_to_verify", label: "Claims to Verify", type: "string-array" },
+      ]
+      break
+    case "hmac-auth":
+      fields = [
+        { key: "clock_skew", label: "Clock Skew", type: "integer", defaultValue: 300, min: 0, suffix: "s" },
+        { key: "signed_headers", label: "Signed Headers", type: "string-array", placeholder: "date" },
+        { key: "allowed_algorithms", label: "Allowed Algorithms", type: "string-array" },
+        { key: "validate_request_body", label: "Validate Request Body", type: "boolean" },
+        { key: "max_req_body_size", label: "Max Request Body Size", type: "integer", min: 1 },
+      ]
+      break
+    default:
+      return Object.hasOwn(PLUGIN_FORM_REGISTRY, name) ? PLUGIN_FORM_REGISTRY[name] : undefined
+  }
+  fields.push(
+    { key: "hide_credentials", label: "Hide Credentials", type: "boolean" },
+    { key: "realm", label: "Realm", type: "string" },
+    { key: "anonymous_consumer", label: "Anonymous Consumer", type: "string" },
+  )
+  return { pluginName: name, groups: [{ title: "Configuration", fields }] }
+}
+
 /**
  * The Event API's policies: the plugins on each of its routes. A plugin
  * with a form is configured with it, any other as JSON.
@@ -41,30 +84,51 @@ export function EventApiPolicies({ value, onChange, disabled = false }: EventApi
   const [editing, setEditing] = useState<string | null>(null)
   const [config, setConfig] = useState<Record<string, unknown>>({})
   const [json, setJson] = useState("")
+  const [raw, setRaw] = useState(false)
+  const editor = useRef<HTMLDivElement>(null)
   const [error, setError] = useState<"invalidJson" | "notObject" | null>(null)
 
   const label = (name: string) => PLUGINS.find((p) => p.name === name)?.label || name
-  const form = editing ? PLUGIN_FORM_REGISTRY[editing] : undefined
+  const form = editing ? routeForm(editing) : undefined
 
   const open = (name: string) => {
     const current = value[name] ?? {}
     setEditing(name)
+    setRaw(false)
     setConfig(current)
     setJson(JSON.stringify(current, null, 2))
     setError(null)
   }
 
-  const apply = () => {
-    if (!editing) return
-    let next = config
-    if (!form) {
-      const parsed = parsePolicyConfig(json)
-      if ("error" in parsed) {
-        setError(parsed.error)
-        return
+  function readConfig() {
+    if (form && !raw) {
+      // JSON fields keep incomplete text locally and emit only valid values.
+      const invalid = editor.current?.querySelector<HTMLElement>('[aria-invalid="true"]')
+      if (invalid) {
+        invalid.focus()
+        return null
       }
-      next = parsed.config
+      return config
     }
+    const parsed = parsePolicyConfig(json)
+    if ("error" in parsed) {
+      setError(parsed.error)
+      return null
+    }
+    return parsed.config
+  }
+
+  function switchEditor() {
+    const next = readConfig()
+    if (!next) return
+    if (raw) setConfig(next)
+    else setJson(JSON.stringify(next, null, 2))
+    setRaw(!raw)
+  }
+
+  const apply = () => {
+    const next = readConfig()
+    if (!editing || !next) return
     onChange(withPolicy(value, editing, next))
     setEditing(null)
   }
@@ -118,6 +182,7 @@ export function EventApiPolicies({ value, onChange, disabled = false }: EventApi
       <Sheet open={picking} onOpenChange={setPicking}>
         <SheetContent side="right" className="p-0 sm:max-w-sm">
           <SheetTitle className="sr-only">{t("add")}</SheetTitle>
+          <SheetDescription className="sr-only">{t("description")}</SheetDescription>
           {picking && (
             <PolicyGallery
               onAddPolicy={(name) => {
@@ -135,9 +200,15 @@ export function EventApiPolicies({ value, onChange, disabled = false }: EventApi
         <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>{t("configure", { plugin: editing ? label(editing) : "" })}</DialogTitle>
+            <DialogDescription className="sr-only">{t("description")}</DialogDescription>
           </DialogHeader>
-          <div className="py-2">
-            {form ? (
+          {form && (
+            <Button variant="outline" size="sm" onClick={switchEditor}>
+              {raw ? t("useForm") : t("editJson")}
+            </Button>
+          )}
+          <div ref={editor} className="py-2">
+            {form && !raw ? (
               <PluginFormRenderer formDef={form} config={config} onChange={setConfig} readOnly={false} />
             ) : (
               <div className="space-y-2">

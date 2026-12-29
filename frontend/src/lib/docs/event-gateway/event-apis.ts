@@ -204,14 +204,18 @@ Cada rota inclui:
     {
       id: "plugins-auth",
       title: "Auth e Rate Limiting",
-      body: `O campo \`plugins\` permite configurar qualquer plugin do API Gateway nas rotas da Event API. No console, use o card **Políticas** da página da Event API:
+      body: `O campo \`plugins\` define as políticas das rotas da Event API. No console, use o card **Políticas** da página da Event API.
 
 1. Clique em **Adicionar política** e escolha o plugin na galeria
-2. Preencha o formulário do plugin (ou o JSON, para plugins sem formulário) e clique em **Aplicar**
-3. Clique em **Salvar**: enquanto a Event API não for salva, o card avisa que há mudanças não salvas
-4. **Republique** em cada ambiente. Enquanto o deployment do ambiente selecionado tiver sido feito com outras configurações, a página avisa que ele está desatualizado
+2. Use o formulário ou **Editar JSON**. Plugins sem formulário abrem diretamente em JSON. Clique em **Aplicar**
+3. Clique em **Salvar**. Até lá, o card avisa que há mudanças não salvas
+4. Clique em **Republicar** em cada ambiente já publicado. O aviso de desatualização aparece quando a configuração salva para as rotas difere da usada na publicação daquele ambiente
 
-Cada plugin precisa de uma configuração em objeto JSON (\`{}\` usa os padrões do plugin). O \`proxy-rewrite\` não pode ser configurado: as rotas usam o seu próprio, que mapeia o caminho para o Event Gateway e envia a chave dele. A galeria também não oferece plugins que mudam o destino da requisição (\`redirect\`, \`traffic-split\`, \`grpc-transcode\`).
+Configure as credenciais do consumidor em **Aplicações**. Na Event API, informe um objeto JSON por plugin. O \`key-auth\` aceita \`{}\` para usar os padrões. O \`limit-count\` exige \`count\` e \`time_window\` ou uma lista de regras em \`rules\`.
+
+Pela API de administração, omita \`plugins\` para manter as políticas atuais. Ao enviar \`plugins\`, inclua todas as políticas que deseja manter. Enviar \`"plugins": {}\` remove todas as políticas próprias da Event API.
+
+As rotas reservam \`proxy-rewrite\` para mapear o caminho e enviar a chave do Event Gateway. A galeria também omite \`redirect\`, \`traffic-split\` e \`grpc-transcode\`.
 
 **Exemplo — Key Auth + Rate Limit:**
 

@@ -83,6 +83,58 @@ function Harness({ initial, onChange }: { initial: Policies; onChange?: (p: Poli
 }
 
 describe("EventApiPolicies", () => {
+  it.each([
+    ["key-auth", "API Key"],
+    ["basic-auth", "Password"],
+    ["jwt-auth", "Private Key"],
+    ["hmac-auth", "Secret Key"],
+  ])("only offers route settings for %s", (plugin, credential) => {
+    render(<Harness initial={{ [plugin]: {} }} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit " + plugin }))
+    const dialog = within(screen.getByRole("dialog"))
+    expect(dialog.queryByText(credential)).toBeNull()
+    expect(dialog.getByText("Hide Credentials")).toBeTruthy()
+  })
+
+  it("applies the key-auth route setting from the quick start", () => {
+    const onChange = vi.fn()
+    render(<Harness initial={{ "key-auth": { header: "apikey" } }} onChange={onChange} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit key-auth" }))
+    const dialog = within(screen.getByRole("dialog"))
+    fireEvent.click(dialog.getByRole("switch"))
+    fireEvent.click(dialog.getByRole("button", { name: "Apply" }))
+    expect(onChange).toHaveBeenCalledWith({ "key-auth": { header: "apikey", hide_credentials: true } })
+  })
+
+  it("edits the rules the limit-count form refers to in JSON", () => {
+    const onChange = vi.fn()
+    render(<Harness initial={{ "limit-count": { rules: [] } }} onChange={onChange} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit limit-count" }))
+    const dialog = within(screen.getByRole("dialog"))
+    fireEvent.click(dialog.getByRole("button", { name: "Edit JSON" }))
+    const json = dialog.getByRole("textbox")
+    expect(JSON.parse((json as HTMLTextAreaElement).value)).toEqual({ rules: [] })
+    const rules = [{ key: "consumer_name", count: 100, time_window: 60 }]
+    fireEvent.change(json, { target: { value: JSON.stringify({ rules }) } })
+    fireEvent.click(dialog.getByRole("button", { name: "Apply" }))
+    expect(onChange).toHaveBeenCalledWith({ "limit-count": { rules } })
+  })
+
+  it("keeps an invalid JSON field open instead of applying the old schema", () => {
+    const onChange = vi.fn()
+    render(<Harness initial={{ "request-validation": { body_schema: { type: "object" } } }} onChange={onChange} />)
+    fireEvent.click(screen.getByRole("button", { name: "Edit request-validation" }))
+    const dialog = within(screen.getByRole("dialog"))
+    const field = dialog.getByDisplayValue(/"type": "object"/)
+    fireEvent.change(field, { target: { value: "{" } })
+    fireEvent.click(dialog.getByRole("button", { name: "Apply" }))
+    expect(onChange).not.toHaveBeenCalled()
+    expect(field).toHaveAttribute("aria-invalid", "true")
+    fireEvent.change(field, { target: { value: '{"type":"array"}' } })
+    fireEvent.click(dialog.getByRole("button", { name: "Apply" }))
+    expect(onChange).toHaveBeenCalledWith({ "request-validation": { body_schema: { type: "array" } } })
+  })
+
   it("lists the policies and removes one", () => {
     const onChange = vi.fn()
     render(<Harness initial={{ "key-auth": { hide_credentials: true }, "custom-plugin": {} }} onChange={onChange} />)

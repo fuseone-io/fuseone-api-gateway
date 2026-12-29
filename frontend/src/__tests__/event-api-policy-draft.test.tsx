@@ -93,3 +93,35 @@ it("loads a newer copy of the same Event API while the form has no edits", async
   expect(screen.getByText("edited")).toBeTruthy()
   expect(screen.queryByText("unsaved")).toBeNull()
 })
+
+it("keeps a local rename without reverting policies and origins returned by a deploy", async () => {
+  store.currentEventApi = { ...store.currentEventApi, id: "orders", name: "Orders", plugins: {},
+    websocket_enabled: true, websocket_allowed_origins: [], deployments: [] }
+  store.updateEventApi.mockClear()
+  const params = Promise.resolve({ id: "orders" })
+  const page = () => <Suspense><EventApiDetailPage params={params} /></Suspense>
+  let view!: ReturnType<typeof render>
+  await act(async () => { view = render(page()) })
+  fireEvent.change(screen.getByDisplayValue("Orders"), { target: { value: "Orders v2" } })
+  store.currentEventApi = { ...store.currentEventApi, plugins: { "key-auth": {} },
+    websocket_allowed_origins: ["https://app.example.com"] }
+  view.rerender(page())
+  expect(screen.getByDisplayValue("Orders v2")).toBeTruthy()
+  expect.soft(screen.queryByText("edited")).toBeTruthy()
+  expect.soft(screen.queryByDisplayValue("https://app.example.com")).toBeTruthy()
+  expect.soft(screen.queryByText("unsaved")).toBeNull()
+  await act(async () => { fireEvent.click(screen.getByText("save")) })
+  expect(store.updateEventApi).toHaveBeenCalledWith("orders", { name: "Orders v2" })
+})
+
+it("shows unsaved WebSocket edits and saves them without rewriting unchanged policies", async () => {
+  store.currentEventApi = { ...store.currentEventApi, id: "orders", name: "Orders", plugins: { "key-auth": {} },
+    websocket_enabled: true, websocket_publish: false, websocket_allowed_origins: [], deployments: [] }
+  store.updateEventApi.mockClear()
+  const params = Promise.resolve({ id: "orders" })
+  await act(async () => { render(<Suspense><EventApiDetailPage params={params} /></Suspense>) })
+  fireEvent.change(screen.getByLabelText("websocketOrigins"), { target: { value: "https://a.example" } })
+  expect.soft(screen.queryByText("unsavedSettings")).toBeTruthy()
+  await act(async () => { fireEvent.click(screen.getByText("save")) })
+  expect(store.updateEventApi).toHaveBeenCalledWith("orders", { websocket_allowed_origins: ["https://a.example"] })
+})
