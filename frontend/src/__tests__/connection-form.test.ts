@@ -7,6 +7,7 @@ import {
   connectionUsesTLS,
   emptyConnectionForm,
   formFromConnection,
+  natsStreamError,
   type ConnectionForm,
 } from "@/lib/connection-form"
 import type { KafkaConnection } from "@/types/kafka"
@@ -93,4 +94,63 @@ describe("formFromConnection", () => {
     const form = formFromConnection(conn)
     expect(form).toMatchObject({ tls_ca_cert: CA, tls_client_cert: CERT, tls_client_key: "" })
   })
+})
+
+describe("JetStream stream settings", () => {
+  it("are off by default, and clear the stored ones", () => {
+    const form = nats({ nats_jetstream: true })
+    expect(form.nats_stream_custom).toBe(false)
+    expect(buildConnectionPayload(form).nats_stream).toBeNull()
+  })
+
+  it("send what the form sets, the age in seconds", () => {
+    const payload = buildConnectionPayload(nats({
+      nats_jetstream: true, nats_stream_custom: true,
+      nats_stream_retention: "interest", nats_stream_storage: "memory",
+      nats_stream_replicas: "3", nats_stream_max_age_days: "1.5",
+    }))
+    expect(payload.nats_stream).toEqual({ retention: "interest", storage: "memory", replicas: 3, max_age_seconds: 129600 })
+  })
+
+  it("are not sent without JetStream", () => {
+    expect(buildConnectionPayload(nats({ nats_stream_custom: true })).nats_stream).toBeUndefined()
+    expect(buildConnectionPayload(kafka({})).nats_stream).toBeUndefined()
+  })
+
+  it("load from a connection", () => {
+    const form = formFromConnection({
+      id: "c", name: "n", description: "", connection_type: "nats", nats_jetstream: true, is_active: true,
+      security_protocol: "PLAINTEXT", brokers: [], created_at: "", updated_at: "",
+      nats_stream: { retention: "limits", storage: "file", replicas: 2, max_age_seconds: 0 },
+    } as KafkaConnection)
+    expect(form).toMatchObject({
+      nats_stream_custom: true, nats_stream_retention: "limits", nats_stream_storage: "file",
+      nats_stream_replicas: "2", nats_stream_max_age_days: "0",
+    })
+    expect(formFromConnection({ ...emptyConnectionForm, id: "c", brokers: [] } as unknown as KafkaConnection))
+      .toMatchObject({ nats_stream_custom: false, nats_stream_replicas: "1", nats_stream_max_age_days: "7" })
+  })
+
+  it("refuse what the API refuses", () => {
+    const custom = (over: Partial<ConnectionForm>) => nats({ nats_jetstream: true, nats_stream_custom: true, ...over })
+    expect(natsStreamError(custom({}))).toBeNull()
+    for (const replicas of ["0", "6", "1.5", ""]) {
+      expect(natsStreamError(custom({ nats_stream_replicas: replicas })), replicas).toBe("natsStreamReplicasInvalid")
+    }
+    for (const days of ["-1", "x", ""]) {
+      expect(natsStreamError(custom({ nats_stream_max_age_days: days })), days).toBe("natsStreamMaxAgeInvalid")
+    }
+    expect(natsStreamError(nats({ nats_stream_replicas: "9" }))).toBeNull()
+  })
+})
+
+it("rejects a positive age rounded to no limit and a duration overflow", () => {
+  const age = (days: string) => natsStreamError(nats({
+    nats_jetstream: true, nats_stream_custom: true, nats_stream_max_age_days: days,
+  }))
+  expect(age("0")).toBeNull()
+  expect(age("0.00001")).toBeNull()
+  for (const days of ["0.000001", "106752", "213504"]) {
+    expect(age(days), days).toBe("natsStreamMaxAgeInvalid")
+  }
 })

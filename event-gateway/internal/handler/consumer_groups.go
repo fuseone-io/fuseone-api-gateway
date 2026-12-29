@@ -82,6 +82,10 @@ func (h *ConsumerGroupsHandler) Describe(w http.ResponseWriter, r *http.Request)
 			http.Error(w, `{"error":"consumer group describe not supported for this provider"}`, http.StatusNotImplemented)
 			return
 		}
+		if errors.Is(err, stream.ErrGroupNotFound) {
+			http.Error(w, `{"error":"consumer group not found"}`, http.StatusNotFound)
+			return
+		}
 		h.logger.Error("describe consumer group", zap.Error(err))
 		http.Error(w, `{"error":"failed to describe consumer group"}`, http.StatusBadGateway)
 		return
@@ -125,6 +129,10 @@ func (h *ConsumerGroupsHandler) ResetOffsets(w http.ResponseWriter, r *http.Requ
 	if err := api.Provider.ResetGroup(r.Context(), api.TopicName, groupID, req.Strategy); err != nil {
 		if errors.Is(err, stream.ErrNotSupported) {
 			http.Error(w, `{"error":"group reset not supported for this provider"}`, http.StatusNotImplemented)
+			return
+		}
+		if errors.Is(err, stream.ErrGroupOfOtherSubject) {
+			http.Error(w, `{"error":"`+stream.ErrGroupOfOtherSubject.Error()+`"}`, http.StatusConflict)
 			return
 		}
 		h.logger.Error("reset offsets", zap.Error(err))

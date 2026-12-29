@@ -23,12 +23,23 @@ export interface KafkaConnection {
   nats_credentials?: string
   nats_jetstream?: boolean
   nats_tls?: boolean
+  // Settings of the JetStream streams the Event Gateway creates; null
+  // keeps the defaults. Existing streams are used as they are.
+  nats_stream?: NATSStreamSettings | null
   // TLS (Kafka SSL / SASL_SSL, NATS), PEM. The client key is write-only:
   // reads say only whether one is stored.
   tls_ca_cert?: string
   tls_client_cert?: string
   tls_client_key?: string
   has_tls_client_key?: boolean
+}
+
+export interface NATSStreamSettings {
+  retention: "limits" | "interest"
+  storage: "file" | "memory"
+  replicas: number
+  // 0 keeps messages without an age limit
+  max_age_seconds: number
 }
 
 export interface KafkaTopic {

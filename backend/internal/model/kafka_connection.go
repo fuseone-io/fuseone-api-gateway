@@ -34,6 +34,9 @@ type KafkaConnection struct {
 	NATSCredentials *string  `json:"nats_credentials"`
 	NATSJetStream   bool     `json:"nats_jetstream"`
 	NATSTLS         bool     `json:"nats_tls"`
+	// NATSStream sets up the JetStream streams the Event Gateway creates;
+	// nil keeps the defaults.
+	NATSStream *NATSStreamSettings `json:"nats_stream"`
 
 	// TLS (Kafka SSL and SASL_SSL, NATS): a CA bundle that replaces the
 	// system's roots, and a client certificate, in PEM. The key is
@@ -42,6 +45,15 @@ type KafkaConnection struct {
 	TLSClientCert   *string `json:"tls_client_cert"`
 	TLSClientKey    *string `json:"-"`
 	HasTLSClientKey bool    `json:"has_tls_client_key"`
+}
+
+// NATSStreamSettings configures the JetStream streams the Event Gateway
+// creates. An existing stream is used as it is.
+type NATSStreamSettings struct {
+	Retention     string `json:"retention"`       // limits | interest
+	Storage       string `json:"storage"`         // file | memory
+	Replicas      int    `json:"replicas"`        // 1 to 5
+	MaxAgeSeconds int64  `json:"max_age_seconds"` // 0: no age limit
 }
 
 // ValidSecurityProtocols defines supported Kafka security protocols.

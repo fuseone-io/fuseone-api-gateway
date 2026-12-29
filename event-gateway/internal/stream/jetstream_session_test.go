@@ -86,3 +86,43 @@ func TestJetStreamSessionEndsWithItsConsumer(t *testing.T) {
 		closer.Close()
 	}
 }
+
+// On a preprovisioned stream, named apart from the subject, a session's
+// consumer is removed from that stream, and the session still ends when
+// its consumer goes.
+func TestJetStreamSessionOnASharedStream(t *testing.T) {
+	p, prefix := jetStream(t, nil)
+	name := "SHARED_" + prefix
+	if _, err := p.js.AddStream(&nats.StreamConfig{
+		Name: name, Subjects: []string{prefix + ".>"}, Storage: nats.MemoryStorage,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.js.DeleteStream(name) })
+	topic := prefix + ".orders"
+	produceFive(t, p, topic)
+
+	group := "orders-sse-" + uuid.NewString()[:8]
+	ch, closer, err := p.SubscribeSession(context.Background(), topic, group, "earliest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next(t, ch).Ack()
+	closer.Close()
+	waitClosed(t, ch, "session")
+	if _, err := p.js.ConsumerInfo(name, sanitizeName(group)); !errors.Is(err, nats.ErrConsumerNotFound) {
+		t.Fatalf("session consumer left on the shared stream: %v", err)
+	}
+
+	group = "orders-ws-" + uuid.NewString()[:8]
+	ch, closer, err = p.SubscribeSession(context.Background(), topic, group, "earliest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closer.Close()
+	next(t, ch)
+	if err := p.js.DeleteConsumer(name, sanitizeName(group)); err != nil {
+		t.Fatal(err)
+	}
+	waitClosed(t, ch, "session without its consumer")
+}

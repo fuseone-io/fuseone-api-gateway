@@ -6,6 +6,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -140,4 +141,15 @@ func (r *EventApiRepository) scanEventApis(ctx context.Context, query string, ar
 		return nil, err
 	}
 	return items, nil
+}
+
+// ConnectionType is the kind of a connection, kafka or nats; "" when there
+// is no such connection.
+func (r *EventApiRepository) ConnectionType(ctx context.Context, id uuid.UUID) (string, error) {
+	var kind string
+	err := r.pool.QueryRow(ctx, `SELECT COALESCE(connection_type, 'kafka') FROM kafka_connections WHERE id = $1`, id).Scan(&kind)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return kind, err
 }

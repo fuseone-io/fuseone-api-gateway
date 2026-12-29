@@ -59,7 +59,7 @@ func jetStreamDelivery(t *testing.T) deliveryCase {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := p.ensureStream(subject); err != nil {
+	if _, err := p.streamFor(subject, true); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {

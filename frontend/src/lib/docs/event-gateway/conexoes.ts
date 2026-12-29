@@ -75,6 +75,7 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | **NKey Seed** | Não | Seed NKey para autenticação Ed25519 (formato \`SUAA...\`) |
 | **Credenciais** | Não | Conteúdo do arquivo \`.creds\` (JWT + NKey) |
 | **JetStream** | Não | Habilita persistência e consumers duráveis |
+| **Configuração dos streams** | Não | Com JetStream: retenção (limites ou interesse), armazenamento (arquivo ou memória), réplicas (1 a 5) e idade máxima dos streams que o Event Gateway cria |
 | **TLS** | Não | Conecta com TLS. URLs \`tls://\` também ativam TLS |
 | **Certificado da CA** | Não | CA em PEM que verifica o servidor (com TLS). Vazio usa as CAs do sistema |
 | **Certificado e chave do cliente** | Não | Par em PEM para TLS mútuo (com TLS). A chave nunca é exibida depois de salva |
@@ -99,7 +100,13 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 2. **NKey** — autenticação Ed25519 com par de chaves (mais seguro, sem compartilhar segredos)
 3. **Credentials (.creds)** — arquivo que combina JWT do usuário + NKey (para NATS com Account Server)
 
-> **Auto-criação de streams:** Quando JetStream está habilitado, o Event Gateway cria automaticamente o stream NATS se ele não existir. O nome é derivado do subject: \`orders.events\` → stream \`ORDERS_EVENTS\`.`,
+**Streams JetStream:**
+
+- O Event Gateway usa o stream que já contém o subject, como ele está, qualquer que seja o nome: a configuração da conexão não altera streams existentes.
+- Sem stream, ele cria um no primeiro produce ou na primeira leitura, com a configuração da conexão. Por padrão, \`orders.events\` gera \`ORDERS_EVENTS\`. Se o nome estiver ocupado, for longo demais ou contiver separadores de caminho, o gateway usa um nome derivado do hash do subject. A configuração padrão guarda mensagens por 7 dias em arquivo, em uma réplica.
+- Com retenção por **interesse**, se nenhum consumidor corresponder ao subject no momento do envio, o JetStream confirma a publicação e descarta a mensagem. Para permitir que o primeiro grupo leia o histórico, escolha **limites**.
+- Um subject com curingas (\`orders.*\`, \`orders.>\`) pode ser lido, mas não recebe produce, e o Event Gateway não cria stream para ele: crie um stream que o contenha.
+- Um grupo novo com \`latest\` recebe só as mensagens produzidas depois da criação do grupo. Com \`earliest\`, recebe o histórico disponível que corresponde ao subject. Em um stream compartilhado, use prefixos de grupo distintos por subject. Para reutilizar um consumidor, ele precisa ter um único filtro igual ao subject da Event API.`,
     },
     {
       id: "kafka-vs-nats",

@@ -61,7 +61,7 @@ func watchDB(t *testing.T) (*pgxpool.Pool, string) {
 			'PLAINTEXT' AS security_protocol, NULL::text AS sasl_mechanism, NULL::text AS sasl_username,
 			NULL::text AS sasl_password, '{}'::text[] AS nats_urls, NULL::text AS nats_token,
 			NULL::text AS nats_nkey_seed, NULL::text AS nats_credentials, false AS nats_jetstream,
-			false AS nats_tls, true AS is_active, NULL::text AS tls_ca_cert,
+			false AS nats_tls, NULL::jsonb AS nats_stream, true AS is_active, NULL::text AS tls_ca_cert,
 			NULL::text AS tls_client_cert, NULL::text AS tls_client_key`,
 		`CREATE TABLE event_apis AS SELECT
 			gen_random_uuid() AS id, 'orders' AS name, '' AS description, 'orders' AS slug,

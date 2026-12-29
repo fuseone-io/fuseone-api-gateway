@@ -5,8 +5,11 @@ package stream
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -27,7 +30,23 @@ type natsProvider struct {
 	js     nats.JetStreamContext // non-nil only when NATSJetStream = true
 	life   lifetime
 	logger *zap.Logger
+	// Publish routes by subject. Only that path can skip a repeated lookup.
+	knownSubjects sync.Map
 }
+
+// ErrWildcardSubject: messages are produced to a subject without wildcards.
+var ErrWildcardSubject = errors.New("cannot produce to a subject with wildcards (* or >)")
+
+// ErrNoStream: no JetStream stream holds a wildcard subject, and the Event
+// Gateway creates streams for plain subjects only.
+var ErrNoStream = errors.New("no JetStream stream holds this subject: create one that does")
+
+// ErrGroupNotFound: the Event API's subject has no group of that name.
+var ErrGroupNotFound = errors.New("consumer group not found")
+
+// ErrGroupOfOtherSubject: a stream holds several subjects, and the group's
+// name is taken by a group of another subject.
+var ErrGroupOfOtherSubject = errors.New("the group name is used by another subject of the stream: give each Event API its own consumer group prefix")
 
 func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProvider, error) {
 	opts := []nats.Option{
@@ -115,6 +134,9 @@ func (p *natsProvider) Publish(ctx context.Context, topic string, req PublishReq
 		return nil, err
 	}
 	defer done()
+	if hasWildcard(topic) {
+		return nil, ErrWildcardSubject
+	}
 	msg := &nats.Msg{
 		Subject: topic,
 		Data:    req.Value,
@@ -130,7 +152,7 @@ func (p *natsProvider) Publish(ctx context.Context, topic string, req PublishReq
 	now := time.Now().UTC()
 
 	if p.js != nil {
-		ack, err := p.js.PublishMsg(msg, nats.Context(ctx))
+		ack, err := p.jsPublish(ctx, msg)
 		if err != nil {
 			return nil, p.life.fail(err)
 		}
@@ -141,6 +163,26 @@ func (p *natsProvider) Publish(ctx context.Context, topic string, req PublishReq
 		return nil, p.life.fail(err)
 	}
 	return &PublishResponse{Partition: 0, Offset: -1, Timestamp: now}, nil
+}
+
+// jsPublish stores the message in the stream that holds its subject,
+// creating the stream first when there is none. A stream deleted since it
+// was looked up is looked up, or created, again.
+func (p *natsProvider) jsPublish(ctx context.Context, msg *nats.Msg) (*nats.PubAck, error) {
+	if _, known := p.knownSubjects.Load(msg.Subject); !known {
+		if _, err := p.streamFor(msg.Subject, true); err != nil {
+			return nil, err
+		}
+	}
+	ack, err := p.js.PublishMsg(msg, nats.Context(ctx))
+	if errors.Is(err, nats.ErrNoStreamResponse) {
+		p.knownSubjects.Delete(msg.Subject)
+		if _, err := p.streamFor(msg.Subject, true); err != nil {
+			return nil, err
+		}
+		ack, err = p.js.PublishMsg(msg, nats.Context(ctx))
+	}
+	return ack, err
 }
 
 // FetchOnce pulls up to maxMessages within timeout. On JetStream the
@@ -171,16 +213,21 @@ const sessionConsumerIdle = time.Hour
 // consumer, creating the consumer first when it does not exist. Binding
 // matters: nats.go deletes a consumer it created itself when the
 // subscription ends, and the group's position with it. A session's
-// consumer expires once idle.
-func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string, session bool) (*nats.Subscription, error) {
-	if err := p.ensureStream(topic); err != nil {
-		return nil, err
+// consumer expires once idle. Return the consumer so cleanup can check
+// that the same consumer still exists on the same stream.
+func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string, session bool) (*nats.Subscription, *nats.ConsumerInfo, error) {
+	streamName, err := p.streamFor(topic, true)
+	if err != nil {
+		return nil, nil, err
 	}
-	streamName := subjectToStream(topic)
 	durableName := sanitizeName(groupID)
-
-	if _, err := p.js.ConsumerInfo(streamName, durableName); errors.Is(err, nats.ErrConsumerNotFound) {
-		policy := nats.DeliverLastPolicy
+	info, err := p.js.ConsumerInfo(streamName, durableName)
+	if err == nil && session {
+		// A session must never adopt and later delete an existing group.
+		return nil, nil, nats.ErrConsumerNameAlreadyInUse
+	}
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		policy := nats.DeliverNewPolicy
 		if offsetReset == "earliest" {
 			policy = nats.DeliverAllPolicy
 		}
@@ -193,21 +240,30 @@ func (p *natsProvider) pullSubscribe(topic, groupID, offsetReset string, session
 		if session {
 			cfg.InactiveThreshold = sessionConsumerIdle
 		}
-		_, err = p.js.AddConsumer(streamName, cfg)
-		// A session of the same group may have created it meanwhile.
-		if err != nil && !errors.Is(err, nats.ErrConsumerNameAlreadyInUse) {
-			if _, again := p.js.ConsumerInfo(streamName, durableName); again != nil {
-				return nil, err
+		info, err = p.js.AddConsumer(streamName, cfg)
+		if err != nil && !session {
+			// Another replica may have created the group in the meantime.
+			if other, again := p.js.ConsumerInfo(streamName, durableName); again == nil {
+				info, err = other, nil
 			}
 		}
-	} else if err != nil {
-		return nil, err
 	}
-	return p.js.PullSubscribe(topic, durableName, nats.Bind(streamName, durableName))
+	if err != nil {
+		return nil, nil, p.forgetStream(topic, err)
+	}
+	// Bind alone can accept a consumer with no filter or several filters.
+	if !forSubject(info, topic) {
+		return nil, nil, ErrGroupOfOtherSubject
+	}
+	if session && info.Config.InactiveThreshold != sessionConsumerIdle {
+		return nil, nil, nats.ErrConsumerNameAlreadyInUse
+	}
+	sub, err := p.js.PullSubscribe(topic, durableName, nats.Bind(streamName, durableName))
+	return sub, info, err
 }
 
 func (p *natsProvider) jsFetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) (*Batch, error) {
-	sub, err := p.pullSubscribe(topic, groupID, offsetReset, false)
+	sub, _, err := p.pullSubscribe(topic, groupID, offsetReset, false)
 	if err != nil {
 		return nil, err
 	}
@@ -350,11 +406,11 @@ func (p *natsProvider) subscribe(ctx context.Context, topic, groupID, offsetRese
 }
 
 func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetReset string, session bool, outCh chan<- Message) (*nats.Subscription, error) {
-	sub, err := p.pullSubscribe(topic, groupID, offsetReset, session)
+	sub, consumer, err := p.pullSubscribe(topic, groupID, offsetReset, session)
 	if err != nil {
 		return nil, err
 	}
-	streamName, durableName := subjectToStream(topic), sanitizeName(groupID)
+	streamName, durableName := consumer.Stream, consumer.Name
 
 	// Messages handed out and not acknowledged go back to the group when
 	// the session ends: at once, instead of after the ack wait. An ack
@@ -395,7 +451,7 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 			}
 			mu.Unlock()
 			if session {
-				p.deleteSessionConsumer(streamName, durableName)
+				p.deleteSessionConsumer(consumer)
 			}
 		}()
 		for {
@@ -446,19 +502,32 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 	return sub, nil
 }
 
+// A stream can hold many subjects. A durable created by this provider
+// has exactly one filter, equal to the Event API's subject.
+func forSubject(info *nats.ConsumerInfo, topic string) bool {
+	return info != nil && info.Config.FilterSubject == topic && len(info.Config.FilterSubjects) == 0
+}
+
 // deleteSessionConsumer removes the consumer of a session that ended. If
 // it cannot, the server removes it once idle.
-func (p *natsProvider) deleteSessionConsumer(streamName, durableName string) {
+func (p *natsProvider) deleteSessionConsumer(consumer *nats.ConsumerInfo) {
 	ctx, cancel := context.WithTimeout(p.life.ctx, 5*time.Second)
 	defer cancel()
-	err := p.js.DeleteConsumer(streamName, durableName, nats.Context(ctx))
+	streamName, durableName := consumer.Stream, consumer.Name
+	// A reset can replace a session consumer with a durable of the same name.
+	current, err := p.js.ConsumerInfo(streamName, durableName, nats.Context(ctx))
+	if err != nil || !current.Created.Equal(consumer.Created) ||
+		current.Config.InactiveThreshold != sessionConsumerIdle || !forSubject(current, consumer.Config.FilterSubject) {
+		return
+	}
+	err = p.js.DeleteConsumer(streamName, durableName, nats.Context(ctx))
 	if err != nil && !errors.Is(err, nats.ErrConsumerNotFound) {
 		p.logger.Debug("delete session consumer: the server removes it once idle",
 			zap.String("stream", streamName), zap.String("consumer", durableName), zap.Error(err))
 	}
 }
 
-// ListGroups returns durable consumers for the JetStream stream matching prefix.
+// ListGroups returns the subject's durable consumers matching prefix.
 // Returns ErrNotSupported for Core NATS.
 func (p *natsProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {
 	if p.life.closed() {
@@ -467,11 +536,17 @@ func (p *natsProvider) ListGroups(ctx context.Context, topic, prefix string) ([]
 	if p.js == nil {
 		return nil, ErrNotSupported
 	}
-	streamName := subjectToStream(topic)
+	streamName, err := p.streamFor(topic, false)
+	if errors.Is(err, ErrNoStream) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
 
 	var groups []GroupInfo
 	for info := range p.js.Consumers(streamName) {
-		if info != nil && strings.HasPrefix(info.Name, sanitizeName(prefix)) {
+		if forSubject(info, topic) && strings.HasPrefix(info.Name, sanitizeName(prefix)) {
 			groups = append(groups, natsConsumerToGroupInfo(info))
 		}
 	}
@@ -486,10 +561,22 @@ func (p *natsProvider) DescribeGroup(ctx context.Context, topic, groupID string)
 	if p.js == nil {
 		return nil, ErrNotSupported
 	}
-	streamName := subjectToStream(topic)
-	info, err := p.js.ConsumerInfo(streamName, sanitizeName(groupID))
+	streamName, err := p.streamFor(topic, false)
+	if errors.Is(err, ErrNoStream) {
+		return nil, ErrGroupNotFound
+	}
 	if err != nil {
 		return nil, err
+	}
+	info, err := p.js.ConsumerInfo(streamName, sanitizeName(groupID))
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		return nil, ErrGroupNotFound
+	}
+	if err != nil {
+		return nil, p.forgetStream(topic, err)
+	}
+	if !forSubject(info, topic) {
+		return nil, ErrGroupNotFound
 	}
 	g := natsConsumerToGroupInfo(info)
 	return &g, nil
@@ -514,23 +601,47 @@ func (p *natsProvider) ResetGroup(ctx context.Context, topic, groupID, strategy 
 	if p.js == nil {
 		return ErrNotSupported
 	}
-	streamName := subjectToStream(topic)
+	streamName, err := p.streamFor(topic, true)
+	if err != nil {
+		return err
+	}
 	durableName := sanitizeName(groupID)
 
-	// Delete and recreate with new deliver policy
-	_ = p.js.DeleteConsumer(streamName, durableName)
+	// A durable name belongs to the stream, not just to the subject.
+	info, lookupErr := p.js.ConsumerInfo(streamName, durableName)
+	switch {
+	case errors.Is(lookupErr, nats.ErrConsumerNotFound):
+		// Create this subject's first consumer below.
+	case lookupErr != nil:
+		return p.forgetStream(topic, lookupErr)
+	case !forSubject(info, topic):
+		return ErrGroupOfOtherSubject
+	default:
+		if err := p.js.DeleteConsumer(streamName, durableName); err != nil {
+			return p.forgetStream(topic, err)
+		}
+	}
 
 	deliverPolicy := nats.DeliverNewPolicy
 	if strategy == "earliest" {
 		deliverPolicy = nats.DeliverAllPolicy
 	}
 
-	_, err := p.js.AddConsumer(streamName, &nats.ConsumerConfig{
+	_, err = p.js.AddConsumer(streamName, &nats.ConsumerConfig{
 		Durable:       durableName,
 		DeliverPolicy: deliverPolicy,
 		AckPolicy:     nats.AckExplicitPolicy,
 		FilterSubject: topic,
 	})
+	return p.forgetStream(topic, err)
+}
+
+// forgetStream drops the stream looked up for topic when err says it is
+// gone, so the next call looks it up again. It returns err.
+func (p *natsProvider) forgetStream(topic string, err error) error {
+	if errors.Is(err, nats.ErrStreamNotFound) {
+		p.knownSubjects.Delete(topic)
+	}
 	return err
 }
 
@@ -544,27 +655,88 @@ func (p *natsProvider) Close() error {
 
 // --- helpers ---
 
-func (p *natsProvider) ensureStream(subject string) error {
-	if p.js == nil {
-		return nil
+// streamFor names the stream that holds subject. Without one, it creates
+// a stream for a plain subject when create is set, with the connection's
+// settings; for a subject with wildcards it is ErrNoStream.
+func (p *natsProvider) streamFor(subject string, create bool) (string, error) {
+	// A subject can move while the old stream still exists and retains
+	// its history. Bind and manage consumers on the current stream.
+	name, err := p.js.StreamNameBySubject(subject)
+	if errors.Is(err, nats.ErrNoMatchingStream) || errors.Is(err, nats.ErrStreamNotFound) {
+		if hasWildcard(subject) || !create {
+			return "", ErrNoStream
+		}
+		name, err = p.createStream(subject)
 	}
-	streamName := subjectToStream(subject)
-	_, err := p.js.StreamInfo(streamName)
-	if err == nil {
-		return nil // already exists
+	if err != nil {
+		return "", err
 	}
-	if !errors.Is(err, nats.ErrStreamNotFound) {
-		return err
+	p.knownSubjects.Store(subject, struct{}{})
+	return name, nil
+}
+
+// createStream creates the stream of a plain subject. Another replica may
+// create it at the same time: then its stream is used.
+func (p *natsProvider) createStream(subject string) (string, error) {
+	settings := p.conn.NATSStream
+	if settings != nil && (settings.MaxAgeSeconds < 0 || settings.MaxAgeSeconds > math.MaxInt64/int64(time.Second)) {
+		return "", errors.New("JetStream max_age_seconds is outside the supported duration range")
 	}
-	_, err = p.js.AddStream(&nats.StreamConfig{
-		Name:      streamName,
+	name := subjectToStream(subject)
+	// Preserve existing names. For a path separator, a long name, or a
+	// collision (a.b and a_b), derive a stable name from the exact subject.
+	fallback := func() string { return fmt.Sprintf("FUSEONE_%X", sha256.Sum256([]byte(subject))) }
+	if strings.ContainsAny(name, `/\`) || len(name) > 255 {
+		name = fallback()
+	}
+	cfg := streamConfig(name, subject, settings)
+	_, err := p.js.AddStream(&cfg)
+	if errors.Is(err, nats.ErrStreamNameAlreadyInUse) && cfg.Name != fallback() {
+		if actual, lookupErr := p.js.StreamNameBySubject(subject); lookupErr == nil {
+			return actual, nil
+		}
+		cfg.Name = fallback()
+		_, err = p.js.AddStream(&cfg)
+	}
+	if err != nil {
+		if actual, again := p.js.StreamNameBySubject(subject); again == nil {
+			return actual, nil
+		}
+		return "", fmt.Errorf("create JetStream stream %s for %s: %w", cfg.Name, subject, err)
+	}
+	p.logger.Info("created JetStream stream", zap.String("stream", cfg.Name), zap.String("subject", subject))
+	return cfg.Name, nil
+}
+
+// streamConfig applies the connection's settings to a new stream. Without
+// settings it keeps messages 7 days, on file, in one replica.
+func streamConfig(name, subject string, set *model.NATSStreamSettings) nats.StreamConfig {
+	cfg := nats.StreamConfig{
+		Name:      name,
 		Subjects:  []string{subject},
 		Retention: nats.LimitsPolicy,
 		MaxAge:    7 * 24 * time.Hour,
 		Storage:   nats.FileStorage,
 		Replicas:  1,
-	})
-	return err
+	}
+	if set == nil {
+		return cfg
+	}
+	if set.Retention == "interest" {
+		cfg.Retention = nats.InterestPolicy
+	}
+	if set.Storage == "memory" {
+		cfg.Storage = nats.MemoryStorage
+	}
+	if set.Replicas > 0 {
+		cfg.Replicas = set.Replicas
+	}
+	cfg.MaxAge = time.Duration(set.MaxAgeSeconds) * time.Second
+	return cfg
+}
+
+func hasWildcard(subject string) bool {
+	return strings.ContainsAny(subject, "*>")
 }
 
 // subjectToStream converts a NATS subject to a valid stream name.
