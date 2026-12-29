@@ -163,9 +163,11 @@ Os histogramas vão de 1 ms a 10 s. Para ver o slug junto da métrica, use \`eve
 \`\`\`promql
 sum by (event_api) (
   rate(fuseone_event_gateway_produce_requests_total[5m])
-  * on (event_api_id) group_left (event_api) fuseone_event_gateway_event_api_info
+  * on (job, instance, event_api_id) group_left (event_api) fuseone_event_gateway_event_api_info
 )
 \`\`\`
+
+Cada réplica expõe o seu \`event_api_info\`. Por isso o \`on\` inclui \`job\` e \`instance\`, os rótulos que o Prometheus dá a cada alvo coletado: só com \`event_api_id\`, duas réplicas fazem a consulta falhar.
 
 **Gráficos do console.** A cada minuto, cada réplica grava no PostgreSQL o que contou naquele minuto, e o console soma todas as réplicas. Se uma gravação falha, o minuto seguinte leva o que faltou. As amostras ficam \`METRICS_RETENTION_DAYS\` dias (30 por padrão).
 
