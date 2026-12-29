@@ -29,6 +29,10 @@ DECLARE
     api UUID := COALESCE(NEW.event_api_id, OLD.event_api_id);
     next TEXT;
 BEGIN
+    -- Direct deployments take this lock in the deployer. Environment
+    -- deletion reaches us through a cascade. Serialize both paths before
+    -- counting the remaining deployments in a fresh READ COMMITTED snapshot.
+    PERFORM 1 FROM event_apis WHERE id = api FOR NO KEY UPDATE;
     next := CASE WHEN EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = api)
         THEN 'active' ELSE 'draft' END;
     UPDATE event_apis SET status = next, updated_at = NOW()
@@ -54,6 +58,20 @@ FROM event_apis ea
 JOIN gateway_resources gr ON gr.kind = 'routes'
     AND gr.value -> 'labels' ->> '_fuseone_event_api' = ea.id::text
 GROUP BY ea.id, gr.environment_id;
+
+-- Webhooks consume directly from the broker. A deployment can have no
+-- routes at all, and the old record has no environment ID. Keep an active
+-- webhook running with one route-free deployment in the default environment.
+INSERT INTO event_api_deployments (event_api_id, environment_id, snapshot, deployed_at, deployed_by)
+SELECT ea.id, e.id,
+       jsonb_build_object('slug', ea.slug, 'context_path', ea.context_path, 'plugins', ea.plugins,
+                          'rest_produce', false, 'rest_consume', false,
+                          'sse_enabled', false, 'websocket_enabled', false),
+       COALESCE(ea.deployed_at, NOW()), ea.deployed_by
+FROM event_apis ea
+CROSS JOIN environments e
+WHERE e.is_default AND ea.status = 'active' AND ea.webhook_enabled
+    AND NOT EXISTS (SELECT 1 FROM event_api_deployments d WHERE d.event_api_id = ea.id);
 
 UPDATE event_apis ea SET status = CASE
         WHEN EXISTS (SELECT 1 FROM event_api_deployments d WHERE d.event_api_id = ea.id) THEN 'active'

@@ -30,7 +30,7 @@ export const eventApisArticle: DocArticle = {
 | **Consumer Group Prefix** | Não | Prefixo para consumer groups (padrão: \`fuseone-eg\`) |
 | **Auto Offset Reset** | Não | \`latest\` ou \`earliest\` (padrão: \`latest\`) |
 
-4. Habilite os protocolos desejados (REST Produce, REST Consume, SSE, WebSocket, Webhook)
+4. Habilite os protocolos desejados (REST Produce, REST Consume, SSE, WebSocket, Webhook). Com WebSocket, escolha se as sessões podem publicar e quais origens de navegador são aceitas
 5. Clique em **Salvar**
 
 > **Slug vs Tópico:** O slug \`orders\` pode mapear para o tópico Kafka \`prod.events.orders.v2\` ou o subject NATS \`orders.events\`. O slug é usado na URL pública, desacoplando a nomenclatura interna.
@@ -73,7 +73,7 @@ POST /events/orders/produce
 }
 \`\`\`
 
-O body aceita um único objeto JSON de até \`HTTP_MAX_BODY_BYTES\` (padrão 1 MiB); acima disso a resposta é \`413\`.
+Envie um único objeto JSON em UTF-8. O limite do corpo é \`HTTP_MAX_BODY_BYTES\` (padrão de 1 MiB). Acima dele a resposta é \`413\`.
 
 > **Para NATS Core:** \`partition\` é sempre \`0\` e \`offset\` é \`-1\` (sem persistência). Para NATS JetStream: \`offset\` é o sequence number do stream.
 
@@ -88,7 +88,9 @@ POST /events/orders/consume
 }
 \`\`\`
 
-\`max_messages\` vai de 1 a \`HTTP_MAX_CONSUME_MESSAGES\` (padrão 1000; sem o campo, 100). \`timeout_ms\` é a espera por mensagens, até 30000 (padrão 5000).
+Envie um único objeto JSON em UTF-8, de até 64 KiB com os espaços. O Event Gateway recusa o corpo inválido (\`400\`) ou grande demais (\`413\`) antes de buscar mensagens.
+
+\`max_messages\` vai de 1 a \`HTTP_MAX_CONSUME_MESSAGES\` (padrão de 1000). Se você omitir o campo ou enviar zero, o limite da chamada é 100 ou o máximo configurado, o que for menor. \`timeout_ms\` limita a espera a até 30000 ms. Se omitido ou menor ou igual a zero, vale 5000 ms.
 
 **REST Consume — Response:**
 
@@ -129,9 +131,9 @@ curl -N -H "Authorization: Bearer <token>" \\
 | \`timestamp\` | string | RFC 3339 em UTC, com milissegundos. Kafka: o timestamp do record; JetStream: quando o stream gravou a mensagem; NATS Core: quando o Event Gateway a recebeu |
 | \`headers\` | object | Headers da mensagem, quando houver |
 
-Um valor publicado como objeto JSON chega como objeto; publicado como string JSON (\`JSON.stringify(...)\`), chega como string.
+O Event Gateway interpreta os bytes como JSON sempre que eles formam um valor JSON válido em UTF-8. Por exemplo, \`42\` chega como número e \`"42"\` como string. No Kafka, um registro sem valor (tombstone) chega como \`null\`. Um valor de zero bytes chega como \`""\` com \`"encoding": "base64"\`.
 
-**Erros:** todo erro dos endpoints é JSON, com um código estável e uma mensagem:
+**Erros HTTP** do Event Gateway seguem o formato abaixo, inclusive durante o handshake WebSocket. Depois que a sessão abre, uma publicação recusada recebe um frame com \`type: "error"\` e \`message\`.
 
 \`\`\`json
 { "error": { "code": "invalid_request", "message": "group_id is required" } }
@@ -143,8 +145,11 @@ Um valor publicado como objeto JSON chega como objeto; publicado como string JSO
 | 401 | \`unauthorized\` |
 | 403 | \`forbidden\` |
 | 404 | \`not_found\` |
+| 405 | \`method_not_allowed\` |
+| 409 | \`conflict\` |
 | 413 | \`payload_too_large\` |
 | 422 | \`schema_validation_failed\` |
+| 426 | \`upgrade_required\` |
 | 500 | \`internal_error\` |
 | 501 | \`not_supported\` |
 | 502 | \`broker_error\` |
@@ -158,13 +163,21 @@ Um valor publicado como objeto JSON chega como objeto; publicado como string JSO
 1. Escolha o ambiente no seletor do console
 2. Acesse a página de detalhes da Event API
 3. Clique em **Publicar** (ou **Republicar**, para aplicar mudanças de plugins, context path ou protocolos)
-4. O sistema cria as rotas daquele ambiente no API Gateway, uma por protocolo habilitado
+4. O sistema cria as rotas de REST Produce, REST Consume, SSE e WebSocket habilitadas naquele ambiente
 
 Cada ambiente tem o seu deployment: rotas, quem publicou e quando. Publicar ou despublicar em um ambiente não muda os outros. Os pontos coloridos ao lado do status mostram em que ambientes a Event API está publicada; ela fica **Active** enquanto estiver publicada em algum.
 
+O campo \`X-Environment-ID\` da API administrativa seleciona um ambiente. Omita o header para usar o padrão. Um valor vazio, inválido, repetido ou um UUID de valor zero resulta em \`400\`. Um UUID válido que não identifica um ambiente resulta em \`404\`.
+
+**Publicação via WebSocket**, as **origens de navegador permitidas** e a validação de schema valem em todos os ambientes após a atualização do Event Gateway. As origens são verificadas ao abrir a sessão. O gateway verifica a permissão e o schema a cada publicação.
+
+Desligar um protocolo bloqueia novas requisições em todos os ambientes. Religá-lo libera as rotas que ainda existem. Para criar uma rota que falta ou mudar o caminho publicado, republique naquele ambiente. O painel **Endpoints** mostra os caminhos da publicação selecionada para os protocolos ainda habilitados.
+
+O **Webhook** lê do broker e dispensa rota pública. Uma Event API só com webhooks continua ativa enquanto houver pelo menos um deployment. Publicá-la em dois ambientes não duplica as assinaturas.
+
 **O que acontece no deploy:**
 
-Para cada protocolo habilitado, uma rota é criada no API Gateway:
+Cada protocolo de entrada habilitado ganha uma rota no API Gateway.
 
 | Protocolo | Rota no API Gateway |
 |-----------|-------------|
@@ -180,7 +193,7 @@ Cada rota inclui:
 
 **Despublicar:** remove as rotas da Event API no ambiente selecionado. Sem deployment em nenhum ambiente, o status volta para "Draft" e o Event Gateway deixa de atendê-la.
 
-**Promover:** com a Event API publicada no ambiente selecionado, **Promover** pede a promoção para outro ambiente. A promoção segue o fluxo de **Promoções**, como a de uma API: revisão, execução e rollback. Ela publica no destino as rotas como estão na origem, e exige também a permissão \`kafka:write\`.
+**Promover** solicita a publicação em outro ambiente das configurações das rotas registradas na origem no momento do pedido. O fluxo de **Promoções** exige \`apis:write\` e \`kafka:write\`. O rollback exige uma publicação anterior no destino e que a promoção ainda seja a última publicação lá.
 
 **Slug:** enquanto a Event API estiver publicada em algum ambiente, o slug não muda (as rotas o mapeiam para o tópico). Despublique em todos os ambientes antes de trocá-lo.
 
@@ -230,7 +243,7 @@ Com \`"key": "consumer_name"\`, cada rota conta as requisições por consumidor.
 
 | Permissão | Vale para |
 |-----------|-----------|
-| **Can Produce** | REST produce e publicação via WebSocket |
+| **Can Produce** | REST produce, publicação via WebSocket e sessões só de publicação (\`?mode=publish\`) |
 | **Can Consume** | REST consume |
 | **Can Stream** | SSE e leitura via WebSocket |
 

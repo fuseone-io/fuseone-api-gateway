@@ -43,6 +43,10 @@ func (brokerDown) Subscribe(context.Context, string, string, string) (<-chan str
 	return nil, nil, errBroker
 }
 
+func (brokerDown) SubscribeSession(context.Context, string, string, string) (<-chan stream.Message, io.Closer, error) {
+	return nil, nil, errBroker
+}
+
 // observedRequest is a request for the Event API "orders" on a Kafka
 // connection, inside a recorded server span.
 func observedRequest(t *testing.T, method, body string, p stream.StreamProvider, tp trace.TracerProvider) (*http.Request, trace.Span) {
@@ -173,11 +177,11 @@ func TestSessionsAreCounted(t *testing.T) {
 // that cannot subscribe, a subscribe error.
 func TestWebSocketCountsBrokerErrors(t *testing.T) {
 	c := metrics.NewCollector()
-	h := NewWebSocketHandler(c, allowAll{}, 1<<20, zap.NewNop())
 	var current stream.StreamProvider
 	r := deliveryRequest(t, http.MethodGet, "", nil)
 	api := egmw.EventAPIFromContext(r.Context())
-	api.WebsocketEnabled = true
+	api.Slug, api.WebsocketEnabled, api.WebsocketPublish = "orders", true, true
+	h := NewWebSocketHandler(oneAPI{api}, c, allowAll{}, nil, 1<<20, zap.NewNop())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		api.Provider = current
 		h.Handle(w, req.WithContext(context.WithValue(req.Context(), egmw.CtxKeyEventAPI, api)))

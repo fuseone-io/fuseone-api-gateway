@@ -32,6 +32,7 @@ var ErrEventApiSlugDeployed = errors.New("the slug cannot change while the Event
 
 const eventApiColumns = `id, name, description, slug, kafka_connection_id, topic_name,
 	rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
+	websocket_publish, websocket_allowed_origins,
 	context_path, plugins, consumer_group_prefix, auto_offset_reset,
 	schema_validation, status, created_by, created_at, updated_at`
 
@@ -39,6 +40,7 @@ func scanEventApi(row pgx.Row, ea *model.EventApi) error {
 	return row.Scan(
 		&ea.ID, &ea.Name, &ea.Description, &ea.Slug, &ea.KafkaConnectionID, &ea.TopicName,
 		&ea.RestProduce, &ea.RestConsume, &ea.SSEEnabled, &ea.WebsocketEnabled, &ea.WebhookEnabled,
+		&ea.WebsocketPublish, &ea.WebsocketAllowedOrigins,
 		&ea.ContextPath, &ea.Plugins, &ea.ConsumerGroupPrefix, &ea.AutoOffsetReset,
 		&ea.SchemaValidation, &ea.Status, &ea.CreatedBy, &ea.CreatedAt, &ea.UpdatedAt,
 	)
@@ -47,14 +49,16 @@ func scanEventApi(row pgx.Row, ea *model.EventApi) error {
 func (r *EventApiRepository) Create(ctx context.Context, ea *model.EventApi) error {
 	query := `INSERT INTO event_apis (name, description, slug, kafka_connection_id, topic_name,
 		rest_produce, rest_consume, sse_enabled, websocket_enabled, webhook_enabled,
-		context_path, plugins, consumer_group_prefix, auto_offset_reset, schema_validation, status, created_by)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'draft', $16)
+		context_path, plugins, consumer_group_prefix, auto_offset_reset, schema_validation, status, created_by,
+		websocket_publish, websocket_allowed_origins)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'draft', $16, $17, $18)
 		RETURNING id, status, created_at, updated_at`
 	ea.Deployments = []model.EventApiDeployment{}
 	return r.pool.QueryRow(ctx, query,
 		ea.Name, ea.Description, ea.Slug, ea.KafkaConnectionID, ea.TopicName,
 		ea.RestProduce, ea.RestConsume, ea.SSEEnabled, ea.WebsocketEnabled, ea.WebhookEnabled,
 		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.CreatedBy,
+		ea.WebsocketPublish, origins(ea.WebsocketAllowedOrigins),
 	).Scan(&ea.ID, &ea.Status, &ea.CreatedAt, &ea.UpdatedAt)
 }
 
@@ -134,37 +138,59 @@ func (r *EventApiRepository) Update(ctx context.Context, ea *model.EventApi) err
 	query := `UPDATE event_apis SET name=$1, description=$2, slug=$3, kafka_connection_id=$4, topic_name=$5,
 		rest_produce=$6, rest_consume=$7, sse_enabled=$8, websocket_enabled=$9, webhook_enabled=$10,
 		context_path=$11, plugins=$12, consumer_group_prefix=$13, auto_offset_reset=$14,
-		schema_validation=$15, updated_at=NOW()
+		schema_validation=$15, websocket_publish=$17, websocket_allowed_origins=$18, updated_at=NOW()
 		WHERE id=$16
 		RETURNING updated_at`
 	if err := tx.QueryRow(ctx, query,
 		ea.Name, ea.Description, ea.Slug, ea.KafkaConnectionID, ea.TopicName,
 		ea.RestProduce, ea.RestConsume, ea.SSEEnabled, ea.WebsocketEnabled, ea.WebhookEnabled,
 		ea.ContextPath, ea.Plugins, ea.ConsumerGroupPrefix, ea.AutoOffsetReset, ea.SchemaValidation, ea.ID,
+		ea.WebsocketPublish, origins(ea.WebsocketAllowedOrigins),
 	).Scan(&ea.UpdatedAt); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
 
+// origins stores no list as an empty one: the column is NOT NULL.
+func origins(o []string) []string {
+	if o == nil {
+		return []string{}
+	}
+	return o
+}
+
+// ErrEventApiGone means the row is missing when acquiring its lock.
+var ErrEventApiGone = errors.New("the Event API no longer exists")
+
 // DeleteIfUndeployed deletes the Event API when it is deployed nowhere,
-// and reports whether it did.
+// and reports whether it did; ErrEventApiGone when it is already gone.
 func (r *EventApiRepository) DeleteIfUndeployed(ctx context.Context, id uuid.UUID) (bool, error) {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM event_apis WHERE id = $1
-		AND NOT EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = $1)`, id)
+	// As for API definitions, wait for a concurrent publication before
+	// taking the snapshot used to check for remaining deployments.
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := r.LockForDeployment(ctx, tx, id); err != nil {
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM event_apis WHERE id = $1
+		AND NOT EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = $1)`, id)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 // LockForDeployment reads the Event API's slug in tx, a deployment's,
-// and holds its row until tx ends; "" when there is no such Event API.
+// and holds its row until tx ends. A legacy row can have an empty slug.
 func (r *EventApiRepository) LockForDeployment(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, error) {
 	var slug string
 	err := tx.QueryRow(ctx, `SELECT slug FROM event_apis WHERE id = $1 FOR UPDATE`, id).Scan(&slug)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", ErrEventApiGone
 	}
 	return slug, err
 }

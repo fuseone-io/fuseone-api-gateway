@@ -143,3 +143,14 @@ describe("JetStream stream settings", () => {
     expect(natsStreamError(nats({ nats_stream_replicas: "9" }))).toBeNull()
   })
 })
+
+it("rejects a positive age rounded to no limit and a duration overflow", () => {
+  const age = (days: string) => natsStreamError(nats({
+    nats_jetstream: true, nats_stream_custom: true, nats_stream_max_age_days: days,
+  }))
+  expect(age("0")).toBeNull()
+  expect(age("0.00001")).toBeNull()
+  for (const days of ["0.000001", "106752", "213504"]) {
+    expect(age(days), days).toBe("natsStreamMaxAgeInvalid")
+  }
+})

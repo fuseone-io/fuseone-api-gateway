@@ -93,8 +93,11 @@ type createEventApiRequest struct {
 	RestConsume       *bool     `json:"rest_consume"`
 	SSEEnabled        *bool     `json:"sse_enabled"`
 	WebsocketEnabled  *bool     `json:"websocket_enabled"`
-	WebhookEnabled    *bool     `json:"webhook_enabled"`
-	ContextPath       string    `json:"context_path"`
+	WebsocketPublish  *bool     `json:"websocket_publish"`
+	// WebsocketAllowedOrigins: see normalizeWebSocketOrigins.
+	WebsocketAllowedOrigins []string `json:"websocket_allowed_origins"`
+	WebhookEnabled          *bool    `json:"webhook_enabled"`
+	ContextPath             string   `json:"context_path"`
 	eventPluginFields
 	ConsumerGroupPrefix string `json:"consumer_group_prefix"`
 	AutoOffsetReset     string `json:"auto_offset_reset"`
@@ -113,6 +116,10 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(req.Slug) == "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+		return
+	}
 	contextPath := req.ContextPath
 	if contextPath == "" {
 		contextPath = "/events"
@@ -130,6 +137,12 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	origins, err := normalizeWebSocketOrigins(req.WebsocketAllowedOrigins)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
 	plugins := req.Plugins
 	if plugins == nil {
 		plugins = json.RawMessage(`{}`)
@@ -141,23 +154,25 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 	}
 
 	ea := &model.EventApi{
-		Name:                req.Name,
-		Description:         req.Description,
-		Slug:                req.Slug,
-		KafkaConnectionID:   req.KafkaConnectionID,
-		TopicName:           req.TopicName,
-		RestProduce:         boolDefault(req.RestProduce, true),
-		RestConsume:         boolDefault(req.RestConsume, false),
-		SSEEnabled:          boolDefault(req.SSEEnabled, true),
-		WebsocketEnabled:    boolDefault(req.WebsocketEnabled, false),
-		WebhookEnabled:      boolDefault(req.WebhookEnabled, false),
-		ContextPath:         contextPath,
-		Plugins:             plugins,
-		ConsumerGroupPrefix: consumerGroupPrefix,
-		AutoOffsetReset:     autoOffsetReset,
-		SchemaValidation:    boolDefault(req.SchemaValidation, false),
-		Status:              "draft",
-		CreatedBy:           createdBy,
+		Name:                    req.Name,
+		Description:             req.Description,
+		Slug:                    req.Slug,
+		KafkaConnectionID:       req.KafkaConnectionID,
+		TopicName:               req.TopicName,
+		RestProduce:             boolDefault(req.RestProduce, true),
+		RestConsume:             boolDefault(req.RestConsume, false),
+		SSEEnabled:              boolDefault(req.SSEEnabled, true),
+		WebsocketEnabled:        boolDefault(req.WebsocketEnabled, false),
+		WebsocketPublish:        boolDefault(req.WebsocketPublish, false),
+		WebsocketAllowedOrigins: origins,
+		WebhookEnabled:          boolDefault(req.WebhookEnabled, false),
+		ContextPath:             contextPath,
+		Plugins:                 plugins,
+		ConsumerGroupPrefix:     consumerGroupPrefix,
+		AutoOffsetReset:         autoOffsetReset,
+		SchemaValidation:        boolDefault(req.SchemaValidation, false),
+		Status:                  "draft",
+		CreatedBy:               createdBy,
 	}
 
 	if !h.validTopic(c, ea) {
@@ -184,8 +199,11 @@ type updateEventApiRequest struct {
 	RestConsume       *bool      `json:"rest_consume"`
 	SSEEnabled        *bool      `json:"sse_enabled"`
 	WebsocketEnabled  *bool      `json:"websocket_enabled"`
-	WebhookEnabled    *bool      `json:"webhook_enabled"`
-	ContextPath       *string    `json:"context_path"`
+	WebsocketPublish  *bool      `json:"websocket_publish"`
+	// WebsocketAllowedOrigins replaces the list when present.
+	WebsocketAllowedOrigins *[]string `json:"websocket_allowed_origins"`
+	WebhookEnabled          *bool     `json:"webhook_enabled"`
+	ContextPath             *string   `json:"context_path"`
 	eventPluginFields
 	ConsumerGroupPrefix *string `json:"consumer_group_prefix"`
 	AutoOffsetReset     *string `json:"auto_offset_reset"`
@@ -227,8 +245,13 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 		existing.Description = *req.Description
 	}
 	if req.Slug != nil {
+		if strings.TrimSpace(*req.Slug) == "" {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+			return
+		}
 		existing.Slug = *req.Slug
 	}
+	previousConnection, previousTopic, previousProduce := existing.KafkaConnectionID, existing.TopicName, existing.RestProduce
 	if req.KafkaConnectionID != nil {
 		existing.KafkaConnectionID = *req.KafkaConnectionID
 	}
@@ -246,6 +269,17 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	}
 	if req.WebsocketEnabled != nil {
 		existing.WebsocketEnabled = *req.WebsocketEnabled
+	}
+	if req.WebsocketPublish != nil {
+		existing.WebsocketPublish = *req.WebsocketPublish
+	}
+	if req.WebsocketAllowedOrigins != nil {
+		origins, err := normalizeWebSocketOrigins(*req.WebsocketAllowedOrigins)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		existing.WebsocketAllowedOrigins = origins
 	}
 	if req.WebhookEnabled != nil {
 		existing.WebhookEnabled = *req.WebhookEnabled
@@ -271,7 +305,8 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	}
 	// Checked when the topic, its connection or produce change, so other
 	// edits of an older Event API still save.
-	if (req.TopicName != nil || req.KafkaConnectionID != nil || req.RestProduce != nil) && !h.validTopic(c, existing) {
+	topicChanged := previousConnection != existing.KafkaConnectionID || previousTopic != existing.TopicName || previousProduce != existing.RestProduce
+	if topicChanged && !h.validTopic(c, existing) {
 		return
 	}
 
@@ -298,6 +333,8 @@ func deploymentError(c *gin.Context, err error) bool {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
 	case errors.Is(err, service.ErrEnvironmentNotFound):
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("ENVIRONMENT_NOT_FOUND", err.Error()))
+	case errors.Is(err, service.ErrEventApiBlankSlug):
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", err.Error()))
 	case errors.Is(err, service.ErrUnsupportedPlugin):
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 	case errors.Is(err, service.ErrEventApiSnapshotSlug):
@@ -341,7 +378,11 @@ func (h *EventApiHandler) Deploy(c *gin.Context) {
 		deployedBy = &uid
 	}
 	idStr := id.String()
-	d, err := h.deployer.Deploy(c.Request.Context(), id, resolveEnvID(c), deployedBy)
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
+	d, err := h.deployer.Deploy(c.Request.Context(), id, env, deployedBy)
 	if deploymentError(c, err) {
 		h.auditLogger.LogError(c, "deploy", "event_api", &idStr, "", err.Error())
 		return
@@ -358,7 +399,10 @@ func (h *EventApiHandler) Undeploy(c *gin.Context) {
 		return
 	}
 	idStr := id.String()
-	env := resolveEnvID(c)
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
 	if err := h.deployer.Undeploy(c.Request.Context(), id, env); deploymentError(c, err) {
 		h.auditLogger.LogError(c, "undeploy", "event_api", &idStr, "", err.Error())
 		return
@@ -395,14 +439,20 @@ func boolDefault(v *bool, def bool) bool {
 	return *v
 }
 
-func resolveEnvID(c *gin.Context) uuid.UUID {
-	envHeader := c.GetHeader("X-Environment-ID")
-	if envHeader != "" {
-		if parsed, err := uuid.Parse(envHeader); err == nil {
-			return parsed
+// Only an omitted header selects the default environment. A malformed
+// selection must never replace or remove the default environment's routes.
+func resolveEnvID(c *gin.Context) (uuid.UUID, bool) {
+	values := c.Request.Header.Values("X-Environment-ID")
+	switch len(values) {
+	case 0:
+		return uuid.Nil, true
+	case 1:
+		if id, err := uuid.Parse(values[0]); err == nil && id != uuid.Nil {
+			return id, true
 		}
 	}
-	return uuid.Nil
+	c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_ENVIRONMENT_ID", "X-Environment-ID must be a single non-zero UUID"))
+	return uuid.Nil, false
 }
 
 // validTopic checks the topic against its connection: on NATS a subject,

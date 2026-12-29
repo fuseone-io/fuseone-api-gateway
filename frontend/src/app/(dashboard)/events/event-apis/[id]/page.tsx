@@ -76,7 +76,8 @@ import {
   type HeaderRow,
 } from "@/lib/webhook-form"
 import type { EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
-import { api } from "@/lib/api-client"
+import { api, ApiError } from "@/lib/api-client"
+import { formatOrigins, parseOrigins } from "@/lib/websocket-origins"
 import { toast } from "sonner"
 import Link from "next/link"
 
@@ -107,6 +108,8 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [restConsume, setRestConsume] = useState(false)
   const [sseEnabled, setSseEnabled] = useState(true)
   const [websocketEnabled, setWebsocketEnabled] = useState(false)
+  const [websocketPublish, setWebsocketPublish] = useState(false)
+  const [websocketOrigins, setWebsocketOrigins] = useState("")
   const [webhookEnabled, setWebhookEnabled] = useState(false)
   const [schemaValidation, setSchemaValidation] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -358,6 +361,8 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setRestConsume(currentEventApi.rest_consume)
       setSseEnabled(currentEventApi.sse_enabled)
       setWebsocketEnabled(currentEventApi.websocket_enabled)
+      setWebsocketPublish(currentEventApi.websocket_publish)
+      setWebsocketOrigins(formatOrigins(currentEventApi.websocket_allowed_origins))
       setWebhookEnabled(currentEventApi.webhook_enabled)
       setSchemaValidation(currentEventApi.schema_validation)
     }
@@ -381,12 +386,14 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
         rest_consume: restConsume,
         sse_enabled: sseEnabled,
         websocket_enabled: websocketEnabled,
+        websocket_publish: websocketPublish,
+        websocket_allowed_origins: parseOrigins(websocketOrigins),
         webhook_enabled: webhookEnabled,
         schema_validation: schemaValidation,
       })
       toast.success(tf("updated"))
-    } catch {
-      toast.error(tf("saveFailed"))
+    } catch (err) {
+      toast.error(tf("saveFailed"), err instanceof ApiError && err.status === 400 ? { description: err.message } : undefined)
     } finally {
       setSaving(false)
     }
@@ -522,6 +529,14 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const here = deploymentIn(currentEventApi.deployments, environment?.id)
   const deployedIn = deployedEnvironments(currentEventApi.deployments, environments)
   const targets = here ? promotionTargets(environments, environment?.id) : []
+  // The selected deployment determines the routes. An unsaved edit or a
+  // deploy elsewhere cannot add one here. The gateway can turn one off globally.
+  const published = here?.snapshot
+  const base = published && `${published.context_path.replace(/\/+$/, "")}/${published.slug}`
+  const showProduce = published?.rest_produce && currentEventApi.rest_produce
+  const showConsume = published?.rest_consume && currentEventApi.rest_consume
+  const showSSE = published?.sse_enabled && currentEventApi.sse_enabled
+  const showWS = published?.websocket_enabled && currentEventApi.websocket_enabled
 
   return (
     <div className="space-y-6">
@@ -609,7 +624,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       </div>
 
       {/* Endpoints card (visible when deployed in this environment) */}
-      {here && (
+      {(showProduce || showConsume || showSSE || showWS) && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{t("endpointsTitle")}</CardTitle>
@@ -617,37 +632,37 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </CardHeader>
           <CardContent>
             <div className="space-y-2">
-              {restProduce && (
+              {showProduce && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">POST</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/produce
+                    {base}/produce
                   </code>
                   <ExternalLink className="h-3 w-3 text-muted-foreground" />
                 </div>
               )}
-              {restConsume && (
+              {showConsume && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">POST</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/consume
+                    {base}/consume
                   </code>
                 </div>
               )}
-              {sseEnabled && (
+              {showSSE && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">GET</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/stream
+                    {base}/stream
                   </code>
                   <Badge variant="secondary" className="text-[10px]">SSE</Badge>
                 </div>
               )}
-              {websocketEnabled && (
+              {showWS && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">GET</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/ws
+                    {base}/ws
                   </code>
                   <Badge variant="secondary" className="text-[10px]">WS</Badge>
                 </div>
@@ -953,6 +968,29 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
               </div>
               <Switch checked={websocketEnabled} onCheckedChange={setWebsocketEnabled} />
             </div>
+            {websocketEnabled && (
+              <div className="ml-4 space-y-4 border-l pl-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium">{tf("websocketPublish")}</p>
+                    <p className="text-xs text-muted-foreground">{tf("websocketPublishDesc")}</p>
+                  </div>
+                  <Switch checked={websocketPublish} onCheckedChange={setWebsocketPublish} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="websocket-origins">{tf("websocketOrigins")}</Label>
+                  <Textarea
+                    id="websocket-origins"
+                    value={websocketOrigins}
+                    onChange={(e) => setWebsocketOrigins(e.target.value)}
+                    placeholder={tf("websocketOriginsPlaceholder")}
+                    rows={3}
+                    className="font-mono text-sm"
+                  />
+                  <p className="text-xs text-muted-foreground">{tf("websocketOriginsDesc")}</p>
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-sm font-medium">{tf("webhookEnabled")}</p>

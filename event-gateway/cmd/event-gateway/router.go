@@ -18,17 +18,42 @@ import (
 	"github.com/fuseone/event-gateway/internal/schema"
 )
 
+// newHTTPRouter applies the same JSON errors to unmatched routes and
+// methods as to requests that reach a handler.
+func newHTTPRouter() *chi.Mux {
+	router := chi.NewRouter()
+	router.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		egmw.WriteError(w, http.StatusNotFound, "route not found")
+	})
+	router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		// Keep the Allow header chi's default handler would have set.
+		path := r.URL.RawPath
+		if path == "" {
+			path = r.URL.Path
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			if router.Match(chi.NewRouteContext(), method, path) {
+				w.Header().Add("Allow", method)
+			}
+		}
+		egmw.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+	})
+	return router
+}
+
 type topicDeps struct {
 	apis           egmw.EventAPILookup
 	access         *egmw.Access
 	collector      *metrics.Collector
 	validator      *schema.Validator
 	sseKeepAliveMs int
-	// maxBody caps a produce body and a WebSocket frame; maxConsume, the
-	// messages of a consume call.
+	// maxBody caps a produce body; maxConsume, the messages of a consume
+	// call.
 	maxBody    int64
 	maxConsume int
-	logger     *zap.Logger
+	// wsMaxMessageBytes is the largest message a WebSocket client may send.
+	wsMaxMessageBytes int
+	logger            *zap.Logger
 }
 
 // mountTopics serves the Event APIs' endpoints. fuseone-gw publishes them
@@ -40,8 +65,28 @@ func mountTopics(r chi.Router, d topicDeps) {
 		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator, d.maxBody).Handle)
 		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector, d.maxConsume, d.logger).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/stream", handler.NewStreamHandler(d.sseKeepAliveMs, d.collector, d.logger).Handle)
-		r.With(d.access.Require(egmw.ActionStream)).Get("/ws", handler.NewWebSocketHandler(d.collector, d.access, d.maxBody, d.logger).Handle)
+		r.Get("/ws", wsRoute(d))
 	})
+}
+
+// wsRoute asks a session for the right to stream, or with mode=publish,
+// which opens no consumer, for the right to produce. Each publish is
+// checked again when it arrives.
+func wsRoute(d topicDeps) http.HandlerFunc {
+	ws := http.HandlerFunc(handler.NewWebSocketHandler(d.apis, d.collector, d.access, d.validator, d.wsMaxMessageBytes, d.logger).Handle)
+	subscribe := d.access.Require(egmw.ActionStream)(ws)
+	publish := d.access.Require(egmw.ActionProduce)(ws)
+	return func(w http.ResponseWriter, r *http.Request) {
+		modes, present := r.URL.Query()["mode"]
+		switch {
+		case !present:
+			subscribe.ServeHTTP(w, r)
+		case len(modes) == 1 && modes[0] == handler.WSModePublish:
+			publish.ServeHTTP(w, r)
+		default:
+			egmw.WriteError(w, http.StatusBadRequest, `mode must be "publish" or left out`)
+		}
+	}
 }
 
 type opsDeps struct {

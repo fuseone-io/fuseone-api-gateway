@@ -19,6 +19,7 @@ import (
 
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
+	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/stream"
 )
 
@@ -150,7 +151,8 @@ func TestSSECarriesValuesAsJSON(t *testing.T) {
 
 func TestWebSocketCarriesValuesAsJSON(t *testing.T) {
 	p := &deliveryProvider{acks: &acks{}, msgs: mixed()}
-	h := NewWebSocketHandler(metrics.NewCollector(), allowAll{}, 1<<20, zap.NewNop())
+	// The session only reads: publishing needs neither the lookup nor the validator.
+	h := NewWebSocketHandler(nil, metrics.NewCollector(), allowAll{}, nil, 1<<20, zap.NewNop())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		req := deliveryRequest(t, http.MethodGet, "", p)
 		api := egmw.EventAPIFromContext(req.Context())
@@ -237,6 +239,20 @@ func (publishOnly) Subscribe(context.Context, string, string, string) (<-chan st
 	return make(chan stream.Message), stream.NewCloser(func() {}), nil
 }
 
+// The embedded provider's would end the stream.
+func (p publishOnly) SubscribeSession(ctx context.Context, topic, group, reset string) (<-chan stream.Message, io.Closer, error) {
+	return p.Subscribe(ctx, topic, group, reset)
+}
+
+// oneAPI is the Event API in force for a publish.
+type oneAPI struct {
+	api *repository.EventApiWithConnection
+}
+
+func (o oneAPI) GetBySlug(slug string) (*repository.EventApiWithConnection, bool) {
+	return o.api, slug == o.api.Slug
+}
+
 func (publishOnly) Publish(context.Context, string, stream.PublishRequest) (*stream.PublishResponse, error) {
 	return &stream.PublishResponse{Timestamp: time.Date(2026, 12, 28, 10, 0, 0, 250e6, time.UTC)}, nil
 }
@@ -244,11 +260,10 @@ func (publishOnly) Publish(context.Context, string, stream.PublishRequest) (*str
 // A publish answers its partition and offset, 0 included.
 func TestWebSocketPublishedFrame(t *testing.T) {
 	p := &publishOnly{}
-	h := NewWebSocketHandler(metrics.NewCollector(), allowAll{}, 1<<20, zap.NewNop())
+	api := egmw.EventAPIFromContext(deliveryRequest(t, http.MethodGet, "", p).Context())
+	api.Slug, api.WebsocketEnabled, api.WebsocketPublish = "orders", true, true
+	h := NewWebSocketHandler(oneAPI{api}, metrics.NewCollector(), allowAll{}, nil, 1<<20, zap.NewNop())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		req := deliveryRequest(t, http.MethodGet, "", p)
-		api := egmw.EventAPIFromContext(req.Context())
-		api.WebsocketEnabled = true
 		h.Handle(w, r.WithContext(context.WithValue(r.Context(), egmw.CtxKeyEventAPI, api)))
 	}))
 	defer srv.Close()
@@ -274,7 +289,7 @@ func TestWebSocketPublishedFrame(t *testing.T) {
 			got = append(got, strings.TrimSpace(string(data)))
 		}
 	}
-	if got[0] != `{"type":"error","message":"publish refused: value is required"}` ||
+	if got[0] != `{"type":"error","message":"value is required"}` ||
 		got[1] != `{"type":"published","partition":0,"offset":0,"timestamp":"2026-12-28T10:00:00.250Z"}` {
 		t.Fatalf("frames %q", got)
 	}

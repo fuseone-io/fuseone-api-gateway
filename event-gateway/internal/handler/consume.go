@@ -61,8 +61,7 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req consumeRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxConsumeBody)).Decode(&req); err != nil {
-		egmw.WriteError(w, http.StatusBadRequest, "invalid request body")
+	if !readMessageRequest(w, r, maxConsumeBody, &req) {
 		return
 	}
 
