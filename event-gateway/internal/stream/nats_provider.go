@@ -39,6 +39,13 @@ var ErrWildcardSubject = errors.New("cannot produce to a subject with wildcards 
 // Gateway creates streams for plain subjects only.
 var ErrNoStream = errors.New("no JetStream stream holds this subject: create one that does")
 
+// ErrGroupNotFound: the Event API's subject has no group of that name.
+var ErrGroupNotFound = errors.New("consumer group not found")
+
+// ErrGroupOfOtherSubject: a stream holds several subjects, and the group's
+// name is taken by a group of another subject.
+var ErrGroupOfOtherSubject = errors.New("the group name is used by another subject of the stream: give each Event API its own consumer group prefix")
+
 func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProvider, error) {
 	opts := []nats.Option{
 		nats.Name("fuseone-event-gateway"),
@@ -453,7 +460,13 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 	return sub, nil
 }
 
-// ListGroups returns durable consumers for the JetStream stream matching prefix.
+// A stream can hold many subjects. A durable created by this provider
+// has exactly one filter, equal to the Event API's subject.
+func forSubject(info *nats.ConsumerInfo, topic string) bool {
+	return info != nil && info.Config.FilterSubject == topic && len(info.Config.FilterSubjects) == 0
+}
+
+// ListGroups returns the subject's durable consumers matching prefix.
 // Returns ErrNotSupported for Core NATS.
 func (p *natsProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {
 	if p.life.closed() {
@@ -472,7 +485,7 @@ func (p *natsProvider) ListGroups(ctx context.Context, topic, prefix string) ([]
 
 	var groups []GroupInfo
 	for info := range p.js.Consumers(streamName) {
-		if info != nil && strings.HasPrefix(info.Name, sanitizeName(prefix)) {
+		if forSubject(info, topic) && strings.HasPrefix(info.Name, sanitizeName(prefix)) {
 			groups = append(groups, natsConsumerToGroupInfo(info))
 		}
 	}
@@ -492,8 +505,14 @@ func (p *natsProvider) DescribeGroup(ctx context.Context, topic, groupID string)
 		return nil, err
 	}
 	info, err := p.js.ConsumerInfo(streamName, sanitizeName(groupID))
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		return nil, ErrGroupNotFound
+	}
 	if err != nil {
 		return nil, p.forgetStream(topic, err)
+	}
+	if !forSubject(info, topic) {
+		return nil, ErrGroupNotFound
 	}
 	g := natsConsumerToGroupInfo(info)
 	return &g, nil
@@ -524,8 +543,20 @@ func (p *natsProvider) ResetGroup(ctx context.Context, topic, groupID, strategy 
 	}
 	durableName := sanitizeName(groupID)
 
-	// Delete and recreate with new deliver policy
-	_ = p.js.DeleteConsumer(streamName, durableName)
+	// A durable name belongs to the stream, not just to the subject.
+	info, lookupErr := p.js.ConsumerInfo(streamName, durableName)
+	switch {
+	case errors.Is(lookupErr, nats.ErrConsumerNotFound):
+		// Create this subject's first consumer below.
+	case lookupErr != nil:
+		return p.forgetStream(topic, lookupErr)
+	case !forSubject(info, topic):
+		return ErrGroupOfOtherSubject
+	default:
+		if err := p.js.DeleteConsumer(streamName, durableName); err != nil {
+			return p.forgetStream(topic, err)
+		}
+	}
 
 	deliverPolicy := nats.DeliverNewPolicy
 	if strategy == "earliest" {
