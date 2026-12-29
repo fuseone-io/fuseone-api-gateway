@@ -115,10 +115,8 @@ func (h *AlertHandler) CreateRule(c *gin.Context) {
 
 	// Extract user ID from JWT context
 	var createdBy *uuid.UUID
-	if uid, exists := c.Get("user_id"); exists {
-		if parsed, err := uuid.Parse(uid.(string)); err == nil {
-			createdBy = &parsed
-		}
+	if uid, ok := middleware.GetUserID(c); ok {
+		createdBy = &uid
 	}
 
 	rule := &model.AlertRule{
@@ -281,10 +279,8 @@ func (h *AlertHandler) AcknowledgeRule(c *gin.Context) {
 
 	// Extract user ID for ack event
 	var ackedBy *uuid.UUID
-	if uid, exists := c.Get("user_id"); exists {
-		if parsed, err := uuid.Parse(uid.(string)); err == nil {
-			ackedBy = &parsed
-		}
+	if uid, ok := middleware.GetUserID(c); ok {
+		ackedBy = &uid
 	}
 
 	event := &model.AlertEvent{
