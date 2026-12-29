@@ -53,6 +53,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { ApiFlowEditor } from "@/components/flow/api-flow-editor"
+import { PortalSettingsDialog } from "@/components/apis/portal-settings-dialog"
 import { exportAsFuseOneJson, exportAsOpenAPIYaml } from "@/lib/openapi-converter"
 import type { ApiDefinition, ApiDefRecord, ApiDeployment, LifecycleStatus, RoutingMode } from "@/types/api"
 import { api } from "@/lib/api-client"
@@ -92,10 +93,6 @@ export default function ApiDetailPage() {
   const [showProperties, setShowProperties] = useState(false)
   const [deployments, setDeployments] = useState<ApiDeployment[]>([])
   const [showPortalDialog, setShowPortalDialog] = useState(false)
-  const [portalVisible, setPortalVisible] = useState(false)
-  const [portalCategories, setPortalCategories] = useState<string[]>([])
-  const [openapiSpec, setOpenapiSpec] = useState("")
-  const [savingPortal, setSavingPortal] = useState(false)
   const savedSnapshot = useRef<string>("")
   const { environments, fetchEnvironments } = useEnvironmentStore()
   const { open: sidebarOpen, setOpen: setSidebarOpen } = useSidebar()
@@ -290,46 +287,7 @@ export default function ApiDetailPage() {
     }
   }
 
-  const openPortalDialog = async () => {
-    setShowPortalDialog(true)
-    try {
-      const settings = await api.getPortalSettings(id)
-      setPortalVisible(settings.portal_visible)
-      setPortalCategories(settings.portal_categories || [])
-      setOpenapiSpec(settings.openapi_spec || "")
-    } catch {
-      // Fields may not exist yet, use defaults
-    }
-  }
-
-  const handleSavePortal = async () => {
-    setSavingPortal(true)
-    try {
-      await api.updatePortalSettings(id, {
-        portal_visible: portalVisible,
-        portal_categories: portalCategories,
-        openapi_spec: openapiSpec,
-      })
-      toast.success("Portal settings updated")
-      setShowPortalDialog(false)
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to update portal settings")
-    } finally {
-      setSavingPortal(false)
-    }
-  }
-
-  const handleSpecFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0]
-    if (!file) return
-    const reader = new FileReader()
-    reader.onload = (ev) => {
-      const text = ev.target?.result as string
-      setOpenapiSpec(text)
-      toast.success(`Loaded ${file.name}`)
-    }
-    reader.readAsText(file)
-  }
+  const openPortalDialog = () => setShowPortalDialog(true)
 
   if (loading) {
     return (
@@ -984,91 +942,7 @@ export default function ApiDetailPage() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Portal settings dialog */}
-      <Dialog open={showPortalDialog} onOpenChange={setShowPortalDialog}>
-        <DialogContent className="sm:max-w-lg">
-          <DialogHeader>
-            <DialogTitle>Developer Portal Settings</DialogTitle>
-            <DialogDescription>
-              Control how this API appears in the Developer Portal.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="space-y-5 py-2">
-            {/* Visibility toggle */}
-            <div className="flex items-center justify-between rounded-lg border p-3">
-              <div>
-                <Label>Visible on Developer Portal</Label>
-                <p className="text-xs text-muted-foreground mt-0.5">
-                  Make this API discoverable by developers
-                </p>
-              </div>
-              <Switch checked={portalVisible} onCheckedChange={setPortalVisible} />
-            </div>
-
-            {/* Categories */}
-            <div className="space-y-2">
-              <Label>Categories</Label>
-              <div className="flex flex-wrap gap-1.5 items-center">
-                {portalCategories.map((cat, i) => (
-                  <Badge key={i} variant="secondary" className="text-xs gap-1 pl-2 pr-1">
-                    {cat}
-                    <button
-                      className="ml-0.5 hover:text-destructive transition-colors"
-                      onClick={() => setPortalCategories(portalCategories.filter((_, idx) => idx !== i))}
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
-                  </Badge>
-                ))}
-                <Input
-                  placeholder="Add category..."
-                  className="h-8 w-40 text-sm"
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault()
-                      const val = (e.target as HTMLInputElement).value.trim()
-                      if (val && !portalCategories.includes(val)) {
-                        setPortalCategories([...portalCategories, val])
-                        ;(e.target as HTMLInputElement).value = ""
-                      }
-                    }
-                  }}
-                />
-              </div>
-              <p className="text-xs text-muted-foreground">
-                Press Enter to add. Categories help developers filter APIs.
-              </p>
-            </div>
-
-            {/* OpenAPI Spec */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <Label>OpenAPI Specification</Label>
-                <label className="cursor-pointer text-xs text-primary hover:underline">
-                  Upload file
-                  <input type="file" accept=".json,.yaml,.yml" className="hidden" onChange={handleSpecFileUpload} />
-                </label>
-              </div>
-              <textarea
-                value={openapiSpec}
-                onChange={(e) => setOpenapiSpec(e.target.value)}
-                rows={8}
-                className="w-full rounded-md border bg-muted p-3 font-mono text-xs focus:outline-none focus:ring-2 focus:ring-ring"
-                placeholder='Paste OpenAPI 3.0 JSON spec here, or upload a file...'
-              />
-              <p className="text-xs text-muted-foreground">
-                This powers the interactive documentation page in the Developer Portal.
-              </p>
-            </div>
-          </div>
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowPortalDialog(false)}>Cancel</Button>
-            <Button onClick={handleSavePortal} disabled={savingPortal}>
-              {savingPortal ? "Saving..." : "Save Portal Settings"}
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PortalSettingsDialog apiId={id} open={showPortalDialog} onOpenChange={setShowPortalDialog} />
     </div>
   )
 }
