@@ -58,6 +58,10 @@ func (p *fakeProvider) Subscribe(ctx context.Context, topic, groupID, offsetRese
 	ch <- stream.Message{Value: []byte(`{"n":1}`), Offset: 1, Timestamp: time.Now()}
 	return ch, stream.NewCloser(func() {}), nil
 }
+
+func (p *fakeProvider) SubscribeSession(ctx context.Context, topic, group, offsetReset string) (<-chan stream.Message, io.Closer, error) {
+	return p.Subscribe(ctx, topic, group, offsetReset)
+}
 func (p *fakeProvider) ListGroups(context.Context, string, string) ([]stream.GroupInfo, error) {
 	return nil, nil
 }

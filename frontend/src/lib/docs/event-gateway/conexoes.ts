@@ -85,7 +85,7 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | Feature | NATS Core | NATS JetStream |
 |---------|-----------|----------------|
 | **Persistência** | ❌ Efêmero | ✅ Persistente em disco |
-| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset) |
+| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset). Sem \`group\`, a sessão SSE ou WebSocket tem um consumidor só dela, removido quando ela termina |
 | **Replay** | ❌ Apenas mensagens futuras | ✅ Replay desde qualquer ponto |
 | **Entrega (SSE, WebSocket, REST Consume)** | No máximo uma vez: só quem está conectado recebe | Pelo menos uma vez com um grupo nomeado: a confirmação vem depois da entrega, e o que não foi entregue volta ao grupo (às vezes fora de ordem) |
 | **REST Consume** | Timeout-based (best effort) | Pull-based: confirma o que a resposta levou |
