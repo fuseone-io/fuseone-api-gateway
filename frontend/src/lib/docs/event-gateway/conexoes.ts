@@ -23,7 +23,7 @@ export const conexoesArticle: DocArticle = {
 5. Preencha os campos específicos do provedor
 6. Clique em **Salvar**
 
-Ao editar uma conexão em uso, reinicie todas as réplicas do Event Gateway para aplicar a alteração. O navegador de tópicos do console abre uma conexão Kafka separada.
+Ao salvar uma conexão em uso, todas as réplicas do Event Gateway aplicam a alteração, sem reinício. As sessões SSE e WebSocket abertas nela terminam; ao reconectar, os clientes usam os novos dados. Os webhooks recomeçam na conexão nova. Uma conexão que não abre, por exemplo com o broker fora do ar, é tentada de novo com intervalo crescente de até 30 segundos, e suas Event APIs voltam a atender quando ela abre. O navegador de tópicos do console abre uma conexão Kafka separada.
 
 > **Nota:** O tipo de conexão não pode ser alterado após a criação. Para trocar de Kafka para NATS (ou vice-versa), crie uma nova conexão.`,
     },

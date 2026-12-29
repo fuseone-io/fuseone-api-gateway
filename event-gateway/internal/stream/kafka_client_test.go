@@ -27,7 +27,7 @@ func TestKafkaProviderOwnsOneClient(t *testing.T) {
 	t.Cleanup(cluster.Close)
 	p, err := newKafkaProvider(model.StreamConnection{
 		ID: uuid.New(), ConnectionType: "kafka", Brokers: cluster.ListenAddrs(),
-	}, zap.NewNop())
+	}, KafkaSettings{}, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}

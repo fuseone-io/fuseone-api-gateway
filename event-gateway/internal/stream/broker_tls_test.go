@@ -38,7 +38,7 @@ func roundTrip(t *testing.T, conn model.StreamConnection) error {
 	t.Helper()
 	conn.ID = uuid.New()
 	conn.ConnectionType = "kafka"
-	p, err := newKafkaProvider(conn, zap.NewNop())
+	p, err := newKafkaProvider(conn, KafkaSettings{}, zap.NewNop())
 	if err != nil {
 		return err
 	}

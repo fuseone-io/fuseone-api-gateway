@@ -6,20 +6,23 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
-
-	"github.com/fuseone/event-gateway/internal/service"
 )
 
+// ReloadHandler reloads the configuration on request, as a notification
+// does.
 type ReloadHandler struct {
-	configMgr *service.ConfigManager
+	reload func() error
+	count  func() int
 }
 
-func NewReloadHandler(configMgr *service.ConfigManager) *ReloadHandler {
-	return &ReloadHandler{configMgr: configMgr}
+// NewReloadHandler takes the reload, and the count of routable Event APIs
+// for the answer.
+func NewReloadHandler(reload func() error, count func() int) *ReloadHandler {
+	return &ReloadHandler{reload: reload, count: count}
 }
 
 func (h *ReloadHandler) Handle(w http.ResponseWriter, r *http.Request) {
-	if err := h.configMgr.LoadAll(r.Context()); err != nil {
+	if err := h.reload(); err != nil {
 		http.Error(w, `{"error":"reload failed: `+err.Error()+`"}`, http.StatusInternalServerError)
 		return
 	}
@@ -27,6 +30,6 @@ func (h *ReloadHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"status":     "reloaded",
-		"event_apis": h.configMgr.Count(),
+		"event_apis": h.count(),
 	})
 }

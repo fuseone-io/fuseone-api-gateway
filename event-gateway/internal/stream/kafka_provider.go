@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 	"time"
 
 	"github.com/fuseone/event-gateway/internal/kafka"
@@ -15,39 +16,55 @@ import (
 	"go.uber.org/zap"
 )
 
+// KafkaSettings tune the Kafka clients of every connection.
+type KafkaSettings = kafka.Settings
+
 // kafkaProvider publishes, runs the admin calls and pings with one client
-// for its lifetime; consumers have their own.
+// for its lifetime; consumers have their own. Close ends them all.
 type kafkaProvider struct {
-	conn   model.StreamConnection
-	client *kgo.Client
-	logger *zap.Logger
+	conn     model.StreamConnection
+	settings KafkaSettings
+	client   *kgo.Client
+	life     lifetime
+	once     sync.Once
+	logger   *zap.Logger
 }
 
-func newKafkaProvider(conn model.StreamConnection, logger *zap.Logger) (*kafkaProvider, error) {
-	client, err := kafka.NewClient(model.KafkaConnectionFrom(conn))
+func newKafkaProvider(conn model.StreamConnection, settings KafkaSettings, logger *zap.Logger) (*kafkaProvider, error) {
+	client, err := kafka.NewClient(model.KafkaConnectionFrom(conn), settings.ProducerOpts()...)
 	if err != nil {
 		return nil, fmt.Errorf("connect to kafka: %w", err)
 	}
 	logger.Info("kafka client created",
 		zap.String("connection_id", conn.ID.String()), zap.Strings("brokers", conn.Brokers))
-	return &kafkaProvider{conn: conn, client: client, logger: logger}, nil
+	return &kafkaProvider{conn: conn, settings: settings, client: client, life: newLifetime(), logger: logger}, nil
 }
 
 func (p *kafkaProvider) Type() string { return "kafka" }
 
 // Ping asks the provider's client whether a broker answers.
 func (p *kafkaProvider) Ping(ctx context.Context) error {
-	return p.client.Ping(ctx)
+	ctx, done, err := p.life.bind(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return p.life.fail(p.client.Ping(ctx))
 }
 
 func (p *kafkaProvider) Publish(ctx context.Context, topic string, req PublishRequest) (*PublishResponse, error) {
+	ctx, done, err := p.life.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	resp, err := kafka.Produce(ctx, p.client, topic, kafka.ProduceRequest{
 		Key:     req.Key,
 		Value:   req.Value,
 		Headers: req.Headers,
 	})
 	if err != nil {
-		return nil, err
+		return nil, p.life.fail(err)
 	}
 	ts, _ := time.Parse(time.RFC3339, resp.Timestamp)
 	return &PublishResponse{
@@ -57,15 +74,27 @@ func (p *kafkaProvider) Publish(ctx context.Context, topic string, req PublishRe
 	}, nil
 }
 
-func (p *kafkaProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) ([]Message, error) {
-	kconn := model.KafkaConnectionFrom(p.conn)
+// newConsumer opens a consumer with the provider's connection and settings.
+func (p *kafkaProvider) newConsumer(topic, groupID, offsetReset string) (*kafka.StreamConsumer, error) {
+	consumer, err := kafka.NewStreamConsumer(model.KafkaConnectionFrom(p.conn), p.settings, topic, groupID, offsetReset, p.logger)
+	if err != nil {
+		return nil, fmt.Errorf("create kafka consumer: %w", err)
+	}
+	return consumer, nil
+}
 
+func (p *kafkaProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) ([]Message, error) {
+	ctx, done, err := p.life.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	consumer, err := kafka.NewStreamConsumer(kconn, topic, groupID, offsetReset, p.logger)
+	consumer, err := p.newConsumer(topic, groupID, offsetReset)
 	if err != nil {
-		return nil, fmt.Errorf("create kafka consumer: %w", err)
+		return nil, err
 	}
 
 	go consumer.Start(tctx)
@@ -88,14 +117,15 @@ func (p *kafkaProvider) FetchOnce(ctx context.Context, topic, groupID, offsetRes
 }
 
 func (p *kafkaProvider) Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
-	kconn := model.KafkaConnectionFrom(p.conn)
-
-	consumer, err := kafka.NewStreamConsumer(kconn, topic, groupID, offsetReset, p.logger)
+	subCtx, cancel, err := p.life.bind(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create kafka consumer: %w", err)
+		return nil, nil, err
 	}
-
-	subCtx, cancel := context.WithCancel(ctx)
+	consumer, err := p.newConsumer(topic, groupID, offsetReset)
+	if err != nil {
+		cancel()
+		return nil, nil, err
+	}
 	go consumer.Start(subCtx)
 
 	outCh := make(chan Message, 64)
@@ -114,29 +144,49 @@ func (p *kafkaProvider) Subscribe(ctx context.Context, topic, groupID, offsetRes
 }
 
 func (p *kafkaProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {
-	kafkaGroups, err := kafka.NewAdminClient(p.client).ListConsumerGroups(ctx, prefix)
+	ctx, done, err := p.life.bind(ctx)
 	if err != nil {
 		return nil, err
+	}
+	defer done()
+	kafkaGroups, err := kafka.NewAdminClient(p.client).ListConsumerGroups(ctx, prefix)
+	if err != nil {
+		return nil, p.life.fail(err)
 	}
 	return kafkaGroupsToStream(kafkaGroups), nil
 }
 
 func (p *kafkaProvider) DescribeGroup(ctx context.Context, topic, groupID string) (*GroupInfo, error) {
-	info, err := kafka.NewAdminClient(p.client).DescribeConsumerGroup(ctx, topic, groupID)
+	ctx, done, err := p.life.bind(ctx)
 	if err != nil {
 		return nil, err
+	}
+	defer done()
+	info, err := kafka.NewAdminClient(p.client).DescribeConsumerGroup(ctx, topic, groupID)
+	if err != nil {
+		return nil, p.life.fail(err)
 	}
 	g := kafkaGroupToStream(*info)
 	return &g, nil
 }
 
 func (p *kafkaProvider) ResetGroup(ctx context.Context, topic, groupID, strategy string) error {
-	return kafka.NewAdminClient(p.client).ResetOffsets(ctx, topic, groupID, strategy)
+	ctx, done, err := p.life.bind(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	return p.life.fail(kafka.NewAdminClient(p.client).ResetOffsets(ctx, topic, groupID, strategy))
 }
 
+// Close ends the provider's sessions and calls, then closes its client.
+// Calling it again does nothing.
 func (p *kafkaProvider) Close() error {
-	p.client.Close()
-	p.logger.Info("kafka client closed", zap.String("connection_id", p.conn.ID.String()))
+	p.once.Do(func() {
+		p.life.stop()
+		p.client.Close()
+		p.logger.Info("kafka client closed", zap.String("connection_id", p.conn.ID.String()))
+	})
 	return nil
 }
 

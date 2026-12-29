@@ -69,7 +69,7 @@ func TestClientsRefuseTheSameSettings(t *testing.T) {
 	if _, err := NewClient(c); err == nil {
 		t.Error("client accepted an unknown mechanism")
 	}
-	if _, err := NewStreamConsumer(c, "t", "g", "latest", nopLogger()); err == nil {
+	if _, err := NewStreamConsumer(c, Settings{}, "t", "g", "latest", nopLogger()); err == nil {
 		t.Error("stream consumer accepted an unknown mechanism")
 	}
 }

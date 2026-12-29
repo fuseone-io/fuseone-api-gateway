@@ -70,6 +70,15 @@ nats:
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN\` | — | **Obrigatória.** Token que o backend envia aos endpoints operacionais (\`/internal/*\`: métricas, consumer groups, reload); o mesmo valor vai no backend. Mínimo de 32 caracteres e diferente da chave do Event Gateway |
 | \`WEBSOCKET_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo da mensagem WebSocket recebida (de 1 KiB a 64 MiB). Uma mensagem maior encerra a sessão com 1009 |
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_URL\` | URL do Event Gateway | No Compose, use \`http://127.0.0.1:8090\` no backend executado no host. Recarregue o ambiente e reinicie o backend. As rotas do data plane continuam usando \`event-gateway:8090\` |
+| \`SERVER_IDLE_TIMEOUT\` | \`120\` | Segundos que uma conexão HTTP ociosa fica aberta |
+| \`SERVER_SHUTDOWN_SEC\` | \`30\` | Segundos para as requisições terminarem ao desligar |
+| \`KAFKA_SSE_KEEPALIVE_MS\` | \`15000\` | Intervalo do keepalive dos streams SSE, de 1000 a 300000 |
+| \`KAFKA_MAX_POLL_RECORDS\` | \`100\` | Registros que um consumidor Kafka pega por leitura, de 1 a 10000 |
+| \`KAFKA_SESSION_TIMEOUT_MS\` | \`30000\` | Timeout de sessão dos grupos de consumo Kafka, de 1000 a 3600000 |
+| \`KAFKA_HEARTBEAT_MS\` | \`3000\` | Intervalo de heartbeat dos grupos de consumo Kafka, menor que o timeout de sessão |
+| \`KAFKA_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo do lote que o produtor Kafka envia, de 1024 a 67108864 |
+
+Cada chave do \`config.yaml\` opcional (em \`/etc/event-gateway\`) também vem do ambiente, em maiúsculas e com \`_\` no lugar de \`.\`: \`kafka.sse_keepalive_ms\` é \`KAFKA_SSE_KEEPALIVE_MS\`. O Event Gateway não inicia com um valor fora da faixa.
 
 > **Ao atualizar uma instalação sem a chave**, configure o mesmo valor no Event Gateway e nos data planes. Atualize o backend, reinicie os dois serviços com a chave e publique cada Event API novamente no ambiente de origem. As rotas antigas recebem 401 até a republicação.
 
@@ -77,7 +86,7 @@ nats:
 
 > No Docker Compose, a porta 8090 fica só em \`127.0.0.1\`, para o backend local. Em produção, mantenha-a privada.
 
-> O Event Gateway compartilha o mesmo PostgreSQL do backend. Ele lê as configs das Event APIs e recebe notificações de mudança via \`LISTEN/NOTIFY\`.`,
+> O Event Gateway compartilha o mesmo PostgreSQL do backend. Ele lê as configs das Event APIs e das conexões e recebe notificações de mudança via \`LISTEN/NOTIFY\`, sem reinício.`,
     },
     {
       id: "helm",

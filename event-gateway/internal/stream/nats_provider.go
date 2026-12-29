@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -19,10 +20,12 @@ import (
 )
 
 // natsProvider implements StreamProvider for NATS Core and JetStream.
+// Close ends its sessions and calls.
 type natsProvider struct {
 	conn   model.StreamConnection
 	nc     *nats.Conn
 	js     nats.JetStreamContext // non-nil only when NATSJetStream = true
+	life   lifetime
 	logger *zap.Logger
 }
 
@@ -76,7 +79,7 @@ func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProv
 		return nil, err
 	}
 
-	p := &natsProvider{conn: conn, nc: nc, logger: logger}
+	p := &natsProvider{conn: conn, nc: nc, life: newLifetime(), logger: logger}
 
 	if conn.NATSJetStream {
 		js, err := nc.JetStream()
@@ -107,6 +110,11 @@ func (p *natsProvider) Type() string { return "nats" }
 
 // Publish sends a single message to a NATS subject.
 func (p *natsProvider) Publish(ctx context.Context, topic string, req PublishRequest) (*PublishResponse, error) {
+	ctx, done, err := p.life.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	msg := &nats.Msg{
 		Subject: topic,
 		Data:    req.Value,
@@ -124,19 +132,24 @@ func (p *natsProvider) Publish(ctx context.Context, topic string, req PublishReq
 	if p.js != nil {
 		ack, err := p.js.PublishMsg(msg, nats.Context(ctx))
 		if err != nil {
-			return nil, err
+			return nil, p.life.fail(err)
 		}
 		return &PublishResponse{Partition: 0, Offset: int64(ack.Sequence), Timestamp: now}, nil
 	}
 
 	if err := p.nc.PublishMsg(msg); err != nil {
-		return nil, err
+		return nil, p.life.fail(err)
 	}
 	return &PublishResponse{Partition: 0, Offset: -1, Timestamp: now}, nil
 }
 
 // FetchOnce pulls up to maxMessages within timeout.
 func (p *natsProvider) FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) ([]Message, error) {
+	ctx, done, err := p.life.bind(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	if p.js != nil {
 		return p.jsFetchOnce(ctx, topic, groupID, offsetReset, maxMessages, timeout)
 	}
@@ -214,8 +227,11 @@ func (p *natsProvider) coreFetchOnce(ctx context.Context, topic, groupID string,
 
 // Subscribe opens a continuous message stream (SSE / WebSocket).
 func (p *natsProvider) Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error) {
+	subCtx, cancel, err := p.life.bind(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
 	outCh := make(chan Message, 64)
-	subCtx, cancel := context.WithCancel(ctx)
 
 	if p.js != nil {
 		sub, err := p.jsSubscribe(subCtx, topic, groupID, offsetReset, outCh)
@@ -230,7 +246,18 @@ func (p *natsProvider) Subscribe(ctx context.Context, topic, groupID, offsetRese
 		return outCh, closer, nil
 	}
 
+	// Drain returns before the last callbacks do: outCh closes once
+	// none is sending.
+	var (
+		sending sync.RWMutex
+		ended   bool
+	)
 	sub, err := p.nc.QueueSubscribe(topic, sanitizeName(groupID), func(m *nats.Msg) {
+		sending.RLock()
+		defer sending.RUnlock()
+		if ended {
+			return
+		}
 		select {
 		case outCh <- natsMsgToMessage(m, topic):
 		case <-subCtx.Done():
@@ -245,7 +272,10 @@ func (p *natsProvider) Subscribe(ctx context.Context, topic, groupID, offsetRese
 	go func() {
 		<-subCtx.Done()
 		_ = sub.Drain()
+		sending.Lock()
+		ended = true
 		close(outCh)
+		sending.Unlock()
 	}()
 
 	closer := NewCloser(func() {
@@ -285,18 +315,18 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 		for {
 			msgs, err := sub.Fetch(10, nats.MaxWait(2*time.Second))
 			if err != nil {
-				if errors.Is(err, nats.ErrTimeout) || errors.Is(err, nats.ErrConnectionClosed) {
-					select {
-					case <-ctx.Done():
+				if errors.Is(err, nats.ErrTimeout) {
+					if ctx.Err() != nil {
 						return
-					default:
-						continue
 					}
+					continue
 				}
+				// Other errors, a closed connection among them, come
+				// back at once: wait before fetching again.
 				select {
 				case <-ctx.Done():
 					return
-				default:
+				case <-time.After(time.Second):
 					continue
 				}
 			}
@@ -317,6 +347,9 @@ func (p *natsProvider) jsSubscribe(ctx context.Context, topic, groupID, offsetRe
 // ListGroups returns durable consumers for the JetStream stream matching prefix.
 // Returns ErrNotSupported for Core NATS.
 func (p *natsProvider) ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error) {
+	if p.life.closed() {
+		return nil, ErrClosed
+	}
 	if p.js == nil {
 		return nil, ErrNotSupported
 	}
@@ -333,6 +366,9 @@ func (p *natsProvider) ListGroups(ctx context.Context, topic, prefix string) ([]
 
 // DescribeGroup returns info about a single durable consumer.
 func (p *natsProvider) DescribeGroup(ctx context.Context, topic, groupID string) (*GroupInfo, error) {
+	if p.life.closed() {
+		return nil, ErrClosed
+	}
 	if p.js == nil {
 		return nil, ErrNotSupported
 	}
@@ -348,6 +384,9 @@ func (p *natsProvider) DescribeGroup(ctx context.Context, topic, groupID string)
 // ResetGroup resets a JetStream consumer to "earliest" (DeliverAllPolicy) or "latest" (DeliverNewPolicy).
 // Ping does a round trip to the server.
 func (p *natsProvider) Ping(ctx context.Context) error {
+	if p.life.closed() {
+		return ErrClosed
+	}
 	if !p.nc.IsConnected() {
 		return errors.New("nats: " + p.nc.Status().String())
 	}
@@ -355,6 +394,9 @@ func (p *natsProvider) Ping(ctx context.Context) error {
 }
 
 func (p *natsProvider) ResetGroup(ctx context.Context, topic, groupID, strategy string) error {
+	if p.life.closed() {
+		return ErrClosed
+	}
 	if p.js == nil {
 		return ErrNotSupported
 	}
@@ -378,7 +420,10 @@ func (p *natsProvider) ResetGroup(ctx context.Context, topic, groupID, strategy 
 	return err
 }
 
+// Close ends the provider's sessions and calls, then closes its
+// connection. Calling it again does nothing.
 func (p *natsProvider) Close() error {
+	p.life.stop()
 	p.nc.Close()
 	return nil
 }
