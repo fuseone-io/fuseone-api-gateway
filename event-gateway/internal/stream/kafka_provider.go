@@ -66,11 +66,10 @@ func (p *kafkaProvider) Publish(ctx context.Context, topic string, req PublishRe
 	if err != nil {
 		return nil, p.life.fail(err)
 	}
-	ts, _ := time.Parse(time.RFC3339, resp.Timestamp)
 	return &PublishResponse{
 		Partition: resp.Partition,
 		Offset:    resp.Offset,
-		Timestamp: ts,
+		Timestamp: resp.Timestamp,
 	}, nil
 }
 

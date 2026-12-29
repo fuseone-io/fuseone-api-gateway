@@ -19,9 +19,9 @@ type ProduceRequest struct {
 }
 
 type ProduceResponse struct {
-	Partition int32  `json:"partition"`
-	Offset    int64  `json:"offset"`
-	Timestamp string `json:"timestamp"`
+	Partition int32     `json:"partition"`
+	Offset    int64     `json:"offset"`
+	Timestamp time.Time `json:"timestamp"` // the record's, to the millisecond
 }
 
 // Produce publishes a record with client, which the caller owns.
@@ -49,6 +49,6 @@ func Produce(ctx context.Context, client *kgo.Client, topic string, req ProduceR
 	return &ProduceResponse{
 		Partition: r.Partition,
 		Offset:    r.Offset,
-		Timestamp: r.Timestamp.UTC().Format(time.RFC3339),
+		Timestamp: r.Timestamp.UTC(),
 	}, nil
 }
