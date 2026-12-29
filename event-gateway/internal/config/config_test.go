@@ -47,7 +47,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 		"short UTF-8": strings.Repeat("é", 31),
 		"line break":  strings.Repeat("k", 32) + "\nnext",
 	} {
-		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka, Webhook: testWebhook, HTTP: testHTTP}
+		cfg := Config{Server: ServerConfig{GatewayKey: key, InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka, Webhook: testWebhook, HTTP: testHTTP, Metrics: testMetrics}
 		err := cfg.Validate()
 		if err == nil {
 			t.Errorf("%s: accepted", name)
@@ -63,7 +63,7 @@ func TestValidateRequiresAStrongGatewayKey(t *testing.T) {
 }
 
 func TestGatewayKeyCountsCharacters(t *testing.T) {
-	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka, Webhook: testWebhook, HTTP: testHTTP}
+	cfg := Config{Server: ServerConfig{GatewayKey: strings.Repeat("é", 32), InternalToken: testToken, WebSocketMaxMessageBytes: DefaultWebSocketMaxMessageBytes}, Kafka: testKafka, Webhook: testWebhook, HTTP: testHTTP, Metrics: testMetrics}
 	if err := cfg.Validate(); err != nil {
 		t.Fatalf("valid 32-character key refused: %v", err)
 	}
@@ -197,8 +197,8 @@ func TestWebhookDeliveryRetention(t *testing.T) {
 	}
 }
 
-// A produce body takes up to 1 MiB by default, and a consume call up to
-// 1000 messages.
+// A produce body or WebSocket frame takes up to 1 MiB by default, and a
+// consume call up to 1000 messages.
 func TestHTTPLimits(t *testing.T) {
 	setSecrets(t)
 	cfg, err := Load()
@@ -225,6 +225,53 @@ func TestHTTPLimits(t *testing.T) {
 		cfg.HTTP = h
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), strings.TrimSpace(name)) {
 			t.Errorf("%+v: %v", h, err)
+		}
+	}
+}
+
+var testMetrics = MetricsConfig{Port: 9464, RetentionDays: 30}
+
+func TestMetricsSettings(t *testing.T) {
+	setSecrets(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Metrics != testMetrics {
+		t.Fatalf("defaults %+v, want %+v", cfg.Metrics, testMetrics)
+	}
+	if !cfg.Log.Access {
+		t.Fatal("access logs are off by default")
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("METRICS_PORT", "0")
+	t.Setenv("METRICS_RETENTION_DAYS", "7")
+	t.Setenv("METRICS_INSTANCE", "eg-2")
+	t.Setenv("LOG_ACCESS", "false")
+	if cfg, err = Load(); err != nil || cfg.Metrics != (MetricsConfig{Port: 0, RetentionDays: 7, Instance: "eg-2"}) || cfg.Log.Access {
+		t.Fatalf("from the environment: %+v %+v (%v)", cfg.Metrics, cfg.Log, err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("metrics listener off: %v", err)
+	}
+	for _, tc := range []struct {
+		m    MetricsConfig
+		name string
+	}{
+		{MetricsConfig{Port: -1, RetentionDays: 30}, "METRICS_PORT"},
+		{MetricsConfig{Port: 65536, RetentionDays: 30}, "METRICS_PORT"},
+		{MetricsConfig{Port: 8090, RetentionDays: 30}, "METRICS_PORT"},
+		{MetricsConfig{Port: 9464, RetentionDays: 0}, "METRICS_RETENTION_DAYS"},
+		{MetricsConfig{Port: 9464, RetentionDays: 366}, "METRICS_RETENTION_DAYS"},
+		{MetricsConfig{Port: 9464, RetentionDays: 30, Instance: strings.Repeat("a", 254)}, "METRICS_INSTANCE"},
+		{MetricsConfig{Port: 9464, RetentionDays: 30, Instance: "eg\n0"}, "METRICS_INSTANCE"},
+	} {
+		cfg.Server.Port = 8090
+		cfg.Metrics = tc.m
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.name) {
+			t.Errorf("%+v: %v", tc.m, err)
 		}
 	}
 }

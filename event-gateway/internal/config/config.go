@@ -18,6 +18,31 @@ type Config struct {
 	Kafka    StreamDefaults `mapstructure:"kafka"` // key kept as "kafka" for backward compat with existing config files
 	Webhook  WebhookConfig  `mapstructure:"webhook"`
 	HTTP     HTTPConfig     `mapstructure:"http"`
+	Metrics  MetricsConfig  `mapstructure:"metrics"`
+	Log      LogConfig      `mapstructure:"log"`
+}
+
+// MetricsConfig sets the Prometheus listener and the console's samples.
+type MetricsConfig struct {
+	// Port serves /metrics, the Prometheus exposition, without
+	// authentication, on a listener of its own (METRICS_PORT); 0 turns it
+	// off. fuseone-gw publishes none of it.
+	Port int `mapstructure:"port"`
+	// RetentionDays is how long the console's per-minute samples stay
+	// (METRICS_RETENTION_DAYS).
+	RetentionDays int `mapstructure:"retention_days"`
+	// Instance names this replica's samples (METRICS_INSTANCE); empty: the
+	// host name, the pod's name in Kubernetes.
+	Instance string `mapstructure:"instance"`
+}
+
+// MaxInstanceLen is a DNS name's length, as a pod's name.
+const MaxInstanceLen = 253
+
+// LogConfig sets the logs.
+type LogConfig struct {
+	// Access writes a line per request, the probes' excepted (LOG_ACCESS).
+	Access bool `mapstructure:"access"`
 }
 
 // HTTPConfig bounds what the Event API protocols take in one request.
@@ -94,6 +119,23 @@ func (c *Config) Validate() error {
 	}
 	if n := c.HTTP.MaxConsumeMessages; n < 1 || n > 10000 {
 		return fmt.Errorf("HTTP_MAX_CONSUME_MESSAGES must be between 1 and 10000, got %d", n)
+	}
+	return c.validateMetrics()
+}
+
+func (c *Config) validateMetrics() error {
+	m := c.Metrics
+	if m.Port < 0 || m.Port > 65535 {
+		return fmt.Errorf("METRICS_PORT must be between 0 (off) and 65535, got %d", m.Port)
+	}
+	if m.Port != 0 && m.Port == c.Server.Port {
+		return fmt.Errorf("METRICS_PORT must differ from SERVER_PORT (%d)", c.Server.Port)
+	}
+	if d := m.RetentionDays; d < 1 || d > 365 {
+		return fmt.Errorf("METRICS_RETENTION_DAYS must be between 1 and 365, got %d", d)
+	}
+	if len(m.Instance) > MaxInstanceLen || !utf8.ValidString(m.Instance) || gatewayKeyControl.MatchString(m.Instance) {
+		return fmt.Errorf("METRICS_INSTANCE must be at most %d bytes of UTF-8 without control characters", MaxInstanceLen)
 	}
 	return nil
 }
@@ -195,6 +237,9 @@ func Load() (*Config, error) {
 	v.SetDefault("webhook.delivery_retention_days", 7)
 	v.SetDefault("http.max_body_bytes", 1<<20)
 	v.SetDefault("http.max_consume_messages", 1000)
+	v.SetDefault("metrics.port", 9464)
+	v.SetDefault("metrics.retention_days", 30)
+	v.SetDefault("log.access", true)
 
 	// Every key can be set from the environment, in upper case with "_"
 	// for "." (KAFKA_SSE_KEEPALIVE_MS for kafka.sse_keepalive_ms). Keys
@@ -205,6 +250,7 @@ func Load() (*Config, error) {
 	_ = v.BindEnv("server.gateway_key", "FUSEONE_EVENT_GATEWAY_KEY")
 	_ = v.BindEnv("server.internal_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")
 	_ = v.BindEnv("server.websocket_max_message_bytes", "WEBSOCKET_MAX_MESSAGE_BYTES")
+	_ = v.BindEnv("metrics.instance", "METRICS_INSTANCE")
 	_ = v.BindEnv("database.host", "DB_HOST")
 	_ = v.BindEnv("database.port", "DB_PORT")
 	_ = v.BindEnv("database.name", "DB_NAME")

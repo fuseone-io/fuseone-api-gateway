@@ -37,7 +37,8 @@ The rule of thumb: **only the gateway's proxy port and the portal are on the int
 | Gateway metrics | `:9091` (`FUSEONE_GW_METRICS_LISTEN`, `127.0.0.1` unless set) | Private | Prometheus and the Backend's metrics scraper |
 | Log store | `:9095` | Private | Gateway nodes (ingest token), Backend (query token) |
 | PostgreSQL | `:5432` | Private | Backend, control plane, Event Gateway and authorized database administration or certificate provisioning tools |
-| Event Gateway | `:8090` | Private | Gateway (Event APIs are published as gateway routes), Backend (metrics) |
+| Event Gateway | `:8090` | Private | Gateway (Event APIs are published as gateway routes), Backend (consumer groups, reload) |
+| Event Gateway metrics | `:9464` (`METRICS_PORT`, `0` turns it off) | Private | Prometheus. No authentication |
 | Kafka / NATS | broker ports | Private | Event Gateway |
 | ClickHouse / Elasticsearch / Prometheus | service ports | Private | Backend |
 
@@ -114,8 +115,8 @@ Allow only the flows in the [exposure matrix](#exposure-matrix) and deny everyth
 - **Gateway pods** → control plane `:9443`, upstream services, Event Gateway, Backend (`/internal/*`, `/v1/traces`), log store `:9095`, OTLP collector.
 - **Control plane pods** → PostgreSQL, and the GeoIP download source (`controlPlane.geoipDownloadURL`, MaxMind by default) when GeoIP is used.
 - **Backend pods** → PostgreSQL, Gateway metrics `:9091`, log store `:9095`, Event Gateway `:8090`, ClickHouse / Elasticsearch / Prometheus, OAuth providers and secret managers.
-- **Event Gateway pods** → PostgreSQL, Kafka / NATS.
-- **Prometheus** → Gateway metrics `:9091`.
+- **Event Gateway pods** → PostgreSQL, Kafka / NATS, OTLP collector.
+- **Prometheus** → Gateway metrics `:9091`, Event Gateway metrics `:9464`.
 - **Control plane** ← Gateway pods only.
 
 ---

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -277,5 +278,35 @@ func TestSenderSkipsDeliveriesWithoutABody(t *testing.T) {
 	}()
 	if fmt.Sprint(o.got()) != "[skipped no_payload]" || req != nil {
 		t.Fatalf("events %v, request %v", o.got(), req)
+	}
+}
+
+// Every attempt is timed; a delivery counts once, when it starts, and its
+// result when it ends.
+func TestSenderCountsAttempts(t *testing.T) {
+	sub := testSub()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+	sub.URL = srv.URL
+	c := metrics.NewCollector()
+	for attempts := range sub.RetryPolicy.MaxAttempts {
+		o := &memOutbox{sub: &sub, queue: []repository.OutboxDelivery{{
+			ID: uuid.New(), SubscriptionID: sub.ID, EventApiID: sub.EventApiID,
+			Attempts: attempts, Payload: []byte(`{}`),
+		}}}
+		ds, _ := o.ClaimDue(context.Background(), 1, time.Minute)
+		NewSender(o, c, zap.NewNop()).send(context.Background(), ds[0])
+	}
+	ctr := c.For(sub.EventApiID)
+	if ctr.WebhookTotal.Load() != 1 || ctr.WebhookFailed.Load() != 1 || ctr.WebhookSuccess.Load() != 0 {
+		t.Fatalf("started %d failed %d delivered %d", ctr.WebhookTotal.Load(), ctr.WebhookFailed.Load(), ctr.WebhookSuccess.Load())
+	}
+	rec := httptest.NewRecorder()
+	metrics.Handler(c, nil).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	want := fmt.Sprintf(`fuseone_event_gateway_webhook_attempt_duration_seconds_count{event_api_id="%s"} 3`, sub.EventApiID)
+	if !strings.Contains(rec.Body.String(), want+"\n") {
+		t.Fatalf("exposition lacks %q", want)
 	}
 }

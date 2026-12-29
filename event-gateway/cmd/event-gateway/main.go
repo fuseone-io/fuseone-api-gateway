@@ -21,6 +21,7 @@ import (
 	"github.com/fuseone/event-gateway/internal/schema"
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
+	"github.com/fuseone/event-gateway/internal/telemetry"
 	"github.com/fuseone/event-gateway/internal/webhook"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
@@ -77,8 +78,15 @@ func main() {
 		logger.Warn("initial config load failed (retried when the listener subscribes)", zap.Error(err))
 	}
 
-	// Metrics collector
+	// Metrics: Prometheus reads the counters on the metrics listener, and
+	// the flusher writes each minute to the console's table.
 	collector := metrics.NewCollector()
+
+	// Traces: recorded and exported when an OTLP endpoint is set.
+	tracerProvider, shutdownTracing, err := telemetry.Setup(context.Background())
+	if err != nil {
+		logger.Fatal("set up tracing", zap.Error(err))
+	}
 
 	// Schema validator
 	schemaValidator := schema.NewValidator(repo, logger)
@@ -132,11 +140,24 @@ func main() {
 	}()
 	go webhookEngine.Start(ctx)
 
+	flusher := metrics.NewFlusher(collector, repository.NewMetricsRepository(pool), metricsInstance(cfg.Metrics.Instance), logger)
+	flusherDone := make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		flusher.Run(ctx, time.Duration(cfg.Metrics.RetentionDays)*24*time.Hour)
+	}()
+
 	// HTTP Router
+	accessLogger, err := accessLogConfig().Build()
+	if err != nil {
+		logger.Fatal("set up access log", zap.Error(err))
+	}
+	defer accessLogger.Sync()
 	r := newHTTPRouter()
 	r.Use(chimw.RealIP)
-	r.Use(chimw.Recoverer)
 	r.Use(egmw.RequestID)
+	r.Use(egmw.Observe(accessLogger, tracerProvider.Tracer("github.com/fuseone/event-gateway"), cfg.Log.Access))
+	r.Use(chimw.Recoverer)
 
 	cgHandler := handler.NewConsumerGroupsHandler(configMgr, logger)
 
@@ -148,7 +169,6 @@ func main() {
 			EventAPIs:   configMgr.ListAll,
 		}),
 		reload:        handler.NewReloadHandler(func() error { return watch.refresh(ctx) }, configMgr.Count).Handle,
-		metrics:       handler.NewMetricsHandler(collector).Handle,
 		listGroups:    cgHandler.List,
 		describeGroup: cgHandler.Describe,
 		resetGroup:    cgHandler.ResetOffsets,
@@ -183,6 +203,22 @@ func main() {
 		}
 	}()
 
+	var metricsSrv *http.Server
+	if cfg.Metrics.Port != 0 {
+		metricsSrv = &http.Server{
+			Addr:              fmt.Sprintf(":%d", cfg.Metrics.Port),
+			Handler:           metricsRouter(collector, apiInfos(configMgr.ListAll)),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       time.Duration(cfg.Server.IdleTimeout) * time.Second,
+		}
+		go func() {
+			logger.Info("metrics listener starting", zap.Int("port", cfg.Metrics.Port))
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Fatal("listen metrics", zap.Error(err))
+			}
+		}()
+	}
+
 	// Graceful shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -200,6 +236,37 @@ func main() {
 
 	// Deliveries being sent are left to their lease.
 	webhooksDone.Wait()
+	// The requests ended: write the minute under way.
+	<-flusherDone
+	flusher.Final(context.Background())
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("metrics listener shutdown", zap.Error(err))
+		}
+	}
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		logger.Warn("sending the last spans", zap.Error(err))
+	}
 	providerPool.Close()
 	logger.Info("event gateway stopped")
+}
+
+// Zap samples by level and message. Every access line says "request", so
+// keep sampling on the operational logger only.
+func accessLogConfig() zap.Config {
+	cfg := zap.NewProductionConfig()
+	cfg.Sampling = nil
+	return cfg
+}
+
+// metricsInstance names this replica's metrics rows: METRICS_INSTANCE, or
+// the host name (the pod's name in Kubernetes).
+func metricsInstance(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if host, err := os.Hostname(); err == nil && host != "" && len(host) <= config.MaxInstanceLen {
+		return host
+	}
+	return "event-gateway"
 }

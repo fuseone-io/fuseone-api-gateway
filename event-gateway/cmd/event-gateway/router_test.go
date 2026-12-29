@@ -497,7 +497,7 @@ func TestOperationalEndpointsNeedTheToken(t *testing.T) {
 			RulesLoaded: func() bool { return true },
 			EventAPIs:   func() []repository.EventApiWithConnection { return nil },
 		}),
-		reload: reached, metrics: reached,
+		reload:     reached,
 		listGroups: reached, describeGroup: reached, resetGroup: reached,
 		logger: zap.NewNop(),
 	})
@@ -522,7 +522,6 @@ func TestOperationalEndpointsNeedTheToken(t *testing.T) {
 	id := uuid.New().String()
 	for _, ep := range []struct{ method, path string }{
 		{http.MethodPost, "/internal/reload"},
-		{http.MethodGet, "/internal/metrics"},
 		{http.MethodGet, "/internal/event-apis/" + id + "/consumer-groups"},
 		{http.MethodGet, "/internal/event-apis/" + id + "/consumer-groups/g1"},
 		{http.MethodPost, "/internal/event-apis/" + id + "/consumer-groups/g1/reset"},
@@ -551,3 +550,51 @@ func TestOperationalEndpointsNeedTheToken(t *testing.T) {
 type okPinger struct{}
 
 func (okPinger) Ping(context.Context) error { return nil }
+
+// The Prometheus metrics have a listener of their own, without
+// authentication; the main listener does not serve them.
+func TestMetricsListener(t *testing.T) {
+	c := metrics.NewCollector()
+	c.For(uuid.New()).ProduceTotal.Add(1)
+	srv := httptest.NewServer(metricsRouter(c, func() []metrics.APIInfo { return nil }))
+	t.Cleanup(srv.Close)
+	resp, err := http.Get(srv.URL + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "fuseone_event_gateway_produce_requests_total{") {
+		t.Fatalf("/metrics: %d %s", resp.StatusCode, body)
+	}
+	for _, path := range []string{"/", "/internal/metrics", "/topics/orders/produce"} {
+		resp, err := http.Get(srv.URL + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Errorf("metrics listener %s: %d", path, resp.StatusCode)
+		}
+	}
+
+	r := newHTTPRouter()
+	mountOps(r, opsDeps{token: strings.Repeat("t", 32), health: handler.NewHealth(handler.HealthDeps{
+		DB: okPinger{}, RulesLoaded: func() bool { return true },
+		EventAPIs: func() []repository.EventApiWithConnection { return nil },
+	}), logger: zap.NewNop()})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("main listener /metrics: %d", rec.Code)
+	}
+}
+
+func TestAPIInfos(t *testing.T) {
+	api := repository.EventApiWithConnection{}
+	api.ID, api.Slug, api.Connection.ConnectionType = uuid.New(), "orders", "nats"
+	got := apiInfos(func() []repository.EventApiWithConnection { return []repository.EventApiWithConnection{api} })()
+	if len(got) != 1 || got[0] != (metrics.APIInfo{ID: api.ID, Slug: "orders", ConnectionType: "nats"}) {
+		t.Fatalf("%+v", got)
+	}
+}

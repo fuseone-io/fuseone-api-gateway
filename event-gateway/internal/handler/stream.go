@@ -75,8 +75,10 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		resume = parseLastEventID(r.Header.Get("Last-Event-ID"))
 	}
 
+	ctr := h.collector.For(eventAPI.ID)
 	msgCh, closer, err := subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
+		ctr.SubscribeErrors.Add(1)
 		egmw.WriteError(w, http.StatusBadGateway, "create consumer: "+err.Error())
 		return
 	}
@@ -88,11 +90,14 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no") // Disable nginx buffering
+	// The controller flushes the transport directly. Record the status
+	// on the wrapper before that flush commits the headers.
+	w.WriteHeader(http.StatusOK)
 	if err := rc.Flush(); err != nil {
 		return
 	}
 
-	ctr := h.collector.For(eventAPI.ID)
+	ctr.SSESessions.Add(1)
 	ctr.SSEActive.Add(1)
 	defer ctr.SSEActive.Add(-1)
 

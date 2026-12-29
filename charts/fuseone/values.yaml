@@ -210,6 +210,21 @@ eventGateway:
     serverPort: "8090"
     dbName: ""
     dbSSLMode: ""
+    # Prometheus metrics (/metrics, without authentication) on a listener
+    # of its own. Set "0" to turn it off. With a LoadBalancer or NodePort
+    # Service, the chart puts metrics on a separate ClusterIP Service.
+    metricsPort: "9464"
+    # Days the console's per-minute samples stay (1-365). Every replica
+    # writes its own samples; the console adds them up.
+    metricsRetentionDays: "30"
+    # A log line per request: request id, route, status, duration, trace.
+    accessLog: "true"
+
+  # Prometheus scrapes each pod. prometheus.io/port defaults to
+  # eventGateway.config.metricsPort.
+  podAnnotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/path: /metrics
 
   secrets:
     dbUser: ""
@@ -245,6 +260,10 @@ eventGateway:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Traces go over OTLP/HTTP when an endpoint is set, for example:
+  #   - name: OTEL_EXPORTER_OTLP_ENDPOINT
+  #     value: http://otel-collector:4318
+  # The other OTEL_* variables apply (OTEL_TRACES_SAMPLER, ...).
   extraEnv: []
 
 # =============================================================================

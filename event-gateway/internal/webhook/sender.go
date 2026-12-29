@@ -175,11 +175,13 @@ func (s *Sender) send(ctx context.Context, d repository.OutboxDelivery) {
 	if d.Attempts == 0 {
 		ctr.WebhookTotal.Add(1)
 	}
+	start := time.Now()
 	code, err := s.post(ctx, sub, d)
 	if ctx.Err() != nil {
 		// Shutting down: the lease brings the delivery back.
 		return
 	}
+	ctr.WebhookLatency.Observe(time.Since(start))
 	if err == nil && code >= 200 && code < 300 {
 		if !s.record(ctx, log, "mark delivered", s.out.MarkDelivered(ctx, d, code)) {
 			return
