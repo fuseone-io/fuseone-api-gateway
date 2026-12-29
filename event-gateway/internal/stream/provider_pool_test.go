@@ -33,6 +33,10 @@ func (f *fakeProvider) FetchOnce(context.Context, string, string, string, int, t
 func (f *fakeProvider) Subscribe(context.Context, string, string, string) (<-chan Message, io.Closer, error) {
 	return nil, nil, ErrNotSupported
 }
+
+func (f *fakeProvider) SubscribeSession(ctx context.Context, topic, group, offsetReset string) (<-chan Message, io.Closer, error) {
+	return f.Subscribe(ctx, topic, group, offsetReset)
+}
 func (f *fakeProvider) ListGroups(context.Context, string, string) ([]GroupInfo, error) {
 	return nil, nil
 }

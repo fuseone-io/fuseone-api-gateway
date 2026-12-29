@@ -54,11 +54,12 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Determine consumer group
+	// Without a group, the session has its own, which ends with it.
 	group := r.URL.Query().Get("group")
-	sessionID := stream.GenerateSessionID()
-	groupID := fmt.Sprintf("%s-sse-%s", eventAPI.ConsumerGroupPrefix, sessionID)
+	subscribe := eventAPI.Provider.SubscribeSession
+	groupID := fmt.Sprintf("%s-sse-%s", eventAPI.ConsumerGroupPrefix, stream.GenerateSessionID())
 	if group != "" {
+		subscribe = eventAPI.Provider.Subscribe
 		groupID = fmt.Sprintf("%s-sse-%s", eventAPI.ConsumerGroupPrefix, group)
 	}
 
@@ -74,7 +75,7 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 		resume = parseLastEventID(r.Header.Get("Last-Event-ID"))
 	}
 
-	msgCh, closer, err := eventAPI.Provider.Subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
+	msgCh, closer, err := subscribe(r.Context(), eventAPI.TopicName, groupID, offsetReset)
 	if err != nil {
 		http.Error(w, `{"error":"create consumer: `+err.Error()+`"}`, http.StatusBadGateway)
 		return
@@ -121,7 +122,15 @@ func (h *StreamHandler) Handle(w http.ResponseWriter, r *http.Request) {
 				msg.Ack()
 				continue
 			}
-			data := formatSSEMessage(msg)
+			data, err := formatSSEMessage(msg)
+			if err != nil {
+				// Not acknowledged: it goes back to the group, and nothing
+				// after it in its partition is acknowledged.
+				h.logger.Error("encode SSE message: the stream ends",
+					zap.String("slug", eventAPI.Slug), zap.Int32("partition", msg.Partition),
+					zap.Int64("offset", msg.Offset), zap.Error(err))
+				return
+			}
 			if _, err := fmt.Fprintf(w, "id: %d-%d\nevent: message\ndata: %s\n\n", msg.Partition, msg.Offset, data); err != nil {
 				return
 			}
@@ -171,7 +180,7 @@ func (l lastEvent) covers(m stream.Message) bool {
 	return l.ok && m.Offset >= 0 && m.Partition == l.partition && m.Offset <= l.offset
 }
 
-func formatSSEMessage(m stream.Message) string {
+func formatSSEMessage(m stream.Message) (string, error) {
 	msg := map[string]interface{}{
 		"key":       string(m.Key),
 		"value":     json.RawMessage(m.Value),
@@ -184,8 +193,8 @@ func formatSSEMessage(m stream.Message) string {
 		msg["headers"] = m.Headers
 	}
 
-	data, _ := json.Marshal(msg)
-	return string(data)
+	data, err := json.Marshal(msg)
+	return string(data), err
 }
 
 // chi's access logger counts writes but its Flush method returns no error.

@@ -49,6 +49,10 @@ func (f *fakeProvider) Subscribe(ctx context.Context, topic, group, _ string) (<
 	var once sync.Once
 	return s.ch, stream.NewCloser(func() { once.Do(func() { close(s.closed) }) }), nil
 }
+
+func (f *fakeProvider) SubscribeSession(ctx context.Context, topic, group, offsetReset string) (<-chan stream.Message, io.Closer, error) {
+	return f.Subscribe(ctx, topic, group, offsetReset)
+}
 func (f *fakeProvider) ListGroups(context.Context, string, string) ([]stream.GroupInfo, error) {
 	return nil, nil
 }
