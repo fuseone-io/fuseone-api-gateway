@@ -1408,23 +1408,23 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                     <TableCell className="font-mono text-sm">{perm.consumer_name}</TableCell>
                     <TableCell>
                       {perm.can_produce ? (
-                        <Badge className="bg-emerald-600">Yes</Badge>
+                        <Badge className="bg-emerald-600">{tc("yes")}</Badge>
                       ) : (
-                        <Badge variant="secondary">No</Badge>
+                        <Badge variant="secondary">{tc("no")}</Badge>
                       )}
                     </TableCell>
                     <TableCell>
                       {perm.can_consume ? (
-                        <Badge className="bg-emerald-600">Yes</Badge>
+                        <Badge className="bg-emerald-600">{tc("yes")}</Badge>
                       ) : (
-                        <Badge variant="secondary">No</Badge>
+                        <Badge variant="secondary">{tc("no")}</Badge>
                       )}
                     </TableCell>
                     <TableCell>
                       {perm.can_stream ? (
-                        <Badge className="bg-emerald-600">Yes</Badge>
+                        <Badge className="bg-emerald-600">{tc("yes")}</Badge>
                       ) : (
-                        <Badge variant="secondary">No</Badge>
+                        <Badge variant="secondary">{tc("no")}</Badge>
                       )}
                     </TableCell>
                     <TableCell>
