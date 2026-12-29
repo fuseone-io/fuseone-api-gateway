@@ -5,6 +5,7 @@ package database_test
 
 import (
 	"context"
+	"math/rand/v2"
 	"testing"
 
 	"go.uber.org/zap"
@@ -91,5 +92,17 @@ func TestWebhookOutboxUpgrade(t *testing.T) {
 	}
 	if second <= first {
 		t.Fatalf("seq %d then %d", first, second)
+	}
+
+	// A binary Kafka key can exceed the size of a PostgreSQL index entry.
+	key := make([]byte, 4096)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for i := range key {
+		key[i] = byte(rng.Uint32())
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO webhook_deliveries
+        (subscription_id, event_api_id, kafka_partition, kafka_offset, payload, ordering_key, status)
+        VALUES ($1, $2, 0, 6, '{}', $3, 'pending')`, sub, api, key); err != nil {
+		t.Fatalf("enqueue with a 4 KiB key: %v", err)
 	}
 }

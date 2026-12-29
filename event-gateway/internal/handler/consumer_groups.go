@@ -83,6 +83,10 @@ func (h *ConsumerGroupsHandler) Describe(w http.ResponseWriter, r *http.Request)
 			egmw.WriteError(w, http.StatusNotImplemented, "consumer group describe not supported for this provider")
 			return
 		}
+		if errors.Is(err, stream.ErrGroupNotFound) {
+			egmw.WriteError(w, http.StatusNotFound, "consumer group not found")
+			return
+		}
 		h.logger.Error("describe consumer group", zap.Error(err))
 		egmw.WriteError(w, http.StatusBadGateway, "failed to describe consumer group")
 		return
@@ -126,6 +130,10 @@ func (h *ConsumerGroupsHandler) ResetOffsets(w http.ResponseWriter, r *http.Requ
 	if err := api.Provider.ResetGroup(r.Context(), api.TopicName, groupID, req.Strategy); err != nil {
 		if errors.Is(err, stream.ErrNotSupported) {
 			egmw.WriteError(w, http.StatusNotImplemented, "group reset not supported for this provider")
+			return
+		}
+		if errors.Is(err, stream.ErrGroupOfOtherSubject) {
+			egmw.WriteError(w, http.StatusConflict, stream.ErrGroupOfOtherSubject.Error())
 			return
 		}
 		h.logger.Error("reset offsets", zap.Error(err))
