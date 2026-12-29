@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"nhooyr.io/websocket"
@@ -198,5 +199,53 @@ func TestWebSocketAcknowledgesWhatItWrote(t *testing.T) {
 	}
 	if got := a.acked(); got != "[0 1 2]" {
 		t.Fatalf("acknowledged %s, want [0 1 2]", got)
+	}
+}
+
+// Write may only fill a buffer. Flush reports the downstream error.
+type failedFlush struct{ *httptest.ResponseRecorder }
+
+func (w failedFlush) FlushError() error {
+	if w.Body.Len() != 0 {
+		return io.ErrClosedPipe
+	}
+	return nil
+}
+
+func TestDeliveryWaitsForFlush(t *testing.T) {
+	a := &acks{}
+	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0)}}
+	sse().Handle(failedFlush{httptest.NewRecorder()}, deliveryRequest(t, http.MethodGet, "", p))
+	if got := a.acked(); got != "[]" {
+		t.Errorf("SSE acknowledged %s on flush failure", got)
+	}
+	NewConsumeHandler(metrics.NewCollector(), 1000, zap.NewNop()).Handle(failedFlush{httptest.NewRecorder()}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
+	if a.committed || !a.closed {
+		t.Errorf("REST flush failure committed=%v closed=%v", a.committed, a.closed)
+	}
+}
+
+func TestSSERedeliveryCanHaveALowerSequence(t *testing.T) {
+	a := &acks{}
+	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(4), a.msg(2)}}
+	r := deliveryRequest(t, http.MethodGet, "", p)
+	api := egmw.EventAPIFromContext(r.Context())
+	api.Connection.ConnectionType = "nats"
+	api.Connection.NATSJetStream = true
+	r.Header.Set("Last-Event-ID", "0-3")
+	w := httptest.NewRecorder()
+	sse().Handle(w, r)
+	if !strings.Contains(w.Body.String(), "id: 0-2\n") {
+		t.Fatal("missing out-of-order JetStream redelivery")
+	}
+}
+
+func TestDeliveryWaitsForWrappedFlush(t *testing.T) {
+	a := &acks{}
+	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0)}}
+	w := chimw.NewWrapResponseWriter(failedFlush{httptest.NewRecorder()}, 1)
+	sse().Handle(w, deliveryRequest(t, http.MethodGet, "", p))
+	if got := a.acked(); got != "[]" {
+		t.Errorf("SSE acknowledged %s on wrapped flush failure", got)
 	}
 }
