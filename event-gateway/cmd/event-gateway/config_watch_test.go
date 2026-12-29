@@ -123,10 +123,11 @@ func TestConnectionEditTakesEffectWithoutRestart(t *testing.T) {
 	if !ok {
 		t.Fatal("not routed")
 	}
+	webhooks := repository.NewWebhookRepository(db, log)
 	w := configWatch{
 		listener: repository.NewPGListener(db, log),
 		configs:  configs,
-		webhooks: webhook.NewEngine(configs, repository.NewWebhookRepository(db, log), metrics.NewCollector(), log),
+		webhooks: webhook.NewEngine(configs, webhooks, webhook.NewSender(webhooks, metrics.NewCollector(), log), log),
 		schemas:  schema.NewValidator(repo, log),
 		logger:   log,
 	}
@@ -167,9 +168,10 @@ func TestRefreshLoadsSchemaWhenConnectionReturns(t *testing.T) {
 	pool := stream.NewProviderPool(stream.Settings{}, log)
 	defer pool.Close()
 	configs := service.NewConfigManager(repo, pool, log)
+	hooks := repository.NewWebhookRepository(db, log)
 	w := configWatch{
 		configs: configs, logger: log, schemas: schema.NewValidator(repo, log),
-		webhooks: webhook.NewEngine(configs, repository.NewWebhookRepository(db, log), metrics.NewCollector(), log),
+		webhooks: webhook.NewEngine(configs, hooks, webhook.NewSender(hooks, metrics.NewCollector(), log), log),
 	}
 	if _, err := db.Exec(ctx, "UPDATE kafka_connections SET is_active=false"); err != nil {
 		t.Fatal(err)
@@ -207,9 +209,10 @@ func TestRefreshReloadsSchemaWhenProviderRecovers(t *testing.T) {
 	pool := stream.NewProviderPool(stream.Settings{}, log)
 	defer pool.Close()
 	configs := service.NewConfigManager(repo, pool, log)
+	hooks := repository.NewWebhookRepository(db, log)
 	w := configWatch{
 		configs: configs, logger: log, schemas: schema.NewValidator(repo, log),
-		webhooks: webhook.NewEngine(configs, repository.NewWebhookRepository(db, log), metrics.NewCollector(), log),
+		webhooks: webhook.NewEngine(configs, hooks, webhook.NewSender(hooks, metrics.NewCollector(), log), log),
 	}
 
 	// An invalid CA makes opening the provider fail deterministically.

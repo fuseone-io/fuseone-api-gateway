@@ -63,7 +63,12 @@ import { PageHeader } from "@/components/page-header"
 import { useEventApiStore } from "@/stores/event-api-store"
 import { useKafkaStore } from "@/stores/kafka-store"
 import { useWebhookStore } from "@/stores/webhook-store"
-import type { WebhookSubscription } from "@/types/webhook"
+import type { WebhookDelivery, WebhookSubscription } from "@/types/webhook"
+import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
+import {
+  DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
+  type HeaderRow,
+} from "@/lib/webhook-form"
 import type { EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
 import { api, ApiError } from "@/lib/api-client"
 import { formatOrigins, parseOrigins } from "@/lib/websocket-origins"
@@ -115,6 +120,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [whActive, setWhActive] = useState(true)
   const [whFilterExpression, setWhFilterExpression] = useState("")
   const [whCircuitThreshold, setWhCircuitThreshold] = useState(5)
+  const [whHeaders, setWhHeaders] = useState<HeaderRow[]>([])
+  const [whAttempts, setWhAttempts] = useState(String(DEFAULT_RETRY_POLICY.max_attempts))
+  const [whBackoff, setWhBackoff] = useState(formatBackoff(DEFAULT_RETRY_POLICY.backoff_seconds))
+  const [whOrdered, setWhOrdered] = useState(false)
   const [whDeliveriesOpen, setWhDeliveriesOpen] = useState<string | null>(null)
 
   // Metrics state
@@ -416,6 +425,11 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setWhActive(wh.is_active)
       setWhFilterExpression(wh.filter_expression || "")
       setWhCircuitThreshold(wh.circuit_breaker_threshold ?? 5)
+      setWhHeaders(headersToRows(wh.headers))
+      const policy = wh.retry_policy ?? DEFAULT_RETRY_POLICY
+      setWhAttempts(String(policy.max_attempts ?? DEFAULT_RETRY_POLICY.max_attempts))
+      setWhBackoff(formatBackoff(policy.backoff_seconds?.length ? policy.backoff_seconds : DEFAULT_RETRY_POLICY.backoff_seconds))
+      setWhOrdered(wh.ordered ?? false)
     } else {
       setWhEditing(null)
       setWhUrl("")
@@ -424,17 +438,31 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setWhActive(true)
       setWhFilterExpression("")
       setWhCircuitThreshold(5)
+      setWhHeaders([])
+      setWhAttempts(String(DEFAULT_RETRY_POLICY.max_attempts))
+      setWhBackoff(formatBackoff(DEFAULT_RETRY_POLICY.backoff_seconds))
+      setWhOrdered(false)
     }
     setWhDialogOpen(true)
   }
 
   async function handleWhSave() {
     if (!whUrl.trim()) { toast.error(t("webhookUrlRequired")); return }
+    const headers = rowsToHeaders(whHeaders)
+    if ("error" in headers) {
+      toast.error(t(`webhookForm.${headers.error}`, { header: headers.header ?? "" }))
+      return
+    }
+    const retry = parseRetryPolicy(whAttempts, whBackoff)
+    if ("error" in retry) { toast.error(t(`webhookForm.${retry.error}`)); return }
     try {
       const payload = {
         url: whUrl, secret: whSecret, description: whDescription, is_active: whActive,
         filter_expression: whFilterExpression || undefined,
         circuit_breaker_threshold: whCircuitThreshold,
+        headers: headers.headers,
+        retry_policy: retry.policy,
+        ordered: whOrdered,
       }
       if (whEditing) {
         await updateWebhook(id, whEditing.id, payload)
@@ -955,17 +983,17 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                             <Badge variant="secondary">{t("inactive")}</Badge>
                           )}
                           {wh.circuit_status === "closed" && (
-                            <Badge className="bg-emerald-600">{t("kafka.circuitClosed")}</Badge>
+                            <Badge className="bg-emerald-600">{t("circuitClosed")}</Badge>
                           )}
                           {wh.circuit_status === "open" && (
-                            <Badge variant="destructive">{t("kafka.circuitOpen")}</Badge>
+                            <Badge variant="destructive">{t("circuitOpen")}</Badge>
                           )}
                           {wh.circuit_status === "half-open" && (
-                            <Badge className="bg-amber-500 text-white">{t("kafka.circuitHalfOpen")}</Badge>
+                            <Badge className="bg-amber-500 text-white">{t("circuitHalfOpen")}</Badge>
                           )}
                           {wh.consecutive_failures > 0 && (
                             <span className="text-xs text-destructive font-medium">
-                              {wh.consecutive_failures} {t("kafka.consecutiveFailures")}
+                              {wh.consecutive_failures} {t("consecutiveFailures")}
                             </span>
                           )}
                         </div>
@@ -979,13 +1007,13 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                               onClick={async () => {
                                 try {
                                   await api.resetWebhookCircuitBreaker(id, wh.id)
-                                  toast.success(t("kafka.circuitBreakerReset"))
+                                  toast.success(t("circuitBreakerReset"))
                                   fetchWebhooks(id)
                                 } catch {
-                                  toast.error(t("kafka.circuitBreakerResetFailed"))
+                                  toast.error(t("circuitBreakerResetFailed"))
                                 }
                               }}
-                              title={t("kafka.resetCircuitBreaker")}
+                              title={t("resetCircuitBreaker")}
                             >
                               <RotateCcw className="h-4 w-4" />
                             </Button>
@@ -1032,24 +1060,34 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
               <Input value={whDescription} onChange={(e) => setWhDescription(e.target.value)} placeholder={t("webhookDescPlaceholder")} />
             </div>
             <div className="space-y-2">
-              <Label>{t("kafka.filterExpression")}</Label>
+              <Label>{t("filterExpression")}</Label>
               <Input
                 value={whFilterExpression}
                 onChange={(e) => setWhFilterExpression(e.target.value)}
-                placeholder={t("kafka.filterExpressionPlaceholder")}
+                placeholder={t("filterExpressionPlaceholder")}
               />
-              <p className="text-xs text-muted-foreground">{t("kafka.filterExpressionHelp")}</p>
+              <p className="text-xs text-muted-foreground">{t("filterExpressionHelp")}</p>
             </div>
             <div className="space-y-2">
-              <Label>{t("kafka.circuitBreakerThreshold")}</Label>
+              <Label>{t("circuitBreakerThreshold")}</Label>
               <Input
                 type="number"
                 min={1}
                 value={whCircuitThreshold}
                 onChange={(e) => setWhCircuitThreshold(Number(e.target.value) || 5)}
               />
-              <p className="text-xs text-muted-foreground">{t("kafka.circuitBreakerThresholdHelp")}</p>
+              <p className="text-xs text-muted-foreground">{t("circuitBreakerThresholdHelp")}</p>
             </div>
+            <WebhookDeliveryFields
+              headers={whHeaders}
+              onHeadersChange={setWhHeaders}
+              attempts={whAttempts}
+              onAttemptsChange={setWhAttempts}
+              backoff={whBackoff}
+              onBackoffChange={setWhBackoff}
+              ordered={whOrdered}
+              onOrderedChange={setWhOrdered}
+            />
             <div className="flex items-center justify-between">
               <Label>{tc("active")}</Label>
               <Switch checked={whActive} onCheckedChange={setWhActive} />
@@ -1091,28 +1129,30 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                         {d.status === "success" && <Badge className="bg-emerald-600"><CheckCircle2 className="mr-1 h-3 w-3" />{tc("success")}</Badge>}
                         {d.status === "failed" && <Badge variant="destructive"><XCircle className="mr-1 h-3 w-3" />{t("failed")}</Badge>}
                         {d.status === "pending" && <Badge variant="secondary"><Clock className="mr-1 h-3 w-3" />{t("pending")}</Badge>}
+                        {d.status === "skipped" && <Badge variant="outline">{t("webhookForm.skipped")}</Badge>}
+                        <DeliveryDetail delivery={d} />
                       </TableCell>
                       <TableCell className="font-mono text-xs">{d.kafka_partition}:{d.kafka_offset}</TableCell>
                       <TableCell className="font-mono text-xs">{d.last_status_code || "—"}</TableCell>
                       <TableCell>{d.attempts}</TableCell>
                       <TableCell className="text-xs">{new Date(d.created_at).toLocaleString()}</TableCell>
                       <TableCell>
-                        {d.status === "failed" && whDeliveriesOpen && (
+                        {canRetryDelivery(d) && whDeliveriesOpen && (
                           <Button
                             variant="ghost"
                             size="sm"
                             onClick={async () => {
                               try {
                                 await api.retryWebhookDelivery(id, whDeliveriesOpen, d.id)
-                                toast.success(t("kafka.deliveryRetried"))
+                                toast.success(t("deliveryRetried"))
                                 fetchDeliveries(id, whDeliveriesOpen)
                               } catch {
-                                toast.error(t("kafka.deliveryRetryFailed"))
+                                toast.error(t("deliveryRetryFailed"))
                               }
                             }}
                           >
                             <RefreshCw className="mr-1 h-3 w-3" />
-                            {t("kafka.retry")}
+                            {t("retryDelivery")}
                           </Button>
                         )}
                       </TableCell>
@@ -1364,4 +1404,15 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       </div>
     </div>
   )
+}
+
+const DELIVERY_REASONS = new Set(["subscription_inactive", "circuit_open", "no_payload"])
+
+// DeliveryDetail says why a delivery was skipped or failed.
+function DeliveryDetail({ delivery }: { delivery: WebhookDelivery }) {
+  const t = useTranslations("eventApis.webhookForm")
+  const reason = delivery.reason && DELIVERY_REASONS.has(delivery.reason) ? t(`reason_${delivery.reason}`) : null
+  const text = reason ?? (delivery.status === "failed" || delivery.status === "pending" ? delivery.last_error : null)
+  if (!text) return null
+  return <p className="mt-1 max-w-[220px] truncate text-xs text-muted-foreground" title={text}>{text}</p>
 }

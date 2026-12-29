@@ -16,6 +16,14 @@ type Config struct {
 	Server   ServerConfig   `mapstructure:"server"`
 	Database DatabaseConfig `mapstructure:"database"`
 	Kafka    StreamDefaults `mapstructure:"kafka"` // key kept as "kafka" for backward compat with existing config files
+	Webhook  WebhookConfig  `mapstructure:"webhook"`
+}
+
+type WebhookConfig struct {
+	// DeliveryRetentionDays is how long a finished delivery stays in the
+	// delivery log (WEBHOOK_DELIVERY_RETENTION_DAYS). Pending deliveries
+	// stay until they finish.
+	DeliveryRetentionDays int `mapstructure:"delivery_retention_days"`
 }
 
 type ServerConfig struct {
@@ -65,7 +73,13 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("WEBSOCKET_MAX_MESSAGE_BYTES must be between %d and %d, not %d",
 			MinWebSocketMaxMessageBytes, MaxWebSocketMaxMessageBytes, n)
 	}
-	return c.Kafka.validate()
+	if err := c.Kafka.validate(); err != nil {
+		return err
+	}
+	if d := c.Webhook.DeliveryRetentionDays; d < 1 || d > 365 {
+		return fmt.Errorf("WEBHOOK_DELIVERY_RETENTION_DAYS must be between 1 and 365, got %d", d)
+	}
+	return nil
 }
 
 // validate checks the stream settings. The errors name the environment
@@ -162,6 +176,7 @@ func Load() (*Config, error) {
 	v.SetDefault("kafka.heartbeat_ms", 3000)
 	v.SetDefault("kafka.max_message_bytes", 1048576)
 	v.SetDefault("kafka.sse_keepalive_ms", 15000)
+	v.SetDefault("webhook.delivery_retention_days", 7)
 
 	// Every key can be set from the environment, in upper case with "_"
 	// for "." (KAFKA_SSE_KEEPALIVE_MS for kafka.sse_keepalive_ms). Keys

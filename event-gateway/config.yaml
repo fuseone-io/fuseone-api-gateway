@@ -17,3 +17,7 @@ kafka:
   heartbeat_ms: 3000
   max_message_bytes: 1048576
   sse_keepalive_ms: 15000
+
+webhook:
+  # finished deliveries kept in the delivery log, in days (1-365)
+  delivery_retention_days: 7

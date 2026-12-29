@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -89,9 +90,11 @@ func main() {
 	permRepo := repository.NewPermissionRepository(pool, logger)
 	access := egmw.NewAccess(cfg.Server.GatewayKey, logger)
 
-	// Webhook engine
+	// Webhooks: the engine records each message's deliveries, the sender
+	// sends them, and the janitor deletes the finished ones.
 	webhookRepo := repository.NewWebhookRepository(pool, logger)
-	webhookEngine := webhook.NewEngine(configMgr, webhookRepo, collector, logger)
+	webhookSender := webhook.NewSender(webhookRepo, collector, logger)
+	webhookEngine := webhook.NewEngine(configMgr, webhookRepo, webhookSender, logger)
 
 	// Start PostgreSQL LISTEN for config changes
 	pgListener := repository.NewPGListener(pool, logger)
@@ -120,7 +123,14 @@ func main() {
 	reloadAccess := coalesce(ctx, func() { loadAccessRules(ctx, permRepo, access, logger) })
 	go pgListener.ListenAndResync(ctx, "event_api_permission_changed", reloadAccess, func(string) { reloadAccess() })
 
-	// Start webhook delivery engine
+	// Start webhook delivery
+	var webhooksDone sync.WaitGroup
+	webhooksDone.Add(2)
+	go func() { defer webhooksDone.Done(); webhookSender.Run(ctx) }()
+	go func() {
+		defer webhooksDone.Done()
+		webhook.RunJanitor(ctx, webhookRepo, time.Duration(cfg.Webhook.DeliveryRetentionDays)*24*time.Hour, logger)
+	}()
 	go webhookEngine.Start(ctx)
 
 	// HTTP Router
@@ -187,6 +197,8 @@ func main() {
 		logger.Error("server shutdown", zap.Error(err))
 	}
 
+	// Deliveries being sent are left to their lease.
+	webhooksDone.Wait()
 	providerPool.Close()
 	logger.Info("event gateway stopped")
 }
