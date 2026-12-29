@@ -73,11 +73,12 @@ import type { WebhookDelivery, WebhookSubscription } from "@/types/webhook"
 import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
 import { EventApiPolicies } from "@/components/events/event-api-policies"
 import { samePolicies, toPolicies, type Policies } from "@/lib/event-api-policies"
+import { eventApiForm, shouldLoadForm, type EventApiForm } from "@/lib/event-api-form"
 import {
   DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
   type HeaderRow,
 } from "@/lib/webhook-form"
-import type { EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
+import type { EventApi, EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
 import { api } from "@/lib/api-client"
 import { toast } from "sonner"
 import Link from "next/link"
@@ -348,25 +349,47 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     }
   }, [currentEventApi?.status, fetchMetricsSummary, fetchConsumerGroups])
 
-  useEffect(() => {
-    if (currentEventApi) {
-      setName(currentEventApi.name)
-      setDescription(currentEventApi.description)
-      setSlug(currentEventApi.slug)
-      setKafkaConnectionId(currentEventApi.kafka_connection_id)
-      setTopicName(currentEventApi.topic_name)
-      setContextPath(currentEventApi.context_path)
-      setConsumerGroupPrefix(currentEventApi.consumer_group_prefix)
-      setAutoOffsetReset(currentEventApi.auto_offset_reset)
-      setRestProduce(currentEventApi.rest_produce)
-      setRestConsume(currentEventApi.rest_consume)
-      setSseEnabled(currentEventApi.sse_enabled)
-      setWebsocketEnabled(currentEventApi.websocket_enabled)
-      setWebhookEnabled(currentEventApi.webhook_enabled)
-      setSchemaValidation(currentEventApi.schema_validation)
-      setPlugins(toPolicies(currentEventApi.plugins))
-    }
-  }, [currentEventApi])
+  // The settings in edit, as the update takes them.
+  const form: EventApiForm = {
+    name, description, slug,
+    kafka_connection_id: kafkaConnectionId,
+    topic_name: topicName,
+    context_path: contextPath,
+    consumer_group_prefix: consumerGroupPrefix,
+    auto_offset_reset: autoOffsetReset,
+    rest_produce: restProduce,
+    rest_consume: restConsume,
+    sse_enabled: sseEnabled,
+    websocket_enabled: websocketEnabled,
+    webhook_enabled: webhookEnabled,
+    schema_validation: schemaValidation,
+    plugins,
+  }
+  function loadForm(ea: EventApi) {
+    const f = eventApiForm(ea)
+    setName(f.name)
+    setDescription(f.description)
+    setSlug(f.slug)
+    setKafkaConnectionId(f.kafka_connection_id)
+    setTopicName(f.topic_name)
+    setContextPath(f.context_path)
+    setConsumerGroupPrefix(f.consumer_group_prefix)
+    setAutoOffsetReset(f.auto_offset_reset)
+    setRestProduce(f.rest_produce)
+    setRestConsume(f.rest_consume)
+    setSseEnabled(f.sse_enabled)
+    setWebsocketEnabled(f.websocket_enabled)
+    setWebhookEnabled(f.webhook_enabled)
+    setSchemaValidation(f.schema_validation)
+    setPlugins(f.plugins)
+  }
+  // A deploy, an undeploy or a promotion replace the stored Event API: the
+  // form loads it only while it has no edits, or when it is another one.
+  const [loaded, setLoaded] = useState<EventApi | null>(null)
+  if (currentEventApi && currentEventApi !== loaded) {
+    setLoaded(currentEventApi)
+    if (shouldLoadForm(currentEventApi, loaded, form)) loadForm(currentEventApi)
+  }
 
   async function handleSave() {
     if (!name.trim()) { toast.error(tf("nameRequired")); return }
@@ -375,21 +398,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
 
     setSaving(true)
     try {
-      await updateEventApi(id, {
-        name, description, slug,
-        kafka_connection_id: kafkaConnectionId,
-        topic_name: topicName,
-        context_path: contextPath,
-        consumer_group_prefix: consumerGroupPrefix,
-        auto_offset_reset: autoOffsetReset,
-        rest_produce: restProduce,
-        rest_consume: restConsume,
-        sse_enabled: sseEnabled,
-        websocket_enabled: websocketEnabled,
-        webhook_enabled: webhookEnabled,
-        schema_validation: schemaValidation,
-        plugins,
-      })
+      const saved = await updateEventApi(id, form)
+      // The form now holds what was saved.
+      setLoaded(saved)
+      loadForm(saved)
       toast.success(tf("updated"))
     } catch {
       toast.error(tf("saveFailed"))
