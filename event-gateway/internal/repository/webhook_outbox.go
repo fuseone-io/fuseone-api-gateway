@@ -64,23 +64,31 @@ func (r *WebhookRepository) Enqueue(ctx context.Context, deliveries []NewDeliver
 
 // ClaimDue takes up to limit pending deliveries that are due, and holds
 // them for lease: a sender that stops before marking one leaves it due
-// again after the lease. On ordered subscriptions only the oldest pending
-// delivery of each lane is due.
+// again after the lease. An ordered delivery holds its lane through
+// automatic retries and lease changes. A manual retry may restore an
+// older pending row, but it cannot preempt the current holder.
 func (r *WebhookRepository) ClaimDue(ctx context.Context, limit int, lease time.Duration) ([]OutboxDelivery, error) {
 	rows, err := r.pool.Query(ctx, `
-		UPDATE webhook_deliveries d SET next_retry_at = now() + make_interval(secs => $2)
-		WHERE d.id IN (
-			SELECT c.id FROM webhook_deliveries c
+		UPDATE webhook_deliveries d
+		SET next_retry_at = now() + make_interval(secs => $2), holds_lane = picked.ordered
+		FROM (
+			SELECT c.id, s.ordered FROM webhook_deliveries c
 			JOIN webhook_subscriptions s ON s.id = c.subscription_id
 			WHERE c.status = 'pending' AND c.next_retry_at <= now()
-			  AND (NOT s.ordered OR NOT EXISTS (
-				SELECT 1 FROM webhook_deliveries e
-				WHERE e.subscription_id = c.subscription_id AND e.status = 'pending'
-				  AND sha256(coalesce(e.ordering_key, ''::bytea)) = sha256(coalesce(c.ordering_key, ''::bytea))
-				  AND e.ordering_key IS NOT DISTINCT FROM c.ordering_key AND e.seq < c.seq))
+			  AND (NOT s.ordered OR c.holds_lane OR (
+				NOT EXISTS (
+					SELECT 1 FROM webhook_deliveries h
+					WHERE h.subscription_id = c.subscription_id AND h.holds_lane
+					  AND sha256(coalesce(h.ordering_key, ''::bytea)) = sha256(coalesce(c.ordering_key, ''::bytea)))
+				AND NOT EXISTS (
+					SELECT 1 FROM webhook_deliveries e
+					WHERE e.subscription_id = c.subscription_id AND e.status = 'pending'
+					  AND sha256(coalesce(e.ordering_key, ''::bytea)) = sha256(coalesce(c.ordering_key, ''::bytea))
+					  AND e.ordering_key IS NOT DISTINCT FROM c.ordering_key AND e.seq < c.seq)))
 			ORDER BY c.next_retry_at, c.seq
 			LIMIT $1
-			FOR UPDATE OF c SKIP LOCKED)
+			FOR UPDATE OF c SKIP LOCKED) picked
+		WHERE d.id = picked.id
 		RETURNING d.id, d.subscription_id, d.event_api_id, d.attempts, d.payload, d.next_retry_at`,
 		limit, lease.Seconds())
 	if err != nil {
@@ -95,7 +103,16 @@ func (r *WebhookRepository) ClaimDue(ctx context.Context, limit int, lease time.
 		}
 		out = append(out, d)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		// A concurrent claim saw a different head while a manual retry
+		// committed. The unique index rolled back the entire statement.
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "idx_webhook_deliveries_holder" {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return out, nil
 }
 
 func statusOrNull(code int) *int {
@@ -126,7 +143,7 @@ func checkClaim(tag pgconn.CommandTag, err error) error {
 func (r *WebhookRepository) MarkDelivered(ctx context.Context, d OutboxDelivery, statusCode int) error {
 	return checkClaim(r.pool.Exec(ctx, `UPDATE webhook_deliveries
 		SET status = 'success', attempts = attempts + 1, last_status_code = $2, last_error = NULL,
-		    next_retry_at = NULL, completed_at = now(), payload = NULL
+		    next_retry_at = NULL, completed_at = now(), payload = NULL, holds_lane = false
 		WHERE id = $1 AND status = 'pending' AND next_retry_at = $3
 			AND attempts = $4`, d.ID, statusOrNull(statusCode), d.LeaseUntil, d.Attempts))
 }
@@ -144,7 +161,7 @@ func (r *WebhookRepository) MarkRetry(ctx context.Context, d OutboxDelivery, sta
 func (r *WebhookRepository) MarkFailed(ctx context.Context, d OutboxDelivery, statusCode int, errMsg string) error {
 	return checkClaim(r.pool.Exec(ctx, `UPDATE webhook_deliveries
 		SET status = 'failed', attempts = attempts + 1, last_status_code = $2, last_error = $3,
-		    next_retry_at = NULL, completed_at = now()
+		    next_retry_at = NULL, completed_at = now(), holds_lane = false
 		WHERE id = $1 AND status = 'pending' AND next_retry_at = $4
 			AND attempts = $5`, d.ID, statusOrNull(statusCode), errMsg, d.LeaseUntil, d.Attempts))
 }
@@ -153,7 +170,7 @@ func (r *WebhookRepository) MarkFailed(ctx context.Context, d OutboxDelivery, st
 // body stays for a manual retry.
 func (r *WebhookRepository) MarkSkipped(ctx context.Context, d OutboxDelivery, reason string) error {
 	return checkClaim(r.pool.Exec(ctx, `UPDATE webhook_deliveries
-		SET status = 'skipped', reason = $2, next_retry_at = NULL, completed_at = now()
+		SET status = 'skipped', reason = $2, next_retry_at = NULL, completed_at = now(), holds_lane = false
 		WHERE id = $1 AND status = 'pending' AND next_retry_at = $3
 			AND attempts = $4`, d.ID, reason, d.LeaseUntil, d.Attempts))
 }

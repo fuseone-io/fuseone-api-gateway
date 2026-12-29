@@ -83,7 +83,11 @@ func outboxDB(t *testing.T) *pgxpool.Pool {
 			seq BIGSERIAL,
 			payload BYTEA,
 			ordering_key BYTEA,
-			reason TEXT)`); err != nil {
+			holds_lane BOOLEAN NOT NULL DEFAULT false,
+			reason TEXT);
+		CREATE UNIQUE INDEX idx_webhook_deliveries_holder
+			ON webhook_deliveries (subscription_id, sha256(coalesce(ordering_key, ''::bytea)))
+			WHERE holds_lane`); err != nil {
 		t.Fatal(err)
 	}
 	return db
