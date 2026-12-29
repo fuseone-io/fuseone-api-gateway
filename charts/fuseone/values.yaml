@@ -211,7 +211,8 @@ eventGateway:
     dbName: ""
     dbSSLMode: ""
     # Prometheus metrics (/metrics, without authentication) on a listener
-    # of its own, never published by fuseone-gw; "0" turns it off.
+    # of its own. Set "0" to turn it off. With a LoadBalancer or NodePort
+    # Service, the chart puts metrics on a separate ClusterIP Service.
     metricsPort: "9464"
     # Days the console's per-minute samples stay (1-365). Every replica
     # writes its own samples; the console adds them up.

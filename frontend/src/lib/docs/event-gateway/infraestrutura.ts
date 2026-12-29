@@ -83,7 +83,7 @@ nats:
 | \`METRICS_RETENTION_DAYS\` | \`30\` | Dias que as amostras por minuto do console ficam guardadas, de 1 a 365 |
 | \`METRICS_INSTANCE\` | nome do host | Nome das amostras desta réplica; no Kubernetes, o nome do pod |
 | \`LOG_ACCESS\` | \`true\` | Uma linha de log por requisição |
-| \`OTEL_EXPORTER_OTLP_ENDPOINT\` | — | Endpoint OTLP/HTTP dos traces (por exemplo \`http://otel-collector:4318\`); sem ele, nenhum trace é enviado |
+| \`OTEL_EXPORTER_OTLP_ENDPOINT\` | — | Endpoint OTLP/HTTP dos traces (por exemplo \`http://otel-collector:4318\`); também é possível definir apenas \`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT\` |
 
 Cada chave do \`config.yaml\` opcional (em \`/etc/event-gateway\`) também vem do ambiente, em maiúsculas e com \`_\` no lugar de \`.\`: \`kafka.sse_keepalive_ms\` é \`KAFKA_SSE_KEEPALIVE_MS\`. O Event Gateway não inicia com um valor fora da faixa.
 
@@ -139,15 +139,15 @@ O chart cria automaticamente:
     {
       id: "observabilidade",
       title: "Métricas, logs e traces",
-      body: `**Métricas Prometheus.** Cada réplica expõe \`/metrics\` na porta \`METRICS_PORT\` (9464), num listener separado e sem autenticação: mantenha a porta privada. O API Gateway não publica essa porta. No Helm, o pod traz as anotações \`prometheus.io/*\`. Os contadores só crescem e a leitura não os zera. Todas as séries têm o rótulo \`event_api_id\`.
+      body: `**Métricas Prometheus.** Cada réplica expõe \`/metrics\` na porta \`METRICS_PORT\` (9464), num listener separado e sem autenticação: mantenha a porta privada. O API Gateway não publica essa porta. No Helm, o pod traz as anotações \`prometheus.io/*\`. Se o Service for \`LoadBalancer\` ou \`NodePort\`, as métricas ficam em um Service \`ClusterIP\` separado. Os contadores só crescem e a leitura não os zera. Todas as séries têm o rótulo \`event_api_id\`.
 
 | Família | Tipo | O que mede |
 |---------|------|------------|
 | \`fuseone_event_gateway_produce_requests_total\` | counter | REST Produce enviados ao broker |
 | \`fuseone_event_gateway_produce_errors_total\` | counter | REST Produce que o broker recusou ou não respondeu |
 | \`fuseone_event_gateway_produce_duration_seconds\` | histogram | Tempo de resposta do broker a um REST Produce |
-| \`fuseone_event_gateway_consume_requests_total\` | counter | REST Consume respondidos |
-| \`fuseone_event_gateway_consume_messages_total\` | counter | Mensagens entregues pelo REST Consume |
+| \`fuseone_event_gateway_consume_requests_total\` | counter | Respostas REST Consume enviadas com sucesso até o \`Flush\` |
+| \`fuseone_event_gateway_consume_messages_total\` | counter | Mensagens nessas respostas, mesmo se o commit posterior no broker falhar |
 | \`fuseone_event_gateway_sse_sessions\` | gauge | Streams SSE abertos agora |
 | \`fuseone_event_gateway_sse_sessions_total\` | counter | Streams SSE abertos |
 | \`fuseone_event_gateway_sse_messages_total\` | counter | Mensagens enviadas por SSE |
@@ -157,7 +157,7 @@ O chart cria automaticamente:
 | \`fuseone_event_gateway_webhook_deliveries_total\` | counter | Entregas de webhook concluídas, por \`result\`: \`delivered\` ou \`failed\` (após a última tentativa) |
 | \`fuseone_event_gateway_webhook_attempt_duration_seconds\` | histogram | Tempo de resposta do endpoint a cada tentativa |
 | \`fuseone_event_gateway_broker_errors_total\` | counter | Falhas do broker, por \`operation\`: \`publish\` (REST Produce e publicação WebSocket), \`fetch\` (REST Consume) e \`subscribe\` (SSE e WebSocket) |
-| \`fuseone_event_gateway_event_api_info\` | gauge | Vale 1 para cada Event API carregada, com os rótulos \`event_api\` (slug) e \`connection_type\` |
+| \`fuseone_event_gateway_event_api_info\` | gauge | Vale 1 para cada Event API ativa carregada, mesmo se o provider ainda estiver indisponível, com os rótulos \`event_api\` (slug) e \`connection_type\` |
 
 Os histogramas vão de 1 ms a 10 s. Para ver o slug junto da métrica, use \`event_api_info\`:
 
@@ -170,11 +170,11 @@ sum by (event_api) (
 
 Cada réplica expõe o seu \`event_api_info\`. Por isso o \`on\` inclui \`job\` e \`instance\`, os rótulos que o Prometheus dá a cada alvo coletado: só com \`event_api_id\`, duas réplicas fazem a consulta falhar.
 
-**Gráficos do console.** A cada minuto, cada réplica grava no PostgreSQL o que contou naquele minuto, e o console soma todas as réplicas. Se uma gravação falha, o minuto seguinte leva o que faltou. As amostras ficam \`METRICS_RETENTION_DAYS\` dias (30 por padrão).
+**Resumo do console.** A página da Event API mostra as últimas 24 horas. Cada réplica grava uma amostra por minuto no PostgreSQL. Use um \`METRICS_INSTANCE\` distinto por réplica. Para SSE e WebSocket, o console soma as conexões abertas em todas as réplicas a cada minuto e mostra o pico de cada protocolo. Se uma gravação falha, os contadores pendentes ficam em memória até a próxima gravação bem-sucedida e podem se perder se o processo terminar. Cada réplica apaga as amostras mais antigas que \`METRICS_RETENTION_DAYS\` dias (30 por padrão) ao iniciar e a cada hora.
 
-**Logs de acesso.** Cada requisição gera uma linha \`request\` com \`request_id\`, \`method\`, \`route\`, \`path\` (sem a query string), \`status\`, \`bytes\`, \`duration\`, \`remote_ip\`, o \`trace_id\` do \`traceparent\` recebido e, com traces ligados, o \`span_id\` da requisição. As sondas \`/health\` não geram linha. O \`X-Request-ID\` do API Gateway é mantido quando tem até 128 caracteres ASCII visíveis, sem espaços. Caso contrário, o Event Gateway gera um novo. Uma sessão SSE ou WebSocket gera a linha ao terminar, com a duração da sessão. \`LOG_ACCESS=false\` desliga essas linhas.
+**Logs de acesso.** Cada requisição gera uma linha \`request\` com \`request_id\`, \`method\`, \`route\`, \`path\` (sem a query string), \`status\`, \`bytes\`, \`duration\` e \`remote_ip\`. O \`trace_id\` aparece quando há um contexto de trace válido, e o \`span_id\` quando o servidor grava o span. As sondas \`GET /health\` e \`GET /health/live\` não geram logs de acesso nem traces. O \`X-Request-ID\` do API Gateway é mantido quando tem até 128 caracteres ASCII visíveis, sem espaços. Caso contrário, o Event Gateway gera um novo. Uma sessão SSE ou WebSocket gera a linha ao terminar, com a duração da sessão. \`LOG_ACCESS=false\` desliga essas linhas.
 
-**Traces.** O Event Gateway continua o trace do \`traceparent\` que o API Gateway envia. A requisição vira um span de servidor, e cada chamada ao broker um span filho: \`send <tópico>\` no REST Produce e \`receive <tópico>\` no REST Consume. Os spans saem por OTLP/HTTP quando \`OTEL_EXPORTER_OTLP_ENDPOINT\` (ou \`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT\`) está definida. As outras variáveis \`OTEL_*\` também valem, como \`OTEL_EXPORTER_OTLP_HEADERS\`, \`OTEL_TRACES_SAMPLER\` e \`OTEL_SERVICE_NAME\` (padrão \`fuseone-event-gateway\`). Por padrão, o Event Gateway segue a decisão de amostragem do API Gateway. Sem endpoint, nenhum span é gravado, mas o \`trace_id\` recebido continua no log de acesso.`,
+**Traces.** O Event Gateway continua o trace do \`traceparent\` que o API Gateway envia. A requisição gera um span de servidor. O REST Produce gera um span filho \`send <tópico>\` e o REST Consume gera \`receive <tópico>\` para a chamada ao broker. Os spans saem por OTLP/HTTP quando \`OTEL_EXPORTER_OTLP_ENDPOINT\` (ou \`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT\`) está definida. \`OTEL_SDK_DISABLED=true\` desliga a gravação e a exportação mesmo com endpoint configurado. O SDK também lê \`OTEL_EXPORTER_OTLP_HEADERS\`, \`OTEL_TRACES_SAMPLER\` e \`OTEL_SERVICE_NAME\` (padrão \`fuseone-event-gateway\`). Por padrão, o Event Gateway segue a decisão de amostragem do API Gateway. Sem endpoint, nenhum span é gravado, mas o \`trace_id\` recebido continua no log de acesso.`,
     },
   ],
 }

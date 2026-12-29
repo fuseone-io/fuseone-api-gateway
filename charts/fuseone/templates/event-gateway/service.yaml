@@ -17,7 +17,7 @@ spec:
       protocol: TCP
       name: http
     {{- $metricsPort := include "fuseone.eventGateway.metricsPort" . }}
-    {{- if ne $metricsPort "0" }}
+    {{- if and (ne $metricsPort "0") (eq .Values.eventGateway.service.type "ClusterIP") }}
     - port: {{ $metricsPort }}
       targetPort: metrics
       protocol: TCP

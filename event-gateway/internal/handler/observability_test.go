@@ -4,9 +4,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -119,6 +121,44 @@ func TestConsumeSpan(t *testing.T) {
 	}
 }
 
+// A failed write or flush returns no batch. A redelivery that succeeds
+// should appear just once in both Prometheus and the console.
+func TestConsumeCountsOnlyFlushedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		w    http.ResponseWriter
+	}{
+		{"write", &failingWriter{}},
+		{"flush", failedFlush{httptest.NewRecorder()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := metrics.NewCollector()
+			log := zap.NewNop()
+			_, tp := recorder(t)
+			h := egmw.Observe(log, tp.Tracer("test"), true)(http.HandlerFunc(NewConsumeHandler(c, 100, log).Handle))
+			a := &acks{}
+			p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(1), a.msg(2)}}
+			r := deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p)
+			id := egmw.EventAPIFromContext(r.Context()).ID
+			ctr := c.For(id)
+			h.ServeHTTP(tc.w, r)
+			if a.committed || !a.closed || ctr.ConsumeTotal.Load() != 0 || ctr.ConsumeMessages.Load() != 0 {
+				t.Errorf("failed response: committed=%v closed=%v requests=%d messages=%d",
+					a.committed, a.closed, ctr.ConsumeTotal.Load(), ctr.ConsumeMessages.Load())
+			}
+
+			p.acks = &acks{}
+			r = deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p)
+			egmw.EventAPIFromContext(r.Context()).ID = id
+			h.ServeHTTP(httptest.NewRecorder(), r)
+			if !p.acks.committed || ctr.ConsumeTotal.Load() != 1 || ctr.ConsumeMessages.Load() != 2 {
+				t.Errorf("after redelivery: committed=%v requests=%d messages=%d",
+					p.acks.committed, ctr.ConsumeTotal.Load(), ctr.ConsumeMessages.Load())
+			}
+		})
+	}
+}
+
 // The broker's failures are counted by operation, in every protocol.
 func TestBrokerErrorsAreCounted(t *testing.T) {
 	c := metrics.NewCollector()
@@ -170,6 +210,36 @@ func TestSessionsAreCounted(t *testing.T) {
 	ctr := c.For(id)
 	if ctr.SSESessions.Load() != 1 || ctr.SSEActive.Load() != 0 || ctr.SSEMessagesSent.Load() != 1 {
 		t.Fatalf("sse: sessions %d active %d messages %d", ctr.SSESessions.Load(), ctr.SSEActive.Load(), ctr.SSEMessagesSent.Load())
+	}
+}
+
+// The first flush commits a 200 on the transport. The wrapper must
+// already know it when it sees the first event.
+func TestObservedSSEWritesHeadersOnce(t *testing.T) {
+	a := &acks{}
+	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(1)}}
+	api := egmw.EventAPIFromContext(deliveryRequest(t, http.MethodGet, "", p).Context())
+	_, tp := recorder(t)
+	h := egmw.Observe(zap.NewNop(), tp.Tracer("test"), true)(http.HandlerFunc(sse().Handle))
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), egmw.CtxKeyEventAPI, api)))
+	}))
+	var warnings bytes.Buffer
+	srv.Config.ErrorLog = log.New(&warnings, "", 0)
+	srv.Start()
+	t.Cleanup(srv.Close)
+	resp, err := srv.Client().Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	srv.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("event: message")) || a.acked() != "[1]" {
+		t.Fatalf("status %d, body %q, ack %s, error %v", resp.StatusCode, body, a.acked(), err)
+	}
+	if warnings.Len() != 0 {
+		t.Fatal(warnings.String())
 	}
 }
 

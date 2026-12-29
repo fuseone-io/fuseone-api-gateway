@@ -295,6 +295,42 @@ jobs:
           grep -q '"team": "events"' <<<"$out"
           grep -q 'METRICS_PORT: "0"' <<<"$out"
 
+      - name: Template test - preserve explicit Event Gateway settings
+        run: |
+          cd charts/fuseone
+          eg=(--set eventGateway.enabled=true --set eventGateway.secrets.gatewayKeySecret=eg-key)
+          out=$(helm template fuseone . "${eg[@]}" -s templates/event-gateway/configmap.yaml \
+            --set eventGateway.config.accessLog=false --set eventGateway.config.metricsRetentionDays=0)
+          grep -q 'LOG_ACCESS: "false"' <<<"$out"
+          # Let the gateway reject zero retention, as for METRICS_RETENTION_DAYS=0.
+          grep -q 'METRICS_RETENTION_DAYS: "0"' <<<"$out"
+          out=$(helm template fuseone . "${eg[@]}" -s templates/event-gateway/configmap.yaml)
+          grep -q 'LOG_ACCESS: "true"' <<<"$out"
+          grep -q 'METRICS_RETENTION_DAYS: "30"' <<<"$out"
+
+      - name: Template test - keep Event Gateway metrics on an internal Service
+        run: |
+          cd charts/fuseone
+          for service in LoadBalancer NodePort; do
+            args=(edge . --set eventGateway.enabled=true --set eventGateway.secrets.gatewayKeySecret=eg-key
+              --set eventGateway.service.type="$service" --set eventGateway.service.annotations.external=yes
+              --set eventGateway.config.metricsPort=9465)
+            public=$(helm template "${args[@]}" -s templates/event-gateway/service.yaml)
+            grep -q "type: $service" <<<"$public"
+            grep -q 'targetPort: http$' <<<"$public"
+            if grep -qE 'targetPort: metrics|port: 9465' <<<"$public"; then
+              echo "$service publishes Event Gateway metrics" >&2
+              exit 1
+            fi
+            internal=$(helm template "${args[@]}" -s templates/event-gateway/metrics-service.yaml)
+            grep -q 'type: ClusterIP' <<<"$internal"
+            grep -q 'port: 9465' <<<"$internal"
+            grep -q 'targetPort: metrics' <<<"$internal"
+            if grep -q 'external:' <<<"$internal"; then exit 1; fi
+            off=$(helm template "${args[@]}" --set eventGateway.config.metricsPort=0)
+            if grep -q 'templates/event-gateway/metrics-service.yaml' <<<"$off"; then exit 1; fi
+          done
+
       - name: Template test - Event Gateway internal token (Event Gateway and backend)
         run: |
           cd charts/fuseone

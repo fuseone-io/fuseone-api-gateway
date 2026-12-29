@@ -31,7 +31,7 @@ var traceContext = propagation.TraceContext{}
 func Observe(logger *zap.Logger, tracer trace.Tracer, access bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if strings.HasPrefix(r.URL.Path, "/health") {
+			if r.Method == http.MethodGet && (r.URL.Path == "/health" || r.URL.Path == "/health/live") {
 				next.ServeHTTP(w, r)
 				return
 			}

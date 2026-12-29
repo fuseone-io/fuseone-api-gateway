@@ -14,7 +14,8 @@ import (
 	"github.com/google/uuid"
 )
 
-// APIInfo names an Event API this replica serves, for the info metric.
+// APIInfo names an active Event API loaded by this replica, even while
+// the connection's provider is still unavailable.
 type APIInfo struct {
 	ID             uuid.UUID
 	Slug           string
@@ -152,7 +153,7 @@ func write(b *bytes.Buffer, c *Collector, apis func() []APIInfo) {
 	}
 
 	name := prefix + "event_api_info"
-	header(b, name, "The Event APIs this replica serves: their slug and connection type.", "gauge")
+	header(b, name, "Active Event APIs loaded by this replica, with slug and connection type.", "gauge")
 	if apis == nil {
 		return
 	}
