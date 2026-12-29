@@ -21,7 +21,7 @@ func TestAPIFieldsCarryNoLegacyNames(t *testing.T) {
 	}{
 		"api definition": {&ApiDefinition{ServiceID: &svc, RouteIDs: ids}, []string{`"service_id":"svc-1"`, `"route_ids":["r1"]`}},
 		"deployment":     {&ApiDeployment{ServiceID: &svc, RouteIDs: ids}, []string{`"service_id":"svc-1"`, `"route_ids":["r1"]`}},
-		"event api":      {&EventApi{RouteIDs: ids, Plugins: json.RawMessage(`{}`)}, []string{`"route_ids":["r1"]`, `"plugins":{}`}},
+		"event api":      {&EventApi{Plugins: json.RawMessage(`{}`), Deployments: []EventApiDeployment{{RouteIDs: ids}}}, []string{`"route_ids":["r1"]`, `"plugins":{}`}},
 		"environment":    {&Environment{MetricsURL: "http://gw:9091"}, []string{`"metrics_url":"http://gw:9091"`}},
 	} {
 		raw, err := json.Marshal(tc.value)

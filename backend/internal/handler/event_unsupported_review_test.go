@@ -42,7 +42,7 @@ func TestReview128EventRedeploy(t *testing.T) {
 	store := repository.NewGatewayConfigRepository(pool)
 	reg := service.NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), log)
 	reg.SetStore(store)
-	h := NewEventApiHandler(repo, service.NewEventApiDeployer(repo, reg, "", log), middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
+	h := NewEventApiHandler(repo, service.NewEventApiDeployer(repo, repository.NewApiDeploymentRepository(pool), reg, "", log), middleware.NewAuditLogger(repository.NewAuditRepository(pool), log))
 	r := gin.New()
 	r.Use(func(c *gin.Context) {
 		c.Set(string(middleware.UserIDKey), user)
@@ -80,7 +80,7 @@ func TestReview128EventRedeploy(t *testing.T) {
 		}
 		deploy(http.StatusUnprocessableEntity)
 		current, err := repo.GetByID(ctx, id)
-		if err != nil || current == nil || !bytes.Equal(current.RouteIDs, original.RouteIDs) {
+		if err != nil || current == nil || len(current.Deployments) != 1 || !bytes.Equal(current.Deployments[0].RouteIDs, original.Deployments[0].RouteIDs) {
 			t.Errorf("%s: deployment IDs changed", key)
 		}
 		after, err := store.List(ctx, env, "routes")

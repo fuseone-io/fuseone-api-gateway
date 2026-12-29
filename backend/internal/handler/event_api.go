@@ -6,7 +6,11 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
+	"slices"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -70,15 +74,47 @@ type eventPluginFields struct {
 }
 
 func (p *eventPluginFields) normalizePlugins(c *gin.Context) bool {
-	if p.LegacyPlugins == nil {
-		return true
+	if p.LegacyPlugins != nil {
+		if p.Plugins != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "plugins and apisix_plugins cannot be supplied together"}})
+			return false
+		}
+		p.Plugins = p.LegacyPlugins
 	}
 	if p.Plugins != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "plugins and apisix_plugins cannot be supplied together"}})
-		return false
+		if err := checkEventPlugins(p.Plugins); err != nil {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_PLUGINS", err.Error()))
+			return false
+		}
 	}
-	p.Plugins = p.LegacyPlugins
 	return true
+}
+
+// reservedEventPlugins are set by the Event API's routes themselves.
+var reservedEventPlugins = map[string]string{
+	"proxy-rewrite": "its routes set their own, which maps the path to the Event Gateway and adds its key",
+}
+
+// checkEventPlugins accepts an object of plugin configurations, each an
+// object, without the plugins the routes reserve.
+func checkEventPlugins(raw json.RawMessage) error {
+	var plugins map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &plugins); err != nil || plugins == nil {
+		return errors.New("plugins must be an object of plugin configurations")
+	}
+	for _, name := range slices.Sorted(maps.Keys(plugins)) {
+		if name == "" {
+			return errors.New("plugins: a plugin needs a name")
+		}
+		if why, ok := reservedEventPlugins[name]; ok {
+			return fmt.Errorf("plugins: %s cannot be set on an Event API: %s", name, why)
+		}
+		var config map[string]json.RawMessage
+		if err := json.Unmarshal(plugins[name], &config); err != nil || config == nil {
+			return fmt.Errorf("plugins: the configuration of %s must be an object", name)
+		}
+	}
+	return nil
 }
 
 type createEventApiRequest struct {
@@ -91,8 +127,11 @@ type createEventApiRequest struct {
 	RestConsume       *bool     `json:"rest_consume"`
 	SSEEnabled        *bool     `json:"sse_enabled"`
 	WebsocketEnabled  *bool     `json:"websocket_enabled"`
-	WebhookEnabled    *bool     `json:"webhook_enabled"`
-	ContextPath       string    `json:"context_path"`
+	WebsocketPublish  *bool     `json:"websocket_publish"`
+	// WebsocketAllowedOrigins: see normalizeWebSocketOrigins.
+	WebsocketAllowedOrigins []string `json:"websocket_allowed_origins"`
+	WebhookEnabled          *bool    `json:"webhook_enabled"`
+	ContextPath             string   `json:"context_path"`
 	eventPluginFields
 	ConsumerGroupPrefix string `json:"consumer_group_prefix"`
 	AutoOffsetReset     string `json:"auto_offset_reset"`
@@ -111,6 +150,10 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(req.Slug) == "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+		return
+	}
 	contextPath := req.ContextPath
 	if contextPath == "" {
 		contextPath = "/events"
@@ -128,6 +171,12 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	origins, err := normalizeWebSocketOrigins(req.WebsocketAllowedOrigins)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+
 	plugins := req.Plugins
 	if plugins == nil {
 		plugins = json.RawMessage(`{}`)
@@ -139,23 +188,29 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 	}
 
 	ea := &model.EventApi{
-		Name:                req.Name,
-		Description:         req.Description,
-		Slug:                req.Slug,
-		KafkaConnectionID:   req.KafkaConnectionID,
-		TopicName:           req.TopicName,
-		RestProduce:         boolDefault(req.RestProduce, true),
-		RestConsume:         boolDefault(req.RestConsume, false),
-		SSEEnabled:          boolDefault(req.SSEEnabled, true),
-		WebsocketEnabled:    boolDefault(req.WebsocketEnabled, false),
-		WebhookEnabled:      boolDefault(req.WebhookEnabled, false),
-		ContextPath:         contextPath,
-		Plugins:             plugins,
-		ConsumerGroupPrefix: consumerGroupPrefix,
-		AutoOffsetReset:     autoOffsetReset,
-		SchemaValidation:    boolDefault(req.SchemaValidation, false),
-		Status:              "draft",
-		CreatedBy:           createdBy,
+		Name:                    req.Name,
+		Description:             req.Description,
+		Slug:                    req.Slug,
+		KafkaConnectionID:       req.KafkaConnectionID,
+		TopicName:               req.TopicName,
+		RestProduce:             boolDefault(req.RestProduce, true),
+		RestConsume:             boolDefault(req.RestConsume, false),
+		SSEEnabled:              boolDefault(req.SSEEnabled, true),
+		WebsocketEnabled:        boolDefault(req.WebsocketEnabled, false),
+		WebsocketPublish:        boolDefault(req.WebsocketPublish, false),
+		WebsocketAllowedOrigins: origins,
+		WebhookEnabled:          boolDefault(req.WebhookEnabled, false),
+		ContextPath:             contextPath,
+		Plugins:                 plugins,
+		ConsumerGroupPrefix:     consumerGroupPrefix,
+		AutoOffsetReset:         autoOffsetReset,
+		SchemaValidation:        boolDefault(req.SchemaValidation, false),
+		Status:                  "draft",
+		CreatedBy:               createdBy,
+	}
+
+	if !h.validTopic(c, ea) {
+		return
 	}
 
 	if err := h.repo.Create(c.Request.Context(), ea); err != nil {
@@ -178,8 +233,11 @@ type updateEventApiRequest struct {
 	RestConsume       *bool      `json:"rest_consume"`
 	SSEEnabled        *bool      `json:"sse_enabled"`
 	WebsocketEnabled  *bool      `json:"websocket_enabled"`
-	WebhookEnabled    *bool      `json:"webhook_enabled"`
-	ContextPath       *string    `json:"context_path"`
+	WebsocketPublish  *bool      `json:"websocket_publish"`
+	// WebsocketAllowedOrigins replaces the list when present.
+	WebsocketAllowedOrigins *[]string `json:"websocket_allowed_origins"`
+	WebhookEnabled          *bool     `json:"webhook_enabled"`
+	ContextPath             *string   `json:"context_path"`
 	eventPluginFields
 	ConsumerGroupPrefix *string `json:"consumer_group_prefix"`
 	AutoOffsetReset     *string `json:"auto_offset_reset"`
@@ -221,8 +279,13 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 		existing.Description = *req.Description
 	}
 	if req.Slug != nil {
+		if strings.TrimSpace(*req.Slug) == "" {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+			return
+		}
 		existing.Slug = *req.Slug
 	}
+	previousConnection, previousTopic, previousProduce := existing.KafkaConnectionID, existing.TopicName, existing.RestProduce
 	if req.KafkaConnectionID != nil {
 		existing.KafkaConnectionID = *req.KafkaConnectionID
 	}
@@ -240,6 +303,17 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	}
 	if req.WebsocketEnabled != nil {
 		existing.WebsocketEnabled = *req.WebsocketEnabled
+	}
+	if req.WebsocketPublish != nil {
+		existing.WebsocketPublish = *req.WebsocketPublish
+	}
+	if req.WebsocketAllowedOrigins != nil {
+		origins, err := normalizeWebSocketOrigins(*req.WebsocketAllowedOrigins)
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		existing.WebsocketAllowedOrigins = origins
 	}
 	if req.WebhookEnabled != nil {
 		existing.WebhookEnabled = *req.WebhookEnabled
@@ -263,83 +337,133 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	if req.SchemaValidation != nil {
 		existing.SchemaValidation = *req.SchemaValidation
 	}
+	// Checked when the topic, its connection or produce change, so other
+	// edits of an older Event API still save.
+	topicChanged := previousConnection != existing.KafkaConnectionID || previousTopic != existing.TopicName || previousProduce != existing.RestProduce
+	if topicChanged && !h.validTopic(c, existing) {
+		return
+	}
 
-	if err := h.repo.Update(c.Request.Context(), existing); err != nil {
+	if err := h.repo.Update(c.Request.Context(), existing); errors.Is(err, repository.ErrEventApiSlugDeployed) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("SLUG_DEPLOYED", err.Error()))
+		return
+	} else if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
 
+	existing.MarkOutdated()
 	idStr := id.String()
 	h.auditLogger.LogSuccess(c, "update", "event_api", &idStr, "")
 	c.JSON(http.StatusOK, gin.H{"data": existing})
 }
 
-// Delete deletes an Event API.
+// deploymentError answers an error of a deployment, an undeployment or a
+// deletion, and reports whether there was one.
+func deploymentError(c *gin.Context, err error) bool {
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, service.ErrEventApiNotFound):
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
+	case errors.Is(err, service.ErrEnvironmentNotFound):
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("ENVIRONMENT_NOT_FOUND", err.Error()))
+	case errors.Is(err, service.ErrEventApiBlankSlug):
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", err.Error()))
+	case errors.Is(err, service.ErrUnsupportedPlugin):
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
+	case errors.Is(err, service.ErrEventApiSnapshotSlug):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("SLUG_CHANGED", err.Error()))
+	case errors.Is(err, service.ErrEventApiDeployedMeanwhile):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("DEPLOYED_MEANWHILE", err.Error()))
+	default:
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DEPLOYMENT_ERROR", err.Error()))
+	}
+	return true
+}
+
+// Delete removes the Event API's routes in every environment, then the
+// Event API.
 func (h *EventApiHandler) Delete(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid ID"}})
 		return
 	}
-
-	if err := h.repo.Delete(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+	idStr := id.String()
+	if err := h.deployer.Delete(c.Request.Context(), id); deploymentError(c, err) {
+		h.auditLogger.LogError(c, "delete", "event_api", &idStr, "", err.Error())
 		return
 	}
-
-	idStr := id.String()
 	h.auditLogger.LogSuccess(c, "delete", "event_api", &idStr, "")
 	c.JSON(http.StatusOK, gin.H{"data": gin.H{"message": "deleted"}})
 }
 
-// Deploy creates APISIX routes for the Event API.
+// Deploy publishes the Event API's routes in the request's environment
+// (X-Environment-ID; the default one without it), and answers the Event
+// API with its deployments.
 func (h *EventApiHandler) Deploy(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid ID"}})
 		return
 	}
-
-	envID := resolveEnvID(c)
-
 	var deployedBy *uuid.UUID
 	if uid, ok := middleware.GetUserID(c); ok {
 		deployedBy = &uid
 	}
-
-	ea, err := h.deployer.Deploy(c.Request.Context(), id, envID, deployedBy)
-	if errors.Is(err, service.ErrUnsupportedPlugin) {
-		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
-		return
-	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
-		return
-	}
-
 	idStr := id.String()
-	h.auditLogger.LogSuccess(c, "deploy", "event_api", &idStr, "")
-	c.JSON(http.StatusOK, gin.H{"data": ea})
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
+	d, err := h.deployer.Deploy(c.Request.Context(), id, env, deployedBy)
+	if deploymentError(c, err) {
+		h.auditLogger.LogError(c, "deploy", "event_api", &idStr, "", err.Error())
+		return
+	}
+	h.auditLogger.LogSuccess(c, "deploy", "event_api", &idStr, environmentDetails(d.EnvironmentID))
+	h.answerEventApi(c, id)
 }
 
-// Undeploy removes APISIX routes for the Event API.
+// Undeploy removes the Event API's routes from the request's environment.
 func (h *EventApiHandler) Undeploy(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "invalid ID"}})
 		return
 	}
+	idStr := id.String()
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
+	if err := h.deployer.Undeploy(c.Request.Context(), id, env); deploymentError(c, err) {
+		h.auditLogger.LogError(c, "undeploy", "event_api", &idStr, "", err.Error())
+		return
+	}
+	h.auditLogger.LogSuccess(c, "undeploy", "event_api", &idStr, environmentDetails(env))
+	h.answerEventApi(c, id)
+}
 
-	envID := resolveEnvID(c)
+func environmentDetails(env uuid.UUID) string {
+	if env == uuid.Nil {
+		return `{"environment_id":"default"}`
+	}
+	return `{"environment_id":"` + env.String() + `"}`
+}
 
-	ea, err := h.deployer.Undeploy(c.Request.Context(), id, envID)
+// answerEventApi answers the Event API as it is now.
+func (h *EventApiHandler) answerEventApi(c *gin.Context, id uuid.UUID) {
+	ea, err := h.repo.GetByID(c.Request.Context(), id)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}
-
-	idStr := id.String()
-	h.auditLogger.LogSuccess(c, "undeploy", "event_api", &idStr, "")
+	if ea == nil {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", service.ErrEventApiNotFound.Error()))
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{"data": ea})
 }
 
@@ -350,12 +474,57 @@ func boolDefault(v *bool, def bool) bool {
 	return *v
 }
 
-func resolveEnvID(c *gin.Context) uuid.UUID {
-	envHeader := c.GetHeader("X-Environment-ID")
-	if envHeader != "" {
-		if parsed, err := uuid.Parse(envHeader); err == nil {
-			return parsed
+// Only an omitted header selects the default environment. A malformed
+// selection must never replace or remove the default environment's routes.
+func resolveEnvID(c *gin.Context) (uuid.UUID, bool) {
+	values := c.Request.Header.Values("X-Environment-ID")
+	switch len(values) {
+	case 0:
+		return uuid.Nil, true
+	case 1:
+		if id, err := uuid.Parse(values[0]); err == nil && id != uuid.Nil {
+			return id, true
 		}
 	}
-	return uuid.Nil
+	c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_ENVIRONMENT_ID", "X-Environment-ID must be a single non-zero UUID"))
+	return uuid.Nil, false
+}
+
+// validTopic checks the topic against its connection: on NATS a subject,
+// without wildcards when the Event API produces. Otherwise it answers.
+func (h *EventApiHandler) validTopic(c *gin.Context, ea *model.EventApi) bool {
+	kind, err := h.repo.ConnectionType(c.Request.Context(), ea.KafkaConnectionID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
+		return false
+	}
+	if kind != "nats" {
+		return true
+	}
+	if err := validNATSSubject(ea.TopicName); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return false
+	}
+	if ea.RestProduce && strings.ContainsAny(ea.TopicName, "*>") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "a subject with wildcards (* or >) can be read but not produced to: turn REST produce off, or name a subject"}})
+		return false
+	}
+	return true
+}
+
+// validNATSSubject: tokens separated by dots, none empty or with
+// whitespace; * stands for a whole token, > for the last one.
+func validNATSSubject(subject string) error {
+	tokens := strings.Split(subject, ".")
+	for i, t := range tokens {
+		switch {
+		case t == "" || strings.ContainsAny(t, " \t\r\n"):
+			return fmt.Errorf("invalid NATS subject %q: tokens separated by dots, without spaces", subject)
+		case t == ">" && i != len(tokens)-1:
+			return fmt.Errorf("invalid NATS subject %q: > must be the last token", subject)
+		case t != "*" && t != ">" && strings.ContainsAny(t, "*>"):
+			return fmt.Errorf("invalid NATS subject %q: * and > stand for whole tokens", subject)
+		}
+	}
+	return nil
 }

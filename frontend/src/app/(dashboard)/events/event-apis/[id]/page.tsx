@@ -9,8 +9,14 @@ import { useRouter } from "next/navigation"
 import {
   Zap, Save, Trash2, Rocket, CloudOff, ArrowLeft, ExternalLink,
   Webhook, Plus, Eye, Pencil, CheckCircle2, XCircle, Clock, BarChart3,
-  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield,
+  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield, ShieldCheck, ArrowRightLeft, AlertTriangle,
 } from "lucide-react"
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu"
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip"
+import { useEnvironmentStore } from "@/stores/environment-store"
+import { currentEnvironment, deployedEnvironments, deploymentIn, promotionTargets } from "@/lib/event-api-deployments"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
@@ -63,10 +69,18 @@ import { PageHeader } from "@/components/page-header"
 import { useEventApiStore } from "@/stores/event-api-store"
 import { useKafkaStore } from "@/stores/kafka-store"
 import { useWebhookStore } from "@/stores/webhook-store"
-import type { WebhookSubscription } from "@/types/webhook"
-import type { EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
-import { api } from "@/lib/api-client"
-import { webhookPayload } from "@/lib/webhook-form"
+import type { WebhookDelivery, WebhookSubscription } from "@/types/webhook"
+import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
+import { EventApiPolicies } from "@/components/events/event-api-policies"
+import type { Policies } from "@/lib/event-api-policies"
+import { eventApiForm, eventApiChanges, refreshEventApiForm, type EventApiForm } from "@/lib/event-api-form"
+import {
+  DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
+  type HeaderRow, webhookPayload,
+} from "@/lib/webhook-form"
+import type { EventApi, EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
+import { api, ApiError } from "@/lib/api-client"
+import { formatOrigins, parseOrigins } from "@/lib/websocket-origins"
 import { toast } from "sonner"
 import Link from "next/link"
 
@@ -74,6 +88,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const { id } = use(params)
   const t = useTranslations("eventApis")
   const tf = useTranslations("eventApis.form")
+  const tp = useTranslations("eventApis.policies")
   const tc = useTranslations("common")
   const router = useRouter()
 
@@ -83,6 +98,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     deployEventApi, undeployEventApi,
   } = useEventApiStore()
   const { connections, fetchConnections } = useKafkaStore()
+  const { environments, activeEnvironmentId, fetchEnvironments } = useEnvironmentStore()
 
   const [name, setName] = useState("")
   const [description, setDescription] = useState("")
@@ -96,8 +112,11 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [restConsume, setRestConsume] = useState(false)
   const [sseEnabled, setSseEnabled] = useState(true)
   const [websocketEnabled, setWebsocketEnabled] = useState(false)
+  const [websocketPublish, setWebsocketPublish] = useState(false)
+  const [websocketOrigins, setWebsocketOrigins] = useState("")
   const [webhookEnabled, setWebhookEnabled] = useState(false)
   const [schemaValidation, setSchemaValidation] = useState(false)
+  const [plugins, setPlugins] = useState<Policies>({})
   const [saving, setSaving] = useState(false)
 
   // Webhook state
@@ -113,6 +132,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [whActive, setWhActive] = useState(true)
   const [whFilterExpression, setWhFilterExpression] = useState("")
   const [whCircuitThreshold, setWhCircuitThreshold] = useState(5)
+  const [whHeaders, setWhHeaders] = useState<HeaderRow[]>([])
+  const [whAttempts, setWhAttempts] = useState(String(DEFAULT_RETRY_POLICY.max_attempts))
+  const [whBackoff, setWhBackoff] = useState(formatBackoff(DEFAULT_RETRY_POLICY.backoff_seconds))
+  const [whOrdered, setWhOrdered] = useState(false)
   const [whDeliveriesOpen, setWhDeliveriesOpen] = useState<string | null>(null)
 
   // Metrics state
@@ -319,30 +342,60 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   }
 
   useEffect(() => {
+    if (environments.length === 0) fetchEnvironments()
+  }, [environments.length, fetchEnvironments])
+
+  useEffect(() => {
     if (currentEventApi?.status === "active") {
       fetchMetricsSummary()
       fetchConsumerGroups()
     }
   }, [currentEventApi?.status, fetchMetricsSummary, fetchConsumerGroups])
 
-  useEffect(() => {
-    if (currentEventApi) {
-      setName(currentEventApi.name)
-      setDescription(currentEventApi.description)
-      setSlug(currentEventApi.slug)
-      setKafkaConnectionId(currentEventApi.kafka_connection_id)
-      setTopicName(currentEventApi.topic_name)
-      setContextPath(currentEventApi.context_path)
-      setConsumerGroupPrefix(currentEventApi.consumer_group_prefix)
-      setAutoOffsetReset(currentEventApi.auto_offset_reset)
-      setRestProduce(currentEventApi.rest_produce)
-      setRestConsume(currentEventApi.rest_consume)
-      setSseEnabled(currentEventApi.sse_enabled)
-      setWebsocketEnabled(currentEventApi.websocket_enabled)
-      setWebhookEnabled(currentEventApi.webhook_enabled)
-      setSchemaValidation(currentEventApi.schema_validation)
-    }
-  }, [currentEventApi])
+  // The settings in edit, as the update takes them.
+  const form: EventApiForm = {
+    name, description, slug,
+    kafka_connection_id: kafkaConnectionId,
+    topic_name: topicName,
+    context_path: contextPath,
+    consumer_group_prefix: consumerGroupPrefix,
+    auto_offset_reset: autoOffsetReset,
+    rest_produce: restProduce,
+    rest_consume: restConsume,
+    sse_enabled: sseEnabled,
+    websocket_enabled: websocketEnabled,
+    websocket_publish: websocketPublish,
+    websocket_allowed_origins: parseOrigins(websocketOrigins),
+    webhook_enabled: webhookEnabled,
+    schema_validation: schemaValidation,
+    plugins,
+  }
+  function loadForm(f: EventApiForm) {
+    setName(f.name)
+    setDescription(f.description)
+    setSlug(f.slug)
+    setKafkaConnectionId(f.kafka_connection_id)
+    setTopicName(f.topic_name)
+    setContextPath(f.context_path)
+    setConsumerGroupPrefix(f.consumer_group_prefix)
+    setAutoOffsetReset(f.auto_offset_reset)
+    setRestProduce(f.rest_produce)
+    setRestConsume(f.rest_consume)
+    setSseEnabled(f.sse_enabled)
+    setWebsocketEnabled(f.websocket_enabled)
+    setWebsocketPublish(f.websocket_publish)
+    setWebsocketOrigins(formatOrigins(f.websocket_allowed_origins))
+    setWebhookEnabled(f.webhook_enabled)
+    setSchemaValidation(f.schema_validation)
+    setPlugins(f.plugins)
+  }
+  // A deployment can refresh settings we did not edit.
+  const [loaded, setLoaded] = useState<EventApi | null>(null)
+  if (currentEventApi && currentEventApi !== loaded) {
+    setLoaded(currentEventApi)
+    loadForm(refreshEventApiForm(currentEventApi, loaded, form))
+  }
+  const changes = loaded ? eventApiChanges(form, eventApiForm(loaded)) : {}
 
   async function handleSave() {
     if (!name.trim()) { toast.error(tf("nameRequired")); return }
@@ -351,23 +404,13 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
 
     setSaving(true)
     try {
-      await updateEventApi(id, {
-        name, description, slug,
-        kafka_connection_id: kafkaConnectionId,
-        topic_name: topicName,
-        context_path: contextPath,
-        consumer_group_prefix: consumerGroupPrefix,
-        auto_offset_reset: autoOffsetReset,
-        rest_produce: restProduce,
-        rest_consume: restConsume,
-        sse_enabled: sseEnabled,
-        websocket_enabled: websocketEnabled,
-        webhook_enabled: webhookEnabled,
-        schema_validation: schemaValidation,
-      })
+      const saved = await updateEventApi(id, changes)
+      // The form now holds what was saved.
+      setLoaded(saved)
+      loadForm(eventApiForm(saved))
       toast.success(tf("updated"))
-    } catch {
-      toast.error(tf("saveFailed"))
+    } catch (err) {
+      toast.error(tf("saveFailed"), err instanceof ApiError && err.status === 400 ? { description: err.message } : undefined)
     } finally {
       setSaving(false)
     }
@@ -377,8 +420,8 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     try {
       await deployEventApi(id)
       toast.success(t("deployed"))
-    } catch {
-      toast.error(t("deployFailed"))
+    } catch (err) {
+      toast.error(t("deployFailed"), { description: err instanceof Error ? err.message : undefined })
     }
   }
 
@@ -386,8 +429,17 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     try {
       await undeployEventApi(id)
       toast.success(t("undeployed"))
-    } catch {
-      toast.error(t("undeployFailed"))
+    } catch (err) {
+      toast.error(t("undeployFailed"), { description: err instanceof Error ? err.message : undefined })
+    }
+  }
+
+  async function handlePromote(sourceId: string, targetId: string, targetName: string) {
+    try {
+      await api.createPromotion({ event_api_id: id, source_env_id: sourceId, target_env_id: targetId })
+      toast.success(t("promotionRequested", { env: targetName }))
+    } catch (err) {
+      toast.error(t("promotionFailed"), { description: err instanceof Error ? err.message : undefined })
     }
   }
 
@@ -410,6 +462,11 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setWhActive(wh.is_active)
       setWhFilterExpression(wh.filter_expression || "")
       setWhCircuitThreshold(wh.circuit_breaker_threshold ?? 5)
+      setWhHeaders(headersToRows(wh.headers))
+      const policy = wh.retry_policy ?? DEFAULT_RETRY_POLICY
+      setWhAttempts(String(policy.max_attempts ?? DEFAULT_RETRY_POLICY.max_attempts))
+      setWhBackoff(formatBackoff(policy.backoff_seconds?.length ? policy.backoff_seconds : DEFAULT_RETRY_POLICY.backoff_seconds))
+      setWhOrdered(wh.ordered ?? false)
     } else {
       setWhEditing(null)
       setWhUrl("")
@@ -418,17 +475,31 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       setWhActive(true)
       setWhFilterExpression("")
       setWhCircuitThreshold(5)
+      setWhHeaders([])
+      setWhAttempts(String(DEFAULT_RETRY_POLICY.max_attempts))
+      setWhBackoff(formatBackoff(DEFAULT_RETRY_POLICY.backoff_seconds))
+      setWhOrdered(false)
     }
     setWhDialogOpen(true)
   }
 
   async function handleWhSave() {
     if (!whUrl.trim()) { toast.error(t("webhookUrlRequired")); return }
+    const headers = rowsToHeaders(whHeaders)
+    if ("error" in headers) {
+      toast.error(t(`webhookForm.${headers.error}`, { header: headers.header ?? "" }))
+      return
+    }
+    const retry = parseRetryPolicy(whAttempts, whBackoff)
+    if ("error" in retry) { toast.error(t(`webhookForm.${retry.error}`)); return }
     try {
       const payload = webhookPayload({
         url: whUrl, secret: whSecret, description: whDescription, is_active: whActive,
         filter_expression: whFilterExpression,
         circuit_breaker_threshold: whCircuitThreshold,
+        headers: headers.headers,
+        retry_policy: retry.policy,
+        ordered: whOrdered,
       })
       if (whEditing) {
         await updateWebhook(id, whEditing.id, payload)
@@ -471,6 +542,18 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   }
 
   const isActive = currentEventApi.status === "active"
+  const environment = currentEnvironment(environments, activeEnvironmentId)
+  const here = deploymentIn(currentEventApi.deployments, environment?.id)
+  const deployedIn = deployedEnvironments(currentEventApi.deployments, environments)
+  const targets = here ? promotionTargets(environments, environment?.id) : []
+  // The selected deployment determines the routes. An unsaved edit or a
+  // deploy elsewhere cannot add one here. The gateway can turn one off globally.
+  const published = here?.snapshot
+  const base = published && `${published.context_path.replace(/\/+$/, "")}/${published.slug}`
+  const showProduce = published?.rest_produce && currentEventApi.rest_produce
+  const showConsume = published?.rest_consume && currentEventApi.rest_consume
+  const showSSE = published?.sse_enabled && currentEventApi.sse_enabled
+  const showWS = published?.websocket_enabled && currentEventApi.websocket_enabled
 
   return (
     <div className="space-y-6">
@@ -486,17 +569,34 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                 {tc("back")}
               </Link>
             </Button>
-            {isActive ? (
-              <Button variant="outline" onClick={handleUndeploy} disabled={deploying}>
+            {here && targets.length > 0 && environment && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline">
+                    <ArrowRightLeft className="mr-2 h-4 w-4" />
+                    {t("promote")}
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end">
+                  {targets.map((target) => (
+                    <DropdownMenuItem key={target.id} onClick={() => handlePromote(environment.id, target.id, target.name)}>
+                      <span className="mr-2 h-2.5 w-2.5 shrink-0 rounded-full" style={{ backgroundColor: target.color }} />
+                      {t("promoteTo", { env: target.name })}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            {here && (
+              <Button variant="outline" onClick={handleUndeploy} disabled={deploying || saving}>
                 <CloudOff className="mr-2 h-4 w-4" />
                 {deploying ? t("undeploying") : t("undeploy")}
               </Button>
-            ) : (
-              <Button onClick={handleDeploy} disabled={deploying}>
-                <Rocket className="mr-2 h-4 w-4" />
-                {deploying ? t("deploying") : t("deploy")}
-              </Button>
             )}
+            <Button onClick={handleDeploy} disabled={deploying || saving}>
+              <Rocket className="mr-2 h-4 w-4" />
+              {deploying ? t("deploying") : here ? t("redeploy") : t("deploy")}
+            </Button>
           </div>
         }
       />
@@ -514,15 +614,40 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             Draft
           </Badge>
         )}
-        {currentEventApi.deployed_at && (
+        {environment && (
           <span className="text-xs text-muted-foreground">
-            Deployed {new Date(currentEventApi.deployed_at).toLocaleString()}
+            {here
+              ? t("deployedHere", { env: environment.name, date: new Date(here.deployed_at).toLocaleString() })
+              : t("notDeployedHere", { env: environment.name })}
           </span>
+        )}
+        {environment && here?.outdated && (
+          <span role="status" className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-500">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {tp("outdated", { env: environment.name })}
+          </span>
+        )}
+        {deployedIn.length > 0 && environments.length > 1 && (
+          <TooltipProvider delayDuration={200}>
+            <div className="flex items-center gap-1" aria-label={t("deployedEnvironments")}>
+              {deployedIn.map(({ env, deployment }) => (
+                <Tooltip key={deployment.id}>
+                  <TooltipTrigger asChild>
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full ring-1 ring-border" style={{ backgroundColor: env.color }} />
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom" className="text-xs">
+                    <p className="font-medium">{env.name}</p>
+                    <p className="text-muted-foreground">{new Date(deployment.deployed_at).toLocaleString()}</p>
+                  </TooltipContent>
+                </Tooltip>
+              ))}
+            </div>
+          </TooltipProvider>
         )}
       </div>
 
-      {/* Endpoints card (visible when active) */}
-      {isActive && (
+      {/* Endpoints card (visible when deployed in this environment) */}
+      {(showProduce || showConsume || showSSE || showWS) && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{t("endpointsTitle")}</CardTitle>
@@ -530,37 +655,37 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </CardHeader>
           <CardContent>
             <div className="space-y-2">
-              {restProduce && (
+              {showProduce && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">POST</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/produce
+                    {base}/produce
                   </code>
                   <ExternalLink className="h-3 w-3 text-muted-foreground" />
                 </div>
               )}
-              {restConsume && (
+              {showConsume && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">POST</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/consume
+                    {base}/consume
                   </code>
                 </div>
               )}
-              {sseEnabled && (
+              {showSSE && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">GET</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/stream
+                    {base}/stream
                   </code>
                   <Badge variant="secondary" className="text-[10px]">SSE</Badge>
                 </div>
               )}
-              {websocketEnabled && (
+              {showWS && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">GET</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/ws
+                    {base}/ws
                   </code>
                   <Badge variant="secondary" className="text-[10px]">WS</Badge>
                 </div>
@@ -771,7 +896,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       )}
 
       {/* Form */}
-      <div className="grid gap-6 md:grid-cols-2">
+      <fieldset disabled={saving} className="grid min-w-0 gap-6 md:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{tf("editTitle")}</CardTitle>
@@ -866,6 +991,29 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
               </div>
               <Switch checked={websocketEnabled} onCheckedChange={setWebsocketEnabled} />
             </div>
+            {websocketEnabled && (
+              <div className="ml-4 space-y-4 border-l pl-4">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-medium">{tf("websocketPublish")}</p>
+                    <p className="text-xs text-muted-foreground">{tf("websocketPublishDesc")}</p>
+                  </div>
+                  <Switch checked={websocketPublish} onCheckedChange={setWebsocketPublish} />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="websocket-origins">{tf("websocketOrigins")}</Label>
+                  <Textarea
+                    id="websocket-origins"
+                    value={websocketOrigins}
+                    onChange={(e) => setWebsocketOrigins(e.target.value)}
+                    placeholder={tf("websocketOriginsPlaceholder")}
+                    rows={3}
+                    className="font-mono text-sm"
+                  />
+                  <p className="text-xs text-muted-foreground">{tf("websocketOriginsDesc")}</p>
+                </div>
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <div>
                 <p className="text-sm font-medium">{tf("webhookEnabled")}</p>
@@ -882,7 +1030,24 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
-      </div>
+      </fieldset>
+
+      {/* Policies: plugins on the Event API's routes */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4" />
+            {tp("title")}
+          </CardTitle>
+          <CardDescription>{tp("description")}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <EventApiPolicies value={plugins} onChange={setPlugins} disabled={saving} />
+          {changes.plugins && (
+            <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{tp("unsaved")}</p>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Webhooks section */}
       {webhookEnabled && (
@@ -926,17 +1091,17 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                             <Badge variant="secondary">{t("inactive")}</Badge>
                           )}
                           {wh.circuit_status === "closed" && (
-                            <Badge className="bg-emerald-600">{t("kafka.circuitClosed")}</Badge>
+                            <Badge className="bg-emerald-600">{t("circuitClosed")}</Badge>
                           )}
                           {wh.circuit_status === "open" && (
-                            <Badge variant="destructive">{t("kafka.circuitOpen")}</Badge>
+                            <Badge variant="destructive">{t("circuitOpen")}</Badge>
                           )}
                           {wh.circuit_status === "half-open" && (
-                            <Badge className="bg-amber-500 text-white">{t("kafka.circuitHalfOpen")}</Badge>
+                            <Badge className="bg-amber-500 text-white">{t("circuitHalfOpen")}</Badge>
                           )}
                           {wh.consecutive_failures > 0 && (
                             <span className="text-xs text-destructive font-medium">
-                              {wh.consecutive_failures} {t("kafka.consecutiveFailures")}
+                              {wh.consecutive_failures} {t("consecutiveFailures")}
                             </span>
                           )}
                         </div>
@@ -950,13 +1115,13 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                               onClick={async () => {
                                 try {
                                   await api.resetWebhookCircuitBreaker(id, wh.id)
-                                  toast.success(t("kafka.circuitBreakerReset"))
+                                  toast.success(t("circuitBreakerReset"))
                                   fetchWebhooks(id)
                                 } catch {
-                                  toast.error(t("kafka.circuitBreakerResetFailed"))
+                                  toast.error(t("circuitBreakerResetFailed"))
                                 }
                               }}
-                              title={t("kafka.resetCircuitBreaker")}
+                              title={t("resetCircuitBreaker")}
                             >
                               <RotateCcw className="h-4 w-4" />
                             </Button>
@@ -1003,24 +1168,34 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
               <Input value={whDescription} onChange={(e) => setWhDescription(e.target.value)} placeholder={t("webhookDescPlaceholder")} />
             </div>
             <div className="space-y-2">
-              <Label>{t("kafka.filterExpression")}</Label>
+              <Label>{t("filterExpression")}</Label>
               <Input
                 value={whFilterExpression}
                 onChange={(e) => setWhFilterExpression(e.target.value)}
-                placeholder={t("kafka.filterExpressionPlaceholder")}
+                placeholder={t("filterExpressionPlaceholder")}
               />
-              <p className="text-xs text-muted-foreground">{t("kafka.filterExpressionHelp")}</p>
+              <p className="text-xs text-muted-foreground">{t("filterExpressionHelp")}</p>
             </div>
             <div className="space-y-2">
-              <Label>{t("kafka.circuitBreakerThreshold")}</Label>
+              <Label>{t("circuitBreakerThreshold")}</Label>
               <Input
                 type="number"
                 min={1}
                 value={whCircuitThreshold}
                 onChange={(e) => setWhCircuitThreshold(Number(e.target.value) || 5)}
               />
-              <p className="text-xs text-muted-foreground">{t("kafka.circuitBreakerThresholdHelp")}</p>
+              <p className="text-xs text-muted-foreground">{t("circuitBreakerThresholdHelp")}</p>
             </div>
+            <WebhookDeliveryFields
+              headers={whHeaders}
+              onHeadersChange={setWhHeaders}
+              attempts={whAttempts}
+              onAttemptsChange={setWhAttempts}
+              backoff={whBackoff}
+              onBackoffChange={setWhBackoff}
+              ordered={whOrdered}
+              onOrderedChange={setWhOrdered}
+            />
             <div className="flex items-center justify-between">
               <Label>{tc("active")}</Label>
               <Switch checked={whActive} onCheckedChange={setWhActive} />
@@ -1062,28 +1237,30 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
                         {d.status === "success" && <Badge className="bg-emerald-600"><CheckCircle2 className="mr-1 h-3 w-3" />{tc("success")}</Badge>}
                         {d.status === "failed" && <Badge variant="destructive"><XCircle className="mr-1 h-3 w-3" />{t("failed")}</Badge>}
                         {d.status === "pending" && <Badge variant="secondary"><Clock className="mr-1 h-3 w-3" />{t("pending")}</Badge>}
+                        {d.status === "skipped" && <Badge variant="outline">{t("webhookForm.skipped")}</Badge>}
+                        <DeliveryDetail delivery={d} />
                       </TableCell>
                       <TableCell className="font-mono text-xs">{d.kafka_partition}:{d.kafka_offset}</TableCell>
                       <TableCell className="font-mono text-xs">{d.last_status_code || "—"}</TableCell>
                       <TableCell>{d.attempts}</TableCell>
                       <TableCell className="text-xs">{new Date(d.created_at).toLocaleString()}</TableCell>
                       <TableCell>
-                        {d.status === "failed" && whDeliveriesOpen && (
+                        {canRetryDelivery(d) && whDeliveriesOpen && (
                           <Button
                             variant="ghost"
                             size="sm"
                             onClick={async () => {
                               try {
                                 await api.retryWebhookDelivery(id, whDeliveriesOpen, d.id)
-                                toast.success(t("kafka.deliveryRetried"))
+                                toast.success(t("deliveryRetried"))
                                 fetchDeliveries(id, whDeliveriesOpen)
                               } catch {
-                                toast.error(t("kafka.deliveryRetryFailed"))
+                                toast.error(t("deliveryRetryFailed"))
                               }
                             }}
                           >
                             <RefreshCw className="mr-1 h-3 w-3" />
-                            {t("kafka.retry")}
+                            {t("retryDelivery")}
                           </Button>
                         )}
                       </TableCell>
@@ -1328,11 +1505,25 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </AlertDialogContent>
         </AlertDialog>
 
-        <Button onClick={handleSave} disabled={saving}>
+        {Object.keys(changes).some((key) => key !== "plugins") && (
+          <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{t("unsavedSettings")}</p>
+        )}
+        <Button onClick={handleSave} disabled={saving || deploying}>
           <Save className="mr-2 h-4 w-4" />
           {saving ? tc("saving") : tc("save")}
         </Button>
       </div>
     </div>
   )
+}
+
+const DELIVERY_REASONS = new Set(["subscription_inactive", "circuit_open", "no_payload"])
+
+// DeliveryDetail says why a delivery was skipped or failed.
+function DeliveryDetail({ delivery }: { delivery: WebhookDelivery }) {
+  const t = useTranslations("eventApis.webhookForm")
+  const reason = delivery.reason && DELIVERY_REASONS.has(delivery.reason) ? t(`reason_${delivery.reason}`) : null
+  const text = reason ?? (delivery.status === "failed" || delivery.status === "pending" ? delivery.last_error : null)
+  if (!text) return null
+  return <p className="mt-1 max-w-[220px] truncate text-xs text-muted-foreground" title={text}>{text}</p>
 }

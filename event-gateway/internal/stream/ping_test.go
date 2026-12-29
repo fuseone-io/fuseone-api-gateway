@@ -25,7 +25,7 @@ func TestKafkaPing(t *testing.T) {
 	}
 	p, err := newKafkaProvider(model.StreamConnection{
 		ID: uuid.New(), ConnectionType: "kafka", Brokers: cluster.ListenAddrs(),
-	}, zap.NewNop())
+	}, KafkaSettings{}, zap.NewNop())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 
+	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/go-chi/chi/v5"
@@ -31,24 +32,24 @@ func NewConsumerGroupsHandler(configMgr *service.ConfigManager, logger *zap.Logg
 func (h *ConsumerGroupsHandler) List(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid event api id"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "invalid event api id")
 		return
 	}
 
 	api, ok := h.configMgr.GetByID(id)
 	if !ok {
-		http.Error(w, `{"error":"event api not found"}`, http.StatusNotFound)
+		egmw.WriteError(w, http.StatusNotFound, "event api not found")
 		return
 	}
 
 	groups, err := api.Provider.ListGroups(r.Context(), api.TopicName, api.ConsumerGroupPrefix)
 	if err != nil {
 		if errors.Is(err, stream.ErrNotSupported) {
-			http.Error(w, `{"error":"consumer groups not supported for this provider"}`, http.StatusNotImplemented)
+			egmw.WriteError(w, http.StatusNotImplemented, "consumer groups not supported for this provider")
 			return
 		}
 		h.logger.Error("list consumer groups", zap.Error(err))
-		http.Error(w, `{"error":"failed to list consumer groups"}`, http.StatusBadGateway)
+		egmw.WriteError(w, http.StatusBadGateway, "failed to list consumer groups")
 		return
 	}
 
@@ -60,30 +61,34 @@ func (h *ConsumerGroupsHandler) List(w http.ResponseWriter, r *http.Request) {
 func (h *ConsumerGroupsHandler) Describe(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid event api id"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "invalid event api id")
 		return
 	}
 
 	groupID := chi.URLParam(r, "groupId")
 	if groupID == "" {
-		http.Error(w, `{"error":"group_id is required"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "group_id is required")
 		return
 	}
 
 	api, ok := h.configMgr.GetByID(id)
 	if !ok {
-		http.Error(w, `{"error":"event api not found"}`, http.StatusNotFound)
+		egmw.WriteError(w, http.StatusNotFound, "event api not found")
 		return
 	}
 
 	info, err := api.Provider.DescribeGroup(r.Context(), api.TopicName, groupID)
 	if err != nil {
 		if errors.Is(err, stream.ErrNotSupported) {
-			http.Error(w, `{"error":"consumer group describe not supported for this provider"}`, http.StatusNotImplemented)
+			egmw.WriteError(w, http.StatusNotImplemented, "consumer group describe not supported for this provider")
+			return
+		}
+		if errors.Is(err, stream.ErrGroupNotFound) {
+			egmw.WriteError(w, http.StatusNotFound, "consumer group not found")
 			return
 		}
 		h.logger.Error("describe consumer group", zap.Error(err))
-		http.Error(w, `{"error":"failed to describe consumer group"}`, http.StatusBadGateway)
+		egmw.WriteError(w, http.StatusBadGateway, "failed to describe consumer group")
 		return
 	}
 
@@ -95,13 +100,13 @@ func (h *ConsumerGroupsHandler) Describe(w http.ResponseWriter, r *http.Request)
 func (h *ConsumerGroupsHandler) ResetOffsets(w http.ResponseWriter, r *http.Request) {
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
-		http.Error(w, `{"error":"invalid event api id"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "invalid event api id")
 		return
 	}
 
 	groupID := chi.URLParam(r, "groupId")
 	if groupID == "" {
-		http.Error(w, `{"error":"group_id is required"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "group_id is required")
 		return
 	}
 
@@ -109,7 +114,7 @@ func (h *ConsumerGroupsHandler) ResetOffsets(w http.ResponseWriter, r *http.Requ
 		Strategy string `json:"strategy"` // "earliest" or "latest"
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
 	if req.Strategy == "" {
@@ -118,17 +123,21 @@ func (h *ConsumerGroupsHandler) ResetOffsets(w http.ResponseWriter, r *http.Requ
 
 	api, ok := h.configMgr.GetByID(id)
 	if !ok {
-		http.Error(w, `{"error":"event api not found"}`, http.StatusNotFound)
+		egmw.WriteError(w, http.StatusNotFound, "event api not found")
 		return
 	}
 
 	if err := api.Provider.ResetGroup(r.Context(), api.TopicName, groupID, req.Strategy); err != nil {
 		if errors.Is(err, stream.ErrNotSupported) {
-			http.Error(w, `{"error":"group reset not supported for this provider"}`, http.StatusNotImplemented)
+			egmw.WriteError(w, http.StatusNotImplemented, "group reset not supported for this provider")
+			return
+		}
+		if errors.Is(err, stream.ErrGroupOfOtherSubject) {
+			egmw.WriteError(w, http.StatusConflict, stream.ErrGroupOfOtherSubject.Error())
 			return
 		}
 		h.logger.Error("reset offsets", zap.Error(err))
-		http.Error(w, `{"error":"failed to reset offsets: `+err.Error()+`"}`, http.StatusBadGateway)
+		egmw.WriteError(w, http.StatusBadGateway, "failed to reset offsets: "+err.Error())
 		return
 	}
 

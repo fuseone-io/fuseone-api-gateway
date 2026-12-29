@@ -4,6 +4,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,96 +13,132 @@ import (
 	"github.com/fuseone/event-gateway/internal/metrics"
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/stream"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+	"go.uber.org/zap"
 )
 
+// commitTimeout bounds the commit after a response, which a client that
+// left right after reading does not cancel.
+const commitTimeout = 5 * time.Second
+
+// defaultConsumeMessages is the batch a call without max_messages gets.
+const defaultConsumeMessages = 100
+
+// maxConsumeWaitMs bounds how long a call waits for messages.
+const maxConsumeWaitMs = 30000
+
+// maxConsumeBody bounds a consume request, a small JSON object.
+const maxConsumeBody = 64 << 10
+
 type ConsumeHandler struct {
-	collector *metrics.Collector
+	collector   *metrics.Collector
+	maxMessages int
+	logger      *zap.Logger
 }
 
-func NewConsumeHandler(collector *metrics.Collector) *ConsumeHandler {
-	return &ConsumeHandler{collector: collector}
+// NewConsumeHandler returns up to maxMessages messages a call.
+func NewConsumeHandler(collector *metrics.Collector, maxMessages int, logger *zap.Logger) *ConsumeHandler {
+	return &ConsumeHandler{collector: collector, maxMessages: maxMessages, logger: logger}
 }
 
 type consumeRequest struct {
-	GroupID    string `json:"group_id"`
-	MaxBytes  int    `json:"max_bytes,omitempty"`
-	TimeoutMs int    `json:"timeout_ms,omitempty"`
-}
-
-type consumedMessage struct {
-	Key       string            `json:"key"`
-	Value     string            `json:"value"`
-	Partition int32             `json:"partition"`
-	Offset    int64             `json:"offset"`
-	Timestamp string            `json:"timestamp"`
-	Headers   map[string]string `json:"headers,omitempty"`
+	GroupID     string `json:"group_id"`
+	MaxMessages int    `json:"max_messages,omitempty"`
+	TimeoutMs   int    `json:"timeout_ms,omitempty"`
 }
 
 func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	eventAPI := egmw.EventAPIFromContext(r.Context())
 	if eventAPI == nil {
-		http.Error(w, `{"error":"event api not resolved"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "event api not resolved")
 		return
 	}
 
 	if !eventAPI.RestConsume {
-		http.Error(w, `{"error":"REST consume is not enabled for this event API"}`, http.StatusForbidden)
+		egmw.WriteError(w, http.StatusForbidden, "REST consume is not enabled for this event API")
 		return
 	}
 
 	var req consumeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !readMessageRequest(w, r, maxConsumeBody, &req) {
 		return
 	}
 
 	if req.GroupID == "" {
-		http.Error(w, `{"error":"group_id is required"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "group_id is required")
 		return
+	}
+
+	maxMessages := req.MaxMessages
+	switch {
+	case maxMessages < 0 || maxMessages > h.maxMessages:
+		egmw.WriteError(w, http.StatusBadRequest, fmt.Sprintf("max_messages must be between 1 and %d", h.maxMessages))
+		return
+	case maxMessages == 0:
+		maxMessages = min(defaultConsumeMessages, h.maxMessages)
+	}
+
+	timeoutMs := req.TimeoutMs
+	switch {
+	case timeoutMs > maxConsumeWaitMs:
+		egmw.WriteError(w, http.StatusBadRequest, fmt.Sprintf("timeout_ms must be at most %d", maxConsumeWaitMs))
+		return
+	case timeoutMs <= 0:
+		timeoutMs = 5000
 	}
 
 	groupID := fmt.Sprintf("%s-rest-%s", eventAPI.ConsumerGroupPrefix, req.GroupID)
 
-	timeoutMs := req.TimeoutMs
-	if timeoutMs <= 0 {
-		timeoutMs = 5000
-	}
-
-	msgs, err := eventAPI.Provider.FetchOnce(
-		r.Context(),
+	ctr := h.collector.For(eventAPI.ID)
+	ctx, span := brokerSpan(r.Context(), eventAPI, "receive", trace.SpanKindClient)
+	batch, err := eventAPI.Provider.FetchOnce(
+		ctx,
 		eventAPI.TopicName,
 		groupID,
 		eventAPI.AutoOffsetReset,
-		100,
+		maxMessages,
 		time.Duration(timeoutMs)*time.Millisecond,
 	)
+	if err == nil {
+		span.SetAttributes(attribute.Int("messaging.batch.message_count", len(batch.Messages)))
+	}
+	endSpan(span, err)
 	if err != nil {
-		http.Error(w, `{"error":"consume failed: `+err.Error()+`"}`, http.StatusBadGateway)
+		ctr.FetchErrors.Add(1)
+		egmw.WriteError(w, http.StatusBadGateway, "consume failed: "+err.Error())
+		return
+	}
+	defer batch.Close()
+
+	messages := make([]stream.WireMessage, len(batch.Messages))
+	for i, m := range batch.Messages {
+		messages[i] = m.Wire()
+	}
+	body, err := json.Marshal(map[string]interface{}{
+		"data": messages,
+	})
+	if err != nil {
+		egmw.WriteError(w, http.StatusInternalServerError, "encode messages")
 		return
 	}
 
-	messages := make([]consumedMessage, len(msgs))
-	for i, m := range msgs {
-		messages[i] = streamMsgToConsumed(m)
+	// A buffered Write may succeed before the transport reports an error.
+	// Flush before committing. This cannot confirm receipt by the client.
+	w.Header().Set("Content-Type", "application/json")
+	if _, err := w.Write(append(body, '\n')); err != nil {
+		return
 	}
-
-	ctr := h.collector.For(eventAPI.ID)
+	if err := deliveryController(w).Flush(); err != nil {
+		return
+	}
+	// Count the flushed response even if the later broker commit fails.
 	ctr.ConsumeTotal.Add(1)
 	ctr.ConsumeMessages.Add(int64(len(messages)))
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]interface{}{
-		"data": messages,
-	})
-}
-
-func streamMsgToConsumed(m stream.Message) consumedMessage {
-	return consumedMessage{
-		Key:       string(m.Key),
-		Value:     string(m.Value),
-		Partition: m.Partition,
-		Offset:    m.Offset,
-		Timestamp: m.Timestamp.UTC().Format(time.RFC3339),
-		Headers:   m.Headers,
+	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), commitTimeout)
+	defer cancel()
+	if err := batch.Commit(commitCtx); err != nil {
+		h.logger.Warn("commit consumed messages: the group's next call gets them again",
+			zap.String("group_id", groupID), zap.Error(err))
 	}
 }

@@ -13,16 +13,21 @@ import (
 
 func RequirePermission(permission string) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		perms := GetPermissions(c)
-
-		for _, p := range perms {
-			if p == "*" || p == permission {
-				c.Next()
-				return
-			}
+		if HasPermission(c, permission) {
+			c.Next()
+			return
 		}
-
 		c.AbortWithStatusJSON(http.StatusForbidden,
 			model.NewErrorResponse("FORBIDDEN", "Insufficient permissions"))
 	}
+}
+
+// HasPermission reports whether the request's user holds permission.
+func HasPermission(c *gin.Context, permission string) bool {
+	for _, p := range GetPermissions(c) {
+		if p == "*" || p == permission {
+			return true
+		}
+	}
+	return false
 }

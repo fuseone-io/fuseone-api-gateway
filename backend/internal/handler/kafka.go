@@ -4,9 +4,12 @@
 package handler
 
 import (
+	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -87,6 +90,8 @@ type createKafkaConnectionRequest struct {
 	NATSCredentials *string  `json:"nats_credentials"`
 	NATSJetStream   bool     `json:"nats_jetstream"`
 	NATSTLS         bool     `json:"nats_tls"`
+	// NATSStream: settings of the JetStream streams the Event Gateway creates
+	NATSStream json.RawMessage `json:"nats_stream"`
 	// TLS (Kafka SSL / SASL_SSL, NATS), PEM
 	TLSCACert     *string `json:"tls_ca_cert"`
 	TLSClientCert *string `json:"tls_client_cert"`
@@ -168,6 +173,15 @@ func (h *KafkaHandler) CreateConnection(c *gin.Context) {
 		TLSClientCert:    req.TLSClientCert,
 		TLSClientKey:     req.TLSClientKey,
 	}
+	stream, err := parseNATSStream(req.NATSStream)
+	if err == nil && stream != nil && !usesJetStream(conn) {
+		err = errNATSStreamNeedsJetStream
+	}
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		return
+	}
+	conn.NATSStream = stream
 	if err := normalizeConnection(conn); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
@@ -201,6 +215,8 @@ type updateKafkaConnectionRequest struct {
 	NATSCredentials *string  `json:"nats_credentials"`
 	NATSJetStream   *bool    `json:"nats_jetstream"`
 	NATSTLS         *bool    `json:"nats_tls"`
+	// NATSStream: omitted keeps the settings, null clears them
+	NATSStream json.RawMessage `json:"nats_stream"`
 	// TLS: omitted keeps the setting, "" clears it
 	TLSCACert     *string `json:"tls_ca_cert"`
 	TLSClientCert *string `json:"tls_client_cert"`
@@ -308,6 +324,21 @@ func (h *KafkaHandler) UpdateConnection(c *gin.Context) {
 	if req.IsActive != nil {
 		existing.IsActive = *req.IsActive
 	}
+	if req.NATSStream != nil {
+		stream, err := parseNATSStream(req.NATSStream)
+		if err == nil && stream != nil && !usesJetStream(existing) {
+			err = errNATSStreamNeedsJetStream
+		}
+		if err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+			return
+		}
+		existing.NATSStream = stream
+	}
+	if !usesJetStream(existing) {
+		// Without JetStream there are no streams to set up.
+		existing.NATSStream = nil
+	}
 	if err := normalizeConnection(existing); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
@@ -322,6 +353,53 @@ func (h *KafkaHandler) UpdateConnection(c *gin.Context) {
 	h.auditLogger.LogSuccess(c, "update", "kafka_connection", &idStr, "")
 
 	c.JSON(http.StatusOK, gin.H{"data": existing})
+}
+
+var errNATSStreamNeedsJetStream = errors.New("nats_stream is for NATS connections with JetStream")
+
+func usesJetStream(conn *model.KafkaConnection) bool {
+	return conn.ConnectionType == "nats" && conn.NATSJetStream
+}
+
+// parseNATSStream reads nats_stream: nil for absent or null, otherwise
+// the settings, with defaults for what is left out.
+func parseNATSStream(raw json.RawMessage) (*model.NATSStreamSettings, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var in struct {
+		Retention     *string `json:"retention"`
+		Storage       *string `json:"storage"`
+		Replicas      *int    `json:"replicas"`
+		MaxAgeSeconds *int64  `json:"max_age_seconds"`
+	}
+	if err := strictJSON(raw, &in); err != nil {
+		return nil, errors.New(`nats_stream must be {"retention", "storage", "replicas", "max_age_seconds"}`)
+	}
+	s := &model.NATSStreamSettings{Retention: "limits", Storage: "file", Replicas: 1, MaxAgeSeconds: 7 * 86400}
+	if in.Retention != nil {
+		s.Retention = *in.Retention
+	}
+	if in.Storage != nil {
+		s.Storage = *in.Storage
+	}
+	if in.Replicas != nil {
+		s.Replicas = *in.Replicas
+	}
+	if in.MaxAgeSeconds != nil {
+		s.MaxAgeSeconds = *in.MaxAgeSeconds
+	}
+	switch {
+	case s.Retention != "limits" && s.Retention != "interest":
+		return nil, errors.New("nats_stream.retention must be limits or interest")
+	case s.Storage != "file" && s.Storage != "memory":
+		return nil, errors.New("nats_stream.storage must be file or memory")
+	case s.Replicas < 1 || s.Replicas > 5:
+		return nil, errors.New("nats_stream.replicas must be between 1 and 5")
+	case s.MaxAgeSeconds < 0 || s.MaxAgeSeconds > math.MaxInt64/int64(time.Second):
+		return nil, errors.New("nats_stream.max_age_seconds must be between 0 (no limit) and 9223372036")
+	}
+	return s, nil
 }
 
 func usesKafkaSASL(conn *model.KafkaConnection) bool {
@@ -380,7 +458,11 @@ func (h *KafkaHandler) DeleteConnection(c *gin.Context) {
 		return
 	}
 
-	if err := h.repo.Delete(c.Request.Context(), id); err != nil {
+	var inUse *repository.ConnectionInUseError
+	if err := h.repo.Delete(c.Request.Context(), id); errors.As(err, &inUse) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("CONNECTION_IN_USE", err.Error()))
+		return
+	} else if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": err.Error()}})
 		return
 	}

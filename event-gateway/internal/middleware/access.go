@@ -215,10 +215,37 @@ func (a *Access) watch(ctx context.Context, cancel context.CancelFunc, changed <
 // watchers is the number of streams watching the rules.
 func (a *Access) watchers() int { return int(a.nwatch.Load()) }
 
-// WriteError answers status with {"error": msg}.
+// errorCodes name the errors by status.
+var errorCodes = map[int]string{
+	http.StatusBadRequest:            "invalid_request",
+	http.StatusUnauthorized:          "unauthorized",
+	http.StatusForbidden:             "forbidden",
+	http.StatusNotFound:              "not_found",
+	http.StatusMethodNotAllowed:      "method_not_allowed",
+	http.StatusConflict:              "conflict",
+	http.StatusUpgradeRequired:       "upgrade_required",
+	http.StatusRequestEntityTooLarge: "payload_too_large",
+	http.StatusUnprocessableEntity:   "schema_validation_failed",
+	http.StatusInternalServerError:   "internal_error",
+	http.StatusNotImplemented:        "not_supported",
+	http.StatusBadGateway:            "broker_error",
+	http.StatusServiceUnavailable:    "unavailable",
+}
+
+type apiError struct {
+	Code    string `json:"code"`
+	Message string `json:"message"`
+}
+
+// WriteError answers status with {"error": {"code", "message"}}; the code
+// names the status.
 func WriteError(w http.ResponseWriter, status int, msg string) {
+	code, ok := errorCodes[status]
+	if !ok {
+		code = "error"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	_ = json.NewEncoder(w).Encode(map[string]apiError{"error": {Code: code, Message: msg}})
 }

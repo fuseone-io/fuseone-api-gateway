@@ -65,6 +65,7 @@ import {
   formFromConnection,
   isSaslProtocol,
   natsAuthMissing,
+  natsStreamError,
   splitList,
   storedSecrets,
   type ConnectionForm,
@@ -116,6 +117,11 @@ export default function KafkaConnectionsPage() {
     }
     if (natsAuthMissing(form, stored)) {
       toast.error(t("natsAuthRequired"))
+      return
+    }
+    const streamError = natsStreamError(form)
+    if (streamError) {
+      toast.error(t(streamError))
       return
     }
     const payload = buildConnectionPayload(form)
@@ -502,6 +508,78 @@ export default function KafkaConnectionsPage() {
                     </Label>
                   </div>
                 </div>
+
+                {form.nats_jetstream && (
+                  <div className="space-y-3 rounded-md border p-3">
+                    <div className="flex items-center justify-between gap-4">
+                      <div>
+                        <Label htmlFor="conn-nats-stream" className="cursor-pointer">{t("natsStreamCustom")}</Label>
+                        <p className="text-xs text-muted-foreground">{t("natsStreamHint")}</p>
+                      </div>
+                      <Switch
+                        id="conn-nats-stream"
+                        checked={form.nats_stream_custom}
+                        onCheckedChange={(checked) => setForm((f) => ({ ...f, nats_stream_custom: checked }))}
+                      />
+                    </div>
+                    {form.nats_stream_custom && (
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-2">
+                          <Label>{t("natsStreamRetention")}</Label>
+                          <Select
+                            value={form.nats_stream_retention}
+                            onValueChange={(v) => setForm((f) => ({ ...f, nats_stream_retention: v as ConnectionForm["nats_stream_retention"] }))}
+                          >
+                            <SelectTrigger aria-label={t("natsStreamRetention")}>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="limits">{t("natsStreamRetentionLimits")}</SelectItem>
+                              <SelectItem value="interest">{t("natsStreamRetentionInterest")}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label>{t("natsStreamStorage")}</Label>
+                          <Select
+                            value={form.nats_stream_storage}
+                            onValueChange={(v) => setForm((f) => ({ ...f, nats_stream_storage: v as ConnectionForm["nats_stream_storage"] }))}
+                          >
+                            <SelectTrigger aria-label={t("natsStreamStorage")}>
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="file">{t("natsStreamStorageFile")}</SelectItem>
+                              <SelectItem value="memory">{t("natsStreamStorageMemory")}</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                        <div className="space-y-2">
+                          <Label htmlFor="conn-nats-replicas">{t("natsStreamReplicas")}</Label>
+                          <Input
+                            id="conn-nats-replicas"
+                            type="number"
+                            min={1}
+                            max={5}
+                            value={form.nats_stream_replicas}
+                            onChange={(e) => setForm((f) => ({ ...f, nats_stream_replicas: e.target.value }))}
+                          />
+                        </div>
+                        <div className="space-y-2">
+                          <Label htmlFor="conn-nats-max-age">{t("natsStreamMaxAge")}</Label>
+                          <Input
+                            id="conn-nats-max-age"
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={form.nats_stream_max_age_days}
+                            onChange={(e) => setForm((f) => ({ ...f, nats_stream_max_age_days: e.target.value }))}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
               </>
             )}
 

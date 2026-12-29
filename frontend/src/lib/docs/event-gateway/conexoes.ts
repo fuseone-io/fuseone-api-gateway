@@ -23,7 +23,7 @@ export const conexoesArticle: DocArticle = {
 5. Preencha os campos específicos do provedor
 6. Clique em **Salvar**
 
-Ao editar uma conexão em uso, reinicie todas as réplicas do Event Gateway para aplicar a alteração. O navegador de tópicos do console abre uma conexão Kafka separada.
+Ao salvar uma conexão em uso, todas as réplicas do Event Gateway aplicam a alteração, sem reinício. As sessões SSE e WebSocket abertas nela terminam; ao reconectar, os clientes usam os novos dados. Os webhooks recomeçam na conexão nova. Uma conexão que não abre, por exemplo com o broker fora do ar, é tentada de novo com intervalo crescente de até 30 segundos, e suas Event APIs voltam a atender quando ela abre. O navegador de tópicos do console abre uma conexão Kafka separada.
 
 > **Nota:** O tipo de conexão não pode ser alterado após a criação. Para trocar de Kafka para NATS (ou vice-versa), crie uma nova conexão.`,
     },
@@ -78,6 +78,7 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | **NKey Seed** | Com NKey seed | Seed NKey de usuário para autenticação Ed25519 (formato \`SUAA...\`) |
 | **Credenciais** | Com Credenciais | Conteúdo do arquivo \`.creds\` (JWT do usuário + NKey seed) |
 | **JetStream** | Não | Habilita persistência e consumers duráveis |
+| **Configuração dos streams** | Não | Com JetStream: retenção (limites ou interesse), armazenamento (arquivo ou memória), réplicas (1 a 5) e idade máxima dos streams que o Event Gateway cria |
 | **TLS** | Não | Conecta com TLS. URLs \`tls://\` também ativam TLS |
 | **Certificado da CA** | Não | CA em PEM que verifica o servidor (com TLS). Vazio usa as CAs do sistema |
 | **Certificado e chave do cliente** | Não | Par em PEM para TLS mútuo (com TLS). A chave nunca é exibida depois de salva |
@@ -88,11 +89,11 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | Feature | NATS Core | NATS JetStream |
 |---------|-----------|----------------|
 | **Persistência** | ❌ Efêmero | ✅ Persistente em disco |
-| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset) |
+| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset). Sem \`group\`, a sessão SSE ou WebSocket tem um consumidor só dela, removido quando ela termina |
 | **Replay** | ❌ Apenas mensagens futuras | ✅ Replay desde qualquer ponto |
-| **Exactly-Once** | ❌ At-most-once | ✅ Suportado |
-| **REST Consume** | Timeout-based (best effort) | Pull-based (confiável) |
-| **Webhook** | ✅ Funciona | ✅ Funciona (com garantia de entrega) |
+| **Entrega (SSE, WebSocket, REST Consume)** | No máximo uma vez: só quem está conectado recebe | Pelo menos uma vez com um grupo nomeado: a confirmação vem depois da entrega, e o que não foi entregue volta ao grupo (às vezes fora de ordem) |
+| **REST Consume** | Timeout-based (best effort) | Pull-based: confirma o que a resposta levou |
+| **Webhook** | ✅ Funciona | ✅ Funciona |
 
 > **Recomendação:** Habilite **JetStream** para Event APIs que usam REST Consume, Webhook ou qualquer cenário que exija persistência e replay de mensagens. Use NATS Core apenas para pub/sub efêmero e baixa latência.
 
@@ -106,7 +107,13 @@ Cada conexão usa um só método. Ao trocar de método e salvar, o valor guardad
 
 **Credenciais (.creds):** cole o arquivo inteiro, como o \`nsc\` gera, com o bloco do JWT e o da NKey seed. O backend confere que o JWT é do usuário da seed. O Event Gateway usa o conteúdo em memória, então não há arquivo para montar no container. Como os outros segredos da conexão, ele nunca é exibido depois de salvo e é guardado selado quando \`GATEWAY_CONFIG_KEY\` está definida. Conexões que guardavam um caminho de arquivo precisam do conteúdo colado de novo: até lá, o Event Gateway não conecta por elas, e o erro diz o que falta.
 
-> **Auto-criação de streams:** Quando JetStream está habilitado, o Event Gateway cria automaticamente o stream NATS se ele não existir. O nome é derivado do subject: \`orders.events\` → stream \`ORDERS_EVENTS\`.`,
+**Streams JetStream:**
+
+- O Event Gateway usa o stream que já contém o subject, como ele está, qualquer que seja o nome: a configuração da conexão não altera streams existentes.
+- Sem stream, ele cria um no primeiro produce ou na primeira leitura, com a configuração da conexão. Por padrão, \`orders.events\` gera \`ORDERS_EVENTS\`. Se o nome estiver ocupado, for longo demais ou contiver separadores de caminho, o gateway usa um nome derivado do hash do subject. A configuração padrão guarda mensagens por 7 dias em arquivo, em uma réplica.
+- Com retenção por **interesse**, se nenhum consumidor corresponder ao subject no momento do envio, o JetStream confirma a publicação e descarta a mensagem. Para permitir que o primeiro grupo leia o histórico, escolha **limites**.
+- Um subject com curingas (\`orders.*\`, \`orders.>\`) pode ser lido, mas não recebe produce, e o Event Gateway não cria stream para ele: crie um stream que o contenha.
+- Um grupo novo com \`latest\` recebe só as mensagens produzidas depois da criação do grupo. Com \`earliest\`, recebe o histórico disponível que corresponde ao subject. Em um stream compartilhado, use prefixos de grupo distintos por subject. Para reutilizar um consumidor, ele precisa ter um único filtro igual ao subject da Event API.`,
     },
     {
       id: "kafka-vs-nats",

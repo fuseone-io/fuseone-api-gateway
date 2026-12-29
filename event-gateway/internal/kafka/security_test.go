@@ -63,13 +63,13 @@ func TestSecurityOptsRules(t *testing.T) {
 }
 
 // Every client is built with the same options: the stream consumer refuses
-// what the pool refuses.
+// what the shared client refuses.
 func TestClientsRefuseTheSameSettings(t *testing.T) {
 	c := model.KafkaConnection{Brokers: []string{"127.0.0.1:1"}, SecurityProtocol: "SASL_SSL", SASLMechanism: str("GSSAPI"), SASLUsername: str("u"), SASLPassword: str("s3cr3t-pw")}
-	if _, err := NewClientPool(nopLogger()).GetOrCreate(c); err == nil {
-		t.Error("pool accepted an unknown mechanism")
+	if _, err := NewClient(c); err == nil {
+		t.Error("client accepted an unknown mechanism")
 	}
-	if _, err := NewStreamConsumer(c, "t", "g", "latest", nopLogger()); err == nil {
+	if _, err := NewStreamConsumer(c, Settings{}, CommitMarks, "t", "g", "latest", nopLogger()); err == nil {
 		t.Error("stream consumer accepted an unknown mechanism")
 	}
 }

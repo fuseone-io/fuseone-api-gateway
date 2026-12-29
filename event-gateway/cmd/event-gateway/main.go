@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,8 +22,8 @@ import (
 	"github.com/fuseone/event-gateway/internal/sealing"
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
+	"github.com/fuseone/event-gateway/internal/telemetry"
 	"github.com/fuseone/event-gateway/internal/webhook"
-	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -71,19 +72,31 @@ func main() {
 	if cfg.Server.GatewayConfigKey != "" {
 		sealer = sealing.New(cfg.Server.GatewayConfigKey)
 	} else {
-		logger.Warn("GATEWAY_CONFIG_KEY is not set: connections and webhooks whose secrets the backend sealed cannot be used")
+		logger.Warn("GATEWAY_CONFIG_KEY is not set: connections with sealed credentials are unavailable and deliveries with sealed signing secrets stay pending")
 	}
 	repo.SetSealer(sealer)
-	providerPool := stream.NewProviderPool(logger)
+	providerPool := stream.NewProviderPool(stream.Settings{Kafka: stream.KafkaSettings{
+		MaxPollRecords:  cfg.Kafka.MaxPollRecords,
+		SessionTimeout:  time.Duration(cfg.Kafka.SessionTimeoutMs) * time.Millisecond,
+		Heartbeat:       time.Duration(cfg.Kafka.HeartbeatMs) * time.Millisecond,
+		MaxMessageBytes: cfg.Kafka.MaxMessageBytes,
+	}}, logger)
 	configMgr := service.NewConfigManager(repo, providerPool, logger)
 
 	// Load all active event APIs
 	if err := configMgr.LoadAll(context.Background()); err != nil {
-		logger.Warn("initial config load failed (will retry via LISTEN)", zap.Error(err))
+		logger.Warn("initial config load failed (retried when the listener subscribes)", zap.Error(err))
 	}
 
-	// Metrics collector
+	// Metrics: Prometheus reads the counters on the metrics listener, and
+	// the flusher writes each minute to the console's table.
 	collector := metrics.NewCollector()
+
+	// Traces: recorded and exported when an OTLP endpoint is set.
+	tracerProvider, shutdownTracing, err := telemetry.Setup(context.Background())
+	if err != nil {
+		logger.Fatal("set up tracing", zap.Error(err))
+	}
 
 	// Schema validator
 	schemaValidator := schema.NewValidator(repo, logger)
@@ -94,25 +107,25 @@ func main() {
 	permRepo := repository.NewPermissionRepository(pool, logger)
 	access := egmw.NewAccess(cfg.Server.GatewayKey, logger)
 
-	// Webhook engine
+	// Webhooks: the engine records each message's deliveries, the sender
+	// sends them, and the janitor deletes the finished ones.
 	webhookRepo := repository.NewWebhookRepository(pool, logger)
 	webhookRepo.SetSealer(sealer)
-	webhookEngine := webhook.NewEngine(configMgr, webhookRepo, collector, logger)
+	webhookSender := webhook.NewSender(webhookRepo, collector, logger)
+	webhookEngine := webhook.NewEngine(configMgr, webhookRepo, webhookSender, logger)
 
 	// Start PostgreSQL LISTEN for config changes
 	pgListener := repository.NewPGListener(pool, logger)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go pgListener.Listen(ctx, "event_api_config_changed", func(payload string) {
-		configMgr.OnConfigChanged(payload)
-		webhookEngine.OnConfigChanged(ctx)
-		// Reload schema for changed event API
-		if id, err := uuid.Parse(payload); err == nil {
-			if api, ok := configMgr.GetByID(id); ok {
-				schemaValidator.Reload(ctx, id, api.SchemaValidation)
-			}
-		}
-	})
+	watch := configWatch{
+		listener: pgListener,
+		configs:  configMgr,
+		webhooks: webhookEngine,
+		schemas:  schemaValidator,
+		logger:   logger,
+	}
+	watch.run(ctx)
 	go pgListener.Listen(ctx, "webhook_subscription_changed", func(payload string) {
 		webhookEngine.OnSubscriptionChanged(ctx, payload)
 	})
@@ -128,14 +141,34 @@ func main() {
 	reloadAccess := coalesce(ctx, func() { loadAccessRules(ctx, permRepo, access, logger) })
 	go pgListener.ListenAndResync(ctx, "event_api_permission_changed", reloadAccess, func(string) { reloadAccess() })
 
-	// Start webhook delivery engine
+	// Start webhook delivery
+	var webhooksDone sync.WaitGroup
+	webhooksDone.Add(2)
+	go func() { defer webhooksDone.Done(); webhookSender.Run(ctx) }()
+	go func() {
+		defer webhooksDone.Done()
+		webhook.RunJanitor(ctx, webhookRepo, time.Duration(cfg.Webhook.DeliveryRetentionDays)*24*time.Hour, logger)
+	}()
 	go webhookEngine.Start(ctx)
 
+	flusher := metrics.NewFlusher(collector, repository.NewMetricsRepository(pool), metricsInstance(cfg.Metrics.Instance), logger)
+	flusherDone := make(chan struct{})
+	go func() {
+		defer close(flusherDone)
+		flusher.Run(ctx, time.Duration(cfg.Metrics.RetentionDays)*24*time.Hour)
+	}()
+
 	// HTTP Router
-	r := chi.NewRouter()
+	accessLogger, err := accessLogConfig().Build()
+	if err != nil {
+		logger.Fatal("set up access log", zap.Error(err))
+	}
+	defer accessLogger.Sync()
+	r := newHTTPRouter()
 	r.Use(chimw.RealIP)
-	r.Use(chimw.Recoverer)
 	r.Use(egmw.RequestID)
+	r.Use(egmw.Observe(accessLogger, tracerProvider.Tracer("github.com/fuseone/event-gateway"), cfg.Log.Access))
+	r.Use(chimw.Recoverer)
 
 	cgHandler := handler.NewConsumerGroupsHandler(configMgr, logger)
 
@@ -146,8 +179,7 @@ func main() {
 			RulesLoaded: access.Loaded,
 			EventAPIs:   configMgr.ListAll,
 		}),
-		reload:        handler.NewReloadHandler(configMgr).Handle,
-		metrics:       handler.NewMetricsHandler(collector).Handle,
+		reload:        handler.NewReloadHandler(func() error { return watch.refresh(ctx) }, configMgr.Count).Handle,
 		listGroups:    cgHandler.List,
 		describeGroup: cgHandler.Describe,
 		resetGroup:    cgHandler.ResetOffsets,
@@ -155,12 +187,15 @@ func main() {
 	})
 
 	mountTopics(r, topicDeps{
-		apis:           configMgr,
-		access:         access,
-		collector:      collector,
-		validator:      schemaValidator,
-		sseKeepAliveMs: cfg.Kafka.SSEKeepAliveMs,
-		logger:         logger,
+		apis:              configMgr,
+		access:            access,
+		collector:         collector,
+		validator:         schemaValidator,
+		sseKeepAliveMs:    cfg.Kafka.SSEKeepAliveMs,
+		maxBody:           cfg.HTTP.MaxBodyBytes,
+		maxConsume:        cfg.HTTP.MaxConsumeMessages,
+		wsMaxMessageBytes: cfg.Server.WebSocketMaxMessageBytes,
+		logger:            logger,
 	})
 
 	// HTTP Server
@@ -179,6 +214,22 @@ func main() {
 		}
 	}()
 
+	var metricsSrv *http.Server
+	if cfg.Metrics.Port != 0 {
+		metricsSrv = &http.Server{
+			Addr:              fmt.Sprintf(":%d", cfg.Metrics.Port),
+			Handler:           metricsRouter(collector, apiInfos(configMgr.ListAll)),
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       time.Duration(cfg.Server.IdleTimeout) * time.Second,
+		}
+		go func() {
+			logger.Info("metrics listener starting", zap.Int("port", cfg.Metrics.Port))
+			if err := metricsSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				logger.Fatal("listen metrics", zap.Error(err))
+			}
+		}()
+	}
+
 	// Graceful shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -194,6 +245,39 @@ func main() {
 		logger.Error("server shutdown", zap.Error(err))
 	}
 
+	// Deliveries being sent are left to their lease.
+	webhooksDone.Wait()
+	// The requests ended: write the minute under way.
+	<-flusherDone
+	flusher.Final(context.Background())
+	if metricsSrv != nil {
+		if err := metricsSrv.Shutdown(shutdownCtx); err != nil {
+			logger.Error("metrics listener shutdown", zap.Error(err))
+		}
+	}
+	if err := shutdownTracing(shutdownCtx); err != nil {
+		logger.Warn("sending the last spans", zap.Error(err))
+	}
 	providerPool.Close()
 	logger.Info("event gateway stopped")
+}
+
+// Zap samples by level and message. Every access line says "request", so
+// keep sampling on the operational logger only.
+func accessLogConfig() zap.Config {
+	cfg := zap.NewProductionConfig()
+	cfg.Sampling = nil
+	return cfg
+}
+
+// metricsInstance names this replica's metrics rows: METRICS_INSTANCE, or
+// the host name (the pod's name in Kubernetes).
+func metricsInstance(configured string) string {
+	if configured != "" {
+		return configured
+	}
+	if host, err := os.Hostname(); err == nil && host != "" && len(host) <= config.MaxInstanceLen {
+		return host
+	}
+	return "event-gateway"
 }

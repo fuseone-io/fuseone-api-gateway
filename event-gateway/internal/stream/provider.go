@@ -26,6 +26,18 @@ type Message struct {
 	Offset    int64  // Kafka: real offset; NATS: JetStream sequence; -1 if unknown
 	Timestamp time.Time
 	Topic     string // Kafka topic / NATS subject
+
+	// ack records the message as delivered, when its provider tracks it.
+	ack func()
+}
+
+// Ack records a message from Subscribe as delivered to the reader: its
+// group resumes after the last message acknowledged. Call it once the
+// message was written, in the order received.
+func (m Message) Ack() {
+	if m.ack != nil {
+		m.ack()
+	}
 }
 
 // PublishRequest carries input for a Publish call.
@@ -67,12 +79,20 @@ type StreamProvider interface {
 	// Publish sends a single message synchronously and returns placement metadata.
 	Publish(ctx context.Context, topic string, req PublishRequest) (*PublishResponse, error)
 
-	// FetchOnce pulls up to maxMessages within timeout (used by REST /consume endpoint).
-	FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) ([]Message, error)
+	// FetchOnce pulls up to maxMessages within timeout (used by REST
+	// /consume endpoint). The group moves past them on Batch.Commit only;
+	// Batch.Close releases the consumer.
+	FetchOnce(ctx context.Context, topic, groupID, offsetReset string, maxMessages int, timeout time.Duration) (*Batch, error)
 
 	// Subscribe opens a continuous stream of messages (used by SSE and WebSocket).
+	// The reader acknowledges each message it delivers (Message.Ack).
 	// The returned io.Closer unsubscribes and releases resources.
 	Subscribe(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error)
+
+	// SubscribeSession is Subscribe for a group only this session uses
+	// (SSE and WebSocket without a group): its position ends with it.
+	// JetStream removes the session's consumer when the session ends.
+	SubscribeSession(ctx context.Context, topic, groupID, offsetReset string) (<-chan Message, io.Closer, error)
 
 	// ListGroups returns consumer groups matching the given prefix for the topic.
 	ListGroups(ctx context.Context, topic, prefix string) ([]GroupInfo, error)

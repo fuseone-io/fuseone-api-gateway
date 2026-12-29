@@ -22,8 +22,12 @@ type PromotionService struct {
 	deployRepo *repository.ApiDeploymentRepository
 	apiDefRepo *repository.ApiDefinitionRepository
 	apiDefSvc  *ApiDefinitionService
+	events     *EventApiDeployer
 	logger     *zap.Logger
 }
+
+// UseEventApis lets the service promote Event APIs, which events deploys.
+func (s *PromotionService) UseEventApis(events *EventApiDeployer) { s.events = events }
 
 func NewPromotionService(
 	promoRepo *repository.PromotionRequestRepository,
@@ -44,6 +48,14 @@ func NewPromotionService(
 // Create builds a promotion request by snapshotting the source environment's definition
 // and computing a diff against the target environment (if deployed there).
 func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotionRequest, requestedBy uuid.UUID) (*model.PromotionRequest, error) {
+	switch {
+	case (req.ApiDefinitionID == uuid.Nil) == (req.EventApiID == nil):
+		return nil, fmt.Errorf("%w: name an API or an Event API", ErrInvalidPromotion)
+	case req.SourceEnvID == req.TargetEnvID:
+		return nil, fmt.Errorf("%w: the source and the target are the same environment", ErrInvalidPromotion)
+	case req.EventApiID != nil:
+		return s.createEventApiPromotion(ctx, req, requestedBy)
+	}
 	// Get the source deployment snapshot
 	sourceDeploy, err := s.deployRepo.GetByAPIAndEnv(ctx, req.ApiDefinitionID, req.SourceEnvID)
 	if err != nil {
@@ -142,6 +154,9 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	if promo.Status != model.PromotionApproved {
 		return nil, fmt.Errorf("%w: it must be approved before execution (current: %s)", ErrPromotionNotApproved, promo.Status)
 	}
+	if promo.EventApiID != nil {
+		return s.executeEventApiPromotion(ctx, promo, executedBy)
+	}
 
 	// Deploy what was reviewed: the snapshot, not the definition as it is
 	// now (it may have been edited since the approval). The promotion is
@@ -191,6 +206,9 @@ func (s *PromotionService) Rollback(ctx context.Context, id uuid.UUID, by uuid.U
 	}
 	if reason := rollbackRefusal(promo); reason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrRollbackUnavailable, reason)
+	}
+	if promo.EventApiID != nil {
+		return s.rollbackEventApiPromotion(ctx, promo, by)
 	}
 	// Refused before anything is deployed, and again in the rollback's
 	// transaction, which no other deployment to the target interleaves with.
@@ -256,9 +274,10 @@ func targetMovedOn(promo *model.PromotionRequest, current *model.ApiDeployment) 
 	return ""
 }
 
-// List returns promotion requests with optional filters.
-func (s *PromotionService) List(ctx context.Context, status string, apiDefID *uuid.UUID) ([]model.PromotionRequest, error) {
-	return s.promoRepo.List(ctx, status, apiDefID)
+// List returns promotion requests with optional filters: an API's, an
+// Event API's.
+func (s *PromotionService) List(ctx context.Context, status string, apiDefID, eventApiID *uuid.UUID) ([]model.PromotionRequest, error) {
+	return s.promoRepo.List(ctx, status, apiDefID, eventApiID)
 }
 
 // GetByID returns a single promotion request.
@@ -274,4 +293,7 @@ var (
 	// ErrRollbackUnavailable: the target cannot be given back what it had
 	// before the promotion; the error says why.
 	ErrRollbackUnavailable = errors.New("the promotion cannot be rolled back")
+	// ErrInvalidPromotion: a promotion request that names no subject, two,
+	// or one environment twice.
+	ErrInvalidPromotion = errors.New("invalid promotion request")
 )

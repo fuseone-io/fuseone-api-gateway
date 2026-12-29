@@ -39,6 +39,7 @@ const eventApiSelectCols = `
 	ea.kafka_connection_id, ea.topic_name,
 	ea.rest_produce, ea.rest_consume, ea.sse_enabled,
 	ea.websocket_enabled, ea.webhook_enabled,
+	ea.websocket_publish, ea.websocket_allowed_origins,
 	ea.consumer_group_prefix, ea.auto_offset_reset,
 	ea.schema_validation,
 	ea.status, ea.created_at, ea.updated_at,
@@ -50,6 +51,7 @@ const eventApiSelectCols = `
 	kc.nats_credentials,
 	COALESCE(kc.nats_jetstream, false),
 	COALESCE(kc.nats_tls, false),
+	kc.nats_stream,
 	COALESCE(kc.tls_ca_cert, ''), COALESCE(kc.tls_client_cert, ''), COALESCE(kc.tls_client_key, '')
 `
 
@@ -60,6 +62,7 @@ func scanEventApiWithConnection(scan func(dest ...any) error) (EventApiWithConne
 		&eac.KafkaConnectionID, &eac.TopicName,
 		&eac.RestProduce, &eac.RestConsume, &eac.SSEEnabled,
 		&eac.WebsocketEnabled, &eac.WebhookEnabled,
+		&eac.WebsocketPublish, &eac.WebsocketAllowedOrigins,
 		&eac.ConsumerGroupPrefix, &eac.AutoOffsetReset,
 		&eac.SchemaValidation,
 		&eac.Status, &eac.CreatedAt, &eac.UpdatedAt,
@@ -71,6 +74,7 @@ func scanEventApiWithConnection(scan func(dest ...any) error) (EventApiWithConne
 		&eac.Connection.NATSCredentials,
 		&eac.Connection.NATSJetStream,
 		&eac.Connection.NATSTLS,
+		&eac.Connection.NATSStream,
 		&eac.Connection.TLSCACert, &eac.Connection.TLSClientCert, &eac.Connection.TLSClientKey,
 	)
 	return eac, err
