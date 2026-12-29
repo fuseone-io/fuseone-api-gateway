@@ -79,3 +79,33 @@ func TestPortalCredentialsUpgrade(t *testing.T) {
 		t.Fatalf("the operator's subscription has a portal credential")
 	}
 }
+
+func TestPortalExistingDisabledDeveloper(t *testing.T) {
+	pool, _ := testdb.Empty(t)
+	ctx := context.Background()
+	if err := database.MigrateBefore(ctx, pool, portalCredentials); err != nil {
+		t.Fatal(err)
+	}
+	var id string
+	err := pool.QueryRow(ctx, `WITH api AS (
+        INSERT INTO api_definitions (name,definition) VALUES ('orders','{}') RETURNING id
+    ), developer AS (
+        INSERT INTO users (username,email,display_name,password_hash,role_id,is_active)
+        SELECT 'ana','ana@example.com','Ana','x',id,false FROM roles WHERE name='developer' RETURNING id
+    )
+    INSERT INTO subscriptions (consumer_username,api_definition_id,plan_id,status,requested_by)
+    SELECT 'dev-ana',api.id,'gold','active',developer.id FROM api,developer RETURNING id`).Scan(&id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.RunMigrations(ctx, pool, zap.NewNop()); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, "SELECT status FROM subscriptions WHERE id=$1 AND origin='portal'", id).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "suspended" {
+		t.Fatalf("upgraded with status %q, want suspended", status)
+	}
+}

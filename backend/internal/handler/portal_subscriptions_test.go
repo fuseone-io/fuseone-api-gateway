@@ -233,3 +233,30 @@ func TestADeveloperIssuesTheKeyOfTheirSubscription(t *testing.T) {
 		t.Fatalf("a second key: %q after %q", again.Key, issued.Key)
 	}
 }
+
+func TestPortalSettingsPlansOnly(t *testing.T) {
+	p := newPortalAPI(t)
+	path := "/admin/apis/" + p.api.String() + "/portal"
+	for _, body := range []gin.H{
+		{"portal_visible": true, "portal_categories": []string{"orders"}, "openapi_spec": "demo-spec"},
+		{"plans": []string{"gold"}},
+	} {
+		if w := p.do(p.admin, "PATCH", path, body); w.Code != http.StatusOK {
+			t.Fatalf("patch: %d %s", w.Code, w.Body)
+		}
+	}
+	settings := decode[map[string]any](t, p.do(p.admin, "GET", path, nil))
+	categories, _ := settings["portal_categories"].([]any)
+	if settings["portal_visible"] != true || settings["openapi_spec"] != "demo-spec" || len(categories) != 1 || categories[0] != "orders" {
+		t.Fatalf("setting plans changed other settings: %v", settings)
+	}
+	if w := p.do(p.admin, "PATCH", path, gin.H{"portal_visible": false, "portal_categories": []string{}, "openapi_spec": ""}); w.Code != http.StatusOK {
+		t.Fatalf("clear: %d", w.Code)
+	}
+	settings = decode[map[string]any](t, p.do(p.admin, "GET", path, nil))
+	plans, _ := settings["plans"].([]any)
+	categories, _ = settings["portal_categories"].([]any)
+	if settings["portal_visible"] != false || settings["openapi_spec"] != "" || len(categories) != 0 || len(plans) != 1 || plans[0] != "gold" {
+		t.Fatalf("clearing settings changed plans: %v", settings)
+	}
+}
