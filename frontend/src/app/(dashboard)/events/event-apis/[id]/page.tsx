@@ -76,7 +76,7 @@ import type { Policies } from "@/lib/event-api-policies"
 import { eventApiForm, eventApiChanges, refreshEventApiForm, type EventApiForm } from "@/lib/event-api-form"
 import {
   DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
-  type HeaderRow,
+  type HeaderRow, webhookPayload,
 } from "@/lib/webhook-form"
 import type { EventApi, EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
 import { api, ApiError } from "@/lib/api-client"
@@ -457,7 +457,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     if (wh) {
       setWhEditing(wh)
       setWhUrl(wh.url)
-      setWhSecret(wh.secret || "")
+      setWhSecret("")
       setWhDescription(wh.description)
       setWhActive(wh.is_active)
       setWhFilterExpression(wh.filter_expression || "")
@@ -493,14 +493,14 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     const retry = parseRetryPolicy(whAttempts, whBackoff)
     if ("error" in retry) { toast.error(t(`webhookForm.${retry.error}`)); return }
     try {
-      const payload = {
+      const payload = webhookPayload({
         url: whUrl, secret: whSecret, description: whDescription, is_active: whActive,
-        filter_expression: whFilterExpression || undefined,
+        filter_expression: whFilterExpression,
         circuit_breaker_threshold: whCircuitThreshold,
         headers: headers.headers,
         retry_policy: retry.policy,
         ordered: whOrdered,
-      }
+      })
       if (whEditing) {
         await updateWebhook(id, whEditing.id, payload)
         toast.success(t("webhookUpdated"))
@@ -1160,7 +1160,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             </div>
             <div className="space-y-2">
               <Label>Secret (HMAC-SHA256)</Label>
-              <Input value={whSecret} onChange={(e) => setWhSecret(e.target.value)} placeholder={t("webhookSecretPlaceholder")} type="password" />
+              <Input value={whSecret} onChange={(e) => setWhSecret(e.target.value)} placeholder={whEditing?.secret_set ? t("webhookSecretStored") : t("webhookSecretPlaceholder")} type="password" autoComplete="new-password" />
               <p className="text-xs text-muted-foreground">{t("webhookSecretHelp")}</p>
             </div>
             <div className="space-y-2">

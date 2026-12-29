@@ -65,6 +65,7 @@ import {
   isSaslProtocol,
   natsStreamError,
   splitList,
+  storedSecrets,
   type ConnectionForm,
 } from "@/lib/connection-form"
 
@@ -76,7 +77,7 @@ export default function KafkaConnectionsPage() {
   const [editingId, setEditingId] = useState<string | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<KafkaConnection | null>(null)
   const [form, setForm] = useState<ConnectionForm>(emptyConnectionForm)
-  const [storedClientKey, setStoredClientKey] = useState(false)
+  const [stored, setStored] = useState(storedSecrets(undefined))
   const [saving, setSaving] = useState(false)
 
   useEffect(() => {
@@ -86,14 +87,14 @@ export default function KafkaConnectionsPage() {
   const handleOpenCreate = () => {
     setEditingId(null)
     setForm(emptyConnectionForm)
-    setStoredClientKey(false)
+    setStored(storedSecrets(undefined))
     setDialogOpen(true)
   }
 
   const handleOpenEdit = (conn: KafkaConnection) => {
     setEditingId(conn.id)
     setForm(formFromConnection(conn))
-    setStoredClientKey(!!conn.has_tls_client_key)
+    setStored(storedSecrets(conn))
     setDialogOpen(true)
   }
 
@@ -391,6 +392,8 @@ export default function KafkaConnectionsPage() {
                         <Input
                           id="conn-sasl-pass"
                           type="password"
+                          autoComplete="new-password"
+                          placeholder={stored.sasl_password ? t("secretStored") : undefined}
                           value={form.sasl_password}
                           onChange={(e) => setForm((f) => ({ ...f, sasl_password: e.target.value }))}
                         />
@@ -419,7 +422,8 @@ export default function KafkaConnectionsPage() {
                   <Input
                     id="conn-nats-token"
                     type="password"
-                    placeholder={t("natsTokenPlaceholder")}
+                    autoComplete="new-password"
+                    placeholder={stored.nats_token ? t("secretStored") : t("natsTokenPlaceholder")}
                     value={form.nats_token}
                     onChange={(e) => setForm((f) => ({ ...f, nats_token: e.target.value }))}
                   />
@@ -430,7 +434,8 @@ export default function KafkaConnectionsPage() {
                   <Input
                     id="conn-nats-nkey"
                     type="password"
-                    placeholder={t("natsNkeySeedPlaceholder")}
+                    autoComplete="new-password"
+                    placeholder={stored.nats_nkey_seed ? t("secretStored") : t("natsNkeySeedPlaceholder")}
                     value={form.nats_nkey_seed}
                     onChange={(e) => setForm((f) => ({ ...f, nats_nkey_seed: e.target.value }))}
                   />
@@ -440,7 +445,7 @@ export default function KafkaConnectionsPage() {
                   <Label htmlFor="conn-nats-creds">{t("natsCredentials")}</Label>
                   <Textarea
                     id="conn-nats-creds"
-                    placeholder={t("natsCredentialsPlaceholder")}
+                    placeholder={stored.nats_credentials ? t("secretStored") : t("natsCredentialsPlaceholder")}
                     rows={3}
                     value={form.nats_credentials}
                     onChange={(e) => setForm((f) => ({ ...f, nats_credentials: e.target.value }))}
@@ -577,7 +582,7 @@ export default function KafkaConnectionsPage() {
                     <Textarea
                       id="conn-tls-key"
                       className="font-mono text-xs"
-                      placeholder={storedClientKey ? t("tlsClientKeyStored") : "-----BEGIN PRIVATE KEY-----"}
+                      placeholder={stored.tls_client_key ? t("tlsClientKeyStored") : "-----BEGIN PRIVATE KEY-----"}
                       rows={3}
                       autoComplete="off"
                       spellCheck={false}

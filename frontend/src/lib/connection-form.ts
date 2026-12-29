@@ -35,7 +35,8 @@ export interface ConnectionForm {
   nats_stream_storage: NATSStreamSettings["storage"]
   nats_stream_replicas: string
   nats_stream_max_age_days: string
-  // TLS (PEM). The key is write-only: empty keeps the stored one.
+  // TLS (PEM). The key and the credentials above are write-only: the
+  // form starts them empty, and empty keeps the stored value.
   tls_ca_cert: string
   tls_client_cert: string
   tls_client_key: string
@@ -99,11 +100,11 @@ export function formFromConnection(conn: KafkaConnection): ConnectionForm {
     security_protocol: conn.security_protocol || "PLAINTEXT",
     sasl_mechanism: conn.sasl_mechanism || "PLAIN",
     sasl_username: conn.sasl_username || "",
-    sasl_password: conn.sasl_password || "",
+    sasl_password: "",
     nats_urls: (conn.nats_urls || []).join(", "),
-    nats_token: conn.nats_token || "",
-    nats_nkey_seed: conn.nats_nkey_seed || "",
-    nats_credentials: conn.nats_credentials || "",
+    nats_token: "",
+    nats_nkey_seed: "",
+    nats_credentials: "",
     nats_jetstream: conn.nats_jetstream || false,
     nats_tls: conn.nats_tls || false,
     nats_stream_custom: !!stream,
@@ -114,6 +115,19 @@ export function formFromConnection(conn: KafkaConnection): ConnectionForm {
     tls_ca_cert: conn.tls_ca_cert || "",
     tls_client_cert: conn.tls_client_cert || "",
     tls_client_key: "",
+  }
+}
+
+export type SecretField = "sasl_password" | "nats_token" | "nats_nkey_seed" | "nats_credentials" | "tls_client_key"
+
+// storedSecrets says which write-only fields the connection has stored.
+export function storedSecrets(conn: KafkaConnection | undefined): Record<SecretField, boolean> {
+  return {
+    sasl_password: !!conn?.sasl_password_set,
+    nats_token: !!conn?.nats_token_set,
+    nats_nkey_seed: !!conn?.nats_nkey_seed_set,
+    nats_credentials: !!conn?.nats_credentials_set,
+    tls_client_key: !!conn?.has_tls_client_key,
   }
 }
 
@@ -131,7 +145,7 @@ export function buildConnectionPayload(form: ConnectionForm): Partial<KafkaConne
     if (isSaslProtocol(form.security_protocol)) {
       payload.sasl_mechanism = form.sasl_mechanism
       payload.sasl_username = form.sasl_username
-      payload.sasl_password = form.sasl_password
+      if (form.sasl_password) payload.sasl_password = form.sasl_password
     }
   } else {
     payload.nats_urls = splitList(form.nats_urls)

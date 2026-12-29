@@ -410,7 +410,9 @@ func usesKafkaSASL(conn *model.KafkaConnection) bool {
 // normalizeConnection treats blank TLS settings as absent and validates
 // the selected transport before saving the connection.
 func normalizeConnection(conn *model.KafkaConnection) error {
-	for _, f := range []**string{&conn.TLSCACert, &conn.TLSClientCert, &conn.TLSClientKey} {
+	// Blank settings, secrets included ("" clears one), are absent.
+	for _, f := range []**string{&conn.TLSCACert, &conn.TLSClientCert, &conn.TLSClientKey,
+		&conn.SASLPassword, &conn.NATSToken, &conn.NATSNKeySeed, &conn.NATSCredentials} {
 		if *f != nil && strings.TrimSpace(**f) == "" {
 			*f = nil
 		}

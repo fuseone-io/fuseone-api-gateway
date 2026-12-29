@@ -123,6 +123,8 @@ services:
       FUSEONE_EVENT_GATEWAY_KEY: ${FUSEONE_EVENT_GATEWAY_KEY:-}
       # Required: the backend's token for /internal/* (see .env.example).
       FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN: ${FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN:-}
+      # the backend's: opens the broker credentials and webhook secrets it seals
+      GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY:-}
     healthcheck:
       test: ["CMD", "/usr/local/bin/event-gateway", "healthcheck"]
       interval: 10s

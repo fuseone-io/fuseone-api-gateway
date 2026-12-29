@@ -19,6 +19,7 @@ import (
 	egmw "github.com/fuseone/event-gateway/internal/middleware"
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/schema"
+	"github.com/fuseone/event-gateway/internal/sealing"
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/fuseone/event-gateway/internal/telemetry"
@@ -65,6 +66,15 @@ func main() {
 
 	// Initialize components
 	repo := repository.NewEventApiRepository(pool, logger)
+	// The backend seals broker credentials and webhook secrets with
+	// GATEWAY_CONFIG_KEY when it has one.
+	var sealer *sealing.Sealer
+	if cfg.Server.GatewayConfigKey != "" {
+		sealer = sealing.New(cfg.Server.GatewayConfigKey)
+	} else {
+		logger.Warn("GATEWAY_CONFIG_KEY is not set: connections with sealed credentials are unavailable and deliveries with sealed signing secrets stay pending")
+	}
+	repo.SetSealer(sealer)
 	providerPool := stream.NewProviderPool(stream.Settings{Kafka: stream.KafkaSettings{
 		MaxPollRecords:  cfg.Kafka.MaxPollRecords,
 		SessionTimeout:  time.Duration(cfg.Kafka.SessionTimeoutMs) * time.Millisecond,
@@ -100,6 +110,7 @@ func main() {
 	// Webhooks: the engine records each message's deliveries, the sender
 	// sends them, and the janitor deletes the finished ones.
 	webhookRepo := repository.NewWebhookRepository(pool, logger)
+	webhookRepo.SetSealer(sealer)
 	webhookSender := webhook.NewSender(webhookRepo, collector, logger)
 	webhookEngine := webhook.NewEngine(configMgr, webhookRepo, webhookSender, logger)
 

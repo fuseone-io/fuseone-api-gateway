@@ -34,6 +34,10 @@ type StreamConnection struct {
 	TLSCACert     string `json:"-"`
 	TLSClientCert string `json:"-"`
 	TLSClientKey  string `json:"-"`
+
+	// SealErr says why the credentials could not be opened: the
+	// connection cannot be used, and its credentials are left out.
+	SealErr error `json:"-"`
 }
 
 // NATSStreamSettings configures a JetStream stream the Event Gateway

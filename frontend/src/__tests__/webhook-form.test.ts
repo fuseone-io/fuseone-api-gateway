@@ -9,6 +9,7 @@ import {
   headersToRows,
   parseRetryPolicy,
   rowsToHeaders,
+  webhookPayload,
 } from "@/lib/webhook-form"
 
 describe("webhook headers", () => {
@@ -76,5 +77,34 @@ describe("webhook deliveries", () => {
     expect(canRetryDelivery({ status: "failed", reason: "no_payload" })).toBe(false)
     expect(canRetryDelivery({ status: "pending" })).toBe(false)
     expect(canRetryDelivery({ status: "success" })).toBe(false)
+  })
+})
+
+const form = {
+  url: "https://h.example.com", secret: "", description: "d", is_active: true,
+  filter_expression: "", circuit_breaker_threshold: 5,
+  headers: { "X-Team": "billing" }, retry_policy: DEFAULT_RETRY_POLICY, ordered: true,
+}
+
+describe("webhookPayload", () => {
+  it("leaves the secret out when the field is empty, keeping the stored one", () => {
+    const p = webhookPayload(form)
+    expect(p).not.toHaveProperty("secret")
+    expect(p).toMatchObject({ url: "https://h.example.com", description: "d", is_active: true, circuit_breaker_threshold: 5 })
+    // The headers, the retry policy and the ordering are sent as the form holds them.
+    expect(p).toMatchObject({ headers: { "X-Team": "billing" }, retry_policy: DEFAULT_RETRY_POLICY, ordered: true })
+  })
+
+  it("clears a saved filter without replacing the signing secret", () => {
+    const p = webhookPayload(form)
+    // The API keeps the old filter when the field is omitted.
+    expect(p.filter_expression).toBe("")
+    expect(p).not.toHaveProperty("secret")
+  })
+
+  it("sends a typed secret and filter", () => {
+    expect(webhookPayload({ ...form, secret: "s", filter_expression: "value.n > 1" })).toMatchObject({
+      secret: "s", filter_expression: "value.n > 1",
+    })
   })
 })

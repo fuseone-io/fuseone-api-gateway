@@ -153,3 +153,24 @@ func TestProviderPoolRetainClosesUnusedProviders(t *testing.T) {
 		t.Fatal("Close must close each live provider once")
 	}
 }
+
+// A connection whose credentials could not be opened gets no provider, and
+// the one opened before with its old credentials closes at the next Retain.
+func TestProviderPoolRefusesAConnectionItCannotOpen(t *testing.T) {
+	p, opened, _ := fakePool(t)
+	id := uuid.New()
+	_, _ = p.Acquire(kafkaConn(id, "b1:9092"))
+
+	sealed := kafkaConn(id, "b1:9092")
+	sealed.SealErr = errors.New("sasl_password is sealed and GATEWAY_CONFIG_KEY is not set")
+	if _, err := p.Acquire(sealed); err == nil || !errors.Is(err, sealed.SealErr) {
+		t.Fatalf("Acquire: %v", err)
+	}
+	if len(*opened) != 1 {
+		t.Fatal("a provider was opened without the credentials")
+	}
+	p.Retain(map[uuid.UUID]bool{id: true})
+	if (*opened)[0].closed.Load() != 1 {
+		t.Fatal("the provider with the old credentials kept running")
+	}
+}

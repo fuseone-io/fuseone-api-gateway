@@ -309,3 +309,15 @@ func TestWebSocketFrameLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayConfigKeyFromTheEnvironment(t *testing.T) {
+	setSecrets(t)
+	t.Setenv("GATEWAY_CONFIG_KEY", "config-key")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Server.GatewayConfigKey != "config-key" {
+		t.Fatalf("GATEWAY_CONFIG_KEY %q", cfg.Server.GatewayConfigKey)
+	}
+}

@@ -25,13 +25,13 @@ type KafkaConnection struct {
 	SecurityProtocol string   `json:"security_protocol"`
 	SASLMechanism    *string  `json:"sasl_mechanism"`
 	SASLUsername     *string  `json:"sasl_username"`
-	SASLPassword     *string  `json:"sasl_password"`
+	SASLPassword     *string  `json:"-"`
 
 	// NATS fields
 	NATSURLs        []string `json:"nats_urls"`
-	NATSToken       *string  `json:"nats_token"`
-	NATSNKeySeed    *string  `json:"nats_nkey_seed"`
-	NATSCredentials *string  `json:"nats_credentials"`
+	NATSToken       *string  `json:"-"`
+	NATSNKeySeed    *string  `json:"-"`
+	NATSCredentials *string  `json:"-"`
 	NATSJetStream   bool     `json:"nats_jetstream"`
 	NATSTLS         bool     `json:"nats_tls"`
 	// NATSStream sets up the JetStream streams the Event Gateway creates;
@@ -45,6 +45,23 @@ type KafkaConnection struct {
 	TLSClientCert   *string `json:"tls_client_cert"`
 	TLSClientKey    *string `json:"-"`
 	HasTLSClientKey bool    `json:"has_tls_client_key"`
+
+	// The credentials are write-only too, and stored sealed with
+	// GATEWAY_CONFIG_KEY when it is set: answers say which are set.
+	SASLPasswordSet    bool `json:"sasl_password_set"`
+	NATSTokenSet       bool `json:"nats_token_set"`
+	NATSNKeySeedSet    bool `json:"nats_nkey_seed_set"`
+	NATSCredentialsSet bool `json:"nats_credentials_set"`
+}
+
+// SetSecretFlags records which secrets are set, for the answers.
+func (c *KafkaConnection) SetSecretFlags() {
+	set := func(v *string) bool { return v != nil && *v != "" }
+	c.SASLPasswordSet = set(c.SASLPassword)
+	c.NATSTokenSet = set(c.NATSToken)
+	c.NATSNKeySeedSet = set(c.NATSNKeySeed)
+	c.NATSCredentialsSet = set(c.NATSCredentials)
+	c.HasTLSClientKey = set(c.TLSClientKey)
 }
 
 // NATSStreamSettings configures the JetStream streams the Event Gateway

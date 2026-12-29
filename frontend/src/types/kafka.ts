@@ -15,12 +15,17 @@ export interface KafkaConnection {
   security_protocol: string
   sasl_mechanism?: string
   sasl_username?: string
+  // Write-only: sent to set one, never read back (see *_set).
   sasl_password?: string
+  sasl_password_set?: boolean
   // NATS fields
   nats_urls?: string[]
   nats_token?: string
   nats_nkey_seed?: string
   nats_credentials?: string
+  nats_token_set?: boolean
+  nats_nkey_seed_set?: boolean
+  nats_credentials_set?: boolean
   nats_jetstream?: boolean
   nats_tls?: boolean
   // Settings of the JetStream streams the Event Gateway creates; null

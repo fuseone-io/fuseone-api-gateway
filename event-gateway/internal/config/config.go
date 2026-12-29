@@ -75,6 +75,9 @@ type ServerConfig struct {
 	// WebSocketMaxMessageBytes is the largest message a WebSocket client may
 	// send (WEBSOCKET_MAX_MESSAGE_BYTES); a larger one closes the session.
 	WebSocketMaxMessageBytes int `mapstructure:"websocket_max_message_bytes"`
+	// GatewayConfigKey (GATEWAY_CONFIG_KEY), the backend's, opens the
+	// broker credentials and webhook secrets it seals in Postgres.
+	GatewayConfigKey string `mapstructure:"gateway_config_key"`
 }
 
 // MinGatewayKeyLen counts Unicode code points, as in the Helm chart. The
@@ -251,6 +254,7 @@ func Load() (*Config, error) {
 	_ = v.BindEnv("server.internal_token", "FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN")
 	_ = v.BindEnv("server.websocket_max_message_bytes", "WEBSOCKET_MAX_MESSAGE_BYTES")
 	_ = v.BindEnv("metrics.instance", "METRICS_INSTANCE")
+	_ = v.BindEnv("server.gateway_config_key", "GATEWAY_CONFIG_KEY")
 	_ = v.BindEnv("database.host", "DB_HOST")
 	_ = v.BindEnv("database.port", "DB_PORT")
 	_ = v.BindEnv("database.name", "DB_NAME")

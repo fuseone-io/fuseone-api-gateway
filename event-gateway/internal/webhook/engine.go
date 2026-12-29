@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/service"
 	"github.com/fuseone/event-gateway/internal/stream"
@@ -26,7 +25,7 @@ type apiSource interface {
 
 // subscriptionSource lists an Event API's active webhook subscriptions.
 type subscriptionSource interface {
-	ListActiveByEventApiID(ctx context.Context, eventApiID uuid.UUID) ([]model.WebhookSubscription, error)
+	ListActiveByEventApiID(ctx context.Context, eventApiID uuid.UUID) ([]repository.WebhookTarget, error)
 }
 
 // deliveryQueue records the deliveries the Sender sends.

@@ -17,7 +17,6 @@ import (
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
-	"github.com/fuseone/event-gateway/internal/model"
 	"github.com/fuseone/event-gateway/internal/repository"
 	"github.com/fuseone/event-gateway/internal/stream"
 )
@@ -111,7 +110,7 @@ func (f *fakeAPIs) GetByID(id uuid.UUID) (*repository.EventApiWithConnection, bo
 type fakeSubs struct {
 	mu   sync.Mutex
 	err  error
-	list []model.WebhookSubscription
+	list []repository.WebhookTarget
 }
 
 func (f *fakeSubs) fail(err error) {
@@ -120,7 +119,7 @@ func (f *fakeSubs) fail(err error) {
 	f.err = err
 }
 
-func (f *fakeSubs) ListActiveByEventApiID(context.Context, uuid.UUID) ([]model.WebhookSubscription, error) {
+func (f *fakeSubs) ListActiveByEventApiID(context.Context, uuid.UUID) ([]repository.WebhookTarget, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.err != nil {
@@ -129,7 +128,7 @@ func (f *fakeSubs) ListActiveByEventApiID(context.Context, uuid.UUID) ([]model.W
 	if f.list != nil {
 		return f.list, nil
 	}
-	return []model.WebhookSubscription{{ID: uuid.New()}}, nil
+	return []repository.WebhookTarget{{ID: uuid.New()}}, nil
 }
 
 func isClosed(s *subscription) bool {
@@ -282,7 +281,7 @@ func (q *fakeQueue) enqueued() [][]repository.NewDelivery {
 func TestWebhookEngineRecordsBeforeAcking(t *testing.T) {
 	apis := &fakeAPIs{apis: map[uuid.UUID]repository.EventApiWithConnection{}}
 	all, paid := uuid.New(), uuid.New()
-	subs := &fakeSubs{list: []model.WebhookSubscription{
+	subs := &fakeSubs{list: []repository.WebhookTarget{
 		{ID: all},
 		{ID: paid, FilterExpression: `status == paid`},
 	}}
@@ -357,7 +356,7 @@ func TestWebhookEngineRecordsBeforeAcking(t *testing.T) {
 // worker that stops while the write fails leaves its message unacknowledged.
 func TestWebhookEngineAcks(t *testing.T) {
 	apis := &fakeAPIs{apis: map[uuid.UUID]repository.EventApiWithConnection{}}
-	subs := &fakeSubs{list: []model.WebhookSubscription{{ID: uuid.New(), FilterExpression: `status == paid`}}}
+	subs := &fakeSubs{list: []repository.WebhookTarget{{ID: uuid.New(), FilterExpression: `status == paid`}}}
 	q := &fakeQueue{fails: 1 << 30}
 	e := newEngine(apis, subs, q, nil, zap.NewNop())
 	e.retryMin = time.Millisecond

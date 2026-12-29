@@ -59,7 +59,8 @@ func newProvider(conn model.StreamConnection, settings Settings, logger *zap.Log
 
 // Acquire returns the provider for conn: the open one when the connection's
 // settings are unchanged, or else a new one. A provider it replaces, even
-// when the new one fails to open, closes at the next Retain.
+// when the new one fails to open, closes at the next Retain. A connection
+// whose credentials could not be opened (SealErr) gets no provider.
 func (p *ProviderPool) Acquire(conn model.StreamConnection) (StreamProvider, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -72,6 +73,9 @@ func (p *ProviderPool) Acquire(conn model.StreamConnection) (StreamProvider, err
 		p.retired = append(p.retired, cur.provider)
 		p.logger.Info("stream connection changed: replacing its provider",
 			zap.String("connection_id", conn.ID.String()))
+	}
+	if conn.SealErr != nil {
+		return nil, fmt.Errorf("open %s credentials: %w", conn.ConnectionType, conn.SealErr)
 	}
 
 	prov, err := p.open(conn, p.settings, p.logger)

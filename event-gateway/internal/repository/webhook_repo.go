@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 
 	"github.com/fuseone/event-gateway/internal/model"
+	"github.com/fuseone/event-gateway/internal/sealing"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
@@ -16,6 +17,7 @@ import (
 type WebhookRepository struct {
 	pool   *pgxpool.Pool
 	logger *zap.Logger
+	sealer *sealing.Sealer
 }
 
 func NewWebhookRepository(pool *pgxpool.Pool, logger *zap.Logger) *WebhookRepository {
@@ -57,9 +59,16 @@ func scanWebhookSub(scan func(dest ...any) error) (model.WebhookSubscription, er
 	return sub, nil
 }
 
-// ListActiveByEventApiID returns all active webhook subscriptions for a given Event API.
-func (r *WebhookRepository) ListActiveByEventApiID(ctx context.Context, eventApiID uuid.UUID) ([]model.WebhookSubscription, error) {
-	query := `SELECT ` + webhookSubCols + ` FROM webhook_subscriptions
+// WebhookTarget is all the engine needs to record a delivery before ACK.
+type WebhookTarget struct {
+	ID               uuid.UUID
+	FilterExpression string
+}
+
+// ListActiveByEventApiID includes every active target. Only the sender
+// needs the signing secret, after the delivery is safely in the outbox.
+func (r *WebhookRepository) ListActiveByEventApiID(ctx context.Context, eventApiID uuid.UUID) ([]WebhookTarget, error) {
+	query := `SELECT id, filter_expression FROM webhook_subscriptions
 		WHERE event_api_id = $1 AND is_active = true ORDER BY created_at`
 	rows, err := r.pool.Query(ctx, query, eventApiID)
 	if err != nil {
@@ -67,10 +76,10 @@ func (r *WebhookRepository) ListActiveByEventApiID(ctx context.Context, eventApi
 	}
 	defer rows.Close()
 
-	var subs []model.WebhookSubscription
+	var subs []WebhookTarget
 	for rows.Next() {
-		sub, err := scanWebhookSub(rows.Scan)
-		if err != nil {
+		var sub WebhookTarget
+		if err := rows.Scan(&sub.ID, &sub.FilterExpression); err != nil {
 			return nil, err
 		}
 		subs = append(subs, sub)
@@ -85,6 +94,9 @@ func (r *WebhookRepository) GetSubscriptionByID(ctx context.Context, id uuid.UUI
 		return r.pool.QueryRow(ctx, query, id).Scan(dest...)
 	})
 	if err != nil {
+		return nil, err
+	}
+	if sub.Secret, err = open(r.sealer, "webhook subscription "+sub.ID.String()+" secret", sub.Secret); err != nil {
 		return nil, err
 	}
 	return &sub, nil

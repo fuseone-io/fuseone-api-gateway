@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 
 	"github.com/fuseone/event-gateway/internal/model"
+	"github.com/fuseone/event-gateway/internal/sealing"
 	"github.com/fuseone/event-gateway/internal/stream"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -17,6 +18,7 @@ import (
 type EventApiRepository struct {
 	pool   *pgxpool.Pool
 	logger *zap.Logger
+	sealer *sealing.Sealer
 }
 
 func NewEventApiRepository(pool *pgxpool.Pool, logger *zap.Logger) *EventApiRepository {
@@ -78,6 +80,15 @@ func scanEventApiWithConnection(scan func(dest ...any) error) (EventApiWithConne
 	return eac, err
 }
 
+// scan reads a row and opens its connection's credentials.
+func (r *EventApiRepository) scan(scan func(dest ...any) error) (EventApiWithConnection, error) {
+	eac, err := scanEventApiWithConnection(scan)
+	if err == nil {
+		openConnection(r.sealer, &eac.Connection)
+	}
+	return eac, err
+}
+
 func (r *EventApiRepository) ListActive(ctx context.Context) ([]EventApiWithConnection, error) {
 	query := `SELECT ` + eventApiSelectCols + `
 		FROM event_apis ea
@@ -91,7 +102,7 @@ func (r *EventApiRepository) ListActive(ctx context.Context) ([]EventApiWithConn
 
 	var results []EventApiWithConnection
 	for rows.Next() {
-		eac, err := scanEventApiWithConnection(rows.Scan)
+		eac, err := r.scan(rows.Scan)
 		if err != nil {
 			return nil, err
 		}
@@ -105,7 +116,7 @@ func (r *EventApiRepository) GetBySlug(ctx context.Context, slug string) (*Event
 		FROM event_apis ea
 		JOIN kafka_connections kc ON kc.id = ea.kafka_connection_id
 		WHERE ea.slug = $1 AND ea.status = 'active' AND kc.is_active = true`
-	eac, err := scanEventApiWithConnection(func(dest ...any) error {
+	eac, err := r.scan(func(dest ...any) error {
 		return r.pool.QueryRow(ctx, query, slug).Scan(dest...)
 	})
 	if err != nil {
@@ -119,7 +130,7 @@ func (r *EventApiRepository) GetByID(ctx context.Context, id uuid.UUID) (*EventA
 		FROM event_apis ea
 		JOIN kafka_connections kc ON kc.id = ea.kafka_connection_id
 		WHERE ea.id = $1 AND ea.status = 'active' AND kc.is_active = true`
-	eac, err := scanEventApiWithConnection(func(dest ...any) error {
+	eac, err := r.scan(func(dest ...any) error {
 		return r.pool.QueryRow(ctx, query, id).Scan(dest...)
 	})
 	if err != nil {

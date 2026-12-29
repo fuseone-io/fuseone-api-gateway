@@ -7,6 +7,7 @@ import {
   connectionUsesTLS,
   emptyConnectionForm,
   formFromConnection,
+  storedSecrets,
   natsStreamError,
   type ConnectionForm,
 } from "@/lib/connection-form"
@@ -93,6 +94,32 @@ describe("formFromConnection", () => {
     } as KafkaConnection
     const form = formFromConnection(conn)
     expect(form).toMatchObject({ tls_ca_cert: CA, tls_client_cert: CERT, tls_client_key: "" })
+  })
+})
+
+describe("write-only credentials", () => {
+  it("never fills the form with a secret, and says which are stored", () => {
+    const conn = {
+      id: "c", name: "n", description: "", connection_type: "nats", is_active: true,
+      created_at: "", updated_at: "", brokers: [], security_protocol: "", nats_urls: ["nats://n:4222"],
+      nats_token_set: true, nats_nkey_seed_set: false, nats_credentials_set: true,
+      sasl_password_set: false, has_tls_client_key: true,
+    } as KafkaConnection
+    const form = formFromConnection(conn)
+    expect(form.nats_token).toBe("")
+    expect(form.nats_credentials).toBe("")
+    expect(storedSecrets(conn)).toEqual({
+      sasl_password: false, nats_token: true, nats_nkey_seed: false, nats_credentials: true, tls_client_key: true,
+    })
+    expect(storedSecrets(undefined)).toEqual({
+      sasl_password: false, nats_token: false, nats_nkey_seed: false, nats_credentials: false, tls_client_key: false,
+    })
+  })
+
+  it("keeps a stored password when the field is left empty", () => {
+    const p = buildConnectionPayload(kafka({ security_protocol: "SASL_SSL", sasl_username: "u", sasl_password: "" }))
+    expect(p).toMatchObject({ sasl_mechanism: "PLAIN", sasl_username: "u" })
+    expect(p).not.toHaveProperty("sasl_password")
   })
 })
 
