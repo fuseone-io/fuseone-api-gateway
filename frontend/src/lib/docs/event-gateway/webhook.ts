@@ -117,6 +117,8 @@ Com **entrega ordenada**, uma entrega espera até a anterior com a mesma chave t
 
 O secret é write-only: a API e o console nunca o mostram de volta (\`secret_set\` diz se há um), e deixar o campo vazio ao editar mantém o atual. Com \`GATEWAY_CONFIG_KEY\` definida, ele é armazenado selado.
 
+Se o Event Gateway conseguir ler do broker, mas não conseguir abrir o secret, ele registra as entregas que passam pelo filtro. Elas ficam pendentes, sem envio HTTP, até que o sender consiga abrir o secret.
+
 **Formato:** \`sha256=<hex-encoded-hmac>\`
 
 **Verificação (Node.js):**

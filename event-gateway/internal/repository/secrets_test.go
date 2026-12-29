@@ -77,6 +77,43 @@ func tempTables(t *testing.T, secret string) (*pgxpool.Pool, uuid.UUID) {
 	return db, api
 }
 
+// The engine acknowledges the message after recording the matching targets.
+// A missing signing key must block sending, without losing the delivery.
+func TestWebhookTargetsSurviveAnUnavailableSigningKey(t *testing.T) {
+	ctx := context.Background()
+	db := outboxDB(t)
+	plain, api := newSub(t, db, false)
+	signed := uuid.New()
+	const filter = "status == paid"
+	if _, err := db.Exec(ctx, `INSERT INTO webhook_subscriptions
+		(id, event_api_id, url, secret, filter_expression) VALUES ($1, $2, 'http://signed', $3, $4)`,
+		signed, api, vector, filter); err != nil {
+		t.Fatal(err)
+	}
+	r := NewWebhookRepository(db, zap.NewNop())
+	for name, s := range map[string]*sealing.Sealer{"no key": nil, "wrong key": sealing.New("other")} {
+		r.SetSealer(s)
+		subs, err := r.ListActiveByEventApiID(ctx, api)
+		if err != nil {
+			t.Fatal(err)
+		}
+		targets := make(map[uuid.UUID]string)
+		for _, sub := range subs {
+			targets[sub.ID] = sub.FilterExpression
+		}
+		if _, ok := targets[plain]; !ok || targets[signed] != filter || len(subs) != 2 {
+			t.Errorf("%s: got %d targets, want both subscriptions with their filters", name, len(subs))
+		}
+		if sub, err := r.GetSubscriptionByID(ctx, signed); err == nil || sub != nil {
+			t.Errorf("%s: sender received a subscription without its signing key", name)
+		}
+	}
+	r.SetSealer(sealing.New(vectorKey))
+	if sub, err := r.GetSubscriptionByID(ctx, signed); err != nil || sub.Secret != vectorPlain {
+		t.Fatalf("sender after restoring key: %v", err)
+	}
+}
+
 func TestSealedSecretsAreOpened(t *testing.T) {
 	ctx := context.Background()
 	db, api := tempTables(t, vector)
@@ -106,16 +143,16 @@ func TestSealedSecretsAreOpened(t *testing.T) {
 		t.Fatalf("GetByID: %v", err)
 	}
 	subs, err := hooks.ListActiveByEventApiID(ctx, api)
-	if err != nil || len(subs) != 1 || subs[0].Secret != vectorPlain {
+	if err != nil || len(subs) != 1 {
 		t.Fatalf("webhooks: %+v %v", subs, err)
 	}
+	if sub, err := hooks.GetSubscriptionByID(ctx, subs[0].ID); err != nil || sub.Secret != vectorPlain {
+		t.Fatalf("sealed webhook secret: %v", err)
+	}
 
-	// Without the key, or with another, the connection carries the error
-	// instead of its credentials, and no webhook is signed with a sealed
-	// value.
+	// A connection carries the error instead of its credentials.
 	for name, s := range map[string]*sealing.Sealer{"no key": nil, "wrong key": sealing.New("other")} {
 		apis.SetSealer(s)
-		hooks.SetSealer(s)
 		list, err := apis.ListActive(ctx)
 		if err != nil || len(list) != 1 {
 			t.Fatalf("%s: %d APIs, %v", name, len(list), err)
@@ -126,9 +163,6 @@ func TestSealedSecretsAreOpened(t *testing.T) {
 		}
 		if c.SASLPassword != nil || c.TLSClientKey != "" {
 			t.Errorf("%s: sealed values handed on", name)
-		}
-		if subs, err := hooks.ListActiveByEventApiID(ctx, api); err != nil || len(subs) != 0 {
-			t.Errorf("%s: %d webhooks, %v", name, len(subs), err)
 		}
 	}
 }
@@ -145,7 +179,10 @@ func TestSecretsInClearAreKept(t *testing.T) {
 		t.Fatalf("%+v %v", list, err)
 	}
 	subs, err := hooks.ListActiveByEventApiID(ctx, api)
-	if err != nil || len(subs) != 1 || subs[0].Secret != "in-clear" {
+	if err != nil || len(subs) != 1 {
 		t.Fatalf("%+v %v", subs, err)
+	}
+	if sub, err := hooks.GetSubscriptionByID(ctx, subs[0].ID); err != nil || sub.Secret != "in-clear" {
+		t.Fatalf("legacy webhook secret: %v", err)
 	}
 }

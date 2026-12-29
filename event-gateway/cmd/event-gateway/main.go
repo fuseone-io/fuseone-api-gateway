@@ -72,7 +72,7 @@ func main() {
 	if cfg.Server.GatewayConfigKey != "" {
 		sealer = sealing.New(cfg.Server.GatewayConfigKey)
 	} else {
-		logger.Warn("GATEWAY_CONFIG_KEY is not set: connections and webhooks whose secrets the backend sealed cannot be used")
+		logger.Warn("GATEWAY_CONFIG_KEY is not set: connections with sealed credentials are unavailable and deliveries with sealed signing secrets stay pending")
 	}
 	repo.SetSealer(sealer)
 	providerPool := stream.NewProviderPool(stream.Settings{Kafka: stream.KafkaSettings{

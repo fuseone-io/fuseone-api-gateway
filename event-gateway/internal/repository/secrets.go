@@ -15,8 +15,8 @@ import (
 // cannot be used (StreamConnection.SealErr).
 func (r *EventApiRepository) SetSealer(s *sealing.Sealer) { r.sealer = s }
 
-// SetSealer opens the webhook signing secrets the backend sealed. A
-// subscription whose secret cannot be opened is left out.
+// SetSealer configures how GetSubscriptionByID opens signing secrets.
+// If a secret cannot be opened, the sender leaves the delivery pending.
 func (r *WebhookRepository) SetSealer(s *sealing.Sealer) { r.sealer = s }
 
 // open returns v opened when it is sealed, and v itself when it is in

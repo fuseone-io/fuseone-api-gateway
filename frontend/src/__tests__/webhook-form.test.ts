@@ -90,10 +90,16 @@ describe("webhookPayload", () => {
   it("leaves the secret out when the field is empty, keeping the stored one", () => {
     const p = webhookPayload(form)
     expect(p).not.toHaveProperty("secret")
-    expect(p).not.toHaveProperty("filter_expression")
     expect(p).toMatchObject({ url: "https://h.example.com", description: "d", is_active: true, circuit_breaker_threshold: 5 })
     // The headers, the retry policy and the ordering are sent as the form holds them.
     expect(p).toMatchObject({ headers: { "X-Team": "billing" }, retry_policy: DEFAULT_RETRY_POLICY, ordered: true })
+  })
+
+  it("clears a saved filter without replacing the signing secret", () => {
+    const p = webhookPayload(form)
+    // The API keeps the old filter when the field is omitted.
+    expect(p.filter_expression).toBe("")
+    expect(p).not.toHaveProperty("secret")
   })
 
   it("sends a typed secret and filter", () => {

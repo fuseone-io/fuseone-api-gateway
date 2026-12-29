@@ -326,7 +326,11 @@ Upgrading from a release that still ran APISIX environments: see [Moving off API
 
 **WebSocket publishing and origins.** Upgrade the backend first: migration 000057 adds the **WebSocket publishing** switch and the allowed origins, which the new Event Gateway reads. It turns publishing on for Event APIs with both WebSocket and REST produce on; the others stop accepting publishes. Browsers on another origin than the gateway's are refused until their origins are listed on the Event API. Rolling back drops both columns, and older Event Gateways let every session publish from any origin again.
 
-**Sealed broker credentials and webhook secrets.** With `GATEWAY_CONFIG_KEY` set, the backend seals connection credentials and webhook secrets at start. Give the Event Gateway the same key before upgrading it (Compose and the Helm chart pass the backend's). Without it, connections and webhooks with sealed secrets stop working. The API no longer returns these values.
+**Sealed broker credentials and webhook secrets.** With `GATEWAY_CONFIG_KEY` set, the backend seals existing credentials and signing secrets at startup. The API no longer returns these values. Give every Event Gateway replica the same key. Compose and Helm pass the backend's key.
+
+- If the database already has the columns the new Event Gateway needs, upgrade all Event Gateway replicas before starting the new backend. Older replicas cannot read sealed values.
+- If the same upgrade adds required columns, stop the old Event Gateway replicas, upgrade the backend, then start the new replicas. Check a broker connection and a signed webhook before resuming traffic.
+- Without the right key, connections with sealed credentials are unavailable. When the broker is reachable but a webhook signing secret cannot be opened, matching deliveries stay pending until a sender can open it.
 
 ---
 

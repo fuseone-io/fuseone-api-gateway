@@ -120,6 +120,6 @@ export function webhookPayload(form: WebhookForm): CreateWebhookRequest {
     retry_policy: form.retry_policy,
     ordered: form.ordered,
     ...(form.secret ? { secret: form.secret } : {}),
-    ...(form.filter_expression ? { filter_expression: form.filter_expression } : {}),
+    filter_expression: form.filter_expression,
   }
 }
