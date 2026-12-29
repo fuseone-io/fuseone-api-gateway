@@ -6722,3 +6722,69 @@ fn event_api_route_without_the_key_sends_no_value() {
         "$ENV://FUSEONE_EVENT_GATEWAY_KEY"
     );
 }
+
+/// A consumer bound to a service (`_fuseone_service`), as the developer
+/// portal issues them, is served on that service's routes alone, whatever
+/// the routes' own plugins and however it authenticates.
+#[test]
+fn a_bound_consumer_is_served_on_its_service_alone() {
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway(json!({
+        "services": [
+            {"id": "orders", "upstream": up, "plugins": {"key-auth": {}}},
+            {"id": "billing", "upstream": up, "plugins": {"key-auth": {}}},
+            {"id": "reports", "upstream": up, "plugins": {"basic-auth": {}}}
+        ],
+        "routes": [
+            {"id": "orders", "uri": "/orders", "service_id": "orders"},
+            {"id": "billing", "uri": "/billing", "service_id": "billing"},
+            {"id": "reports", "uri": "/reports", "service_id": "reports"},
+            {"id": "loose", "uri": "/loose", "upstream": up, "plugins": {"key-auth": {}}}
+        ],
+        "consumer_groups": [{"id": "gold", "plugins": {
+            "limit-count": {"count": 100, "time_window": 60}}}],
+        "consumers": [
+            {"username": "dev-orders", "group_id": "gold",
+             "labels": {"_fuseone_service": "orders"}, "plugins": {
+                "key-auth": {"key": "orders-key"},
+                "basic-auth": {"username": "dev-orders", "password": "s3cret"}}},
+            {"username": "ops", "group_id": "gold", "plugins": {"key-auth": {"key": "ops-key"}}}
+        ]
+    }));
+    let c = client();
+    let get = |path: &str, key: &str| {
+        c.get(format!("{}{path}", gw.base))
+            .header("apikey", key)
+            .send()
+            .unwrap()
+    };
+    let resp = get("/orders", "orders-key");
+    assert_eq!(resp.status(), 200);
+    let echo: Value = resp.json().unwrap();
+    assert_eq!(echo["headers"]["x-consumer-username"], "dev-orders");
+    for path in ["/billing", "/loose"] {
+        let resp = get(path, "orders-key");
+        assert_eq!(resp.status(), 403, "{path}");
+        assert_eq!(
+            resp.text().unwrap().trim(),
+            r#"{"message":"The consumer is not allowed on this API"}"#
+        );
+    }
+    let basic = c
+        .get(format!("{}/reports", gw.base))
+        .basic_auth("dev-orders", Some("s3cret"))
+        .send()
+        .unwrap();
+    assert_eq!(
+        basic.status(),
+        403,
+        "another credential of the same consumer"
+    );
+    for path in ["/orders", "/billing", "/loose"] {
+        assert_eq!(
+            get(path, "ops-key").status(),
+            200,
+            "{path}: an unbound consumer"
+        );
+    }
+}

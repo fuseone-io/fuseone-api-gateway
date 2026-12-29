@@ -234,6 +234,7 @@ fn consumer_and_variable_sources() {
             plugins: Vec::new(),
             error: None,
             raw: None,
+            service: None,
         })),
         ..Default::default()
     };

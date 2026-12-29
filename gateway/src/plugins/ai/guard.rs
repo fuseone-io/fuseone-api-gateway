@@ -334,7 +334,7 @@ pub fn turn_content(p: Protocol, body: &Value, all: bool, roles: &[String]) -> O
         };
         (start..list.len()).filter(|&i| matches(&list[i])).collect()
     };
-    let role_in = |m: &Value| m.get("role").and_then(Value::as_str).is_some_and(&has);
+    let role_in = |m: &Value| m.get("role").and_then(Value::as_str).is_some_and(has);
     match p {
         Protocol::OpenaiChat | Protocol::AnthropicMessages | Protocol::BedrockConverse => {
             let list = items(body.get("messages"));
@@ -356,7 +356,7 @@ pub fn turn_content(p: Protocol, body: &Value, all: bool, roles: &[String]) -> O
                 let matches = |item: &Value| match item {
                     Value::String(_) => has("user"),
                     Value::Object(o) => match o.get("role") {
-                        Some(r) => r.as_str().is_some_and(&has),
+                        Some(r) => r.as_str().is_some_and(has),
                         None => {
                             has("tool")
                                 && o.get("type").and_then(Value::as_str)

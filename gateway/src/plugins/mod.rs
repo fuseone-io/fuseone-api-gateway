@@ -108,7 +108,14 @@ pub struct Consumer {
     pub error: Option<String>,
     /// The consumer as written (opa's `with_consumer`).
     pub raw: Option<Arc<Value>>,
+    /// The service it is bound to (its [`SERVICE_LABEL`] label): it is let
+    /// through only on that service's routes, whatever their plugins.
+    pub service: Option<String>,
 }
+
+/// The consumer label that binds it to a service: a credential issued for
+/// one API is refused on every route of another, or of no service.
+pub const SERVICE_LABEL: &str = "_fuseone_service";
 
 impl Consumer {
     pub fn new(username: &str) -> Self {
@@ -119,6 +126,15 @@ impl Consumer {
             plugins: Vec::new(),
             error: None,
             raw: None,
+            service: None,
+        }
+    }
+
+    /// Whether it may be served on a route of `service`.
+    pub fn serves(&self, service: Option<&str>) -> bool {
+        match self.service.as_deref() {
+            None => true,
+            Some(bound) => service == Some(bound),
         }
     }
 }
