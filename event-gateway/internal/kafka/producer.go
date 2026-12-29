@@ -9,18 +9,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/fuseone/event-gateway/internal/model"
-	"github.com/google/uuid"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
-
-type Producer struct {
-	pool *ClientPool
-}
-
-func NewProducer(pool *ClientPool) *Producer {
-	return &Producer{pool: pool}
-}
 
 type ProduceRequest struct {
 	Key     *string            `json:"key,omitempty"`
@@ -34,12 +24,8 @@ type ProduceResponse struct {
 	Timestamp string `json:"timestamp"`
 }
 
-func (p *Producer) Produce(ctx context.Context, conn model.KafkaConnection, topic string, req ProduceRequest) (*ProduceResponse, error) {
-	client, err := p.pool.GetOrCreate(conn)
-	if err != nil {
-		return nil, fmt.Errorf("get kafka client: %w", err)
-	}
-
+// Produce publishes a record with client, which the caller owns.
+func Produce(ctx context.Context, client *kgo.Client, topic string, req ProduceRequest) (*ProduceResponse, error) {
 	record := &kgo.Record{
 		Topic: topic,
 		Value: req.Value,
@@ -65,15 +51,4 @@ func (p *Producer) Produce(ctx context.Context, conn model.KafkaConnection, topi
 		Offset:    r.Offset,
 		Timestamp: r.Timestamp.UTC().Format(time.RFC3339),
 	}, nil
-}
-
-// NewProducerClient creates a dedicated producer client for a connection (used by long-lived consumers).
-func NewProducerClient(conn model.KafkaConnection) (*kgo.Client, error) {
-	pool := NewClientPool(nil)
-	return pool.GetOrCreate(conn)
-}
-
-// GenerateSessionID creates a unique short session identifier.
-func GenerateSessionID() string {
-	return uuid.New().String()[:8]
 }
