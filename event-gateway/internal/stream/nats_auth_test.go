@@ -130,3 +130,23 @@ func TestNATSCredentialsRefused(t *testing.T) {
 		}
 	}
 }
+
+// The backend accepts surrounding whitespace when validating a pasted user seed.
+func TestNATSUserSeedWhitespace(t *testing.T) {
+	user, err := nkeys.CreateUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer user.Wipe()
+	raw, err := user.Seed()
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := " " + string(raw) + "\r\n"
+	url, _ := fakeNATS(t, "test-nonce-0123456789")
+	p, err := newNATSProvider(model.StreamConnection{NATSURLs: []string{url}, NATSNKeySeed: &seed}, zap.NewNop())
+	if err != nil {
+		t.Fatal("NATS refused a user seed accepted by the backend")
+	}
+	defer p.Close()
+}

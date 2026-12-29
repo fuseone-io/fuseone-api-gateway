@@ -113,3 +113,17 @@ func TestNATSConnectionAuth(t *testing.T) {
 	}
 	flags(t, decodeConn(t, w.Body.Bytes()), map[string]bool{"nats_token_set": false, "nats_credentials_set": true})
 }
+
+// A seed pasted with spaces or a line end around it is saved without them:
+// the value stored is the one the Event Gateway uses.
+func TestNATSUserSeedIsSavedTrimmed(t *testing.T) {
+	f := newSecretsFixture(t)
+	seed, _ := newNATSUser()
+	conn := f.call(t, "POST", "/connections", gin.H{
+		"name": "n", "connection_type": "nats", "nats_urls": []string{"nats://n:4222"},
+		"nats_nkey_seed": " " + seed + "\r\n",
+	}, http.StatusCreated)
+	if got, err := f.sealer.Open(f.column(t, "kafka_connections", "nats_nkey_seed", conn["id"].(string))); err != nil || got != seed {
+		t.Fatalf("stored %q (%v), want the seed alone", got, err)
+	}
+}

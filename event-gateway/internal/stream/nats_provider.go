@@ -37,7 +37,7 @@ func newNATSProvider(conn model.StreamConnection, logger *zap.Logger) (*natsProv
 		opts = append(opts, nats.Token(*conn.NATSToken))
 	}
 	if conn.NATSNKeySeed != nil && *conn.NATSNKeySeed != "" {
-		kp, err := nkeys.FromSeed([]byte(*conn.NATSNKeySeed))
+		kp, err := nkeys.FromSeed([]byte(strings.TrimSpace(*conn.NATSNKeySeed)))
 		if err != nil {
 			return nil, err
 		}

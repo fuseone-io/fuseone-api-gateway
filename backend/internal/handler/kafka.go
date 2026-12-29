@@ -339,6 +339,11 @@ func normalizeConnection(conn *model.KafkaConnection) error {
 			*f = nil
 		}
 	}
+	// A seed is one word: spaces and line ends pasted around it go.
+	if conn.NATSNKeySeed != nil {
+		seed := strings.TrimSpace(*conn.NATSNKeySeed)
+		conn.NATSNKeySeed = &seed
+	}
 	if conn.Brokers == nil {
 		conn.Brokers = []string{} // NOT NULL; NATS connections have none
 	}
