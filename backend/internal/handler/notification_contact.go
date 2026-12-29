@@ -95,10 +95,8 @@ func (h *NotificationContactHandler) Create(c *gin.Context) {
 	}
 
 	var createdBy *uuid.UUID
-	if uid, exists := c.Get("user_id"); exists {
-		if parsed, err := uuid.Parse(uid.(string)); err == nil {
-			createdBy = &parsed
-		}
+	if uid, ok := middleware.GetUserID(c); ok {
+		createdBy = &uid
 	}
 
 	contact := &model.NotificationContact{

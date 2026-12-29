@@ -4,12 +4,14 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/middleware"
@@ -173,5 +175,30 @@ func TestConnectionSwitchingOffSASL(t *testing.T) {
 	w = credentialsRequest(t, r, "PUT", path, gin.H{"sasl_password": "test-password"})
 	if w.Code != http.StatusBadRequest || strings.Contains(w.Body.String(), "test-password") {
 		t.Errorf("password without SASL: got %d, want 400 without credentials", w.Code)
+	}
+}
+
+// The console's requests carry the signed-in user, as the auth middleware
+// sets it: a uuid.UUID. Creating a connection records them as its author.
+func TestCreateConnectionRecordsTheSignedInUser(t *testing.T) {
+	pool, _ := testdb.Pool(t)
+	var admin uuid.UUID
+	if err := pool.QueryRow(context.Background(), `SELECT id FROM users WHERE username = 'admin'`).Scan(&admin); err != nil {
+		t.Fatal(err)
+	}
+	log := zap.NewNop()
+	h := NewKafkaHandler(repository.NewKafkaConnectionRepository(pool),
+		middleware.NewAuditLogger(repository.NewAuditRepository(pool), log), log)
+	r := gin.New()
+	r.POST("/connections", func(c *gin.Context) { c.Set(string(middleware.UserIDKey), admin) }, h.CreateConnection)
+
+	w := credentialsRequest(t, r, "POST", "/connections", gin.H{
+		"name": "orders", "connection_type": "nats", "nats_urls": []string{"nats://nats:4222"},
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if got := decodeConn(t, w.Body.Bytes())["created_by"]; got != admin.String() {
+		t.Fatalf("created_by = %v, want %s", got, admin)
 	}
 }
