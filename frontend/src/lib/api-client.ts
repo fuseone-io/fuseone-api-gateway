@@ -1150,7 +1150,7 @@ export const api = {
   listConsumerGroups: (eventApiId: string) =>
     request<{ data: import("@/types/event-api").ConsumerGroupInfo[] }>(
       `/api/kafka/event-apis/${eventApiId}/consumer-groups`
-    ).then((r) => r.data),
+    ).then((r) => r.data ?? []),
 
   describeConsumerGroup: (eventApiId: string, groupId: string) =>
     request<{ data: import("@/types/event-api").ConsumerGroupInfo }>(
