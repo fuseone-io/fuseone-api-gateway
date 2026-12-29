@@ -30,7 +30,7 @@ export const eventApisArticle: DocArticle = {
 | **Consumer Group Prefix** | Não | Prefixo para consumer groups (padrão: \`fuseone-eg\`) |
 | **Auto Offset Reset** | Não | \`latest\` ou \`earliest\` (padrão: \`latest\`) |
 
-4. Habilite os protocolos desejados (REST Produce, REST Consume, SSE, WebSocket, Webhook)
+4. Habilite os protocolos desejados (REST Produce, REST Consume, SSE, WebSocket, Webhook). Com WebSocket, escolha se as sessões podem publicar e quais origens de navegador são aceitas
 5. Clique em **Salvar**
 
 > **Slug vs Tópico:** O slug \`orders\` pode mapear para o tópico Kafka \`prod.events.orders.v2\` ou o subject NATS \`orders.events\`. O slug é usado na URL pública, desacoplando a nomenclatura interna.
@@ -221,7 +221,7 @@ Com \`"key": "consumer_name"\`, cada rota conta as requisições por consumidor.
 
 | Permissão | Vale para |
 |-----------|-----------|
-| **Can Produce** | REST produce e publicação via WebSocket |
+| **Can Produce** | REST produce, publicação via WebSocket e sessões só de publicação (\`?mode=publish\`) |
 | **Can Consume** | REST consume |
 | **Can Stream** | SSE e leitura via WebSocket |
 

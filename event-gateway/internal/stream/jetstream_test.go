@@ -259,7 +259,7 @@ func TestJetStreamGroupsFollowTheFilterSubject(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = p.js.DeleteStream(name) })
 	for _, suffix := range []string{"a", "b"} {
-		sub, err := p.pullSubscribe(prefix+"."+suffix, "eg-"+suffix, "earliest")
+		sub, _, err := p.pullSubscribe(prefix+"."+suffix, "eg-"+suffix, "earliest", false)
 		if err != nil {
 			t.Fatal(err)
 		}

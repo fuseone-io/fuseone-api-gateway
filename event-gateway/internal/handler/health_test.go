@@ -227,7 +227,7 @@ func TestReadinessWithUnavailableNATSAtStartup(t *testing.T) {
         $1::uuid AS id, 'orders' AS name, '' AS description, 'orders' AS slug,
         id AS kafka_connection_id, 'orders' AS topic_name, true AS rest_produce,
         false AS rest_consume, false AS sse_enabled, false AS websocket_enabled,
-        true AS webhook_enabled, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
+        true AS webhook_enabled, false AS websocket_publish, '{}'::text[] AS websocket_allowed_origins, 'eg' AS consumer_group_prefix, 'latest' AS auto_offset_reset,
         false AS schema_validation, 'active' AS status, now() AS created_at, now() AS updated_at
         FROM pg_temp.kafka_connections`, id)
 	log := zap.NewNop()

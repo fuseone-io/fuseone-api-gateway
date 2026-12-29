@@ -49,6 +49,10 @@ func (f *fakeProvider) Subscribe(ctx context.Context, topic, group, _ string) (<
 	var once sync.Once
 	return s.ch, stream.NewCloser(func() { once.Do(func() { close(s.closed) }) }), nil
 }
+
+func (f *fakeProvider) SubscribeSession(ctx context.Context, topic, group, offsetReset string) (<-chan stream.Message, io.Closer, error) {
+	return f.Subscribe(ctx, topic, group, offsetReset)
+}
 func (f *fakeProvider) ListGroups(context.Context, string, string) ([]stream.GroupInfo, error) {
 	return nil, nil
 }
@@ -392,7 +396,7 @@ func TestWebhookEngineAcks(t *testing.T) {
 }
 
 // A message without a value, such as a tombstone, is sent with a null
-// value; one whose value is not JSON cannot be.
+// value; one whose value is not JSON, in base64.
 func TestWebhookPayloadValues(t *testing.T) {
 	at := time.Date(2026, 12, 28, 10, 0, 0, 5e6, time.UTC)
 	for v, want := range map[string]string{

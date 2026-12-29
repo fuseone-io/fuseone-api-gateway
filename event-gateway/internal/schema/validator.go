@@ -76,18 +76,24 @@ func (v *Validator) Reload(ctx context.Context, eventApiID uuid.UUID, schemaVali
 		return
 	}
 
-	compiled, err := compileSchema(content)
-	if err != nil {
+	if err := v.Store(eventApiID, content); err != nil {
 		v.logger.Warn("failed to compile schema on reload",
 			zap.String("event_api_id", eventApiID.String()),
 			zap.Error(err),
 		)
-		return
 	}
+}
 
+// Store compiles a schema and makes it the Event API's.
+func (v *Validator) Store(eventApiID uuid.UUID, content json.RawMessage) error {
+	compiled, err := compileSchema(content)
+	if err != nil {
+		return err
+	}
 	v.mu.Lock()
 	v.schemas[eventApiID] = compiled
 	v.mu.Unlock()
+	return nil
 }
 
 // Validate checks a JSON payload against the compiled schema for the given Event API.

@@ -324,6 +324,8 @@ Upgrading from a release that still ran APISIX environments: see [Moving off API
 
 **Event Gateway internal token.** The Event Gateway requires `FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN`, shared with the backend for metrics and consumer groups. Helm generates the token for both. For offline rendering, set `eventGateway.secrets.internalToken` or `internalTokenSecret`. With Compose, generate a separate value with `openssl rand -hex 32` and put it in `.env`. Set `FUSEONE_EVENT_GATEWAY_INTERNAL_URL=http://127.0.0.1:8090` for the backend on the host. Reload the environment and restart the backend. Routes on the data plane keep using `event-gateway:8090`. Use `/health/live` for liveness and `/health` for readiness.
 
+**WebSocket publishing and origins.** Upgrade the backend first: migration 000057 adds the **WebSocket publishing** switch and the allowed origins, which the new Event Gateway reads. It turns publishing on for Event APIs with both WebSocket and REST produce on; the others stop accepting publishes. Browsers on another origin than the gateway's are refused until their origins are listed on the Event API. Rolling back drops both columns, and older Event Gateways let every session publish from any origin again.
+
 ---
 
 ## Custom Plugins
@@ -380,7 +382,7 @@ Each Event API maps a topic or subject to one or more HTTP protocols:
 | **REST Produce** | `POST {context_path}/{slug}/produce` — publish messages |
 | **REST Consume** | `POST {context_path}/{slug}/consume` — poll messages |
 | **SSE** | `GET {context_path}/{slug}/stream` — real-time streaming via Server-Sent Events |
-| **WebSocket** | `GET {context_path}/{slug}/ws` — bidirectional messaging |
+| **WebSocket** | `GET {context_path}/{slug}/ws` — streaming, and publishing when **WebSocket publishing** is on |
 | **Webhook** | Push events to external URLs with delivery tracking |
 
 Deploying an Event API publishes these routes on fuseone-gw (context path `/events` by default). The Event Gateway serves them on port 8090. Compose publishes this port on `127.0.0.1` only, for the local backend. Keep it private in production.
@@ -392,6 +394,7 @@ Deploying an Event API publishes these routes on fuseone-gw (context path `/even
 - **Health checks.** `/health/live` answers while the process serves HTTP. `/health` is readiness: 503 while PostgreSQL does not answer, the access rules are not loaded, or no connection in use reaches its brokers. One connection down out of several leaves it ready; the answer counts the reachable connections.
 - **Authentication.** Add an authentication plugin, such as `key-auth` with `hide_credentials: true`, to the Event API's plugins. fuseone-gw then sends the consumer it authenticated.
 - **Access rules.** An Event API without rules is open to every request fuseone-gw lets through. With rules, only the consumers listed get in, each only for the actions its rule allows. **Can Produce** covers REST produce and WebSocket publishing, **Can Consume** covers REST consume, and **Can Stream** covers SSE and WebSocket reading. A request without an authenticated consumer is refused. A rule change applies to the next request, and it ends an open stream that loses its right.
+- **WebSocket.** A session streams the topic and, with **WebSocket publishing** on, publishes to it. `?mode=publish` opens a session that only publishes: it needs **Can Produce** instead of **Can Stream** and opens no consumer. Each publish follows the REST produce rules at the time it arrives: the switch, **Can Produce**, a non-empty value and the active schema. Browsers may connect from the gateway's own origin (scheme, host and effective port) and from the Event API's **allowed origins** (`websocket_allowed_origins`, `scheme://host[:port]`); the origin check also accepts requests without `Origin`. The gateway's origin comes from the `X-Forwarded-Proto` and `X-Forwarded-Host` fuseone-gw sets: when TLS terminates in front of it, list that proxy in `FUSEONE_GW_TRUSTED_ADDRESSES`. An incoming message over `WEBSOCKET_MAX_MESSAGE_BYTES` (default 1 MiB, from 1 KiB to 64 MiB) closes the session with 1009.
 - **Rate limits.** Add a `limit-count` plugin to the Event API's plugins, with `key: consumer_name` for a limit per consumer on each route. Use a `group` unique to the Event API to share that counter across its routes.
 
 ### Use Cases

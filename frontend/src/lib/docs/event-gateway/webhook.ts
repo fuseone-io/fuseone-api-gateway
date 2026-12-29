@@ -7,7 +7,7 @@ export const webhookArticle: DocArticle = {
   slug: "webhook-delivery",
   title: "Webhook Delivery",
   description:
-    "Entrega push de mensagens para URLs registradas, ao menos uma vez, com retry persistente e assinatura HMAC.",
+    "Envio de mensagens por HTTP POST com registro persistente, retry e assinatura HMAC.",
   icon: "Webhook",
   tags: ["kafka", "nats", "webhook", "delivery", "hmac", "retry", "push", "outbox", "ordering"],
   content: [
@@ -16,7 +16,7 @@ export const webhookArticle: DocArticle = {
       title: "Visão Geral",
       body: `O Webhook Delivery Engine do Event Gateway entrega mensagens para URLs externas via **HTTP POST**, com:
 
-- **Entrega ao menos uma vez** — cada mensagem vira uma entrega por subscriber, gravada no banco antes de a posição do consumer avançar
+- **Registro ao menos uma vez no Kafka e no JetStream** — o gateway grava uma entrega por subscriber ativo cujo filtro aceita a mensagem antes de confirmar o consumo
 - **Assinatura HMAC-SHA256** — payload assinado no header \`X-Webhook-Signature-256\`
 - **Retry persistente** — tentativas e esperas configuráveis (padrão: 4 tentativas, com 10s, 30s e 90s entre elas), que sobrevivem a um restart
 - **Entrega ordenada** — opcional, uma mensagem por vez para cada chave
@@ -41,7 +41,7 @@ Senders (em todas as réplicas) pegam as entregas devidas:
     Falha: nova tentativa após a espera → falha definitiva após esgotar as tentativas
 \`\`\`
 
-Se o banco estiver indisponível, a mensagem não é confirmada: o consumer tenta gravar de novo e, se parar antes, a mensagem volta para o próximo consumer.
+Se o banco estiver indisponível, o consumer tenta gravar de novo. No Kafka e no JetStream, se o consumer parar antes da confirmação, outro pode receber a mensagem. O NATS Core não reentrega mensagens perdidas antes da gravação.
 
 **Diferença dos outros protocolos:**
 
@@ -72,9 +72,9 @@ Se o banco estiver indisponível, a mensagem não é confirmada: o consumer tent
 | **Entrega ordenada** | Não | Uma mensagem por vez para cada chave |
 | **Ativo** | Sim | Toggle para habilitar/desabilitar |
 
-**Múltiplos subscribers:** Uma Event API pode ter vários webhooks. Cada mensagem é entregue para **todos** os subscribers ativos, cada um com a sua entrega.
+Uma Event API pode ter vários webhooks. O gateway consulta os subscribers ativos quando consome a mensagem. Um subscriber inativo fica fora dessa seleção. Se a desativação ocorrer depois da gravação, o sender que encontrar o subscriber inativo marca a entrega como \`skipped\` (\`subscription_inactive\`).
 
-**Headers:** o gateway define \`Content-Type\`, \`User-Agent\`, \`X-Delivery-ID\`, \`X-Event-API-ID\` e \`X-Webhook-Signature-256\`, e o HTTP define \`Host\`, \`Content-Length\` e os headers de conexão: esses nomes são recusados. Valores com quebra de linha ou caracteres de controle também.
+**Headers:** o gateway define \`Content-Type\`, \`User-Agent\`, \`X-Delivery-ID\`, \`X-Event-API-ID\` e \`X-Webhook-Signature-256\`, e o HTTP define \`Host\`, \`Content-Length\` e os headers de conexão: esses nomes são recusados. Valores com quebra de linha ou caracteres de controle também. Cada valor é um texto, e cada nome aparece uma vez só, sem distinção de maiúsculas.
 
 **Retry Policy (padrão):**
 \`\`\`json
@@ -89,7 +89,9 @@ Se o banco estiver indisponível, a mensagem não é confirmada: o consumer tent
     {
       id: "entrega-wh",
       title: "Entrega e Retries",
-      body: `Cada entrega fica no banco até terminar, com o body a enviar. Um sender pega uma entrega devida por vez e a reserva por 2 minutos: se a réplica parar no meio do envio, outra a envia depois da reserva. Por isso a entrega é **ao menos uma vez**: o receiver pode receber a mesma mensagem de novo e deve descartar repetições pelo \`X-Delivery-ID\`, que é o mesmo em todas as tentativas.
+      body: `Cada entrega fica no banco com o body a enviar. O sender reserva uma entrega por 2 minutos. Se a réplica parar durante o envio, outra pode retomar a entrega depois desse prazo. O circuito aberto ou a desativação do webhook podem impedir até o primeiro POST.
+
+Use o \`X-Delivery-ID\` para descartar repetições da mesma entrega. Se o broker reenviar uma mensagem gravada antes da confirmação, o gateway pode criar outra entrega com outro ID. Use um identificador estável do evento para reconhecer essas repetições.
 
 **Status no delivery log:**
 
@@ -104,7 +106,7 @@ Se o banco estiver indisponível, a mensagem não é confirmada: o consumer tent
 
 **Circuit breaker:** cada entrega que falha de vez conta uma falha consecutiva; no limite configurado, o circuito abre e as entregas seguintes são puladas (\`skipped\`). Depois de 5 minutos, uma entrega passa como teste: se der certo o circuito fecha, se falhar ele abre de novo por mais 5 minutos.
 
-**Entrega ordenada:** com a opção ligada, uma mensagem espera até a anterior com a mesma chave ser entregue, falhar ou ser pulada; mensagens sem chave seguem uma única fila por webhook. Sem a opção, as entregas seguem em paralelo e uma pode passar a outra durante os retries.
+Com **entrega ordenada**, uma entrega espera até a anterior com a mesma chave terminar, inclusive nos retries automáticos. Um retry manual espera a entrega em andamento e mantém a posição original entre as demais pendências da chave. Mensagens sem chave seguem uma única fila por webhook. Sem a opção, as entregas seguem em paralelo.
 
 **Retenção:** entregas concluídas ficam no delivery log por 7 dias (\`WEBHOOK_DELIVERY_RETENTION_DAYS\`, de 1 a 365). Entregas pendentes ficam até terminar.`,
     },
@@ -194,7 +196,7 @@ def verify_signature(body: bytes, secret: str, signature: str) -> bool:
 
 Um valor que não é JSON chega em base64, com \`"encoding": "base64"\`.
 
-> **Resposta esperada:** O receiver deve retornar status **2xx** para confirmar o recebimento. Qualquer outro status ou timeout (30s) é tratado como falha e dispara retry.`,
+> **Resposta esperada:** O receiver deve retornar status **2xx** para confirmar o recebimento. Qualquer outro status ou timeout (30s) é tratado como falha e dispara retry. Redirecionamentos (3xx) não são seguidos e contam como falha: cadastre a URL final.`,
     },
   ],
 }

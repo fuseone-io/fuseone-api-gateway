@@ -86,7 +86,7 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 | Feature | NATS Core | NATS JetStream |
 |---------|-----------|----------------|
 | **Persistência** | ❌ Efêmero | ✅ Persistente em disco |
-| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset) |
+| **Consumer Groups** | QueueSubscribe (balanceamento) | Durable Consumers (com offset). Sem \`group\`, a sessão SSE ou WebSocket tem um consumidor só dela, removido quando ela termina |
 | **Replay** | ❌ Apenas mensagens futuras | ✅ Replay desde qualquer ponto |
 | **Entrega (SSE, WebSocket, REST Consume)** | No máximo uma vez: só quem está conectado recebe | Pelo menos uma vez com um grupo nomeado: a confirmação vem depois da entrega, e o que não foi entregue volta ao grupo (às vezes fora de ordem) |
 | **REST Consume** | Timeout-based (best effort) | Pull-based: confirma o que a resposta levou |
@@ -103,9 +103,10 @@ Com SSL e SASL_SSL, o Event Gateway e o console verificam o certificado dos brok
 **Streams JetStream:**
 
 - O Event Gateway usa o stream que já contém o subject, como ele está, qualquer que seja o nome: a configuração da conexão não altera streams existentes.
-- Sem stream, ele cria um no primeiro produce ou na primeira leitura, com a configuração da conexão. O nome vem do subject: \`orders.events\` → stream \`ORDERS_EVENTS\`. Sem configuração: mensagens por 7 dias, em arquivo, em uma réplica.
+- Sem stream, ele cria um no primeiro produce ou na primeira leitura, com a configuração da conexão. Por padrão, \`orders.events\` gera \`ORDERS_EVENTS\`. Se o nome estiver ocupado, for longo demais ou contiver separadores de caminho, o gateway usa um nome derivado do hash do subject. A configuração padrão guarda mensagens por 7 dias em arquivo, em uma réplica.
+- Com retenção por **interesse**, se nenhum consumidor corresponder ao subject no momento do envio, o JetStream confirma a publicação e descarta a mensagem. Para permitir que o primeiro grupo leia o histórico, escolha **limites**.
 - Um subject com curingas (\`orders.*\`, \`orders.>\`) pode ser lido, mas não recebe produce, e o Event Gateway não cria stream para ele: crie um stream que o contenha.
-- Um grupo novo com \`latest\` recebe só as mensagens produzidas depois que ele começa; com \`earliest\`, tudo o que o stream guarda.`,
+- Um grupo novo com \`latest\` recebe só as mensagens produzidas depois da criação do grupo. Com \`earliest\`, recebe o histórico disponível que corresponde ao subject. Em um stream compartilhado, use prefixos de grupo distintos por subject. Para reutilizar um consumidor, ele precisa ter um único filtro igual ao subject da Event API.`,
     },
     {
       id: "kafka-vs-nats",

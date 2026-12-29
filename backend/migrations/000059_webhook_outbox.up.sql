@@ -16,6 +16,8 @@ ALTER TABLE webhook_deliveries
     ADD COLUMN payload BYTEA,
     -- the message key, the lane of an ordered subscription
     ADD COLUMN ordering_key BYTEA,
+    -- The ordered delivery already being sent, including its retry waits.
+    ADD COLUMN holds_lane BOOLEAN NOT NULL DEFAULT false,
     -- why the gateway ended a delivery without sending it
     ADD COLUMN reason TEXT;
 
@@ -36,6 +38,11 @@ CREATE INDEX idx_webhook_deliveries_due
 CREATE INDEX idx_webhook_deliveries_lane
     ON webhook_deliveries (subscription_id, sha256(coalesce(ordering_key, ''::bytea)), seq)
     WHERE status = 'pending';
+-- A manual retry can put an older row back in front of a claimed one.
+-- Enforce one holder even if two senders see different pending rows.
+CREATE UNIQUE INDEX idx_webhook_deliveries_holder
+    ON webhook_deliveries (subscription_id, sha256(coalesce(ordering_key, ''::bytea)))
+    WHERE holds_lane;
 -- the finished deliveries past their retention
 CREATE INDEX idx_webhook_deliveries_completed
     ON webhook_deliveries (completed_at) WHERE status <> 'pending';

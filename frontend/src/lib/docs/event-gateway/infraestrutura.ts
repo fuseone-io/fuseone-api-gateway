@@ -68,6 +68,7 @@ nats:
 | \`DB_PASSWORD\` | \`gateway\` | Senha do banco |
 | \`FUSEONE_EVENT_GATEWAY_KEY\` | — | **Obrigatória.** Chave que o API Gateway envia em toda requisição de Event API; o mesmo valor vai no serviço \`fuseone-gw\`. Mínimo de 32 caracteres (\`openssl rand -hex 32\`) |
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_TOKEN\` | — | **Obrigatória.** Token que o backend envia aos endpoints operacionais (\`/internal/*\`: métricas, consumer groups, reload); o mesmo valor vai no backend. Mínimo de 32 caracteres e diferente da chave do Event Gateway |
+| \`WEBSOCKET_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo da mensagem WebSocket recebida (de 1 KiB a 64 MiB). Uma mensagem maior encerra a sessão com 1009 |
 | \`FUSEONE_EVENT_GATEWAY_INTERNAL_URL\` | URL do Event Gateway | No Compose, use \`http://127.0.0.1:8090\` no backend executado no host. Recarregue o ambiente e reinicie o backend. As rotas do data plane continuam usando \`event-gateway:8090\` |
 | \`SERVER_IDLE_TIMEOUT\` | \`120\` | Segundos que uma conexão HTTP ociosa fica aberta |
 | \`SERVER_SHUTDOWN_SEC\` | \`30\` | Segundos para as requisições terminarem ao desligar |
@@ -76,7 +77,7 @@ nats:
 | \`KAFKA_SESSION_TIMEOUT_MS\` | \`30000\` | Timeout de sessão dos grupos de consumo Kafka, de 1000 a 3600000 |
 | \`KAFKA_HEARTBEAT_MS\` | \`3000\` | Intervalo de heartbeat dos grupos de consumo Kafka, menor que o timeout de sessão |
 | \`KAFKA_MAX_MESSAGE_BYTES\` | \`1048576\` | Tamanho máximo do lote que o produtor Kafka envia, de 1024 a 67108864 |
-| \`HTTP_MAX_BODY_BYTES\` | \`1048576\` | Tamanho máximo do body de um REST Produce e de um frame WebSocket do cliente, de 1024 a 67108864 |
+| \`HTTP_MAX_BODY_BYTES\` | \`1048576\` | Tamanho máximo do body de um REST Produce, de 1024 a 67108864. As mensagens WebSocket seguem \`WEBSOCKET_MAX_MESSAGE_BYTES\` |
 | \`HTTP_MAX_CONSUME_MESSAGES\` | \`1000\` | Maior \`max_messages\` que um REST Consume aceita, de 1 a 10000 |
 
 Cada chave do \`config.yaml\` opcional (em \`/etc/event-gateway\`) também vem do ambiente, em maiúsculas e com \`_\` no lugar de \`.\`: \`kafka.sse_keepalive_ms\` é \`KAFKA_SSE_KEEPALIVE_MS\`. O Event Gateway não inicia com um valor fora da faixa.
