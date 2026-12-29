@@ -73,7 +73,7 @@ POST /events/orders/produce
 }
 \`\`\`
 
-O body aceita um único objeto JSON de até \`HTTP_MAX_BODY_BYTES\` (padrão 1 MiB); acima disso a resposta é \`413\`.
+Envie um único objeto JSON em UTF-8. O limite do corpo é \`HTTP_MAX_BODY_BYTES\` (padrão de 1 MiB). Acima dele a resposta é \`413\`.
 
 > **Para NATS Core:** \`partition\` é sempre \`0\` e \`offset\` é \`-1\` (sem persistência). Para NATS JetStream: \`offset\` é o sequence number do stream.
 
@@ -88,7 +88,9 @@ POST /events/orders/consume
 }
 \`\`\`
 
-\`max_messages\` vai de 1 a \`HTTP_MAX_CONSUME_MESSAGES\` (padrão 1000; sem o campo, 100). \`timeout_ms\` é a espera por mensagens, até 30000 (padrão 5000).
+Envie um único objeto JSON em UTF-8, de até 64 KiB com os espaços. O Event Gateway recusa o corpo inválido (\`400\`) ou grande demais (\`413\`) antes de buscar mensagens.
+
+\`max_messages\` vai de 1 a \`HTTP_MAX_CONSUME_MESSAGES\` (padrão de 1000). Se você omitir o campo ou enviar zero, o limite da chamada é 100 ou o máximo configurado, o que for menor. \`timeout_ms\` limita a espera a até 30000 ms. Se omitido ou menor ou igual a zero, vale 5000 ms.
 
 **REST Consume — Response:**
 
@@ -129,9 +131,9 @@ curl -N -H "Authorization: Bearer <token>" \\
 | \`timestamp\` | string | RFC 3339 em UTC, com milissegundos. Kafka: o timestamp do record; JetStream: quando o stream gravou a mensagem; NATS Core: quando o Event Gateway a recebeu |
 | \`headers\` | object | Headers da mensagem, quando houver |
 
-Um valor publicado como objeto JSON chega como objeto; publicado como string JSON (\`JSON.stringify(...)\`), chega como string.
+O Event Gateway interpreta os bytes como JSON sempre que eles formam um valor JSON válido em UTF-8. Por exemplo, \`42\` chega como número e \`"42"\` como string. No Kafka, um registro sem valor (tombstone) chega como \`null\`. Um valor de zero bytes chega como \`""\` com \`"encoding": "base64"\`.
 
-**Erros:** todo erro dos endpoints é JSON, com um código estável e uma mensagem:
+**Erros HTTP** do Event Gateway seguem o formato abaixo, inclusive durante o handshake WebSocket. Depois que a sessão abre, uma publicação recusada recebe um frame com \`type: "error"\` e \`message\`.
 
 \`\`\`json
 { "error": { "code": "invalid_request", "message": "group_id is required" } }
@@ -143,8 +145,11 @@ Um valor publicado como objeto JSON chega como objeto; publicado como string JSO
 | 401 | \`unauthorized\` |
 | 403 | \`forbidden\` |
 | 404 | \`not_found\` |
+| 405 | \`method_not_allowed\` |
+| 409 | \`conflict\` |
 | 413 | \`payload_too_large\` |
 | 422 | \`schema_validation_failed\` |
+| 426 | \`upgrade_required\` |
 | 500 | \`internal_error\` |
 | 501 | \`not_supported\` |
 | 502 | \`broker_error\` |

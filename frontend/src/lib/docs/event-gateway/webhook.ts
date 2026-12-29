@@ -185,7 +185,7 @@ def verify_signature(body: bytes, secret: str, signature: str) -> bool:
 | Campo | Tipo | Descrição |
 |-------|------|-----------|
 | \`key\` | string | Chave da mensagem |
-| \`value\` | any | Valor da mensagem (JSON); \`null\` para uma mensagem sem valor; string base64 quando o valor não é JSON |
+| \`value\` | any | Valor da mensagem (JSON); \`null\` para um registro sem valor (tombstone do Kafka); string base64 quando o valor não é JSON, \`""\` para zero bytes |
 | \`encoding\` | string | \`"base64"\` quando o valor não é JSON; ausente nos demais casos |
 | \`partition\` | number | Partição (0 para NATS) |
 | \`offset\` | number | Offset/sequence (-1 para NATS Core) |

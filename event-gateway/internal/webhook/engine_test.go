@@ -396,11 +396,11 @@ func TestWebhookEngineAcks(t *testing.T) {
 }
 
 // A message without a value, such as a tombstone, is sent with a null
-// value; one whose value is not JSON, in base64.
+// value; a value of zero bytes, or one that is not JSON, in base64.
 func TestWebhookPayloadValues(t *testing.T) {
 	at := time.Date(2026, 12, 28, 10, 0, 0, 5e6, time.UTC)
 	for v, want := range map[string]string{
-		"":         `"value":null,"partition"`,
+		"":         `"value":"","encoding":"base64","partition"`,
 		`{"a":1}`:  `"value":{"a":1},"partition"`,
 		"not json": `"value":"bm90IGpzb24=","encoding":"base64","partition"`,
 	} {

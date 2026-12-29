@@ -51,7 +51,7 @@ A origem do gateway vem do \`X-Forwarded-Proto\` e do \`X-Forwarded-Host\` que o
     {
       id: "protocolo-ws",
       title: "Protocolo de Mensagens",
-      body: `O WebSocket usa JSON para todas as mensagens.
+      body: `Envie um objeto JSON em UTF-8 por mensagem. JSON malformado ou UTF-8 inválido encerra a conexão com o código 1007.
 
 **Mensagens do cliente → servidor (inbound):**
 

@@ -154,7 +154,7 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The origin is checked above, against the Event API's list.
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	conn, err := acceptWebSocket(w, r)
 	if err != nil {
 		h.logger.Error("websocket accept", zap.Error(err))
 		return
@@ -263,8 +263,8 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 	defer cancel()
 
 	for {
-		var msg WSInboundMessage
-		if err := wsjson.Read(ctx, conn, &msg); err != nil {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
 			if ctx.Err() != nil {
 				return // Normal shutdown
 			}
@@ -272,6 +272,11 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 			return
 		}
 
+		var msg WSInboundMessage
+		if err := decodeMessageJSON(data, &msg); err != nil {
+			_ = conn.Close(websocket.StatusInvalidFramePayloadData, "invalid JSON message")
+			return
+		}
 		switch msg.Action {
 		case "publish":
 			target, why := h.publishTarget(api, consumer, msg.Value)
