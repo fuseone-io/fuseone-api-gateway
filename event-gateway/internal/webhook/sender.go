@@ -57,10 +57,10 @@ type WebhookPayload struct {
 type outbox interface {
 	ClaimDue(ctx context.Context, limit int, lease time.Duration) ([]repository.OutboxDelivery, error)
 	GetSubscriptionByID(ctx context.Context, id uuid.UUID) (*model.WebhookSubscription, error)
-	MarkDelivered(ctx context.Context, id uuid.UUID, statusCode int) error
-	MarkRetry(ctx context.Context, id uuid.UUID, statusCode int, errMsg string, at time.Time) error
-	MarkFailed(ctx context.Context, id uuid.UUID, statusCode int, errMsg string) error
-	MarkSkipped(ctx context.Context, id uuid.UUID, reason string) error
+	MarkDelivered(ctx context.Context, d repository.OutboxDelivery, statusCode int) error
+	MarkRetry(ctx context.Context, d repository.OutboxDelivery, statusCode int, errMsg string, at time.Time) error
+	MarkFailed(ctx context.Context, d repository.OutboxDelivery, statusCode int, errMsg string) error
+	MarkSkipped(ctx context.Context, d repository.OutboxDelivery, reason string) error
 	RecordFailure(ctx context.Context, subID uuid.UUID) error
 	RecordSuccess(ctx context.Context, subID uuid.UUID) error
 	TryProbe(ctx context.Context, subID uuid.UUID, cooldown time.Duration) (bool, error)
@@ -79,8 +79,12 @@ type Sender struct {
 
 func NewSender(out outbox, collector *metrics.Collector, logger *zap.Logger) *Sender {
 	return &Sender{
-		out:       out,
-		client:    &http.Client{Timeout: requestTimeout},
+		out: out,
+		client: &http.Client{
+			Timeout: requestTimeout,
+			// The configured endpoint must acknowledge the POST itself.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 		collector: collector,
 		logger:    logger,
 		idle:      senderIdlePoll,
@@ -148,11 +152,11 @@ func (s *Sender) send(ctx context.Context, d repository.OutboxDelivery) {
 	if d.Payload == nil {
 		// Written by an older Event Gateway during an upgrade, which
 		// keeps no body: it sends this one itself.
-		s.record(ctx, log, "skip", s.out.MarkSkipped(ctx, d.ID, reasonNoPayload))
+		s.record(ctx, log, "skip", s.out.MarkSkipped(ctx, d, reasonNoPayload))
 		return
 	}
 	if !sub.IsActive {
-		s.record(ctx, log, "skip", s.out.MarkSkipped(ctx, d.ID, reasonInactive))
+		s.record(ctx, log, "skip", s.out.MarkSkipped(ctx, d, reasonInactive))
 		return
 	}
 	probe := false
@@ -163,7 +167,7 @@ func (s *Sender) send(ctx context.Context, d repository.OutboxDelivery) {
 			return
 		}
 		if !won {
-			s.record(ctx, log, "skip", s.out.MarkSkipped(ctx, d.ID, reasonCircuitOpen))
+			s.record(ctx, log, "skip", s.out.MarkSkipped(ctx, d, reasonCircuitOpen))
 			return
 		}
 		probe = true
@@ -180,8 +184,10 @@ func (s *Sender) send(ctx context.Context, d repository.OutboxDelivery) {
 		return
 	}
 	if err == nil && code >= 200 && code < 300 {
+		if !s.record(ctx, log, "mark delivered", s.out.MarkDelivered(ctx, d, code)) {
+			return
+		}
 		ctr.WebhookSuccess.Add(1)
-		s.record(ctx, log, "mark delivered", s.out.MarkDelivered(ctx, d.ID, code))
 		s.record(ctx, log, "close circuit", s.out.RecordSuccess(ctx, sub.ID))
 		return
 	}
@@ -192,23 +198,34 @@ func (s *Sender) send(ctx context.Context, d repository.OutboxDelivery) {
 	attempt := d.Attempts + 1
 	policy := sub.RetryPolicy.Normalized()
 	if attempt >= policy.MaxAttempts {
+		if !s.record(ctx, log, "mark failed", s.out.MarkFailed(ctx, d, code, msg)) {
+			return
+		}
 		ctr.WebhookFailed.Add(1)
-		s.record(ctx, log, "mark failed", s.out.MarkFailed(ctx, d.ID, code, msg))
 		s.record(ctx, log, "count failure", s.out.RecordFailure(ctx, sub.ID))
 		log.Warn("webhook delivery failed", zap.String("error", msg), zap.Int("attempts", attempt))
 		return
 	}
-	s.record(ctx, log, "schedule retry", s.out.MarkRetry(ctx, d.ID, code, msg, time.Now().Add(policy.Backoff(attempt))))
+	if !s.record(ctx, log, "schedule retry", s.out.MarkRetry(ctx, d, code, msg, time.Now().Add(policy.Backoff(attempt)))) {
+		return
+	}
 	if probe {
 		// A failed probe opens the circuit again at once.
 		s.record(ctx, log, "count failure", s.out.RecordFailure(ctx, sub.ID))
 	}
 }
 
-func (s *Sender) record(ctx context.Context, log *zap.Logger, what string, err error) {
-	if err != nil && ctx.Err() == nil {
+// record logs a failed outbox write and reports whether it succeeded.
+func (s *Sender) record(ctx context.Context, log *zap.Logger, what string, err error) bool {
+	switch {
+	case err == nil:
+		return true
+	case errors.Is(err, repository.ErrLeaseLost):
+		log.Warn("webhook delivery: " + what + ": the delivery is no longer this sender's (taken by another after the lease ended, or removed); the result is not recorded")
+	case ctx.Err() == nil:
 		log.Error("webhook delivery: "+what, zap.Error(err))
 	}
+	return false
 }
 
 func (s *Sender) logIfLive(ctx context.Context, what string, err error, d repository.OutboxDelivery) {

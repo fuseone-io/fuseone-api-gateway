@@ -74,7 +74,7 @@ Se o banco estiver indisponível, a mensagem não é confirmada: o consumer tent
 
 **Múltiplos subscribers:** Uma Event API pode ter vários webhooks. Cada mensagem é entregue para **todos** os subscribers ativos, cada um com a sua entrega.
 
-**Headers:** o gateway define \`Content-Type\`, \`User-Agent\`, \`X-Delivery-ID\`, \`X-Event-API-ID\` e \`X-Webhook-Signature-256\`, e o HTTP define \`Host\`, \`Content-Length\` e os headers de conexão: esses nomes são recusados. Valores com quebra de linha ou caracteres de controle também.
+**Headers:** o gateway define \`Content-Type\`, \`User-Agent\`, \`X-Delivery-ID\`, \`X-Event-API-ID\` e \`X-Webhook-Signature-256\`, e o HTTP define \`Host\`, \`Content-Length\` e os headers de conexão: esses nomes são recusados. Valores com quebra de linha ou caracteres de controle também. Cada valor é um texto, e cada nome aparece uma vez só, sem distinção de maiúsculas.
 
 **Retry Policy (padrão):**
 \`\`\`json
@@ -193,7 +193,7 @@ def verify_signature(body: bytes, secret: str, signature: str) -> bool:
 
 O valor precisa ser JSON: uma mensagem cujo valor não é JSON não gera entregas, e o Event Gateway registra um aviso no log.
 
-> **Resposta esperada:** O receiver deve retornar status **2xx** para confirmar o recebimento. Qualquer outro status ou timeout (30s) é tratado como falha e dispara retry.`,
+> **Resposta esperada:** O receiver deve retornar status **2xx** para confirmar o recebimento. Qualquer outro status ou timeout (30s) é tratado como falha e dispara retry. Redirecionamentos (3xx) não são seguidos e contam como falha: cadastre a URL final.`,
     },
   ],
 }
