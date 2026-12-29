@@ -75,6 +75,7 @@ func (r *EventApiRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.
 	if ea.Deployments, err = r.ListDeployments(ctx, id); err != nil {
 		return nil, err
 	}
+	ea.MarkOutdated()
 	return ea, nil
 }
 
@@ -109,6 +110,9 @@ func (r *EventApiRepository) List(ctx context.Context) ([]model.EventApi, error)
 		if i, ok := index[d.EventApiID]; ok {
 			items[i].Deployments = append(items[i].Deployments, d)
 		}
+	}
+	for i := range items {
+		items[i].MarkOutdated()
 	}
 	return items, nil
 }

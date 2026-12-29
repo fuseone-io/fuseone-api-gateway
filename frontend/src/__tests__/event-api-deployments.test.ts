@@ -17,7 +17,7 @@ const dep = (environment_id: string): EventApiDeployment => ({
     context_path: "/events", slug: "orders", plugins: {},
     rest_produce: false, rest_consume: false, sse_enabled: false, websocket_enabled: false,
   },
-  deployed_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z",
+  deployed_at: "2026-12-28T10:00:00Z", updated_at: "2026-12-28T10:00:00Z", outdated: false,
 })
 const envs = [env("prod", 2), env("dev", 0, true), env("staging", 1)]
 

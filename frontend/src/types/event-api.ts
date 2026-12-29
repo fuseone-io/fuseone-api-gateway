@@ -44,6 +44,8 @@ export interface EventApiDeployment {
   /** The promotion the deployment is of, if any. */
   promotion_request_id?: string
   updated_at: string
+  /** The Event API's settings changed since the routes were built. */
+  outdated: boolean
 }
 
 export interface CreateEventApiRequest {

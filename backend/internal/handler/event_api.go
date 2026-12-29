@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gin-gonic/gin"
@@ -72,15 +74,47 @@ type eventPluginFields struct {
 }
 
 func (p *eventPluginFields) normalizePlugins(c *gin.Context) bool {
-	if p.LegacyPlugins == nil {
-		return true
+	if p.LegacyPlugins != nil {
+		if p.Plugins != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "plugins and apisix_plugins cannot be supplied together"}})
+			return false
+		}
+		p.Plugins = p.LegacyPlugins
 	}
 	if p.Plugins != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "plugins and apisix_plugins cannot be supplied together"}})
-		return false
+		if err := checkEventPlugins(p.Plugins); err != nil {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_PLUGINS", err.Error()))
+			return false
+		}
 	}
-	p.Plugins = p.LegacyPlugins
 	return true
+}
+
+// reservedEventPlugins are set by the Event API's routes themselves.
+var reservedEventPlugins = map[string]string{
+	"proxy-rewrite": "its routes set their own, which maps the path to the Event Gateway and adds its key",
+}
+
+// checkEventPlugins accepts an object of plugin configurations, each an
+// object, without the plugins the routes reserve.
+func checkEventPlugins(raw json.RawMessage) error {
+	var plugins map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &plugins); err != nil || plugins == nil {
+		return errors.New("plugins must be an object of plugin configurations")
+	}
+	for _, name := range slices.Sorted(maps.Keys(plugins)) {
+		if name == "" {
+			return errors.New("plugins: a plugin needs a name")
+		}
+		if why, ok := reservedEventPlugins[name]; ok {
+			return fmt.Errorf("plugins: %s cannot be set on an Event API: %s", name, why)
+		}
+		var config map[string]json.RawMessage
+		if err := json.Unmarshal(plugins[name], &config); err != nil || config == nil {
+			return fmt.Errorf("plugins: the configuration of %s must be an object", name)
+		}
+	}
+	return nil
 }
 
 type createEventApiRequest struct {
@@ -318,6 +352,7 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 		return
 	}
 
+	existing.MarkOutdated()
 	idStr := id.String()
 	h.auditLogger.LogSuccess(c, "update", "event_api", &idStr, "")
 	c.JSON(http.StatusOK, gin.H{"data": existing})

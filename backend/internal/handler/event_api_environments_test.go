@@ -67,6 +67,7 @@ func newEventEnvHTTP(t *testing.T) *eventEnvHTTP {
 		c.Set(string(middleware.UserIDKey), user)
 		c.Set(string(middleware.PermsKey), f.perms)
 	})
+	f.r.POST("/event-apis", events.Create)
 	f.r.GET("/event-apis/:id", events.Get)
 	f.r.PUT("/event-apis/:id", events.Update)
 	f.r.DELETE("/event-apis/:id", events.Delete)

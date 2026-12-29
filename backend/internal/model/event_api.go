@@ -5,6 +5,7 @@ package model
 
 import (
 	"encoding/json"
+	"reflect"
 	"time"
 
 	"github.com/google/uuid"
@@ -82,6 +83,25 @@ type EventApiDeployment struct {
 	// The promotion this deployment is of; nil for a deploy.
 	PromotionRequestID *uuid.UUID `json:"promotion_request_id,omitempty"`
 	UpdatedAt          time.Time  `json:"updated_at"`
+	// Outdated: the routes were built from other settings than the Event
+	// API's current ones; deploying again applies them.
+	Outdated bool `json:"outdated"`
+}
+
+// MarkOutdated sets each deployment's Outdated, comparing its snapshot with
+// the Event API's settings as JSON values: the order of the keys does not
+// matter. A snapshot that cannot be read is outdated.
+func (ea *EventApi) MarkOutdated() {
+	current, err := json.Marshal(ea.Snapshot())
+	var want any
+	if err == nil {
+		err = json.Unmarshal(current, &want)
+	}
+	for i := range ea.Deployments {
+		var got any
+		ea.Deployments[i].Outdated = err != nil ||
+			json.Unmarshal(ea.Deployments[i].Snapshot, &got) != nil || !reflect.DeepEqual(want, got)
+	}
 }
 
 // EventApiWithConnection enriches an EventApi with the associated KafkaConnection details.

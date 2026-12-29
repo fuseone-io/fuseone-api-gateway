@@ -9,7 +9,7 @@ import { useRouter } from "next/navigation"
 import {
   Zap, Save, Trash2, Rocket, CloudOff, ArrowLeft, ExternalLink,
   Webhook, Plus, Eye, Pencil, CheckCircle2, XCircle, Clock, BarChart3,
-  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield, ArrowRightLeft,
+  Users, RefreshCw, RotateCcw, ChevronDown, ChevronRight, FileJson, Shield, ShieldCheck, ArrowRightLeft, AlertTriangle,
 } from "lucide-react"
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger,
@@ -71,11 +71,14 @@ import { useKafkaStore } from "@/stores/kafka-store"
 import { useWebhookStore } from "@/stores/webhook-store"
 import type { WebhookDelivery, WebhookSubscription } from "@/types/webhook"
 import { WebhookDeliveryFields } from "@/components/events/webhook-delivery-fields"
+import { EventApiPolicies } from "@/components/events/event-api-policies"
+import type { Policies } from "@/lib/event-api-policies"
+import { eventApiForm, eventApiChanges, refreshEventApiForm, type EventApiForm } from "@/lib/event-api-form"
 import {
   DEFAULT_RETRY_POLICY, canRetryDelivery, formatBackoff, headersToRows, parseRetryPolicy, rowsToHeaders,
   type HeaderRow,
 } from "@/lib/webhook-form"
-import type { EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
+import type { EventApi, EventApiMetricsSummary, ConsumerGroupInfo, EventSchema, EventApiPermission } from "@/types/event-api"
 import { api, ApiError } from "@/lib/api-client"
 import { formatOrigins, parseOrigins } from "@/lib/websocket-origins"
 import { toast } from "sonner"
@@ -85,6 +88,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const { id } = use(params)
   const t = useTranslations("eventApis")
   const tf = useTranslations("eventApis.form")
+  const tp = useTranslations("eventApis.policies")
   const tc = useTranslations("common")
   const router = useRouter()
 
@@ -112,6 +116,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const [websocketOrigins, setWebsocketOrigins] = useState("")
   const [webhookEnabled, setWebhookEnabled] = useState(false)
   const [schemaValidation, setSchemaValidation] = useState(false)
+  const [plugins, setPlugins] = useState<Policies>({})
   const [saving, setSaving] = useState(false)
 
   // Webhook state
@@ -347,26 +352,50 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
     }
   }, [currentEventApi?.status, fetchMetricsSummary, fetchConsumerGroups])
 
-  useEffect(() => {
-    if (currentEventApi) {
-      setName(currentEventApi.name)
-      setDescription(currentEventApi.description)
-      setSlug(currentEventApi.slug)
-      setKafkaConnectionId(currentEventApi.kafka_connection_id)
-      setTopicName(currentEventApi.topic_name)
-      setContextPath(currentEventApi.context_path)
-      setConsumerGroupPrefix(currentEventApi.consumer_group_prefix)
-      setAutoOffsetReset(currentEventApi.auto_offset_reset)
-      setRestProduce(currentEventApi.rest_produce)
-      setRestConsume(currentEventApi.rest_consume)
-      setSseEnabled(currentEventApi.sse_enabled)
-      setWebsocketEnabled(currentEventApi.websocket_enabled)
-      setWebsocketPublish(currentEventApi.websocket_publish)
-      setWebsocketOrigins(formatOrigins(currentEventApi.websocket_allowed_origins))
-      setWebhookEnabled(currentEventApi.webhook_enabled)
-      setSchemaValidation(currentEventApi.schema_validation)
-    }
-  }, [currentEventApi])
+  // The settings in edit, as the update takes them.
+  const form: EventApiForm = {
+    name, description, slug,
+    kafka_connection_id: kafkaConnectionId,
+    topic_name: topicName,
+    context_path: contextPath,
+    consumer_group_prefix: consumerGroupPrefix,
+    auto_offset_reset: autoOffsetReset,
+    rest_produce: restProduce,
+    rest_consume: restConsume,
+    sse_enabled: sseEnabled,
+    websocket_enabled: websocketEnabled,
+    websocket_publish: websocketPublish,
+    websocket_allowed_origins: parseOrigins(websocketOrigins),
+    webhook_enabled: webhookEnabled,
+    schema_validation: schemaValidation,
+    plugins,
+  }
+  function loadForm(f: EventApiForm) {
+    setName(f.name)
+    setDescription(f.description)
+    setSlug(f.slug)
+    setKafkaConnectionId(f.kafka_connection_id)
+    setTopicName(f.topic_name)
+    setContextPath(f.context_path)
+    setConsumerGroupPrefix(f.consumer_group_prefix)
+    setAutoOffsetReset(f.auto_offset_reset)
+    setRestProduce(f.rest_produce)
+    setRestConsume(f.rest_consume)
+    setSseEnabled(f.sse_enabled)
+    setWebsocketEnabled(f.websocket_enabled)
+    setWebsocketPublish(f.websocket_publish)
+    setWebsocketOrigins(formatOrigins(f.websocket_allowed_origins))
+    setWebhookEnabled(f.webhook_enabled)
+    setSchemaValidation(f.schema_validation)
+    setPlugins(f.plugins)
+  }
+  // A deployment can refresh settings we did not edit.
+  const [loaded, setLoaded] = useState<EventApi | null>(null)
+  if (currentEventApi && currentEventApi !== loaded) {
+    setLoaded(currentEventApi)
+    loadForm(refreshEventApiForm(currentEventApi, loaded, form))
+  }
+  const changes = loaded ? eventApiChanges(form, eventApiForm(loaded)) : {}
 
   async function handleSave() {
     if (!name.trim()) { toast.error(tf("nameRequired")); return }
@@ -375,22 +404,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
 
     setSaving(true)
     try {
-      await updateEventApi(id, {
-        name, description, slug,
-        kafka_connection_id: kafkaConnectionId,
-        topic_name: topicName,
-        context_path: contextPath,
-        consumer_group_prefix: consumerGroupPrefix,
-        auto_offset_reset: autoOffsetReset,
-        rest_produce: restProduce,
-        rest_consume: restConsume,
-        sse_enabled: sseEnabled,
-        websocket_enabled: websocketEnabled,
-        websocket_publish: websocketPublish,
-        websocket_allowed_origins: parseOrigins(websocketOrigins),
-        webhook_enabled: webhookEnabled,
-        schema_validation: schemaValidation,
-      })
+      const saved = await updateEventApi(id, changes)
+      // The form now holds what was saved.
+      setLoaded(saved)
+      loadForm(eventApiForm(saved))
       toast.success(tf("updated"))
     } catch (err) {
       toast.error(tf("saveFailed"), err instanceof ApiError && err.status === 400 ? { description: err.message } : undefined)
@@ -571,12 +588,12 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
               </DropdownMenu>
             )}
             {here && (
-              <Button variant="outline" onClick={handleUndeploy} disabled={deploying}>
+              <Button variant="outline" onClick={handleUndeploy} disabled={deploying || saving}>
                 <CloudOff className="mr-2 h-4 w-4" />
                 {deploying ? t("undeploying") : t("undeploy")}
               </Button>
             )}
-            <Button onClick={handleDeploy} disabled={deploying}>
+            <Button onClick={handleDeploy} disabled={deploying || saving}>
               <Rocket className="mr-2 h-4 w-4" />
               {deploying ? t("deploying") : here ? t("redeploy") : t("deploy")}
             </Button>
@@ -602,6 +619,12 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             {here
               ? t("deployedHere", { env: environment.name, date: new Date(here.deployed_at).toLocaleString() })
               : t("notDeployedHere", { env: environment.name })}
+          </span>
+        )}
+        {environment && here?.outdated && (
+          <span role="status" className="flex items-center gap-1 text-xs text-amber-600 dark:text-amber-500">
+            <AlertTriangle className="h-3.5 w-3.5" />
+            {tp("outdated", { env: environment.name })}
           </span>
         )}
         {deployedIn.length > 0 && environments.length > 1 && (
@@ -873,7 +896,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       )}
 
       {/* Form */}
-      <div className="grid gap-6 md:grid-cols-2">
+      <fieldset disabled={saving} className="grid min-w-0 gap-6 md:grid-cols-2">
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{tf("editTitle")}</CardTitle>
@@ -1007,7 +1030,24 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
             </div>
           </CardContent>
         </Card>
-      </div>
+      </fieldset>
+
+      {/* Policies: plugins on the Event API's routes */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="text-base flex items-center gap-2">
+            <ShieldCheck className="h-4 w-4" />
+            {tp("title")}
+          </CardTitle>
+          <CardDescription>{tp("description")}</CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-3">
+          <EventApiPolicies value={plugins} onChange={setPlugins} disabled={saving} />
+          {changes.plugins && (
+            <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{tp("unsaved")}</p>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Webhooks section */}
       {webhookEnabled && (
@@ -1465,7 +1505,10 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </AlertDialogContent>
         </AlertDialog>
 
-        <Button onClick={handleSave} disabled={saving}>
+        {Object.keys(changes).some((key) => key !== "plugins") && (
+          <p role="status" className="text-xs text-amber-600 dark:text-amber-500">{t("unsavedSettings")}</p>
+        )}
+        <Button onClick={handleSave} disabled={saving || deploying}>
           <Save className="mr-2 h-4 w-4" />
           {saving ? tc("saving") : tc("save")}
         </Button>

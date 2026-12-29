@@ -2201,7 +2201,25 @@
     "permissionSaved": "Permission saved successfully",
     "permissionSaveFailed": "Failed to save permission",
     "permissionDeleted": "Permission deleted successfully",
-    "permissionDeleteFailed": "Failed to delete permission"
+    "permissionDeleteFailed": "Failed to delete permission",
+    "unsavedSettings": "You have unsaved Event API settings.",
+    "policies": {
+      "title": "Policies",
+      "description": "These plugins run on each route. Save your changes and redeploy in each environment. Configure consumer credentials under Applications.",
+      "empty": "This Event API has no policies of its own. Platform policies still apply.",
+      "editJson": "Edit JSON",
+      "useForm": "Use form",
+      "add": "Add policy",
+      "edit": "Edit {plugin}",
+      "remove": "Remove {plugin}",
+      "configure": "Configure {plugin}",
+      "configurationJson": "Configuration (JSON)",
+      "apply": "Apply",
+      "invalidJson": "The configuration is not valid JSON.",
+      "notObject": "The configuration must be a JSON object.",
+      "unsaved": "Unsaved policy changes: save to keep them.",
+      "outdated": "The settings changed since the deploy in {env}: redeploy to apply them."
+    }
   },
   "mesh": {
     "title": "Service Mesh",

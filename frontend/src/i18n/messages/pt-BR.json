@@ -2201,7 +2201,25 @@
     "permissionSaved": "Permissao salva com sucesso",
     "permissionSaveFailed": "Falha ao salvar permissao",
     "permissionDeleted": "Permissao removida com sucesso",
-    "permissionDeleteFailed": "Falha ao remover permissao"
+    "permissionDeleteFailed": "Falha ao remover permissao",
+    "unsavedSettings": "Há configurações da Event API ainda não salvas.",
+    "policies": {
+      "title": "Políticas",
+      "description": "Estes plugins se aplicam a cada rota. Salve as mudanças e republique em cada ambiente. Configure as credenciais dos consumidores em Aplicações.",
+      "empty": "Esta Event API não tem políticas próprias. As políticas da plataforma continuam valendo.",
+      "editJson": "Editar JSON",
+      "useForm": "Usar formulário",
+      "add": "Adicionar política",
+      "edit": "Editar {plugin}",
+      "remove": "Remover {plugin}",
+      "configure": "Configurar {plugin}",
+      "configurationJson": "Configuração (JSON)",
+      "apply": "Aplicar",
+      "invalidJson": "A configuração não é um JSON válido.",
+      "notObject": "A configuração deve ser um objeto JSON.",
+      "unsaved": "Mudanças nas políticas ainda não salvas: salve para mantê-las.",
+      "outdated": "As configurações mudaram desde a publicação em {env}: publique de novo para aplicá-las."
+    }
   },
   "mesh": {
     "title": "Service Mesh",
