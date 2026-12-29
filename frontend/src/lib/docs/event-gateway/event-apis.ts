@@ -163,15 +163,21 @@ O Event Gateway interpreta os bytes como JSON sempre que eles formam um valor JS
 1. Escolha o ambiente no seletor do console
 2. Acesse a página de detalhes da Event API
 3. Clique em **Publicar** (ou **Republicar**, para aplicar mudanças de plugins, context path ou protocolos)
-4. O sistema cria as rotas daquele ambiente no API Gateway, uma por protocolo habilitado
+4. O sistema cria as rotas de REST Produce, REST Consume, SSE e WebSocket habilitadas naquele ambiente
 
 Cada ambiente tem o seu deployment: rotas, quem publicou e quando. Publicar ou despublicar em um ambiente não muda os outros. Os pontos coloridos ao lado do status mostram em que ambientes a Event API está publicada; ela fica **Active** enquanto estiver publicada em algum.
 
-**Publicação via WebSocket**, as **origens de navegador permitidas** e a validação de schema são da Event API: uma mudança vale em todos os ambientes assim que salva, sem republicar.
+O campo \`X-Environment-ID\` da API administrativa seleciona um ambiente. Omita o header para usar o padrão. Um valor vazio, inválido, repetido ou um UUID de valor zero resulta em \`400\`. Um UUID válido que não identifica um ambiente resulta em \`404\`.
+
+**Publicação via WebSocket**, as **origens de navegador permitidas** e a validação de schema valem em todos os ambientes após a atualização do Event Gateway. As origens são verificadas ao abrir a sessão. O gateway verifica a permissão e o schema a cada publicação.
+
+Desligar um protocolo bloqueia novas requisições em todos os ambientes. Religá-lo libera as rotas que ainda existem. Para criar uma rota que falta ou mudar o caminho publicado, republique naquele ambiente. O painel **Endpoints** mostra os caminhos da publicação selecionada para os protocolos ainda habilitados.
+
+O **Webhook** lê do broker e dispensa rota pública. Uma Event API só com webhooks continua ativa enquanto houver pelo menos um deployment. Publicá-la em dois ambientes não duplica as assinaturas.
 
 **O que acontece no deploy:**
 
-Para cada protocolo habilitado, uma rota é criada no API Gateway:
+Cada protocolo de entrada habilitado ganha uma rota no API Gateway.
 
 | Protocolo | Rota no API Gateway |
 |-----------|-------------|
@@ -187,7 +193,7 @@ Cada rota inclui:
 
 **Despublicar:** remove as rotas da Event API no ambiente selecionado. Sem deployment em nenhum ambiente, o status volta para "Draft" e o Event Gateway deixa de atendê-la.
 
-**Promover:** com a Event API publicada no ambiente selecionado, **Promover** pede a promoção para outro ambiente. A promoção segue o fluxo de **Promoções**, como a de uma API: revisão, execução e rollback. Ela publica no destino as rotas como estão na origem, e exige também a permissão \`kafka:write\`.
+**Promover** solicita a publicação em outro ambiente das configurações das rotas registradas na origem no momento do pedido. O fluxo de **Promoções** exige \`apis:write\` e \`kafka:write\`. O rollback exige uma publicação anterior no destino e que a promoção ainda seja a última publicação lá.
 
 **Slug:** enquanto a Event API estiver publicada em algum ambiente, o slug não muda (as rotas o mapeiam para o tópico). Despublique em todos os ambientes antes de trocá-lo.
 

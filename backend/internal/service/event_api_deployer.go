@@ -229,6 +229,9 @@ func (d *EventApiDeployer) Delete(ctx context.Context, id uuid.UUID) error {
 		}
 	}
 	removed, err := d.repo.DeleteIfUndeployed(ctx, id)
+	if errors.Is(err, repository.ErrEventApiGone) {
+		return ErrEventApiNotFound
+	}
 	if err != nil {
 		return err
 	}

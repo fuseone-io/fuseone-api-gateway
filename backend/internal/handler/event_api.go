@@ -368,7 +368,11 @@ func (h *EventApiHandler) Deploy(c *gin.Context) {
 		deployedBy = &uid
 	}
 	idStr := id.String()
-	d, err := h.deployer.Deploy(c.Request.Context(), id, resolveEnvID(c), deployedBy)
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
+	d, err := h.deployer.Deploy(c.Request.Context(), id, env, deployedBy)
 	if deploymentError(c, err) {
 		h.auditLogger.LogError(c, "deploy", "event_api", &idStr, "", err.Error())
 		return
@@ -385,7 +389,10 @@ func (h *EventApiHandler) Undeploy(c *gin.Context) {
 		return
 	}
 	idStr := id.String()
-	env := resolveEnvID(c)
+	env, ok := resolveEnvID(c)
+	if !ok {
+		return
+	}
 	if err := h.deployer.Undeploy(c.Request.Context(), id, env); deploymentError(c, err) {
 		h.auditLogger.LogError(c, "undeploy", "event_api", &idStr, "", err.Error())
 		return
@@ -422,14 +429,20 @@ func boolDefault(v *bool, def bool) bool {
 	return *v
 }
 
-func resolveEnvID(c *gin.Context) uuid.UUID {
-	envHeader := c.GetHeader("X-Environment-ID")
-	if envHeader != "" {
-		if parsed, err := uuid.Parse(envHeader); err == nil {
-			return parsed
+// Only an omitted header selects the default environment. A malformed
+// selection must never replace or remove the default environment's routes.
+func resolveEnvID(c *gin.Context) (uuid.UUID, bool) {
+	values := c.Request.Header.Values("X-Environment-ID")
+	switch len(values) {
+	case 0:
+		return uuid.Nil, true
+	case 1:
+		if id, err := uuid.Parse(values[0]); err == nil && id != uuid.Nil {
+			return id, true
 		}
 	}
-	return uuid.Nil
+	c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_ENVIRONMENT_ID", "X-Environment-ID must be a single non-zero UUID"))
+	return uuid.Nil, false
 }
 
 // validTopic checks the topic against its connection: on NATS a subject,

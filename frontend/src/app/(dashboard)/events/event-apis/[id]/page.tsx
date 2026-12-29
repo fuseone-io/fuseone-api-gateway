@@ -529,6 +529,14 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
   const here = deploymentIn(currentEventApi.deployments, environment?.id)
   const deployedIn = deployedEnvironments(currentEventApi.deployments, environments)
   const targets = here ? promotionTargets(environments, environment?.id) : []
+  // The selected deployment determines the routes. An unsaved edit or a
+  // deploy elsewhere cannot add one here. The gateway can turn one off globally.
+  const published = here?.snapshot
+  const base = published && `${published.context_path.replace(/\/+$/, "")}/${published.slug}`
+  const showProduce = published?.rest_produce && currentEventApi.rest_produce
+  const showConsume = published?.rest_consume && currentEventApi.rest_consume
+  const showSSE = published?.sse_enabled && currentEventApi.sse_enabled
+  const showWS = published?.websocket_enabled && currentEventApi.websocket_enabled
 
   return (
     <div className="space-y-6">
@@ -616,7 +624,7 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
       </div>
 
       {/* Endpoints card (visible when deployed in this environment) */}
-      {here && (
+      {(showProduce || showConsume || showSSE || showWS) && (
         <Card>
           <CardHeader>
             <CardTitle className="text-base">{t("endpointsTitle")}</CardTitle>
@@ -624,37 +632,37 @@ export default function EventApiDetailPage({ params }: { params: Promise<{ id: s
           </CardHeader>
           <CardContent>
             <div className="space-y-2">
-              {restProduce && (
+              {showProduce && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">POST</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/produce
+                    {base}/produce
                   </code>
                   <ExternalLink className="h-3 w-3 text-muted-foreground" />
                 </div>
               )}
-              {restConsume && (
+              {showConsume && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">POST</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/consume
+                    {base}/consume
                   </code>
                 </div>
               )}
-              {sseEnabled && (
+              {showSSE && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">GET</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/stream
+                    {base}/stream
                   </code>
                   <Badge variant="secondary" className="text-[10px]">SSE</Badge>
                 </div>
               )}
-              {websocketEnabled && (
+              {showWS && (
                 <div className="flex items-center gap-2">
                   <Badge variant="outline" className="font-mono text-xs w-16 justify-center">GET</Badge>
                   <code className="text-sm font-mono text-muted-foreground">
-                    {contextPath}/{slug}/ws
+                    {base}/ws
                   </code>
                   <Badge variant="secondary" className="text-[10px]">WS</Badge>
                 </div>

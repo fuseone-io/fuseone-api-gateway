@@ -160,15 +160,31 @@ func origins(o []string) []string {
 	return o
 }
 
+// ErrEventApiGone: the Event API was deleted while a deletion waited for it.
+var ErrEventApiGone = errors.New("the Event API no longer exists")
+
 // DeleteIfUndeployed deletes the Event API when it is deployed nowhere,
-// and reports whether it did.
+// and reports whether it did; ErrEventApiGone when it is already gone.
 func (r *EventApiRepository) DeleteIfUndeployed(ctx context.Context, id uuid.UUID) (bool, error) {
-	tag, err := r.pool.Exec(ctx, `DELETE FROM event_apis WHERE id = $1
-		AND NOT EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = $1)`, id)
+	// As for API definitions, wait for a concurrent publication before
+	// taking the snapshot used to check for remaining deployments.
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return false, err
 	}
-	return tag.RowsAffected() == 1, nil
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if slug, err := r.LockForDeployment(ctx, tx, id); err != nil || slug == "" {
+		if err == nil {
+			err = ErrEventApiGone
+		}
+		return false, err
+	}
+	tag, err := tx.Exec(ctx, `DELETE FROM event_apis WHERE id = $1
+		AND NOT EXISTS (SELECT 1 FROM event_api_deployments WHERE event_api_id = $1)`, id)
+	if err != nil || tag.RowsAffected() == 0 {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 // LockForDeployment reads the Event API's slug in tx, a deployment's,

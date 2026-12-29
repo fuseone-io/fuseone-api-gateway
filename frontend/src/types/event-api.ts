@@ -36,7 +36,9 @@ export interface EventApiDeployment {
   environment_id: string
   route_ids: string[]
   /** The settings the routes were built from. */
-  snapshot: unknown
+  snapshot: Pick<EventApi,
+    "slug" | "context_path" | "plugins" | "rest_produce" | "rest_consume" | "sse_enabled" | "websocket_enabled"
+  >
   deployed_at: string
   deployed_by?: string
   /** The promotion the deployment is of, if any. */
