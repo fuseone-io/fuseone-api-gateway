@@ -85,6 +85,8 @@ export function connectionUsesTLS(form: ConnectionForm): boolean {
 }
 
 const DAY = 86400
+// Largest whole number of seconds that fits a Go time.Duration.
+const MAX_AGE_SECONDS = 9_223_372_036
 
 export function formFromConnection(conn: KafkaConnection): ConnectionForm {
   const stream = conn.nats_stream
@@ -173,5 +175,8 @@ export function natsStreamError(form: ConnectionForm): "natsStreamReplicasInvali
   if (!/^[1-5]$/.test(form.nats_stream_replicas.trim())) return "natsStreamReplicasInvalid"
   const days = form.nats_stream_max_age_days.trim()
   if (!/^\d+(\.\d+)?$/.test(days)) return "natsStreamMaxAgeInvalid"
+  const seconds = Math.round(Number(days) * DAY)
+  // Only an explicit zero may turn off age-based expiry.
+  if (seconds > MAX_AGE_SECONDS || (seconds === 0 && /[1-9]/.test(days))) return "natsStreamMaxAgeInvalid"
   return null
 }

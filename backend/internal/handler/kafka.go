@@ -6,8 +6,10 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -394,8 +396,8 @@ func parseNATSStream(raw json.RawMessage) (*model.NATSStreamSettings, error) {
 		return nil, errors.New("nats_stream.storage must be file or memory")
 	case s.Replicas < 1 || s.Replicas > 5:
 		return nil, errors.New("nats_stream.replicas must be between 1 and 5")
-	case s.MaxAgeSeconds < 0:
-		return nil, errors.New("nats_stream.max_age_seconds must be 0 (no limit) or more")
+	case s.MaxAgeSeconds < 0 || s.MaxAgeSeconds > math.MaxInt64/int64(time.Second):
+		return nil, errors.New("nats_stream.max_age_seconds must be between 0 (no limit) and 9223372036")
 	}
 	return s, nil
 }

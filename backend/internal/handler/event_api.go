@@ -243,6 +243,7 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	if req.Slug != nil {
 		existing.Slug = *req.Slug
 	}
+	previousConnection, previousTopic, previousProduce := existing.KafkaConnectionID, existing.TopicName, existing.RestProduce
 	if req.KafkaConnectionID != nil {
 		existing.KafkaConnectionID = *req.KafkaConnectionID
 	}
@@ -296,7 +297,8 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 	}
 	// Checked when the topic, its connection or produce change, so other
 	// edits of an older Event API still save.
-	if (req.TopicName != nil || req.KafkaConnectionID != nil || req.RestProduce != nil) && !h.validTopic(c, existing) {
+	topicChanged := previousConnection != existing.KafkaConnectionID || previousTopic != existing.TopicName || previousProduce != existing.RestProduce
+	if topicChanged && !h.validTopic(c, existing) {
 		return
 	}
 
