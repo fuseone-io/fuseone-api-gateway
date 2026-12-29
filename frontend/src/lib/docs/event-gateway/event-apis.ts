@@ -61,15 +61,19 @@ POST /events/orders/produce
 }
 \`\`\`
 
-**REST Produce — Response:**
+**REST Produce — Response (201):**
 
 \`\`\`json
 {
-  "partition": 0,
-  "offset": 42,
-  "timestamp": "2024-01-15T10:30:00Z"
+  "data": {
+    "partition": 0,
+    "offset": 42,
+    "timestamp": "2024-01-15T10:30:00.123Z"
+  }
 }
 \`\`\`
+
+Envie um único objeto JSON em UTF-8. O limite do corpo é \`HTTP_MAX_BODY_BYTES\` (padrão de 1 MiB). Acima dele a resposta é \`413\`.
 
 > **Para NATS Core:** \`partition\` é sempre \`0\` e \`offset\` é \`-1\` (sem persistência). Para NATS JetStream: \`offset\` é o sequence number do stream.
 
@@ -79,7 +83,29 @@ POST /events/orders/produce
 POST /events/orders/consume
 {
   "group_id": "my-consumer",
+  "max_messages": 100,
   "timeout_ms": 5000
+}
+\`\`\`
+
+Envie um único objeto JSON em UTF-8, de até 64 KiB com os espaços. O Event Gateway recusa o corpo inválido (\`400\`) ou grande demais (\`413\`) antes de buscar mensagens.
+
+\`max_messages\` vai de 1 a \`HTTP_MAX_CONSUME_MESSAGES\` (padrão de 1000). Se você omitir o campo ou enviar zero, o limite da chamada é 100 ou o máximo configurado, o que for menor. \`timeout_ms\` limita a espera a até 30000 ms. Se omitido ou menor ou igual a zero, vale 5000 ms.
+
+**REST Consume — Response:**
+
+\`\`\`json
+{
+  "data": [
+    {
+      "key": "user-123",
+      "value": { "event": "order.created" },
+      "partition": 0,
+      "offset": 42,
+      "timestamp": "2024-01-15T10:30:00.123Z",
+      "headers": { "source": "checkout-service" }
+    }
+  ]
 }
 \`\`\`
 
@@ -89,6 +115,45 @@ POST /events/orders/consume
 curl -N -H "Authorization: Bearer <token>" \\
   "https://api.example.com/events/orders/stream?group=my-group&offset=latest"
 \`\`\``,
+    },
+    {
+      id: "formato-mensagens",
+      title: "Formato das Mensagens e Erros",
+      body: `REST Consume, SSE, WebSocket e Webhook entregam cada mensagem com os mesmos campos:
+
+| Campo | Tipo | Descrição |
+|-------|------|-----------|
+| \`key\` | string | Chave da mensagem (\`""\` sem chave) |
+| \`value\` | any | O valor, como JSON; \`null\` para uma mensagem sem valor |
+| \`encoding\` | string | \`"base64"\` quando o valor não é JSON: \`value\` é então uma string base64 com os bytes da mensagem. Ausente para valores JSON |
+| \`partition\` | number | Partição (0 para NATS) |
+| \`offset\` | number | Offset ou sequence do stream (-1 para NATS Core) |
+| \`timestamp\` | string | RFC 3339 em UTC, com milissegundos. Kafka: o timestamp do record; JetStream: quando o stream gravou a mensagem; NATS Core: quando o Event Gateway a recebeu |
+| \`headers\` | object | Headers da mensagem, quando houver |
+
+O Event Gateway interpreta os bytes como JSON sempre que eles formam um valor JSON válido em UTF-8. Por exemplo, \`42\` chega como número e \`"42"\` como string. No Kafka, um registro sem valor (tombstone) chega como \`null\`. Um valor de zero bytes chega como \`""\` com \`"encoding": "base64"\`.
+
+**Erros HTTP** do Event Gateway seguem o formato abaixo, inclusive durante o handshake WebSocket. Depois que a sessão abre, uma publicação recusada recebe um frame com \`type: "error"\` e \`message\`.
+
+\`\`\`json
+{ "error": { "code": "invalid_request", "message": "group_id is required" } }
+\`\`\`
+
+| HTTP | \`code\` |
+|------|--------|
+| 400 | \`invalid_request\` |
+| 401 | \`unauthorized\` |
+| 403 | \`forbidden\` |
+| 404 | \`not_found\` |
+| 405 | \`method_not_allowed\` |
+| 409 | \`conflict\` |
+| 413 | \`payload_too_large\` |
+| 422 | \`schema_validation_failed\` |
+| 426 | \`upgrade_required\` |
+| 500 | \`internal_error\` |
+| 501 | \`not_supported\` |
+| 502 | \`broker_error\` |
+| 503 | \`unavailable\` |`,
     },
     {
       id: "deploy-undeploy",

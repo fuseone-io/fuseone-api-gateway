@@ -31,18 +31,30 @@ type WSInboundMessage struct {
 	Headers map[string]string `json:"headers,omitempty"`
 }
 
-// WSOutboundMessage is a message sent to the WebSocket client.
+// WSOutboundMessage is a frame of the session sent to the WebSocket
+// client: connected, pong or error. Messages go as wsMessage, publish
+// answers as wsPublished.
 type WSOutboundMessage struct {
-	Type      string            `json:"type"`
-	Key       string            `json:"key,omitempty"`
-	Value     json.RawMessage   `json:"value,omitempty"`
-	Partition int32             `json:"partition,omitempty"`
-	Offset    int64             `json:"offset,omitempty"`
-	Timestamp string            `json:"timestamp,omitempty"`
-	Headers   map[string]string `json:"headers,omitempty"`
-	Message   string            `json:"message,omitempty"`
-	Group     string            `json:"group,omitempty"`
-	Topic     string            `json:"topic,omitempty"`
+	Type      string `json:"type"`
+	Timestamp string `json:"timestamp,omitempty"`
+	Message   string `json:"message,omitempty"`
+	Group     string `json:"group,omitempty"`
+	Topic     string `json:"topic,omitempty"`
+}
+
+// wsMessage is a stream message sent to the WebSocket client: the same
+// fields as the other protocols, with its type.
+type wsMessage struct {
+	Type string `json:"type"`
+	stream.WireMessage
+}
+
+// wsPublished answers a publish with where the broker stored the message.
+type wsPublished struct {
+	Type      string `json:"type"`
+	Partition int32  `json:"partition"`
+	Offset    int64  `json:"offset"`
+	Timestamp string `json:"timestamp"`
 }
 
 // PublishCheck says whether a consumer may produce to an Event API
@@ -142,7 +154,7 @@ func (h *WebSocketHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// The origin is checked above, against the Event API's list.
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	conn, err := acceptWebSocket(w, r)
 	if err != nil {
 		h.logger.Error("websocket accept", zap.Error(err))
 		return
@@ -251,8 +263,8 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 	defer cancel()
 
 	for {
-		var msg WSInboundMessage
-		if err := wsjson.Read(ctx, conn, &msg); err != nil {
+		_, data, err := conn.Read(ctx)
+		if err != nil {
 			if ctx.Err() != nil {
 				return // Normal shutdown
 			}
@@ -260,6 +272,11 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 			return
 		}
 
+		var msg WSInboundMessage
+		if err := decodeMessageJSON(data, &msg); err != nil {
+			_ = conn.Close(websocket.StatusInvalidFramePayloadData, "invalid JSON message")
+			return
+		}
 		switch msg.Action {
 		case "publish":
 			target, why := h.publishTarget(api, consumer, msg.Value)
@@ -280,17 +297,17 @@ func (h *WebSocketHandler) readLoop(ctx context.Context, cancel context.CancelFu
 				})
 				continue
 			}
-			wsjson.Write(ctx, conn, WSOutboundMessage{
+			wsjson.Write(ctx, conn, wsPublished{
 				Type:      "published",
 				Partition: resp.Partition,
 				Offset:    resp.Offset,
-				Timestamp: resp.Timestamp.UTC().Format(time.RFC3339),
+				Timestamp: stream.FormatTime(resp.Timestamp),
 			})
 
 		case "ping":
 			wsjson.Write(ctx, conn, WSOutboundMessage{
 				Type:      "pong",
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
+				Timestamp: stream.FormatTime(time.Now()),
 			})
 
 		default:
@@ -319,16 +336,7 @@ func (h *WebSocketHandler) writeLoop(ctx context.Context, cancel context.CancelF
 			if !ok {
 				return
 			}
-			out := WSOutboundMessage{
-				Type:      "message",
-				Key:       string(m.Key),
-				Value:     m.Value,
-				Partition: m.Partition,
-				Offset:    m.Offset,
-				Timestamp: m.Timestamp.UTC().Format(time.RFC3339),
-				Headers:   m.Headers,
-			}
-			data, err := json.Marshal(out)
+			data, err := json.Marshal(wsMessage{Type: "message", WireMessage: m.Wire()})
 			if err != nil {
 				// Not acknowledged: it goes back to the group, and nothing
 				// after it in its partition is acknowledged.

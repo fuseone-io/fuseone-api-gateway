@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/fuseone/event-gateway/internal/metrics"
+	egmw "github.com/fuseone/event-gateway/internal/middleware"
 )
 
 type MetricsHandler struct {
@@ -20,7 +21,7 @@ func NewMetricsHandler(collector *metrics.Collector) *MetricsHandler {
 func (h *MetricsHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	data, err := h.collector.SnapshotJSON()
 	if err != nil {
-		http.Error(w, `{"error":"marshal metrics"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "marshal metrics")
 		return
 	}
 

@@ -18,12 +18,39 @@ import (
 	"github.com/fuseone/event-gateway/internal/schema"
 )
 
+// newHTTPRouter applies the same JSON errors to unmatched routes and
+// methods as to requests that reach a handler.
+func newHTTPRouter() *chi.Mux {
+	router := chi.NewRouter()
+	router.NotFound(func(w http.ResponseWriter, r *http.Request) {
+		egmw.WriteError(w, http.StatusNotFound, "route not found")
+	})
+	router.MethodNotAllowed(func(w http.ResponseWriter, r *http.Request) {
+		// Keep the Allow header chi's default handler would have set.
+		path := r.URL.RawPath
+		if path == "" {
+			path = r.URL.Path
+		}
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			if router.Match(chi.NewRouteContext(), method, path) {
+				w.Header().Add("Allow", method)
+			}
+		}
+		egmw.WriteError(w, http.StatusMethodNotAllowed, "method not allowed")
+	})
+	return router
+}
+
 type topicDeps struct {
 	apis           egmw.EventAPILookup
 	access         *egmw.Access
 	collector      *metrics.Collector
 	validator      *schema.Validator
 	sseKeepAliveMs int
+	// maxBody caps a produce body; maxConsume, the messages of a consume
+	// call.
+	maxBody    int64
+	maxConsume int
 	// wsMaxMessageBytes is the largest message a WebSocket client may send.
 	wsMaxMessageBytes int
 	logger            *zap.Logger
@@ -35,8 +62,8 @@ func mountTopics(r chi.Router, d topicDeps) {
 	r.Route("/topics/{topic}", func(r chi.Router) {
 		r.Use(d.access.Gate)
 		r.Use(egmw.TopicResolver(d.apis))
-		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator).Handle)
-		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector, d.logger).Handle)
+		r.With(d.access.Require(egmw.ActionProduce)).Post("/produce", handler.NewProduceHandler(d.collector, d.validator, d.maxBody).Handle)
+		r.With(d.access.Require(egmw.ActionConsume)).Post("/consume", handler.NewConsumeHandler(d.collector, d.maxConsume, d.logger).Handle)
 		r.With(d.access.Require(egmw.ActionStream)).Get("/stream", handler.NewStreamHandler(d.sseKeepAliveMs, d.collector, d.logger).Handle)
 		r.Get("/ws", wsRoute(d))
 	})

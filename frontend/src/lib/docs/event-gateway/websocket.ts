@@ -51,7 +51,7 @@ A origem do gateway vem do \`X-Forwarded-Proto\` e do \`X-Forwarded-Host\` que o
     {
       id: "protocolo-ws",
       title: "Protocolo de Mensagens",
-      body: `O WebSocket usa JSON para todas as mensagens.
+      body: `Envie um objeto JSON em UTF-8 por mensagem. JSON malformado ou UTF-8 inválido encerra a conexão com o código 1007.
 
 **Mensagens do cliente → servidor (inbound):**
 
@@ -71,6 +71,7 @@ interface WSOutboundMessage {
   type: "connected" | "message" | "published" | "pong" | "error";
   key?: string;
   value?: any;
+  encoding?: "base64";
   partition?: number;
   offset?: number;
   timestamp?: string;
@@ -87,7 +88,11 @@ interface WSOutboundMessage {
 2. Mensagens chegam → recebe \`{ type: "message", key: "...", value: {...}, ... }\`
 3. Cliente publica → envia \`{ action: "publish", key: "...", value: {...} }\`
 4. Confirmação → recebe \`{ type: "published", partition: 0, offset: 42 }\`
-5. Keepalive — servidor envia ping WebSocket a cada 30s`,
+5. Keepalive — servidor envia ping WebSocket a cada 30s
+
+Uma mensagem \`message\` traz sempre \`key\`, \`value\`, \`partition\`, \`offset\` e \`timestamp\` (e \`published\`, sempre \`partition\`, \`offset\` e \`timestamp\`), nos formatos da seção *Formato das Mensagens e Erros* das Event APIs: um valor que não é JSON chega em base64, com \`encoding: "base64"\`.
+
+Um \`publish\` precisa de \`value\`; o tamanho de uma mensagem do cliente segue \`WEBSOCKET_MAX_MESSAGE_BYTES\` (veja *Publicação, origens e limites*).`,
     },
     {
       id: "exemplos-ws",

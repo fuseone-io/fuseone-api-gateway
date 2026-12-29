@@ -334,7 +334,7 @@ func TestWebhookEngineRecordsBeforeAcking(t *testing.T) {
 		}
 		var body WebhookPayload
 		if err := json.Unmarshal(d.Payload, &body); err != nil || body.Key != "o-1" || body.Slug != "orders" ||
-			body.Topic != "orders" || string(body.Value) != `{"status":"paid"}` || body.Timestamp != "2023-11-14T22:13:20Z" {
+			body.Topic != "orders" || string(body.Value) != `{"status":"paid"}` || body.Timestamp != "2023-11-14T22:13:20.000Z" {
 			t.Fatalf("payload %s (%v)", d.Payload, err)
 		}
 	}
@@ -396,15 +396,21 @@ func TestWebhookEngineAcks(t *testing.T) {
 }
 
 // A message without a value, such as a tombstone, is sent with a null
-// value; one whose value is not JSON cannot be.
+// value; a value of zero bytes, or one that is not JSON, in base64.
 func TestWebhookPayloadValues(t *testing.T) {
-	for _, v := range [][]byte{nil, {}} {
-		body, err := payloadOf(stream.Message{Value: v}, "orders")
-		if err != nil || !strings.Contains(string(body), `"value":null`) {
-			t.Fatalf("value %q: %s (%v)", v, body, err)
+	at := time.Date(2026, 12, 28, 10, 0, 0, 5e6, time.UTC)
+	for v, want := range map[string]string{
+		"":         `"value":"","encoding":"base64","partition"`,
+		`{"a":1}`:  `"value":{"a":1},"partition"`,
+		"not json": `"value":"bm90IGpzb24=","encoding":"base64","partition"`,
+	} {
+		body, err := payloadOf(stream.Message{Value: []byte(v), Timestamp: at, Topic: "t"}, "orders")
+		if err != nil || !strings.Contains(string(body), want) ||
+			!strings.Contains(string(body), `"timestamp":"2026-12-28T10:00:00.005Z","topic":"t","slug":"orders"`) {
+			t.Errorf("value %q: %s (%v)", v, body, err)
 		}
 	}
-	if _, err := payloadOf(stream.Message{Value: []byte("not json")}, "orders"); err == nil {
-		t.Fatal("a value that is not JSON was accepted")
+	if body, err := payloadOf(stream.Message{}, "orders"); err != nil || !strings.Contains(string(body), `"value":null`) {
+		t.Errorf("no value: %s (%v)", body, err)
 	}
 }

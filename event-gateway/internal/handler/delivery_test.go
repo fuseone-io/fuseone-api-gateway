@@ -160,14 +160,14 @@ func TestRESTConsumeCommitsWhatItReturned(t *testing.T) {
 	a := &acks{}
 	p := &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0), a.msg(1)}}
 	rec := httptest.NewRecorder()
-	NewConsumeHandler(metrics.NewCollector(), zap.NewNop()).Handle(rec, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
+	NewConsumeHandler(metrics.NewCollector(), 1000, zap.NewNop()).Handle(rec, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
 	if rec.Code != http.StatusOK || !a.committed || !a.closed {
 		t.Fatalf("HTTP %d, committed %v, closed %v", rec.Code, a.committed, a.closed)
 	}
 
 	a = &acks{}
 	p = &deliveryProvider{acks: a, msgs: []stream.Message{a.msg(0), a.msg(1)}}
-	NewConsumeHandler(metrics.NewCollector(), zap.NewNop()).Handle(&failingWriter{}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
+	NewConsumeHandler(metrics.NewCollector(), 1000, zap.NewNop()).Handle(&failingWriter{}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
 	if a.committed || !a.closed {
 		t.Fatalf("a response that was not written committed %v, closed %v", a.committed, a.closed)
 	}
@@ -224,7 +224,7 @@ func TestDeliveryWaitsForFlush(t *testing.T) {
 	if got := a.acked(); got != "[]" {
 		t.Errorf("SSE acknowledged %s on flush failure", got)
 	}
-	NewConsumeHandler(metrics.NewCollector(), zap.NewNop()).Handle(failedFlush{httptest.NewRecorder()}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
+	NewConsumeHandler(metrics.NewCollector(), 1000, zap.NewNop()).Handle(failedFlush{httptest.NewRecorder()}, deliveryRequest(t, http.MethodPost, `{"group_id":"g"}`, p))
 	if a.committed || !a.closed {
 		t.Errorf("REST flush failure committed=%v closed=%v", a.committed, a.closed)
 	}

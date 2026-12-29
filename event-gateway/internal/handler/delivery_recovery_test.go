@@ -81,20 +81,25 @@ func TestAnonymousJetStreamCleanup(t *testing.T) {
 	}
 }
 
-func TestSSEEncodingFailure(t *testing.T) {
+// plainTextWire is how a value that is not JSON goes out: base64, flagged.
+const plainTextWire = `"value":"cGxhaW4gdGV4dA==","encoding":"base64"`
+
+func TestSSEDeliversNonJSONValueAsBase64(t *testing.T) {
 	a := &acks{}
 	m := a.msg(0)
 	m.Value = []byte("plain text")
 	p := &deliveryProvider{acks: a, msgs: []stream.Message{m, a.msg(1)}}
 	w := httptest.NewRecorder()
 	sse().Handle(w, deliveryRequest(t, http.MethodGet, "", p))
-	t.Logf("acknowledged %s, output %q", a.acked(), w.Body.String())
-	if !strings.Contains(w.Body.String(), "plain text") && a.acked() != "[]" {
-		t.Error("acknowledged an undelivered value")
+	if !strings.Contains(w.Body.String(), plainTextWire) {
+		t.Errorf("value not delivered as base64: %q", w.Body.String())
+	}
+	if got := a.acked(); got != "[0 1]" {
+		t.Errorf("acknowledged %s, want [0 1]", got)
 	}
 }
 
-func TestWebSocketEncodingFailure(t *testing.T) {
+func TestWebSocketDeliversNonJSONValueAsBase64(t *testing.T) {
 	a := &acks{}
 	m := a.msg(0)
 	m.Value = []byte("plain text")
@@ -122,7 +127,10 @@ func TestWebSocketEncodingFailure(t *testing.T) {
 		}
 		received.Write(data)
 	}
-	if !strings.Contains(received.String(), "plain text") && a.acked() != "[]" {
-		t.Errorf("acknowledged %s past an undelivered record, frames %s", a.acked(), received.String())
+	if !strings.Contains(received.String(), plainTextWire) {
+		t.Errorf("value not delivered as base64, frames %s", received.String())
+	}
+	if got := a.acked(); got != "[0 1]" {
+		t.Errorf("acknowledged %s, want [0 1]", got)
 	}
 }

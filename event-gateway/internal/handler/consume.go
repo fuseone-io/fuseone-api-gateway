@@ -20,83 +20,97 @@ import (
 // left right after reading does not cancel.
 const commitTimeout = 5 * time.Second
 
+// defaultConsumeMessages is the batch a call without max_messages gets.
+const defaultConsumeMessages = 100
+
+// maxConsumeWaitMs bounds how long a call waits for messages.
+const maxConsumeWaitMs = 30000
+
+// maxConsumeBody bounds a consume request, a small JSON object.
+const maxConsumeBody = 64 << 10
+
 type ConsumeHandler struct {
-	collector *metrics.Collector
-	logger    *zap.Logger
+	collector   *metrics.Collector
+	maxMessages int
+	logger      *zap.Logger
 }
 
-func NewConsumeHandler(collector *metrics.Collector, logger *zap.Logger) *ConsumeHandler {
-	return &ConsumeHandler{collector: collector, logger: logger}
+// NewConsumeHandler returns up to maxMessages messages a call.
+func NewConsumeHandler(collector *metrics.Collector, maxMessages int, logger *zap.Logger) *ConsumeHandler {
+	return &ConsumeHandler{collector: collector, maxMessages: maxMessages, logger: logger}
 }
 
 type consumeRequest struct {
-	GroupID   string `json:"group_id"`
-	MaxBytes  int    `json:"max_bytes,omitempty"`
-	TimeoutMs int    `json:"timeout_ms,omitempty"`
-}
-
-type consumedMessage struct {
-	Key       string            `json:"key"`
-	Value     string            `json:"value"`
-	Partition int32             `json:"partition"`
-	Offset    int64             `json:"offset"`
-	Timestamp string            `json:"timestamp"`
-	Headers   map[string]string `json:"headers,omitempty"`
+	GroupID     string `json:"group_id"`
+	MaxMessages int    `json:"max_messages,omitempty"`
+	TimeoutMs   int    `json:"timeout_ms,omitempty"`
 }
 
 func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	eventAPI := egmw.EventAPIFromContext(r.Context())
 	if eventAPI == nil {
-		http.Error(w, `{"error":"event api not resolved"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "event api not resolved")
 		return
 	}
 
 	if !eventAPI.RestConsume {
-		http.Error(w, `{"error":"REST consume is not enabled for this event API"}`, http.StatusForbidden)
+		egmw.WriteError(w, http.StatusForbidden, "REST consume is not enabled for this event API")
 		return
 	}
 
 	var req consumeRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+	if !readMessageRequest(w, r, maxConsumeBody, &req) {
 		return
 	}
 
 	if req.GroupID == "" {
-		http.Error(w, `{"error":"group_id is required"}`, http.StatusBadRequest)
+		egmw.WriteError(w, http.StatusBadRequest, "group_id is required")
 		return
 	}
 
-	groupID := fmt.Sprintf("%s-rest-%s", eventAPI.ConsumerGroupPrefix, req.GroupID)
+	maxMessages := req.MaxMessages
+	switch {
+	case maxMessages < 0 || maxMessages > h.maxMessages:
+		egmw.WriteError(w, http.StatusBadRequest, fmt.Sprintf("max_messages must be between 1 and %d", h.maxMessages))
+		return
+	case maxMessages == 0:
+		maxMessages = min(defaultConsumeMessages, h.maxMessages)
+	}
 
 	timeoutMs := req.TimeoutMs
-	if timeoutMs <= 0 {
+	switch {
+	case timeoutMs > maxConsumeWaitMs:
+		egmw.WriteError(w, http.StatusBadRequest, fmt.Sprintf("timeout_ms must be at most %d", maxConsumeWaitMs))
+		return
+	case timeoutMs <= 0:
 		timeoutMs = 5000
 	}
+
+	groupID := fmt.Sprintf("%s-rest-%s", eventAPI.ConsumerGroupPrefix, req.GroupID)
 
 	batch, err := eventAPI.Provider.FetchOnce(
 		r.Context(),
 		eventAPI.TopicName,
 		groupID,
 		eventAPI.AutoOffsetReset,
-		100,
+		maxMessages,
 		time.Duration(timeoutMs)*time.Millisecond,
 	)
 	if err != nil {
-		http.Error(w, `{"error":"consume failed: `+err.Error()+`"}`, http.StatusBadGateway)
+		egmw.WriteError(w, http.StatusBadGateway, "consume failed: "+err.Error())
 		return
 	}
 	defer batch.Close()
 
-	messages := make([]consumedMessage, len(batch.Messages))
+	messages := make([]stream.WireMessage, len(batch.Messages))
 	for i, m := range batch.Messages {
-		messages[i] = streamMsgToConsumed(m)
+		messages[i] = m.Wire()
 	}
 	body, err := json.Marshal(map[string]interface{}{
 		"data": messages,
 	})
 	if err != nil {
-		http.Error(w, `{"error":"encode messages"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "encode messages")
 		return
 	}
 
@@ -118,16 +132,5 @@ func (h *ConsumeHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	if err := batch.Commit(commitCtx); err != nil {
 		h.logger.Warn("commit consumed messages: the group's next call gets them again",
 			zap.String("group_id", groupID), zap.Error(err))
-	}
-}
-
-func streamMsgToConsumed(m stream.Message) consumedMessage {
-	return consumedMessage{
-		Key:       string(m.Key),
-		Value:     string(m.Value),
-		Partition: m.Partition,
-		Offset:    m.Offset,
-		Timestamp: m.Timestamp.UTC().Format(time.RFC3339),
-		Headers:   m.Headers,
 	}
 }

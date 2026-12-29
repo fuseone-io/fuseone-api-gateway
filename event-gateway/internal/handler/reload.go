@@ -6,6 +6,8 @@ package handler
 import (
 	"encoding/json"
 	"net/http"
+
+	egmw "github.com/fuseone/event-gateway/internal/middleware"
 )
 
 // ReloadHandler reloads the configuration on request, as a notification
@@ -23,7 +25,7 @@ func NewReloadHandler(reload func() error, count func() int) *ReloadHandler {
 
 func (h *ReloadHandler) Handle(w http.ResponseWriter, r *http.Request) {
 	if err := h.reload(); err != nil {
-		http.Error(w, `{"error":"reload failed: `+err.Error()+`"}`, http.StatusInternalServerError)
+		egmw.WriteError(w, http.StatusInternalServerError, "reload failed: "+err.Error())
 		return
 	}
 

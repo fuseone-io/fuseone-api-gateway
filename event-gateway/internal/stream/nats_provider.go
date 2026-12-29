@@ -766,9 +766,13 @@ func natsMsgToMessage(m *nats.Msg, topic string) Message {
 		delete(h, "Nats-Msg-Key")
 	}
 
+	// A JetStream message has its stream sequence and the time the
+	// stream stored it; a Core NATS message, only the time it arrived.
 	var seq int64 = -1
+	at := time.Now().UTC()
 	if meta, err := m.Metadata(); err == nil {
 		seq = int64(meta.Sequence.Stream)
+		at = meta.Timestamp.UTC()
 	}
 
 	return Message{
@@ -777,7 +781,7 @@ func natsMsgToMessage(m *nats.Msg, topic string) Message {
 		Headers:   h,
 		Partition: 0,
 		Offset:    seq,
-		Timestamp: time.Now().UTC(),
+		Timestamp: at,
 		Topic:     topic,
 	}
 }

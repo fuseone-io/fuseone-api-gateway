@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 	"nhooyr.io/websocket"
@@ -135,13 +134,15 @@ func newFixture(t *testing.T) *fixture {
 	})
 	f.apis = &lookup{apis: map[string]*repository.EventApiWithConnection{"open": f.open, "orders": f.orders}}
 	f.schemas = schema.NewValidator(nil, zap.NewNop())
-	r := chi.NewRouter()
+	r := newHTTPRouter()
 	mountTopics(r, topicDeps{
 		apis:              f.apis,
 		access:            f.access,
 		collector:         metrics.NewCollector(),
 		validator:         f.schemas,
 		sseKeepAliveMs:    15000,
+		maxBody:           1 << 20,
+		maxConsume:        1000,
 		wsMaxMessageBytes: testWSLimit,
 		logger:            zap.NewNop(),
 	})
@@ -488,7 +489,7 @@ func TestCoalesceRunsOncePerBurst(t *testing.T) {
 func TestOperationalEndpointsNeedTheToken(t *testing.T) {
 	token := strings.Repeat("t", 32)
 	reached := func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNoContent) }
-	r := chi.NewRouter()
+	r := newHTTPRouter()
 	mountOps(r, opsDeps{
 		token: token,
 		health: handler.NewHealth(handler.HealthDeps{
