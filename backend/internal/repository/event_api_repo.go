@@ -160,7 +160,7 @@ func origins(o []string) []string {
 	return o
 }
 
-// ErrEventApiGone: the Event API was deleted while a deletion waited for it.
+// ErrEventApiGone means the row is missing when acquiring its lock.
 var ErrEventApiGone = errors.New("the Event API no longer exists")
 
 // DeleteIfUndeployed deletes the Event API when it is deployed nowhere,
@@ -173,10 +173,7 @@ func (r *EventApiRepository) DeleteIfUndeployed(ctx context.Context, id uuid.UUI
 		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
-	if slug, err := r.LockForDeployment(ctx, tx, id); err != nil || slug == "" {
-		if err == nil {
-			err = ErrEventApiGone
-		}
+	if _, err := r.LockForDeployment(ctx, tx, id); err != nil {
 		return false, err
 	}
 	tag, err := tx.Exec(ctx, `DELETE FROM event_apis WHERE id = $1
@@ -188,12 +185,12 @@ func (r *EventApiRepository) DeleteIfUndeployed(ctx context.Context, id uuid.UUI
 }
 
 // LockForDeployment reads the Event API's slug in tx, a deployment's,
-// and holds its row until tx ends; "" when there is no such Event API.
+// and holds its row until tx ends. A legacy row can have an empty slug.
 func (r *EventApiRepository) LockForDeployment(ctx context.Context, tx pgx.Tx, id uuid.UUID) (string, error) {
 	var slug string
 	err := tx.QueryRow(ctx, `SELECT slug FROM event_apis WHERE id = $1 FOR UPDATE`, id).Scan(&slug)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "", nil
+		return "", ErrEventApiGone
 	}
 	return slug, err
 }

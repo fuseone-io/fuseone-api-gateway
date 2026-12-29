@@ -116,6 +116,10 @@ func (h *EventApiHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if strings.TrimSpace(req.Slug) == "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+		return
+	}
 	contextPath := req.ContextPath
 	if contextPath == "" {
 		contextPath = "/events"
@@ -241,6 +245,10 @@ func (h *EventApiHandler) Update(c *gin.Context) {
 		existing.Description = *req.Description
 	}
 	if req.Slug != nil {
+		if strings.TrimSpace(*req.Slug) == "" {
+			c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", service.ErrEventApiBlankSlug.Error()))
+			return
+		}
 		existing.Slug = *req.Slug
 	}
 	previousConnection, previousTopic, previousProduce := existing.KafkaConnectionID, existing.TopicName, existing.RestProduce
@@ -325,6 +333,8 @@ func deploymentError(c *gin.Context, err error) bool {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", err.Error()))
 	case errors.Is(err, service.ErrEnvironmentNotFound):
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("ENVIRONMENT_NOT_FOUND", err.Error()))
+	case errors.Is(err, service.ErrEventApiBlankSlug):
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG", err.Error()))
 	case errors.Is(err, service.ErrUnsupportedPlugin):
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 	case errors.Is(err, service.ErrEventApiSnapshotSlug):
