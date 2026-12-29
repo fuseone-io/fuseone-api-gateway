@@ -158,3 +158,41 @@ func TestConnectionEditTakesEffectWithoutRestart(t *testing.T) {
 		t.Fatalf("the old provider is still open: %v", err)
 	}
 }
+
+func TestRefreshLoadsSchemaWhenConnectionReturns(t *testing.T) {
+	db, _ := watchDB(t)
+	ctx := context.Background()
+	log := zap.NewNop()
+	repo := repository.NewEventApiRepository(db, log)
+	pool := stream.NewProviderPool(stream.Settings{}, log)
+	defer pool.Close()
+	configs := service.NewConfigManager(repo, pool, log)
+	hooks := repository.NewWebhookRepository(db, log)
+	w := configWatch{
+		configs: configs, logger: log, schemas: schema.NewValidator(repo, log),
+		webhooks: webhook.NewEngine(configs, hooks, webhook.NewSender(hooks, metrics.NewCollector(), log), log),
+	}
+	if _, err := db.Exec(ctx, "UPDATE kafka_connections SET is_active=false"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	w.schemas.LoadAll(ctx, configs.ListAll())
+	if _, err := db.Exec(ctx, `UPDATE event_apis SET schema_validation=true;
+	    CREATE TABLE event_schemas AS SELECT id AS event_api_id, true AS is_active, 1 AS version,
+	    '{"type":"integer"}'::jsonb AS schema_content FROM event_apis;
+	    UPDATE kafka_connections SET is_active=true`); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.refresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	api, ok := configs.GetBySlug("orders")
+	if !ok {
+		t.Fatal("expected restored API")
+	}
+	if err := w.schemas.Validate(api.ID, []byte("false")); err == nil {
+		t.Fatal("active schema missing after refresh")
+	}
+}

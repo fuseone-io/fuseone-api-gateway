@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"time"
+	"unicode/utf8"
 )
 
 // WireMessage is a message as every HTTP protocol carries it: SSE,
@@ -49,7 +50,7 @@ func EncodeValue(v []byte) (json.RawMessage, string) {
 	switch {
 	case len(v) == 0:
 		return jsonNull, ""
-	case json.Valid(v):
+	case utf8.Valid(v) && json.Valid(v):
 		return json.RawMessage(v), ""
 	}
 	s, _ := json.Marshal(base64.StdEncoding.EncodeToString(v))

@@ -26,11 +26,22 @@ type configWatch struct {
 }
 
 // refresh reloads the Event APIs and their connections, then moves the
-// webhook workers to match.
+// webhook workers to match. An Event API that comes back, with its
+// connection, missed the schema changes made while it was away: its schema
+// is loaded again. The others keep theirs.
 func (w configWatch) refresh(ctx context.Context) error {
+	before := make(map[uuid.UUID]bool)
+	for _, api := range w.configs.ListAll() {
+		before[api.ID] = true
+	}
 	if err := w.configs.LoadAll(ctx); err != nil {
 		w.logger.Error("reload event api configs", zap.Error(err))
 		return err
+	}
+	for _, api := range w.configs.ListAll() {
+		if !before[api.ID] {
+			w.schemas.Reload(ctx, api.ID, api.SchemaValidation)
+		}
 	}
 	w.webhooks.OnConfigChanged(ctx)
 	return nil

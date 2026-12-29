@@ -30,9 +30,12 @@ DROP INDEX IF EXISTS idx_webhook_deliveries_pending;
 -- the deliveries due, oldest first
 CREATE INDEX idx_webhook_deliveries_due
     ON webhook_deliveries (next_retry_at, seq) WHERE status = 'pending';
--- the head of each lane
+-- the head of each lane. The message key has no size limit, more than an
+-- index entry takes: the index holds its SHA-256, and the claim compares
+-- the keys themselves too.
 CREATE INDEX idx_webhook_deliveries_lane
-    ON webhook_deliveries (subscription_id, ordering_key, seq) WHERE status = 'pending';
+    ON webhook_deliveries (subscription_id, sha256(coalesce(ordering_key, ''::bytea)), seq)
+    WHERE status = 'pending';
 -- the finished deliveries past their retention
 CREATE INDEX idx_webhook_deliveries_completed
     ON webhook_deliveries (completed_at) WHERE status <> 'pending';

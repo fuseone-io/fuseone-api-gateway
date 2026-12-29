@@ -95,3 +95,10 @@ func TestNATSMessageTime(t *testing.T) {
 		t.Fatalf("Core message at %v offset %d", m.Timestamp, m.Offset)
 	}
 }
+
+func TestWireBinaryInQuotes(t *testing.T) {
+	v, enc := EncodeValue([]byte{'"', 0xff, '"'})
+	if enc != "base64" || string(v) != `"Iv8i"` {
+		t.Fatalf("encoding %q, value %q", enc, v)
+	}
+}
