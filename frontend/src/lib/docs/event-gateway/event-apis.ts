@@ -167,6 +167,8 @@ O Event Gateway interpreta os bytes como JSON sempre que eles formam um valor JS
 
 Cada ambiente tem o seu deployment: rotas, quem publicou e quando. Publicar ou despublicar em um ambiente não muda os outros. Os pontos coloridos ao lado do status mostram em que ambientes a Event API está publicada; ela fica **Active** enquanto estiver publicada em algum.
 
+**Publicação via WebSocket**, as **origens de navegador permitidas** e a validação de schema são da Event API: uma mudança vale em todos os ambientes assim que salva, sem republicar.
+
 **O que acontece no deploy:**
 
 Para cada protocolo habilitado, uma rota é criada no API Gateway:
