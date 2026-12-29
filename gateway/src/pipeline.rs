@@ -6,8 +6,9 @@
 //! 1. global rules, rewrite phase
 //! 2. `pre` platform flows that apply, rewrite phase
 //! 3. route plugins (route > plugin config > service), rewrite phase
-//! 4. once a consumer is identified: its group's and its own plugins are
-//!    merged over the route's, and the rewrite phase of the plugins it adds runs
+//! 4. once a consumer is identified: one bound to a service is refused on
+//!    the routes of any other; its group's and its own plugins are merged
+//!    over the route's, and the rewrite phase of the plugins it adds runs
 //! 5. `post` platform flows that apply, rewrite phase
 //! 6. global rules, `pre` flows, merged plugins, `post` flows: access phase
 //!
@@ -20,7 +21,8 @@ use crate::plugins::observability::fuseone_timing;
 use crate::plugins::transform::data_masking;
 use crate::plugins::transform::response_body::{self, Discard};
 use crate::plugins::{
-    Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo, ResponseHeader,
+    Consumer, Consumers, Outcome, Phase, Plugin, PluginCtx, PluginRef, Reply, RequestInfo,
+    ResponseHeader,
 };
 use log::warn;
 use std::time::Instant;
@@ -158,6 +160,7 @@ pub async fn run(
     step(own(), Phase::Rewrite, req, ctx, consumers).await?;
 
     let consumer = ctx.consumer.clone();
+    bound(consumer.as_deref(), route)?;
     let merged = match consumer.as_deref() {
         Some(c) if c.error.is_some() => {
             warn!(
@@ -181,6 +184,7 @@ pub async fn run(
         _ => None,
     };
     step(post(), Phase::Rewrite, req, ctx, consumers).await?;
+    bound(ctx.consumer.as_deref(), route)?;
 
     step(global(), Phase::Access, req, ctx, consumers).await?;
     step(pre(), Phase::Access, req, ctx, consumers).await?;
@@ -197,7 +201,21 @@ pub async fn run(
         }
         None => step(own(), Phase::Access, req, ctx, consumers).await?,
     }
-    step(post(), Phase::Access, req, ctx, consumers).await
+    step(post(), Phase::Access, req, ctx, consumers).await?;
+    bound(ctx.consumer.as_deref(), route)
+}
+
+/// Refuses a consumer bound to a service on a route of another, or of none.
+/// Checked wherever a consumer may have been identified: before its own
+/// plugins run, and before the request is proxied.
+fn bound(consumer: Option<&Consumer>, route: &CompiledRoute) -> Result<(), Reply> {
+    match consumer {
+        Some(c) if !c.serves(route.service_id.as_deref()) => Err(Reply::message(
+            403,
+            "The consumer is not allowed on this API",
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// A response body held for the filters, counted in

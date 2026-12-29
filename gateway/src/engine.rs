@@ -908,6 +908,7 @@ fn compile_consumers(
             plugins,
             error,
             raw: c.raw.clone(),
+            service: c.labels.get(plugins::SERVICE_LABEL).cloned(),
         });
         index.by_name.insert(c.username.clone(), consumer.clone());
         for name in c.plugins.keys().filter(|n| is_auth(n)) {
@@ -936,9 +937,17 @@ mod tests {
     /// Runs one GET for `path` through the route's plugins; returns the status
     /// a plugin answered, or 0 when the request would be proxied.
     fn hit(c: &Compiled, path: &str) -> u16 {
+        hit_as(c, path, None)
+    }
+
+    /// [`hit`], with `apikey: key` when given.
+    fn hit_as(c: &Compiled, path: &str, key: Option<&str>) -> u16 {
         use crate::plugins::{testutil::Req, PluginCtx};
         let r = route(c, path);
         let mut req = Req::get(path);
+        if let Some(key) = key {
+            req.headers.insert("apikey", key.parse().unwrap());
+        }
         req.route_id = r.id.clone();
         req.service_id = r.service_id.clone();
         let mut ctx = PluginCtx::default();
@@ -1476,6 +1485,141 @@ mod tests {
             .warnings
             .iter()
             .any(|w| w.contains("share a key-auth key")));
+    }
+
+    fn hit_with_key(c: &Compiled, path: &str, key: &str) -> u16 {
+        hit_as(c, path, Some(key))
+    }
+
+    /// Two APIs, each a service with its routes, both offering the plans
+    /// gold and silver; a consumer bound to API a's service, one bound to
+    /// b's, and an administrative consumer bound to none.
+    fn bound_consumers(extra: Value) -> Compiled {
+        let mut v = json!({
+            "upstreams": [{"id": "u1", "nodes": {"a:80": 1}}],
+            "services": [
+                {"id": "svc-a", "upstream_id": "u1", "plugins": {"key-auth": {}}},
+                {"id": "svc-b", "upstream_id": "u1", "plugins": {"key-auth": {}}}
+            ],
+            "routes": [
+                {"id": "a", "uri": "/a", "service_id": "svc-a"},
+                {"id": "b-gold", "uri": "/b-gold", "service_id": "svc-b",
+                 "plugins": {"consumer-restriction": {"type": "consumer_group_id", "whitelist": ["gold"]}}},
+                {"id": "b-silver", "uri": "/b-silver", "service_id": "svc-b",
+                 "plugins": {"consumer-restriction": {"type": "consumer_group_id", "whitelist": ["silver"]}}},
+                {"id": "b-open", "uri": "/b-open", "service_id": "svc-b"},
+                {"id": "loose", "uri": "/loose", "upstream_id": "u1", "plugins": {"key-auth": {}}}
+            ],
+            "consumer_groups": [
+                {"id": "gold", "plugins": {"limit-count": {"count": 100, "time_window": 60}}},
+                {"id": "silver", "plugins": {"limit-count": {"count": 10, "time_window": 60}}}
+            ],
+            "consumers": [
+                {"username": "dev-a", "group_id": "gold", "labels": {"_fuseone_service": "svc-a"},
+                 "plugins": {"key-auth": {"key": "key-a"}}},
+                {"username": "dev-b", "group_id": "gold", "labels": {"_fuseone_service": "svc-b"},
+                 "plugins": {"key-auth": {"key": "key-b"}}},
+                {"username": "admin-app", "group_id": "gold", "labels": {"team": "ops"},
+                 "plugins": {"key-auth": {"key": "key-admin"}}}
+            ]
+        });
+        if let (Some(base), Value::Object(more)) = (v.as_object_mut(), extra) {
+            for (k, val) in more {
+                base.insert(k, val);
+            }
+        }
+        compile(&snapshot(v), 1)
+    }
+
+    #[test]
+    fn a_consumer_bound_to_a_service_reaches_only_that_service() {
+        let c = bound_consumers(json!({}));
+        assert_eq!(hit_with_key(&c, "/a", "key-a"), 0, "its own API");
+        assert_eq!(
+            hit_with_key(&c, "/b-gold", "key-a"),
+            403,
+            "another API, the same plan"
+        );
+        assert_eq!(
+            hit_with_key(&c, "/b-silver", "key-a"),
+            403,
+            "another API, another plan"
+        );
+        assert_eq!(
+            hit_with_key(&c, "/b-open", "key-a"),
+            403,
+            "another API, key-auth alone"
+        );
+        assert_eq!(
+            hit_with_key(&c, "/loose", "key-a"),
+            403,
+            "a route of no service"
+        );
+        assert_eq!(hit_with_key(&c, "/b-gold", "key-b"), 0, "b's consumer on b");
+        assert_eq!(hit_with_key(&c, "/a", "key-b"), 403, "b's consumer on a");
+    }
+
+    #[test]
+    fn consumers_bound_to_no_service_keep_their_access() {
+        let c = bound_consumers(json!({}));
+        for path in ["/a", "/b-gold", "/b-open", "/loose"] {
+            assert_eq!(hit_with_key(&c, path, "key-admin"), 0, "{path}");
+        }
+        assert_eq!(
+            hit_with_key(&c, "/b-silver", "key-admin"),
+            403,
+            "its plan, not the route's"
+        );
+        assert_eq!(hit_with_key(&c, "/a", "unknown"), 401);
+    }
+
+    #[test]
+    fn the_binding_is_kept_whatever_plugins_the_consumer_or_route_carry() {
+        // The consumer's plugins override the route's by name: one that
+        // would allow it does not lift the binding.
+        let c = bound_consumers(json!({"consumers": [
+            {"username": "dev-a", "labels": {"_fuseone_service": "svc-a"}, "plugins": {
+                "key-auth": {"key": "key-a"},
+                "consumer-restriction": {"whitelist": ["dev-a"]}}}
+        ]}));
+        assert_eq!(hit_with_key(&c, "/a", "key-a"), 0);
+        assert_eq!(hit_with_key(&c, "/b-gold", "key-a"), 403);
+        assert_eq!(hit_with_key(&c, "/b-open", "key-a"), 403);
+    }
+
+    #[test]
+    fn the_binding_holds_wherever_the_consumer_is_identified() {
+        // identified by a global rule, on a route of another API without
+        // any plugin of its own
+        let global = bound_consumers(json!({
+            "routes": [
+                {"id": "a", "uri": "/a", "service_id": "svc-a"},
+                {"id": "b-bare", "uri": "/b-bare", "service_id": "svc-b"}
+            ],
+            "services": [
+                {"id": "svc-a", "upstream_id": "u1"},
+                {"id": "svc-b", "upstream_id": "u1"}
+            ],
+            "global_rules": [{"id": "g", "plugins": {"key-auth": {}}}]
+        }));
+        assert_eq!(hit_with_key(&global, "/a", "key-a"), 0);
+        assert_eq!(hit_with_key(&global, "/b-bare", "key-a"), 403);
+        // identified by a platform flow, pre or post
+        for stage in ["pre", "post"] {
+            let flow = bound_consumers(json!({
+                "routes": [
+                    {"id": "a", "uri": "/a", "service_id": "svc-a"},
+                    {"id": "b-bare", "uri": "/b-bare", "service_id": "svc-b"}
+                ],
+                "services": [
+                    {"id": "svc-a", "upstream_id": "u1"},
+                    {"id": "svc-b", "upstream_id": "u1"}
+                ],
+                "platform_flows": [{"id": "f", "stage": stage, "plugins": {"key-auth": {}}}]
+            }));
+            assert_eq!(hit_with_key(&flow, "/a", "key-a"), 0, "{stage}");
+            assert_eq!(hit_with_key(&flow, "/b-bare", "key-a"), 403, "{stage}");
+        }
     }
 
     #[test]
