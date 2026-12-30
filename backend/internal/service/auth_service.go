@@ -7,7 +7,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -21,12 +23,37 @@ import (
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
+// Refusals of a sign-in. Their text is what the caller is told, and the
+// console and the portal rely on it; any other error is a server failure.
+var (
+	ErrInvalidCredentials  = errors.New("invalid credentials")
+	ErrAccountDisabled     = errors.New("account is disabled")
+	ErrTOTPRequired        = errors.New("totp_required")
+	ErrInvalidTOTP         = errors.New("invalid TOTP code")
+	ErrInvalidRefreshToken = errors.New("invalid refresh token")
+)
+
+// compareHash is bcrypt's comparison; tests count its calls.
+var compareHash = bcrypt.CompareHashAndPassword
+
+// absentHash stands in for the hash of an account that does not exist or has
+// no password, so that every sign-in costs one comparison.
+var absentHash = sync.OnceValue(func() []byte {
+	hash, err := bcrypt.GenerateFromPassword([]byte("no account has this password"), bcrypt.DefaultCost)
+	if err != nil {
+		panic(err)
+	}
+	return hash
+})
+
 type AuthService struct {
 	userRepo *repository.UserRepository
 	cfg      *config.AuthConfig
 }
 
 func NewAuthService(userRepo *repository.UserRepository, cfg *config.AuthConfig) *AuthService {
+	// Generate the fallback before the first login request.
+	_ = absentHash()
 	return &AuthService{userRepo: userRepo, cfg: cfg}
 }
 
@@ -48,28 +75,8 @@ func (s *AuthService) Login(ctx context.Context, req LoginRequest) (*TokenRespon
 	if err != nil {
 		return nil, fmt.Errorf("finding user: %w", err)
 	}
-	if user == nil {
-		return nil, fmt.Errorf("invalid credentials")
-	}
-	if !user.IsActive {
-		return nil, fmt.Errorf("account is disabled")
-	}
-	if user.PasswordHash == nil {
-		return nil, fmt.Errorf("invalid credentials")
-	}
-
-	if err := bcrypt.CompareHashAndPassword([]byte(*user.PasswordHash), []byte(req.Password)); err != nil {
-		return nil, fmt.Errorf("invalid credentials")
-	}
-
-	// Verify TOTP if 2FA is enabled
-	if user.TOTPEnabled {
-		if req.TOTPCode == "" {
-			return nil, fmt.Errorf("totp_required")
-		}
-		if !totp.Validate(req.TOTPCode, user.TOTPSecret) {
-			return nil, fmt.Errorf("invalid TOTP code")
-		}
+	if err := checkCredentials(user, req.Password, req.TOTPCode); err != nil {
+		return nil, err
 	}
 
 	// Get role permissions
@@ -103,28 +110,63 @@ func (s *AuthService) Login(ctx context.Context, req LoginRequest) (*TokenRespon
 	}, nil
 }
 
+// ConfirmOwner checks that whoever is signed in as userID knows the
+// account's password, and its second factor if it has one.
+func (s *AuthService) ConfirmOwner(ctx context.Context, userID uuid.UUID, password, totpCode string) error {
+	user, err := s.userRepo.GetByID(ctx, userID)
+	if err != nil {
+		return fmt.Errorf("finding user: %w", err)
+	}
+	return checkCredentials(user, password, totpCode)
+}
+
+// checkCredentials checks a password, then the second factor. The password
+// is checked first: only who knows it learns more about the account, such
+// as that it is disabled. A missing account or password costs a comparison
+// too.
+func checkCredentials(user *model.User, password, totpCode string) error {
+	if user == nil || user.PasswordHash == nil {
+		_ = compareHash(absentHash(), []byte(password))
+		return ErrInvalidCredentials
+	}
+	if err := compareHash([]byte(*user.PasswordHash), []byte(password)); err != nil {
+		return ErrInvalidCredentials
+	}
+	if !user.IsActive {
+		return ErrAccountDisabled
+	}
+	if user.TOTPEnabled {
+		if totpCode == "" {
+			return ErrTOTPRequired
+		}
+		if !totp.Validate(totpCode, user.TOTPSecret) {
+			return ErrInvalidTOTP
+		}
+	}
+	return nil
+}
+
 func (s *AuthService) RefreshAccessToken(ctx context.Context, refreshTokenStr string) (*TokenResponse, error) {
 	hash := hashToken(refreshTokenStr)
 	rt, err := s.userRepo.GetRefreshToken(ctx, hash)
 	if err != nil {
 		return nil, fmt.Errorf("finding refresh token: %w", err)
 	}
-	if rt == nil {
-		return nil, fmt.Errorf("invalid refresh token")
-	}
-	if time.Now().After(rt.ExpiresAt) {
-		return nil, fmt.Errorf("refresh token expired")
+	if rt == nil || time.Now().After(rt.ExpiresAt) {
+		return nil, ErrInvalidRefreshToken
 	}
 
-	// Revoke old token
-	s.userRepo.RevokeRefreshToken(ctx, hash)
+	// Do not issue a replacement after a failed write.
+	if err := s.userRepo.RevokeRefreshToken(ctx, hash); err != nil {
+		return nil, fmt.Errorf("revoking refresh token: %w", err)
+	}
 
 	user, err := s.userRepo.GetByID(ctx, rt.UserID)
 	if err != nil || user == nil {
 		return nil, fmt.Errorf("finding user: %w", err)
 	}
 	if !user.IsActive {
-		return nil, fmt.Errorf("account is disabled")
+		return nil, ErrAccountDisabled
 	}
 
 	role, err := s.userRepo.GetRoleByID(ctx, user.RoleID)

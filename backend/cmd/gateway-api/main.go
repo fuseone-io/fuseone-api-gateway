@@ -117,7 +117,7 @@ func main() {
 	auditLogger := middleware.NewAuditLogger(auditRepo, logger)
 
 	// Initialize handlers
-	authHandler := handler.NewAuthHandler(authService, userRepo, auditLogger)
+	authHandler := handler.NewAuthHandler(authService, userRepo, auditLogger, logger)
 	profileHandler := handler.NewProfileHandler(userRepo, auditLogger)
 	healthHandler := handler.NewHealthHandler(pool, registry)
 	dashboardHandler := handler.NewDashboardHandler(registry, alertRepo)
@@ -188,7 +188,7 @@ func main() {
 	oauthProviderRepo := repository.NewOAuthProviderRepository(pool)
 	oauthService := service.NewOAuthService(oauthProviderRepo, userRepo, authService, &cfg.Auth, logger)
 	oauthProviderHandler := handler.NewOAuthProviderHandler(oauthProviderRepo, auditLogger)
-	oauthAuthHandler := handler.NewOAuthAuthHandler(oauthService)
+	oauthAuthHandler := handler.NewOAuthAuthHandler(oauthService, logger)
 
 	// Portal
 	portalRepo := repository.NewPortalRepository(pool)
@@ -423,6 +423,7 @@ func main() {
 		api.POST("/auth/totp/setup", profileHandler.TOTPSetup)
 		api.POST("/auth/totp/enable", profileHandler.TOTPEnable)
 		api.POST("/auth/totp/disable", profileHandler.TOTPDisable)
+		api.POST("/auth/oauth/:provider/link", oauthAuthHandler.Link)
 
 		// Environments
 		envs := api.Group("/environments")

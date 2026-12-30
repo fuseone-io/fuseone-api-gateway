@@ -1511,6 +1511,14 @@
     }
   },
   "profile": {
+    "linkedSignIn": "Sign-in providers",
+    "linkedSignInDescription": "Link an identity provider to sign in to this account with it. You confirm with this account's password.",
+    "linkProvider": "Link {provider}",
+    "linkPassword": "Current password",
+    "linkTotp": "Authentication code",
+    "linkContinue": "Continue to {provider}",
+    "linkCancel": "Cancel",
+    "linkFailed": "Could not start linking",
     "title": "Profile",
     "description": "Manage your personal information and security settings",
     "descriptionShort": "Manage your personal information",

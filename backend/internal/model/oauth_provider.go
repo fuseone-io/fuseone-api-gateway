@@ -26,13 +26,33 @@ type OAuthProvider struct {
 	UpdatedAt       time.Time       `db:"updated_at" json:"updated_at"`
 }
 
+// UserOAuthLink lets the subject ProviderUID, as IdentitySource asserts it
+// under the provider configuration ProviderID, sign in to UserID.
 type UserOAuthLink struct {
-	ID          uuid.UUID `db:"id" json:"id"`
-	UserID      uuid.UUID `db:"user_id" json:"user_id"`
-	Provider    string    `db:"provider" json:"provider"`
-	ProviderUID string    `db:"provider_uid" json:"provider_uid"`
-	Email       string    `db:"email" json:"email"`
-	CreatedAt   time.Time `db:"created_at" json:"created_at"`
+	ID             uuid.UUID `db:"id" json:"id"`
+	UserID         uuid.UUID `db:"user_id" json:"user_id"`
+	Provider       string    `db:"provider" json:"provider"`
+	ProviderID     uuid.UUID `db:"provider_id" json:"provider_id"`
+	IdentitySource string    `db:"identity_source" json:"identity_source"`
+	ProviderUID    string    `db:"provider_uid" json:"provider_uid"`
+	Email          string    `db:"email" json:"email"`
+	CreatedAt      time.Time `db:"created_at" json:"created_at"`
+}
+
+// OAuthLoginAttempt is an OAuth sign-in this server started and the
+// callback may complete once.
+type OAuthLoginAttempt struct {
+	StateHash         string
+	BindingHash       string
+	Provider          string
+	ProviderID        *uuid.UUID
+	ProviderUpdatedAt *time.Time
+	RedirectURI       string
+	CodeVerifier      string
+	ExpiresAt         time.Time
+	// UserID is set when the signed-in owner of the account started the
+	// attempt to link an identity to it.
+	UserID *uuid.UUID
 }
 
 type PublicOAuthProvider struct {

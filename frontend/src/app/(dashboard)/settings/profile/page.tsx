@@ -33,6 +33,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { api } from "@/lib/api-client"
+import { LinkedSignIn } from "@/components/linked-sign-in"
 import type { User } from "@/types/auth"
 import { toast } from "sonner"
 import { useLocaleStore } from "@/stores/locale-store"
@@ -482,6 +483,9 @@ export default function ProfileContent() {
           </div>
         )}
       </div>
+
+      {/* Identity providers linked to this account */}
+      <LinkedSignIn totpEnabled={totpEnabled} />
     </div>
   )
 }

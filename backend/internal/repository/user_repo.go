@@ -112,9 +112,15 @@ func (r *UserRepository) List(ctx context.Context, page, pageSize int) ([]model.
 }
 
 func (r *UserRepository) Create(ctx context.Context, u *model.User) error {
+	return createUser(ctx, r.pool, u)
+}
+
+func createUser(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}, u *model.User) error {
 	query := `INSERT INTO users (username, email, display_name, password_hash, role_id, is_active)
 		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at, updated_at`
-	return r.pool.QueryRow(ctx, query,
+	return db.QueryRow(ctx, query,
 		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.RoleID, u.IsActive,
 	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
 }

@@ -6,12 +6,15 @@ package service
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -21,6 +24,22 @@ import (
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
+
+// Public OAuth errors. Attach only safe operation names and status codes.
+// Provider errors may include response bodies, secrets and request URLs.
+var (
+	ErrProviderUnavailable     = errors.New("provider not found or disabled")
+	ErrLinkedUserUnavailable   = errors.New("linked user not found or disabled")
+	ErrNoLinkedAccount         = errors.New("no account linked to this identity")
+	ErrProviderRefused         = errors.New("the identity provider refused the sign-in")
+	ErrProviderFailed          = errors.New("the identity provider did not answer as expected")
+	ErrRedirectNotAllowed      = errors.New("redirect_uri is not allowed")
+	ErrInvalidAttempt          = errors.New("the sign-in attempt is invalid or has expired; start again")
+	ErrIdentityLinkedElsewhere = errors.New("this identity is already linked to another account")
+)
+
+// loginAttemptTTL is how long a started sign-in can be completed.
+const loginAttemptTTL = 10 * time.Minute
 
 // providerTemplate holds the well-known OAuth2 endpoints for a provider.
 type providerTemplate struct {
@@ -80,131 +99,124 @@ func (s *OAuthService) GetEnabledProviders(ctx context.Context) ([]model.PublicO
 	return s.repo.GetEnabled(ctx)
 }
 
-func (s *OAuthService) GetAuthorizeURL(ctx context.Context, providerSlug, redirectURI string) (string, string, error) {
-	provider, err := s.repo.GetByProvider(ctx, providerSlug)
-	if err != nil {
-		return "", "", fmt.Errorf("fetching provider: %w", err)
-	}
-	if provider == nil || !provider.IsEnabled {
-		return "", "", fmt.Errorf("provider not found or disabled")
-	}
-
-	cfg := s.buildOAuth2Config(provider, redirectURI)
-
-	state, err := generateState()
-	if err != nil {
-		return "", "", fmt.Errorf("generating state: %w", err)
-	}
-
-	url := cfg.AuthCodeURL(state, oauth2.AccessTypeOffline)
-	return url, state, nil
+// AuthorizeAttempt is a started sign-in: the provider's URL, which carries
+// the state, and the binding, which only the browser that started it keeps.
+type AuthorizeAttempt struct {
+	URL     string `json:"url"`
+	State   string `json:"state"`
+	Binding string `json:"binding"`
 }
 
-func (s *OAuthService) HandleCallback(ctx context.Context, providerSlug, code, redirectURI string) (*TokenResponse, error) {
+// redirectAllowed reports whether uri is one of the configured callback
+// addresses, compared exactly.
+func (s *OAuthService) redirectAllowed(uri string) bool {
+	for _, allowed := range s.cfg.OAuthRedirectURIs {
+		if uri != "" && uri == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// GetAuthorizeURL starts a sign-in with the provider.
+func (s *OAuthService) GetAuthorizeURL(ctx context.Context, providerSlug, redirectURI string) (*AuthorizeAttempt, error) {
+	return s.start(ctx, providerSlug, redirectURI, nil)
+}
+
+// StartLink starts, for the signed-in owner of userID who confirms the
+// account's password and second factor, an attempt that links the identity
+// the provider returns to that account.
+func (s *OAuthService) StartLink(ctx context.Context, userID uuid.UUID, providerSlug, redirectURI, password, totpCode string) (*AuthorizeAttempt, error) {
+	if err := s.authService.ConfirmOwner(ctx, userID, password, totpCode); err != nil {
+		return nil, err
+	}
+	return s.start(ctx, providerSlug, redirectURI, &userID)
+}
+
+func (s *OAuthService) start(ctx context.Context, providerSlug, redirectURI string, userID *uuid.UUID) (*AuthorizeAttempt, error) {
 	provider, err := s.repo.GetByProvider(ctx, providerSlug)
 	if err != nil {
 		return nil, fmt.Errorf("fetching provider: %w", err)
 	}
 	if provider == nil || !provider.IsEnabled {
-		return nil, fmt.Errorf("provider not found or disabled")
+		return nil, ErrProviderUnavailable
+	}
+	if !s.redirectAllowed(redirectURI) {
+		return nil, ErrRedirectNotAllowed
+	}
+
+	state, err := randomToken()
+	if err != nil {
+		return nil, fmt.Errorf("generating state: %w", err)
+	}
+	binding, err := randomToken()
+	if err != nil {
+		return nil, fmt.Errorf("generating binding: %w", err)
+	}
+	verifier := oauth2.GenerateVerifier()
+	if err := s.repo.CreateLoginAttempt(ctx, &model.OAuthLoginAttempt{
+		StateHash:         hashToken(state),
+		BindingHash:       hashToken(binding),
+		Provider:          provider.Provider,
+		ProviderID:        &provider.ID,
+		ProviderUpdatedAt: &provider.UpdatedAt,
+		RedirectURI:       redirectURI,
+		CodeVerifier:      verifier,
+		ExpiresAt:         time.Now().Add(loginAttemptTTL),
+		UserID:            userID,
+	}); err != nil {
+		return nil, err
 	}
 
 	cfg := s.buildOAuth2Config(provider, redirectURI)
+	url := cfg.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.S256ChallengeOption(verifier))
+	return &AuthorizeAttempt{URL: url, State: state, Binding: binding}, nil
+}
 
-	// Exchange code for token
-	token, err := cfg.Exchange(ctx, code)
+// consumeAttempt spends the attempt that state names and checks that the
+// callback comes from the browser, for the provider and to the address it
+// was started with, in time. Any mismatch spends it as well.
+func (s *OAuthService) consumeAttempt(ctx context.Context, provider *model.OAuthProvider, state, binding, redirectURI string) (*model.OAuthLoginAttempt, error) {
+	attempt, err := s.repo.ConsumeLoginAttempt(ctx, hashToken(state))
 	if err != nil {
-		return nil, fmt.Errorf("exchanging code: %w", err)
+		return nil, err
+	}
+	if provider == nil || !provider.IsEnabled {
+		return nil, ErrProviderUnavailable
+	}
+	if attempt == nil ||
+		subtle.ConstantTimeCompare([]byte(attempt.BindingHash), []byte(hashToken(binding))) != 1 ||
+		attempt.Provider != provider.Provider ||
+		attempt.ProviderID == nil || *attempt.ProviderID != provider.ID ||
+		attempt.ProviderUpdatedAt == nil || !attempt.ProviderUpdatedAt.Equal(provider.UpdatedAt) ||
+		attempt.RedirectURI != redirectURI ||
+		!s.redirectAllowed(redirectURI) ||
+		!time.Now().Before(attempt.ExpiresAt) {
+		return nil, ErrInvalidAttempt
+	}
+	return attempt, nil
+}
+
+func (s *OAuthService) HandleCallback(ctx context.Context, providerSlug, code, state, binding, redirectURI string) (*TokenResponse, error) {
+	provider, err := s.repo.GetByProvider(ctx, providerSlug)
+	if err != nil {
+		return nil, fmt.Errorf("fetching provider: %w", err)
+	}
+	attempt, err := s.consumeAttempt(ctx, provider, state, binding, redirectURI)
+	if err != nil {
+		return nil, err
 	}
 
-	// Fetch user info
-	userInfo, err := s.fetchUserInfo(ctx, provider, token)
+	cfg := s.buildOAuth2Config(provider, attempt.RedirectURI)
+
+	userInfo, err := s.userInfoForCode(ctx, provider, cfg, code, attempt.CodeVerifier)
 	if err != nil {
-		return nil, fmt.Errorf("fetching user info: %w", err)
+		return nil, err
 	}
 
-	// Find existing link
-	link, err := s.repo.GetUserLink(ctx, providerSlug, userInfo.ProviderUID)
+	user, err := s.resolveIdentity(ctx, provider, attempt, userInfo)
 	if err != nil {
-		return nil, fmt.Errorf("looking up user link: %w", err)
-	}
-
-	var user *model.User
-
-	if link != nil {
-		// Existing linked user
-		user, err = s.userRepo.GetByID(ctx, link.UserID)
-		if err != nil {
-			return nil, fmt.Errorf("fetching linked user: %w", err)
-		}
-		if user == nil || !user.IsActive {
-			return nil, fmt.Errorf("linked user not found or disabled")
-		}
-	} else {
-		// No link found — try to match by email
-		if userInfo.Email != "" {
-			user, err = s.userRepo.GetByEmail(ctx, userInfo.Email)
-			if err != nil {
-				return nil, fmt.Errorf("looking up user by email: %w", err)
-			}
-		}
-
-		if user != nil && user.IsActive {
-			// Found user by email — create link
-			newLink := &model.UserOAuthLink{
-				UserID:      user.ID,
-				Provider:    providerSlug,
-				ProviderUID: userInfo.ProviderUID,
-				Email:       userInfo.Email,
-			}
-			if err := s.repo.CreateUserLink(ctx, newLink); err != nil {
-				s.logger.Warn("failed to create oauth link", zap.Error(err))
-			}
-		} else if provider.AutoCreateUsers {
-			// Auto-create user
-			roleID := provider.DefaultRoleID
-			if roleID == nil {
-				// Fallback to viewer role
-				viewerRole, _ := s.userRepo.GetRoleByName(ctx, "viewer")
-				if viewerRole != nil {
-					roleID = &viewerRole.ID
-				}
-			}
-			if roleID == nil {
-				return nil, fmt.Errorf("no default role configured for auto-provisioning")
-			}
-
-			username := s.generateUsername(userInfo)
-			displayName := userInfo.DisplayName
-			if displayName == "" {
-				displayName = username
-			}
-
-			newUser := &model.User{
-				Username:    username,
-				Email:       &userInfo.Email,
-				DisplayName: displayName,
-				RoleID:      *roleID,
-				IsActive:    true,
-			}
-			if err := s.userRepo.Create(ctx, newUser); err != nil {
-				return nil, fmt.Errorf("auto-creating user: %w", err)
-			}
-
-			newLink := &model.UserOAuthLink{
-				UserID:      newUser.ID,
-				Provider:    providerSlug,
-				ProviderUID: userInfo.ProviderUID,
-				Email:       userInfo.Email,
-			}
-			if err := s.repo.CreateUserLink(ctx, newLink); err != nil {
-				s.logger.Warn("failed to create oauth link after user creation", zap.Error(err))
-			}
-
-			user = newUser
-		} else {
-			return nil, fmt.Errorf("no account linked to this %s identity; contact an administrator", providerSlug)
-		}
+		return nil, err
 	}
 
 	// Generate JWT tokens using auth service internals
@@ -235,6 +247,143 @@ func (s *OAuthService) HandleCallback(ctx context.Context, providerSlug, code, r
 		ExpiresAt:    expiresAt,
 		User:         *user,
 	}, nil
+}
+
+// OAuthIdentitySource names who asserts a provider's subjects: the address
+// whose answer carries the subject, which for a provider with a tenant or
+// a domain includes it. A link holds only while its provider configuration
+// still asks the same source.
+func OAuthIdentitySource(provider *model.OAuthProvider) string {
+	var extra map[string]string
+	_ = json.Unmarshal(provider.ExtraConfig, &extra)
+	switch provider.Provider {
+	case "microsoft":
+		tenant := extra["tenant_id"]
+		if tenant == "" {
+			tenant = "common"
+		}
+		return "https://login.microsoftonline.com/" + tenant
+	case "okta":
+		return "https://" + extra["domain"] + "/oauth2/default"
+	case "oidc":
+		return extra["userinfo_url"]
+	default:
+		return providerTemplates[provider.Provider].UserInfoURL
+	}
+}
+
+// resolveIdentity returns the account the provider's identity signs in to.
+// A link attempt links it to the account that started the attempt. Other
+// attempts use the identity's link; without one, they create an account if
+// the provider allows it and no account has that email address. An email
+// address never links an identity to an existing account.
+func (s *OAuthService) resolveIdentity(ctx context.Context, provider *model.OAuthProvider, attempt *model.OAuthLoginAttempt, info *oauthUserInfo) (*model.User, error) {
+	source := OAuthIdentitySource(provider)
+	if source == "" {
+		return nil, fmt.Errorf("%w: no identity source configured", ErrProviderFailed)
+	}
+	link := &model.UserOAuthLink{
+		Provider:       provider.Provider,
+		ProviderID:     provider.ID,
+		IdentitySource: source,
+		ProviderUID:    info.ProviderUID,
+		Email:          info.Email,
+	}
+
+	if attempt.UserID != nil {
+		user, err := s.activeUser(ctx, *attempt.UserID)
+		if err != nil {
+			return nil, err
+		}
+		link.UserID = user.ID
+		held, err := s.repo.LinkIdentity(ctx, link)
+		if err != nil {
+			return nil, err
+		}
+		if held.UserID != user.ID {
+			return nil, ErrIdentityLinkedElsewhere
+		}
+		s.logger.Info("oauth identity linked",
+			zap.String("user_id", user.ID.String()), zap.String("provider", provider.Provider))
+		return user, nil
+	}
+
+	held, err := s.repo.GetUserLink(ctx, provider.ID, source, info.ProviderUID)
+	if err != nil {
+		return nil, err
+	}
+	if held != nil {
+		return s.activeUser(ctx, held.UserID)
+	}
+	if !provider.AutoCreateUsers {
+		return nil, ErrNoLinkedAccount
+	}
+	return s.createLinkedUser(ctx, provider, info, link)
+}
+
+func (s *OAuthService) activeUser(ctx context.Context, id uuid.UUID) (*model.User, error) {
+	user, err := s.userRepo.GetByID(ctx, id)
+	if err != nil {
+		return nil, fmt.Errorf("fetching linked user: %w", err)
+	}
+	if user == nil || !user.IsActive {
+		return nil, ErrLinkedUserUnavailable
+	}
+	return user, nil
+}
+
+// createLinkedUser creates an account for an identity the provider may
+// provision, unless an account already has its email address: that account
+// is not its owner's to take.
+func (s *OAuthService) createLinkedUser(ctx context.Context, provider *model.OAuthProvider, info *oauthUserInfo, link *model.UserOAuthLink) (*model.User, error) {
+	if info.Email != "" {
+		existing, err := s.userRepo.GetByEmail(ctx, info.Email)
+		if err != nil {
+			return nil, fmt.Errorf("looking up user by email: %w", err)
+		}
+		if existing != nil {
+			return nil, ErrNoLinkedAccount
+		}
+	}
+
+	roleID := provider.DefaultRoleID
+	if roleID == nil {
+		viewerRole, err := s.userRepo.GetRoleByName(ctx, "viewer")
+		if err != nil {
+			return nil, fmt.Errorf("fetching viewer role: %w", err)
+		}
+		if viewerRole != nil {
+			roleID = &viewerRole.ID
+		}
+	}
+	if roleID == nil {
+		return nil, fmt.Errorf("no default role configured for auto-provisioning")
+	}
+
+	username := s.generateUsername(info)
+	displayName := info.DisplayName
+	if displayName == "" {
+		displayName = username
+	}
+	var email *string
+	if info.Email != "" {
+		email = &info.Email
+	}
+	user := &model.User{
+		Username:    username,
+		Email:       email,
+		DisplayName: displayName,
+		RoleID:      *roleID,
+		IsActive:    true,
+	}
+	created, err := s.repo.ProvisionIdentity(ctx, user, link)
+	if err != nil {
+		return nil, err
+	}
+	if !created {
+		return nil, ErrNoLinkedAccount
+	}
+	return user, nil
 }
 
 func (s *OAuthService) buildOAuth2Config(provider *model.OAuthProvider, redirectURI string) *oauth2.Config {
@@ -290,6 +439,41 @@ type oauthUserInfo struct {
 	DisplayName string
 }
 
+const maxUserInfoBytes = 1 << 20
+
+func (s *OAuthService) userInfoForCode(ctx context.Context, provider *model.OAuthProvider, cfg *oauth2.Config, code, verifier string) (*oauthUserInfo, error) {
+	// Bound the provider calls independently of the subsequent database work.
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	token, err := cfg.Exchange(ctx, code, oauth2.VerifierOption(verifier))
+	if err != nil {
+		var response *oauth2.RetrieveError
+		if errors.As(err, &response) && response.Response != nil {
+			status := response.Response.StatusCode
+			outcome := ErrProviderFailed
+			// Throttling, transport and client configuration errors are not
+			// a refusal of the user's sign-in. Some providers use HTTP 200.
+			if status < 500 && status != http.StatusTooManyRequests && status != http.StatusRequestTimeout {
+				switch response.ErrorCode {
+				case "invalid_grant", "access_denied", "bad_verification_code":
+					outcome = ErrProviderRefused
+				}
+			}
+			return nil, fmt.Errorf("%w: token exchange (HTTP %d)", outcome, status)
+		}
+		return nil, fmt.Errorf("%w: token exchange failed", ErrProviderFailed)
+	}
+
+	info, err := s.fetchUserInfo(ctx, provider, token)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrProviderFailed, err)
+	}
+	if strings.TrimSpace(info.ProviderUID) == "" {
+		return nil, fmt.Errorf("%w: userinfo missing subject", ErrProviderFailed)
+	}
+	return info, nil
+}
+
 func (s *OAuthService) fetchUserInfo(ctx context.Context, provider *model.OAuthProvider, token *oauth2.Token) (*oauthUserInfo, error) {
 	var userInfoURL string
 
@@ -311,28 +495,30 @@ func (s *OAuthService) fetchUserInfo(ctx context.Context, provider *model.OAuthP
 	client := oauth2.NewClient(ctx, oauth2.StaticTokenSource(token))
 	req, err := http.NewRequestWithContext(ctx, "GET", userInfoURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("building userinfo request: %w", err)
+		return nil, errors.New("building userinfo request failed")
 	}
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("requesting userinfo: %w", err)
+		return nil, errors.New("userinfo request failed")
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, fmt.Errorf("reading userinfo response: %w", err)
-	}
-
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("userinfo returned status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("userinfo (HTTP %d)", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUserInfoBytes+1))
+	if err != nil {
+		return nil, errors.New("reading userinfo failed")
+	}
+	if len(body) > maxUserInfoBytes {
+		return nil, errors.New("userinfo too large")
 	}
 
 	var data map[string]interface{}
 	if err := json.Unmarshal(body, &data); err != nil {
-		return nil, fmt.Errorf("parsing userinfo: %w", err)
+		return nil, errors.New("invalid userinfo response")
 	}
 
 	return s.extractUserInfo(provider.Provider, data), nil
@@ -391,10 +577,11 @@ func getString(m map[string]interface{}, key string) string {
 	return ""
 }
 
-func generateState() (string, error) {
-	b := make([]byte, 16)
+// randomToken returns 256 random bits, URL-safe.
+func randomToken() (string, error) {
+	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(b), nil
+	return base64.RawURLEncoding.EncodeToString(b), nil
 }
