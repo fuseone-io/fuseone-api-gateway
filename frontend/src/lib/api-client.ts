@@ -75,10 +75,18 @@ export function isConflict(err: unknown): boolean {
   return err instanceof ApiError && err.status === 409
 }
 
+/**
+ * What a request is about: the tab's environment, or the account, whose
+ * answers stay valid across an environment switch (API tokens: losing the
+ * answer to a creation would lose the token, shown that once).
+ */
+type RequestScope = "environment" | "account"
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
   authStep?: "login" | "confirm-link" | "callback",
+  scope: RequestScope = "environment",
 ): Promise<T> {
   const token = getToken()
   const headers: HeadersInit = {
@@ -90,9 +98,10 @@ async function request<T>(
     ;(headers as Record<string, string>)["Authorization"] = `Bearer ${token}`
   }
 
-  const envId = activeEnvironmentId()
+  const scoped = scope === "environment"
+  const envId = scoped ? activeEnvironmentId() : null
   const generation = environmentGeneration()
-  const switched = environmentSignal()
+  const switched = scoped ? environmentSignal() : undefined
   if (envId) {
     ;(headers as Record<string, string>)["X-Environment-ID"] = envId
   }
@@ -131,11 +140,11 @@ async function request<T>(
     throw new Error("Unauthorized")
   }
 
-  if (environmentGeneration() !== generation) throw new EnvironmentChangedError()
+  if (scoped && environmentGeneration() !== generation) throw new EnvironmentChangedError()
 
   const data = await res.json()
 
-  if (environmentGeneration() !== generation) {
+  if (scoped && environmentGeneration() !== generation) {
     // The tab switched environment while this was in flight: the answer
     // belongs to the one left, and must not fill (or fail) the new one.
     throw new EnvironmentChangedError()
@@ -824,18 +833,26 @@ export const api = {
   listApiTokens: (ownerId?: string) =>
     request<{ data: import("@/types/api-token").ApiToken[] }>(
       `/api/api-tokens${ownerId ? `?owner_id=${encodeURIComponent(ownerId)}` : ""}`,
+      {},
+      undefined,
+      "account",
     ).then((r) => r.data ?? []),
 
   createApiToken: (data: import("@/types/api-token").CreateApiTokenRequest) =>
-    request<{ data: import("@/types/api-token").CreatedApiToken }>("/api/api-tokens", {
-      method: "POST",
-      body: JSON.stringify(data),
-    }).then((r) => r.data),
+    request<{ data: import("@/types/api-token").CreatedApiToken }>(
+      "/api/api-tokens",
+      { method: "POST", body: JSON.stringify(data) },
+      undefined,
+      "account",
+    ).then((r) => r.data),
 
   revokeApiToken: (id: string) =>
-    request<{ data: import("@/types/api-token").ApiToken }>(`/api/api-tokens/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    }).then((r) => r.data),
+    request<{ data: import("@/types/api-token").ApiToken }>(
+      `/api/api-tokens/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      undefined,
+      "account",
+    ).then((r) => r.data),
 
   listUsers: (params?: { search?: string; page?: number; page_size?: number }) => {
     const qs = new URLSearchParams()

@@ -6,7 +6,7 @@
 import { useEffect, useState, useCallback } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { ScrollText, Search } from "lucide-react"
+import { KeySquare, ScrollText, Search } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import {
@@ -26,31 +26,9 @@ import {
 } from "@/components/ui/select"
 import { Skeleton } from "@/components/ui/skeleton"
 import { api } from "@/lib/api-client"
+import { AUDIT_ACTION_OPTIONS, AUDIT_RESOURCE_OPTIONS } from "@/lib/audit"
 import { PageHeader } from "@/components/page-header"
 import type { AuditLog } from "@/types/auth"
-
-const ACTION_OPTIONS = [
-  { value: "all", labelKey: "allActions" },
-  { value: "create", labelKey: "actionCreate" },
-  { value: "update", labelKey: "actionUpdate" },
-  { value: "delete", labelKey: "actionDelete" },
-  { value: "login", labelKey: "actionLogin" },
-  { value: "logout", labelKey: "actionLogout" },
-]
-
-const RESOURCE_TYPE_OPTIONS = [
-  { value: "all", labelKey: "allResources" },
-  { value: "route", labelKey: "resourceRoute" },
-  { value: "service", labelKey: "resourceService" },
-  { value: "upstream", labelKey: "resourceUpstream" },
-  { value: "consumer", labelKey: "resourceConsumer" },
-  { value: "ssl", labelKey: "resourceSsl" },
-  { value: "global_rule", labelKey: "resourceGlobalRule" },
-  { value: "plugin_config", labelKey: "resourcePluginConfig" },
-  { value: "stream_route", labelKey: "resourceStreamRoute" },
-  { value: "user", labelKey: "resourceUser" },
-  { value: "role", labelKey: "resourceRole" },
-]
 
 function formatTimestamp(iso: string): string {
   try {
@@ -113,7 +91,7 @@ export default function AuditPage() {
             <SelectValue placeholder={t("filterByAction")} />
           </SelectTrigger>
           <SelectContent>
-            {ACTION_OPTIONS.map((opt) => (
+            {AUDIT_ACTION_OPTIONS.map((opt) => (
               <SelectItem key={opt.value} value={opt.value}>
                 {t(opt.labelKey)}
               </SelectItem>
@@ -126,7 +104,7 @@ export default function AuditPage() {
             <SelectValue placeholder={t("filterByResource")} />
           </SelectTrigger>
           <SelectContent>
-            {RESOURCE_TYPE_OPTIONS.map((opt) => (
+            {AUDIT_RESOURCE_OPTIONS.map((opt) => (
               <SelectItem key={opt.value} value={opt.value}>
                 {t(opt.labelKey)}
               </SelectItem>
@@ -180,6 +158,16 @@ export default function AuditPage() {
                   </TableCell>
                   <TableCell className="font-medium">
                     {log.user_name}
+                    {log.api_token_name && (
+                      <Badge
+                        variant="secondary"
+                        className="ml-2 gap-1 font-normal"
+                        title={t("viaApiToken", { name: log.api_token_name })}
+                      >
+                        <KeySquare className="h-3 w-3" />
+                        <span>{log.api_token_name}</span>
+                      </Badge>
+                    )}
                   </TableCell>
                   <TableCell>
                     <Badge variant="outline">

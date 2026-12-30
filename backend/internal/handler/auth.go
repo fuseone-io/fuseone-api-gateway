@@ -89,5 +89,15 @@ func (h *AuthHandler) Me(c *gin.Context) {
 	user.PasswordHash = nil
 	user.TOTPSecret = ""
 
-	c.JSON(http.StatusOK, model.NewDataResponse(user))
+	// The permissions this request acts with: the session's, or for an
+	// API token those it shares with its owner's role. The console offers
+	// in a new token only what they hold; the server still checks.
+	perms := middleware.GetPermissions(c)
+	if perms == nil {
+		perms = []string{}
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(struct {
+		*model.User
+		Permissions []string `json:"permissions"`
+	}{user, perms}))
 }
