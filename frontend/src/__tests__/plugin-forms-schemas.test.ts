@@ -37,10 +37,6 @@ const KNOWN: Record<string, string[]> = {
   apisixOnly: [
     "ai-request-rewrite: keepalive",
     "limit-conn: only_use_default_delay",
-    ...["limit-conn", "limit-req"].flatMap((p) =>
-      ["redis_cluster_name", "redis_cluster_nodes", "redis_database", "redis_host", "redis_password",
-        "redis_password", "redis_port", "redis_ssl", "redis_ssl_verify", "redis_timeout", "redis_username"]
-        .map((f) => `${p}: ${f}`)),
     "openid-connect: logout_path", "openid-connect: post_logout_redirect_uri", "openid-connect: redirect_uri",
     "openid-connect: scope", "openid-connect: set_id_token_header", "openid-connect: token_endpoint_auth_method",
   ],

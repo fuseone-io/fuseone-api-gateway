@@ -424,22 +424,19 @@ const LIMIT_REQ: PluginFormDef = {
           { value: "var", label: "Single Variable" },
           { value: "var_combination", label: "Variable Combination" },
         ]},
-        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr", description: "NGINX variable for the rate limit key" },
+        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr", description: "Whose requests count together: remote_addr per client IP address (clients behind one address share the limit), consumer_name per authenticated consumer, or a combination such as $consumer_name $http_x_tenant." },
         ...REJECTED_FIELDS,
       ],
     },
     {
       title: "Storage Policy",
+      description: "The API Gateway keeps these counters in each gateway instance: the local policy alone.",
       fields: [
         { key: "policy", label: "Policy", type: "enum", defaultValue: "local", options: [
           { value: "local", label: "Local (in-memory)" },
-          { value: "redis", label: "Redis" },
-          { value: "redis-cluster", label: "Redis Cluster" },
         ]},
       ],
     },
-    REDIS_FIELDS,
-    REDIS_CLUSTER_FIELDS,
   ],
 }
 
@@ -456,23 +453,20 @@ const LIMIT_CONN: PluginFormDef = {
           { value: "var", label: "Single Variable" },
           { value: "var_combination", label: "Variable Combination" },
         ]},
-        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr" },
+        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr", description: "Whose requests count together: remote_addr per client IP address (clients behind one address share the limit), consumer_name per authenticated consumer, or a combination such as $consumer_name $http_x_tenant." },
         { key: "rejected_code", label: "Rejected Status Code", type: "integer", defaultValue: 503, min: 200, max: 599 },
         { key: "only_use_default_delay", label: "Only Use Default Delay", type: "boolean", defaultValue: false },
       ],
     },
     {
       title: "Storage Policy",
+      description: "The API Gateway keeps these counters in each gateway instance: the local policy alone.",
       fields: [
         { key: "policy", label: "Policy", type: "enum", defaultValue: "local", options: [
           { value: "local", label: "Local (in-memory)" },
-          { value: "redis", label: "Redis" },
-          { value: "redis-cluster", label: "Redis Cluster" },
         ]},
       ],
     },
-    REDIS_FIELDS,
-    REDIS_CLUSTER_FIELDS,
   ],
 }
 
@@ -493,7 +487,7 @@ const LIMIT_COUNT: PluginFormDef = {
           { value: "var_combination", label: "Variable Combination" },
           { value: "constant", label: "Constant" },
         ]},
-        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr", description: "A variable (remote_addr, consumer_name, http_x_api_key...), a combination ($consumer_name $http_x_tenant) or a constant. Without a value, the client address is used. Several limits per request: rules, in the JSON tab." },
+        { key: "key", label: "Key", type: "string", required: true, defaultValue: "remote_addr", description: "Whose requests count together: remote_addr per client IP address (clients behind one address share the limit), consumer_name per authenticated consumer, a combination such as $consumer_name $http_x_tenant, or a constant. Without a value, the client address is used. Several limits per request: rules, in the JSON tab." },
         { key: "group", label: "Group", type: "string", placeholder: "shared-group", description: "Share counter across routes with the same group" },
         ...REJECTED_FIELDS,
         { key: "show_limit_quota_header", label: "Show Limit Headers", type: "boolean", defaultValue: true, description: "Include X-RateLimit-* headers in response" },
