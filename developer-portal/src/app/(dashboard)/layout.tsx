@@ -5,7 +5,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Layers,
@@ -35,18 +35,19 @@ export default function DashboardLayout({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { isAuthenticated, user, logout, fetchProfile, portalAccess } = useAuthStore();
+  const { isAuthenticated, user, token, logout, fetchProfile, portalAccess } = useAuthStore();
   const t = useTranslations("nav");
   const tCommon = useTranslations("common");
   const tAccess = useTranslations("access");
 
   // On a direct visit the server snapshot is signed out. Wait for the
   // browser to read the persisted session before deciding to redirect.
+  const signingOut = useRef(false);
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
   useEffect(() => {
-    if (mounted && !isAuthenticated) {
+    if (mounted && !isAuthenticated && !signingOut.current) {
       router.push(`/login?returnUrl=${encodeURIComponent(pathname)}`);
     }
   }, [mounted, isAuthenticated, pathname, router]);
@@ -54,7 +55,7 @@ export default function DashboardLayout({
   // Reading the profile tells whether the account's role gives access to
   // the portal. An expired session signs out, which asks to sign in again.
   // Any other failure is left to the page, which reports its own.
-  const [checked, setChecked] = useState(false);
+  const [checked, setChecked] = useState<{ token: string | null } | null>(null);
   useEffect(() => {
     if (!mounted || !isAuthenticated) return;
     let current = true;
@@ -63,14 +64,15 @@ export default function DashboardLayout({
         if (current && err instanceof ApiError && err.status === 401) logout();
       })
       .finally(() => {
-        if (current) setChecked(true);
+        if (current) setChecked({ token });
       });
     return () => {
       current = false;
     };
-  }, [mounted, isAuthenticated, fetchProfile, logout]);
+  }, [mounted, isAuthenticated, token, fetchProfile, logout]);
 
   const signOut = () => {
+    signingOut.current = true;
     logout();
     router.push("/");
   };
@@ -80,10 +82,10 @@ export default function DashboardLayout({
   if (portalAccess === "denied") {
     return (
       <main className="flex min-h-screen items-center justify-center bg-muted/20 p-6">
-        <div className="max-w-md rounded-2xl border bg-card p-8 text-center shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
+        <div className="w-full min-w-0 max-w-md rounded-2xl border bg-card p-5 sm:p-8 text-center shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
           <h1 className="text-xl font-semibold text-foreground">{tAccess("title")}</h1>
           <p className="mt-2 text-sm text-muted-foreground">{tAccess("text")}</p>
-          <div className="mt-6 flex items-center justify-center gap-3">
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <LocaleSwitcher />
             <Button variant="outline" asChild>
               <Link href="/apis">{tCommon("browseApis")}</Link>
@@ -201,7 +203,7 @@ export default function DashboardLayout({
         </nav>
 
         {/* Content */}
-        <main className="flex-1 bg-muted/20 p-6 lg:p-8">{checked ? children : null}</main>
+        <main className="flex-1 bg-muted/20 p-6 lg:p-8">{checked && checked.token === token ? children : null}</main>
       </div>
     </div>
   );

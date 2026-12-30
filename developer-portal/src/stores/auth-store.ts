@@ -6,6 +6,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import {
+  ApiError,
   isPermissionDenied,
   portalApi,
   type AuthResponse,
@@ -78,12 +79,14 @@ export const useAuthStore = create<AuthState>()(
         try {
           profile = await portalApi.getProfile();
         } catch (err) {
-          // A refusal of an earlier session says nothing of the current one.
-          if (isPermissionDenied(err) && get().token === token) set({ portalAccess: "denied" });
+          if (get().token === token) {
+            if (err instanceof ApiError && err.status === 401) get().logout();
+            if (isPermissionDenied(err)) set({ portalAccess: "denied" });
+          }
           throw err;
         }
         const { user } = get();
-        if (!user || user.id !== profile.id) throw new Error("The signed-in account changed.");
+        if (get().token !== token || !user || user.id !== profile.id) throw new Error("The signed-in account changed.");
         set({
           portalAccess: "granted",
           profile,

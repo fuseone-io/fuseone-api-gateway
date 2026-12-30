@@ -3,6 +3,7 @@
 
 "use client";
 
+import { useSessionExpiry } from "@/lib/session-expiry";
 import { useState, useEffect } from "react";
 import { Loader2, Save } from "lucide-react";
 import { useTranslations } from "next-intl";
@@ -19,6 +20,7 @@ export default function SettingsPage() {
   const [readState, setReadState] = useState<"loading" | "ready" | "failed">("loading");
   const [changes, setChanges] = useState<{ display_name?: string; email?: string }>({});
   const [saving, setSaving] = useState(false);
+  const sessionExpired = useSessionExpiry();
   const t = useTranslations("settings");
 
   useEffect(() => {
@@ -38,6 +40,7 @@ export default function SettingsPage() {
     try {
       await portalApi.updateProfile({ display_name: name.trim(), email: email.trim() });
     } catch (err) {
+      if (sessionExpired(err)) return;
       toast.error(errorMessage(err, t("saveFailed")));
       setSaving(false);
       return;
