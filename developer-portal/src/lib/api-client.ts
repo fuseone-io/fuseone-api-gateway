@@ -138,8 +138,22 @@ export const portalApi = {
   },
 
   subscribe: (apiId: string, data: { plan_id: string; notes?: string }) =>
-    request<PortalSubscription>(`/api/portal/apis/${apiId}/subscribe`, { method: "POST", body: data }),
+    request<Subscription>(`/api/portal/apis/${apiId}/subscribe`, { method: "POST", body: data }),
+
+  // issueKey generates the key of an active subscription of the developer's,
+  // replacing the one it had: the answer is the only time the key is shown.
+  issueKey: (subscriptionId: string) =>
+    request<IssuedKey>(`/api/portal/my/subscriptions/${subscriptionId}/key`, { method: "POST" }),
 };
+
+// errorMessage is the message the backend gave for err, else fallback.
+export function errorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    const body = err.data as { error?: { message?: unknown } } | undefined;
+    if (typeof body?.error?.message === "string" && body.error.message) return body.error.message;
+  }
+  return fallback;
+}
 
 // Raw token response from backend (uses access_token, not token)
 interface RawTokenResponse {
@@ -174,9 +188,9 @@ export interface PortalApiSummary {
   name: string;
   description: string;
   version: string;
-  lifecycle: string;
+  lifecycle_status: string;
   categories: string[];
-  has_docs: boolean;
+  has_openapi_spec: boolean;
   plan_count: number;
   created_at: string;
 }
@@ -191,7 +205,8 @@ export interface PortalPlan {
 }
 
 export interface PortalApiDetail extends PortalApiSummary {
-  openapi_spec: string;
+  // sent only when the API has one
+  openapi_spec?: string;
   plans: PortalPlan[];
 }
 
@@ -223,30 +238,51 @@ export interface AuthResponse {
 export interface DeveloperProfile {
   id: string;
   username: string;
-  email: string;
-  full_name: string;
-  company: string;
+  email?: string;
+  display_name: string;
   active_subscriptions: number;
-  total_keys: number;
+  // keys issued for active subscriptions
+  total_api_keys: number;
+  last_login_at?: string;
   created_at: string;
 }
 
 export interface UpdateProfileRequest {
-  full_name?: string;
+  display_name?: string;
   email?: string;
-  company?: string;
 }
 
-export interface PortalSubscription {
+export type SubscriptionStatus = "pending" | "active" | "suspended" | "revoked";
+
+export interface Subscription {
   id: string;
-  api_id: string;
-  api_name: string;
+  consumer_username: string;
+  api_definition_id: string;
   plan_id: string;
-  plan_name: string;
-  status: string;
-  consumer_name: string;
-  api_key: string;
+  origin: "console" | "portal";
+  status: SubscriptionStatus;
+  requested_at: string;
+  approved_at?: string;
+  revoked_at?: string;
+  notes?: string;
   created_at: string;
+  updated_at: string;
+}
+
+// PortalSubscription is one of the developer's subscriptions. Its key is
+// never listed: has_key tells whether one was issued.
+export interface PortalSubscription extends Subscription {
+  api_name: string;
+  plan_name: string;
+  has_key: boolean;
+  key_issued_at?: string;
+}
+
+export interface IssuedKey {
+  key: string;
+  issued_at: string;
+  // environments where the key is still being set up
+  pending_environments: number;
 }
 
 export { ApiError };

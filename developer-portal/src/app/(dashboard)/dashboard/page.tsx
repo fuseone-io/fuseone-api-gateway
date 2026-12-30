@@ -46,7 +46,7 @@ export default function DashboardPage() {
             <Layers className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold text-foreground">
+            <p data-testid="active-subscriptions" className="text-3xl font-bold text-foreground">
               {loaded ? (profile?.active_subscriptions ?? 0) : "-"}
             </p>
           </CardContent>
@@ -60,8 +60,8 @@ export default function DashboardPage() {
             <Key className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold text-foreground">
-              {loaded ? (profile?.total_keys ?? 0) : "-"}
+            <p data-testid="api-keys" className="text-3xl font-bold text-foreground">
+              {loaded ? (profile?.total_api_keys ?? 0) : "-"}
             </p>
           </CardContent>
         </Card>

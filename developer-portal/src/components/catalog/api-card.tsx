@@ -40,9 +40,9 @@ export function ApiCard({ api }: { api: PortalApiSummary }) {
         </div>
         <Badge
           variant="outline"
-          className={lifecycleColors[api.lifecycle] || ""}
+          className={lifecycleColors[api.lifecycle_status] || ""}
         >
-          {api.lifecycle}
+          {api.lifecycle_status}
         </Badge>
       </div>
 
@@ -68,7 +68,7 @@ export function ApiCard({ api }: { api: PortalApiSummary }) {
       {/* Footer */}
       <div className="flex items-center justify-between border-t pt-4 text-xs text-muted-foreground">
         <div className="flex items-center gap-3">
-          {api.has_docs && (
+          {api.has_openapi_spec && (
             <span className="flex items-center gap-1 text-emerald-600">
               <BookOpen className="h-3.5 w-3.5" />
               Docs

@@ -14,7 +14,7 @@ const statusColors: Record<string, string> = {
   active: "bg-emerald-500/10 text-emerald-600 border-emerald-500/20",
   pending: "bg-amber-500/10 text-amber-600 border-amber-500/20",
   suspended: "bg-red-500/10 text-red-600 border-red-500/20",
-  rejected: "bg-gray-500/10 text-gray-600 border-gray-500/20",
+  revoked: "bg-gray-500/10 text-gray-600 border-gray-500/20",
 };
 
 export default function SubscriptionsPage() {
@@ -87,10 +87,15 @@ export default function SubscriptionsPage() {
                   {sub.status}
                 </Badge>
                 <span className="text-xs text-muted-foreground">
-                  {new Date(sub.created_at).toLocaleDateString()}
+                  {new Date(sub.requested_at).toLocaleDateString()}
                 </span>
+                {sub.status === "active" && !sub.has_key && (
+                  <Button variant="outline" size="sm" asChild>
+                    <Link href="/keys">Generate the key</Link>
+                  </Button>
+                )}
                 <Button variant="ghost" size="sm" asChild>
-                  <Link href={`/apis/${sub.api_id}`}>
+                  <Link href={`/apis/${sub.api_definition_id}`} aria-label={`Open ${sub.api_name}`}>
                     <ExternalLink className="h-3.5 w-3.5" />
                   </Link>
                 </Button>
