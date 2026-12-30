@@ -6,7 +6,8 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import SettingsPage from "@/app/(dashboard)/settings/page"
 import DashboardPage from "@/app/(dashboard)/dashboard/page"
 import SubscriptionsPage from "@/app/(dashboard)/subscriptions/page"
-import { portalApi, type DeveloperProfile, type PortalSubscription } from "@/lib/api-client"
+import { ApiError, portalApi, type DeveloperProfile, type PortalSubscription } from "@/lib/api-client"
+import { toast } from "sonner"
 
 vi.mock("@/lib/api-client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/lib/api-client")>()
@@ -62,6 +63,30 @@ describe("settings", () => {
       expect(portalApi.updateProfile).toHaveBeenCalledWith({ display_name: "Ana S.", email: "ana@example.com" }),
     )
     expect(screen.queryByLabelText(/Company/)).toBeNull()
+  })
+
+  it("says in its own words when the email belongs to another account, keeping the edit", async () => {
+    vi.mocked(portalApi.updateProfile).mockRejectedValue(
+      new ApiError(409, "Conflict", { error: { message: "email already registered", code: "EMAIL_TAKEN" } }),
+    )
+    render(<SettingsPage />, { locale: "pt-BR" })
+    const email = await screen.findByDisplayValue("ana@example.com")
+    fireEvent.change(email, { target: { value: "rui@example.com" } })
+    fireEvent.click(screen.getByRole("button", { name: /Salvar/ }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Este e-mail já está em uso por outra conta."))
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(screen.getByDisplayValue("rui@example.com")).toBeTruthy()
+  })
+
+  it("tells an internal failure in the portal's language, not the server's", async () => {
+    vi.mocked(portalApi.updateProfile).mockRejectedValue(
+      new ApiError(500, "Internal Server Error", { error: { message: "failed to update profile" } }),
+    )
+    render(<SettingsPage />, { locale: "pt-BR" })
+    const name = await screen.findByDisplayValue("Ana Souza")
+    fireEvent.change(name, { target: { value: "Ana S." } })
+    fireEvent.click(screen.getByRole("button", { name: /Salvar/ }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("Não foi possível atualizar o perfil"))
   })
 })
 

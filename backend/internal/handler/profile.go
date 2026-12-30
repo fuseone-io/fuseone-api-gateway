@@ -8,6 +8,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/fuseone/api-gateway/internal/middleware"
@@ -18,10 +19,11 @@ import (
 type ProfileHandler struct {
 	userRepo *repository.UserRepository
 	audit    *middleware.AuditLogger
+	logger   *zap.Logger
 }
 
-func NewProfileHandler(userRepo *repository.UserRepository, audit *middleware.AuditLogger) *ProfileHandler {
-	return &ProfileHandler{userRepo: userRepo, audit: audit}
+func NewProfileHandler(userRepo *repository.UserRepository, audit *middleware.AuditLogger, logger *zap.Logger) *ProfileHandler {
+	return &ProfileHandler{userRepo: userRepo, audit: audit, logger: logger}
 }
 
 type updateProfileRequest struct {

@@ -118,7 +118,7 @@ func main() {
 
 	// Initialize handlers
 	authHandler := handler.NewAuthHandler(authService, userRepo, auditLogger, logger)
-	profileHandler := handler.NewProfileHandler(userRepo, auditLogger)
+	profileHandler := handler.NewProfileHandler(userRepo, auditLogger, logger)
 	healthHandler := handler.NewHealthHandler(pool, registry)
 	dashboardHandler := handler.NewDashboardHandler(registry, alertRepo)
 	pluginHandler := handler.NewPluginHandler(registry, auditLogger)

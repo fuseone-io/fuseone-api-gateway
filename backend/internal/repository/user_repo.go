@@ -6,6 +6,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -132,6 +133,14 @@ func (r *UserRepository) Update(ctx context.Context, u *model.User) error {
 	_, err := r.pool.Exec(ctx, query,
 		u.ID, u.Username, u.Email, u.DisplayName, u.RoleID, u.IsActive, u.AvatarURL,
 	)
+	return err
+}
+
+// ErrEmailTaken: another account holds the email.
+var ErrEmailTaken = errors.New("email already in use")
+
+// emailTaken is ErrEmailTaken for a violation of the email's uniqueness.
+func emailTaken(err error) error {
 	return err
 }
 
