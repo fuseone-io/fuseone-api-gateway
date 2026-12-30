@@ -1511,6 +1511,14 @@
     }
   },
   "profile": {
+    "linkedSignIn": "Provedores de login",
+    "linkedSignInDescription": "Vincule um provedor de identidade para entrar nesta conta com ele. Você confirma com a senha desta conta.",
+    "linkProvider": "Vincular {provider}",
+    "linkPassword": "Senha atual",
+    "linkTotp": "Código de autenticação",
+    "linkContinue": "Continuar para {provider}",
+    "linkCancel": "Cancelar",
+    "linkFailed": "Não foi possível iniciar o vínculo",
     "title": "Perfil",
     "description": "Gerencie suas informações pessoais e configurações de segurança",
     "descriptionShort": "Gerencie suas informações pessoais",

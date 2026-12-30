@@ -204,10 +204,11 @@
   "tryIt": {
     "title": "Try It",
     "apiKey": "API Key (optional)",
-    "usingSession": "Using your session token",
     "enterKey": "Enter API key",
     "value": "value",
     "requestBody": "Request Body",
+    "destination": "Destination",
+    "invalidDestination": "Invalid destination",
     "send": "Send Request",
     "sending": "Sending...",
     "networkError": "Network Error",

@@ -3,7 +3,7 @@
 
 "use client";
 
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Play, Loader2, Copy, Check } from "lucide-react";
 import { useTranslations } from "next-intl";
 import { toast } from "sonner";
@@ -12,7 +12,6 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Badge } from "@/components/ui/badge";
 import type { ParsedEndpoint } from "@/lib/openapi-parser";
-import { useAuthStore } from "@/stores/auth-store";
 
 interface TryItResponse {
   status: number;
@@ -22,20 +21,31 @@ interface TryItResponse {
   duration: number;
 }
 
-export function TryItPanel({
-  endpoint,
-  baseUrl,
-}: {
+interface TryItProps {
   endpoint: ParsedEndpoint;
   baseUrl: string;
-}) {
-  const { token } = useAuthStore();
+}
+
+export function TryItPanel(props: TryItProps) {
+  // A different operation must start with fresh fields and no old response.
+  const { baseUrl, endpoint } = props;
+  const operation = JSON.stringify([baseUrl, endpoint.method, endpoint.path]);
+  return <TryItForm key={operation} {...props} />;
+}
+
+function TryItForm({ endpoint, baseUrl }: TryItProps) {
   const t = useTranslations("tryIt");
+  const keyId = useId();
+  // The dedicated key field is the only source of the apikey header.
+  const fields = endpoint.parameters.filter(
+    (p) => p.in !== "header" || p.name.toLowerCase() !== "apikey",
+  );
+  const [headerValues, setHeaderValues] = useState<Record<string, string>>({});
 
   const [params, setParams] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
-    for (const p of endpoint.parameters) {
-      initial[p.name] = (p.example as string) || "";
+    for (const p of fields) {
+      if (p.in !== "header") initial[p.name] = (p.example as string) || "";
     }
     return initial;
   });
@@ -61,35 +71,41 @@ export function TryItPanel({
       .map((p) => `${encodeURIComponent(p.name)}=${encodeURIComponent(params[p.name])}`)
       .join("&");
     if (query) url += `?${query}`;
-    return url;
+    try {
+      const target = new URL(url, document.baseURI);
+      if (!["https:", "http:"].includes(target.protocol) || target.username || target.password) {
+        return null;
+      }
+      target.hash = "";
+      return target.href;
+    } catch {
+      return null;
+    }
   };
 
+  const destination = buildUrl();
+
   const handleSend = async () => {
+    if (!destination || loading) return;
     setLoading(true);
+    // Consume explicit header values once, even if the request fails.
+    setApiKey("");
+    setHeaderValues({});
     setResponse(null);
     const start = performance.now();
 
     try {
-      const url = buildUrl();
-      const headers: Record<string, string> = {
-        "Content-Type": "application/json",
-      };
-
-      // Use provided API key or auth token
-      if (apiKey) {
-        headers["apikey"] = apiKey;
-      } else if (token) {
-        headers["Authorization"] = `Bearer ${token}`;
+      const headers = new Headers({ "Content-Type": "application/json" });
+      for (const [name, value] of Object.entries(headerValues)) {
+        if (value) headers.set(name, value);
       }
+      if (apiKey.trim()) headers.set("apikey", apiKey.trim());
 
-      // Add header params
-      for (const p of endpoint.parameters.filter((p) => p.in === "header")) {
-        if (params[p.name]) headers[p.name] = params[p.name];
-      }
-
-      const res = await fetch(url, {
+      const res = await fetch(destination, {
         method: endpoint.method,
         headers,
+        credentials: "omit",
+        redirect: "error",
         body: ["POST", "PUT", "PATCH"].includes(endpoint.method) && body
           ? body
           : undefined,
@@ -143,17 +159,20 @@ export function TryItPanel({
 
       {/* API Key */}
       <div className="space-y-1.5">
-        <Label className="text-xs">{t("apiKey")}</Label>
+        <Label htmlFor={keyId} className="text-xs">{t("apiKey")}</Label>
         <Input
+          id={keyId}
+          type="password"
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
-          placeholder={token ? t("usingSession") : t("enterKey")}
+          placeholder={t("enterKey")}
+          autoComplete="off"
           className="h-8 text-xs font-mono"
         />
       </div>
 
       {/* Parameters */}
-      {endpoint.parameters.map((p) => (
+      {fields.map((p) => (
         <div key={`${p.in}-${p.name}`} className="space-y-1.5">
           <Label className="text-xs">
             {p.name}{" "}
@@ -161,10 +180,13 @@ export function TryItPanel({
             {p.required && <span className="text-red-500"> *</span>}
           </Label>
           <Input
-            value={params[p.name] || ""}
-            onChange={(e) =>
-              setParams({ ...params, [p.name]: e.target.value })
-            }
+            autoComplete={p.in === "header" ? "off" : undefined}
+            value={p.in === "header" ? (Object.hasOwn(headerValues, p.name) ? headerValues[p.name] : "") : params[p.name] || ""}
+            onChange={(e) => {
+              const value = e.target.value;
+              if (p.in === "header") setHeaderValues({ ...headerValues, [p.name]: value });
+              else setParams({ ...params, [p.name]: value });
+            }}
             placeholder={p.description || p.schema?.type || t("value")}
             className="h-8 text-xs font-mono"
           />
@@ -185,10 +207,18 @@ export function TryItPanel({
         </div>
       )}
 
+      {/* Where the request and the key go */}
+      <div className="space-y-1">
+        <p className="text-xs font-medium text-muted-foreground">{t("destination")}</p>
+        <code className="block break-all rounded-md bg-muted px-2 py-1 font-mono text-xs">
+          {destination ?? t("invalidDestination")}
+        </code>
+      </div>
+
       {/* Send */}
       <Button
         onClick={handleSend}
-        disabled={loading}
+        disabled={loading || !destination}
         className="w-full"
         size="sm"
       >

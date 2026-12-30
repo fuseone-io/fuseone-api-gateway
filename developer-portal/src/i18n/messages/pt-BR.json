@@ -204,10 +204,11 @@
   "tryIt": {
     "title": "Try-It",
     "apiKey": "Chave de API (opcional)",
-    "usingSession": "Usando o token da sua sessão",
     "enterKey": "Digite a chave de API",
     "value": "valor",
     "requestBody": "Corpo da requisição",
+    "destination": "Destino",
+    "invalidDestination": "Destino inválido",
     "send": "Enviar requisição",
     "sending": "Enviando...",
     "networkError": "Erro de rede",

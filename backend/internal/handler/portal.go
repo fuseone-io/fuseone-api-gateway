@@ -135,7 +135,7 @@ func (h *PortalHandler) GetSpec(c *gin.Context) {
 func (h *PortalHandler) Register(c *gin.Context) {
 	var req model.DeveloperRegistration
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "Invalid request body"}})
 		return
 	}
 
