@@ -7,25 +7,30 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { useState } from "react";
 import { Menu, X, LogIn, UserPlus } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
+import { LocaleSwitcher } from "@/components/locale-switcher";
 import { cn } from "@/lib/utils";
 import { useAuthStore } from "@/stores/auth-store";
 
 const publicLinks = [
-  { href: "/", label: "Home" },
-  { href: "/apis", label: "API Catalog" },
-];
+  { href: "/", label: "home" },
+  { href: "/apis", label: "catalog" },
+] as const;
 
 const authLinks = [
-  { href: "/dashboard", label: "Dashboard" },
-  { href: "/subscriptions", label: "Subscriptions" },
-  { href: "/keys", label: "API Keys" },
-];
+  { href: "/dashboard", label: "dashboard" },
+  { href: "/subscriptions", label: "subscriptions" },
+  { href: "/keys", label: "keys" },
+] as const;
 
 export function PortalNav() {
   const pathname = usePathname();
   const { isAuthenticated, user, logout } = useAuthStore();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const t = useTranslations("nav");
+  const tCommon = useTranslations("common");
+  const tBrand = useTranslations("brand");
 
   const links = isAuthenticated ? [...publicLinks, ...authLinks] : publicLinks;
 
@@ -33,19 +38,19 @@ export function PortalNav() {
     <header className="sticky top-0 z-50 border-b border-border/50 bg-background/80 backdrop-blur-xl">
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
         {/* Logo */}
-        <Link href="/" className="flex items-center gap-3">
+        <Link href="/" className="flex shrink-0 items-center gap-3">
           <img src="/logo-mark.svg" alt="FuseOne" className="h-8 w-8" />
           <div className="flex items-baseline gap-1.5">
             <span className="text-lg font-bold text-primary">Fuse</span>
             <span className="text-lg font-light text-foreground">One</span>
             <span className="ml-1.5 hidden text-[10px] font-medium tracking-[0.2em] text-muted-foreground sm:inline">
-              PORTAL
+              {tBrand("portal")}
             </span>
           </div>
         </Link>
 
         {/* Desktop navigation */}
-        <nav className="hidden items-center gap-1 md:flex">
+        <nav className="hidden items-center gap-1 lg:flex">
           {links.map((link) => (
             <Link
               key={link.href}
@@ -57,20 +62,21 @@ export function PortalNav() {
                   : "text-muted-foreground hover:bg-muted hover:text-foreground"
               )}
             >
-              {link.label}
+              {t(link.label)}
             </Link>
           ))}
         </nav>
 
         {/* Desktop actions */}
-        <div className="hidden items-center gap-3 md:flex">
+        <div className="hidden items-center gap-3 lg:flex">
+          <LocaleSwitcher />
           {isAuthenticated ? (
             <div className="flex items-center gap-3">
-              <span className="text-sm text-muted-foreground">
+              <span className="max-w-28 truncate text-sm text-muted-foreground xl:max-w-48">
                 {user?.full_name || user?.username}
               </span>
               <Button variant="ghost" size="sm" onClick={logout}>
-                Sign Out
+                {tCommon("signOut")}
               </Button>
             </div>
           ) : (
@@ -78,13 +84,13 @@ export function PortalNav() {
               <Button variant="ghost" size="sm" asChild>
                 <Link href="/login">
                   <LogIn className="mr-2 h-4 w-4" />
-                  Sign In
+                  {tCommon("signIn")}
                 </Link>
               </Button>
               <Button size="sm" asChild>
                 <Link href="/register">
                   <UserPlus className="mr-2 h-4 w-4" />
-                  Get Started
+                  {tCommon("getStarted")}
                 </Link>
               </Button>
             </>
@@ -92,17 +98,22 @@ export function PortalNav() {
         </div>
 
         {/* Mobile menu button */}
-        <button
-          className="rounded-md p-2 md:hidden"
-          onClick={() => setMobileOpen(!mobileOpen)}
-        >
-          {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-        </button>
+        <div className="flex items-center gap-1 lg:hidden">
+          <LocaleSwitcher />
+          <button
+            className="rounded-md p-2"
+            aria-label={mobileOpen ? t("closeMenu") : t("openMenu")}
+            aria-expanded={mobileOpen}
+            onClick={() => setMobileOpen(!mobileOpen)}
+          >
+            {mobileOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+          </button>
+        </div>
       </div>
 
       {/* Mobile menu */}
       {mobileOpen && (
-        <div className="border-t bg-background px-4 pb-4 pt-2 md:hidden">
+        <div className="border-t bg-background px-4 pb-4 pt-2 lg:hidden">
           <nav className="flex flex-col gap-1">
             {links.map((link) => (
               <Link
@@ -116,22 +127,22 @@ export function PortalNav() {
                     : "text-muted-foreground hover:bg-muted"
                 )}
               >
-                {link.label}
+                {t(link.label)}
               </Link>
             ))}
           </nav>
           <div className="mt-3 flex flex-col gap-2 border-t pt-3">
             {isAuthenticated ? (
               <Button variant="ghost" size="sm" onClick={() => { logout(); setMobileOpen(false); }}>
-                Sign Out
+                {tCommon("signOut")}
               </Button>
             ) : (
               <>
                 <Button variant="ghost" size="sm" asChild>
-                  <Link href="/login" onClick={() => setMobileOpen(false)}>Sign In</Link>
+                  <Link href="/login" onClick={() => setMobileOpen(false)}>{tCommon("signIn")}</Link>
                 </Button>
                 <Button size="sm" asChild>
-                  <Link href="/register" onClick={() => setMobileOpen(false)}>Get Started</Link>
+                  <Link href="/register" onClick={() => setMobileOpen(false)}>{tCommon("getStarted")}</Link>
                 </Button>
               </>
             )}

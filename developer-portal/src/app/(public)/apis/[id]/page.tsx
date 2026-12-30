@@ -16,6 +16,7 @@ import {
   Check,
   Shield,
 } from "lucide-react";
+import { useFormatter, useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -33,6 +34,7 @@ import {
   type PortalApiDetail,
   type PortalPlan,
 } from "@/lib/api-client";
+import { useLifecycleLabel } from "@/lib/labels";
 import { useAuthStore } from "@/stores/auth-store";
 
 const lifecycleColors: Record<string, string> = {
@@ -45,6 +47,10 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
   const { id } = use(params);
   const router = useRouter();
   const { isAuthenticated } = useAuthStore();
+  const t = useTranslations("apiDetail");
+  const tCommon = useTranslations("common");
+  const format = useFormatter();
+  const lifecycle = useLifecycleLabel();
 
   const [api, setApi] = useState<PortalApiDetail | null>(null);
   const [loading, setLoading] = useState(true);
@@ -55,7 +61,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
     portalApi
       .getAPI(id)
       .then(setApi)
-      .catch(() => toast.error("Failed to load API details"))
+      .catch(() => toast.error(t("loadFailed")))
       .finally(() => setLoading(false));
   }, [id]);
 
@@ -73,14 +79,14 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
     try {
       const sub = await portalApi.subscribe(id, { plan_id: confirmPlan.id });
       if (sub.status === "active") {
-        toast.success("Subscribed! Generate your key on the API Keys page.");
+        toast.success(t("subscribed"));
       } else {
-        toast.success("Subscription requested: it awaits approval. Once approved, generate your key on the API Keys page.");
+        toast.success(t("requested"));
       }
       setConfirmPlan(null);
       router.push("/subscriptions");
     } catch (err) {
-      toast.error(errorMessage(err, "The subscription could not be requested. Try again."));
+      toast.error(errorMessage(err, t("subscribeFailed")));
     } finally {
       setSubscribing(false);
     }
@@ -97,12 +103,12 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
   if (!api) {
     return (
       <div className="mx-auto max-w-3xl px-4 py-20 text-center">
-        <h2 className="text-xl font-semibold">API not found</h2>
+        <h2 className="text-xl font-semibold">{t("notFound")}</h2>
         <p className="mt-2 text-muted-foreground">
-          This API may not be available or has been removed.
+          {t("notFoundText")}
         </p>
         <Button variant="outline" className="mt-6" asChild>
-          <Link href="/apis">Back to Catalog</Link>
+          <Link href="/apis">{t("backToCatalog")}</Link>
         </Button>
       </div>
     );
@@ -116,7 +122,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
         className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
       >
         <ArrowLeft className="h-4 w-4" />
-        Back to Catalog
+        {t("backToCatalog")}
       </Link>
 
       {/* API header */}
@@ -131,11 +137,11 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                 <h1 className="text-2xl font-bold text-foreground sm:text-3xl">
                   {api.name}
                 </h1>
-                <span className="text-sm text-muted-foreground">Version {api.version}</span>
+                <span className="text-sm text-muted-foreground">{t("version", { version: api.version })}</span>
               </div>
             </div>
             <p className="mt-2 max-w-2xl text-muted-foreground">
-              {api.description || "No description available."}
+              {api.description || tCommon("noDescription")}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -143,13 +149,13 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
               variant="outline"
               className={lifecycleColors[api.lifecycle_status] || ""}
             >
-              {api.lifecycle_status}
+              {lifecycle(api.lifecycle_status)}
             </Badge>
             {api.has_openapi_spec && (
               <Button variant="outline" size="sm" asChild>
                 <Link href={`/apis/${id}/docs`}>
                   <BookOpen className="mr-2 h-4 w-4" />
-                  View Docs
+                  {t("viewDocs")}
                 </Link>
               </Button>
             )}
@@ -173,9 +179,9 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
 
       {/* Plans */}
       <div className="mb-6">
-        <h2 className="text-xl font-semibold text-foreground">Available Plans</h2>
+        <h2 className="text-xl font-semibold text-foreground">{t("plansTitle")}</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Choose a plan that fits your needs. Your key works with this API alone.
+          {t("plansSubtitle")}
         </p>
       </div>
 
@@ -189,7 +195,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
             >
               <h3 className="text-lg font-semibold text-foreground">{plan.name}</h3>
               <p className="mt-1 text-sm text-muted-foreground">
-                {plan.description || "Standard API access"}
+                {plan.description || t("standardAccess")}
               </p>
 
               <div className="my-6 space-y-3">
@@ -197,24 +203,24 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <Zap className="h-4 w-4 text-primary" />
                   <span className="text-muted-foreground">
                     {plan.rate_limit > 0
-                      ? `${plan.rate_limit} requests/sec`
-                      : "Rate limit not specified"}
+                      ? t("ratePerSecond", { count: plan.rate_limit })
+                      : t("rateNotSpecified")}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
                   <Clock className="h-4 w-4 text-primary" />
                   <span className="text-muted-foreground">
                     {plan.quota_day > 0
-                      ? `${plan.quota_day.toLocaleString()} requests/day`
-                      : "Daily quota not specified"}
+                      ? t("perDay", { count: plan.quota_day })
+                      : t("dayNotSpecified")}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
                   <CalendarDays className="h-4 w-4 text-primary" />
                   <span className="text-muted-foreground">
                     {plan.quota_month > 0
-                      ? `${plan.quota_month.toLocaleString()} requests/month`
-                      : "Monthly quota not specified"}
+                      ? t("perMonth", { count: plan.quota_month })
+                      : t("monthNotSpecified")}
                   </span>
                 </div>
               </div>
@@ -225,7 +231,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   variant="outline"
                   onClick={() => handleSubscribe(plan)}
                 >
-                  Subscribe
+                  {t("subscribe")}
                 </Button>
               </div>
             </div>
@@ -234,7 +240,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
       ) : (
         <div className="rounded-2xl border bg-card p-8 text-center shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
           <p className="text-muted-foreground">
-            No plans are currently available for this API. Check back later.
+            {t("noPlans")}
           </p>
         </div>
       )}
@@ -243,52 +249,55 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
       <Dialog open={!!confirmPlan} onOpenChange={() => setConfirmPlan(null)}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>Confirm Subscription</DialogTitle>
+            <DialogTitle>{t("confirmTitle")}</DialogTitle>
             <DialogDescription>
-              You are subscribing to <strong>{api.name}</strong> with the{" "}
-              <strong>{confirmPlan?.name}</strong> plan.
+              {t.rich("confirmText", {
+                api: api.name,
+                plan: confirmPlan?.name ?? "",
+                strong: (chunks) => <strong>{chunks}</strong>,
+              })}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-2 rounded-lg bg-muted p-4 text-sm">
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Rate Limit</span>
+              <span className="text-muted-foreground">{t("rateLimit")}</span>
               <span>
                 {confirmPlan && confirmPlan.rate_limit > 0
-                  ? `${confirmPlan.rate_limit} req/s`
-                  : "Not specified"}
+                  ? t("rateValue", { count: format.number(confirmPlan.rate_limit) })
+                  : t("notSpecifiedRate")}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Daily Quota</span>
+              <span className="text-muted-foreground">{t("dailyQuota")}</span>
               <span>
                 {confirmPlan && confirmPlan.quota_day > 0
-                  ? confirmPlan.quota_day.toLocaleString()
-                  : "Not specified"}
+                  ? format.number(confirmPlan.quota_day)
+                  : t("notSpecifiedQuota")}
               </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-muted-foreground">Monthly Quota</span>
+              <span className="text-muted-foreground">{t("monthlyQuota")}</span>
               <span>
                 {confirmPlan && confirmPlan.quota_month > 0
-                  ? confirmPlan.quota_month.toLocaleString()
-                  : "Not specified"}
+                  ? format.number(confirmPlan.quota_month)
+                  : t("notSpecifiedQuota")}
               </span>
             </div>
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmPlan(null)}>
-              Cancel
+              {tCommon("cancel")}
             </Button>
             <Button onClick={confirmSubscribe} disabled={subscribing}>
               {subscribing ? (
                 <span className="flex items-center gap-2">
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Subscribing...
+                  {t("subscribing")}
                 </span>
               ) : (
                 <span className="flex items-center gap-2">
                   <Check className="h-4 w-4" />
-                  Confirm
+                  {tCommon("confirm")}
                 </span>
               )}
             </Button>

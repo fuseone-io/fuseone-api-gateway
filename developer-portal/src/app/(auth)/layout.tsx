@@ -1,15 +1,22 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+"use client";
+
+import { useTranslations } from "next-intl";
+import { LocaleSwitcher } from "@/components/locale-switcher";
+
 export default function AuthLayout({
   children,
 }: {
   children: React.ReactNode;
 }) {
+  const t = useTranslations("auth");
   return (
     <div className="flex min-h-screen">
       {/* Left: form area */}
-      <div className="flex flex-1 items-center justify-center px-4 py-12">
+      <div className="relative flex flex-1 items-center justify-center px-4 py-12">
+        <LocaleSwitcher className="absolute right-4 top-4" />
         {children}
       </div>
 
@@ -18,7 +25,7 @@ export default function AuthLayout({
         <div className="max-w-md">
           <img
             src="/hero-illustration.svg"
-            alt="API Gateway"
+            alt={t("illustrationAlt")}
             className="animate-float h-auto w-full"
           />
           <div className="mt-8 text-center">
@@ -27,7 +34,7 @@ export default function AuthLayout({
               <span className="font-light text-gray-300">One</span>
             </h2>
             <p className="mt-2 text-sm text-gray-400">
-              Developer Portal — Discover, Connect & Integrate
+              {t("tagline")}
             </p>
           </div>
         </div>

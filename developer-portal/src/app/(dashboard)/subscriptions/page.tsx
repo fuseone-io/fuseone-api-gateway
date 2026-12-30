@@ -6,9 +6,11 @@
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Loader2, Layers, ExternalLink } from "lucide-react";
+import { useFormatter, useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { portalApi, type PortalSubscription } from "@/lib/api-client";
+import { useStatusLabel } from "@/lib/labels";
 
 const statusColors: Record<string, string> = {
   active: "bg-emerald-500/10 text-emerald-600 border-emerald-500/20",
@@ -21,6 +23,10 @@ export default function SubscriptionsPage() {
   const [subscriptions, setSubscriptions] = useState<PortalSubscription[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(true);
+  const t = useTranslations("subscriptions");
+  const tCommon = useTranslations("common");
+  const format = useFormatter();
+  const status = useStatusLabel();
 
   useEffect(() => {
     portalApi
@@ -34,13 +40,13 @@ export default function SubscriptionsPage() {
     <div className="mx-auto max-w-5xl">
       <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-2xl font-bold text-foreground">My Subscriptions</h1>
+          <h1 className="text-2xl font-bold text-foreground">{t("title")}</h1>
           <p className="mt-1 text-muted-foreground">
-            Manage your API subscriptions and plans.
+            {t("subtitle")}
           </p>
         </div>
         <Button asChild>
-          <Link href="/apis">Browse APIs</Link>
+          <Link href="/apis">{tCommon("browseApis")}</Link>
         </Button>
       </div>
 
@@ -50,19 +56,19 @@ export default function SubscriptionsPage() {
         </div>
       ) : loadFailed ? (
         <p role="alert" className="text-sm text-destructive">
-          Your subscriptions could not be loaded. Reload the page to try again.
+          {t("loadFailed")}
         </p>
       ) : subscriptions.length === 0 ? (
         <div className="rounded-2xl border bg-card p-12 text-center shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
           <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-muted">
             <Layers className="h-7 w-7 text-muted-foreground" />
           </div>
-          <h3 className="text-lg font-medium text-foreground">No subscriptions yet</h3>
+          <h3 className="text-lg font-medium text-foreground">{t("empty")}</h3>
           <p className="mt-1 text-sm text-muted-foreground">
-            Browse our API catalog and subscribe to a plan to get started.
+            {t("emptyText")}
           </p>
           <Button className="mt-4" asChild>
-            <Link href="/apis">Browse APIs</Link>
+            <Link href="/apis">{tCommon("browseApis")}</Link>
           </Button>
         </div>
       ) : (
@@ -79,7 +85,7 @@ export default function SubscriptionsPage() {
                 <div>
                   <p className="font-medium text-foreground">{sub.api_name}</p>
                   <p className="text-sm text-muted-foreground">
-                    Plan: {sub.plan_name}
+                    {tCommon("plan", { name: sub.plan_name })}
                   </p>
                 </div>
               </div>
@@ -89,18 +95,18 @@ export default function SubscriptionsPage() {
                   variant="outline"
                   className={statusColors[sub.status] || ""}
                 >
-                  {sub.status}
+                  {status(sub.status)}
                 </Badge>
                 <span className="text-xs text-muted-foreground">
-                  {new Date(sub.requested_at).toLocaleDateString()}
+                  {format.dateTime(new Date(sub.requested_at), { dateStyle: "medium" })}
                 </span>
                 {sub.status === "active" && !sub.has_key && (
                   <Button variant="outline" size="sm" asChild>
-                    <Link href="/keys">Generate the key</Link>
+                    <Link href="/keys">{t("generateKey")}</Link>
                   </Button>
                 )}
                 <Button variant="ghost" size="sm" asChild>
-                  <Link href={`/apis/${sub.api_definition_id}`} aria-label={`Open ${sub.api_name}`}>
+                  <Link href={`/apis/${sub.api_definition_id}`} aria-label={t("open", { api: sub.api_name })}>
                     <ExternalLink className="h-3.5 w-3.5" />
                   </Link>
                 </Button>

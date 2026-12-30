@@ -4,44 +4,46 @@
 "use client";
 
 import { Search, CreditCard, Code2 } from "lucide-react";
+import { useTranslations } from "next-intl";
 
 const steps = [
   {
     number: "01",
     icon: Search,
-    title: "Browse",
-    description: "Explore our API catalog and find the services you need for your project.",
+    title: "browseTitle",
+    description: "browseText",
     color: "text-blue-500",
     bg: "bg-blue-500",
   },
   {
     number: "02",
     icon: CreditCard,
-    title: "Subscribe",
-    description: "Choose a plan that fits your needs. Get instant access with auto-approved plans.",
+    title: "subscribeTitle",
+    description: "subscribeText",
     color: "text-purple-500",
     bg: "bg-purple-500",
   },
   {
     number: "03",
     icon: Code2,
-    title: "Integrate",
-    description: "Get your API key and start building. Use our interactive docs to test endpoints.",
+    title: "integrateTitle",
+    description: "integrateText",
     color: "text-emerald-500",
     bg: "bg-emerald-500",
   },
-];
+] as const;
 
 export function HowItWorksSection() {
+  const t = useTranslations("steps");
   return (
     <section className="py-20 sm:py-28">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-2xl text-center">
           <h2 className="text-3xl font-bold tracking-tight text-foreground sm:text-4xl">
-            Get started in three steps
+            {t("title")}
           </h2>
           <p className="mt-4 text-lg text-muted-foreground">
-            From discovery to integration in minutes, not days.
+            {t("subtitle")}
           </p>
         </div>
 
@@ -67,10 +69,10 @@ export function HowItWorksSection() {
                 </div>
 
                 <h3 className="text-xl font-semibold text-foreground">
-                  {step.title}
+                  {t(step.title)}
                 </h3>
                 <p className="mt-2 max-w-xs leading-relaxed text-muted-foreground">
-                  {step.description}
+                  {t(step.description)}
                 </p>
               </div>
             ))}

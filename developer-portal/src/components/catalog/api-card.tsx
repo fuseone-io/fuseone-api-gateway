@@ -5,8 +5,10 @@
 
 import Link from "next/link";
 import { BookOpen, Layers, ArrowRight } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import type { PortalApiSummary } from "@/lib/api-client";
+import { useLifecycleLabel } from "@/lib/labels";
 
 const lifecycleColors: Record<string, string> = {
   active: "bg-emerald-500/10 text-emerald-600 border-emerald-500/20",
@@ -15,6 +17,9 @@ const lifecycleColors: Record<string, string> = {
 };
 
 export function ApiCard({ api }: { api: PortalApiSummary }) {
+  const t = useTranslations("catalog");
+  const tCommon = useTranslations("common");
+  const lifecycle = useLifecycleLabel();
   return (
     <Link
       href={`/apis/${api.id}`}
@@ -35,20 +40,20 @@ export function ApiCard({ api }: { api: PortalApiSummary }) {
             <h3 className="font-semibold text-foreground group-hover:text-primary">
               {api.name}
             </h3>
-            <span className="text-xs text-muted-foreground">v{api.version}</span>
+            <span className="text-xs text-muted-foreground">{t("version", { version: api.version })}</span>
           </div>
         </div>
         <Badge
           variant="outline"
           className={lifecycleColors[api.lifecycle_status] || ""}
         >
-          {api.lifecycle_status}
+          {lifecycle(api.lifecycle_status)}
         </Badge>
       </div>
 
       {/* Description */}
       <p className="mb-4 line-clamp-2 flex-1 text-sm leading-relaxed text-muted-foreground">
-        {api.description || "No description available."}
+        {api.description || tCommon("noDescription")}
       </p>
 
       {/* Categories */}
@@ -71,11 +76,11 @@ export function ApiCard({ api }: { api: PortalApiSummary }) {
           {api.has_openapi_spec && (
             <span className="flex items-center gap-1 text-emerald-600">
               <BookOpen className="h-3.5 w-3.5" />
-              Docs
+              {t("docs")}
             </span>
           )}
           {api.plan_count > 0 && (
-            <span>{api.plan_count} plan{api.plan_count !== 1 ? "s" : ""}</span>
+            <span>{t("plans", { count: api.plan_count })}</span>
           )}
         </div>
         <ArrowRight className="h-4 w-4 text-muted-foreground opacity-0 transition-all group-hover:translate-x-1 group-hover:text-primary group-hover:opacity-100" />

@@ -1,9 +1,14 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
+"use client";
+
 import Link from "next/link";
+import { useTranslations } from "next-intl";
 
 export function Footer() {
+  const t = useTranslations("footer");
+  const tBrand = useTranslations("brand");
   return (
     <footer className="border-t bg-background py-10">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
@@ -15,24 +20,24 @@ export function Footer() {
               <span className="font-light">One</span>
             </span>
             <span className="text-xs tracking-wider text-muted-foreground">
-              API GATEWAY
+              {tBrand("apiGateway")}
             </span>
           </div>
 
           <nav className="flex gap-6 text-sm text-muted-foreground">
             <Link href="/apis" className="transition-colors hover:text-foreground">
-              API Catalog
+              {t("catalog")}
             </Link>
             <Link href="/register" className="transition-colors hover:text-foreground">
-              Sign Up
+              {t("signUp")}
             </Link>
             <Link href="/login" className="transition-colors hover:text-foreground">
-              Sign In
+              {t("signIn")}
             </Link>
           </nav>
 
           <p className="text-xs text-muted-foreground">
-            Powered by FuseOne API Gateway
+            {t("poweredBy")}
           </p>
         </div>
       </div>

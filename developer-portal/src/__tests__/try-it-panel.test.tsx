@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen } from "./intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { TryItPanel } from "@/components/docs/try-it-panel"
 import type { ParsedEndpoint } from "@/lib/openapi-parser"
@@ -77,6 +77,13 @@ describe("Try-It", () => {
     render(<TryItPanel endpoint={endpoint} baseUrl="https://api.example.test" />)
     expect(screen.queryByPlaceholderText(/session/i)).toBeNull()
     expect(screen.getByText("https://api.example.test/orders/42")).toBeTruthy()
+  })
+
+  it("says the same in Portuguese", () => {
+    render(<TryItPanel endpoint={endpoint} baseUrl="https://api.example.test" />, { locale: "pt-BR" })
+    expect(screen.queryByPlaceholderText(/sessão/i)).toBeNull()
+    expect(screen.getByLabelText("Chave de API (opcional)")).toBeTruthy()
+    expect(screen.getByText("Destino")).toBeTruthy()
   })
 
   it("never supplies a header from an example or a query of the same name", async () => {

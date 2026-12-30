@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor } from "./intl"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import SettingsPage from "@/app/(dashboard)/settings/page"
 import DashboardPage from "@/app/(dashboard)/dashboard/page"
@@ -101,6 +101,21 @@ describe("subscriptions", () => {
     expect(await screen.findByText("Orders")).toBeTruthy()
     expect(screen.getByRole("link", { name: "Open Orders" }).getAttribute("href")).toBe("/apis/a1")
     expect(screen.getByRole("link", { name: "Generate the key" }).getAttribute("href")).toBe("/keys")
-    expect(screen.getByText("revoked")).toBeTruthy()
+    expect(screen.getByText("Revoked")).toBeTruthy()
+  })
+
+  it("speaks Portuguese and dates each request in Portuguese", async () => {
+    const sub: PortalSubscription = {
+      id: "s1", consumer_username: "dev-s1", api_definition_id: "a1", plan_id: "gold", origin: "portal",
+      status: "suspended", api_name: "Orders", plan_name: "gold", has_key: true,
+      requested_at: "2026-12-29T10:00:00Z", created_at: "2026-12-29T10:00:00Z", updated_at: "2026-12-29T10:00:00Z",
+    }
+    vi.mocked(portalApi.listMySubscriptions).mockResolvedValue({ subscriptions: [sub] })
+    render(<SubscriptionsPage />, { locale: "pt-BR" })
+    expect(await screen.findByRole("heading", { name: "Minhas assinaturas" })).toBeTruthy()
+    expect(screen.getByText("Suspensa")).toBeTruthy()
+    expect(screen.getByText("Plano: gold")).toBeTruthy()
+    expect(screen.getByText("29 de dez. de 2026")).toBeTruthy()
+    expect(screen.getByRole("link", { name: "Abrir Orders" })).toBeTruthy()
   })
 })
