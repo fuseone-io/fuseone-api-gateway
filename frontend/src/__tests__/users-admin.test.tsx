@@ -117,6 +117,46 @@ describe("console: editing a user sends only what changed", () => {
     )
   })
 
+  it("leaves stored spacing alone when only the status changes", async () => {
+    const stored = { ...ana, username: " ana ", display_name: " Ana ", email: " ana@example.com " }
+    vi.mocked(api.listUsers).mockResolvedValue({ data: [stored], total: 1 })
+    render(<UsersContent />)
+    await openEdit()
+    await act(async () => { fireEvent.click(await screen.findByRole("switch")) })
+    await click("saveChanges")
+    expect(api.updateUser).toHaveBeenCalledWith("u1", { is_active: false })
+  })
+
+  it("can deactivate an account registered without a display name", async () => {
+    vi.mocked(api.listUsers).mockResolvedValue({ data: [{ ...ana, display_name: "" }], total: 1 })
+    render(<UsersContent />)
+    await openEdit()
+    await act(async () => { fireEvent.click(await screen.findByRole("switch")) })
+    await click("saveChanges")
+    expect(api.updateUser).toHaveBeenCalledWith("u1", { is_active: false })
+    expect(shown.error).not.toHaveBeenCalled()
+  })
+
+  it("still refuses clearing an existing display name", async () => {
+    render(<UsersContent />)
+    await openEdit()
+    await type("John Doe", "  ")
+    await click("saveChanges")
+    expect(shown.error).toHaveBeenCalledWith("displayNameRequired")
+    expect(api.updateUser).not.toHaveBeenCalled()
+  })
+
+  it("closes an unchanged account without writing or fetching the lists again", async () => {
+    vi.mocked(api.listUsers).mockResolvedValue({ data: [{ ...ana, display_name: " Ana " }], total: 1 })
+    render(<UsersContent />)
+    await openEdit()
+    await click("saveChanges")
+    await waitFor(() => expect(screen.queryByPlaceholderText("John Doe")).toBeNull())
+    expect(api.updateUser).not.toHaveBeenCalled()
+    expect(api.listUsers).toHaveBeenCalledTimes(1)
+    expect(api.listRoles).toHaveBeenCalledTimes(1)
+  })
+
   it("does not write an account it did not change", async () => {
     render(<UsersContent />)
     await openEdit()
@@ -124,6 +164,8 @@ describe("console: editing a user sends only what changed", () => {
     await click("saveChanges")
     await waitFor(() => expect(screen.queryByPlaceholderText("John Doe")).toBeNull())
     expect(api.updateUser).not.toHaveBeenCalled()
+    expect(api.listUsers).toHaveBeenCalledTimes(1)
+    expect(api.listRoles).toHaveBeenCalledTimes(1)
     expect(shown.error).not.toHaveBeenCalled()
   })
 })

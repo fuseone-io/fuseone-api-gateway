@@ -404,3 +404,36 @@ func TestAdminFailuresTellNoDetail(t *testing.T) {
 		}
 	})
 }
+
+// Empty partial edits, including a misspelled field, must not report a
+// successful update, touch updated_at or schedule portal cleanup.
+func TestAdminEditRequiresAnEditableField(t *testing.T) {
+	p := newAdminAPI(t)
+	id := newAccount(t, p.pool, "ana", "developer")
+	p.exec("UPDATE users SET is_active = false WHERE id = $1", id)
+	updated := func() time.Time {
+		t.Helper()
+		var ts time.Time
+		if err := p.pool.QueryRow(context.Background(), "SELECT updated_at FROM users WHERE id = $1", id).Scan(&ts); err != nil {
+			t.Fatal(err)
+		}
+		return ts
+	}
+	before := updated()
+	for _, tc := range []struct {
+		name string
+		body gin.H
+	}{
+		{"empty", gin.H{}},
+		{"unknown", gin.H{"active": true}},
+		{"null only", gin.H{"is_active": nil}},
+	} {
+		w := p.do("PUT", "/api/users/"+id.String(), tc.body)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: status %d, want 400", tc.name, w.Code)
+		}
+	}
+	if !updated().Equal(before) || len(p.retiredOnes()) != 0 {
+		t.Errorf("empty edits changed timestamp: %v, cleanup calls: %d", !updated().Equal(before), len(p.retiredOnes()))
+	}
+}
