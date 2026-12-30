@@ -131,12 +131,23 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 
 	userID, _ := middleware.GetUserID(c)
 	def, err := h.svc.Deploy(c.Request.Context(), id, middleware.GetEnvironmentID(c), &userID)
+	if errors.Is(err, service.ErrApiNotFound) {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
+		return
+	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		return
 	}
 	if errors.Is(err, service.ErrGraphQLMatchInvalid) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
+		return
+	}
+	// The gateway refused what the API makes of the definition: the
+	// definition is to be fixed, and the refusal says why.
+	var refused *service.GatewayError
+	if errors.As(err, &refused) && refused.Status >= 400 && refused.Status < 500 {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GATEWAY_REFUSED", refused.Message))
 		return
 	}
 	if err != nil {
@@ -159,6 +170,10 @@ func (h *ApiDefinitionHandler) Delete(c *gin.Context) {
 	if err := h.svc.Delete(c.Request.Context(), id); err != nil {
 		if errors.Is(err, service.ErrConcurrentDeployment) {
 			c.JSON(http.StatusConflict, model.NewErrorResponse("CONCURRENT_DEPLOYMENT", err.Error()))
+			return
+		}
+		if errors.Is(err, service.ErrApiNotFound) {
+			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
 			return
 		}
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
@@ -347,6 +362,10 @@ func (h *ApiDefinitionHandler) ListDeployments(c *gin.Context) {
 	}
 
 	deployments, err := h.svc.ListDeployments(c.Request.Context(), id)
+	if errors.Is(err, service.ErrApiNotFound) {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
 		return

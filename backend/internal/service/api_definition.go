@@ -100,13 +100,16 @@ func (s *ApiDefinitionService) Update(ctx context.Context, id uuid.UUID, req *mo
 // was being removed. Its deployment must be cleaned up before deletion.
 var ErrConcurrentDeployment = errors.New("the API was deployed during deletion; retry the deletion")
 
+// ErrApiNotFound is an API definition that does not exist.
+var ErrApiNotFound = errors.New("not found")
+
 func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
 		return err
 	}
 	if existing == nil {
-		return fmt.Errorf("not found")
+		return ErrApiNotFound
 	}
 
 	// The editable copy can belong to another environment or be a draft
@@ -273,7 +276,7 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 		return nil, err
 	}
 	if existing == nil {
-		return nil, fmt.Errorf("not found")
+		return nil, ErrApiNotFound
 	}
 	definition := existing.Definition
 	if snapshot != nil {
@@ -839,7 +842,7 @@ func (s *ApiDefinitionService) Clone(ctx context.Context, id uuid.UUID, req *mod
 		return nil, err
 	}
 	if source == nil {
-		return nil, fmt.Errorf("not found")
+		return nil, ErrApiNotFound
 	}
 
 	nextVersion := req.Version
@@ -874,7 +877,7 @@ func (s *ApiDefinitionService) Deprecate(ctx context.Context, id uuid.UUID, req 
 		return nil, err
 	}
 	if existing == nil {
-		return nil, fmt.Errorf("not found")
+		return nil, ErrApiNotFound
 	}
 	if existing.LifecycleStatus != model.LifecycleActive {
 		return nil, fmt.Errorf("only active APIs can be deprecated (current: %s)", existing.LifecycleStatus)
@@ -901,7 +904,7 @@ func (s *ApiDefinitionService) Retire(ctx context.Context, id uuid.UUID) (*model
 		return nil, err
 	}
 	if existing == nil {
-		return nil, fmt.Errorf("not found")
+		return nil, ErrApiNotFound
 	}
 	if existing.LifecycleStatus != model.LifecycleDeprecated {
 		return nil, fmt.Errorf("only deprecated APIs can be retired (current: %s)", existing.LifecycleStatus)
@@ -928,7 +931,7 @@ func (s *ApiDefinitionService) Undeprecate(ctx context.Context, id uuid.UUID) (*
 		return nil, err
 	}
 	if existing == nil {
-		return nil, fmt.Errorf("not found")
+		return nil, ErrApiNotFound
 	}
 	if existing.LifecycleStatus != model.LifecycleDeprecated {
 		return nil, fmt.Errorf("only deprecated APIs can be reactivated (current: %s)", existing.LifecycleStatus)
@@ -982,6 +985,11 @@ func (s *ApiDefinitionService) DiffBetweenEnvs(ctx context.Context, apiDefID, en
 func (s *ApiDefinitionService) ListDeployments(ctx context.Context, apiDefID uuid.UUID) ([]model.ApiDeployment, error) {
 	if s.deployRepo == nil {
 		return nil, nil
+	}
+	if def, err := s.repo.GetByID(ctx, apiDefID); err != nil {
+		return nil, err
+	} else if def == nil {
+		return nil, ErrApiNotFound
 	}
 	return s.deployRepo.ListByAPI(ctx, apiDefID)
 }
