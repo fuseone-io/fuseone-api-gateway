@@ -174,7 +174,7 @@ func TestAnUnobservableViewStillAnswersTheKey(t *testing.T) {
 		o.set(s.prod, ok())
 		k := s.issue(s.approved(s.ana), s.ana)
 		if k.Unconfirmed != 1 || k.Key == "" || s.holders(k.Key) == nil {
-			t.Fatalf("unconfirmed %d, key %q", k.Unconfirmed, k.Key)
+			t.Fatalf("unconfirmed %d, key present %t, holders %d", k.Unconfirmed, k.Key != "", len(s.holders(k.Key)))
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
