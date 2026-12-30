@@ -6,6 +6,9 @@ export interface Subscription {
   consumer_username: string
   api_definition_id: string
   plan_id: string
+  // console: made by an operator for an application; portal: requested by a
+  // developer on the developer portal, with its own application and key
+  origin: "console" | "portal"
   status: "pending" | "active" | "suspended" | "revoked"
   requested_by?: string
   approved_by?: string

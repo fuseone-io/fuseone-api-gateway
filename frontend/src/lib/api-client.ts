@@ -917,9 +917,10 @@ export const api = {
 
   // Portal Settings (admin)
   getPortalSettings: (apiId: string) =>
-    request<{ data: { portal_visible: boolean; portal_categories: string[]; openapi_spec: string } }>(`/api/apis/${apiId}/portal`).then((r) => r.data),
+    request<{ data: { portal_visible: boolean; portal_categories: string[]; openapi_spec: string; plans?: string[] } }>(`/api/apis/${apiId}/portal`).then((r) => r.data),
 
-  updatePortalSettings: (apiId: string, data: { portal_visible?: boolean; portal_categories?: string[]; openapi_spec?: string }) =>
+  // plans: the consumer groups developers subscribe with, in order; omitted, they are left as they are
+  updatePortalSettings: (apiId: string, data: { portal_visible?: boolean; portal_categories?: string[]; openapi_spec?: string; plans?: string[] }) =>
     request<{ data: unknown }>(`/api/apis/${apiId}/portal`, {
       method: "PATCH",
       body: JSON.stringify(data),
