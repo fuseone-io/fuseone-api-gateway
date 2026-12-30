@@ -135,7 +135,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 	// does not enforce service bindings gets no bound consumer.
 	bindings := slices.Contains(req.Capabilities, CapabilityServiceBinding)
 	if !bindings {
-		s.logger.Info("data plane does not enforce service bindings: bound consumers are left out of its configuration",
+		s.logger.Info("data plane did not announce service binding support, omitting bound consumers",
 			zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug))
 	}
 	send := func(snap Snapshot) error {

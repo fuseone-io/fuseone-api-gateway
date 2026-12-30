@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/fuseone/api-gateway/internal/repository"
@@ -89,8 +90,10 @@ func (s Snapshot) warnOnce(fn func()) {
 // errUnreadable: what the filter cannot read is sent to no data plane.
 var errUnreadable = errors.New("the configuration cannot be read for the data planes")
 
-func unreadable(format string, args ...any) error {
-	return fmt.Errorf("%w: %s", errUnreadable, fmt.Sprintf(format, args...))
+// Only fixed diagnostics go to the log. Keys of the input object and
+// details from the JSON decoder can contain private data.
+func unreadable(reason string) error {
+	return fmt.Errorf("%w: %s", errUnreadable, reason)
 }
 
 type kind int
@@ -126,19 +129,15 @@ func (f *forms) make(js json.RawMessage) {
 		kinds = append(kinds, k)
 	}
 	keep := func(wanted ...kind) json.RawMessage {
-		if len(consumers) == 0 {
-			return js
-		}
 		var list bytes.Buffer
 		list.WriteByte('[')
-		n, all := 0, true
+		n := 0
 		for i, c := range consumers {
 			ok := false
 			for _, w := range wanted {
 				ok = ok || kinds[i] == w
 			}
 			if !ok {
-				all = false
 				continue
 			}
 			if n > 0 {
@@ -147,22 +146,25 @@ func (f *forms) make(js json.RawMessage) {
 			list.Write(c)
 			n++
 		}
-		if all {
-			return js
-		}
 		list.WriteByte(']')
 		out := make([]byte, 0, start+list.Len()+len(js)-end)
 		out = append(out, js[:start]...)
 		out = append(out, list.Bytes()...)
 		return append(out, js[end:]...)
 	}
-	f.enforcing = keep(plain, bound)
-	f.legacy = keep(plain)
+	f.enforcing = js
+	if f.inconsistent > 0 {
+		f.enforcing = keep(plain, bound)
+	}
+	f.legacy = f.enforcing
+	if f.withheld > 0 {
+		f.legacy = keep(plain)
+	}
 }
 
 // consumersOf finds the consumers list of js, a JSON object: where its
-// value starts and ends, and its elements as written. No list (absent or
-// null) is none.
+// value starts and ends, and its elements as written. An omitted list
+// defaults to empty in the gateway. An explicit null is invalid.
 func consumersOf(js json.RawMessage) (start, end int, consumers []json.RawMessage, err error) {
 	dec := json.NewDecoder(bytes.NewReader(js))
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
@@ -172,12 +174,12 @@ func consumersOf(js json.RawMessage) (start, end int, consumers []json.RawMessag
 	for dec.More() {
 		tok, err := dec.Token()
 		if err != nil {
-			return 0, 0, nil, unreadable("a key: %v", err)
+			return 0, 0, nil, unreadable("invalid field")
 		}
 		key, _ := tok.(string)
 		var value json.RawMessage
 		if err := dec.Decode(&value); err != nil {
-			return 0, 0, nil, unreadable("the value of %q: %v", key, err)
+			return 0, 0, nil, unreadable("invalid field value")
 		}
 		if key != "consumers" {
 			continue
@@ -188,9 +190,6 @@ func consumersOf(js json.RawMessage) (start, end int, consumers []json.RawMessag
 		found = true
 		end = int(dec.InputOffset())
 		start = end - len(value)
-		if string(value) == "null" {
-			continue
-		}
 		if consumers, err = elementsOf(value); err != nil {
 			return 0, 0, nil, err
 		}
@@ -213,7 +212,7 @@ func elementsOf(list json.RawMessage) ([]json.RawMessage, error) {
 	for dec.More() {
 		var c json.RawMessage
 		if err := dec.Decode(&c); err != nil {
-			return nil, unreadable("a consumer: %v", err)
+			return nil, unreadable("invalid consumer")
 		}
 		out = append(out, c)
 	}
@@ -226,26 +225,35 @@ func elementsOf(list json.RawMessage) ([]json.RawMessage, error) {
 func kindOf(c json.RawMessage) (kind, error) {
 	fields, err := objectFields(c)
 	if err != nil {
-		return 0, unreadable("a consumer: %v", err)
+		return 0, unreadable("invalid consumer")
 	}
 	raw, ok := fields["labels"]
-	if !ok || string(raw) == "null" {
+	if !ok {
 		return plain, nil
 	}
 	labels, err := objectFields(raw)
 	if err != nil {
-		return 0, unreadable("a consumer's labels: %v", err)
+		return 0, unreadable("invalid or duplicate consumer labels")
 	}
 	svc, hasService := labels[serviceLabel]
 	_, hasSubscription := labels[subscriptionLabel]
-	if !hasService && !hasSubscription {
-		return plain, nil
+	if hasService || hasSubscription {
+		var name string
+		if !hasService || json.Unmarshal(svc, &name) != nil || strings.TrimSpace(name) == "" {
+			return inconsistent, nil
+		}
 	}
-	var name string
-	if hasService && json.Unmarshal(svc, &name) == nil && name != "" {
+	// objectFields returns complete JSON values without leading space.
+	// The gateway deserializes labels as a map of strings.
+	for _, value := range labels {
+		if len(value) == 0 || value[0] != '"' {
+			return 0, unreadable("non-string consumer label")
+		}
+	}
+	if hasService {
 		return bound, nil
 	}
-	return inconsistent, nil
+	return plain, nil
 }
 
 // objectFields reads a JSON object's fields as written.
@@ -266,7 +274,7 @@ func objectFields(js json.RawMessage) (map[string]json.RawMessage, error) {
 			return nil, err
 		}
 		if _, dup := fields[key]; dup {
-			return nil, fmt.Errorf("%q given twice", key)
+			return nil, errors.New("duplicate field")
 		}
 		fields[key] = value
 	}

@@ -205,7 +205,7 @@ fn names_a_service(c: &serde_json::Value) -> bool {
     c.get("labels")
         .and_then(|l| l.get(crate::plugins::SERVICE_LABEL))
         .and_then(|s| s.as_str())
-        .is_some_and(|s| !s.is_empty())
+        .is_some_and(|s| !s.trim().is_empty())
 }
 
 impl Cached {
@@ -229,50 +229,61 @@ impl Cached {
         let list = list
             .as_array_mut()
             .ok_or("the cached consumers are not a list")?;
+        self.merge_bound(list);
+        Ok(v.to_string())
+    }
+
+    fn merge_bound(&self, list: &mut Vec<serde_json::Value>) {
+        if self.bound_consumers.is_empty() {
+            return;
+        }
         let mut bound: Vec<&BoundConsumer> = self.bound_consumers.iter().collect();
         bound.sort_by_key(|b| b.index);
+        let mut plain = std::mem::take(list).into_iter();
         let mut dropped = 0;
         for b in bound {
+            // Indices refer to the original list, including omitted entries.
+            // Consume the gap once instead of shifting the tail at each insert.
+            let gap = b.index.saturating_sub(list.len() + dropped);
+            list.extend(plain.by_ref().take(gap));
             match serde_json::from_str::<serde_json::Value>(b.consumer.get()) {
-                Ok(c) if c.is_object() && names_a_service(&c) => {
-                    list.insert(b.index.min(list.len()), c)
-                }
+                Ok(c) if names_a_service(&c) => list.push(c),
                 _ => dropped += 1,
             }
         }
+        list.extend(plain);
         if dropped > 0 {
             warn!("the config cache holds {dropped} bound consumers whose binding names no service: they are left out");
         }
-        Ok(v.to_string())
     }
 
     /// Moves the bound consumers written in `config`, as earlier versions
     /// cached them, to `bound_consumers`. Returns whether there were any.
     fn separate_bound(&mut self) -> Result<bool, String> {
-        let v: serde_json::Value =
+        let mut v: serde_json::Value =
             serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
-        let inline = v
-            .get("consumers")
-            .and_then(|c| c.as_array())
-            .is_some_and(|list| list.iter().any(carries_binding));
-        if !inline {
+        let Some(list) = v.get_mut("consumers").and_then(|c| c.as_array_mut()) else {
+            return Ok(false);
+        };
+        if !list.iter().any(carries_binding) {
             return Ok(false);
         }
-        // Positions are those of the whole list.
-        let mut v: serde_json::Value =
-            serde_json::from_str(&self.joined()?).map_err(|e| e.to_string())?;
-        let list = v
-            .get_mut("consumers")
-            .and_then(|c| c.as_array_mut())
-            .ok_or("the cached consumers are not a list")?;
+        self.merge_bound(list);
         let mut bound = Vec::new();
-        for (index, c) in std::mem::take(list).into_iter().enumerate() {
-            if carries_binding(&c) {
+        let mut dropped = 0;
+        for c in std::mem::take(list) {
+            if !carries_binding(&c) {
+                list.push(c);
+            } else if names_a_service(&c) {
+                let index = list.len() + bound.len();
                 let consumer = RawValue::from_string(c.to_string()).map_err(|e| e.to_string())?;
                 bound.push(BoundConsumer { index, consumer });
             } else {
-                list.push(c);
+                dropped += 1;
             }
+        }
+        if dropped > 0 {
+            warn!("omitted {dropped} consumers without a usable service binding from the config cache");
         }
         self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
         self.bound_consumers = bound;
@@ -352,6 +363,21 @@ impl Follower {
         let text =
             std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
         let mut snapshot = Snapshot::from_json(text)?;
+        // An earlier control plane can still send a subscription without
+        // a usable service. Apply the cache rule to the live revision too.
+        let count = snapshot.consumers.len();
+        snapshot
+            .consumers
+            .retain(|c| match c.labels.get(crate::plugins::SERVICE_LABEL) {
+                Some(name) => !name.trim().is_empty(),
+                None => !c.labels.contains_key(crate::plugins::SUBSCRIPTION_LABEL),
+            });
+        let dropped = count - snapshot.consumers.len();
+        if dropped > 0 {
+            warn!(
+                "revision {revision}: omitted {dropped} consumers without a usable service binding"
+            );
+        }
         // The control plane opens the certificate keys the console recorded
         // (sealed in Postgres). A certificate without a PEM key (none was
         // recorded, or the control plane could not open it) cannot be served.
