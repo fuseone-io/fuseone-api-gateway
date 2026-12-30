@@ -117,6 +117,15 @@ pub struct Consumer {
 /// one API is refused on every route of another, or of no service.
 pub const SERVICE_LABEL: &str = "_fuseone_service";
 
+/// The label of the developer portal subscription that manages a consumer.
+pub const SUBSCRIPTION_LABEL: &str = "_fuseone_subscription";
+
+/// What this data plane tells the control plane it enforces, by exact name:
+/// [`SERVICE_BINDING_CAPABILITY`] means [`Consumer::serves`] holds the
+/// [`SERVICE_LABEL`] binding.
+pub const SERVICE_BINDING_CAPABILITY: &str = "consumer-service-binding";
+pub const CAPABILITIES: &[&str] = &[];
+
 impl Consumer {
     pub fn new(username: &str) -> Self {
         Consumer {

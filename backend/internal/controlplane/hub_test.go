@@ -24,6 +24,8 @@ type fakeSource struct {
 	revs   map[uuid.UUID]int64
 	reads  int
 	builds int
+	// body, if set, is the configuration of env at rev.
+	body func(env uuid.UUID, rev int64) string
 }
 
 func (f *fakeSource) set(env uuid.UUID, rev int64) {
@@ -41,6 +43,9 @@ func (f *fakeSource) SnapshotSince(_ context.Context, env uuid.UUID, known int64
 		return repository.ConfigSnapshot{Revision: rev}, false, nil
 	}
 	f.builds++
+	if f.body != nil {
+		return repository.ConfigSnapshot{Revision: rev, JSON: json.RawMessage(f.body(env, rev))}, true, nil
+	}
 	return repository.ConfigSnapshot{Revision: rev, JSON: json.RawMessage(fmt.Sprintf(`{"rev":%d}`, rev))}, true, nil
 }
 

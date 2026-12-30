@@ -176,6 +176,22 @@ struct Cached {
     // References and file-backed managers are still usable offline.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unavailable_managers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bound_consumers: Vec<BoundConsumer>,
+}
+
+/// A consumer the cache keeps out of `config`.
+#[derive(Serialize, Deserialize)]
+struct BoundConsumer {
+    index: usize,
+    consumer: Box<RawValue>,
+}
+
+impl Cached {
+    /// The configuration with the bound consumers in their places.
+    fn joined(&self) -> Result<String, String> {
+        Ok(self.config.get().to_string())
+    }
 }
 
 /// Follows the control plane: what it sent last, and what is served.
@@ -433,6 +449,7 @@ async fn write_cache(
         environment: environment.to_string(),
         config: RawValue::from_string(config.to_owned()).map_err(|e| e.to_string())?,
         unavailable_managers: BTreeSet::new(),
+        bound_consumers: Vec::new(),
     };
     cached.strip_credentials()?;
     persist_cache(path, &cached).await
@@ -496,6 +513,10 @@ async fn watch(
         version: env!("CARGO_PKG_VERSION").to_string(),
         hostname: hostname(),
         stream_ports: crate::stream::allowed().to_string(),
+        capabilities: crate::plugins::CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
     };
     // Reports go on their own task: a slow control plane never holds the
     // next snapshot back. Ended with this stream.
@@ -2061,6 +2082,243 @@ mod tests {
 
         cp.push(&call, routes(8, &["a", "b"]));
         eventually(&store, &["a", "b"]);
+    }
+
+    /// An application, a subscription's consumer bound to svc-a, a
+    /// consumer bound by hand to svc-b and another application; with
+    /// `secrets`, a manager whose token is written inline.
+    fn bound_snapshot(revision: u64, secrets: bool) -> ConfigSnapshot {
+        let mut snap = routes(revision, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["consumers"] = serde_json::json!([
+            {"username": "app", "plugins": {"key-auth": {"key": "k-app"}}},
+            {"username": "dev-a", "labels": {"_fuseone_service": "svc-a", "_fuseone_subscription": "s1"},
+             "plugins": {"key-auth": {"key": "fo_bound_a"}}},
+            {"username": "partner", "labels": {"_fuseone_service": "svc-b"},
+             "plugins": {"key-auth": {"key": "k-bound-partner"}}},
+            {"username": "app2", "labels": {"team": "ops"}, "plugins": {"key-auth": {"key": "k-app2"}}}
+        ]);
+        if secrets {
+            config["secrets"] = serde_json::json!([
+                {"id": "vault/1", "uri": "https://v", "prefix": "kv", "token": "hvs.PLAIN"}
+            ]);
+        }
+        snap.config = serde_json::to_vec(&config).unwrap();
+        snap
+    }
+
+    /// What a data plane of an earlier version reads of a cache file.
+    #[derive(Deserialize)]
+    struct EarlierCache {
+        config: Box<RawValue>,
+    }
+
+    fn consumer_names(config: &str) -> Vec<String> {
+        Snapshot::from_json(config)
+            .unwrap()
+            .consumers
+            .iter()
+            .map(|c| c.username.clone())
+            .collect()
+    }
+
+    fn served_consumers(store: &Store) -> Vec<String> {
+        let mut names: Vec<_> = store.load().consumers.by_name.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The bound consumers are not in what an earlier version reads, which
+    /// does not enforce the binding; this version gets them back in place.
+    fn assert_split(text: &str) {
+        let earlier: EarlierCache = serde_json::from_str(text).unwrap();
+        assert!(
+            !earlier.config.get().contains("_fuseone_")
+                && !earlier.config.get().contains("k-bound"),
+            "an earlier version reads bound consumers: {}",
+            earlier.config.get()
+        );
+        assert_eq!(consumer_names(earlier.config.get()), ["app", "app2"]);
+        let cached: Cached = serde_json::from_str(text).unwrap();
+        assert_eq!(cached.bound_consumers.len(), 2);
+        assert_eq!(
+            consumer_names(&cached.joined().unwrap()),
+            ["app", "dev-a", "partner", "app2"]
+        );
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_watch_request_announces_the_service_binding() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(call.req.capabilities, ["consumer-service-binding"]);
+    }
+
+    #[tokio::test]
+    async fn the_cache_keeps_bound_consumers_out_of_what_an_earlier_version_reads() {
+        for secrets in [false, true] {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let snap = bound_snapshot(3, secrets);
+            write_cache(&path, 3, "prod", std::str::from_utf8(&snap.config).unwrap())
+                .await
+                .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_split(&text);
+            assert!(!text.contains("hvs.PLAIN"), "a manager's token cached");
+            let cached: Cached = serde_json::from_str(&text).unwrap();
+            assert_eq!(cached.unavailable_managers.len(), usize::from(secrets));
+            assert_eq!(mode(&path), 0o600);
+        }
+    }
+
+    #[test]
+    fn recomposing_keeps_the_valid_bindings_in_their_places() {
+        let raw = |v: serde_json::Value| RawValue::from_string(v.to_string()).unwrap();
+        let cached = Cached {
+            revision: 1,
+            environment: "prod".into(),
+            config: raw(serde_json::json!({"consumers": [
+                {"username": "app"}, {"username": "app2"}
+            ]})),
+            unavailable_managers: BTreeSet::new(),
+            bound_consumers: vec![
+                BoundConsumer {
+                    index: 1,
+                    consumer: raw(serde_json::json!(
+                    {"username": "dev-a", "labels": {"_fuseone_service": "svc-a"}})),
+                },
+                BoundConsumer {
+                    index: 2,
+                    consumer: raw(serde_json::json!(
+                    {"username": "empty", "labels": {"_fuseone_service": ""}})),
+                },
+                BoundConsumer {
+                    index: 2,
+                    consumer: raw(serde_json::json!(
+                    {"username": "orphan", "labels": {"_fuseone_subscription": "s"}})),
+                },
+                BoundConsumer {
+                    index: 3,
+                    consumer: raw(serde_json::json!("not a consumer")),
+                },
+                BoundConsumer {
+                    index: 9,
+                    consumer: raw(serde_json::json!(
+                    {"username": "partner", "labels": {"_fuseone_service": "svc-b"}})),
+                },
+            ],
+        };
+        assert_eq!(
+            consumer_names(&cached.joined().unwrap()),
+            ["app", "dev-a", "app2", "partner"]
+        );
+    }
+
+    #[test]
+    fn upgrading_offline_moves_bound_consumers_out_of_the_previous_versions_cache() {
+        for secrets in [false, true] {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&bound_snapshot(7, secrets).config).unwrap();
+            let old = serde_json::json!({"revision": 7, "environment": "prod", "config": config});
+            std::fs::write(&path, old.to_string()).unwrap();
+
+            let store =
+                start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(
+                served_consumers(&store),
+                ["app", "app2", "dev-a", "partner"]
+            );
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_split(&text);
+            assert!(!text.contains("hvs.PLAIN"));
+            assert_eq!(mode(&path), 0o600);
+        }
+    }
+
+    #[test]
+    fn upgrading_online_rewrites_the_previous_versions_cache() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let config: serde_json::Value =
+            serde_json::from_slice(&bound_snapshot(7, false).config).unwrap();
+        let old = serde_json::json!({"revision": 7, "environment": "prod", "config": config});
+        std::fs::write(&path, old.to_string()).unwrap();
+
+        let cp = Server::start(&pki, Some(bound_snapshot(8, true)));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(
+            served_consumers(&store),
+            ["app", "app2", "dev-a", "partner"]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_split(&text);
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(cached.revision, 8);
+        assert!(!text.contains("hvs.PLAIN"));
+    }
+
+    /// A revision the cache cannot take is still served; the cache it
+    /// replaces is dropped, so a restart never serves an older revision,
+    /// a key since removed or a bound consumer inline.
+    #[test]
+    fn a_failed_cache_write_drops_the_previous_cache_and_still_serves() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let mut cp = Server::start(&pki, Some(bound_snapshot(7, false)));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert!(path.exists());
+        // The temporary file cannot be created.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let mut next = bound_snapshot(8, false);
+        let mut config: serde_json::Value = serde_json::from_slice(&next.config).unwrap();
+        config["consumers"].as_array_mut().unwrap().remove(1);
+        next.config = serde_json::to_vec(&config).unwrap();
+        cp.push(&call, next);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while served_consumers(&store) != ["app", "app2", "partner"] {
+            assert!(
+                Instant::now() < deadline,
+                "serving {:?}",
+                served_consumers(&store)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!path.exists(), "the previous cache is kept");
+    }
+
+    /// A cache of an earlier version with bound consumers inline that
+    /// cannot be rewritten is not served, and is removed: the start fails
+    /// instead, and an earlier version started next finds no cache.
+    #[test]
+    fn a_previous_versions_cache_that_cannot_be_rewritten_is_not_served() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let config: serde_json::Value =
+            serde_json::from_slice(&bound_snapshot(7, false).config).unwrap();
+        let old = serde_json::json!({"revision": 7, "environment": "prod", "config": config});
+        std::fs::write(&path, old.to_string()).unwrap();
+        // The temporary file cannot be created.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let started = start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500)));
+        assert!(
+            started.is_err(),
+            "a cache with bound consumers inline was served"
+        );
+        assert!(
+            !path.exists(),
+            "the cache with bound consumers inline is kept"
+        );
     }
 
     #[test]
