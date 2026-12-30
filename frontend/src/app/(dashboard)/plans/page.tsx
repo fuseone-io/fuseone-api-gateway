@@ -52,7 +52,7 @@ export default function PlansPage() {
   const t = useTranslations("plans")
   const tc = useTranslations("common")
   const [plans, setPlans] = useState<APISIXConsumerGroup[]>([])
-  const [memberCounts, setMemberCounts] = useState<Record<string, number>>({})
+  const [memberCounts, setMemberCounts] = useState(() => new Map<string, number>())
   const [loading, setLoading] = useState(true)
   const [deleteId, setDeleteId] = useState<string | null>(null)
   const [search, setSearch] = useState("")
@@ -67,9 +67,9 @@ export default function PlansPage() {
       const planItems = (plansData?.list || []).map((n) => n.value as APISIXConsumerGroup)
       const consumerItems = (consumersData?.list || []).map((n) => n.value as APISIXConsumer)
 
-      const counts: Record<string, number> = {}
+      const counts = new Map<string, number>()
       for (const c of consumerItems) {
-        if (c.group_id) counts[c.group_id] = (counts[c.group_id] || 0) + 1
+        if (c.group_id) counts.set(c.group_id, (counts.get(c.group_id) ?? 0) + 1)
       }
       setMemberCounts(counts)
       setPlans(planItems)
@@ -101,7 +101,7 @@ export default function PlansPage() {
   }
 
   // The gateway refuses to delete a plan a consumer belongs to.
-  const deleteMembers = deleteId ? memberCounts[deleteId] || 0 : 0
+  const deleteMembers = deleteId ? memberCounts.get(deleteId) ?? 0 : 0
 
   const filtered = useMemo(() => {
     if (!search) return plans
@@ -192,7 +192,7 @@ export default function PlansPage() {
                     </Badge>
                   </TableCell>
                   <TableCell className="text-sm">
-                    {t("memberCount", { count: memberCounts[plan.id || ""] || 0 })}
+                    {t("memberCount", { count: memberCounts.get(plan.id || "") ?? 0 })}
                   </TableCell>
                   <TableCell>
                     <DropdownMenu>

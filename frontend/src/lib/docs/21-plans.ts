@@ -14,7 +14,7 @@ export const plansCategory: DocCategory = {
       slug: "visao-geral-planos",
       title: "Visão Geral de Planos",
       description:
-        "Entenda como planos agrupam consumidores, em que ordem suas políticas valem e de quem um limite conta as requisições.",
+        "Veja como os planos agrupam consumidores, quais políticas prevalecem e como os limites são contados.",
       icon: "CreditCard",
       tags: ["planos", "consumer-groups", "rate-limit", "políticas", "overview"],
       content: [
@@ -43,7 +43,7 @@ Criar ou editar um plano exige a permissão \`consumers:write\`.`,
         {
           id: "como-funciona",
           title: "Como Funciona",
-          body: `O API Gateway aplica as políticas do plano depois que a autenticação da rota identifica a aplicação. Uma rota sem plugin de autenticação não identifica a aplicação, e o plano não vale nela.
+          body: `Para aplicar as políticas do plano, o gateway precisa identificar a aplicação antes de combinar as políticas do consumidor com as da rota. A autenticação pode vir de uma regra global, de um fluxo \`pre\` ou da própria rota. Uma autenticação feita somente no fluxo \`post\` ocorre depois dessa combinação.
 
 **Quando o mesmo plugin está em vários lugares**, a configuração do consumidor prevalece sobre a do plano, e a do plano prevalece sobre a da rota. Por exemplo, um \`limit-count\` no plano substitui o \`limit-count\` da rota para os membros do plano.
 
@@ -51,15 +51,15 @@ Um membro que aponta para um plano inexistente recebe 503.`,
         },
         {
           id: "quem-conta",
-          title: "De Quem um Limite Conta as Requisições",
-          body: `Um limite conta as requisições pela **chave** (\`key\`) configurada no próprio plugin, e não pelo plano.
+          title: "Como o Gateway Conta as Requisições",
+          body: `Dentro da política do plano, a **chave** (\`key\`) do plugin determina quais requisições usam o mesmo contador.
 
 - \`remote_addr\` — o endereço IP do cliente. É o valor que o console sugere. Aplicações atrás do mesmo endereço dividem o mesmo limite.
 - \`consumer_name\` — a aplicação autenticada. Cada membro do plano tem o seu contador.
 
 O \`limit-req\` exige uma \`key\`. No \`limit-count\` com uma única janela, sem \`key\` vale \`remote_addr\`.
 
-Com \`consumer_name\`, as requisições da mesma aplicação ainda somam entre as rotas que usam a mesma política do plano. Para cotas independentes por rota, configure o limite na rota, sem uma política do plano que a substitua.
+Com \`consumer_name\`, as requisições da mesma aplicação se somam entre as rotas que usam a mesma política do plano. Para cotas independentes, configure o limite em cada rota, sem um grupo de contadores compartilhado nem uma política do plano ou do consumidor que o substitua.
 
 **Onde o contador fica:**
 
@@ -79,7 +79,7 @@ Com \`consumer_name\`, as requisições da mesma aplicação ainda somam entre a
 
 Esse exemplo permite a cada aplicação 10.000 requisições por janela de 24 horas, em cada instância do gateway.
 
-> **Atenção:** Trocar a chave de um plano em uso muda de quem as requisições são contadas. Revise os limites existentes antes de alterá-los.`,
+> **Atenção:** Trocar a chave altera quais requisições dividem o limite. Revise as cotas dos planos em uso antes da mudança.`,
         },
       ],
     },
@@ -98,9 +98,9 @@ Esse exemplo permite a cada aplicação 10.000 requisições por janela de 24 ho
 
 1. Acesse **Planos** no menu lateral
 2. Clique em **Novo Plano**
-3. Preencha o **ID** e a **Descrição**
+3. Em **Nome**, informe o ID do plano. Preencha a **Descrição** se desejar.
 4. Adicione as políticas desejadas
-5. Salve o plano
+5. Clique em **Criar Plano**.
 
 Crie o plano em cada ambiente onde as APIs que o oferecem estão publicadas, com o mesmo ID.
 
@@ -125,20 +125,21 @@ Crie o plano em cada ambiente onde as APIs que o oferecem estão publicadas, com
         {
           id: "vinculando-aplicacoes",
           title: "Atribuindo Aplicações",
-          body: `Uma aplicação entra num plano de duas formas:
+          body: `Há três formas de vincular uma aplicação a um plano.
 
 - **À mão** — em **Aplicações**, edite a aplicação e escolha o **Plano**. Para tirá-la do plano, escolha **Sem plano**.
-- **Por uma assinatura** — ao aprovar uma assinatura com plano, o backend aplica o plano à aplicação em cada ambiente onde a API está publicada. O plano vale para a aplicação inteira, em toda rota que a identifica. Um plano atribuído à mão é mantido: a assinatura não o substitui.
+- **Assinatura do console** — a aprovação com plano atribui o plano à aplicação nos ambientes de publicação ou, antes da primeira publicação, no ambiente padrão. O backend mantém um plano já atribuído à mão. A aplicação continua usando as próprias credenciais. A assinatura, por si só, não controla o acesso às rotas.
+- **Assinatura do portal** — a aprovação permite ao desenvolvedor gerar a chave. Com a chave emitida, o backend configura uma aplicação própria da assinatura nos ambientes onde a API está publicada.
 
-Uma mudança de plano ou de políticas vale quando o gateway recebe a nova configuração. O console mostra as atualizações pendentes, e o backend tenta de novo a cada minuto.`,
+A aplicação usa o mesmo plano em todas as rotas que a identificam nessa etapa do processamento. As mudanças entram em vigor quando o gateway recebe a nova configuração. A cada minuto, o backend tenta sincronizar as atribuições pendentes das assinaturas.`,
         },
         {
           id: "excluindo-plano",
           title: "Excluindo um Plano",
-          body: `Um plano não pode ser excluído enquanto houver aplicações nele. O console mostra quantas aplicações pertencem ao plano e não oferece a exclusão nesse caso.
+          body: `Um plano não pode ser excluído enquanto houver aplicações nele. O diálogo mostra a contagem e desabilita a confirmação nesse caso.
 
-1. Mova para outro plano as aplicações que você atribuiu à mão.
-2. Para as aplicações gerenciadas por assinaturas, altere essas assinaturas e espere o gateway refletir a mudança.
+1. Para as aplicações atribuídas à mão, escolha outro plano ou **Sem plano**.
+2. Suspenda ou revogue as assinaturas que ainda atribuem o plano e aguarde a atualização dos ambientes. Se várias assinaturas mantêm o vínculo, trate todas.
 3. Exclua o plano.
 
 Tirar um plano da oferta de uma API impede novos pedidos dele, mas não encerra as assinaturas ativas.`,
@@ -154,7 +155,7 @@ Tirar um plano da oferta de uma API impede novos pedidos dele, mas não encerra 
 | Cota diária | \`limit-count.count\` com \`time_window: 86400\` |
 | Cota mensal | \`limit-count.count\` com uma janela de 28 a 31 dias, em segundos |
 
-Os números ausentes aparecem como "não especificado". Uma taxa abaixo de uma requisição por segundo pode valer sem aparecer no cartão.`,
+O portal indica “Limite de taxa não informado”, “Cota diária não informada” ou “Cota mensal não informada” quando falta o respectivo número. Uma taxa abaixo de uma requisição por segundo pode valer sem aparecer no cartão.`,
         },
         {
           id: "boas-praticas",

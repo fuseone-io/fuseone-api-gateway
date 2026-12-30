@@ -47,11 +47,11 @@ As páginas da própria conta exigem \`portal:read\`. Pedir uma assinatura e ger
 - **Detalhes da API** — nome, versão, descrição, categorias e os planos oferecidos, com os limites de cada um.
 - **Documentação** — gerada a partir da especificação OpenAPI da API, com os endpoints agrupados pela primeira tag. A opção **Mostrar Try-It** envia uma requisição do próprio navegador para o primeiro endereço de \`servers\` da especificação, com a chave informada no header \`apikey\`.
 - **Painel** — quantas assinaturas ativas e chaves o desenvolvedor tem.
-- **Assinaturas** — a API, o plano, o estado de cada pedido e a geração da chave.
+- **Assinaturas** — a API, o plano, o estado de cada pedido e um atalho para a página de chaves.
 - **Chaves** — gerar ou girar a chave de cada assinatura ativa.
 - **Configurações** — o nome e o e-mail da conta.
 
-> **Nota:** O portal não tem métricas de uso nem aplicações criadas pelo desenvolvedor. Cada assinatura aprovada tem uma chave própria.`,
+> **Nota:** O portal não tem métricas de uso nem aplicações criadas pelo desenvolvedor. A aprovação permite que o desenvolvedor gere uma chave própria para aquela assinatura.`,
         },
       ],
     },
@@ -97,9 +97,9 @@ Para atualizar a documentação, salve a nova versão da especificação no mesm
 
 - Cada plano escolhido precisa existir em todos os ambientes onde a API está publicada, ou no ambiente padrão antes da primeira publicação. O diálogo marca os planos que faltam no ambiente atual.
 - O portal lê os detalhes dos planos no ambiente padrão, se a API estiver publicada nele ou ainda não tiver publicações. Caso contrário, usa o primeiro ambiente de publicação pela ordem dos UUIDs. Mantenha as políticas iguais em todos os ambientes.
-- Tirar um plano da oferta impede novos pedidos dele. As assinaturas ativas continuam até um administrador suspendê-las ou revogá-las.
+- Tirar um plano da oferta impede novos pedidos dele. As assinaturas ativas continuam. Para aprovar um pedido pendente ou reativar uma assinatura suspensa, a API precisa voltar a oferecer o plano.
 
-Veja **Planos de Consumo** para os limites e de quem eles contam as requisições.`,
+Veja **Planos de Consumo** para entender como os limites são contados.`,
         },
       ],
     },
@@ -121,11 +121,11 @@ Veja **Planos de Consumo** para os limites e de quem eles contam as requisiçõe
 | Usuário | Obrigatório, de 3 a 50 caracteres |
 | E-mail | Obrigatório e válido, até 255 caracteres |
 | Senha | Obrigatória, com pelo menos 8 caracteres |
-| Nome | Opcional, até 255 caracteres |
+| Nome completo | Obrigatório no formulário, até 255 caracteres |
 
-A conta fica ativa na hora, com o papel \`developer\`, e o desenvolvedor já entra no portal. Não há verificação de e-mail nem aprovação do cadastro.
+A conta fica ativa na hora, com o papel \`developer\`. O portal tenta iniciar a sessão em seguida. Se necessário, entre com o usuário e a senha cadastrados. O cadastro dispensa verificação de e-mail e aprovação.
 
-O portal entra com usuário e senha. Um administrador pode desativar a conta em **Configurações > Usuários**.`,
+Um administrador pode desativar a conta em **Configurações > Usuários**.`,
         },
         {
           id: "subscricoes",
@@ -151,18 +151,18 @@ Uma assinatura \`pending\`, \`active\` ou \`suspended\` impede o mesmo desenvolv
 - O portal mostra a chave uma única vez. O backend guarda uma cópia selada. A configuração do gateway contém a chave em texto legível.
 - A chave vai no header \`apikey\`, a menos que a API indique outro.
 - **Rotacionar chave** gera uma chave nova. A anterior deixa de valer à medida que cada ambiente recebe a nova.
-- A chave só funciona nas rotas com \`key-auth\`. Assinar não acrescenta esse plugin às rotas.
+- A chamada precisa passar por \`key-auth\` para o gateway reconhecer a chave. Assinar não configura a autenticação.
 
 \`\`\`
 curl https://api.exemplo.com/v1/produtos \\
   -H "apikey: sua-chave-aqui"
 \`\`\`
 
-Cada assinatura tem um consumer próprio, \`dev-<id da assinatura>\`, criado em cada ambiente onde a API está publicada, com o plano da assinatura. Numa rota de outra API, o gateway recusa esse consumer com 403.
+Ao gerar a chave, o backend configura um consumer próprio da assinatura (\`dev-<id da assinatura>\`) com o plano escolhido em cada ambiente onde a API está publicada. Se não houver publicação, a chave fica guardada para a implantação. Quando o gateway identifica esse consumer em uma rota de outra API, responde com 403.
 
 | Evento | Efeito na chave |
 |--------|-----------------|
-| Assinatura suspensa | Os consumers saem; a reativação os devolve com a mesma chave |
+| Assinatura suspensa | Os consumers saem. Se a chave foi emitida e continua guardada, a reativação volta a usá-la |
 | Assinatura revogada | A chave é apagada |
 | Conta desativada | As assinaturas ativas ficam \`suspended\` e as chaves são apagadas |
 
