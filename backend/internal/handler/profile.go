@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/pquerna/otp/totp"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
@@ -87,7 +88,36 @@ type changePasswordRequest struct {
 	NewPassword     string `json:"new_password" binding:"required,min=6"`
 }
 
-// ChangePassword changes the current user's password after verifying the current one.
+// account is the signed-in user, read for a change: false when it was
+// answered instead (404 when gone, a generic 500 when it cannot be read).
+func (h *ProfileHandler) account(c *gin.Context, userID uuid.UUID, action string) (*model.User, bool) {
+	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
+	if err != nil {
+		h.failed(c, userID, action, err)
+		return nil, false
+	}
+	if user == nil {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
+		return nil, false
+	}
+	return user, true
+}
+
+// failed answers an internal failure of action in general terms, its
+// detail in the server's log alone.
+func (h *ProfileHandler) failed(c *gin.Context, userID uuid.UUID, action string, err error) {
+	h.logger.Error("profile: failed to "+action, zap.String("user", userID.String()), zap.Error(err))
+	c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Failed to "+action))
+}
+
+// changedMeanwhile answers a change refused because the account changed
+// since it was read: nothing was written.
+func changedMeanwhile(c *gin.Context) {
+	c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", "Your account changed meanwhile. Reload and try again."))
+}
+
+// ChangePassword changes the current user's password after verifying the
+// current one, and ends the user's sessions with it: both or neither.
 func (h *ProfileHandler) ChangePassword(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -101,9 +131,8 @@ func (h *ProfileHandler) ChangePassword(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
+	user, ok := h.account(c, userID, "change the password")
+	if !ok {
 		return
 	}
 
@@ -119,17 +148,21 @@ func (h *ProfileHandler) ChangePassword(c *gin.Context) {
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Failed to hash password"))
+		h.failed(c, userID, "change the password", err)
 		return
 	}
 
-	if err := h.userRepo.UpdatePassword(c.Request.Context(), userID, string(hash)); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+	// Only in place of the hash verified, and with the end of every
+	// session: a password changed meanwhile is never overwritten.
+	err = h.userRepo.ChangePassword(c.Request.Context(), userID, *user.PasswordHash, string(hash))
+	if errors.Is(err, repository.ErrAccountChanged) {
+		changedMeanwhile(c)
 		return
 	}
-
-	// Revoke all refresh tokens for security
-	h.userRepo.RevokeAllUserTokens(c.Request.Context(), userID)
+	if err != nil {
+		h.failed(c, userID, "change the password", err)
+		return
+	}
 
 	idStr := userID.String()
 	h.audit.LogSuccess(c, "change_password", "profile", &idStr, "")
@@ -145,9 +178,8 @@ func (h *ProfileHandler) TOTPSetup(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
+	user, ok := h.account(c, userID, "set up 2FA")
+	if !ok {
 		return
 	}
 
@@ -166,13 +198,19 @@ func (h *ProfileHandler) TOTPSetup(c *gin.Context) {
 		AccountName: accountName,
 	})
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Failed to generate TOTP key"))
+		h.failed(c, userID, "set up 2FA", err)
 		return
 	}
 
-	// Store secret but keep disabled until verified
-	if err := h.userRepo.UpdateTOTP(c.Request.Context(), userID, key.Secret(), false); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+	// Store secret but keep disabled until verified; never over a TOTP
+	// enabled meanwhile.
+	stored, err := h.userRepo.SetTOTPSecret(c.Request.Context(), userID, key.Secret())
+	if err != nil {
+		h.failed(c, userID, "set up 2FA", err)
+		return
+	}
+	if !stored {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "2FA is already enabled. Disable it first to reconfigure."))
 		return
 	}
 
@@ -200,9 +238,8 @@ func (h *ProfileHandler) TOTPEnable(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
+	user, ok := h.account(c, userID, "enable 2FA")
+	if !ok {
 		return
 	}
 
@@ -221,8 +258,14 @@ func (h *ProfileHandler) TOTPEnable(c *gin.Context) {
 		return
 	}
 
-	if err := h.userRepo.UpdateTOTP(c.Request.Context(), userID, user.TOTPSecret, true); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+	// Only the secret the code was checked against, still not enabled.
+	enabled, err := h.userRepo.EnableTOTP(c.Request.Context(), userID, user.TOTPSecret)
+	if err != nil {
+		h.failed(c, userID, "enable 2FA", err)
+		return
+	}
+	if !enabled {
+		changedMeanwhile(c)
 		return
 	}
 
@@ -250,9 +293,8 @@ func (h *ProfileHandler) TOTPDisable(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
+	user, ok := h.account(c, userID, "disable 2FA")
+	if !ok {
 		return
 	}
 
@@ -271,8 +313,14 @@ func (h *ProfileHandler) TOTPDisable(c *gin.Context) {
 		return
 	}
 
-	if err := h.userRepo.UpdateTOTP(c.Request.Context(), userID, "", false); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+	// Only while the password is the one just verified.
+	disabled, err := h.userRepo.DisableTOTP(c.Request.Context(), userID, *user.PasswordHash)
+	if err != nil {
+		h.failed(c, userID, "disable 2FA", err)
+		return
+	}
+	if !disabled {
+		changedMeanwhile(c)
 		return
 	}
 

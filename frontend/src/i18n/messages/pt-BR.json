@@ -1564,6 +1564,8 @@
     "twoFactorEnabledToast": "Autenticação de dois fatores ativada",
     "twoFactorDisabledToast": "Autenticação de dois fatores desativada",
     "failedSetup2FA": "Falha ao configurar 2FA",
+    "failedEnable2FA": "Falha ao ativar 2FA",
+    "failedDisable2FA": "Falha ao desativar 2FA",
     "invalidCode": "Código inválido",
     "invalidPassword": "Senha inválida",
     "language": "Idioma",

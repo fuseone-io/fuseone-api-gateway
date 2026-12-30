@@ -189,10 +189,65 @@ func (r *UserRepository) UpdateLastLogin(ctx context.Context, id uuid.UUID) erro
 	return err
 }
 
-func (r *UserRepository) UpdateTOTP(ctx context.Context, id uuid.UUID, secret string, enabled bool) error {
-	_, err := r.pool.Exec(ctx, "UPDATE users SET totp_secret = $2, totp_enabled = $3, updated_at = NOW() WHERE id = $1",
-		id, secret, enabled)
-	return err
+// ErrAccountChanged: the account is no longer as it was read; nothing
+// was written.
+var ErrAccountChanged = errors.New("the account changed meanwhile")
+
+// ChangePassword sets the password hash next in place of current, and
+// ends every session of the user, in one transaction: both or neither.
+// ErrAccountChanged when the hash is no longer current.
+func (r *UserRepository) ChangePassword(ctx context.Context, id uuid.UUID, current, next string) error {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
+	tag, err := tx.Exec(ctx, `UPDATE users SET password_hash = $3, updated_at = NOW()
+		WHERE id = $1 AND password_hash = $2`, id, current, next)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrAccountChanged
+	}
+	if _, err := tx.Exec(ctx, revokeUserTokens, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// SetTOTPSecret stores secret, not enabled yet, unless TOTP is enabled
+// (false: nothing written).
+func (r *UserRepository) SetTOTPSecret(ctx context.Context, id uuid.UUID, secret string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET totp_secret = $2, totp_enabled = FALSE, updated_at = NOW()
+		WHERE id = $1 AND NOT totp_enabled`, id, secret)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// EnableTOTP enables TOTP with secret, only while secret is the one stored
+// and TOTP is not enabled (false: nothing written).
+func (r *UserRepository) EnableTOTP(ctx context.Context, id uuid.UUID, secret string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET totp_enabled = TRUE, updated_at = NOW()
+		WHERE id = $1 AND totp_secret = $2 AND totp_secret <> '' AND NOT totp_enabled`, id, secret)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
+// DisableTOTP disables TOTP and drops its secret, only while it is enabled
+// and the password hash is passwordHash, the one verified (false: nothing
+// written).
+func (r *UserRepository) DisableTOTP(ctx context.Context, id uuid.UUID, passwordHash string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET totp_secret = '', totp_enabled = FALSE, updated_at = NOW()
+		WHERE id = $1 AND totp_enabled AND password_hash = $2`, id, passwordHash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 func (r *UserRepository) Delete(ctx context.Context, id uuid.UUID) error {
@@ -375,7 +430,9 @@ func (r *UserRepository) RevokeRefreshToken(ctx context.Context, tokenHash strin
 	return err
 }
 
+const revokeUserTokens = "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL"
+
 func (r *UserRepository) RevokeAllUserTokens(ctx context.Context, userID uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL", userID)
+	_, err := r.pool.Exec(ctx, revokeUserTokens, userID)
 	return err
 }

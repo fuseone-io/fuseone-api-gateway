@@ -117,6 +117,17 @@ export default function ProfileContent() {
     } finally { setSaving(false) }
   }
 
+  // A refusal of the API keeps its reason; a failure (5xx, a network
+  // error, an answer that is not JSON) is told in the console's words.
+  const failure = (err: unknown, fallback: string) => {
+    if (isEnvironmentChange(err)) return
+    if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+      toast.error(err.message)
+    } else {
+      toast.error(fallback)
+    }
+  }
+
   const canChangePassword = currentPassword && newPassword && confirmPassword && newPassword.length >= 6
 
   const handleChangePassword = async () => {
@@ -132,7 +143,7 @@ export default function ProfileContent() {
       setConfirmPassword("")
       toast.success(t("passwordChanged"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedChangePassword"))
+      failure(err, t("failedChangePassword"))
     } finally { setChangingPassword(false) }
   }
 
@@ -144,7 +155,7 @@ export default function ProfileContent() {
       setTotpUrl(data.url)
       setTotpSetupMode(true)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedSetup2FA"))
+      failure(err, t("failedSetup2FA"))
     } finally { setTotpLoading(false) }
   }
 
@@ -160,7 +171,7 @@ export default function ProfileContent() {
       setTotpUrl("")
       toast.success(t("twoFactorEnabledToast"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("invalidCode"))
+      failure(err, t("failedEnable2FA"))
     } finally { setTotpLoading(false) }
   }
 
@@ -174,7 +185,7 @@ export default function ProfileContent() {
       setDisablePassword("")
       toast.success(t("twoFactorDisabledToast"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("invalidPassword"))
+      failure(err, t("failedDisable2FA"))
     } finally { setTotpLoading(false) }
   }
 
