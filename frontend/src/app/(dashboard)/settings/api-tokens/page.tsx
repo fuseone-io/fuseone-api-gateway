@@ -153,8 +153,10 @@ function OwnerTokens({ requested, retry }: { requested: string | null; retry: ()
   // the session alone.
   const canManage = owner.kind === "self" || (!!other && holds(mine, "users:write"))
   const inactive = me?.is_active === false || other?.user.is_active === false
-  const canIssue = canManage && !inactive && !failed
-  const grantable = grantablePermissions(mine, other ? other.permissions : mine)
+  // Older servers only return permissions. An explicit empty grant stays empty.
+  const issuer = me?.api_token_grants ?? mine
+  const canIssue = canManage && !inactive && !failed && (!other || holds(issuer, "users:write"))
+  const grantable = grantablePermissions(issuer, other ? other.permissions : mine)
   const ready = owner.kind === "self" || owner.kind === "other"
 
   return (

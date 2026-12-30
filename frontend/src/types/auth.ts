@@ -16,6 +16,8 @@ export interface User {
   updated_at: string
   /** From /auth/me: the permissions the session acts with. */
   permissions?: string[]
+  /** From /auth/me: what this session and the current issuer role both grant. */
+  api_token_grants?: string[]
 }
 
 export interface TokenResponse {
