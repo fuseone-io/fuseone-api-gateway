@@ -129,6 +129,10 @@ type AuthConfig struct {
 	JWTSecret         string `mapstructure:"jwt_secret"`
 	JWTExpiryMinutes  int    `mapstructure:"jwt_expiry_minutes"`
 	RefreshExpiryDays int    `mapstructure:"refresh_expiry_days"`
+	// OAuthRedirectURIs are the console callback addresses that an OAuth
+	// sign-in may return to, compared exactly. With none, OAuth sign-in is
+	// refused.
+	OAuthRedirectURIs []string `mapstructure:"oauth_redirect_uris"`
 }
 
 func Load() (*Config, error) {
@@ -161,6 +165,7 @@ func Load() (*Config, error) {
 	v.SetDefault("auth.jwt_secret", "")
 	v.SetDefault("auth.jwt_expiry_minutes", 60)
 	v.SetDefault("auth.refresh_expiry_days", 30)
+	v.SetDefault("auth.oauth_redirect_uris", []string{})
 
 	// Secrets defaults
 	v.SetDefault("secrets.encryption_key", "")
@@ -199,6 +204,7 @@ func Load() (*Config, error) {
 	v.BindEnv("auth.jwt_secret", "JWT_SECRET")
 	v.BindEnv("auth.jwt_expiry_minutes", "JWT_EXPIRY_MINUTES")
 	v.BindEnv("auth.refresh_expiry_days", "REFRESH_EXPIRY_DAYS")
+	v.BindEnv("auth.oauth_redirect_uris", "OAUTH_REDIRECT_URIS")
 	v.BindEnv("server.port", "SERVER_PORT")
 	v.BindEnv("server.cors_origins", "SERVER_CORS_ORIGINS")
 	v.BindEnv("secrets.encryption_key", "SECRET_ENCRYPTION_KEY")

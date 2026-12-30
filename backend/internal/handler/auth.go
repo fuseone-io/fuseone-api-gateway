@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
@@ -18,10 +19,11 @@ type AuthHandler struct {
 	authService *service.AuthService
 	userRepo    *repository.UserRepository
 	audit       *middleware.AuditLogger
+	logger      *zap.Logger
 }
 
-func NewAuthHandler(authService *service.AuthService, userRepo *repository.UserRepository, audit *middleware.AuditLogger) *AuthHandler {
-	return &AuthHandler{authService: authService, userRepo: userRepo, audit: audit}
+func NewAuthHandler(authService *service.AuthService, userRepo *repository.UserRepository, audit *middleware.AuditLogger, logger *zap.Logger) *AuthHandler {
+	return &AuthHandler{authService: authService, userRepo: userRepo, audit: audit, logger: logger}
 }
 
 func (h *AuthHandler) Login(c *gin.Context) {
@@ -33,7 +35,7 @@ func (h *AuthHandler) Login(c *gin.Context) {
 
 	resp, err := h.authService.Login(c.Request.Context(), req)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, model.NewErrorResponse("UNAUTHORIZED", err.Error()))
+		signInFailed(c, h.logger, err, http.StatusUnauthorized, "")
 		return
 	}
 
@@ -51,7 +53,7 @@ func (h *AuthHandler) Refresh(c *gin.Context) {
 
 	resp, err := h.authService.RefreshAccessToken(c.Request.Context(), req.RefreshToken)
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, model.NewErrorResponse("UNAUTHORIZED", err.Error()))
+		signInFailed(c, h.logger, err, http.StatusUnauthorized, "")
 		return
 	}
 

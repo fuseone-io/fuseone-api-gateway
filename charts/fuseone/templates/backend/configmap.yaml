@@ -14,6 +14,9 @@ data:
   JWT_EXPIRY_MINUTES: {{ .Values.backend.config.jwtExpiryMinutes | quote }}
   REFRESH_EXPIRY_DAYS: {{ .Values.backend.config.refreshExpiryDays | quote }}
   SERVER_CORS_ORIGINS: {{ .Values.backend.config.corsOrigins | quote }}
+  {{- with .Values.backend.config.oauthRedirectURIs }}
+  OAUTH_REDIRECT_URIS: {{ . | quote }}
+  {{- end }}
   DEBUG_ENABLED: {{ .Values.backend.config.debugEnabled | quote }}
   DEBUG_RETENTION_HOURS: {{ .Values.backend.config.debugRetentionHours | quote }}
   DEBUG_MAX_ROWS: {{ .Values.backend.config.debugMaxRows | quote }}

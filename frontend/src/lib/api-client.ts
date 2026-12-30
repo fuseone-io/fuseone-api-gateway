@@ -55,7 +55,11 @@ export function isConflict(err: unknown): boolean {
   return err instanceof ApiError && err.status === 409
 }
 
-async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  options: RequestInit = {},
+  authStep?: "login" | "confirm-link" | "callback",
+): Promise<T> {
   const token = getToken()
   const headers: HeadersInit = {
     "Content-Type": "application/json",
@@ -86,6 +90,20 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   })
 
   if (res.status === 401) {
+    // A public sign-in step says nothing about the current session. The
+    // protected link endpoint also checks the owner's password and TOTP.
+    if (authStep) {
+      const problem = await res.json().catch(() => null)
+      const reason = problem?.error?.message
+      const confirmation = ["invalid credentials", "totp_required", "invalid TOTP code"]
+      if (authStep === "callback") {
+        throw new ApiError("Authentication failed", 401)
+      }
+      if (confirmation.includes(reason) || (authStep === "login" && reason === "account is disabled")) {
+        throw new ApiError(reason, 401, problem?.error?.code)
+      }
+      if (authStep === "login") throw new ApiError("Unauthorized", 401)
+    }
     clearTokens()
     if (typeof window !== "undefined") {
       window.location.href = "/login"
@@ -135,7 +153,7 @@ export const api = {
     request<{ data: import("@/types/auth").TokenResponse }>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password, ...(totp_code ? { totp_code } : {}) }),
-    }).then((r) => {
+    }, "login").then((r) => {
       setToken(r.data.access_token)
       setRefreshToken(r.data.refresh_token)
       return r.data
@@ -903,13 +921,20 @@ export const api = {
     request<{ data: import("@/types/oauth").PublicOAuthProvider[] }>("/api/auth/oauth/providers").then((r) => r.data),
 
   oauthAuthorize: (provider: string, redirectUri: string) =>
-    request<{ data: { url: string; state: string } }>(`/api/auth/oauth/${provider}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`).then((r) => r.data),
+    request<{ data: { url: string; state: string; binding: string } }>(`/api/auth/oauth/${provider}/authorize?redirect_uri=${encodeURIComponent(redirectUri)}`).then((r) => r.data),
 
-  oauthCallback: (provider: string, code: string, state: string, redirectUri: string) =>
+  // Starts linking an identity provider to the signed-in account.
+  oauthLink: (provider: string, redirectUri: string, password: string, totpCode?: string) =>
+    request<{ data: { url: string; state: string; binding: string } }>(`/api/auth/oauth/${provider}/link`, {
+      method: "POST",
+      body: JSON.stringify({ redirect_uri: redirectUri, password, totp_code: totpCode }),
+    }, "confirm-link").then((r) => r.data),
+
+  oauthCallback: (provider: string, code: string, state: string, binding: string, redirectUri: string) =>
     request<{ data: import("@/types/auth").TokenResponse }>(`/api/auth/oauth/${provider}/callback`, {
       method: "POST",
-      body: JSON.stringify({ code, state, redirect_uri: redirectUri }),
-    }).then((r) => {
+      body: JSON.stringify({ code, state, binding, redirect_uri: redirectUri }),
+    }, "callback").then((r) => {
       setToken(r.data.access_token)
       setRefreshToken(r.data.refresh_token)
       return r.data

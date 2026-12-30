@@ -141,6 +141,7 @@ services:
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY}
       GATEWAY_CONFIG_KEY: ${GATEWAY_CONFIG_KEY}
       SERVER_CORS_ORIGINS: https://gateway-console.fuseone.io,https://gateway-developers.fuseone.io
+      OAUTH_REDIRECT_URIS: https://gateway-console.fuseone.io/login/oauth/callback
     networks:
       front:
         ipv4_address: 172.30.70.30

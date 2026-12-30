@@ -18,6 +18,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api-client"
+import { saveOAuthAttempt } from "@/lib/oauth-attempt"
 import type { PublicOAuthProvider } from "@/types/oauth"
 
 const PROVIDER_COLORS: Record<string, string> = {
@@ -77,10 +78,9 @@ export function LoginForm({
     setOauthLoading(provider.provider)
     try {
       const redirectUri = `${window.location.origin}/login/oauth/callback`
-      const { url, state } = await api.oauthAuthorize(provider.provider, redirectUri)
-      // Store state for validation on callback
-      sessionStorage.setItem("oauth_state", state)
-      sessionStorage.setItem("oauth_provider", provider.provider)
+      const { url, state, binding } = await api.oauthAuthorize(provider.provider, redirectUri)
+      // The callback completes this attempt only in this tab.
+      saveOAuthAttempt({ provider: provider.provider, state, binding })
       window.location.href = url
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("oauthFailed"))

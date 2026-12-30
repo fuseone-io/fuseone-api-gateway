@@ -60,6 +60,10 @@ backend:
     jwtExpiryMinutes: "60"
     refreshExpiryDays: "30"
     corsOrigins: ""
+    # Console addresses an OAuth sign-in may return to, comma-separated,
+    # compared exactly, e.g. https://console.example.com/login/oauth/callback.
+    # Empty: OAuth sign-in is refused.
+    oauthRedirectURIs: ""
     debugEnabled: "false"
     debugRetentionHours: "48"
     debugMaxRows: "50000"

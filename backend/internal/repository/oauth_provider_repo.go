@@ -5,10 +5,12 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -136,13 +138,48 @@ func (r *OAuthProviderRepository) Delete(ctx context.Context, id uuid.UUID) erro
 	return err
 }
 
-func (r *OAuthProviderRepository) GetUserLink(ctx context.Context, provider, providerUID string) (*model.UserOAuthLink, error) {
+// CreateLoginAttempt stores a started sign-in and drops the expired ones.
+func (r *OAuthProviderRepository) CreateLoginAttempt(ctx context.Context, a *model.OAuthLoginAttempt) error {
+	if _, err := r.pool.Exec(ctx, `DELETE FROM oauth_login_attempts WHERE expires_at < now()`); err != nil {
+		return fmt.Errorf("dropping expired oauth login attempts: %w", err)
+	}
+	if _, err := r.pool.Exec(ctx,
+		`INSERT INTO oauth_login_attempts (state_hash, binding_hash, provider, redirect_uri, code_verifier, expires_at, user_id, provider_id, provider_updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+		a.StateHash, a.BindingHash, a.Provider, a.RedirectURI, a.CodeVerifier, a.ExpiresAt, a.UserID, a.ProviderID, a.ProviderUpdatedAt,
+	); err != nil {
+		return fmt.Errorf("creating oauth login attempt: %w", err)
+	}
+	return nil
+}
+
+// ConsumeLoginAttempt deletes the attempt with this state hash and returns
+// it, or nil if there is none. Two callbacks with one state cannot both get it.
+func (r *OAuthProviderRepository) ConsumeLoginAttempt(ctx context.Context, stateHash string) (*model.OAuthLoginAttempt, error) {
+	var a model.OAuthLoginAttempt
+	err := r.pool.QueryRow(ctx,
+		`DELETE FROM oauth_login_attempts WHERE state_hash = $1
+		RETURNING state_hash, binding_hash, provider, redirect_uri, code_verifier, expires_at, user_id, provider_id, provider_updated_at`,
+		stateHash,
+	).Scan(&a.StateHash, &a.BindingHash, &a.Provider, &a.RedirectURI, &a.CodeVerifier, &a.ExpiresAt, &a.UserID, &a.ProviderID, &a.ProviderUpdatedAt)
+	if err == pgx.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("consuming oauth login attempt: %w", err)
+	}
+	return &a, nil
+}
+
+// GetUserLink returns the link of the subject providerUID, as source
+// asserts it under the provider configuration providerID, or nil.
+func (r *OAuthProviderRepository) GetUserLink(ctx context.Context, providerID uuid.UUID, source, providerUID string) (*model.UserOAuthLink, error) {
 	var link model.UserOAuthLink
 	err := r.pool.QueryRow(ctx,
-		`SELECT id, user_id, provider, provider_uid, email, created_at
-		FROM user_oauth_links WHERE provider = $1 AND provider_uid = $2`,
-		provider, providerUID,
-	).Scan(&link.ID, &link.UserID, &link.Provider, &link.ProviderUID, &link.Email, &link.CreatedAt)
+		`SELECT id, user_id, provider, provider_id, identity_source, provider_uid, COALESCE(email, ''), created_at
+		FROM user_oauth_links WHERE provider_id = $1 AND identity_source = $2 AND provider_uid = $3`,
+		providerID, source, providerUID,
+	).Scan(&link.ID, &link.UserID, &link.Provider, &link.ProviderID, &link.IdentitySource, &link.ProviderUID, &link.Email, &link.CreatedAt)
 	if err == pgx.ErrNoRows {
 		return nil, nil
 	}
@@ -152,11 +189,48 @@ func (r *OAuthProviderRepository) GetUserLink(ctx context.Context, provider, pro
 	return &link, nil
 }
 
-func (r *OAuthProviderRepository) CreateUserLink(ctx context.Context, link *model.UserOAuthLink) error {
-	_, err := r.pool.Exec(ctx,
-		`INSERT INTO user_oauth_links (user_id, provider, provider_uid, email)
-		VALUES ($1, $2, $3, $4)`,
-		link.UserID, link.Provider, link.ProviderUID, link.Email,
-	)
-	return err
+// LinkIdentity links the identity in link to link.UserID unless it is
+// already linked, and returns the link that holds the identity, which may
+// name another account.
+func (r *OAuthProviderRepository) LinkIdentity(ctx context.Context, link *model.UserOAuthLink) (*model.UserOAuthLink, error) {
+	if _, err := r.pool.Exec(ctx,
+		`INSERT INTO user_oauth_links (user_id, provider, provider_id, identity_source, provider_uid, email)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		ON CONFLICT (provider_id, identity_source, provider_uid) DO NOTHING`,
+		link.UserID, link.Provider, link.ProviderID, link.IdentitySource, link.ProviderUID, link.Email,
+	); err != nil {
+		return nil, fmt.Errorf("creating user oauth link: %w", err)
+	}
+	held, err := r.GetUserLink(ctx, link.ProviderID, link.IdentitySource, link.ProviderUID)
+	if err != nil {
+		return nil, err
+	}
+	if held == nil {
+		return nil, fmt.Errorf("creating user oauth link: not stored")
+	}
+	return held, nil
+}
+
+// ProvisionIdentity creates both rows or neither. A concurrent provision or
+// conflicting account must not leave a passwordless user without a link.
+func (r *OAuthProviderRepository) ProvisionIdentity(ctx context.Context, user *model.User, link *model.UserOAuthLink) (bool, error) {
+	err := pgx.BeginFunc(ctx, r.pool, func(tx pgx.Tx) error {
+		if err := createUser(ctx, tx, user); err != nil {
+			return fmt.Errorf("creating OAuth user: %w", err)
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO user_oauth_links (user_id, provider, provider_id, identity_source, provider_uid, email)
+    VALUES ($1, $2, $3, $4, $5, $6)`, user.ID, link.Provider, link.ProviderID, link.IdentitySource, link.ProviderUID, link.Email)
+		if err != nil {
+			return fmt.Errorf("creating OAuth user link: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }

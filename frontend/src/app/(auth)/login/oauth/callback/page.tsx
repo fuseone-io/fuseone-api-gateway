@@ -3,12 +3,13 @@
 
 "use client"
 
-import { Suspense, useEffect, useState } from "react"
+import { Suspense, useEffect, useRef, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
 import { Loader2, XCircle } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { api } from "@/lib/api-client"
+import { takeOAuthAttempt } from "@/lib/oauth-attempt"
 
 export default function OAuthCallbackPage() {
   return (
@@ -27,46 +28,37 @@ export default function OAuthCallbackPage() {
   )
 }
 
+// Consume the stored attempt in the effect, never during rendering. Public
+// errors and successful redirects both come from the same async operation.
+async function completeOAuth(search: Pick<URLSearchParams, "get">) {
+  const attempt = takeOAuthAttempt()
+  const code = search.get("code")
+  if (search.get("error")) {
+    throw new Error("The sign-in was not completed. Please try again.")
+  }
+  if (!code) throw new Error("No authorization code received")
+  if (!attempt) throw new Error("OAuth session expired. Please try again.")
+  if (search.get("state") !== attempt.state) {
+    throw new Error("Invalid state parameter. Please try again.")
+  }
+
+  const redirectUri = `${window.location.origin}/login/oauth/callback`
+  await api.oauthCallback(attempt.provider, code, attempt.state, attempt.binding, redirectUri)
+}
+
 function OAuthCallbackContent() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const [error, setError] = useState<string | null>(null)
+  // The attempt is used once, even if React runs this effect again.
+  const handled = useRef(false)
 
   useEffect(() => {
-    const code = searchParams.get("code")
-    const state = searchParams.get("state")
-    const errorParam = searchParams.get("error")
-    const errorDescription = searchParams.get("error_description")
+    if (handled.current) return
+    handled.current = true
 
-    if (errorParam) {
-      setError(errorDescription || errorParam)
-      return
-    }
-
-    if (!code) {
-      setError("No authorization code received")
-      return
-    }
-
-    const provider = sessionStorage.getItem("oauth_provider")
-    const savedState = sessionStorage.getItem("oauth_state")
-
-    if (!provider) {
-      setError("OAuth session expired. Please try again.")
-      return
-    }
-
-    if (savedState && state !== savedState) {
-      setError("Invalid state parameter. Please try again.")
-      return
-    }
-
-    const redirectUri = `${window.location.origin}/login/oauth/callback`
-
-    api.oauthCallback(provider, code, state || "", redirectUri)
+    completeOAuth(searchParams)
       .then(() => {
-        sessionStorage.removeItem("oauth_state")
-        sessionStorage.removeItem("oauth_provider")
         router.push("/dashboard")
       })
       .catch((err) => {
