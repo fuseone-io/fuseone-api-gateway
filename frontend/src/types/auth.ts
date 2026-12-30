@@ -14,6 +14,8 @@ export interface User {
   last_login_at?: string
   created_at: string
   updated_at: string
+  /** From /auth/me: the permissions the session acts with. */
+  permissions?: string[]
 }
 
 export interface TokenResponse {
@@ -95,5 +97,8 @@ export interface AuditLog {
   user_agent: string
   status: string
   error_message?: string
+  /** The API token the action was taken with, if any. */
+  api_token_id?: string
+  api_token_name?: string
   created_at: string
 }

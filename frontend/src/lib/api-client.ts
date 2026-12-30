@@ -820,6 +820,23 @@ export const api = {
     request<{ data: import("@/types/environment").GatewayHealth }>(`/api/environments/${id}/health`).then((r) => r.data),
 
   // Users
+  // API tokens: the caller's own, or with users:read another user's.
+  listApiTokens: (ownerId?: string) =>
+    request<{ data: import("@/types/api-token").ApiToken[] }>(
+      `/api/api-tokens${ownerId ? `?owner_id=${encodeURIComponent(ownerId)}` : ""}`,
+    ).then((r) => r.data ?? []),
+
+  createApiToken: (data: import("@/types/api-token").CreateApiTokenRequest) =>
+    request<{ data: import("@/types/api-token").CreatedApiToken }>("/api/api-tokens", {
+      method: "POST",
+      body: JSON.stringify(data),
+    }).then((r) => r.data),
+
+  revokeApiToken: (id: string) =>
+    request<{ data: import("@/types/api-token").ApiToken }>(`/api/api-tokens/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    }).then((r) => r.data),
+
   listUsers: (params?: { search?: string; page?: number; page_size?: number }) => {
     const qs = new URLSearchParams()
     if (params?.search) qs.set("search", params.search)
