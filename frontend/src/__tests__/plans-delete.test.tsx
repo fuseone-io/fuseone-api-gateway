@@ -83,3 +83,14 @@ describe("console: deleting a plan", () => {
     expect(shown.error).not.toHaveBeenCalled()
   })
 })
+
+it("counts actual members even when the plan ID is a built-in property name", async () => {
+  vi.mocked(api.listResource).mockImplementation(async (kind: string) =>
+    kind === "consumer-groups"
+      ? ({ list: [node({ id: "constructor" })], total: 1 } as never)
+      : ({ list: [node({ username: "ana", group_id: "constructor" })], total: 1 } as never),
+  )
+  const dialog = await askToDelete("constructor")
+  expect(within(dialog).getByRole("button", { name: "delete" })).toBeDisabled()
+  expect(within(dialog).getByText("deleteDialog.hasMembers:1")).toBeTruthy()
+})

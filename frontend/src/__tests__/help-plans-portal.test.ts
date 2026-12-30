@@ -98,3 +98,26 @@ describe("console: limit plugin forms", () => {
     expect(key?.description).not.toMatch(/NGINX/)
   })
 })
+
+describe("console help follows the portal screens and the gateway", () => {
+  it("marks the name as required on the registration form", () => {
+    expect(portal).toMatch(/\| Nome completo \| Obrigatório[^|]*255/)
+  })
+
+  it("distinguishes approval from provisioning a portal consumer", () => {
+    expect(portal).toMatch(/ao gerar a chave[^.]*consumer/i)
+    expect(portal).not.toContain("Cada assinatura aprovada tem uma chave própria")
+    expect(plans).toMatch(/assinatura do portal[\s\S]*gerar a chave/i)
+  })
+
+  it("includes authentication by global rules and pre flows", () => {
+    expect(plans).toMatch(/regra global/i)
+    expect(plans).toMatch(/fluxo.*`pre`/i)
+    expect(plans).not.toContain("Uma rota sem plugin de autenticação não identifica")
+  })
+
+  it("uses the portal's wording for unspecified limits", () => {
+    expect(plans).toMatch(/não informado/i)
+    expect(plans).toMatch(/não informada/i)
+  })
+})
