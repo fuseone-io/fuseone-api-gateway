@@ -1,0 +1,8 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+# Stub: replaced by the contract.
+openapi: 3.1.0
+info:
+  title: stub
+  version: "0"
+paths: {}
