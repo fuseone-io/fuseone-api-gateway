@@ -311,8 +311,8 @@ func TestAPITokenCannotGrantMoreThanItsCreatorAndOwnerHold(t *testing.T) {
 
 func TestAPITokenRequestValidation(t *testing.T) {
 	p := newTokenAPI(t)
-	ana := p.user("ana", "routes:read")
-	s := p.session(ana, "ana", "routes:read")
+	ana := p.user("ana", "routes:read", "users:write")
+	s := p.session(ana, "ana", "routes:read", "users:write")
 	ghost := request([]string{"routes:read"}, 30)
 	ghost["owner_id"] = uuid.New()
 	for name, body := range map[string]map[string]any{
@@ -325,9 +325,6 @@ func TestAPITokenRequestValidation(t *testing.T) {
 		"too long expiry": request([]string{"routes:read"}, 367),
 		"unknown owner":   ghost,
 	} {
-		if name == "unknown owner" {
-			s = p.session(ana, "ana", "routes:read", "users:write")
-		}
 		if w := p.do("POST", "/api/api-tokens", s, body); w.Code != http.StatusBadRequest {
 			t.Fatalf("%s: %d %s", name, w.Code, w.Body)
 		}
