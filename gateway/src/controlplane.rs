@@ -2344,6 +2344,54 @@ mod tests {
     }
 
     #[test]
+    fn dropping_an_invalid_binding_preserves_the_relative_order_of_the_rest() {
+        let mut cached = Cached {
+            revision: 1,
+            environment: "prod".into(),
+            config: RawValue::from_string(
+                serde_json::json!({"consumers": [
+                    {"username":"app"},
+                    {"username":"orphan","labels":{"_fuseone_subscription":"s"}},
+                    {"username":"first","labels":{"_fuseone_service":"svc-a"}},
+                    {"username":"second","labels":{"_fuseone_service":"svc-b"}},
+                    {"username":"last"}
+                ]})
+                .to_string(),
+            )
+            .unwrap(),
+            unavailable_managers: BTreeSet::new(),
+            bound_consumers: Vec::new(),
+        };
+        let expected = ["app", "first", "second", "last"];
+        assert!(cached.separate_bound().unwrap());
+        assert_eq!(consumer_names(&cached.joined().unwrap()), expected);
+        // A cache already split by an earlier build may still have an
+        // invalid entry. Its position must count even when it is dropped.
+        cached.bound_consumers[0].consumer = RawValue::from_string("null".into()).unwrap();
+        assert_eq!(
+            consumer_names(&cached.joined().unwrap()),
+            ["app", "second", "last"]
+        );
+    }
+
+    #[test]
+    fn an_earlier_control_planes_incomplete_bindings_are_omitted_live_and_offline() {
+        let pki = Pki::new(None);
+        let mut snap = bound_snapshot(9, false);
+        let mut cfg: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        cfg["consumers"][1]["labels"] = serde_json::json!({"_fuseone_subscription":"s1"});
+        cfg["consumers"][2]["labels"] = serde_json::json!({"_fuseone_service":"  "});
+        snap.config = serde_json::to_vec(&cfg).unwrap();
+        let cp = Server::start(&pki, Some(snap));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served_consumers(&store), ["app", "app2"]);
+        let cache = std::fs::read_to_string(pki.path("cache.json")).unwrap();
+        let cached: Cached = serde_json::from_str(&cache).unwrap();
+        assert_eq!(consumer_names(&cached.joined().unwrap()), ["app", "app2"]);
+        assert!(!cache.contains("fo_bound_a") && !cache.contains("k-bound-partner"));
+    }
+
+    #[test]
     fn upgrading_offline_moves_bound_consumers_out_of_the_previous_versions_cache() {
         for secrets in [false, true] {
             let pki = Pki::new(None);

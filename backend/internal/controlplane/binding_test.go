@@ -6,6 +6,7 @@ package controlplane
 import (
 	"bytes"
 	"encoding/json"
+	"strings"
 	"sync"
 	"testing"
 
@@ -33,7 +34,6 @@ func TestBoundConsumersReachOnlyDataPlanesThatEnforceTheBinding(t *testing.T) {
 	const (
 		plain    = `{"username":"app","plugins":{"key-auth":{"key":"k-app"}},"labels":{"team":"ops"}}`
 		nolabels = `{"username":"bare","plugins":{"key-auth":{"key":"k-bare"}}}`
-		nulled   = `{"username":"nulled","labels":null,"plugins":{}}`
 		portal   = `{"username":"dev-1","group_id":"gold","labels":{"_fuseone_service":"svc-a","_fuseone_subscription":"1"},"plugins":{"key-auth":{"key":"fo_1"}}}`
 		manual   = `{"username":"partner","labels":{"_fuseone_service":"svc-b"},"plugins":{"key-auth":{"key":"k-partner"}}}`
 		empty    = `{"username":"empty","labels":{"_fuseone_service":""},"plugins":{"key-auth":{"key":"k-empty"}}}`
@@ -42,15 +42,15 @@ func TestBoundConsumersReachOnlyDataPlanesThatEnforceTheBinding(t *testing.T) {
 		nullSvc  = `{"username":"dev-3","labels":{"_fuseone_service":null,"_fuseone_subscription":"3"},"plugins":{"key-auth":{"key":"fo_3"}}}`
 	)
 	all := `{"routes":[{"id":"r1","service_id":"svc-a"}],"consumers":[` +
-		plain + `,` + portal + `,` + nolabels + `,` + manual + `,` + empty + `,` + number + `,` + orphan + `,` + nullSvc + `,` + nulled +
+		plain + `,` + portal + `,` + nolabels + `,` + manual + `,` + empty + `,` + number + `,` + orphan + `,` + nullSvc +
 		`],"consumer_groups":[{"id":"gold"}]}`
 	s := snapshotOf(all)
-	legacy := `{"routes":[{"id":"r1","service_id":"svc-a"}],"consumers":[` + plain + `,` + nolabels + `,` + nulled +
+	legacy := `{"routes":[{"id":"r1","service_id":"svc-a"}],"consumers":[` + plain + `,` + nolabels +
 		`],"consumer_groups":[{"id":"gold"}]}`
 	if got := config(t, s, false); got != legacy {
 		t.Fatalf("without the capability:\n got %s\nwant %s", got, legacy)
 	}
-	full := `{"routes":[{"id":"r1","service_id":"svc-a"}],"consumers":[` + plain + `,` + portal + `,` + nolabels + `,` + manual + `,` + nulled +
+	full := `{"routes":[{"id":"r1","service_id":"svc-a"}],"consumers":[` + plain + `,` + portal + `,` + nolabels + `,` + manual +
 		`],"consumer_groups":[{"id":"gold"}]}`
 	if got := config(t, s, true); got != full {
 		t.Fatalf("with the capability:\n got %s\nwant %s", got, full)
@@ -66,7 +66,7 @@ func TestBoundConsumersReachOnlyDataPlanesThatEnforceTheBinding(t *testing.T) {
 func TestTheFilterKeepsTheRestAsWritten(t *testing.T) {
 	const kept = `{"z_unknown":{"b":1,"a":[]},"routes":[],"consumers":[{"username":"app","plugins":{"limit-count":{"count":12345678901234567890,"time_window":1.50,"x":1e400}}}],` +
 		"\n  " + `"plugin_metadata":[],"a_last":null}`
-	for _, js := range []string{kept, `{}`, `{"consumers":[]}`, `{"consumers":null}`, `{"routes":[{"id":"r"}]}`} {
+	for _, js := range []string{kept, `{}`, `{"consumers":[]}`, `{"routes":[{"id":"r"}]}`} {
 		s := snapshotOf(js)
 		for _, bindings := range []bool{false, true} {
 			got, err := s.Config(bindings)
@@ -139,5 +139,45 @@ func TestTheFormsAreSharedByEveryCopyOfASnapshot(t *testing.T) {
 	again, _ := s.Config(false)
 	if &first[0] != &again[0] {
 		t.Fatal("the form was made twice")
+	}
+}
+
+// The gateway reads a vector of consumers and a map of string labels. A
+// missing field gets a default; an explicit null does not.
+func TestTheFilterRefusesUnreadableConsumerListsAndLabels(t *testing.T) {
+	for _, js := range []string{
+		`{"consumers":null}`,
+		`{"consumers":[{"username":"app","labels":null}]}`,
+		`{"consumers":[{"username":"app","labels":{"team":42}}]}`,
+		`{"consumers":[{"username":"app","labels":{"team":null}}]}`,
+		`{"consumers":[{"username":"app","labels":{"_fuseone_service":"svc","_fuseone_subscription":false}}]}`,
+	} {
+		s := snapshotOf(js)
+		for _, bindings := range []bool{true, false} {
+			if got, err := s.Config(bindings); err == nil || got != nil {
+				t.Errorf("bindings=%v: accepted %s", bindings, js)
+			}
+		}
+	}
+}
+
+func TestAWhitespaceOnlyBindingIsNotAService(t *testing.T) {
+	s := snapshotOf(`{"consumers":[{"username":"app"},{"username":"partner","labels":{"_fuseone_service":" \t "}}]}`)
+	for _, bindings := range []bool{true, false} {
+		if got := config(t, s, bindings); got != `{"consumers":[{"username":"app"}]}` {
+			t.Errorf("bindings=%v: got %s", bindings, got)
+		}
+	}
+}
+
+func TestFilterErrorsDoNotQuoteInputFields(t *testing.T) {
+	for _, js := range []string{
+		`{"consumers":[{"labels":{"sample-private-label":"a","sample-private-label":"b"}}]}`,
+		`{"sample-private-label": [}`,
+	} {
+		_, err := snapshotOf(js).Config(false)
+		if err == nil || strings.Contains(err.Error(), "sample-private-label") {
+			t.Errorf("expected a diagnostic without input fields, got %v", err)
+		}
 	}
 }
