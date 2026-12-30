@@ -41,7 +41,7 @@ type Revocations interface {
 }
 
 type envState struct {
-	snap repository.ConfigSnapshot
+	snap Snapshot
 	subs map[*Sub]struct{}
 }
 
@@ -49,21 +49,21 @@ type envState struct {
 type Sub struct {
 	env     uuid.UUID
 	serial  string
-	updates chan repository.ConfigSnapshot
+	updates chan Snapshot
 	kicked  chan struct{}
 	once    sync.Once
 }
 
 // Updates delivers newer snapshots. It holds one at most: a data plane that
 // falls behind gets the latest, never a backlog.
-func (s *Sub) Updates() <-chan repository.ConfigSnapshot { return s.updates }
+func (s *Sub) Updates() <-chan Snapshot { return s.updates }
 
 // Kicked is closed when the subscription's certificate was revoked.
 func (s *Sub) Kicked() <-chan struct{} { return s.kicked }
 
 // deliver hands snap, unless the subscription was ended (revoked): it
 // gets no configuration after.
-func (s *Sub) deliver(snap repository.ConfigSnapshot) {
+func (s *Sub) deliver(snap Snapshot) {
 	select {
 	case <-s.kicked:
 		return
@@ -90,9 +90,9 @@ func (h *Hub) WatchRevocations(r Revocations) {
 
 // Subscribe registers a data plane (by certificate serial) on env and
 // returns the environment's current snapshot.
-func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub, repository.ConfigSnapshot, error) {
+func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub, Snapshot, error) {
 	sub := &Sub{env: env, serial: serial,
-		updates: make(chan repository.ConfigSnapshot, 1), kicked: make(chan struct{})}
+		updates: make(chan Snapshot, 1), kicked: make(chan struct{})}
 	// The lookup and the registration happen under one lock: otherwise the
 	// environment's last subscriber could leave in between, taking the
 	// environment out of the hub, and this one would never hear of a change.
@@ -106,18 +106,18 @@ func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub
 	h.mu.Unlock()
 
 	// A new environment: its snapshot is read without the lock.
-	snap, _, err := h.src.SnapshotSince(ctx, env, -1)
+	read, _, err := h.src.SnapshotSince(ctx, env, -1)
 	if err != nil {
-		return nil, repository.ConfigSnapshot{}, err
+		return nil, Snapshot{}, err
 	}
 	h.mu.Lock()
 	st, ok := h.envs[env]
 	if !ok {
-		st = &envState{snap: snap, subs: map[*Sub]struct{}{}}
+		st = &envState{snap: newSnapshot(read), subs: map[*Sub]struct{}{}}
 		h.envs[env] = st
 	}
 	st.subs[sub] = struct{}{}
-	snap = st.snap
+	snap := st.snap
 	h.mu.Unlock()
 	if !ok {
 		// A change notified while the snapshot was read found the
@@ -154,10 +154,12 @@ func (h *Hub) Changed(ctx context.Context, env uuid.UUID) error {
 	if !watched {
 		return nil
 	}
-	snap, changed, err := h.src.SnapshotSince(ctx, env, known)
+	read, changed, err := h.src.SnapshotSince(ctx, env, known)
 	if err != nil || !changed {
 		return err
 	}
+	// Its forms are made by the first stream to send it, outside the lock.
+	snap := newSnapshot(read)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	st, ok := h.envs[env]

@@ -180,17 +180,103 @@ struct Cached {
     bound_consumers: Vec<BoundConsumer>,
 }
 
-/// A consumer the cache keeps out of `config`.
+/// A consumer carrying a service binding, which the cache keeps out of
+/// `config`, and where it was in the consumers list: a data plane of an
+/// earlier version, which does not enforce the binding, reads `config`
+/// alone (unknown fields are ignored).
 #[derive(Serialize, Deserialize)]
 struct BoundConsumer {
     index: usize,
     consumer: Box<RawValue>,
 }
 
+/// Whether a consumer, as written, carries a service binding, valid or not.
+fn carries_binding(c: &serde_json::Value) -> bool {
+    c.get("labels")
+        .and_then(|l| l.as_object())
+        .is_some_and(|l| {
+            l.contains_key(crate::plugins::SERVICE_LABEL)
+                || l.contains_key(crate::plugins::SUBSCRIPTION_LABEL)
+        })
+}
+
+/// Whether its binding names a service.
+fn names_a_service(c: &serde_json::Value) -> bool {
+    c.get("labels")
+        .and_then(|l| l.get(crate::plugins::SERVICE_LABEL))
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !s.is_empty())
+}
+
 impl Cached {
-    /// The configuration with the bound consumers in their places.
+    /// The configuration with the bound consumers in their places. Those
+    /// whose binding names no service are left out.
     fn joined(&self) -> Result<String, String> {
-        Ok(self.config.get().to_string())
+        if self.bound_consumers.is_empty() {
+            return Ok(self.config.get().to_string());
+        }
+        let mut v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let config = v
+            .as_object_mut()
+            .ok_or("the cached configuration is not an object")?;
+        let list = config
+            .entry("consumers")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if list.is_null() {
+            *list = serde_json::Value::Array(Vec::new());
+        }
+        let list = list
+            .as_array_mut()
+            .ok_or("the cached consumers are not a list")?;
+        let mut bound: Vec<&BoundConsumer> = self.bound_consumers.iter().collect();
+        bound.sort_by_key(|b| b.index);
+        let mut dropped = 0;
+        for b in bound {
+            match serde_json::from_str::<serde_json::Value>(b.consumer.get()) {
+                Ok(c) if c.is_object() && names_a_service(&c) => {
+                    list.insert(b.index.min(list.len()), c)
+                }
+                _ => dropped += 1,
+            }
+        }
+        if dropped > 0 {
+            warn!("the config cache holds {dropped} bound consumers whose binding names no service: they are left out");
+        }
+        Ok(v.to_string())
+    }
+
+    /// Moves the bound consumers written in `config`, as earlier versions
+    /// cached them, to `bound_consumers`. Returns whether there were any.
+    fn separate_bound(&mut self) -> Result<bool, String> {
+        let v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let inline = v
+            .get("consumers")
+            .and_then(|c| c.as_array())
+            .is_some_and(|list| list.iter().any(carries_binding));
+        if !inline {
+            return Ok(false);
+        }
+        // Positions are those of the whole list.
+        let mut v: serde_json::Value =
+            serde_json::from_str(&self.joined()?).map_err(|e| e.to_string())?;
+        let list = v
+            .get_mut("consumers")
+            .and_then(|c| c.as_array_mut())
+            .ok_or("the cached consumers are not a list")?;
+        let mut bound = Vec::new();
+        for (index, c) in std::mem::take(list).into_iter().enumerate() {
+            if carries_binding(&c) {
+                let consumer = RawValue::from_string(c.to_string()).map_err(|e| e.to_string())?;
+                bound.push(BoundConsumer { index, consumer });
+            } else {
+                list.push(c);
+            }
+        }
+        self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
+        self.bound_consumers = bound;
+        Ok(true)
     }
 }
 
@@ -293,7 +379,23 @@ impl Follower {
             snapshot.secrets.retain(|m| !omitted.contains(&m.id));
         } else if let Some(path) = &self.cache {
             if let Err(e) = write_cache(path, revision, environment, text).await {
-                warn!("writing the config cache {}: {e}", path.display());
+                // The cache in place holds an earlier revision: a start
+                // without the control plane must not serve it (a key since
+                // removed, or bound consumers an earlier version reads).
+                // What was received is served all the same.
+                match tokio::fs::remove_file(path).await {
+                    Ok(()) => warn!(
+                        "writing the config cache {}: {e}; the previous cache was removed",
+                        path.display()
+                    ),
+                    Err(r) if r.kind() == std::io::ErrorKind::NotFound => {
+                        warn!("writing the config cache {}: {e}", path.display())
+                    }
+                    Err(r) => error!(
+                        "writing the config cache {}: {e}, and the previous cache could not be removed ({r}): a start without the control plane would serve an earlier revision; remove it",
+                        path.display()
+                    ),
+                }
             }
         }
         info!("control plane revision {revision} of environment {environment}");
@@ -353,10 +455,25 @@ impl Follower {
         };
         let mut cached: Cached =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        // Older data planes wrote inline credentials. Migrate the file even
+        // Older data planes wrote inline credentials, and bound consumers in
+        // the configuration an earlier version reads. Migrate the file even
         // when the control plane is unavailable on the first start after upgrade.
-        if cached.strip_credentials()? {
+        let moved = cached.separate_bound()?;
+        let stripped = cached.strip_credentials()?;
+        if moved || stripped {
             if let Err(e) = persist_cache(&path, &cached).await {
+                if moved {
+                    // An earlier version started next would serve them
+                    // without their binding: neither serve nor keep it.
+                    let removed = match tokio::fs::remove_file(&path).await {
+                        Ok(()) => "it was removed".to_string(),
+                        Err(r) => format!("it could not be removed ({r}): remove it before starting an earlier version"),
+                    };
+                    return Err(format!(
+                        "{}: a cache of an earlier version holds bound consumers and could not be rewritten ({e}); {removed}",
+                        path.display()
+                    ));
+                }
                 warn!(
                     "could not migrate {}: {e}. The old cache may still contain credentials",
                     path.display()
@@ -369,10 +486,11 @@ impl Follower {
                 cached.revision, cached.unavailable_managers.len()
             );
         }
+        let config = cached.joined()?;
         self.accept(
             cached.revision,
             &cached.environment,
-            cached.config.get().as_bytes(),
+            config.as_bytes(),
             Some(&cached.unavailable_managers),
         )
         .await?;
@@ -437,7 +555,9 @@ impl Cached {
 /// Writes the cache atomically: a crash never leaves half a file. The
 /// credentials of secret managers are left out: a data plane restarted
 /// while the control plane is away serves the cache, but its managers
-/// fetch nothing until the control plane sends them again.
+/// fetch nothing until the control plane sends them again. The bound
+/// consumers are kept apart from `config`, out of an earlier version's
+/// reach.
 async fn write_cache(
     path: &std::path::Path,
     revision: u64,
@@ -451,6 +571,7 @@ async fn write_cache(
         unavailable_managers: BTreeSet::new(),
         bound_consumers: Vec::new(),
     };
+    cached.separate_bound()?;
     cached.strip_credentials()?;
     persist_cache(path, &cached).await
 }

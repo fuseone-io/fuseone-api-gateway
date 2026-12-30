@@ -158,7 +158,7 @@ func TestUnchangedRevisionsBuildNoSnapshot(t *testing.T) {
 	}
 }
 
-func next(t *testing.T, s *Sub) repository.ConfigSnapshot {
+func next(t *testing.T, s *Sub) Snapshot {
 	t.Helper()
 	select {
 	case snap := <-s.Updates():
@@ -166,7 +166,7 @@ func next(t *testing.T, s *Sub) repository.ConfigSnapshot {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no update")
 	}
-	return repository.ConfigSnapshot{}
+	return Snapshot{}
 }
 
 func none(t *testing.T, s *Sub) {
@@ -359,7 +359,7 @@ func TestAChangeDuringTheFirstSubscriptionIsNotMissed(t *testing.T) {
 
 	type subscribed struct {
 		sub  *Sub
-		snap repository.ConfigSnapshot
+		snap Snapshot
 	}
 	done := make(chan subscribed)
 	go func() {

@@ -124,7 +124,7 @@ pub const SUBSCRIPTION_LABEL: &str = "_fuseone_subscription";
 /// [`SERVICE_BINDING_CAPABILITY`] means [`Consumer::serves`] holds the
 /// [`SERVICE_LABEL`] binding.
 pub const SERVICE_BINDING_CAPABILITY: &str = "consumer-service-binding";
-pub const CAPABILITIES: &[&str] = &[];
+pub const CAPABILITIES: &[&str] = &[SERVICE_BINDING_CAPABILITY];
 
 impl Consumer {
     pub fn new(username: &str) -> Self {
