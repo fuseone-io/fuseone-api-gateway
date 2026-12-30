@@ -7,6 +7,7 @@ import ApiTokensContent from "@/app/(dashboard)/settings/api-tokens/page"
 import { EnvironmentScope } from "@/components/environment-scope"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import { api, ApiError } from "@/lib/api-client"
+import * as tokenOptions from "@/lib/api-tokens"
 import { useApiTokenStore } from "@/stores/api-token-store"
 import en from "@/i18n/messages/en.json"
 import ptBR from "@/i18n/messages/pt-BR.json"
@@ -372,14 +373,22 @@ describe("token dialogs and account context", () => {
     expect(screen.getByLabelText("draft")).toHaveValue("")
   })
 
-  it("does not carry a grant across owners when the URL changes", async () => {
+  it("does not carry a grant across owners when the URL changes", async ({ onTestFinished }) => {
+    // Exercise the real wildcard and owner transition with one visible permission row.
+    const group = tokenOptions.permissionsByResource
+    const rows = vi.spyOn(tokenOptions, "permissionsByResource").mockImplementation((permissions) =>
+      group(permissions.filter((p) => p === "routes:read")),
+    )
+    onTestFinished(() => rows.mockRestore())
     vi.mocked(api.me).mockResolvedValue(me(["*"]))
     vi.mocked(api.getUser).mockResolvedValue(bot)
     vi.mocked(api.listRoles).mockResolvedValue([{ id: "r9", permissions: ["routes:read"] } as Role])
     const { rerender } = render(<ApiTokensContent />)
     await screen.findByText("terraform")
     await fill()
-    fireEvent.click(screen.getByRole("checkbox", { name: /wildcard/ }))
+    const wildcard = screen.getByRole("checkbox", { name: /wildcard/ })
+    fireEvent.click(wildcard)
+    expect(wildcard).toBeChecked()
     nav.params = new URLSearchParams("tab=api-tokens&owner=u2")
     await act(async () => rerender(<ApiTokensContent />))
     expect(screen.queryByRole("dialog")).toBeNull()
