@@ -46,9 +46,12 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
+  # ship.sh loads these images locally. Keep the images checked by precheck.sh,
+  # including when logstore uses the same gateway tag.
   control-plane:
     <<: *hardened
     image: fuseone-gw-demo/control-plane:${TAG:?run install.sh}
+    pull_policy: never
     depends_on:
       postgres:
         condition: service_healthy
@@ -79,6 +82,7 @@ services:
   fuseone-gw:
     <<: *hardened
     image: fuseone-gw-demo/fuseone-gw:${TAG}
+    pull_policy: never
     command: ["--control-plane-cache-start=refuse"]
     depends_on: [control-plane]
     environment:
@@ -110,6 +114,7 @@ services:
   logstore:
     <<: *hardened
     image: fuseone-gw-demo/fuseone-gw:${TAG}
+    pull_policy: never
     command: ["logs", "serve"]
     environment:
       FUSEONE_GW_LOGS_STORE: /logs/store

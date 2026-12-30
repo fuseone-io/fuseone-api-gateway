@@ -15,7 +15,7 @@ cd "$(dirname "$0")"
 unset TAG
 # Before anything changes: the images about to run, of the tag given or
 # installed, and the cache the gateway starts from (see precheck.sh).
-tag="$(./precheck.sh "${1:-}")"
+tag="$(./precheck.sh --planned "${1:-}")"
 
 secret() { python3 -c "import secrets; print(secrets.token_hex($1))"; }
 

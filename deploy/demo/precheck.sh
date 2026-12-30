@@ -4,7 +4,8 @@
 
 # Checks, before install.sh changes anything, what the demo is about to run:
 #   ./precheck.sh [tag]            the images of tag (default: TAG in .env)
-#   ./precheck.sh --compose tag    and that compose selects those images
+#   ./precheck.sh --planned [tag]  also check the model before writing .env
+#   ./precheck.sh --compose tag    check again with the actual environment
 # Prints the tag checked. Changes nothing; prints no configuration, no
 # environment and no cache content.
 #
@@ -23,10 +24,10 @@ refuse() {
 }
 
 compose=
-if [ "${1:-}" = --compose ]; then
-	compose=1
-	shift
-fi
+case "${1:-}" in
+--planned | --compose) compose="$1"; shift ;;
+esac
+[ "$#" -le 1 ] || refuse "expected one image tag"
 tag="${1:-}"
 if [ -z "$tag" ] && [ -f .env ]; then
 	tag="$(sed -n 's/^TAG=//p' .env | tail -n 1)"
@@ -66,20 +67,48 @@ sys.exit(0 if set(sys.argv[2:]) <= set(value.split(" ")) else 1)
 declares "fuseone-gw-demo/fuseone-gw:$tag" io.fuseone.gw.capabilities consumer-service-binding cache-start-refuse
 declares "fuseone-gw-demo/control-plane:$tag" io.fuseone.cp.capabilities consumer-service-binding-filter
 
+# Only render the model. Do not print or persist it: it includes secrets.
+# The first run must also work before the installer creates the .env file.
+model() {
+	if [ "$compose" = --planned ]; then
+		TAG="$tag" POSTGRES_PASSWORD=precheck docker compose config --format json
+	else
+		docker compose config --format json
+	fi
+}
+
 if [ -n "$compose" ]; then
-	images="$(docker compose config --images 2>/dev/null)" ||
-		refuse "compose cannot resolve its images"
-	for s in fuseone-gw control-plane; do
-		grep -qxF "fuseone-gw-demo/$s:$tag" <<<"$images" ||
-			refuse "compose does not select fuseone-gw-demo/$s:$tag (TAG set in the shell?)"
-	done
-	while IFS= read -r ref; do
-		case "$ref" in
-		fuseone-gw-demo/fuseone-gw:* | fuseone-gw-demo/control-plane:*)
-			[ "${ref#*:}" = "$tag" ] || refuse "compose selects $ref besides the tag checked"
-			;;
-		esac
-	done <<<"$images"
+	# An image list cannot identify the gateway: logstore uses its image too.
+	# Check the services after interpolation and any Compose overrides.
+	if ! model 2>/dev/null | python3 -I -c '
+import json, os, sys
+
+def matches(service, image):
+    return (service.get("image") == "fuseone-gw-demo/" + image + ":" + sys.argv[1]
+            and service.get("entrypoint") is None)
+
+def valid(services):
+    gw = services["fuseone-gw"]
+    cp = services["control-plane"]
+    checked = {gw["image"], cp["image"]}
+    # A shared image (logstore) must also stay local.
+    for service in services.values():
+        if service.get("image") in checked and service.get("pull_policy") != "never":
+            return False
+    env = gw["environment"]
+    cache = [v for v in gw["volumes"] if v["target"] == "/cache"]
+    return (matches(gw, "fuseone-gw") and matches(cp, "control-plane")
+            and gw.get("command") == ["--control-plane-cache-start=refuse"]
+            and cp.get("command") in (None, ["serve"])
+            and env.get("FUSEONE_GW_CONTROL_PLANE") == "control-plane:9443"
+            and env.get("FUSEONE_GW_CONTROL_PLANE_CACHE") == "/cache/config.json"
+            and len(cache) == 1 and cache[0].get("type") == "bind"
+            and cache[0].get("source") == os.path.join(os.getcwd(), "cache"))
+
+sys.exit(0 if valid(json.load(sys.stdin)["services"]) else 1)
+' "$tag" 2>/dev/null; then
+		refuse "compose must resolve the demo gateway and control plane for $tag: check the images, pull policies, commands, endpoint and cache mount"
+	fi
 fi
 
 # The cache the gateway starts from: a real directory and a regular file,

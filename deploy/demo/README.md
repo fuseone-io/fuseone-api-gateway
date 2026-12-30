@@ -85,21 +85,30 @@ firewall, the certificates or a container), then again right before
   `consumer-service-binding` and `cache-start-refuse`, and
   `io.fuseone.cp.capabilities` with `consumer-service-binding-filter`.
   A tag names whatever was loaded last under it (`NO_BUILD=1 ship.sh`
-  ships images built elsewhere), so the images themselves are checked;
-- compose must select exactly those images (a `TAG` exported in the shell
-  would override `.env`: `install.sh` clears it);
+  ships images built elsewhere), so the images themselves are checked.
+  Services using either image keep `pull_policy: never` to use the local
+  images even for the `latest` tag. Avoid retagging them during installation.
+- the resolved Compose services must use these images with the kit's
+  entrypoints and commands, including `--control-plane-cache-start=refuse`
+  on `fuseone-gw`. Its control plane address and cache mount must match the
+  ones checked here. The log store shares the gateway image. Checking the
+  image names alone would miss a change to the gateway service in a local
+  override. The installer clears an exported `TAG` before both checks.
 - `cache/` must be a directory and `cache/config.json` a regular file, or
-  absent; never a link or a special file.
+  absent. Links and special files are refused.
 
-A refusal changes nothing and prints neither configuration nor cache.
+The first check renders the intended tag even on a fresh install. A refusal
+there leaves the installation untouched. The second check uses the actual
+environment and stops before the first `compose up`. It does not undo earlier
+setup work. Neither check prints the resolved configuration or cache.
 
 ## Moving to an earlier version
 
 `ship.sh` replaces this kit, and the installer that checks it, before
 `install.sh` runs. A release from before the service binding, or images
-without the labels above, cannot be installed safely by this kit: its
-control plane sends every consumer to every data plane, and its gateway
-starts from whatever cache it finds. Before shipping one:
+without the labels above, cannot be verified by this kit. Older control
+planes may send every consumer to every data plane. Older gateways may
+start from a stale cache. Before shipping an earlier version:
 
 1. Stop the gateway (`docker compose stop fuseone-gw`) and keep it out of
    traffic.
