@@ -47,7 +47,7 @@ import { PLUGINS, getCategoryMeta } from "@/lib/constants"
 import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
-import { api } from "@/lib/api-client"
+import { api, resourceValue } from "@/lib/api-client"
 import type { APISIXConsumer, APISIXConsumerGroup } from "@/types/apisix"
 
 export default function PlanDetailPage() {
@@ -79,7 +79,7 @@ export default function PlanDetailPage() {
         api.getResource("consumer-groups", id),
         api.listResource("consumers"),
       ])
-      const planData = planRes as APISIXConsumerGroup
+      const planData = resourceValue<APISIXConsumerGroup>(planRes)
       setPlan(planData)
       setDescription(planData.desc || "")
       setPlugins((planData.plugins || {}) as Record<string, Record<string, unknown>>)

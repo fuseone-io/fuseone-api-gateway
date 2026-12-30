@@ -38,7 +38,7 @@ import { PLUGINS, getCategoryMeta } from "@/lib/constants"
 import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
-import { api } from "@/lib/api-client"
+import { api, resourceValue } from "@/lib/api-client"
 import type { APISIXPluginConfig } from "@/types/apisix"
 
 export default function EditPolicyTemplatePage() {
@@ -65,7 +65,7 @@ export default function EditPolicyTemplatePage() {
     api
       .getResource("plugin-configs", id)
       .then((data) => {
-        const tpl = data as APISIXPluginConfig
+        const tpl = resourceValue<APISIXPluginConfig>(data)
         setName(tpl.desc || "")
         setLabels(tpl.labels || {})
         setPlugins((tpl.plugins as Record<string, Record<string, unknown>>) || {})

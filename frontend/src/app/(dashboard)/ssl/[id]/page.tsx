@@ -31,7 +31,7 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/page-header"
-import { api } from "@/lib/api-client"
+import { api, resourceValue } from "@/lib/api-client"
 import type { APISIXSSL } from "@/types/apisix"
 
 const TLS_PROTOCOLS = [
@@ -99,7 +99,7 @@ export default function SSLDetailPage() {
   const loadData = async () => {
     setLoading(true)
     try {
-      const data = (await api.getResource("ssls", id)) as APISIXSSL
+      const data = resourceValue<APISIXSSL>(await api.getResource("ssls", id))
       setSslData(data)
       setCertType(data.type || "server")
       setCert(data.cert || "")

@@ -37,7 +37,7 @@ import { PLUGINS, getCategoryMeta, GLOBAL_POLICY_EXCLUDED_PLUGINS } from "@/lib/
 import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
-import { api } from "@/lib/api-client"
+import { api, resourceValue } from "@/lib/api-client"
 import type { APISIXGlobalRule } from "@/types/apisix"
 
 export default function GlobalPolicyDetailPage() {
@@ -63,7 +63,7 @@ export default function GlobalPolicyDetailPage() {
   const loadData = async () => {
     setLoading(true)
     try {
-      const data = (await api.getResource("global-rules", id)) as APISIXGlobalRule
+      const data = resourceValue<APISIXGlobalRule>(await api.getResource("global-rules", id))
       setRule(data)
       setPlugins((data.plugins || {}) as Record<string, Record<string, unknown>>)
     } catch (err) {

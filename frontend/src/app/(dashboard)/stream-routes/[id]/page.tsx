@@ -30,7 +30,7 @@ import {
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/page-header"
 import { StreamPortWarning } from "@/components/stream-port-warning"
-import { api } from "@/lib/api-client"
+import { api, resourceValue } from "@/lib/api-client"
 import { STREAM_PLUGINS, defaultStreamPluginConfig } from "@/lib/stream-plugins"
 import type { APISIXStreamRoute } from "@/types/apisix"
 
@@ -92,10 +92,7 @@ export default function StreamRouteDetailPage() {
   const loadData = async () => {
     setLoading(true)
     try {
-      const data = (await api.getResource(
-        "stream-routes",
-        id
-      )) as APISIXStreamRoute
+      const data = resourceValue<APISIXStreamRoute>(await api.getResource("stream-routes", id))
       setRoute(data)
       setName(data.name || "")
       setDesc(data.desc || "")

@@ -50,6 +50,16 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The resource a gateway node holds. The Admin API answers a single
+ * resource as { key, value }; a node without a value is not found.
+ */
+export function resourceValue<T>(node: unknown): T {
+  const value = (node as { value?: unknown } | null | undefined)?.value
+  if (!value || typeof value !== "object") throw new ApiError("Resource not found", 404)
+  return value as T
+}
+
 /** Whether the API refused because the resource exists (409). */
 export function isConflict(err: unknown): boolean {
   return err instanceof ApiError && err.status === 409
