@@ -62,11 +62,22 @@ describe("API page", () => {
     const names = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)
     expect(names).toEqual(["gold", "silver"])
     expect(within(plan("gold")).getByText("10 requests/sec")).toBeTruthy()
-    expect(within(plan("gold")).getByText("50,000 requests/month")).toBeTruthy()
-    expect(within(plan("silver")).getByText("1,000 requests/day")).toBeTruthy()
+    expect(within(plan("gold")).getByText(`${(50000).toLocaleString()} requests/month`)).toBeTruthy()
+    expect(within(plan("silver")).getByText(`${(1000).toLocaleString()} requests/day`)).toBeTruthy()
     expect(screen.queryByText("Popular")).toBeNull()
     expect(screen.getByText("active")).toBeTruthy()
     expect(screen.getByRole("link", { name: /View Docs/ }).getAttribute("href")).toBe("/apis/a1/docs")
+  })
+
+  it("does not promise unlimited access when the summary cannot represent a limit", async () => {
+    // A limit-count window of one hour populates none of the three fields.
+    const hourly = { ...detail.plans[0], rate_limit: 0, quota_day: 0, quota_month: 0 }
+    await open({ ...detail, plans: [hourly] })
+    expect(within(plan("gold")).queryAllByText(/unlimited/i)).toHaveLength(0)
+    fireEvent.click(within(plan("gold")).getByRole("button", { name: "Subscribe" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).queryAllByText(/unlimited/i)).toHaveLength(0)
+    expect(within(dialog).getAllByText("Not specified")).toHaveLength(3)
   })
 
   it("subscribes with the chosen plan and says it awaits approval", async () => {

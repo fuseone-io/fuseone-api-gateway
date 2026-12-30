@@ -35,6 +35,23 @@ afterEach(() => {
 })
 
 describe("settings", () => {
+  it("blocks saves until a fresh profile has loaded", async () => {
+    store.fetchProfile.mockReturnValueOnce(new Promise(() => {}))
+    render(<SettingsPage />)
+    expect(screen.getByRole("button", { name: /Save/ })).toBeDisabled()
+    expect(screen.getByLabelText("Full Name")).toBeDisabled()
+  })
+
+  it("does not claim to clear a field the backend ignores when empty", async () => {
+    render(<SettingsPage />)
+    const name = await screen.findByDisplayValue("Ana Souza")
+    fireEvent.change(name, { target: { value: "  " } })
+    expect(screen.getByRole("button", { name: /Save/ })).toBeDisabled()
+    fireEvent.change(name, { target: { value: "Ana" } })
+    fireEvent.change(screen.getByLabelText("Email"), { target: { value: "" } })
+    expect(screen.getByRole("button", { name: /Save/ })).toBeDisabled()
+  })
+
   it("saves the display name and email the backend keeps", async () => {
     vi.mocked(portalApi.updateProfile).mockResolvedValue(undefined as never)
     render(<SettingsPage />)
@@ -57,6 +74,13 @@ describe("dashboard", () => {
 })
 
 describe("subscriptions", () => {
+  it("distinguishes a load failure from having no subscriptions", async () => {
+    vi.mocked(portalApi.listMySubscriptions).mockRejectedValueOnce(new Error("offline"))
+    render(<SubscriptionsPage />)
+    expect(await screen.findByRole("alert")).toBeTruthy()
+    expect(screen.queryByText("No subscriptions yet")).toBeNull()
+  })
+
   it("links each subscription to its API and to its key", async () => {
     const sub: PortalSubscription = {
       id: "s1",

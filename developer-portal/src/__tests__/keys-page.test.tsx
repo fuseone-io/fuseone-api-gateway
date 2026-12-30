@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { toast } from "sonner"
 import KeysPage from "@/app/(dashboard)/keys/page"
@@ -46,7 +46,42 @@ function card(name: string) {
   return screen.getByText(name).closest("[data-subscription]") as HTMLElement
 }
 
+async function generate() {
+  const button = await screen.findByRole("button", { name: "Generate key" })
+  await act(async () => { fireEvent.click(button) })
+  const dialog = screen.queryByRole("dialog")
+  const confirm = dialog && within(dialog).queryByRole("button", { name: "Generate key" })
+  if (confirm) await act(async () => { fireEvent.click(confirm) })
+}
+
 describe("API keys page", () => {
+  it("asks before generating because another tab could have issued a key already", async () => {
+    show([base])
+    vi.mocked(portalApi.issueKey).mockResolvedValue({ key: "test", issued_at: base.created_at, pending_environments: 0 })
+    fireEvent.click(await screen.findByRole("button", { name: "Generate key" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(portalApi.issueKey).not.toHaveBeenCalled()
+    expect(within(dialog).getByText(/replaces any existing key/i)).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }))
+    expect(portalApi.issueKey).not.toHaveBeenCalled()
+  })
+
+  it("allows only one issue at a time so another response cannot replace a one-time key", async () => {
+    show([base, { ...base, id: "s2", api_name: "Invoices", has_key: true }])
+    let finish!: () => void
+    vi.mocked(portalApi.issueKey).mockReturnValueOnce(new Promise((resolve) => {
+      finish = () => resolve({ key: "test", issued_at: base.created_at, pending_environments: 0 })
+    }))
+    await generate()
+    const rotate = within(card("Invoices")).getByRole("button", { name: "Rotate key" })
+    expect(rotate).toBeDisabled()
+    await act(async () => finish())
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByDisplayValue("test")).toBeTruthy()
+    fireEvent.click(within(dialog).getByRole("button", { name: "I have stored the key" }))
+    await waitFor(() => expect(rotate).toBeEnabled())
+  })
+
   it("issues the first key of an active subscription and shows it once", async () => {
     show([base])
     vi.mocked(portalApi.issueKey).mockResolvedValue({
@@ -54,7 +89,7 @@ describe("API keys page", () => {
       issued_at: "2026-12-29T12:00:00Z",
       pending_environments: 0,
     })
-    fireEvent.click(await screen.findByRole("button", { name: "Generate key" }))
+    await generate()
     await waitFor(() => expect(portalApi.issueKey).toHaveBeenCalledWith("s1"))
     const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByDisplayValue("fo_secret-key")).toBeTruthy()
@@ -81,6 +116,7 @@ describe("API keys page", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Rotate key" }))
     const confirm = await screen.findByRole("dialog")
     expect(within(confirm).getByText(/current key stops working/)).toBeTruthy()
+    expect(within(confirm).queryByText(/right away/)).toBeNull()
     expect(portalApi.issueKey).not.toHaveBeenCalled()
     fireEvent.click(within(confirm).getByRole("button", { name: "Rotate key" }))
     await waitFor(() => expect(portalApi.issueKey).toHaveBeenCalledWith("s1"))
@@ -94,7 +130,7 @@ describe("API keys page", () => {
       issued_at: "2026-12-29T12:00:00Z",
       pending_environments: 2,
     })
-    fireEvent.click(await screen.findByRole("button", { name: "Generate key" }))
+    await generate()
     const dialog = await screen.findByRole("dialog")
     expect(within(dialog).getByText(/2 environments/)).toBeTruthy()
   })
@@ -118,7 +154,7 @@ describe("API keys page", () => {
     vi.mocked(portalApi.issueKey).mockRejectedValue(
       new ApiError(409, "Conflict", { error: { message: "the subscription is not active" } }),
     )
-    fireEvent.click(await screen.findByRole("button", { name: "Generate key" }))
+    await generate()
     await waitFor(() => expect(toast.error).toHaveBeenCalledWith("the subscription is not active"))
     expect(screen.queryByRole("dialog")).toBeNull()
   })
