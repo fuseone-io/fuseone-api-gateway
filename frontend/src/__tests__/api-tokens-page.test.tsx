@@ -444,3 +444,40 @@ describe("token dialogs and account context", () => {
     expect(screen.getByDisplayValue(SECRET)).toBeInTheDocument()
   })
 })
+
+describe("current issuer role", () => {
+  it.each([{ grants: ["routes:read"] }, { grants: [] }])("limits own tokens to $grants", async ({ grants }) => {
+    const who = { ...me(["*"]), api_token_grants: grants }
+    vi.mocked(api.me).mockResolvedValue(who)
+    await open()
+    await click("newToken")
+    expect(screen.queryByRole("checkbox", { name: /wildcard/ })).toBeNull()
+    expect(screen.queryByRole("checkbox", { name: "users:write" })).toBeNull()
+    if (grants.length) expect(screen.getByRole("checkbox", { name: grants[0] })).toBeInTheDocument()
+    else expect(screen.getByText("nothingToGrant")).toBeInTheDocument()
+  })
+
+  it("also limits a grant to another owner by the issuer's current role", async () => {
+    nav.params = new URLSearchParams("tab=api-tokens&owner=u2")
+    const who = { ...me(["*"]), api_token_grants: ["users:write", "routes:read"] }
+    vi.mocked(api.me).mockResolvedValue(who)
+    vi.mocked(api.getUser).mockResolvedValue(bot)
+    vi.mocked(api.listRoles).mockResolvedValue([{ id: "r9", permissions: ["*"] } as Role])
+    await open()
+    await click("newToken")
+    expect(screen.getByRole("checkbox", { name: "routes:read" })).toBeInTheDocument()
+    expect(screen.queryByRole("checkbox", { name: "routes:write" })).toBeNull()
+    expect(screen.queryByRole("checkbox", { name: /wildcard/ })).toBeNull()
+  })
+
+  it("keeps listing but cannot issue for others after losing users:write", async () => {
+    nav.params = new URLSearchParams("tab=api-tokens&owner=u2")
+    const who = { ...me(["*"]), api_token_grants: ["routes:read"] }
+    vi.mocked(api.me).mockResolvedValue(who)
+    vi.mocked(api.getUser).mockResolvedValue(bot)
+    vi.mocked(api.listRoles).mockResolvedValue([{ id: "r9", permissions: ["*"] } as Role])
+    await open()
+    expect(api.listApiTokens).toHaveBeenCalledWith("u2")
+    expect(screen.queryByRole("button", { name: "newToken" })).toBeNull()
+  })
+})
