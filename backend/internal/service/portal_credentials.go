@@ -57,8 +57,9 @@ type CapabilityObserver interface {
 }
 
 // WithCapabilities has an issued key wait up to wait, reading o every
-// every, for the gateways that took it to confirm it.
+// every, for the gateways of the environments that took it to confirm it.
 func (s *SubscriptionService) WithCapabilities(o CapabilityObserver, wait, every time.Duration) *SubscriptionService {
+	s.observer, s.confirmWait, s.confirmEvery = o, wait, every
 	return s
 }
 
@@ -141,8 +142,37 @@ func (s *SubscriptionService) IssueKey(ctx context.Context, id, developer uuid.U
 	if err != nil {
 		return nil, err
 	}
-	failed := s.reconcileCredential(ctx, id)
-	return &IssuedKey{Key: key, IssuedAt: issued, Pending: len(failed)}, nil
+	failed, configured := s.reconcileCredential(ctx, id)
+	return &IssuedKey{Key: key, IssuedAt: issued, Pending: len(failed), Unconfirmed: s.unconfirmed(ctx, configured)}, nil
+}
+
+// unconfirmed counts the environments of envs whose gateways the
+// capability view has not shown serving the current revision, waiting up
+// to confirmWait. A view that cannot be read confirms nothing; it never
+// fails the answer, which holds the key.
+func (s *SubscriptionService) unconfirmed(ctx context.Context, envs []uuid.UUID) int {
+	if s.observer == nil || len(envs) == 0 || s.confirmWait <= 0 {
+		return len(envs)
+	}
+	ctx, cancel := context.WithTimeout(ctx, s.confirmWait)
+	defer cancel()
+	tick := time.NewTicker(max(s.confirmEvery, time.Millisecond))
+	defer tick.Stop()
+	left := slices.Clone(envs)
+	for {
+		left = slices.DeleteFunc(left, func(env uuid.UUID) bool {
+			view, err := s.observer.Capabilities(ctx, env)
+			return err == nil && view != nil && view.State == repository.StateOK
+		})
+		if len(left) == 0 {
+			return 0
+		}
+		select {
+		case <-ctx.Done():
+			return len(left)
+		case <-tick.C:
+		}
+	}
 }
 
 // newPortalKey is 256 random bits, prefixed to be told apart.
@@ -371,7 +401,7 @@ func (s *SubscriptionService) ReconcilePortalConsumers(ctx context.Context) erro
 func (s *SubscriptionService) retryCredentials(ctx context.Context, due []uuid.UUID) int {
 	var failed int
 	for _, id := range due {
-		if len(s.reconcileCredential(ctx, id)) > 0 {
+		if left, _ := s.reconcileCredential(ctx, id); len(left) > 0 {
 			// Move this attempt behind untried work in the bounded queue.
 			if err := s.subRepo.DeferPortalCredential(ctx, id); err != nil {
 				s.logger.Warn("failed to reschedule portal credential", zap.Error(err))
@@ -385,28 +415,30 @@ func (s *SubscriptionService) retryCredentials(ctx context.Context, due []uuid.U
 // reconcileCredential brings the consumers of the portal subscription id
 // to what it calls for, in every environment: there, bound to the API's
 // service, where it is active with a key and the API published; nowhere
-// otherwise. It answers the environments it could not settle; the
-// credential stays marked, to the worker, until all are.
-func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.UUID) (failed []uuid.UUID) {
+// otherwise. It answers the environments it could not settle (uuid.Nil
+// for a failure of them all); the credential stays marked, to the worker,
+// until all are. configured are the environments it holds the consumer in
+// now, as called for: not those it is taken away from, nor failed ones.
+func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.UUID) (failed, configured []uuid.UUID) {
 	log := s.logger.With(zap.String("subscription", id.String()))
 	unlock, err := s.subRepo.LockPortalCredential(ctx, id)
 	if err != nil {
 		log.Warn("failed to lock the portal credential", zap.String("reason", adminBackupError(err)))
-		return []uuid.UUID{uuid.Nil}
+		return []uuid.UUID{uuid.Nil}, nil
 	}
 	defer unlock()
 	cred, err := s.subRepo.PortalCredential(ctx, id)
 	if err != nil || cred == nil {
 		if err != nil {
 			log.Warn("failed to read the portal credential", zap.Error(err))
-			return []uuid.UUID{uuid.Nil}
+			return []uuid.UUID{uuid.Nil}, nil
 		}
-		return nil
+		return nil, nil
 	}
 	sub, err := s.subRepo.GetByID(ctx, id)
 	if err != nil {
 		log.Warn("failed to read the subscription", zap.Error(err))
-		return []uuid.UUID{uuid.Nil}
+		return []uuid.UUID{uuid.Nil}, nil
 	}
 	var key string
 	unreadable := false
@@ -417,13 +449,13 @@ func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.U
 			log.Warn("the portal key cannot be opened: its consumers are taken away", zap.Error(err))
 		} else if wanted, err = s.subRepo.PublishedServices(ctx, sub.ApiDefinitionID); err != nil {
 			log.Warn("failed to read where the API is published", zap.Error(err))
-			return []uuid.UUID{uuid.Nil}
+			return []uuid.UUID{uuid.Nil}, nil
 		}
 	}
 	envs, err := s.envs.List(ctx)
 	if err != nil {
 		log.Warn("failed to list the environments", zap.Error(err))
-		return []uuid.UUID{uuid.Nil}
+		return []uuid.UUID{uuid.Nil}, nil
 	}
 	for _, env := range envs {
 		service, present := wanted[env.ID]
@@ -435,6 +467,8 @@ func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.U
 			failed = append(failed, env.ID)
 			log.Warn("failed to reconcile the portal consumer",
 				zap.String("environment", env.ID.String()), zap.String("reason", adminBackupError(err)))
+		} else if desired != nil {
+			configured = append(configured, env.ID)
 		}
 	}
 	// Keep the key sealed and queued while the backend cannot open it.
@@ -442,7 +476,7 @@ func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.U
 		failed = append(failed, uuid.Nil)
 	}
 	if len(failed) > 0 {
-		return failed
+		return failed, configured
 	}
 	if sub == nil {
 		err = s.subRepo.DeletePortalCredential(ctx, id, cred.Version)
@@ -452,7 +486,7 @@ func (s *SubscriptionService) reconcileCredential(ctx context.Context, id uuid.U
 	if err != nil {
 		log.Warn("failed to record the portal credential reconciled", zap.Error(err))
 	}
-	return nil
+	return nil, configured
 }
 
 // portalConsumer is the consumer of sub in an environment where its API's

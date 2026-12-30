@@ -264,6 +264,7 @@
     "issuedText": "Copy it now and store it somewhere safe. It will not be shown again. If you lose it, rotate it to get a new one.",
     "keyLabel": "API key",
     "copy": "Copy key",
+    "unconfirmedEnvironments": "The gateway has not yet confirmed it applied the key in {count, plural, one {# environment} other {# environments}}. Until it does, the new key may fail there and a previous key may still work.",
     "pendingEnvironments": "The key is still being set up in {count, plural, one {# environment} other {# environments}}. Until the update completes there, the new key may fail and a previous key may still work.",
     "stored": "I have stored the key"
   },

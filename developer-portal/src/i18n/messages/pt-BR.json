@@ -264,6 +264,7 @@
     "issuedText": "Copie-a agora e guarde-a em um lugar seguro. Ela não será exibida de novo. Se você perdê-la, rotacione-a para obter uma nova.",
     "keyLabel": "Chave de API",
     "copy": "Copiar a chave",
+    "unconfirmedEnvironments": "O gateway ainda não confirmou a aplicação da chave em {count, plural, one {# ambiente} other {# ambientes}}. Até a confirmação, a nova chave pode falhar ali e uma chave anterior pode continuar funcionando.",
     "pendingEnvironments": "A chave ainda está sendo configurada em {count, plural, one {# ambiente} other {# ambientes}}. Até a atualização terminar, a nova chave pode falhar ali e uma chave anterior pode continuar funcionando.",
     "stored": "Já guardei a chave"
   },
