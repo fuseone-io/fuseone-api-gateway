@@ -198,7 +198,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <span className="text-muted-foreground">
                     {plan.rate_limit > 0
                       ? `${plan.rate_limit} requests/sec`
-                      : "Unlimited rate"}
+                      : "Rate limit not specified"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
@@ -206,7 +206,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <span className="text-muted-foreground">
                     {plan.quota_day > 0
                       ? `${plan.quota_day.toLocaleString()} requests/day`
-                      : "Unlimited daily"}
+                      : "Daily quota not specified"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
@@ -214,7 +214,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <span className="text-muted-foreground">
                     {plan.quota_month > 0
                       ? `${plan.quota_month.toLocaleString()} requests/month`
-                      : "Unlimited monthly"}
+                      : "Monthly quota not specified"}
                   </span>
                 </div>
               </div>
@@ -253,25 +253,25 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
             <div className="flex justify-between">
               <span className="text-muted-foreground">Rate Limit</span>
               <span>
-                {confirmPlan?.rate_limit
+                {confirmPlan && confirmPlan.rate_limit > 0
                   ? `${confirmPlan.rate_limit} req/s`
-                  : "Unlimited"}
+                  : "Not specified"}
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Daily Quota</span>
               <span>
-                {confirmPlan?.quota_day
+                {confirmPlan && confirmPlan.quota_day > 0
                   ? confirmPlan.quota_day.toLocaleString()
-                  : "Unlimited"}
+                  : "Not specified"}
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Monthly Quota</span>
               <span>
-                {confirmPlan?.quota_month
+                {confirmPlan && confirmPlan.quota_month > 0
                   ? confirmPlan.quota_month.toLocaleString()
-                  : "Unlimited"}
+                  : "Not specified"}
               </span>
             </div>
           </div>

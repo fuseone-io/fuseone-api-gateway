@@ -130,7 +130,7 @@ export const portalApi = {
     request<DeveloperProfile>("/api/portal/my/profile"),
 
   updateProfile: (data: UpdateProfileRequest) =>
-    request<DeveloperProfile>("/api/portal/my/profile", { method: "PUT", body: data }),
+    request<{ message: string }>("/api/portal/my/profile", { method: "PUT", body: data }),
 
   listMySubscriptions: async () => {
     const data = await request<PortalSubscription[]>("/api/portal/my/subscriptions");

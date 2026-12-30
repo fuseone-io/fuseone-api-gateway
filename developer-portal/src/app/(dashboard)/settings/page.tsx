@@ -15,41 +15,41 @@ import { errorMessage, portalApi } from "@/lib/api-client";
 
 export default function SettingsPage() {
   const { user, profile, fetchProfile } = useAuthStore();
-  // What the backend keeps of a developer's profile.
-  const [form, setForm] = useState({
-    display_name: "",
-    email: "",
-  });
-  const [loading, setLoading] = useState(false);
+  const [readState, setReadState] = useState<"loading" | "ready" | "failed">("loading");
+  const [changes, setChanges] = useState<{ display_name?: string; email?: string }>({});
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    fetchProfile();
+    fetchProfile().then(() => setReadState("ready")).catch(() => setReadState("failed"));
   }, [fetchProfile]);
 
-  useEffect(() => {
-    if (profile) {
-      setForm({
-        display_name: profile.display_name || "",
-        email: profile.email || "",
-      });
-    } else if (user) {
-      setForm({
-        display_name: user.full_name || "",
-        email: user.email || "",
-      });
-    }
-  }, [profile, user]);
+  const ready = readState === "ready" && !!profile;
+  const name = ready ? changes.display_name ?? profile.display_name : "";
+  const email = ready ? changes.email ?? profile.email ?? "" : "";
+  // The backend ignores empty strings. Do not report a successful clear.
+  const clearing = ready && ((!!profile.display_name && !name.trim()) || (!!profile.email && !email.trim()));
+  const changed = ready && (name.trim() !== profile.display_name || email.trim() !== (profile.email ?? ""));
 
   const handleSave = async () => {
-    setLoading(true);
+    if (!changed || clearing || saving) return;
+    setSaving(true);
     try {
-      await portalApi.updateProfile(form);
-      await fetchProfile();
-      toast.success("Profile updated successfully");
+      await portalApi.updateProfile({ display_name: name.trim(), email: email.trim() });
     } catch (err) {
       toast.error(errorMessage(err, "Failed to update profile"));
+      setSaving(false);
+      return;
+    }
+
+    try {
+      await fetchProfile();
+      setChanges({});
+      toast.success("Profile updated successfully");
+    } catch {
+      setReadState("failed");
+      toast.warning("Your changes were saved, but your profile could not be reloaded.");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   };
 
@@ -70,6 +70,11 @@ export default function SettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {readState === "failed" && (
+            <p role="alert" className="text-sm text-destructive">
+              Your profile could not be loaded. Reload the page to try again.
+            </p>
+          )}
           <div className="space-y-2">
             <Label>Username</Label>
             <Input value={user?.username || ""} disabled className="bg-muted" />
@@ -82,8 +87,9 @@ export default function SettingsPage() {
             <Label htmlFor="display_name">Full Name</Label>
             <Input
               id="display_name"
-              value={form.display_name}
-              onChange={(e) => setForm({ ...form, display_name: e.target.value })}
+              value={name}
+              disabled={!ready || saving}
+              onChange={(e) => setChanges({ ...changes, display_name: e.target.value })}
             />
           </div>
 
@@ -92,14 +98,20 @@ export default function SettingsPage() {
             <Input
               id="email"
               type="email"
-              value={form.email}
-              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              value={email}
+              disabled={!ready || saving}
+              onChange={(e) => setChanges({ ...changes, email: e.target.value })}
             />
           </div>
 
+          {clearing && (
+            <p role="alert" className="text-sm text-destructive">
+              You can change your name and email, but you cannot clear an existing value.
+            </p>
+          )}
           <div className="pt-2">
-            <Button onClick={handleSave} disabled={loading}>
-              {loading ? (
+            <Button onClick={handleSave} disabled={!changed || clearing || saving}>
+              {saving ? (
                 <span className="flex items-center gap-2">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Saving...

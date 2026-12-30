@@ -19,19 +19,20 @@ const statusColors: Record<string, string> = {
 
 export default function SubscriptionsPage() {
   const [subscriptions, setSubscriptions] = useState<PortalSubscription[]>([]);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
     portalApi
       .listMySubscriptions()
       .then((r) => setSubscriptions(r.subscriptions || []))
-      .catch(() => {})
+      .catch(() => setLoadFailed(true))
       .finally(() => setLoading(false));
   }, []);
 
   return (
     <div className="mx-auto max-w-5xl">
-      <div className="mb-8 flex items-center justify-between">
+      <div className="mb-8 flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-foreground">My Subscriptions</h1>
           <p className="mt-1 text-muted-foreground">
@@ -47,6 +48,10 @@ export default function SubscriptionsPage() {
         <div className="flex items-center justify-center py-20">
           <Loader2 className="h-8 w-8 animate-spin text-primary" />
         </div>
+      ) : loadFailed ? (
+        <p role="alert" className="text-sm text-destructive">
+          Your subscriptions could not be loaded. Reload the page to try again.
+        </p>
       ) : subscriptions.length === 0 ? (
         <div className="rounded-2xl border bg-card p-12 text-center shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
           <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-muted">
@@ -79,7 +84,7 @@ export default function SubscriptionsPage() {
                 </div>
               </div>
 
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <Badge
                   variant="outline"
                   className={statusColors[sub.status] || ""}

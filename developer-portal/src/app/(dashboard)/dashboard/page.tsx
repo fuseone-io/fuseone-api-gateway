@@ -14,14 +14,14 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useAuthStore } from "@/stores/auth-store";
-import { portalApi, type DeveloperProfile } from "@/lib/api-client";
 
 export default function DashboardPage() {
   const { user, fetchProfile, profile } = useAuthStore();
   const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
-    fetchProfile().finally(() => setLoaded(true));
+    fetchProfile().then(() => setLoaded(true)).catch(() => setLoadFailed(true));
   }, [fetchProfile]);
 
   return (
@@ -35,6 +35,12 @@ export default function DashboardPage() {
           Welcome to your developer dashboard.
         </p>
       </div>
+
+      {loadFailed && (
+        <p role="alert" className="mb-4 text-sm text-destructive">
+          Your profile and counts could not be loaded. Reload the page to try again.
+        </p>
+      )}
 
       {/* Stats cards */}
       <div className="mb-8 grid gap-4 sm:grid-cols-3">

@@ -38,7 +38,7 @@ export default function KeysPage() {
   const [subscriptions, setSubscriptions] = useState<PortalSubscription[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [confirmRotate, setConfirmRotate] = useState<PortalSubscription | null>(null);
+  const [confirmIssue, setConfirmIssue] = useState<PortalSubscription | null>(null);
   const [issuing, setIssuing] = useState<string | null>(null);
   const [issued, setIssued] = useState<{ sub: PortalSubscription; key: IssuedKey } | null>(null);
   const [copied, setCopied] = useState(false);
@@ -52,7 +52,9 @@ export default function KeysPage() {
   }, []);
 
   const issue = async (sub: PortalSubscription) => {
-    setConfirmRotate(null);
+    // Every response needs its own uninterrupted chance to be copied.
+    if (issuing !== null || issued) return;
+    setConfirmIssue(null);
     setIssuing(sub.id);
     try {
       const key = await portalApi.issueKey(sub.id);
@@ -73,7 +75,7 @@ export default function KeysPage() {
       await navigator.clipboard.writeText(key);
       setCopied(true);
     } catch {
-      toast.error("Copy failed: select the key and copy it.");
+      toast.error("Select the key and copy it manually.");
     }
   };
 
@@ -89,7 +91,7 @@ export default function KeysPage() {
         <h1 className="text-2xl font-bold text-foreground">API Keys</h1>
         <p className="mt-1 text-muted-foreground">
           Each subscription has its own key, valid for its API alone. A key is shown once, when you
-          generate it: store it somewhere safe. Send it in the request, usually in the{" "}
+          generate it. Store it somewhere safe. Send it in the request, usually in the{" "}
           <code className="rounded bg-muted px-1 py-0.5 text-xs">apikey</code> header, unless the
           API&apos;s documentation says otherwise.
         </p>
@@ -152,8 +154,8 @@ export default function KeysPage() {
                     <Button
                       size="sm"
                       variant={sub.has_key ? "outline" : "default"}
-                      disabled={issuing === sub.id}
-                      onClick={() => (sub.has_key ? setConfirmRotate(sub) : issue(sub))}
+                      disabled={issuing !== null || !!issued}
+                      onClick={() => setConfirmIssue(sub)}
                     >
                       {issuing === sub.id ? (
                         <Loader2 className="mr-2 h-4 w-4 animate-spin" />
@@ -171,7 +173,9 @@ export default function KeysPage() {
                   </span>
                 ) : (
                   <span className="text-muted-foreground">
-                    This subscription is suspended: its key does not work until it is reactivated.
+                    {sub.has_key
+                      ? "This subscription is suspended. Its key does not work until it is reactivated."
+                      : "This subscription is suspended. Once reactivated, you can generate a key."}
                   </span>
                 )}
               </div>
@@ -180,23 +184,25 @@ export default function KeysPage() {
         </div>
       )}
 
-      {/* Rotation confirmation */}
-      <Dialog open={!!confirmRotate} onOpenChange={(open) => !open && setConfirmRotate(null)}>
-        <DialogContent>
+      {/* The same POST replaces any existing key, even if this tab still shows Generate. */}
+      <Dialog open={!!confirmIssue} onOpenChange={(open) => !open && setConfirmIssue(null)}>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere]">
           <DialogHeader>
-            <DialogTitle>Rotate the key of {confirmRotate?.api_name}?</DialogTitle>
+            <DialogTitle className="pr-6">
+              {confirmIssue?.has_key ? "Rotate the key for" : "Generate a key for"} {confirmIssue?.api_name}?
+            </DialogTitle>
             <DialogDescription>
-              A new key is generated and the current key stops working right away. Update every
-              application that uses it.
+              {confirmIssue?.has_key
+                ? "The current key stops working as each environment updates. Update every application that uses it."
+                : "This replaces any existing key for this subscription, including one generated in another tab."}
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setConfirmRotate(null)}>
+            <Button variant="outline" onClick={() => setConfirmIssue(null)}>
               Cancel
             </Button>
-            <Button onClick={() => confirmRotate && issue(confirmRotate)}>
-              <RefreshCw className="mr-2 h-4 w-4" />
-              Rotate key
+            <Button disabled={issuing !== null} onClick={() => confirmIssue && issue(confirmIssue)}>
+              {confirmIssue?.has_key ? "Rotate key" : "Generate key"}
             </Button>
           </DialogFooter>
         </DialogContent>
@@ -204,11 +210,11 @@ export default function KeysPage() {
 
       {/* The key, shown once */}
       <Dialog open={!!issued} onOpenChange={(open) => !open && closeIssued()}>
-        <DialogContent>
+        <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto [overflow-wrap:anywhere]">
           <DialogHeader>
-            <DialogTitle>Your key for {issued?.sub.api_name}</DialogTitle>
+            <DialogTitle className="pr-6">Your key for {issued?.sub.api_name}</DialogTitle>
             <DialogDescription>
-              Copy it now and store it somewhere safe: it will not be shown again. If you lose it,
+              Copy it now and store it somewhere safe. It will not be shown again. If you lose it,
               rotate it to get a new one.
             </DialogDescription>
           </DialogHeader>
@@ -230,8 +236,8 @@ export default function KeysPage() {
                 <p className="flex items-start gap-2 rounded-md bg-amber-500/10 p-3 text-xs text-amber-700">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
                   The key is still being set up in {issued.key.pending_environments}{" "}
-                  {issued.key.pending_environments === 1 ? "environment" : "environments"}: it may take
-                  a minute before it works there.
+                  {issued.key.pending_environments === 1 ? "environment" : "environments"}. Until the
+                  update completes there, the new key may fail and a previous key may still work.
                 </p>
               )}
             </div>
