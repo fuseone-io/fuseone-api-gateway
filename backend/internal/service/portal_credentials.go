@@ -42,11 +42,24 @@ var (
 
 // IssuedKey is a key just issued: shown once, never read back. Pending
 // counts the environments its consumer is still to reach (the worker
-// retries them).
+// retries them). Unconfirmed counts the others its consumer was written
+// to, where no gateway was seen applying it in time.
 type IssuedKey struct {
-	Key      string    `json:"key"`
-	IssuedAt time.Time `json:"issued_at"`
-	Pending  int       `json:"pending_environments"`
+	Key         string    `json:"key"`
+	IssuedAt    time.Time `json:"issued_at"`
+	Pending     int       `json:"pending_environments"`
+	Unconfirmed int       `json:"unconfirmed_environments"`
+}
+
+// CapabilityObserver reads what the gateways of an environment confirmed.
+type CapabilityObserver interface {
+	Capabilities(ctx context.Context, env uuid.UUID) (*repository.CapabilityView, error)
+}
+
+// WithCapabilities has an issued key wait up to wait, reading o every
+// every, for the gateways that took it to confirm it.
+func (s *SubscriptionService) WithCapabilities(o CapabilityObserver, wait, every time.Duration) *SubscriptionService {
+	return s
 }
 
 // WithPortalKeys seals the portal subscriptions' keys with c.

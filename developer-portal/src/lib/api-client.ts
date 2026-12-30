@@ -282,6 +282,9 @@ export interface IssuedKey {
   issued_at: string;
   // environments where the key is still being set up
   pending_environments: number;
+  // environments that took the key where no gateway was seen applying it
+  // (absent from an earlier backend)
+  unconfirmed_environments?: number;
 }
 
 export { ApiError };
