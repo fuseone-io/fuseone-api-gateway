@@ -13,7 +13,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuthStore } from "@/stores/auth-store";
-import { errorMessage, portalApi } from "@/lib/api-client";
+import { ApiError, errorMessage, portalApi } from "@/lib/api-client";
 
 export default function SettingsPage() {
   const { user, profile, fetchProfile } = useAuthStore();
@@ -41,7 +41,14 @@ export default function SettingsPage() {
       await portalApi.updateProfile({ display_name: name.trim(), email: email.trim() });
     } catch (err) {
       if (sessionExpired(err)) return;
-      toast.error(errorMessage(err, t("saveFailed")));
+      const code = err instanceof ApiError ? (err.data as { error?: { code?: unknown } } | undefined)?.error?.code : undefined;
+      if (err instanceof ApiError && err.status === 409 && code === "EMAIL_TAKEN") {
+        toast.error(t("emailTaken"));
+      } else if (err instanceof ApiError && err.status >= 500) {
+        toast.error(t("saveFailed"));
+      } else {
+        toast.error(errorMessage(err, t("saveFailed")));
+      }
       setSaving(false);
       return;
     }

@@ -1532,6 +1532,7 @@
     "roleContactAdmin": "Contact an admin to change your role",
     "profileUpdated": "Profile updated",
     "failedUpdateProfile": "Failed to update profile",
+    "emailTaken": "This email is already in use by another account.",
     "changePassword": "Change Password",
     "updatePassword": "Update your account password",
     "currentPassword": "Current Password",

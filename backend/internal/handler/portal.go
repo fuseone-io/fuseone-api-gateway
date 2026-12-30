@@ -271,7 +271,12 @@ func (h *PortalHandler) UpdateProfile(c *gin.Context) {
 	// The name and the email alone: a concurrent change to the role or the
 	// account's state is never written back.
 	found, err := h.userRepo.UpdateDisplayNameAndEmail(c.Request.Context(), userID, body.DisplayName, body.Email)
+	if errors.Is(err, repository.ErrEmailTaken) {
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "email already registered", "code": "EMAIL_TAKEN"}})
+		return
+	}
 	if err != nil {
+		h.logger.Error("updating the portal profile", zap.String("user", userID.String()), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update profile"}})
 		return
 	}

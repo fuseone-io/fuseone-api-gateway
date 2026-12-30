@@ -284,6 +284,7 @@
     "saving": "Saving...",
     "saved": "Profile updated successfully",
     "saveFailed": "Failed to update profile",
+    "emailTaken": "This email is already in use by another account.",
     "reloadFailed": "Your changes were saved, but your profile could not be reloaded."
   },
   "access": {

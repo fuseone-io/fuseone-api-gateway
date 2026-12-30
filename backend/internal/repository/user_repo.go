@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/fuseone/api-gateway/internal/model"
@@ -139,19 +140,41 @@ func (r *UserRepository) Update(ctx context.Context, u *model.User) error {
 // ErrEmailTaken: another account holds the email.
 var ErrEmailTaken = errors.New("email already in use")
 
-// emailTaken is ErrEmailTaken for a violation of the email's uniqueness.
+// usersEmailKey is the uniqueness of users.email (000001).
+const usersEmailKey = "users_email_key"
+
+// emailTaken is ErrEmailTaken for a violation of the email's uniqueness,
+// err otherwise.
 func emailTaken(err error) error {
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23505" && pg.ConstraintName == usersEmailKey {
+		return ErrEmailTaken
+	}
 	return err
+}
+
+// UpdateOwnProfile sets what users edit of their own account, and nothing
+// else: a concurrent change to the role, the state, the password or TOTP
+// is never written back. A nil email clears it; a nil avatar keeps it.
+// It reports whether the user exists; ErrEmailTaken when another account
+// holds the email.
+func (r *UserRepository) UpdateOwnProfile(ctx context.Context, id uuid.UUID, displayName string, email, avatar *string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET display_name = $2, email = $3,
+		avatar_url = COALESCE($4, avatar_url), updated_at = NOW() WHERE id = $1`, id, displayName, email, avatar)
+	if err != nil {
+		return false, emailTaken(err)
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // UpdateDisplayNameAndEmail sets the user's display name and email, each
 // only when not empty, and nothing else. It reports whether the user
-// exists.
+// exists; ErrEmailTaken when another account holds the email.
 func (r *UserRepository) UpdateDisplayNameAndEmail(ctx context.Context, id uuid.UUID, displayName, email string) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `UPDATE users SET display_name = COALESCE(NULLIF($2, ''), display_name),
 		email = COALESCE(NULLIF($3, ''), email), updated_at = NOW() WHERE id = $1`, id, displayName, email)
 	if err != nil {
-		return false, err
+		return false, emailTaken(err)
 	}
 	return tag.RowsAffected() == 1, nil
 }

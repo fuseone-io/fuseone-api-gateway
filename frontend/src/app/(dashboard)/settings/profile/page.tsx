@@ -32,7 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
-import { api } from "@/lib/api-client"
+import { api, ApiError } from "@/lib/api-client"
 import { LinkedSignIn } from "@/components/linked-sign-in"
 import type { User } from "@/types/auth"
 import { toast } from "sonner"
@@ -104,7 +104,13 @@ export default function ProfileContent() {
       setOriginalProfile({ displayName: updated.display_name, email: updated.email || "" })
       toast.success(t("profileUpdated"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedUpdateProfile"))
+      if (err instanceof ApiError && err.status === 409 && err.code === "EMAIL_TAKEN") {
+        toast.error(t("emailTaken"))
+      } else if (err instanceof ApiError && err.status >= 500) {
+        toast.error(t("failedUpdateProfile"))
+      } else {
+        toast.error(err instanceof Error ? err.message : t("failedUpdateProfile"))
+      }
     } finally { setSaving(false) }
   }
 
