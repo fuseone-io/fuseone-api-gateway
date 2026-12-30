@@ -56,8 +56,18 @@ export class ApiError extends Error {
  */
 export function resourceValue<T>(node: unknown): T {
   const value = (node as { value?: unknown } | null | undefined)?.value
-  if (!value || typeof value !== "object") throw new ApiError("Resource not found", 404)
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new ApiError("Resource not found", 404)
   return value as T
+}
+
+// PUT replaces the entire resource. Start with the saved configuration
+// so an edit keeps fields outside the form. The server owns the ID and times.
+export function resourceFields(resource: object): Record<string, unknown> {
+  const fields: Record<string, unknown> = { ...resource }
+  delete fields.id
+  delete fields.create_time
+  delete fields.update_time
+  return fields
 }
 
 /** Whether the API refused because the resource exists (409). */

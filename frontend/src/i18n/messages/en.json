@@ -2680,6 +2680,7 @@
     "tlsProtocols": "TLS Protocols",
     "statusHint": "Enable or disable this certificate",
     "validation": {
+      "multipleCertificates": "This entry has multiple certificates. Replace them together with their keys through the Admin API.",
       "certRequired": "Certificate PEM is required",
       "keyRequired": "Private key PEM is required",
       "sniRequired": "At least one SNI domain is required",

@@ -37,7 +37,7 @@ import { PLUGINS, getCategoryMeta, GLOBAL_POLICY_EXCLUDED_PLUGINS } from "@/lib/
 import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
-import { api, resourceValue } from "@/lib/api-client"
+import { api, resourceFields, resourceValue } from "@/lib/api-client"
 import type { APISIXGlobalRule } from "@/types/apisix"
 
 export default function GlobalPolicyDetailPage() {
@@ -74,13 +74,14 @@ export default function GlobalPolicyDetailPage() {
   }
 
   const handleSave = async () => {
+    if (!rule) return
     if (Object.keys(plugins).length === 0) {
       toast.error(t("addAtLeastOnePolicy"))
       return
     }
     setSaving(true)
     try {
-      await api.updateResource("global-rules", id, { plugins })
+      await api.updateResource("global-rules", id, { ...resourceFields(rule), plugins })
       toast.success(t("policySaved"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : t("saveFailed"))

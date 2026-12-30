@@ -30,10 +30,20 @@ import {
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/page-header"
 import { StreamPortWarning } from "@/components/stream-port-warning"
-import { api, resourceValue } from "@/lib/api-client"
+import { api, resourceFields, resourceValue } from "@/lib/api-client"
 import { STREAM_PLUGINS, defaultStreamPluginConfig } from "@/lib/stream-plugins"
-import type { APISIXStreamRoute } from "@/types/apisix"
+import type { APISIXStreamRoute, APISIXUpstream } from "@/types/apisix"
 
+function readNodes(nodes: APISIXUpstream["nodes"]): UpstreamNode[] {
+  if (Array.isArray(nodes)) return nodes.map((node) => ({ ...node, weight: node.weight ?? 1 }))
+  return Object.entries(nodes ?? {}).map(([address, weight]) => {
+    // An IPv6 host can contain several colons. Only the last precedes the port.
+    const separator = address.lastIndexOf(":")
+    const host = separator < 0 ? address : address.slice(0, separator).replace(/^\[|\]$/g, "")
+    const port = separator < 0 ? 0 : Number(address.slice(separator + 1))
+    return { host, port, weight }
+  })
+}
 
 interface UpstreamNode {
   host: string
@@ -101,9 +111,9 @@ export default function StreamRouteDetailPage() {
       setServerPort(data.server_port ? String(data.server_port) : "")
       setSni(data.sni || "")
 
-      if (data.upstream_id) {
+      if (!data.upstream && data.upstream_id != null) {
         setUpstreamMode("ref")
-        setUpstreamId(data.upstream_id)
+        setUpstreamId(String(data.upstream_id))
       } else if (data.upstream) {
         setUpstreamMode("inline")
         setLbType(
@@ -113,22 +123,7 @@ export default function StreamRouteDetailPage() {
         setUpstreamScheme(
           data.upstream.scheme === "tls" ? "tls" : "tcp"
         )
-        if (Array.isArray(data.upstream.nodes)) {
-          setNodes(
-            data.upstream.nodes.map((n) => ({
-              host: n.host,
-              port: n.port,
-              weight: n.weight,
-            }))
-          )
-        } else if (data.upstream.nodes) {
-          setNodes(
-            Object.entries(data.upstream.nodes).map(([addr, weight]) => {
-              const [host, port] = addr.split(":")
-              return { host, port: parseInt(port) || 0, weight }
-            })
-          )
-        }
+        if (data.upstream.nodes) setNodes(readNodes(data.upstream.nodes))
       }
 
       if (data.protocol?.name) {
@@ -193,8 +188,9 @@ export default function StreamRouteDetailPage() {
   }
 
   const handleSave = async () => {
+    if (!route) return
     const validNodes = nodes.filter((n) => n.host.trim() && n.port > 0)
-    if (upstreamMode === "inline" && validNodes.length === 0) {
+    if (upstreamMode === "inline" && (!validNodes.length || validNodes.length !== nodes.length)) {
       toast.error(t("validation.nodeRequired"))
       return
     }
@@ -205,9 +201,9 @@ export default function StreamRouteDetailPage() {
 
     setSaving(true)
     try {
-      const body: Record<string, unknown> = {}
-      if (name.trim()) body.name = name.trim()
-      if (desc.trim()) body.desc = desc.trim()
+      const body = resourceFields(route)
+      body.name = name.trim() || undefined
+      body.desc = desc.trim() || undefined
       body.remote_addr = remoteAddr.trim() || undefined
       body.server_addr = serverAddr.trim() || undefined
       body.server_port = serverPort.trim()
@@ -216,14 +212,15 @@ export default function StreamRouteDetailPage() {
       body.sni = sni.trim() || undefined
 
       if (upstreamMode === "inline") {
+        const original = route.upstream
+        const nodesChanged = JSON.stringify(nodes) !== JSON.stringify(readNodes(original?.nodes))
         body.upstream = {
+          ...original,
           type: lbType,
-          nodes: validNodes.map((n) => ({
-            host: n.host.trim(),
-            port: n.port,
-            weight: n.weight,
-          })),
-          ...(upstreamScheme === "tls" ? { scheme: "tls" } : {}),
+          nodes: nodesChanged
+            ? validNodes.map((n) => ({ ...n, host: n.host.trim() }))
+            : original?.nodes,
+          scheme: upstreamScheme === "tls" ? "tls" : original?.scheme === "tcp" ? "tcp" : undefined,
         }
         body.upstream_id = undefined
       } else {
@@ -240,8 +237,9 @@ export default function StreamRouteDetailPage() {
           /* ignore */
         }
         body.protocol = {
+          ...route.protocol,
           name: protocolName.trim(),
-          ...(conf ? { conf } : {}),
+          conf,
         }
       } else {
         body.protocol = undefined
@@ -512,7 +510,7 @@ export default function StreamRouteDetailPage() {
                             handleNodeChange(
                               i,
                               "weight",
-                              parseInt(e.target.value) || 1
+                              parseInt(e.target.value || "1", 10)
                             )
                           }
                           placeholder="Weight"

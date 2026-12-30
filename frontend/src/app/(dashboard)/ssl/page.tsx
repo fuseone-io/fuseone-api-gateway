@@ -264,10 +264,10 @@ export default function SSLPage() {
                     <TableCell>
                       <Badge
                         variant={
-                          cert.status === 1 ? "default" : "secondary"
+                          cert.status !== 0 ? "default" : "secondary"
                         }
                       >
-                        {cert.status === 1 ? tc("enabled") : tc("disabled")}
+                        {cert.status !== 0 ? tc("enabled") : tc("disabled")}
                       </Badge>
                     </TableCell>
                     <TableCell>

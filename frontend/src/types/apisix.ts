@@ -99,6 +99,7 @@ export interface APISIXSSL {
   key: string
   certs?: string[]
   keys?: string[]
+  sni?: string
   snis: string[]
   type?: "server" | "client"
   client?: {

@@ -47,7 +47,7 @@ import { PLUGINS, getCategoryMeta } from "@/lib/constants"
 import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
-import { api, resourceValue } from "@/lib/api-client"
+import { api, resourceFields, resourceValue } from "@/lib/api-client"
 import type { APISIXConsumer, APISIXConsumerGroup } from "@/types/apisix"
 
 export default function PlanDetailPage() {
@@ -94,9 +94,11 @@ export default function PlanDetailPage() {
   }
 
   const handleSave = async () => {
+    if (!plan) return
     setSaving(true)
     try {
       await api.updateResource("consumer-groups", id, {
+        ...resourceFields(plan),
         desc: description,
         plugins: Object.keys(plugins).length > 0 ? plugins : undefined,
       })

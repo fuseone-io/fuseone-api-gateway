@@ -2680,6 +2680,7 @@
     "tlsProtocols": "Protocolos TLS",
     "statusHint": "Ativar ou desativar este certificado",
     "validation": {
+      "multipleCertificates": "Este registro inclui vários certificados. Para substituí-los, envie o conjunto com as respectivas chaves pela API administrativa.",
       "certRequired": "O certificado PEM é obrigatório",
       "keyRequired": "A chave privada PEM é obrigatória",
       "sniRequired": "Pelo menos um domínio SNI é obrigatório",
