@@ -28,11 +28,14 @@ export function I18nProvider({
 
   useEffect(() => {
     document.documentElement.lang = locale
-    document.title = messages[locale].metadata.title
   }, [locale])
 
   return (
     <NextIntlClientProvider locale={locale} messages={messages[locale]} timeZone={timeZone}>
+      {/* React places these in the head on both server and client. Prefetched
+          routes must not restore metadata from the previous language. */}
+      <title>{messages[locale].metadata.title}</title>
+      <meta name="description" content={messages[locale].metadata.description} />
       {children}
     </NextIntlClientProvider>
   )

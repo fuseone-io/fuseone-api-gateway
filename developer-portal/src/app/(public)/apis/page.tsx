@@ -27,6 +27,7 @@ export default function ApiCatalogPage() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
     const timer = setTimeout(() => {
       setLoading(true);
       portalApi
@@ -36,17 +37,24 @@ export default function ApiCatalogPage() {
           page_size: 50,
         })
         .then((r) => {
+          if (cancelled) return;
           setApis(r.apis || []);
           setTotal(r.total);
           setLoadFailed(false);
         })
         .catch(() => {
+          if (cancelled) return;
           setApis([]);
           setLoadFailed(true);
         })
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
     }, 300);
-    return () => clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [search, selectedCategory]);
 
   return (

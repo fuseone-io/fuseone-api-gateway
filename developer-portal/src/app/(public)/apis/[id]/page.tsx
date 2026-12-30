@@ -203,7 +203,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <Zap className="h-4 w-4 text-primary" />
                   <span className="text-muted-foreground">
                     {plan.rate_limit > 0
-                      ? t("ratePerSecond", { count: format.number(plan.rate_limit) })
+                      ? t("ratePerSecond", { count: plan.rate_limit })
                       : t("rateNotSpecified")}
                   </span>
                 </div>
@@ -211,7 +211,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <Clock className="h-4 w-4 text-primary" />
                   <span className="text-muted-foreground">
                     {plan.quota_day > 0
-                      ? t("perDay", { count: format.number(plan.quota_day) })
+                      ? t("perDay", { count: plan.quota_day })
                       : t("dayNotSpecified")}
                   </span>
                 </div>
@@ -219,7 +219,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <CalendarDays className="h-4 w-4 text-primary" />
                   <span className="text-muted-foreground">
                     {plan.quota_month > 0
-                      ? t("perMonth", { count: format.number(plan.quota_month) })
+                      ? t("perMonth", { count: plan.quota_month })
                       : t("monthNotSpecified")}
                   </span>
                 </div>

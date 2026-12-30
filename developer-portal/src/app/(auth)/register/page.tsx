@@ -44,11 +44,13 @@ export default function RegisterPage() {
       return;
     }
     const username = form.username.trim();
-    if (username.length < USERNAME_MIN || username.length > USERNAME_MAX) {
+    // Go validates Unicode code points. String.length counts UTF-16 code units.
+    const usernameLength = Array.from(username).length;
+    if (usernameLength < USERNAME_MIN || usernameLength > USERNAME_MAX) {
       toast.error(t("usernameLength", { min: USERNAME_MIN, max: USERNAME_MAX }));
       return;
     }
-    if (form.password.length < PASSWORD_MIN) {
+    if (Array.from(form.password).length < PASSWORD_MIN) {
       toast.error(t("passwordLength", { min: PASSWORD_MIN }));
       return;
     }

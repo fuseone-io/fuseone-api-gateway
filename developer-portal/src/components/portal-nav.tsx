@@ -38,7 +38,7 @@ export function PortalNav() {
     <header className="sticky top-0 z-50 border-b border-border/50 bg-background/80 backdrop-blur-xl">
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6 lg:px-8">
         {/* Logo */}
-        <Link href="/" className="flex items-center gap-3">
+        <Link href="/" className="flex shrink-0 items-center gap-3">
           <img src="/logo-mark.svg" alt="FuseOne" className="h-8 w-8" />
           <div className="flex items-baseline gap-1.5">
             <span className="text-lg font-bold text-primary">Fuse</span>
@@ -50,7 +50,7 @@ export function PortalNav() {
         </Link>
 
         {/* Desktop navigation */}
-        <nav className="hidden items-center gap-1 md:flex">
+        <nav className="hidden items-center gap-1 lg:flex">
           {links.map((link) => (
             <Link
               key={link.href}
@@ -68,11 +68,11 @@ export function PortalNav() {
         </nav>
 
         {/* Desktop actions */}
-        <div className="hidden items-center gap-3 md:flex">
+        <div className="hidden items-center gap-3 lg:flex">
           <LocaleSwitcher />
           {isAuthenticated ? (
             <div className="flex items-center gap-3">
-              <span className="text-sm text-muted-foreground">
+              <span className="max-w-28 truncate text-sm text-muted-foreground xl:max-w-48">
                 {user?.full_name || user?.username}
               </span>
               <Button variant="ghost" size="sm" onClick={logout}>
@@ -98,7 +98,7 @@ export function PortalNav() {
         </div>
 
         {/* Mobile menu button */}
-        <div className="flex items-center gap-1 md:hidden">
+        <div className="flex items-center gap-1 lg:hidden">
           <LocaleSwitcher />
           <button
             className="rounded-md p-2"
@@ -113,7 +113,7 @@ export function PortalNav() {
 
       {/* Mobile menu */}
       {mobileOpen && (
-        <div className="border-t bg-background px-4 pb-4 pt-2 md:hidden">
+        <div className="border-t bg-background px-4 pb-4 pt-2 lg:hidden">
           <nav className="flex flex-col gap-1">
             {links.map((link) => (
               <Link

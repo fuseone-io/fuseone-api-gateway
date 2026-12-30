@@ -18,7 +18,7 @@ export function HeroSection() {
       <div className="absolute -bottom-40 left-0 h-[400px] w-[400px] rounded-full bg-secondary/[0.04] blur-3xl" />
 
       <div className="relative mx-auto max-w-7xl px-4 py-20 sm:px-6 sm:py-28 lg:px-8 lg:py-36">
-        <div className="grid items-center gap-12 lg:grid-cols-2 lg:gap-16">
+        <div className="grid grid-cols-1 items-center gap-12 lg:grid-cols-2 lg:gap-16">
           {/* Left content */}
           <div className="animate-fade-in-up">
             <div className="mb-6 inline-flex items-center gap-2 rounded-full border border-primary/20 bg-primary/5 px-4 py-1.5 text-sm font-medium text-primary">
@@ -58,18 +58,18 @@ export function HeroSection() {
             </div>
 
             {/* Mini stats */}
-            <div className="mt-12 flex gap-8">
+            <div className="mt-12 grid grid-cols-2 gap-5 sm:flex sm:gap-4 xl:gap-8">
               <div>
                 <p className="text-2xl font-bold text-foreground">{t("fast")}</p>
                 <p className="text-sm text-muted-foreground">{t("fastDetail")}</p>
               </div>
-              <div className="h-12 w-px bg-border" />
+              <div className="hidden h-12 w-px bg-border sm:block" />
               <div>
                 <p className="text-2xl font-bold text-foreground">{t("secure")}</p>
                 <p className="text-sm text-muted-foreground">{t("secureDetail")}</p>
               </div>
-              <div className="h-12 w-px bg-border" />
-              <div>
+              <div className="hidden h-12 w-px bg-border sm:block" />
+              <div className="col-span-2">
                 <p className="text-2xl font-bold text-foreground">{t("selfService")}</p>
                 <p className="text-sm text-muted-foreground">{t("selfServiceDetail")}</p>
               </div>

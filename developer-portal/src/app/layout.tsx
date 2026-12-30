@@ -6,7 +6,6 @@ import { cookies } from "next/headers";
 import { Toaster } from "sonner";
 import { I18nProvider } from "@/components/i18n-provider";
 import { LOCALE_COOKIE, resolveLocale } from "@/i18n/config";
-import { messages } from "@/i18n/messages";
 import "./globals.css";
 
 // The language comes from the cookie the language menu writes, so the server
@@ -15,16 +14,9 @@ async function requestLocale() {
   return resolveLocale((await cookies()).get(LOCALE_COOKIE)?.value);
 }
 
-export async function generateMetadata(): Promise<Metadata> {
-  const { title, description } = messages[await requestLocale()].metadata;
-  return {
-    title,
-    description,
-    icons: {
-      icon: "/favicon.svg",
-    },
-  };
-}
+export const metadata: Metadata = {
+  icons: { icon: "/favicon.svg" },
+};
 
 export default async function RootLayout({
   children,
