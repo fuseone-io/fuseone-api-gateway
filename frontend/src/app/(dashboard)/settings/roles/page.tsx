@@ -42,7 +42,16 @@ import {
 import { Skeleton } from "@/components/ui/skeleton"
 import { Separator } from "@/components/ui/separator"
 import { api } from "@/lib/api-client"
-import { PERMISSION_GROUPS, expandPermissions, collapsePermissions } from "@/lib/permissions"
+import {
+  PERMISSION_GROUPS,
+  clearAllPermissions,
+  clearPermission,
+  collapsePermissions,
+  expandPermissions,
+  otherPermissions,
+  selectAllPermissions,
+  selectPermission,
+} from "@/lib/permissions"
 import type { Role } from "@/types/auth"
 import { toast } from "sonner"
 
@@ -272,33 +281,21 @@ function RoleDialog({
 
   const togglePermission = (perm: string) => {
     setPermissions((prev) =>
-      prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm]
+      prev.includes(perm) ? clearPermission(prev, perm) : selectPermission(prev, perm)
     )
   }
 
   const toggleGroup = (groupPerms: readonly string[]) => {
     const allSelected = groupPerms.every((p) => permissions.includes(p))
-    if (allSelected) {
-      setPermissions((prev) => prev.filter((p) => !groupPerms.includes(p)))
-    } else {
-      setPermissions((prev) => {
-        const newPerms = [...prev]
-        for (const p of groupPerms) {
-          if (!newPerms.includes(p)) newPerms.push(p)
-        }
-        return newPerms
-      })
-    }
+    setPermissions((prev) =>
+      groupPerms.reduce(allSelected ? clearPermission : selectPermission, prev)
+    )
   }
 
-  const selectAll = () => {
-    const all = PERMISSION_GROUPS.flatMap((g) => g.permissions)
-    setPermissions([...all])
-  }
-
-  const clearAll = () => {
-    setPermissions([])
-  }
+  // The permissions the role holds that no group offers are kept.
+  const selectAll = () => setPermissions((prev) => selectAllPermissions(prev))
+  const clearAll = () => setPermissions((prev) => clearAllPermissions(prev))
+  const others = otherPermissions(permissions)
 
   const handleSubmit = async () => {
     if (!name.trim()) {
@@ -413,9 +410,25 @@ function RoleDialog({
                         </div>
                       ))}
                     </div>
+                    {group.note && (
+                      <p className="ml-6 text-xs text-muted-foreground">{t(group.note)}</p>
+                    )}
                   </div>
                 )
               })}
+              {others.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-medium">{t("otherPermissions")}</p>
+                  <div className="ml-6 flex flex-wrap gap-1.5">
+                    {others.map((perm) => (
+                      <Badge key={perm} variant="outline" className="text-xs font-mono">
+                        {perm}
+                      </Badge>
+                    ))}
+                  </div>
+                  <p className="ml-6 text-xs text-muted-foreground">{t("otherPermissionsNote")}</p>
+                </div>
+              )}
             </div>
             <p className="text-xs text-muted-foreground">
               {t("permissionsSelected", { count: permissions.length })}

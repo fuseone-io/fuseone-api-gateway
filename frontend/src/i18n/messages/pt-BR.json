@@ -1282,6 +1282,9 @@
       "selectAll": "Selecionar Todos",
       "clear": "Limpar",
       "permissionsSelected": "{count} permissões selecionadas",
+      "portalSubscribeNeedsRead": "Assinar permite que o desenvolvedor solicite assinaturas e emita chaves; depende de Ler, que abre as páginas do próprio desenvolvedor no portal. Marcar Assinar marca Ler, e desmarcar Ler desmarca Assinar.",
+      "otherPermissions": "Outras permissões",
+      "otherPermissionsNote": "Este papel tem estas permissões, que este console não lista. Salvar as mantém como estão.",
       "createRole": "Criar Papel"
     },
     "notifications": {
