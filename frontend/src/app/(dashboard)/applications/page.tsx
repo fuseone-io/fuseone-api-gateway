@@ -8,8 +8,10 @@ import { useTranslations } from "next-intl"
 import Link from "next/link"
 import { toast } from "sonner"
 import {
+  Eye,
   Plus,
   Pencil,
+  Store,
   Trash2,
   MoreHorizontal,
   AppWindow,
@@ -21,6 +23,7 @@ import {
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { portalSubscriptionOf } from "@/lib/portal"
 import { Input } from "@/components/ui/input"
 import {
   Table,
@@ -191,9 +194,21 @@ export default function ApplicationsPage() {
                 const auth = getAuthMethod(app.plugins)
                 const authMeta = auth ? AUTH_LABELS[auth] : null
                 const plan = app.group_id ? planMap.get(app.group_id) : null
+                // A developer portal application is changed through its subscription.
+                const managed = !!portalSubscriptionOf(app)
                 return (
                   <TableRow key={app.username} className="hover:bg-muted/50">
-                    <TableCell className="font-medium">{app.username}</TableCell>
+                    <TableCell className="font-medium">
+                      <div className="flex items-center gap-2">
+                        {app.username}
+                        {managed && (
+                          <Badge variant="outline" className="text-[10px] gap-1 font-normal">
+                            <Store className="h-3 w-3" />
+                            {t("fromPortal")}
+                          </Badge>
+                        )}
+                      </div>
+                    </TableCell>
                     <TableCell className="text-sm text-muted-foreground">
                       {app.desc || "-"}
                     </TableCell>
@@ -218,28 +233,36 @@ export default function ApplicationsPage() {
                       )}
                     </TableCell>
                     <TableCell>
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <Button variant="ghost" size="icon" className="h-8 w-8">
-                            <MoreHorizontal className="h-4 w-4" />
-                          </Button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="end">
-                          <DropdownMenuItem asChild>
-                            <Link href={`/applications/${app.username}`}>
-                              <Pencil className="mr-2 h-4 w-4" />
-                              {tc("edit")}
-                            </Link>
-                          </DropdownMenuItem>
-                          <DropdownMenuItem
-                            className="text-destructive"
-                            onClick={() => setDeleteUsername(app.username)}
-                          >
-                            <Trash2 className="mr-2 h-4 w-4" />
-                            {tc("delete")}
-                          </DropdownMenuItem>
-                        </DropdownMenuContent>
-                      </DropdownMenu>
+                      {managed ? (
+                        <Button asChild variant="ghost" size="icon" className="h-8 w-8">
+                          <Link href={`/applications/${app.username}`} aria-label={tc("view")}>
+                            <Eye className="h-4 w-4" />
+                          </Link>
+                        </Button>
+                      ) : (
+                        <DropdownMenu>
+                          <DropdownMenuTrigger asChild>
+                            <Button variant="ghost" size="icon" className="h-8 w-8">
+                              <MoreHorizontal className="h-4 w-4" />
+                            </Button>
+                          </DropdownMenuTrigger>
+                          <DropdownMenuContent align="end">
+                            <DropdownMenuItem asChild>
+                              <Link href={`/applications/${app.username}`}>
+                                <Pencil className="mr-2 h-4 w-4" />
+                                {tc("edit")}
+                              </Link>
+                            </DropdownMenuItem>
+                            <DropdownMenuItem
+                              className="text-destructive"
+                              onClick={() => setDeleteUsername(app.username)}
+                            >
+                              <Trash2 className="mr-2 h-4 w-4" />
+                              {tc("delete")}
+                            </DropdownMenuItem>
+                          </DropdownMenuContent>
+                        </DropdownMenu>
+                      )}
                     </TableCell>
                   </TableRow>
                 )

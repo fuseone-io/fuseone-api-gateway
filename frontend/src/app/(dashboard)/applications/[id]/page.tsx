@@ -26,12 +26,14 @@ import {
   Server,
   BadgeCheck,
   Shuffle,
+  Store,
   Trash2,
   X,
   XCircle,
 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
+import { planLabel, portalSubscriptionOf } from "@/lib/portal"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
@@ -160,12 +162,18 @@ export default function ApplicationDetailPage() {
 
   const loadData = async () => {
     setLoading(true)
+    setConsumer(null)
+    setSubscriptions([])
+    setShowCredentials(false)
     try {
       const [consumerRes, plansRes] = await Promise.all([
         api.getResource("consumers", id),
         api.listResource("consumer-groups"),
       ])
-      const data = consumerRes as APISIXConsumer
+      // getResource returns a node. Its value holds the subscription label,
+      // plan and credentials. Never edit an empty or unrelated application.
+      const data = (consumerRes as { value?: APISIXConsumer } | null)?.value
+      if (!data || data.username !== id) throw new Error(t("notFound"))
       setConsumer(data)
       setDescription(data.desc || "")
       setPlanId(data.group_id || "")
@@ -248,6 +256,7 @@ export default function ApplicationDetailPage() {
       await api.updateResource("consumers", id, {
         username: id,
         desc: description || undefined,
+        labels: consumer?.labels,
         group_id: planId && planId !== "none" ? planId : undefined,
         plugins: Object.keys(plugins).length > 0 ? plugins : undefined,
       })
@@ -320,6 +329,12 @@ export default function ApplicationDetailPage() {
   }
 
   const currentPlan = planId ? plans.find((p) => p.id === planId) : null
+  // A developer portal application is kept by its subscription: shown here,
+  // changed through the subscription.
+  const portalSubscription = portalSubscriptionOf(consumer)
+  const portalApi = portalSubscription
+    ? subscriptions.find((s) => s.id === portalSubscription)?.api_definition_id
+    : undefined
   const authMeta = authMethod ? AUTH_LABELS[authMethod] : null
   const AuthIcon = authMeta?.icon || Key
   const existingPolicyNames = [
@@ -331,7 +346,7 @@ export default function ApplicationDetailPage() {
     <div className="space-y-6">
       <PageHeader
         title={`${t("detailTitle")}: ${id}`}
-        description={t("detailDescription")}
+        description={portalSubscription ? t("portalReadOnly") : t("detailDescription")}
         actions={
           <div className="flex gap-2">
             <Button
@@ -348,15 +363,34 @@ export default function ApplicationDetailPage() {
               <BarChart3 className="mr-2 h-4 w-4" />
               {t("analytics")}
             </Button>
-            <Button onClick={handleSave} disabled={saving}>
-              <Save className="mr-2 h-4 w-4" />
-              {saving ? tc("saving") : tc("save")}
-            </Button>
+            {!portalSubscription && (
+              <Button onClick={handleSave} disabled={saving}>
+                <Save className="mr-2 h-4 w-4" />
+                {saving ? tc("saving") : tc("save")}
+              </Button>
+            )}
           </div>
         }
       />
 
-      <div className="grid gap-6 max-w-2xl">
+      {portalSubscription && (
+        <div
+          role="status"
+          className="flex max-w-2xl items-start gap-3 rounded-lg border border-primary/30 bg-primary/5 p-4 text-sm"
+        >
+          <Store className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+          <div className="space-y-1">
+            <p>{t("portalManaged")}</p>
+            {portalApi && (
+              <Link href={`/apis/${portalApi}/subscriptions`} className="font-medium text-primary hover:underline">
+                {t("portalManagedLink")}
+              </Link>
+            )}
+          </div>
+        </div>
+      )}
+
+      <fieldset disabled={!!portalSubscription} className="grid gap-6 max-w-2xl min-w-0">
         {/* Identity */}
         <Card>
           <CardHeader>
@@ -661,10 +695,12 @@ export default function ApplicationDetailPage() {
                   {t("subscriptions.description")}
                 </CardDescription>
               </div>
-              <Button size="sm" variant="outline" onClick={openSubscribeDialog}>
-                <Plus className="mr-1.5 h-3.5 w-3.5" />
-                {t("subscriptions.subscribe")}
-              </Button>
+              {!portalSubscription && (
+                <Button size="sm" variant="outline" onClick={openSubscribeDialog}>
+                  <Plus className="mr-1.5 h-3.5 w-3.5" />
+                  {t("subscriptions.subscribe")}
+                </Button>
+              )}
             </div>
           </CardHeader>
           <CardContent>
@@ -696,7 +732,7 @@ export default function ApplicationDetailPage() {
                           </Link>
                         </TableCell>
                         <TableCell className="text-sm text-muted-foreground">
-                          {sub.plan_id || "—"}
+                          {sub.plan_id ? planLabel(sub.plan_id, plans) : "—"}
                         </TableCell>
                         <TableCell>
                           <Badge variant="outline" className={`text-xs ${status.className}`}>
@@ -714,7 +750,7 @@ export default function ApplicationDetailPage() {
             )}
           </CardContent>
         </Card>
-      </div>
+      </fieldset>
 
       {/* Subscribe Dialog */}
       <Dialog open={showSubscribeDialog} onOpenChange={setShowSubscribeDialog}>

@@ -7,7 +7,7 @@ import { useEffect, useState } from "react"
 import { useParams } from "next/navigation"
 import { toast } from "sonner"
 import { useTranslations } from "next-intl"
-import { ArrowLeft, Check, Clock, Pause, Plus, Users, X, XCircle } from "lucide-react"
+import { ArrowLeft, Check, Clock, Pause, Plus, Store, Users, X, XCircle } from "lucide-react"
 import Link from "next/link"
 import { Button } from "@/components/ui/button"
 import { Badge } from "@/components/ui/badge"
@@ -37,8 +37,9 @@ import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
 import { api } from "@/lib/api-client"
+import { planLabel, portalSubscriptionOf } from "@/lib/portal"
 import type { Subscription } from "@/types/subscription"
-import type { APISIXListResponse } from "@/types/apisix"
+import type { APISIXConsumer, APISIXConsumerGroup, APISIXListResponse } from "@/types/apisix"
 
 export default function ApiSubscriptionsPage() {
   const t = useTranslations("apis")
@@ -57,6 +58,8 @@ export default function ApiSubscriptionsPage() {
   const [loading, setLoading] = useState(true)
   const [statusFilter, setStatusFilter] = useState("all")
   const [showAddDialog, setShowAddDialog] = useState(false)
+  // the environment's plans, to name the subscriptions' plans
+  const [groups, setGroups] = useState<APISIXConsumerGroup[]>([])
 
   // Add subscriber form state
   const [consumers, setConsumers] = useState<{ username: string }[]>([])
@@ -69,6 +72,20 @@ export default function ApiSubscriptionsPage() {
   useEffect(() => {
     loadSubscriptions()
   }, [apiId, statusFilter])
+
+  useEffect(() => {
+    let cancelled = false
+    ;(api.listResource("consumer-groups") as Promise<APISIXListResponse>)
+      .then((res) => {
+        if (!cancelled) setGroups((res?.list || []).map((n) => n.value as APISIXConsumerGroup))
+      })
+      .catch(() => {
+        // plans are then shown by their ids
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [apiId])
 
   const loadSubscriptions = async () => {
     try {
@@ -90,11 +107,12 @@ export default function ApiSubscriptionsPage() {
         api.listResource("consumers") as Promise<APISIXListResponse>,
         api.listResource("consumer-groups") as Promise<APISIXListResponse>,
       ])
+      // A developer portal application is subscribed from the portal alone.
       setConsumers(
-        (consumersRes.list || []).map((item) => {
-          const val = typeof item.value === "string" ? JSON.parse(item.value) : item.value
-          return { username: val.username || "" }
-        }).filter((c) => c.username)
+        (consumersRes.list || [])
+          .map((item) => (typeof item.value === "string" ? JSON.parse(item.value) : item.value) as APISIXConsumer)
+          .filter((c) => c.username && !portalSubscriptionOf(c))
+          .map((c) => ({ username: c.username }))
       )
       setPlans(
         (plansRes.list || []).map((item) => {
@@ -269,15 +287,23 @@ export default function ApiSubscriptionsPage() {
                 return (
                   <TableRow key={sub.id}>
                     <TableCell>
-                      <Link
-                        href={`/applications/${sub.consumer_username}`}
-                        className="font-medium hover:underline"
-                      >
-                        {sub.consumer_username}
-                      </Link>
+                      <div className="flex items-center gap-2">
+                        <Link
+                          href={`/applications/${sub.consumer_username}`}
+                          className="font-medium hover:underline"
+                        >
+                          {sub.consumer_username}
+                        </Link>
+                        {sub.origin === "portal" && (
+                          <Badge variant="outline" className="text-[10px] gap-1">
+                            <Store className="h-3 w-3" />
+                            {t("detail.subscriptions.fromPortal")}
+                          </Badge>
+                        )}
+                      </div>
                     </TableCell>
                     <TableCell className="text-sm text-muted-foreground">
-                      {sub.plan_id || t("detail.subscriptions.noPlan")}
+                      {sub.plan_id ? planLabel(sub.plan_id, groups) : t("detail.subscriptions.noPlan")}
                     </TableCell>
                     <TableCell>
                       <Badge variant="outline" className={`text-xs ${status.className}`}>
