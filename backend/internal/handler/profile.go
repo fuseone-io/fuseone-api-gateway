@@ -313,8 +313,8 @@ func (h *ProfileHandler) TOTPDisable(c *gin.Context) {
 		return
 	}
 
-	// Only while the password is the one just verified.
-	disabled, err := h.userRepo.DisableTOTP(c.Request.Context(), userID, *user.PasswordHash)
+	// Only for the same enrollment and with the password just verified.
+	disabled, err := h.userRepo.DisableTOTP(c.Request.Context(), userID, *user.PasswordHash, user.TOTPSecret)
 	if err != nil {
 		h.failed(c, userID, "disable 2FA", err)
 		return

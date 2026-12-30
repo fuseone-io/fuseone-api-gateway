@@ -238,12 +238,11 @@ func (r *UserRepository) EnableTOTP(ctx context.Context, id uuid.UUID, secret st
 	return tag.RowsAffected() == 1, nil
 }
 
-// DisableTOTP disables TOTP and drops its secret, only while it is enabled
-// and the password hash is passwordHash, the one verified (false: nothing
-// written).
-func (r *UserRepository) DisableTOTP(ctx context.Context, id uuid.UUID, passwordHash string) (bool, error) {
+// DisableTOTP must not erase a replacement factor, even if its owner
+// kept the same password.
+func (r *UserRepository) DisableTOTP(ctx context.Context, id uuid.UUID, passwordHash, secret string) (bool, error) {
 	tag, err := r.pool.Exec(ctx, `UPDATE users SET totp_secret = '', totp_enabled = FALSE, updated_at = NOW()
-		WHERE id = $1 AND totp_enabled AND password_hash = $2`, id, passwordHash)
+		WHERE id = $1 AND totp_enabled AND password_hash = $2 AND totp_secret = $3`, id, passwordHash, secret)
 	if err != nil {
 		return false, err
 	}
@@ -402,12 +401,56 @@ func (r *UserRepository) CountUsersWithRole(ctx context.Context, roleID uuid.UUI
 
 // Refresh Tokens
 
+const insertRefreshToken = "INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)"
+
+// CreateRefreshToken inserts a fixture directly. Authentication uses IssueRefreshToken.
 func (r *UserRepository) CreateRefreshToken(ctx context.Context, rt *model.RefreshToken) error {
-	_, err := r.pool.Exec(ctx,
-		"INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at) VALUES ($1, $2, $3, $4)",
-		rt.ID, rt.UserID, rt.TokenHash, rt.ExpiresAt,
-	)
+	_, err := r.pool.Exec(ctx, insertRefreshToken, rt.ID, rt.UserID, rt.TokenHash, rt.ExpiresAt)
 	return err
+}
+
+// IssueRefreshToken serializes issuance with ChangePassword. Both take
+// the account lock first. If issuance wins, the password change revokes
+// the new token too. Otherwise we must still match the account read
+// before signing, and a refresh must consume a live token exactly once.
+func (r *UserRepository) IssueRefreshToken(ctx context.Context, user *model.User, previous, next *model.RefreshToken) error {
+	if next.UserID != user.ID || (previous != nil && previous.UserID != user.ID) {
+		return ErrAccountChanged
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
+
+	var id uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT id FROM users
+        WHERE id = $1 AND is_active AND username = $2 AND role_id = $3
+          AND password_hash IS NOT DISTINCT FROM $4
+          AND totp_enabled = $5 AND (NOT totp_enabled OR totp_secret = $6)
+        FOR NO KEY UPDATE`, user.ID, user.Username, user.RoleID, user.PasswordHash, user.TOTPEnabled, user.TOTPSecret).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrAccountChanged
+	}
+	if err != nil {
+		return err
+	}
+
+	if previous != nil {
+		tag, err := tx.Exec(ctx, `UPDATE refresh_tokens SET revoked_at = clock_timestamp()
+            WHERE id = $1 AND user_id = $2 AND token_hash = $3
+              AND revoked_at IS NULL AND expires_at > clock_timestamp()`, previous.ID, id, previous.TokenHash)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() != 1 {
+			return ErrAccountChanged
+		}
+	}
+	if _, err = tx.Exec(ctx, insertRefreshToken, next.ID, id, next.TokenHash, next.ExpiresAt); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (r *UserRepository) GetRefreshToken(ctx context.Context, tokenHash string) (*model.RefreshToken, error) {

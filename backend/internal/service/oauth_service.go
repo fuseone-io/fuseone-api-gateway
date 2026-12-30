@@ -230,7 +230,10 @@ func (s *OAuthService) HandleCallback(ctx context.Context, providerSlug, code, s
 		return nil, fmt.Errorf("generating access token: %w", err)
 	}
 
-	refreshToken, err := s.authService.generateRefreshToken(ctx, user.ID)
+	refreshToken, err := s.authService.generateRefreshToken(ctx, user, nil)
+	if errors.Is(err, repository.ErrAccountChanged) {
+		return nil, ErrInvalidAttempt
+	}
 	if err != nil {
 		return nil, fmt.Errorf("generating refresh token: %w", err)
 	}
