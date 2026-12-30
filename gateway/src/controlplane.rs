@@ -12,7 +12,10 @@
 //! The last snapshot received can be kept in a cache file, so that a data
 //! plane restarted while the control plane is unreachable still serves its
 //! last configuration. The credentials of secret managers are never written
-//! to it: they live in memory only.
+//! to it: they live in memory only. With `--control-plane-cache-start=refuse`
+//! the cache is never served at startup: only a snapshot received and
+//! applied in this run starts the data plane, and the cache is only
+//! migrated to this version's form.
 //!
 //! The control plane also streams the GeoIP database it keeps (`WatchGeoip`),
 //! unless the gateway reads its own file (`--geoip-database`): it is checked,
@@ -487,6 +490,58 @@ impl Follower {
         Ok(())
     }
 
+    /// Why a start without a snapshot applied in this run fails: the
+    /// cache is migrated, never served. Says nothing of what the cache or
+    /// a refused revision holds.
+    async fn refuse_cache(&self, endpoint: &str, why: &str) -> String {
+        let refused = match &self.refused {
+            Some((revision, _)) => format!(", revision {revision} refused"),
+            None => String::new(),
+        };
+        let cache = match self.migrate_cache().await {
+            Ok(_) => String::new(),
+            Err(e) => {
+                let path = self.cache.as_deref().unwrap_or(std::path::Path::new(""));
+                format!(
+                    "; the cache migration is pending ({}: {e}). Do not start an earlier version until the file is replaced or removed with the node stopped",
+                    path.display()
+                )
+            }
+        };
+        format!(
+            "control plane {endpoint}: no revision applied before the startup deadline ({why}{refused}); the cache is not served (--control-plane-cache-start=refuse){cache}"
+        )
+    }
+
+    /// Moves the cache of an earlier version to this version's form
+    /// without serving it, as a start that serves it would: bound
+    /// consumers apart, credentials out. Follows no link, opens no special
+    /// file, and removes nothing: a file it cannot rewrite stays as it was.
+    /// Returns whether it rewrote the file.
+    async fn migrate_cache(&self) -> Result<bool, String> {
+        let Some(path) = &self.cache else {
+            return Ok(false);
+        };
+        let Some(text) = read_regular(path)? else {
+            return Ok(false);
+        };
+        const UNREADABLE: &str = "it is not a cache this version reads";
+        let mut cached: Cached = serde_json::from_str(&text).map_err(|_| UNREADABLE)?;
+        let moved = cached.separate_bound().map_err(|_| UNREADABLE)?;
+        let stripped = cached.strip_credentials().map_err(|_| UNREADABLE)?;
+        if !(moved || stripped) {
+            return Ok(false);
+        }
+        persist_cache(path, &cached, TmpFile::Keep)
+            .await
+            .map_err(|e| format!("it could not be rewritten ({e})"))?;
+        info!(
+            "{}: migrated to this version's form, not served",
+            path.display()
+        );
+        Ok(true)
+    }
+
     /// Serves the cache, if there is one. Returns whether it did.
     async fn load_cache(&mut self) -> Result<bool, String> {
         let Some(path) = self.cache.clone() else {
@@ -505,7 +560,7 @@ impl Follower {
         let moved = cached.separate_bound()?;
         let stripped = cached.strip_credentials()?;
         if moved || stripped {
-            if let Err(e) = persist_cache(&path, &cached).await {
+            if let Err(e) = persist_cache(&path, &cached, TmpFile::Replace).await {
                 if moved {
                     // An earlier version started next would serve them
                     // without their binding: neither serve nor keep it.
@@ -617,14 +672,29 @@ async fn write_cache(
     };
     cached.separate_bound()?;
     cached.strip_credentials()?;
-    persist_cache(path, &cached).await
+    persist_cache(path, &cached, TmpFile::Replace).await
 }
 
-async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), String> {
+/// What a write does with a temporary file already there.
+#[derive(Clone, Copy, PartialEq)]
+enum TmpFile {
+    /// Remove it: one a crash left behind.
+    Replace,
+    /// Keep it, and fail.
+    Keep,
+}
+
+async fn persist_cache(
+    path: &std::path::Path,
+    cached: &Cached,
+    tmp_file: TmpFile,
+) -> Result<(), String> {
     let body = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     // It holds certificate keys: readable by this user only.
-    let _ = tokio::fs::remove_file(&tmp).await;
+    if tmp_file == TmpFile::Replace {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -639,6 +709,36 @@ async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), St
     tokio::fs::rename(&tmp, path)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// A regular file's text; `None` when there is nothing at `path`. A link,
+/// even a broken one, or a special file (a FIFO would block the start) is
+/// refused, and the file is checked again once open.
+fn read_regular(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("it cannot be inspected ({})", e.kind())),
+        Ok(m) if !m.file_type().is_file() => return Err("it is not a regular file".into()),
+        Ok(_) => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "it is not a regular file".to_string(),
+            _ => format!("it cannot be read ({})", e.kind()),
+        })?;
+    let regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+    if !regular {
+        return Err("it is not a regular file".into());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("it cannot be read ({})", e.kind()))?;
+    Ok(Some(text))
 }
 
 fn hostname() -> String {
@@ -848,22 +948,25 @@ async fn follow(
             if Instant::now() < s.deadline {
                 startup = Some(s);
             } else {
-                let fallback = match f.load_cache().await {
-                    Ok(true) => {
-                        warn!(
+                let fallback = match cp.cache_start {
+                    CacheStart::Refuse => Err(f.refuse_cache(&cp.endpoint, &why).await),
+                    CacheStart::Serve => match f.load_cache().await {
+                        Ok(true) => {
+                            warn!(
                             "control plane {} unreachable ({why}): serving the cached revision {}",
                             cp.endpoint, f.known
                         );
-                        Ok(())
-                    }
-                    Ok(false) => Err(format!(
-                        "control plane {} unreachable and no cache: {why}",
-                        cp.endpoint
-                    )),
-                    Err(e) => Err(format!(
-                        "control plane {} unreachable ({why}), and the cache failed: {e}",
-                        cp.endpoint
-                    )),
+                            Ok(())
+                        }
+                        Ok(false) => Err(format!(
+                            "control plane {} unreachable and no cache: {why}",
+                            cp.endpoint
+                        )),
+                        Err(e) => Err(format!(
+                            "control plane {} unreachable ({why}), and the cache failed: {e}",
+                            cp.endpoint
+                        )),
+                    },
                 };
                 let failed = fallback.is_err();
                 let _ = s.ready.send(fallback);

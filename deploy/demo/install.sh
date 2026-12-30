@@ -4,13 +4,18 @@
 
 # Installs or updates the demo in place; safe to run again.
 #   ./install.sh <image tag>     (the tag ship.sh loaded, e.g. a git short sha)
+#   ./install.sh                 (again, on the installed tag)
 #
 # Keeps .env (secrets) and certs/ from earlier runs. Never touches anything
 # outside this directory except its own nftables table and systemd unit.
 set -euo pipefail
 cd "$(dirname "$0")"
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
-tag="${1:-}"
+# Compose takes a TAG from the shell over .env: only this run picks the tag.
+unset TAG
+# Before anything changes: the images about to run, of the tag given or
+# installed, and the cache the gateway starts from (see precheck.sh).
+tag="$(./precheck.sh "${1:-}")"
 
 secret() { python3 -c "import secrets; print(secrets.token_hex($1))"; }
 
@@ -30,7 +35,6 @@ if [ -f .env ] && grep -q '^APISIX_ADMIN_KEY=' .env; then
 fi
 
 if [ ! -f .env ]; then
-	[ -n "$tag" ] || { echo "first install: pass the image tag" >&2; exit 1; }
 	umask 077
 	cat >.env <<ENV
 TAG=$tag
@@ -41,7 +45,7 @@ ADMIN_PASSWORD=$(secret 12)
 LOADGEN_RPS=5
 ENV
 	echo "generated .env"
-elif [ -n "$tag" ]; then
+else
 	sed -i "s/^TAG=.*/TAG=$tag/" .env
 fi
 # added after the first installs: certificate keys sealed for the control plane
@@ -81,6 +85,9 @@ install -d -m 700 dp
 install -d -m 700 -o 65532 cache
 # The log store's write-ahead log and files.
 install -d -m 700 -o 65532 logs
+
+# What compose resolves is what was checked, right before it starts anything.
+./precheck.sh --compose "$tag" >/dev/null
 
 # Everything but the data plane first: it needs its certificate, which needs
 # the database migrated (by the backend). (caddy still pulls fuseone-gw in;

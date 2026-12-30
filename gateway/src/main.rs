@@ -591,6 +591,9 @@ fn main() {
         logs(role);
     }
 
+    if args.control_plane_cache_start == CacheStart::Refuse && args.control_plane.is_none() {
+        fail("--control-plane-cache-start=refuse needs --control-plane");
+    }
     let source = match (
         &args.config,
         &args.admin_url,
