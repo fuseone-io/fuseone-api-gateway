@@ -44,4 +44,8 @@ func TestTheControlPlaneImageDeclaresTheBindingFilter(t *testing.T) {
 	if got, want := strings.Split(label, " "), []string{"consumer-service-binding-filter"}; !slices.Equal(got, want) {
 		t.Fatalf("control-plane stage capabilities = %q, want %q", got, want)
 	}
+	// What each running instance records of itself is what its image says.
+	if got := strings.Split(label, " "); !slices.Equal(got, Capabilities) {
+		t.Fatalf("instances record %q, the image declares %q", Capabilities, got)
+	}
 }

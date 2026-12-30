@@ -882,6 +882,7 @@ async fn report_loop(
                 build_epoch: g.build_epoch,
                 sha256: g.sha256.clone(),
             }),
+            stream: String::new(),
         };
         match tokio::time::timeout(timeout, client.report(req)).await {
             Ok(Ok(_)) => {
@@ -1591,6 +1592,9 @@ mod tests {
         req: WatchRequest,
         cn: String,
         tls13_group: String,
+        /// The stream id this call's snapshots carry (empty: a control
+        /// plane from before stream ids).
+        stream: String,
         tx: mpsc::Sender<Result<ConfigSnapshot, Status>>,
     }
 
@@ -1610,6 +1614,10 @@ mod tests {
         held: Arc<AtomicBool>,
         geoip: GeoipFake,
         health: HealthFake,
+        /// Whether each Watch call gets a stream id of its own, and how
+        /// many calls came.
+        stamp: Arc<AtomicBool>,
+        watches: Arc<std::sync::atomic::AtomicU64>,
     }
 
     /// Clears `held` when the held report ends, however it ends.
@@ -1676,14 +1684,22 @@ mod tests {
                 .expect("connect info");
             let (cn, group) = info.0.split_once('|').unwrap();
             let (tx, rx) = mpsc::channel(8);
+            let n = self.watches.fetch_add(1, Ordering::SeqCst) + 1;
+            let stream = if self.stamp.load(Ordering::SeqCst) {
+                format!("stream-{n}")
+            } else {
+                String::new()
+            };
             let current = self.current.lock().unwrap().clone();
-            if let Some(snap) = current {
+            if let Some(mut snap) = current {
+                snap.stream = stream.clone();
                 tx.send(Ok(snap)).await.unwrap();
             }
             let _ = self.calls.send(Call {
                 req: req.into_inner(),
                 cn: cn.into(),
                 tls13_group: group.into(),
+                stream,
                 tx,
             });
             Ok(Response::new(ReceiverStream::new(rx)))
@@ -1734,6 +1750,7 @@ mod tests {
         held: Arc<AtomicBool>,
         geoip: GeoipFake,
         health: HealthFake,
+        stamp: Arc<AtomicBool>,
     }
 
     impl Server {
@@ -1804,6 +1821,7 @@ mod tests {
             let held = Arc::new(AtomicBool::new(false));
             let geoip = GeoipFake::default();
             let health = HealthFake::default();
+            let stamp = Arc::new(AtomicBool::new(true));
             let fake = Fake {
                 current: current.clone(),
                 calls: calls_tx,
@@ -1814,6 +1832,8 @@ mod tests {
                 held: held.clone(),
                 geoip: geoip.clone(),
                 health: health.clone(),
+                stamp: stamp.clone(),
+                watches: Default::default(),
             };
             rt.spawn(
                 tonic::transport::Server::builder()
@@ -1831,7 +1851,14 @@ mod tests {
                 held,
                 geoip,
                 health,
+                stamp,
             }
+        }
+
+        /// Whether later Watch calls get a stream id: false plays a
+        /// control plane from before stream ids.
+        fn stamp_streams(&self, stamp: bool) {
+            self.stamp.store(stamp, Ordering::SeqCst);
         }
 
         /// Whether the held report is still waiting to be released.
@@ -1857,9 +1884,11 @@ mod tests {
                 .unwrap()
         }
 
-        /// Makes `snap` current and pushes it on `call`'s stream.
-        fn push(&self, call: &Call, snap: ConfigSnapshot) {
+        /// Makes `snap` current and pushes it on `call`'s stream, with
+        /// that call's stream id.
+        fn push(&self, call: &Call, mut snap: ConfigSnapshot) {
             *self.current.lock().unwrap() = Some(snap.clone());
+            snap.stream = call.stream.clone();
             self.rt.block_on(call.tx.send(Ok(snap))).unwrap();
         }
     }
@@ -1879,6 +1908,7 @@ mod tests {
                 "upstreams": [], "consumers": [], "plugin_configs": [], "global_rules": [],
                 "consumer_groups": [], "ssls": [], "plugin_metadata": []}))
             .unwrap(),
+            stream: String::new(),
         }
     }
 
@@ -2649,6 +2679,80 @@ mod tests {
         assert_eq!(again.req.known_revision, 7);
         cp.push(&again, routes(9, &["c"]));
         eventually(&store, &["c"]);
+    }
+
+    /// Each report names the stream of the Watch call whose snapshot it
+    /// answers: the control plane confirms a revision applied by it.
+    #[test]
+    fn reports_name_the_stream_of_their_watch_call() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert!(!call.stream.is_empty());
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (7, call.stream.as_str()));
+        cp.push(&call, routes(8, &["a", "b"]));
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (8, call.stream.as_str()));
+    }
+
+    /// A new Watch call forgets the stream of the one before: its reports
+    /// name its own, or none from a control plane that sends none, even
+    /// when the revision served is the same.
+    #[test]
+    fn a_new_watch_call_reports_its_own_stream_only() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let first = cp.next_call();
+        assert_eq!(cp.next_report().stream, first.stream);
+
+        drop(first); // the stream ends
+        let second = cp.next_call();
+        assert_ne!(second.stream, "");
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (7, second.stream.as_str()));
+
+        cp.stamp_streams(false); // an earlier control plane
+        drop(second);
+        let third = cp.next_call();
+        assert_eq!(third.stream, "");
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (7, ""));
+    }
+
+    /// The report of a first snapshot refused still names its stream.
+    #[test]
+    fn a_refused_first_snapshot_is_reported_with_its_stream() {
+        let pki = Pki::new(None);
+        let mut bad = routes(7, &["a"]);
+        bad.config = b"{not json".to_vec();
+        let mut cp = Server::start(&pki, Some(bad));
+        let dp = pki.data_plane(&cp.addr, Duration::from_secs(3));
+        let started = std::thread::spawn(move || start_dp(dp).map(|_| ()));
+        let call = cp.next_call();
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused), (0, 7));
+        assert_eq!(r.stream, call.stream);
+        assert!(started.join().unwrap().is_err());
+    }
+
+    /// The stream id belongs to the Watch call: never to the cache.
+    #[test]
+    fn the_cache_never_holds_the_stream() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(cp.next_report().stream, call.stream);
+        let cached = std::fs::read_to_string(&path).unwrap();
+        assert!(cached.contains("\"routes\""));
+        assert!(
+            !cached.contains(&call.stream),
+            "the cache holds the stream id"
+        );
     }
 
     #[test]

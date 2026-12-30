@@ -27,15 +27,17 @@ import (
 // DataPlanes is what the server needs of the data plane registry.
 type DataPlanes interface {
 	BySerial(ctx context.Context, serial string) (*repository.DataPlane, error)
-	// Opened records a stream's start: nothing confirmed yet, and reports
-	// taken from that connection only.
-	Opened(ctx context.Context, id uuid.UUID, c repository.Contact) error
 	Seen(ctx context.Context, id uuid.UUID, c repository.Contact) error
-	// Applied records a report from addr; false when addr is not the
-	// current stream's (a late report of a previous one).
-	Applied(ctx context.Context, id uuid.UUID, addr string, a repository.Applied) (bool, error)
 	// RecordHealth replaces the data plane's health report.
 	RecordHealth(ctx context.Context, id uuid.UUID, checkers []repository.HealthChecker) error
+}
+
+// Streams is the registry of streams (repository.StreamRepository).
+type Streams interface {
+	Open(ctx context.Context, dp, env uuid.UUID, c repository.Contact, s repository.StreamOpen) error
+	Sent(ctx context.Context, stream uuid.UUID, revision int64) error
+	Report(ctx context.Context, r repository.StreamReport) (bool, error)
+	Close(ctx context.Context, stream uuid.UUID) error
 }
 
 // ServerTLS is the control plane's TLS: 1.3 only, the client certificate
@@ -62,9 +64,13 @@ func ServerTLS(certPEM, keyPEM, caPEM []byte) (*tls.Config, error) {
 // Server serves ConfigDiscovery.
 type Server struct {
 	pb.UnimplementedConfigDiscoveryServer
-	hub    *Hub
-	dps    DataPlanes
-	logger *zap.Logger
+	hub      *Hub
+	dps      DataPlanes
+	streams  Streams
+	presence *Presence
+	logger   *zap.Logger
+	// ReportWait is how long a report waits for its send to be recorded.
+	ReportWait time.Duration
 	// Heartbeat is how often a live stream's contact is recorded.
 	Heartbeat time.Duration
 	// Geoip, when set, is the GeoIP database WatchGeoip streams; without
@@ -72,8 +78,9 @@ type Server struct {
 	Geoip *GeoipHub
 }
 
-func NewServer(hub *Hub, dps DataPlanes, logger *zap.Logger) *Server {
-	return &Server{hub: hub, dps: dps, logger: logger, Heartbeat: time.Minute}
+func NewServer(hub *Hub, dps DataPlanes, streams Streams, presence *Presence, logger *zap.Logger) *Server {
+	return &Server{hub: hub, dps: dps, streams: streams, presence: presence, logger: logger,
+		Heartbeat: time.Minute, ReportWait: 5 * time.Second}
 }
 
 // dataPlane identifies the caller by its verified client certificate.
@@ -118,15 +125,16 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		zap.String("environment", dp.EnvironmentSlug), zap.String("addr", addr),
 		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", req.Version))
 
-	streamID := uuid.NewString()
+	streamID := uuid.New()
 	contact := func(revision int64) repository.Contact {
-		return repository.Contact{Stream: streamID, Revision: revision, Addr: addr, Version: req.Version,
+		return repository.Contact{Stream: streamID.String(), Revision: revision, Addr: addr, Version: req.Version,
 			Hostname: req.Hostname, StreamPorts: req.StreamPorts}
 	}
 	// A new stream: what a previous one confirmed is not this one's. Until
 	// it is recorded nothing is sent, or its reports would land on the
 	// previous stream's record: the data plane comes back later.
-	if err := s.dps.Opened(ctx, dp.ID, contact(0)); err != nil {
+	if err := s.streams.Open(ctx, dp.ID, dp.EnvironmentID, contact(0), repository.StreamOpen{ID: streamID,
+		Instance: s.presence.Instance(), Form: repository.FormEnforcing}); err != nil {
 		s.logger.Warn("recording a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
 		return status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
@@ -305,7 +313,8 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		a.Geoip = repository.GeoipInUse{Type: clipped(g.DatabaseType, 128), BuildEpoch: int64(min(g.BuildEpoch, 1<<62)),
 			SHA256: clipped(g.Sha256, 64)}
 	}
-	taken, err := s.dps.Applied(ctx, dp.ID, addr, a)
+	taken, err := s.streams.Report(ctx, repository.StreamReport{DataPlane: dp.ID, Environment: dp.EnvironmentID,
+		Addr: addr, Applied: a})
 	if err != nil {
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
 		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")

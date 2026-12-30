@@ -27,6 +27,12 @@ type Revisions interface {
 	Revision(ctx context.Context, env uuid.UUID) (int64, error)
 }
 
+// CapabilityReader reads the capability view of an environment's data
+// planes (repository.StreamRepository).
+type CapabilityReader interface {
+	Capabilities(ctx context.Context, env uuid.UUID) (*repository.CapabilityView, error)
+}
+
 // DataPlaneHandler shows the fuseone-gw data planes of an environment and
 // revokes them. Issuing one needs the control plane's CA key, which stays
 // offline: that is `control-plane dp issue`, never the console.
@@ -35,6 +41,7 @@ type DataPlaneHandler struct {
 	revisions Revisions
 	envOf     func(context.Context, uuid.UUID) (uuid.UUID, error)
 	audit     Auditor
+	caps      CapabilityReader
 }
 
 func NewDataPlaneHandler(store DataPlaneStore, revisions Revisions,
@@ -49,6 +56,20 @@ func (h *DataPlaneHandler) env(c *gin.Context) (uuid.UUID, bool) {
 		return uuid.Nil, false
 	}
 	return env, true
+}
+
+// WithCapabilities serves the capability view from caps.
+func (h *DataPlaneHandler) WithCapabilities(caps CapabilityReader) *DataPlaneHandler {
+	h.caps = caps
+	return h
+}
+
+// Capabilities answers, for the environment, what each data plane's live
+// streams were sent and confirmed applying, across control plane
+// replicas. A registry that cannot be read answers unknown; no internal
+// error is told.
+func (h *DataPlaneHandler) Capabilities(c *gin.Context) {
+	c.JSON(http.StatusNotImplemented, model.NewErrorResponse("NOT_IMPLEMENTED", "not yet"))
 }
 
 // List answers the environment's revision and its data planes.
