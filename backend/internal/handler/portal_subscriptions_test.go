@@ -14,6 +14,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/middleware"
@@ -29,6 +30,8 @@ type portalAPI struct {
 	t         *testing.T
 	r         *gin.Engine
 	svc       *service.SubscriptionService
+	h         *PortalHandler
+	pool      *pgxpool.Pool
 	api       uuid.UUID
 	ana, rui  uuid.UUID
 	admin     uuid.UUID
@@ -39,7 +42,7 @@ func newPortalAPI(t *testing.T) *portalAPI {
 	t.Helper()
 	ctx := context.Background()
 	pool, _ := testdb.Pool(t)
-	p := &portalAPI{t: t}
+	p := &portalAPI{t: t, pool: pool}
 	p.portalEnv = testdb.Env(t, pool, "portal-handler")
 	store := repository.NewGatewayConfigRepository(pool)
 	clients := noticeClients{}
@@ -87,6 +90,7 @@ func newPortalAPI(t *testing.T) *portalAPI {
 	log := zap.NewNop()
 	h := NewPortalHandler(repository.NewPortalRepository(pool), repository.NewUserRepository(pool), p.svc, nil,
 		middleware.NewAuditLogger(repository.NewAuditRepository(pool), log), log)
+	p.h = h
 	gin.SetMode(gin.TestMode)
 	p.r = gin.New()
 	as := func(c *gin.Context) {

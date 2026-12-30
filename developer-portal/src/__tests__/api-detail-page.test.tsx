@@ -103,6 +103,19 @@ describe("API page", () => {
     expect(push).not.toHaveBeenCalled()
   })
 
+  it("says when the account's role may not subscribe", async () => {
+    await open()
+    vi.mocked(portalApi.subscribe).mockRejectedValue(
+      new ApiError(403, "Forbidden", { error: { code: "FORBIDDEN", message: "Insufficient permissions" } }),
+    )
+    fireEvent.click(within(plan("gold")).getByRole("button", { name: "Subscribe" }))
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: /Confirm/ }))
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Your account cannot request subscriptions. Ask an administrator for access."),
+    )
+    expect(push).not.toHaveBeenCalled()
+  })
+
   it("asks to sign in before subscribing", async () => {
     auth.isAuthenticated = false
     await open()

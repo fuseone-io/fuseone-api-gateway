@@ -393,26 +393,8 @@ func main() {
 		auth.POST("/oauth/:provider/callback", oauthAuthHandler.Callback)
 	}
 
-	// Portal endpoints (public)
-	portal := r.Group("/api/portal")
-	{
-		portal.GET("/apis", portalHandler.ListAPIs)
-		portal.GET("/apis/:id", portalHandler.GetAPI)
-		portal.GET("/apis/:id/spec", portalHandler.GetSpec)
-		portal.POST("/register", portalHandler.Register)
-		portal.GET("/categories", portalHandler.GetCategories)
-		portal.GET("/stats", portalHandler.GetStats)
-	}
-
-	// Portal endpoints (authenticated developer)
-	portalAuth := r.Group("/api/portal", middleware.RequireAuth(cfg.Auth.JWTSecret))
-	{
-		portalAuth.GET("/my/profile", portalHandler.GetProfile)
-		portalAuth.PUT("/my/profile", portalHandler.UpdateProfile)
-		portalAuth.GET("/my/subscriptions", portalHandler.ListMySubscriptions)
-		portalAuth.POST("/apis/:id/subscribe", portalHandler.Subscribe)
-		portalAuth.POST("/my/subscriptions/:id/key", portalHandler.IssueKey)
-	}
+	// Developer portal: the public catalog and registration, and the developer's own routes
+	handler.RegisterPortalRoutes(r, portalHandler, cfg.Auth.JWTSecret)
 
 	// Authenticated endpoints
 	api := r.Group("/api", middleware.RequireAuth(cfg.Auth.JWTSecret), middleware.EnvironmentContext())
