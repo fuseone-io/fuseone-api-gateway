@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -69,7 +70,17 @@ func (h *DataPlaneHandler) WithCapabilities(caps CapabilityReader) *DataPlaneHan
 // replicas. A registry that cannot be read answers unknown; no internal
 // error is told.
 func (h *DataPlaneHandler) Capabilities(c *gin.Context) {
-	c.JSON(http.StatusNotImplemented, model.NewErrorResponse("NOT_IMPLEMENTED", "not yet"))
+	env, err := h.envOf(c.Request.Context(), middleware.GetEnvironmentID(c))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, model.NewErrorResponse("ENVIRONMENT_ERROR", "environment unavailable"))
+		return
+	}
+	view, err := h.caps.Capabilities(c.Request.Context(), env)
+	if err != nil {
+		_ = c.Error(err)
+		view = repository.UnavailableCapabilities(time.Now().UTC())
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(view))
 }
 
 // List answers the environment's revision and its data planes.

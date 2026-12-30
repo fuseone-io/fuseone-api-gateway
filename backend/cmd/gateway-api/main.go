@@ -288,7 +288,7 @@ func main() {
 	}
 	geoipHandler := handler.NewGeoipHandler(geoipRepo, geoipUpdater, sealer, auditLogger)
 	dataPlaneHandler := handler.NewDataPlaneHandler(dataPlaneRepo,
-		gatewayConfigRepo, envOf, auditLogger)
+		gatewayConfigRepo, envOf, auditLogger).WithCapabilities(repository.NewStreamRepository(pool))
 
 	// Access logs: each environment's log engine (fuseone-gw's log store,
 	// read through `fuseone-gw logs serve`).
@@ -513,6 +513,7 @@ func main() {
 
 		// Data planes: anyone who sees monitoring sees them; revoking is an admin's.
 		api.GET("/data-planes", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.List)
+		api.GET("/data-planes/capabilities", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.Capabilities)
 		api.POST("/data-planes/:name/revoke", middleware.RequirePermission("settings:write"), dataPlaneHandler.Revoke)
 		api.GET("/geoip", middleware.RequirePermission("settings:read"), geoipHandler.Get)
 		api.PUT("/geoip", middleware.RequirePermission("settings:write"), geoipHandler.Update)

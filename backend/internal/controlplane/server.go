@@ -8,9 +8,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"math"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -34,8 +37,13 @@ type DataPlanes interface {
 
 // Streams is the registry of streams (repository.StreamRepository).
 type Streams interface {
+	// Open makes a stream its data plane's current one and records it:
+	// nothing confirmed yet.
 	Open(ctx context.Context, dp, env uuid.UUID, c repository.Contact, s repository.StreamOpen) error
+	// Sent records the revision a stream was sent.
 	Sent(ctx context.Context, stream uuid.UUID, revision int64) error
+	// Report records what a stream's data plane serves; true when the
+	// stream is its data plane's current one.
 	Report(ctx context.Context, r repository.StreamReport) (bool, error)
 	Close(ctx context.Context, stream uuid.UUID) error
 }
@@ -69,7 +77,8 @@ type Server struct {
 	streams  Streams
 	presence *Presence
 	logger   *zap.Logger
-	// ReportWait is how long a report waits for its send to be recorded.
+	// ReportWait is how long a report waits for the send it may answer to
+	// be recorded; then it is refused as Unavailable, to come again.
 	ReportWait time.Duration
 	// Heartbeat is how often a live stream's contact is recorded.
 	Heartbeat time.Duration
@@ -81,6 +90,38 @@ type Server struct {
 func NewServer(hub *Hub, dps DataPlanes, streams Streams, presence *Presence, logger *zap.Logger) *Server {
 	return &Server{hub: hub, dps: dps, streams: streams, presence: presence, logger: logger,
 		Heartbeat: time.Minute, ReportWait: 5 * time.Second}
+}
+
+// meta is what a data plane tells of itself, as kept and logged: valid
+// UTF-8 without control characters, at most n bytes.
+func meta(s string, n int) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, ""))
+	return clipped(s, n)
+}
+
+var capabilityName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
+
+// maxCapabilities is the most capabilities of a stream kept.
+const maxCapabilities = 32
+
+// keptCapabilities is what is recorded of the capabilities a data plane
+// announced: well-formed names, once each, sorted, the first 32. What
+// a stream gets follows the request as sent, never this list.
+func keptCapabilities(in []string) []string {
+	out := []string{}
+	for _, c := range in {
+		if capabilityName.MatchString(c) {
+			out = append(out, c)
+		}
+	}
+	slices.Sort(out)
+	out = slices.Compact(out)
+	return out[:min(len(out), maxCapabilities)]
 }
 
 // dataPlane identifies the caller by its verified client certificate.
@@ -121,27 +162,48 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		return status.Error(codes.Unavailable, "configuration unavailable")
 	}
 	defer s.hub.Unsubscribe(sub)
+	version, hostname, ports := meta(req.Version, 128), meta(req.Hostname, 255), meta(req.StreamPorts, 1024)
 	s.logger.Info("data plane connected", zap.String("name", dp.Name),
 		zap.String("environment", dp.EnvironmentSlug), zap.String("addr", addr),
-		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", req.Version))
+		zap.Uint64("known_revision", req.KnownRevision), zap.String("version", version))
 
+	// Each Watch call is a stream of its own: the data plane names it in
+	// the reports of this call, and nothing carries over to the next one.
 	streamID := uuid.New()
 	contact := func(revision int64) repository.Contact {
-		return repository.Contact{Stream: streamID.String(), Revision: revision, Addr: addr, Version: req.Version,
-			Hostname: req.Hostname, StreamPorts: req.StreamPorts}
-	}
-	// A new stream: what a previous one confirmed is not this one's. Until
-	// it is recorded nothing is sent, or its reports would land on the
-	// previous stream's record: the data plane comes back later.
-	if err := s.streams.Open(ctx, dp.ID, dp.EnvironmentID, contact(0), repository.StreamOpen{ID: streamID,
-		Instance: s.presence.Instance(), Form: repository.FormEnforcing}); err != nil {
-		s.logger.Warn("recording a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
-		return status.Error(codes.Unavailable, "data plane registry unavailable")
+		return repository.Contact{Stream: streamID.String(), Revision: revision, Addr: addr, Version: version,
+			Hostname: hostname, StreamPorts: ports}
 	}
 	// What the stream gets depends on what its own request tells, never on
 	// the certificate, an earlier stream or the version: a data plane that
 	// does not enforce service bindings gets no bound consumer.
 	bindings := slices.Contains(req.Capabilities, CapabilityServiceBinding)
+	form := repository.FormLegacy
+	if bindings {
+		form = repository.FormEnforcing
+	}
+	// A new stream: what a previous one confirmed is not this one's. Until
+	// it is recorded nothing is sent, or its reports would land on the
+	// previous stream's record: the data plane comes back later.
+	instance := s.presence.Instance()
+	if err := s.streams.Open(ctx, dp.ID, dp.EnvironmentID, contact(0), repository.StreamOpen{ID: streamID,
+		Instance: instance, Capabilities: keptCapabilities(req.Capabilities), Form: form}); err != nil {
+		if errors.Is(err, repository.ErrStreamRefused) {
+			return status.Error(codes.PermissionDenied, "data plane registration changed")
+		}
+		s.logger.Warn("recording a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
+		return status.Error(codes.Unavailable, "data plane registry unavailable")
+	}
+	live := s.presence.track(streamID, dp.ID, dp.EnvironmentID, instance, addr)
+	defer func() {
+		s.presence.untrack(streamID)
+		// Closed even when the call was cancelled: its own short deadline.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.streams.Close(cctx, streamID); err != nil {
+			s.logger.Warn("recording the end of a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
+		}
+	}()
 	if !bindings {
 		s.logger.Info("data plane did not announce service binding support, omitting bound consumers",
 			zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug))
@@ -182,9 +244,23 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
 		default:
 		}
+		// The send and its record take the stream's turn: a report of
+		// this revision waits for both.
+		select {
+		case live.turn <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		defer func() { <-live.turn }()
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
-			Environment: dp.EnvironmentSlug, Config: config}); err != nil {
+			Environment: dp.EnvironmentSlug, Config: config, Stream: streamID.String()}); err != nil {
 			return err
+		}
+		// Not recorded, it could never be confirmed: the stream ends, and
+		// the data plane comes back on a new one.
+		if err := s.streams.Sent(ctx, streamID, snap.Revision); err != nil {
+			s.logger.Warn("recording what a data plane was sent", zap.String("name", dp.Name), zap.Error(err))
+			return status.Error(codes.Unavailable, "data plane registry unavailable")
 		}
 		if err := s.dps.Seen(ctx, dp.ID, contact(snap.Revision)); err != nil {
 			s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
@@ -211,6 +287,8 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			return nil
 		case <-sub.Kicked():
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
+		case <-live.gone:
+			return status.Error(codes.Unavailable, "stream no longer recorded: open a new one")
 		case snap := <-sub.Updates():
 			if snap.Revision <= sent {
 				continue
@@ -297,12 +375,48 @@ func healthCheckers(in []*pb.HealthChecker) []repository.HealthChecker {
 }
 
 // Report records what the data plane serves: the console tells the
-// revision applied from the revision sent by it.
+// revision applied from the revision sent by it. A report names its
+// stream, an open one of this instance and of the caller; one that names
+// none is taken on the caller's only stream from its address, and confirms
+// nothing.
 func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck, error) {
 	dp, addr, err := s.dataPlane(ctx)
 	if err != nil {
 		return nil, err
 	}
+	if req.Serving > math.MaxInt64 || req.Refused > math.MaxInt64 {
+		return nil, status.Error(codes.InvalidArgument, "revision out of range")
+	}
+	notTaken := status.Error(codes.FailedPrecondition, "not the data plane's current stream")
+	var live *liveStream
+	if req.Stream != "" {
+		id, err := uuid.Parse(req.Stream)
+		if err != nil {
+			return nil, notTaken
+		}
+		live = s.presence.lookup(id)
+		if live == nil || live.dp != dp.ID || live.env != dp.EnvironmentID {
+			return nil, notTaken
+		}
+	} else {
+		from := s.presence.from(dp.ID, addr)
+		if len(from) != 1 {
+			return nil, notTaken
+		}
+		live = from[0]
+	}
+	wait := time.NewTimer(s.ReportWait)
+	defer wait.Stop()
+	select {
+	case live.turn <- struct{}{}:
+	case <-wait.C:
+		return nil, status.Error(codes.Unavailable, "the stream's last send is still being recorded")
+	case <-live.gone:
+		return nil, notTaken
+	case <-ctx.Done():
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
+	defer func() { <-live.turn }()
 	why := req.Error
 	if len(why) > maxApplyError {
 		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
@@ -313,17 +427,20 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		a.Geoip = repository.GeoipInUse{Type: clipped(g.DatabaseType, 128), BuildEpoch: int64(min(g.BuildEpoch, 1<<62)),
 			SHA256: clipped(g.Sha256, 64)}
 	}
-	taken, err := s.streams.Report(ctx, repository.StreamReport{DataPlane: dp.ID, Environment: dp.EnvironmentID,
-		Addr: addr, Applied: a})
+	current, err := s.streams.Report(ctx, repository.StreamReport{Stream: live.id, DataPlane: dp.ID,
+		Environment: dp.EnvironmentID, Instance: live.instance, Addr: addr, WithID: req.Stream != "", Applied: a})
+	if errors.Is(err, repository.ErrStreamGone) {
+		return nil, notTaken
+	}
 	if err != nil {
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
 		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
-	if !taken {
+	if req.Stream == "" && !current {
 		// Not from the current stream's connection: what it says is past,
 		// and it must not take it as told.
 		s.logger.Debug("report off the current stream refused", zap.String("name", dp.Name), zap.String("addr", addr))
-		return nil, status.Error(codes.FailedPrecondition, "not the data plane's current stream")
+		return nil, notTaken
 	}
 	return &pb.ApplyAck{}, nil
 }

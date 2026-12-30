@@ -339,6 +339,8 @@ struct Follower {
 /// What a data plane tells the control plane it serves.
 #[derive(Debug, Clone, PartialEq)]
 struct Report {
+    /// The stream of the Watch call whose snapshot it answers.
+    stream: String,
     serving: u64,
     refused: Option<(u64, String)>,
     errors: Vec<String>,
@@ -364,8 +366,9 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 impl Follower {
-    fn report(&self) -> Report {
+    fn report(&self, stream: &str) -> Report {
         Report {
+            stream: stream.to_string(),
             serving: self.serving,
             refused: self.refused.clone(),
             errors: self.errors.clone(),
@@ -799,11 +802,15 @@ async fn watch(
         _ = &mut until_deadline => return (false, TIMED_OUT.into()),
     };
     let mut got = false;
+    // This call's stream, as its snapshots name it: the reports of this
+    // call give it back, and it ends with the call.
+    let mut stream_id = String::new();
     loop {
         tokio::select! {
             msg = stream.message() => match msg {
                 Ok(Some(snap)) => {
                     got = true;
+                    stream_id.clone_from(&snap.stream);
                     match f.accept(snap.revision, &snap.environment, &snap.config, None).await {
                         Ok(()) => {
                             if let Some(s) = startup.take() {
@@ -816,7 +823,7 @@ async fn watch(
                             f.refused = Some((snap.revision, e));
                         }
                     }
-                    reports.send_replace(Some(f.report()));
+                    reports.send_replace(Some(f.report(&stream_id)));
                 }
                 Ok(None) => return (got, "the control plane ended the stream".into()),
                 Err(e) => return (got, describe(&e)),
@@ -828,7 +835,7 @@ async fn watch(
                 }
                 if got {
                     reports.send_if_modified(|r| {
-                        let now = Some(f.report());
+                        let now = Some(f.report(&stream_id));
                         let changed = *r != now;
                         *r = now;
                         changed
@@ -882,7 +889,7 @@ async fn report_loop(
                 build_epoch: g.build_epoch,
                 sha256: g.sha256.clone(),
             }),
-            stream: String::new(),
+            stream: now.stream.clone(),
         };
         match tokio::time::timeout(timeout, client.report(req)).await {
             Ok(Ok(_)) => {

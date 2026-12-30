@@ -76,13 +76,116 @@ func (p *Presence) Instance() uuid.UUID {
 	return p.id
 }
 
-func (p *Presence) Start(context.Context) error {
+// Start registers the instance: streams open on it only once it is.
+func (p *Presence) Start(ctx context.Context) error { return p.register(ctx) }
+
+func (p *Presence) register(ctx context.Context) error {
+	id := uuid.New()
+	if err := p.store.RegisterInstance(ctx, repository.ControlPlaneInstance{ID: id, Hostname: p.hostname,
+		Version: p.version, Capabilities: Capabilities}); err != nil {
+		return err
+	}
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.id = uuid.New()
+	p.id = id
+	p.mu.Unlock()
 	return nil
 }
 
-func (p *Presence) Run(context.Context) {}
+// Run renews the instance and sweeps the history until ctx ends.
+func (p *Presence) Run(ctx context.Context) {
+	beat, sweep := time.NewTicker(p.Every), time.NewTicker(p.SweepEvery)
+	defer beat.Stop()
+	defer sweep.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-beat.C:
+			p.beat(ctx)
+		case <-sweep.C:
+			if n, err := p.store.Sweep(ctx); err != nil {
+				p.logger.Warn("removing the data plane stream history", zap.Error(err))
+			} else if n > 0 {
+				p.logger.Debug("data plane stream history removed", zap.Int("rows", n))
+			}
+		}
+	}
+}
 
-func (p *Presence) Stop(context.Context) error { return nil }
+func (p *Presence) beat(ctx context.Context) {
+	p.mu.Lock()
+	id := p.id
+	ids := make([]uuid.UUID, 0, len(p.streams))
+	for s := range p.streams {
+		ids = append(ids, s)
+	}
+	p.mu.Unlock()
+	alive, lost, err := p.store.Beat(ctx, id, ids)
+	if err != nil {
+		// Nothing is ended for it: what expires meanwhile is ended once
+		// the registry answers again.
+		p.logger.Warn("renewing this control plane instance", zap.Error(err))
+		return
+	}
+	if !alive {
+		p.logger.Warn("the registry no longer holds this control plane instance: ending its streams, registering anew")
+		p.mu.Lock()
+		for _, s := range p.streams {
+			s.end()
+		}
+		p.mu.Unlock()
+		if err := p.register(ctx); err != nil {
+			p.logger.Warn("registering this control plane instance", zap.Error(err))
+		}
+		return
+	}
+	if len(lost) > 0 {
+		p.logger.Info("ending streams the registry no longer holds open", zap.Int("streams", len(lost)))
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, s := range lost {
+		if l := p.streams[s]; l != nil {
+			l.end()
+		}
+	}
+}
+
+// Stop closes the instance's streams in the registry and marks it stopped.
+func (p *Presence) Stop(ctx context.Context) error {
+	return p.store.StopInstance(ctx, p.Instance())
+}
+
+func (p *Presence) track(id, dp, env, instance uuid.UUID, addr string) *liveStream {
+	l := &liveStream{id: id, dp: dp, env: env, instance: instance, addr: addr,
+		turn: make(chan struct{}, 1), gone: make(chan struct{})}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.streams[id] = l
+	return l
+}
+
+func (p *Presence) untrack(id uuid.UUID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.streams, id)
+}
+
+func (p *Presence) lookup(id uuid.UUID) *liveStream {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.streams[id]
+}
+
+// from is the open streams of dp from addr.
+func (p *Presence) from(dp uuid.UUID, addr string) []*liveStream {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []*liveStream
+	for _, l := range p.streams {
+		if l.dp == dp && l.addr == addr {
+			out = append(out, l)
+		}
+	}
+	return out
+}

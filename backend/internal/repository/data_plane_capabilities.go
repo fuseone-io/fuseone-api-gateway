@@ -4,6 +4,9 @@
 package repository
 
 import (
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -85,7 +88,10 @@ type StreamView struct {
 }
 
 // UnavailableCapabilities is the view when the registry cannot be read.
-func UnavailableCapabilities(time.Time) *CapabilityView { return &CapabilityView{} }
+func UnavailableCapabilities(now time.Time) *CapabilityView {
+	return &CapabilityView{State: StateUnknown, Scope: ScopeObservedStreams,
+		Reasons: map[string]int{ReasonRegistryUnavailable: 1}, CheckedAt: now, DataPlanes: []DataPlaneCapabilities{}}
+}
 
 // capInput is what the registry holds of an environment at one instant.
 type capInput struct {
@@ -128,4 +134,118 @@ type capStream struct {
 	InstanceLive bool
 }
 
-func classifyCapabilities(capInput) CapabilityView { return CapabilityView{} }
+var stateRank = map[string]int{StateOK: 0, StatePending: 1, StateUnknown: 2, StateDegraded: 3}
+
+func reasonState(reason string) string {
+	switch reason {
+	case ReasonFilteredForm, ReasonRefused, ReasonIncompatibleControlPlane:
+		return StateDegraded
+	case ReasonAwaitingConfirmation:
+		return StatePending
+	}
+	return StateUnknown
+}
+
+func eq(p *int64, v int64) bool { return p != nil && *p == v }
+
+// streamState: degraded evidence first, then what cannot confirm, then
+// the confirmation itself, then the wait, bounded by the TTL.
+func (in capInput) streamState(s capStream) (string, string) {
+	if s.Form != FormEnforcing {
+		return StateDegraded, ReasonFilteredForm
+	}
+	// A refusal is current unless a later revision was served since.
+	if s.RefusedRevision > 0 && (s.AppliedRevision == nil || s.RefusedRevision >= *s.AppliedRevision) {
+		return StateDegraded, ReasonRefused
+	}
+	for _, c := range in.Required {
+		if !slices.Contains(s.InstanceCaps, c) {
+			return StateDegraded, ReasonIncompatibleControlPlane
+		}
+	}
+	if s.ReportedAt != nil && !s.ReportedWithID {
+		return StateUnknown, ReasonUnconfirmableReport
+	}
+	if in.Revision > 0 && eq(s.SentRevision, in.Revision) && eq(s.AppliedRevision, in.Revision) && s.ReportedWithID {
+		return StateOK, ""
+	}
+	since := s.ProgressAt
+	// A revision not sent yet is waited for from its own change.
+	if !eq(s.SentRevision, in.Revision) && in.RevisionAt.After(since) {
+		since = in.RevisionAt
+	}
+	if in.Now.Sub(since) > in.TTL {
+		return StateUnknown, ReasonConfirmationTimeout
+	}
+	return StatePending, ReasonAwaitingConfirmation
+}
+
+func (in capInput) live(s capStream) bool {
+	return s.InstanceLive && !s.SeenAt.Before(in.Now.Add(-in.TTL))
+}
+
+func classifyCapabilities(in capInput) CapabilityView {
+	v := CapabilityView{Revision: in.Revision, Scope: ScopeObservedStreams, Reasons: map[string]int{},
+		CheckedAt: in.Now, TTLSeconds: int(in.TTL / time.Second), DataPlanes: []DataPlaneCapabilities{}}
+	if len(in.DataPlanes) == 0 {
+		v.State = StateNone
+		return v
+	}
+	byDP := map[uuid.UUID][]capStream{}
+	for _, s := range in.Streams {
+		if in.live(s) {
+			byDP[s.DataPlane] = append(byDP[s.DataPlane], s)
+		}
+	}
+	v.State = StateOK
+	for _, d := range in.DataPlanes {
+		p := DataPlaneCapabilities{Name: d.Name, State: StateOK, Reasons: []string{}, Streams: []StreamView{}}
+		add := func(reason string) {
+			if !slices.Contains(p.Reasons, reason) {
+				p.Reasons = append(p.Reasons, reason)
+			}
+		}
+		streams := byDP[d.ID]
+		if len(streams) == 0 {
+			add(ReasonNoLiveStream)
+		}
+		if !d.CertExpiresAt.After(in.Now) {
+			add(ReasonCertificateExpired)
+		}
+		if in.Undeclared[d.ID] {
+			add(ReasonUndeclaredControlPlane)
+		}
+		var signature string
+		for i, s := range streams {
+			state, reason := in.streamState(s)
+			if reason != "" {
+				add(reason)
+			}
+			p.Streams = append(p.Streams, StreamView{State: state, Reason: reason, Form: s.Form,
+				Capabilities: nonNil(s.Capabilities), SentRevision: s.SentRevision, AppliedRevision: s.AppliedRevision,
+				RefusedRevision: s.RefusedRevision, Version: s.Version, ControlPlane: s.InstanceHost,
+				OpenedAt: s.OpenedAt, SeenAt: s.SeenAt, ExpiresAt: s.SeenAt.Add(in.TTL)})
+			applied := "-"
+			if s.AppliedRevision != nil {
+				applied = strconv.FormatInt(*s.AppliedRevision, 10)
+			}
+			sig := strings.Join([]string{s.Form, strings.Join(s.Capabilities, " "), applied, state}, "|")
+			if i == 0 {
+				signature = sig
+			} else if sig != signature {
+				p.Mixed = true
+			}
+		}
+		for _, r := range p.Reasons {
+			if st := reasonState(r); stateRank[st] > stateRank[p.State] {
+				p.State = st
+			}
+			v.Reasons[r]++
+		}
+		if stateRank[p.State] > stateRank[v.State] {
+			v.State = p.State
+		}
+		v.DataPlanes = append(v.DataPlanes, p)
+	}
+	return v
+}
