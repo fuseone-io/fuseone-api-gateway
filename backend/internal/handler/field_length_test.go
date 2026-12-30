@@ -169,11 +169,12 @@ func (p *registration) registerAs(username, email, fullName string) *httptest.Re
 
 func TestRegisterTakesTheColumnLengths(t *testing.T) {
 	p := newRegistration(t)
-	// the portal's checks of the email take no letters out of ASCII before the @
+	// The API accepts ü in the local part. Check the limit for both ASCII and multibyte addresses.
 	ascii255 := strings.Repeat("a", 243) + "@example.com"
 	for _, c := range []struct{ what, username, email, name string }{
 		{"username", strings.Repeat("😀", 50), "a@example.com", "A"},
-		{"email", "bob", ascii255, "B"},
+		{"ASCII email", "bob", ascii255, "B"},
+		{"Unicode email", "mia", email255, "M"},
 		{"full name", "cid", "c@example.com", name255},
 	} {
 		if w := p.registerAs(c.username, c.email, c.name); w.Code != http.StatusCreated {
@@ -186,15 +187,19 @@ func TestRegisterTakesTheColumnLengths(t *testing.T) {
 	}
 	for _, c := range []struct{ what, username, email, name string }{
 		{"username", strings.Repeat("😀", 51), "d@example.com", "D"},
-		{"email", "eve", "a" + ascii255, "E"},
+		{"ASCII email", "eve", "a" + ascii255, "E"},
+		{"Unicode email", "zoe", email256, "Z"},
 		{"full name", "fay", "f@example.com", name256},
 	} {
 		w := p.registerAs(c.username, c.email, c.name)
-		if w.Code != http.StatusBadRequest || strings.Contains(strings.ToLower(w.Body.String()), "varying") {
-			t.Errorf("%s over the limit: %d %s, want 400", c.what, w.Code, w.Body)
+		var got struct {
+			Error struct{ Message string }
+		}
+		if w.Code != http.StatusBadRequest || json.Unmarshal(w.Body.Bytes(), &got) != nil || got.Error.Message != "Invalid request body" {
+			t.Errorf("%s over the limit: status %d, want 400 with the public validation message", c.what, w.Code)
 		}
 	}
-	if n := p.count(`SELECT COUNT(*) FROM users WHERE email IN ('d@example.com', 'a' || $1, 'f@example.com')`, ascii255); n != 0 {
+	if n := p.count(`SELECT COUNT(*) FROM users WHERE email IN ('d@example.com', 'a' || $1, $2, 'f@example.com')`, ascii255, email256); n != 0 {
 		t.Fatalf("refused accounts created: %d", n)
 	}
 }
