@@ -14,7 +14,7 @@ GW_FULL="consumer-service-binding cache-start-refuse"
 CP_FULL="consumer-service-binding-filter"
 
 # The fake: images are files under $FAKE/images (their labels, as docker
-# prints them), the compose selection is $FAKE/compose-images. Every call
+# prints them), the resolved model is $FAKE/compose-model. Every call
 # is logged.
 mkdir -p "$root/bin"
 cat >"$root/bin/docker" <<'FAKE'
@@ -28,8 +28,16 @@ case "$1 $2" in
 	cat "$f"
 	;;
 "compose config")
-	[ -f "$FAKE/compose-images" ] || { echo "required variable TAG is missing a value" >&2; exit 1; }
-	cat "$FAKE/compose-images"
+	[ -f "$FAKE/compose-model" ] || { echo "compose-private-marker" >&2; exit 1; }
+	# The first install has no .env. Render with the intended tag.
+	if [ -f "$FAKE/first" ]; then
+		[ "${TAG:-}" = t5 ] && [ -n "${POSTGRES_PASSWORD:-}" ] || exit 1
+	fi
+	case "$3" in
+	--images) cat "$FAKE/compose-images" ;;
+	--format) [ "$4" = json ] || exit 1; cat "$FAKE/compose-model" ;;
+	*) exit 1 ;;
+	esac
 	;;
 *) echo "unexpected docker $*" >&2; exit 99 ;;
 esac
@@ -55,6 +63,40 @@ labels() { # gw-value cp-value tag
 compose_images() { # tag
 	printf '%s\n' postgres:16-alpine "fuseone-gw-demo/control-plane:$1" "fuseone-gw-demo/fuseone-gw:$1" \
 		"fuseone-gw-demo/backend:$1" "caddy@sha256:4c6e" python:3.13-alpine >"$FAKE/compose-images"
+	python3 -I - "$1" "$KIT" "${2:-}" >"$FAKE/compose-model" <<'MODEL'
+import json, os, sys
+tag, kit, change = sys.argv[1:]
+image = "fuseone-gw-demo/fuseone-gw:" + tag
+gw = dict(image=image, command=["--control-plane-cache-start=refuse"],
+          environment=dict(FUSEONE_GW_CONTROL_PLANE="control-plane:9443",
+                           FUSEONE_GW_CONTROL_PLANE_CACHE="/cache/config.json"),
+          volumes=[dict(type="bind", source=os.path.realpath(kit) + "/cache", target="/cache")])
+cp = dict(image="fuseone-gw-demo/control-plane:" + tag)
+services = {"fuseone-gw": gw, "control-plane": cp, "logstore": dict(image=image)}
+for service in services.values():
+    service["pull_policy"] = "never"
+if change == "pull":
+    gw["pull_policy"] = "always"
+elif change == "shared-pull":
+    del services["logstore"]["pull_policy"]
+elif change == "image":
+    gw["image"] = "other-gateway:test"
+elif change == "command":
+    gw["command"] = []
+elif change == "entrypoint":
+    gw["entrypoint"] = ["custom"]
+elif change == "endpoint":
+    gw["environment"]["FUSEONE_GW_CONTROL_PLANE"] = "another:9443"
+elif change == "cache":
+    gw["volumes"][0]["source"] += "-other"
+elif change == "cp":
+    del services["control-plane"]
+elif change == "cp-image":
+    cp["image"] = "other-control-plane:test"
+elif change == "cp-command":
+    cp["command"] = ["help"]
+print(json.dumps(dict(services=services, private="compose-private-marker")))
+MODEL
 }
 run() { # args...: runs precheck in $KIT; sets OUT, ERR, CODE
 	OUT="$(cd "$KIT" && PATH="$root/bin:$PATH" bash ./precheck.sh "$@" 2>"$FAKE/err")"
@@ -123,10 +165,29 @@ kit; labels "$GW_FULL" "$CP_FULL" t5; compose_images t5
 run --compose t5; ok "compose selects the images checked" t5
 compose_images t6
 run --compose t5; refused "compose selecting another tag is refused" "compose"
-rm "$FAKE/compose-images"
+rm "$FAKE/compose-model"
 run --compose t5; refused "a compose that cannot resolve is refused" "compose"
+check "compose diagnostics stay private" test "$ERR" = "${ERR/compose-private-marker/}"
+compose_images t5 cp
 printf '%s\n' "fuseone-gw-demo/fuseone-gw:t5" >"$FAKE/compose-images"
 run --compose t5; refused "compose without the control plane image is refused" "compose"
+
+# The log store shares the image. A list of names says nothing about
+# which service runs it, or the command that Compose will pass to it.
+for mismatch in image command entrypoint endpoint cache cp-image cp-command pull shared-pull; do
+	compose_images t5 "$mismatch"
+	run --compose t5
+	refused "compose changed $mismatch" "compose"
+	check "model stays private for $mismatch" test "$ERR$OUT" = "${ERR/compose-private-marker/}${OUT/compose-private-marker/}"
+done
+echo 'compose-private-marker' >"$FAKE/compose-model"
+run --compose t5; refused "an unreadable compose model is refused" "compose"
+check "bad model stays private" test "$ERR" = "${ERR/compose-private-marker/}"
+compose_images t5
+touch "$FAKE/first"
+run --planned t5; ok "the target tag is checked before .env exists" t5
+compose_images t5 command
+run --planned t5; refused "a command change is caught before installation" "compose"
 
 # --- the cache ----------------------------------------------------------------
 cachekit() { kit; labels "$GW_FULL" "$CP_FULL" c; }
@@ -162,19 +223,22 @@ service() { awk -v s="  $1:" '$0 == s {on = 1; next} on && /^  [a-z]/ {exit} on'
 check "the gateway refuses to start from its cache" \
 	grep -qxF '    command: ["--control-plane-cache-start=refuse"]' <(service fuseone-gw)
 check "the log store keeps its command" grep -qxF '    command: ["logs", "serve"]' <(service logstore)
+for name in control-plane fuseone-gw logstore; do
+	check "$name uses the local image" grep -qxF '    pull_policy: never' <(service "$name")
+done
 first() { grep -n -m1 -E "$1" "$here/install.sh" | cut -d: -f1; }
 ordered() { # name earlier-pattern later-pattern
 	local a b; a="$(first "$2")"; b="$(first "$3")"
 	check "$1" test -n "$a" -a -n "$b" -a "${a:-0}" -lt "${b:-0}"
 }
-ordered "install.sh runs the precheck before anything changes" '\./precheck\.sh "' \
+ordered "install.sh runs the precheck before anything changes" '\./precheck\.sh --planned "' \
 	'docker compose|cat >\.env|sed -i|firewall/apply|install -d|^\. \./\.env'
 ordered "install.sh checks the compose selection before compose up" '\./precheck\.sh --compose' 'docker compose up'
 check "install.sh does not take TAG from the shell" grep -qx 'unset TAG' "$here/install.sh"
 
 # --- nothing but inspection -----------------------------------------------------
 check "docker is only asked to inspect" bash -c \
-	"! cat '$root'/fake*/calls | grep -v -E '^(image inspect --format \{\{json \.Config\.Labels\}\} fuseone-gw-demo/(fuseone-gw|control-plane):[A-Za-z0-9_.-]+|compose config --images)$'"
+	"! cat '$root'/fake*/calls | grep -v -E '^(image inspect --format \{\{json \.Config\.Labels\}\} fuseone-gw-demo/(fuseone-gw|control-plane):[A-Za-z0-9_.-]+|compose config --format json)$'"
 
 echo
 if [ "$failures" = 0 ]; then echo "all passed"; else echo "$failures failed"; exit 1; fi
