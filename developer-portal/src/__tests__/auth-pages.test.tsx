@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { cleanup, fireEvent, render, screen, waitFor } from "./intl"
+import { act, cleanup, fireEvent, render, screen, waitFor } from "./intl"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { toast } from "sonner"
 import RegisterPage from "@/app/(auth)/register/page"
@@ -67,6 +67,17 @@ describe("registration", () => {
     fireEvent.click(screen.getByRole("button", { name: /Create Account/ }))
     expect(toast.error).toHaveBeenCalledWith("The username must have 3 to 50 characters")
     expect(register).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ["a😀", "12345678", "The username must have 3 to 50 characters"],
+    ["ana", "123456😀", "Password must be at least 8 characters"],
+  ])("counts Unicode code points for %s as the backend does", async (username, password, message) => {
+    render(<RegisterPage />)
+    fill({ "Full Name *": "Ana", "Email *": "ana@example.com", "Username *": username, "Password *": password })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: /Create Account/ })) })
+    expect(register).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith(message)
   })
 
   it("does not offer a company field the backend does not keep", () => {

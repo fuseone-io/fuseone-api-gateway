@@ -125,6 +125,18 @@ describe("API page", () => {
     expect(within(dialog).getByText("Não informada")).toBeTruthy()
   })
 
+  it.each([
+    ["en", "1 request/sec", "1 request/day", "1 request/month"],
+    ["pt-BR", "1 requisição/s", "1 requisição/dia", "1 requisição/mês"],
+  ] as const)("uses singular units for a single request in %s", async (locale, rate, day, month) => {
+    const single = { ...detail.plans[0], rate_limit: 1, quota_day: 1, quota_month: 1 }
+    await open({ ...detail, plans: [single] }, locale)
+    const card = within(plan("gold"))
+    expect(card.getByText(rate)).toBeTruthy()
+    expect(card.getByText(day)).toBeTruthy()
+    expect(card.getByText(month)).toBeTruthy()
+  })
+
   it("shows a lifecycle it does not know as the backend sent it", async () => {
     await open({ ...detail, lifecycle_status: "sunset" })
     expect(screen.getByText("sunset")).toBeTruthy()

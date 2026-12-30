@@ -66,10 +66,13 @@ describe("locale", () => {
     expect(document.cookie).toContain(`${LOCALE_COOKIE}=pt-BR`)
     expect(document.documentElement.lang).toBe("pt-BR")
     expect(document.title).toBe("Portal do Desenvolvedor FuseOne")
+    expect(document.head.querySelector('meta[name="description"]')?.getAttribute("content")).toMatch(/^Descubra APIs/)
 
     await choose("English")
     expect(screen.getByText("API Catalog")).toBeTruthy()
     expect(document.cookie).toContain(`${LOCALE_COOKIE}=en`)
+    expect(document.title).toBe("FuseOne Developer Portal")
+    expect(document.head.querySelector('meta[name="description"]')?.getAttribute("content")).toMatch(/^Discover,/)
   })
 
   it("marks the current language in the menu", async () => {

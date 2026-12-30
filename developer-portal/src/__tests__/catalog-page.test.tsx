@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { act, cleanup, render, screen } from "./intl"
+import { act, cleanup, fireEvent, render, screen } from "./intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import ApiCatalogPage from "@/app/(public)/apis/page"
 import { portalApi, type PortalApiSummary } from "@/lib/api-client"
@@ -43,7 +43,11 @@ async function open(locale: "en" | "pt-BR" = "en") {
 
 describe("API catalog", () => {
   it("counts the APIs and their plans in the portal's language", async () => {
-    vi.mocked(portalApi.listAPIs).mockResolvedValue({ apis: [api, { ...api, id: "a2", name: "Billing", plan_count: 2 }], total: 2 })
+    vi.mocked(portalApi.listAPIs).mockResolvedValue({
+      apis: [api, { ...api, id: "a2", name: "Billing", plan_count: 2 }],
+      total: 2,
+      page: 1,
+    })
     await open("pt-BR")
     expect(screen.getByText("2 APIs disponíveis")).toBeTruthy()
     expect(screen.getByText("1 plano")).toBeTruthy()
@@ -52,10 +56,30 @@ describe("API catalog", () => {
   })
 
   it("says one API in the singular", async () => {
-    vi.mocked(portalApi.listAPIs).mockResolvedValue({ apis: [api], total: 1 })
+    vi.mocked(portalApi.listAPIs).mockResolvedValue({ apis: [api], total: 1, page: 1 })
     await open()
     expect(screen.getByText("1 API available")).toBeTruthy()
     expect(screen.getByText("1 plan")).toBeTruthy()
+  })
+
+  it.each(["success", "failure"])("ignores a late %s from a previous search", async (outcome) => {
+    let finish!: () => void
+    vi.mocked(portalApi.listAPIs)
+      .mockReturnValueOnce(new Promise((resolve, reject) => {
+        finish = () => {
+          if (outcome === "failure") reject(new Error("offline"))
+          else resolve({ apis: [api], total: 1, page: 1 })
+        }
+      }))
+      .mockResolvedValueOnce({ apis: [{ ...api, name: "Latest" }], total: 1, page: 1 })
+
+    await open()
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Latest" } })
+    await act(async () => { await vi.advanceTimersByTimeAsync(300) })
+    expect(screen.getByText("Latest")).toBeTruthy()
+    await act(async () => finish())
+    expect(screen.queryByRole("alert")).toBeNull()
+    expect(screen.getByText("Latest")).toBeTruthy()
   })
 
   it("distinguishes a load failure from an empty catalog", async () => {
