@@ -129,6 +129,14 @@ func (h *UserHandler) Create(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "invalid role_id"))
 		return
 	}
+	email := ""
+	if req.Email != nil {
+		email = *req.Email
+	}
+	if long := overLength(usernameField(req.Username), emailField(email), displayNameField(req.DisplayName)); long != "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", long))
+		return
+	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
@@ -191,6 +199,9 @@ func (req updateUserRequest) changes() (repository.AccountChanges, string) {
 		if v == "" {
 			return ch, "username must not be empty"
 		}
+		if long := overLength(usernameField(v)); long != "" {
+			return ch, long
+		}
 		ch.Username = &v
 	}
 	if req.DisplayName != nil {
@@ -198,12 +209,18 @@ func (req updateUserRequest) changes() (repository.AccountChanges, string) {
 		if v == "" {
 			return ch, "display_name must not be empty"
 		}
+		if long := overLength(displayNameField(v)); long != "" {
+			return ch, long
+		}
 		ch.DisplayName = &v
 	}
 	if req.Email != nil {
 		// an empty email clears it: no address, not an empty one
 		ch.SetEmail = true
 		if v := strings.TrimSpace(*req.Email); v != "" {
+			if long := overLength(emailField(v)); long != "" {
+				return ch, long
+			}
 			ch.Email = &v
 		}
 	}

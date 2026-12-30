@@ -294,6 +294,11 @@ func (h *PortalHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
+	if long := overLength(displayNameField(body.DisplayName), emailField(body.Email)); long != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": long}})
+		return
+	}
+
 	// The name and the email alone: a concurrent change to the role or the
 	// account's state is never written back.
 	found, err := h.userRepo.UpdateDisplayNameAndEmail(c.Request.Context(), userID, body.DisplayName, body.Email)
