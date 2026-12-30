@@ -208,7 +208,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		s.logger.Info("data plane did not announce service binding support, omitting bound consumers",
 			zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug))
 	}
-	send := func(snap Snapshot) error {
+	send := func(snap Snapshot) (sendErr error) {
 		config, err := snap.Config(bindings)
 		if err != nil {
 			// Never the configuration as read instead: it could hand a
@@ -230,8 +230,25 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			s.logger.Debug("bound consumers left out", zap.String("name", dp.Name),
 				zap.Int64("revision", snap.Revision), zap.Int("consumers", withheld))
 		}
-		// A revocation may have committed while opening the stream or
-		// reading this snapshot, before the listener could process it.
+		// Wait for Report before the last revocation check. The registry
+		// can change while a report is being recorded.
+		select {
+		case live.turn <- struct{}{}:
+		case <-sub.Kicked():
+			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
+		case <-live.gone:
+			return status.Error(codes.Unavailable, "stream no longer recorded: open a new one")
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		defer func() {
+			// Do not let a waiting report confirm a failed send.
+			if sendErr != nil {
+				live.end()
+			}
+			<-live.turn
+		}()
+		// A revocation may have committed before its notification arrived.
 		current, _, err := s.dataPlane(ctx)
 		if err != nil {
 			return err
@@ -242,16 +259,12 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		select {
 		case <-sub.Kicked():
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
-		default:
-		}
-		// The send and its record take the stream's turn: a report of
-		// this revision waits for both.
-		select {
-		case live.turn <- struct{}{}:
+		case <-live.gone:
+			return status.Error(codes.Unavailable, "stream no longer recorded: open a new one")
 		case <-ctx.Done():
 			return ctx.Err()
+		default:
 		}
-		defer func() { <-live.turn }()
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
 			Environment: dp.EnvironmentSlug, Config: config, Stream: streamID.String()}); err != nil {
 			return err
@@ -262,6 +275,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			s.logger.Warn("recording what a data plane was sent", zap.String("name", dp.Name), zap.Error(err))
 			return status.Error(codes.Unavailable, "data plane registry unavailable")
 		}
+		live.recorded = true
 		if err := s.dps.Seen(ctx, dp.ID, contact(snap.Revision)); err != nil {
 			s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
 		}
@@ -417,6 +431,15 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
 	defer func() { <-live.turn }()
+	// The turn and gone can both be ready when a send fails.
+	select {
+	case <-live.gone:
+		return nil, notTaken
+	default:
+	}
+	if !live.recorded {
+		return nil, status.Error(codes.Unavailable, "the stream's first send is not recorded yet")
+	}
 	why := req.Error
 	if len(why) > maxApplyError {
 		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
@@ -429,6 +452,9 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	}
 	current, err := s.streams.Report(ctx, repository.StreamReport{Stream: live.id, DataPlane: dp.ID,
 		Environment: dp.EnvironmentID, Instance: live.instance, Addr: addr, WithID: req.Stream != "", Applied: a})
+	if errors.Is(err, repository.ErrUnsentRevision) {
+		return nil, status.Error(codes.FailedPrecondition, "revision not sent on this stream")
+	}
 	if errors.Is(err, repository.ErrStreamGone) {
 		return nil, notTaken
 	}

@@ -128,6 +128,7 @@ type capStream struct {
 	OpenedAt        time.Time
 	SeenAt          time.Time
 	ProgressAt      time.Time
+	InstanceSeenAt  time.Time
 	InstanceHost    string
 	InstanceCaps    []string
 	// The instance's own presence: stopped, or past the TTL, is not live.
@@ -166,13 +167,16 @@ func (in capInput) streamState(s capStream) (string, string) {
 	if s.ReportedAt != nil && !s.ReportedWithID {
 		return StateUnknown, ReasonUnconfirmableReport
 	}
-	if in.Revision > 0 && eq(s.SentRevision, in.Revision) && eq(s.AppliedRevision, in.Revision) && s.ReportedWithID {
-		return StateOK, ""
-	}
 	since := s.ProgressAt
-	// A revision not sent yet is waited for from its own change.
-	if !eq(s.SentRevision, in.Revision) && in.RevisionAt.After(since) {
-		since = in.RevisionAt
+	if s.ReportedWithID && s.SentRevision != nil && *s.SentRevision > 0 && eq(s.AppliedRevision, *s.SentRevision) {
+		if *s.SentRevision == in.Revision {
+			return StateOK, ""
+		}
+		// Only a confirmed stream starts a fresh wait when the
+		// environment changes before the next send.
+		if in.RevisionAt.After(since) {
+			since = in.RevisionAt
+		}
 	}
 	if in.Now.Sub(since) > in.TTL {
 		return StateUnknown, ReasonConfirmationTimeout
@@ -221,10 +225,14 @@ func classifyCapabilities(in capInput) CapabilityView {
 			if reason != "" {
 				add(reason)
 			}
+			last := s.SeenAt
+			if !s.InstanceSeenAt.IsZero() && s.InstanceSeenAt.Before(last) {
+				last = s.InstanceSeenAt
+			}
 			p.Streams = append(p.Streams, StreamView{State: state, Reason: reason, Form: s.Form,
 				Capabilities: nonNil(s.Capabilities), SentRevision: s.SentRevision, AppliedRevision: s.AppliedRevision,
 				RefusedRevision: s.RefusedRevision, Version: s.Version, ControlPlane: s.InstanceHost,
-				OpenedAt: s.OpenedAt, SeenAt: s.SeenAt, ExpiresAt: s.SeenAt.Add(in.TTL)})
+				OpenedAt: s.OpenedAt, SeenAt: s.SeenAt, ExpiresAt: last.Add(in.TTL)})
 			applied := "-"
 			if s.AppliedRevision != nil {
 				applied = strconv.FormatInt(*s.AppliedRevision, 10)

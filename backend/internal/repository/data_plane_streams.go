@@ -6,7 +6,6 @@ package repository
 import (
 	"context"
 	"errors"
-	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +30,8 @@ var (
 	// ErrStreamGone: the stream is closed, past its TTL, of another
 	// instance or data plane, or unknown.
 	ErrStreamGone = errors.New("data plane stream not open")
+	// ErrUnsentRevision: a report cannot anticipate a later send.
+	ErrUnsentRevision = errors.New("revision not sent on this stream")
 )
 
 // The presence a stream or an instance keeps, renewed every 30 s: past
@@ -106,9 +107,13 @@ func (r *StreamRepository) Beat(ctx context.Context, instance uuid.UUID, streams
 	if err := tx.Commit(ctx); err != nil {
 		return false, nil, err
 	}
+	active := make(map[uuid.UUID]struct{}, len(renewed))
+	for _, id := range renewed {
+		active[id] = struct{}{}
+	}
 	var lost []uuid.UUID
 	for _, id := range streams {
-		if !slices.Contains(renewed, id) {
+		if _, ok := active[id]; !ok {
 			lost = append(lost, id)
 		}
 	}
@@ -187,7 +192,8 @@ const openStream = `s.closed_at IS NULL AND s.seen_at >= NOW() - make_interval(s
 // awaited do not renew it. ErrStreamGone when the stream is not open.
 func (r *StreamRepository) Sent(ctx context.Context, stream uuid.UUID, revision int64) error {
 	tag, err := r.pool.Exec(ctx, `UPDATE data_plane_streams s SET sent_revision = @revision::bigint, sent_at = NOW(),
-		progress_at = CASE WHEN s.sent_revision IS NOT NULL AND s.applied_revision IS NOT DISTINCT FROM s.sent_revision
+		progress_at = CASE WHEN s.sent_revision > 0 AND s.reported_with_id
+			AND s.applied_revision = s.sent_revision AND s.refused_revision < s.sent_revision
 			AND s.sent_revision <> @revision::bigint THEN NOW() ELSE s.progress_at END
 		WHERE s.stream_id = @stream AND `+openStream,
 		pgx.NamedArgs{"stream": stream, "revision": revision, "ttl": r.ttl()})
@@ -223,7 +229,8 @@ type StreamReport struct {
 // plane, environment and instance. A report without the stream's id is
 // taken only on the current stream from the current address (false:
 // nothing written), and never confirms a revision. A report older than
-// one taken (served less, or refused less of the same) changes nothing.
+// one taken changes nothing. Only a named report of the revision sent
+// can withdraw a refusal with the same serving revision.
 func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
@@ -233,16 +240,16 @@ func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, 
 	args := pgx.NamedArgs{"stream": rep.Stream, "dp": rep.DataPlane, "env": rep.Environment,
 		"instance": rep.Instance, "addr": rep.Addr, "ttl": r.ttl(), "with_id": rep.WithID,
 		"serving": rep.Applied.Serving, "refused": rep.Applied.Refused}
-	var applied *int64
+	var sent, applied *int64
 	var refused int64
 	var current bool
-	err = tx.QueryRow(ctx, `SELECT s.applied_revision, s.refused_revision,
+	err = tx.QueryRow(ctx, `SELECT s.sent_revision, s.applied_revision, s.refused_revision,
 			EXISTS (SELECT 1 FROM data_planes d WHERE d.id = s.data_plane_id AND d.stream_id = @stream::uuid::text
 				AND (@with_id::boolean OR d.stream_addr = @addr))
 		FROM data_plane_streams s
 		WHERE s.stream_id = @stream AND s.data_plane_id = @dp AND s.environment_id = @env
 			AND s.instance_id = @instance AND `+openStream+`
-		FOR UPDATE OF s`, args).Scan(&applied, &refused, &current)
+		FOR UPDATE OF s`, args).Scan(&sent, &applied, &refused, &current)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrStreamGone
 	}
@@ -253,12 +260,28 @@ func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, 
 		return false, nil
 	}
 	a := rep.Applied
-	if applied != nil && (a.Serving < *applied || (a.Serving == *applied && a.Refused < refused)) {
+	// On the RPC path the turn guarantees that Sent has completed.
+	// Never let an earlier report confirm a later send. If a gateway
+	// refused this snapshot and kept a newer cache, keep the refusal
+	// here and the actual serving revision in the compatibility record.
+	if sent != nil && (a.Serving > *sent || a.Refused > *sent) {
+		if a.Refused == 0 || a.Refused != *sent {
+			return false, ErrUnsentRevision
+		}
+		args["serving"] = nil
+	}
+	if applied != nil && a.Serving < *applied {
 		return current, nil // late
+	}
+	if a.Refused < refused && (a.Serving < refused || eq(applied, a.Serving)) {
+		withdrawn := rep.WithID && a.Refused == 0 && a.Serving == refused && eq(sent, refused)
+		if !withdrawn {
+			return current, nil // late or unconfirmed
+		}
 	}
 	if _, err := tx.Exec(ctx, `UPDATE data_plane_streams s SET applied_revision = @serving::bigint,
 			refused_revision = @refused::bigint, reported_at = NOW(), reported_with_id = @with_id::boolean,
-			progress_at = CASE WHEN @with_id::boolean AND s.sent_revision = @serving::bigint
+			progress_at = CASE WHEN @with_id::boolean AND s.sent_revision > 0 AND s.sent_revision = @serving::bigint
 				AND (@refused::bigint = 0 OR @refused::bigint < @serving::bigint)
 				THEN NOW() ELSE s.progress_at END
 		WHERE s.stream_id = @stream`, args); err != nil {
@@ -353,7 +376,7 @@ func (r *StreamRepository) Capabilities(ctx context.Context, env uuid.UUID) (*Ca
 	}
 	rows, err = tx.Query(ctx, `SELECT s.data_plane_id, s.form, s.capabilities, s.version, s.sent_revision,
 			s.applied_revision, s.refused_revision, s.reported_at, s.reported_with_id, s.opened_at, s.seen_at,
-			s.progress_at, i.hostname, i.capabilities, `+liveInstance+`
+			s.progress_at, i.seen_at, i.hostname, i.capabilities, `+liveInstance+`
 		FROM data_plane_streams s JOIN control_plane_instances i ON i.instance_id = s.instance_id
 		WHERE s.environment_id = @env AND s.closed_at IS NULL ORDER BY s.opened_at, s.stream_id`, args)
 	if err != nil {
@@ -363,7 +386,7 @@ func (r *StreamRepository) Capabilities(ctx context.Context, env uuid.UUID) (*Ca
 		var s capStream
 		if err := rows.Scan(&s.DataPlane, &s.Form, &s.Capabilities, &s.Version, &s.SentRevision,
 			&s.AppliedRevision, &s.RefusedRevision, &s.ReportedAt, &s.ReportedWithID, &s.OpenedAt, &s.SeenAt,
-			&s.ProgressAt, &s.InstanceHost, &s.InstanceCaps, &s.InstanceLive); err != nil {
+			&s.ProgressAt, &s.InstanceSeenAt, &s.InstanceHost, &s.InstanceCaps, &s.InstanceLive); err != nil {
 			rows.Close()
 			return nil, err
 		}

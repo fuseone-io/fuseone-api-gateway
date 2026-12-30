@@ -57,6 +57,8 @@ type liveStream struct {
 	// turn: held while a send is recorded, and while a report is: a
 	// report never lands before the send it answers.
 	turn chan struct{}
+	// Protected by turn. A stream is tracked before the first send.
+	recorded bool
 	// gone: closed when the registry no longer holds the stream open.
 	gone chan struct{}
 	once sync.Once
@@ -168,7 +170,10 @@ func (p *Presence) track(id, dp, env, instance uuid.UUID, addr string) *liveStre
 func (p *Presence) untrack(id uuid.UUID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	delete(p.streams, id)
+	if l := p.streams[id]; l != nil {
+		l.end()
+		delete(p.streams, id)
+	}
 }
 
 func (p *Presence) lookup(id uuid.UUID) *liveStream {
