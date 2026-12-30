@@ -25,6 +25,7 @@ import {
 import {
   Sheet,
   SheetContent,
+  SheetDescription,
   SheetFooter,
   SheetHeader,
   SheetTitle,
@@ -47,7 +48,6 @@ import {
   clearAllPermissions,
   clearPermission,
   collapsePermissions,
-  expandPermissions,
   otherPermissions,
   selectAllPermissions,
   selectPermission,
@@ -109,7 +109,7 @@ export default function RolesContent() {
   }
 
   const formatPermissions = (perms: string[]) => {
-    if (perms.length === 1 && perms[0] === "*") return t("fullAccess")
+    if (perms.includes("*")) return t("fullAccess")
     return t("permissionCount", { count: perms.length })
   }
 
@@ -271,7 +271,7 @@ function RoleDialog({
     if (editingRole) {
       setName(editingRole.name)
       setDescription(editingRole.description)
-      setPermissions(collapsePermissions([...editingRole.permissions]))
+      setPermissions(editingRole.permissions)
     } else {
       setName("")
       setDescription("")
@@ -295,33 +295,36 @@ function RoleDialog({
   // The permissions the role holds that no group offers are kept.
   const selectAll = () => setPermissions((prev) => selectAllPermissions(prev))
   const clearAll = () => setPermissions((prev) => clearAllPermissions(prev))
-  const others = otherPermissions(permissions)
+  // A standalone grant must survive selecting and clearing a bundle that
+  // also contains it. Identify those grants from the role as it was opened.
+  const original = editingRole?.permissions ?? []
+  const others = otherPermissions(collapsePermissions(original)).filter((p) => p !== "*")
+  const grants = Array.from(new Set([...permissions, ...others]))
 
   const handleSubmit = async () => {
     if (!name.trim()) {
       toast.error(t("roleNameRequired"))
       return
     }
-    if (permissions.length === 0) {
+    if (grants.length === 0) {
       toast.error(t("selectAtLeastOnePermission"))
       return
     }
 
     setSaving(true)
     try {
-      const expandedPerms = expandPermissions(permissions)
       if (editingRole) {
         await api.updateRole(editingRole.id, {
           name: name.trim(),
           description: description.trim(),
-          permissions: expandedPerms,
+          permissions: grants,
         })
         toast.success(t("roleUpdated"))
       } else {
         await api.createRole({
           name: name.trim(),
           description: description.trim(),
-          permissions: expandedPerms,
+          permissions: grants,
         })
         toast.success(t("roleCreated"))
       }
@@ -341,6 +344,7 @@ function RoleDialog({
             <ShieldCheck className="h-4 w-4" />
             {editingRole ? t("editRole") : t("newRole")}
           </SheetTitle>
+          <SheetDescription className="sr-only">{t("subtitle")}</SheetDescription>
         </SheetHeader>
         <div className="flex-1 overflow-y-auto space-y-4 px-4">
           <div className="space-y-2">
@@ -374,6 +378,22 @@ function RoleDialog({
                 </Button>
               </div>
             </div>
+            {original.includes("*") && (
+              <div className="space-y-1.5 rounded-md border p-3">
+                <div className="flex items-center gap-2">
+                  <Checkbox
+                    id="perm-*"
+                    checked={permissions.includes("*")}
+                    onCheckedChange={() => togglePermission("*")}
+                    aria-describedby="wildcard-note"
+                  />
+                  <label htmlFor="perm-*" className="text-sm font-medium cursor-pointer">
+                    {t("fullAccess")} (*)
+                  </label>
+                </div>
+                <p id="wildcard-note" className="text-xs text-muted-foreground">{t("fullAccessNote")}</p>
+              </div>
+            )}
             <div className="space-y-3">
               {PERMISSION_GROUPS.map((group) => {
                 const allSelected = group.permissions.every((p) => permissions.includes(p))
@@ -390,7 +410,7 @@ function RoleDialog({
                         htmlFor={`group-${group.group}`}
                         className="text-sm font-medium cursor-pointer"
                       >
-                        {group.group}
+                        {group.label ? t(group.label) : group.group}
                       </label>
                     </div>
                     <div className="ml-6 flex flex-wrap gap-x-4 gap-y-1">
@@ -405,7 +425,7 @@ function RoleDialog({
                             htmlFor={`perm-${perm}`}
                             className="text-xs text-muted-foreground cursor-pointer"
                           >
-                            {perm.split(":")[1]}
+                            {group.actionLabels?.[perm] ? t(group.actionLabels[perm]) : perm.split(":")[1]}
                           </label>
                         </div>
                       ))}
@@ -431,7 +451,7 @@ function RoleDialog({
               )}
             </div>
             <p className="text-xs text-muted-foreground">
-              {t("permissionsSelected", { count: permissions.length })}
+              {t("permissionsSelected", { count: collapsePermissions(grants).length })}
             </p>
           </div>
         </div>

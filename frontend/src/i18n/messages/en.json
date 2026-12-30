@@ -1282,7 +1282,11 @@
       "selectAll": "Select All",
       "clear": "Clear",
       "permissionsSelected": "{count} permissions selected",
-      "portalSubscribeNeedsRead": "Subscribe lets a developer request subscriptions and issue keys; it needs Read, which opens the developer's own portal pages. Selecting Subscribe selects Read, and clearing Read clears Subscribe.",
+      "developerPortal": "Developer Portal",
+      "portalRead": "Read",
+      "portalSubscribe": "Subscribe",
+      "portalSubscribeNeedsRead": "Developers need both Read and Subscribe to request subscriptions and issue keys. Read opens their private portal pages. Selecting Subscribe selects Read. Clearing Read clears Subscribe.",
+      "fullAccessNote": "Full Access grants every permission, even when all the boxes below are clear. To limit this role, uncheck Full Access and select the permissions to keep.",
       "otherPermissions": "Other permissions",
       "otherPermissionsNote": "This role holds these permissions, which this console does not list. Saving keeps them as they are.",
       "createRole": "Create Role"
