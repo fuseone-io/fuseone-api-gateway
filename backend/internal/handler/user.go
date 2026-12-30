@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/fuseone/api-gateway/internal/middleware"
@@ -21,10 +22,11 @@ type UserHandler struct {
 	userRepo              *repository.UserRepository
 	auditor               *middleware.AuditLogger
 	retirePortalConsumers func(context.Context, uuid.UUID)
+	logger                *zap.Logger
 }
 
-func NewUserHandler(userRepo *repository.UserRepository, auditor *middleware.AuditLogger) *UserHandler {
-	return &UserHandler{userRepo: userRepo, auditor: auditor}
+func NewUserHandler(userRepo *repository.UserRepository, auditor *middleware.AuditLogger, logger *zap.Logger) *UserHandler {
+	return &UserHandler{userRepo: userRepo, auditor: auditor, logger: logger}
 }
 
 // OnAccountDisabled schedules portal cleanup after a deactivation or deletion.
