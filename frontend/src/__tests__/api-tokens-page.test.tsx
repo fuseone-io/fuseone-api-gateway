@@ -4,6 +4,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import ApiTokensContent from "@/app/(dashboard)/settings/api-tokens/page"
+import { EnvironmentScope } from "@/components/environment-scope"
+import { useEnvironmentStore } from "@/stores/environment-store"
 import { api, ApiError } from "@/lib/api-client"
 import { useApiTokenStore } from "@/stores/api-token-store"
 import en from "@/i18n/messages/en.json"
@@ -35,6 +37,7 @@ vi.mock("sonner", () => ({ toast: { success: shown.success, error: shown.error }
 const nav = vi.hoisted(() => ({ params: new URLSearchParams(), replace: vi.fn() }))
 vi.mock("next/navigation", () => ({
   useSearchParams: () => nav.params,
+  usePathname: () => "/settings",
   useRouter: () => ({ replace: nav.replace, push: vi.fn() }),
 }))
 
@@ -181,8 +184,27 @@ describe("API tokens page", () => {
     expect(within(dialog).getByRole("button", { name: "create" })).toBeDisabled()
     fireEvent.change(within(dialog).getByLabelText("name"), { target: { value: "ci" } })
     expect(within(dialog).getByRole("button", { name: "create" })).toBeEnabled()
-    expect(within(dialog).getByLabelText("name")).toHaveAttribute("maxLength", "100")
-    expect(within(dialog).getByLabelText("description")).toHaveAttribute("maxLength", "500")
+  })
+
+  it.each([["name", 100], ["description", 500]] as const)("counts %s as the server does", async (field, limit) => {
+    await open()
+    await click("newToken")
+    const form = within(screen.getByRole("dialog"))
+    fireEvent.change(form.getByLabelText("name"), { target: { value: "ci" } })
+    fireEvent.click(form.getByRole("checkbox", { name: "routes:read" }))
+    const input = form.getByLabelText(field)
+    const submit = form.getByRole("button", { name: "create" })
+    const full = "🍋".repeat(limit)
+    fireEvent.change(input, { target: { value: full + "x" } })
+    expect(submit).toBeDisabled()
+    expect(input).toHaveAttribute("aria-invalid", "true")
+    fireEvent.change(input, { target: { value: " " + full + " " } })
+    expect(submit).toBeEnabled()
+    // Native maxlength would cut the valid value in half in a browser.
+    expect(input).not.toHaveAttribute("maxlength")
+    vi.mocked(api.createApiToken).mockResolvedValue({ ...token(), token: SECRET })
+    await click("create")
+    expect(api.createApiToken).toHaveBeenCalledWith(expect.objectContaining({ [field]: full }))
   })
 
   it("revokes after a confirmation", async () => {
@@ -311,5 +333,114 @@ describe("API token texts", () => {
     expect(pt.auditNote).toMatch(/assíncron/)
     expect(enT.auditNote).toMatch(/asynchronous/)
     for (const text of [...Object.values(pt), ...Object.values(enT)]) expect(text).not.toMatch(/APISIX/i)
+  })
+})
+
+describe("token dialogs and account context", () => {
+  async function fill() {
+    await click("newToken")
+    const form = within(screen.getByRole("dialog"))
+    fireEvent.change(form.getByLabelText("name"), { target: { value: "deploy" } })
+    fireEvent.click(form.getByRole("checkbox", { name: "routes:read" }))
+  }
+
+  it("keeps a pending creation and the one-time answer through environment selection", async () => {
+    nav.params = new URLSearchParams("tab=api-tokens")
+    let answer!: (created: CreatedApiToken) => void
+    vi.mocked(api.createApiToken).mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    render(<EnvironmentScope><ApiTokensContent /></EnvironmentScope>)
+    await screen.findByText("terraform")
+    await fill()
+    await click("create")
+    await act(async () => useEnvironmentStore.getState().setActiveEnvironment("first-default"))
+    expect(screen.getByRole("dialog")).toBeInTheDocument()
+    await act(async () => answer({ ...token({ id: "new" }), token: SECRET }))
+    expect(screen.getByDisplayValue(SECRET)).toBeInTheDocument()
+    await act(async () => useEnvironmentStore.getState().setActiveEnvironment("second-default"))
+    expect(screen.getByDisplayValue(SECRET)).toBeInTheDocument()
+    expect(api.createApiToken).toHaveBeenCalledTimes(1)
+    expect(JSON.stringify(useApiTokenStore.getState())).not.toContain(SECRET)
+    await click("done")
+    expect(screen.queryByDisplayValue(SECRET)).toBeNull()
+  })
+
+  it("still remounts another settings tab on environment change", async () => {
+    nav.params = new URLSearchParams("tab=general")
+    render(<EnvironmentScope><input aria-label="draft" /></EnvironmentScope>)
+    fireEvent.change(screen.getByLabelText("draft"), { target: { value: "old" } })
+    await act(async () => useEnvironmentStore.getState().setActiveEnvironment("other-settings"))
+    expect(screen.getByLabelText("draft")).toHaveValue("")
+  })
+
+  it("does not carry a grant across owners when the URL changes", async () => {
+    vi.mocked(api.me).mockResolvedValue(me(["*"]))
+    vi.mocked(api.getUser).mockResolvedValue(bot)
+    vi.mocked(api.listRoles).mockResolvedValue([{ id: "r9", permissions: ["routes:read"] } as Role])
+    const { rerender } = render(<ApiTokensContent />)
+    await screen.findByText("terraform")
+    await fill()
+    fireEvent.click(screen.getByRole("checkbox", { name: /wildcard/ }))
+    nav.params = new URLSearchParams("tab=api-tokens&owner=u2")
+    await act(async () => rerender(<ApiTokensContent />))
+    expect(screen.queryByRole("dialog")).toBeNull()
+    expect(api.createApiToken).not.toHaveBeenCalled()
+  })
+
+  it("also disables creation for the inactive session owner", async () => {
+    vi.mocked(api.me).mockResolvedValue({ ...me(["*"]), is_active: false })
+    await open()
+    expect(screen.queryByRole("button", { name: "newToken" })).toBeNull()
+    expect(screen.getByText("ownerInactive")).toBeInTheDocument()
+  })
+
+  it("shows a list failure instead of claiming the list is empty and allows retry", async () => {
+    vi.mocked(api.listApiTokens).mockRejectedValueOnce(new SyntaxError("proxy diagnostic"))
+    render(<ApiTokensContent />)
+    await waitFor(() => expect(api.listApiTokens).toHaveBeenCalled())
+    expect(screen.queryByText("empty")).toBeNull()
+    expect(screen.getByText("loadFailed")).toBeInTheDocument()
+    expect(shown.error).not.toHaveBeenCalledWith("proxy diagnostic")
+    await click("retry")
+    expect(await screen.findByText("terraform")).toBeInTheDocument()
+  })
+
+  it("offers a retry when owner lookup fails", async () => {
+    vi.mocked(api.me).mockRejectedValueOnce(new ApiError("upstream diagnostic", 502))
+    render(<ApiTokensContent />)
+    await waitFor(() => expect(api.me).toHaveBeenCalled())
+    expect(shown.error).not.toHaveBeenCalledWith("upstream diagnostic")
+    expect(screen.getByText("loadFailed")).toBeInTheDocument()
+    await click("retry")
+    expect(await screen.findByText("terraform")).toBeInTheDocument()
+  })
+
+  it("warns of an uncertain outcome without retrying a failed creation", async () => {
+    vi.mocked(api.createApiToken).mockRejectedValue(new TypeError("network diagnostic"))
+    await open()
+    await fill()
+    await click("create")
+    expect(shown.error).toHaveBeenCalledWith("createFailed")
+    expect(api.createApiToken).toHaveBeenCalledTimes(1)
+    expect(screen.getByDisplayValue("deploy")).toBeInTheDocument()
+  })
+
+  it("reports a non-JSON revocation failure and keeps the row", async () => {
+    vi.mocked(api.revokeApiToken).mockRejectedValue(new SyntaxError("HTML response"))
+    await open()
+    await click("revoke")
+    await click("revokeConfirm")
+    expect(shown.error).toHaveBeenCalledWith("revokeFailed")
+    expect(screen.getByText("status.active")).toBeInTheDocument()
+  })
+
+  it("keeps manual copy available when clipboard access throws synchronously", async () => {
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText: () => { throw new Error("unavailable") } } })
+    vi.mocked(api.createApiToken).mockResolvedValue({ ...token(), token: SECRET })
+    await open()
+    await fill()
+    await click("create")
+    await click("copy")
+    expect(shown.error).toHaveBeenCalledWith("copyFailed")
+    expect(screen.getByDisplayValue(SECRET)).toBeInTheDocument()
   })
 })

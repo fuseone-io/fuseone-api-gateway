@@ -47,3 +47,29 @@ describe("API token store", () => {
     expect(useApiTokenStore.getState().tokens.find((t) => t.id === "a1")?.status).toBe("revoked")
   })
 })
+
+describe("mutations racing a token list", () => {
+  it("discards a create result for an owner left behind", async () => {
+    vi.mocked(api.listApiTokens).mockResolvedValue([token("b1", "bob")])
+    await useApiTokenStore.getState().load("bob")
+    useApiTokenStore.getState().added({ ...token("a1", "ana"), token: "sample" })
+    expect(useApiTokenStore.getState().tokens.map((t) => t.id)).toEqual(["b1"])
+  })
+
+  it("keeps a new row, a revocation and unrelated rows when an older list arrives last", async () => {
+    let answer!: (tokens: ApiToken[]) => void
+    vi.mocked(api.listApiTokens).mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    const old = token("a1", "ana")
+    const store = useApiTokenStore.getState()
+    const pending = store.load("ana")
+    store.added({ ...token("new", "ana"), token: "one-time" })
+    vi.mocked(api.revokeApiToken).mockResolvedValue({ ...old, status: "revoked" })
+    await store.revoke(old.id)
+    answer([old, token("a2", "ana")])
+    await pending
+    const state = useApiTokenStore.getState()
+    expect(state.tokens.map((t) => t.id)).toEqual(["new", "a1", "a2"])
+    expect(state.tokens.find((t) => t.id === "a1")?.status).toBe("revoked")
+    expect(JSON.stringify(state)).not.toContain("one-time")
+  })
+})
