@@ -32,6 +32,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import { isEnvironmentChange } from "@/lib/active-environment"
 import { api, ApiError } from "@/lib/api-client"
 import { LinkedSignIn } from "@/components/linked-sign-in"
 import type { User } from "@/types/auth"
@@ -104,12 +105,14 @@ export default function ProfileContent() {
       setOriginalProfile({ displayName: updated.display_name, email: updated.email || "" })
       toast.success(t("profileUpdated"))
     } catch (err) {
+      if (isEnvironmentChange(err)) return
       if (err instanceof ApiError && err.status === 409 && err.code === "EMAIL_TAKEN") {
         toast.error(t("emailTaken"))
-      } else if (err instanceof ApiError && err.status >= 500) {
-        toast.error(t("failedUpdateProfile"))
+      } else if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+        toast.error(err.message)
       } else {
-        toast.error(err instanceof Error ? err.message : t("failedUpdateProfile"))
+        // Network failures and non-JSON responses can fail before ApiError.
+        toast.error(t("failedUpdateProfile"))
       }
     } finally { setSaving(false) }
   }
