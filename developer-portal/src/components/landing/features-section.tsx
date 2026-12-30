@@ -4,47 +4,46 @@
 "use client";
 
 import { Zap, Key, BookOpen } from "lucide-react";
+import { useTranslations } from "next-intl";
 
 const features = [
   {
     icon: Zap,
-    title: "API Catalog",
-    description:
-      "Browse and discover APIs with powerful search and category filters. Find exactly what you need to build your application.",
+    title: "catalogTitle",
+    description: "catalogText",
     gradient: "from-blue-500/10 to-blue-600/5",
     iconColor: "text-blue-500",
     iconBg: "bg-blue-500/10",
   },
   {
     icon: Key,
-    title: "Self-Service Access",
-    description:
-      "Subscribe to plans, get your API keys, and start integrating in minutes. No manual approvals required.",
+    title: "accessTitle",
+    description: "accessText",
     gradient: "from-purple-500/10 to-purple-600/5",
     iconColor: "text-purple-500",
     iconBg: "bg-purple-500/10",
   },
   {
     icon: BookOpen,
-    title: "Interactive Docs",
-    description:
-      "Explore comprehensive API documentation with a built-in Try-It console. Test endpoints directly in your browser.",
+    title: "docsTitle",
+    description: "docsText",
     gradient: "from-emerald-500/10 to-emerald-600/5",
     iconColor: "text-emerald-500",
     iconBg: "bg-emerald-500/10",
   },
-];
+] as const;
 
 export function FeaturesSection() {
+  const t = useTranslations("features");
   return (
     <section className="relative border-t bg-muted/30 py-20 sm:py-28">
       <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-2xl text-center">
           <h2 className="text-3xl font-bold tracking-tight text-foreground sm:text-4xl">
-            Everything you need to integrate
+            {t("title")}
           </h2>
           <p className="mt-4 text-lg text-muted-foreground">
-            A complete platform for discovering, testing, and connecting to APIs.
+            {t("subtitle")}
           </p>
         </div>
 
@@ -62,10 +61,10 @@ export function FeaturesSection() {
                   <feature.icon className={`h-6 w-6 ${feature.iconColor}`} />
                 </div>
                 <h3 className="text-xl font-semibold text-foreground">
-                  {feature.title}
+                  {t(feature.title)}
                 </h3>
                 <p className="mt-3 leading-relaxed text-muted-foreground">
-                  {feature.description}
+                  {t(feature.description)}
                 </p>
               </div>
             </div>

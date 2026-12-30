@@ -5,6 +5,7 @@
 
 import { useState } from "react";
 import { Play, Loader2, Copy, Check } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -29,6 +30,7 @@ export function TryItPanel({
   baseUrl: string;
 }) {
   const { token } = useAuthStore();
+  const t = useTranslations("tryIt");
 
   const [params, setParams] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
@@ -109,7 +111,7 @@ export function TryItPanel({
       const duration = Math.round(performance.now() - start);
       setResponse({
         status: 0,
-        statusText: "Network Error",
+        statusText: t("networkError"),
         headers: {},
         body: String(err),
         duration,
@@ -123,7 +125,7 @@ export function TryItPanel({
     if (!response) return;
     navigator.clipboard.writeText(response.body);
     setCopied(true);
-    toast.success("Response copied");
+    toast.success(t("copied"));
     setTimeout(() => setCopied(false), 2000);
   };
 
@@ -137,15 +139,15 @@ export function TryItPanel({
 
   return (
     <div className="space-y-4 rounded-xl border bg-card p-5">
-      <h4 className="text-sm font-semibold text-foreground">Try It</h4>
+      <h4 className="text-sm font-semibold text-foreground">{t("title")}</h4>
 
       {/* API Key */}
       <div className="space-y-1.5">
-        <Label className="text-xs">API Key (optional)</Label>
+        <Label className="text-xs">{t("apiKey")}</Label>
         <Input
           value={apiKey}
           onChange={(e) => setApiKey(e.target.value)}
-          placeholder={token ? "Using your session token" : "Enter API key"}
+          placeholder={token ? t("usingSession") : t("enterKey")}
           className="h-8 text-xs font-mono"
         />
       </div>
@@ -163,7 +165,7 @@ export function TryItPanel({
             onChange={(e) =>
               setParams({ ...params, [p.name]: e.target.value })
             }
-            placeholder={p.description || p.schema?.type || "value"}
+            placeholder={p.description || p.schema?.type || t("value")}
             className="h-8 text-xs font-mono"
           />
         </div>
@@ -172,7 +174,7 @@ export function TryItPanel({
       {/* Request body */}
       {["POST", "PUT", "PATCH"].includes(endpoint.method) && (
         <div className="space-y-1.5">
-          <Label className="text-xs">Request Body</Label>
+          <Label className="text-xs">{t("requestBody")}</Label>
           <textarea
             value={body}
             onChange={(e) => setBody(e.target.value)}
@@ -193,12 +195,12 @@ export function TryItPanel({
         {loading ? (
           <span className="flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            Sending...
+            {t("sending")}
           </span>
         ) : (
           <span className="flex items-center gap-2">
             <Play className="h-3.5 w-3.5" />
-            Send Request
+            {t("send")}
           </span>
         )}
       </Button>
@@ -221,10 +223,10 @@ export function TryItPanel({
                 {response.status} {response.statusText}
               </Badge>
               <span className="text-xs text-muted-foreground">
-                {response.duration}ms
+                {t("duration", { ms: response.duration })}
               </span>
             </div>
-            <Button variant="ghost" size="sm" onClick={copyResponse}>
+            <Button variant="ghost" size="sm" aria-label={t("copyResponse")} onClick={copyResponse}>
               {copied ? (
                 <Check className="h-3.5 w-3.5 text-emerald-500" />
               ) : (

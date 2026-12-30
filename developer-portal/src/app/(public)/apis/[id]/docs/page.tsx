@@ -6,6 +6,7 @@
 import { useState, useEffect, use } from "react";
 import Link from "next/link";
 import { ArrowLeft, Loader2, FileWarning } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { EndpointDetail } from "@/components/docs/endpoint-detail";
@@ -18,6 +19,8 @@ import {
 } from "@/lib/openapi-parser";
 import { cn } from "@/lib/utils";
 
+type DocsError = "noSpec" | "parseFailed" | "loadFailed";
+
 export default function ApiDocsPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const [endpoints, setEndpoints] = useState<ParsedEndpoint[]>([]);
@@ -26,8 +29,9 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
   const [apiName, setApiName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<DocsError | null>(null);
   const [showTryIt, setShowTryIt] = useState(false);
+  const t = useTranslations("docs");
 
   useEffect(() => {
     async function load() {
@@ -40,13 +44,13 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
 
         const spec = specData.spec;
         if (!spec) {
-          setError("No OpenAPI specification available for this API.");
+          setError("noSpec");
           return;
         }
 
         const parsed = parseOpenAPISpec(spec);
         if (!parsed) {
-          setError("Failed to parse OpenAPI specification. Make sure it is valid JSON.");
+          setError("parseFailed");
           return;
         }
 
@@ -58,7 +62,7 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
         // Use first server URL or fallback
         setBaseUrl(parsed.spec.servers?.[0]?.url || "");
       } catch {
-        setError("Failed to load API documentation.");
+        setError("loadFailed");
       } finally {
         setLoading(false);
       }
@@ -80,10 +84,10 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
         <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl bg-muted">
           <FileWarning className="h-8 w-8 text-muted-foreground" />
         </div>
-        <h2 className="text-xl font-semibold text-foreground">Documentation Unavailable</h2>
-        <p className="mt-2 text-muted-foreground">{error}</p>
+        <h2 className="text-xl font-semibold text-foreground">{t("unavailable")}</h2>
+        <p className="mt-2 text-muted-foreground">{t(error)}</p>
         <Button variant="outline" className="mt-6" asChild>
-          <Link href={`/apis/${id}`}>Back to API</Link>
+          <Link href={`/apis/${id}`}>{t("backToApi")}</Link>
         </Button>
       </div>
     );
@@ -99,10 +103,10 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
             className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"
           >
             <ArrowLeft className="h-4 w-4" />
-            Back
+            {t("back")}
           </Link>
           <h1 className="text-xl font-bold text-foreground">
-            {apiName} — Documentation
+            {t("title", { api: apiName })}
           </h1>
         </div>
         <Button
@@ -110,7 +114,7 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
           size="sm"
           onClick={() => setShowTryIt(!showTryIt)}
         >
-          {showTryIt ? "Hide Try-It" : "Show Try-It"}
+          {showTryIt ? t("hideTryIt") : t("showTryIt")}
         </Button>
       </div>
 
@@ -119,7 +123,7 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
         <aside className="hidden w-72 shrink-0 lg:block">
           <div className="sticky top-24 max-h-[calc(100vh-8rem)] overflow-y-auto rounded-xl border bg-card p-4 shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
             <h3 className="mb-3 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-              Endpoints
+              {t("endpoints")}
             </h3>
             {tags.map((tag) => (
               <div key={tag} className="mb-4">
@@ -187,7 +191,7 @@ export default function ApiDocsPage({ params }: { params: Promise<{ id: string }
           ) : (
             <div className="rounded-xl border bg-card p-12 text-center">
               <p className="text-muted-foreground">
-                Select an endpoint from the sidebar to view its documentation.
+                {t("selectEndpoint")}
               </p>
             </div>
           )}

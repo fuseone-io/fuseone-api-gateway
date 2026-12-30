@@ -5,9 +5,11 @@
 
 import Link from "next/link";
 import { ArrowRight } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 
 export function CTASection() {
+  const t = useTranslations("cta");
   return (
     <section className="relative overflow-hidden border-t bg-muted/30 py-20 sm:py-28">
       {/* Background decorations */}
@@ -16,23 +18,22 @@ export function CTASection() {
 
       <div className="relative mx-auto max-w-3xl px-4 text-center sm:px-6 lg:px-8">
         <h2 className="text-3xl font-bold tracking-tight text-foreground sm:text-4xl">
-          Ready to get started?
+          {t("title")}
         </h2>
         <p className="mt-4 text-lg text-muted-foreground">
-          Create your free developer account and start integrating with our APIs today.
-          No credit card required.
+          {t("subtitle")}
         </p>
 
         <div className="mt-8 flex flex-col items-center justify-center gap-4 sm:flex-row">
           <Button size="lg" className="h-12 px-8 text-base" asChild>
             <Link href="/register">
-              Create Free Account
+              {t("createAccount")}
               <ArrowRight className="ml-2 h-4 w-4" />
             </Link>
           </Button>
           <Button size="lg" variant="ghost" className="h-12 px-8 text-base" asChild>
             <Link href="/login">
-              Already have an account? Sign in
+              {t("signIn")}
             </Link>
           </Button>
         </div>

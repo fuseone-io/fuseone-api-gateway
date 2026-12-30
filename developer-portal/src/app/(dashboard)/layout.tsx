@@ -14,16 +14,18 @@ import {
   LogOut,
   BookOpen,
 } from "lucide-react";
+import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
+import { LocaleSwitcher } from "@/components/locale-switcher";
 import { useAuthStore } from "@/stores/auth-store";
 import { cn } from "@/lib/utils";
 
 const navItems = [
-  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/subscriptions", label: "Subscriptions", icon: Layers },
-  { href: "/keys", label: "API Keys", icon: Key },
-  { href: "/settings", label: "Settings", icon: Settings },
-];
+  { href: "/dashboard", label: "dashboard", icon: LayoutDashboard },
+  { href: "/subscriptions", label: "subscriptions", icon: Layers },
+  { href: "/keys", label: "keys", icon: Key },
+  { href: "/settings", label: "settings", icon: Settings },
+] as const;
 
 export default function DashboardLayout({
   children,
@@ -33,6 +35,8 @@ export default function DashboardLayout({
   const pathname = usePathname();
   const router = useRouter();
   const { isAuthenticated, user, logout } = useAuthStore();
+  const t = useTranslations("nav");
+  const tCommon = useTranslations("common");
 
   // On a direct visit the server snapshot is signed out. Wait for the
   // browser to read the persisted session before deciding to redirect.
@@ -74,7 +78,7 @@ export default function DashboardLayout({
               )}
             >
               <item.icon className="h-4 w-4" />
-              {item.label}
+              {t(item.label)}
             </Link>
           ))}
 
@@ -85,17 +89,20 @@ export default function DashboardLayout({
             className="flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium text-sidebar-muted-foreground transition-colors hover:bg-sidebar-accent/50 hover:text-sidebar-foreground"
           >
             <BookOpen className="h-4 w-4" />
-            API Catalog
+            {t("catalog")}
           </Link>
         </nav>
 
         {/* User */}
         <div className="border-t border-sidebar-border p-4">
-          <div className="mb-3 text-sm">
-            <p className="font-medium text-sidebar-foreground">
-              {user?.full_name || user?.username}
-            </p>
-            <p className="text-xs text-sidebar-muted-foreground">{user?.email}</p>
+          <div className="mb-3 flex items-start justify-between gap-2 text-sm">
+            <div className="min-w-0">
+              <p className="truncate font-medium text-sidebar-foreground">
+                {user?.full_name || user?.username}
+              </p>
+              <p className="truncate text-xs text-sidebar-muted-foreground">{user?.email}</p>
+            </div>
+            <LocaleSwitcher className="shrink-0 text-sidebar-muted-foreground hover:text-sidebar-foreground" />
           </div>
           <Button
             variant="ghost"
@@ -107,7 +114,7 @@ export default function DashboardLayout({
             }}
           >
             <LogOut className="mr-2 h-4 w-4" />
-            Sign Out
+            {tCommon("signOut")}
           </Button>
         </div>
       </aside>
@@ -121,9 +128,11 @@ export default function DashboardLayout({
           </Link>
           <div className="flex items-center gap-2">
             <span className="text-sm text-muted-foreground">{user?.username}</span>
+            <LocaleSwitcher />
             <Button
               variant="ghost"
               size="sm"
+              aria-label={tCommon("signOut")}
               onClick={() => {
                 logout();
                 router.push("/");
@@ -148,7 +157,7 @@ export default function DashboardLayout({
               )}
             >
               <item.icon className="h-3.5 w-3.5" />
-              {item.label}
+              {t(item.label)}
             </Link>
           ))}
         </nav>

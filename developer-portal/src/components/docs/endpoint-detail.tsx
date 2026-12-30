@@ -3,11 +3,13 @@
 
 "use client";
 
+import { useTranslations } from "next-intl";
 import { Badge } from "@/components/ui/badge";
 import type { ParsedEndpoint } from "@/lib/openapi-parser";
 import { METHOD_COLORS } from "@/lib/openapi-parser";
 
 export function EndpointDetail({ endpoint }: { endpoint: ParsedEndpoint }) {
+  const t = useTranslations("docs");
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -36,22 +38,22 @@ export function EndpointDetail({ endpoint }: { endpoint: ParsedEndpoint }) {
       {/* Parameters */}
       {endpoint.parameters.length > 0 && (
         <div>
-          <h4 className="mb-3 text-sm font-semibold text-foreground">Parameters</h4>
+          <h4 className="mb-3 text-sm font-semibold text-foreground">{t("parameters")}</h4>
           <div className="rounded-lg border">
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b bg-muted/50">
                   <th className="px-4 py-2 text-left font-medium text-muted-foreground">
-                    Name
+                    {t("name")}
                   </th>
                   <th className="px-4 py-2 text-left font-medium text-muted-foreground">
-                    In
+                    {t("in")}
                   </th>
                   <th className="px-4 py-2 text-left font-medium text-muted-foreground">
-                    Type
+                    {t("type")}
                   </th>
                   <th className="px-4 py-2 text-left font-medium text-muted-foreground">
-                    Description
+                    {t("description")}
                   </th>
                 </tr>
               </thead>
@@ -83,7 +85,7 @@ export function EndpointDetail({ endpoint }: { endpoint: ParsedEndpoint }) {
       {endpoint.requestBody && (
         <div>
           <h4 className="mb-3 text-sm font-semibold text-foreground">
-            Request Body
+            {t("requestBody")}
             {endpoint.requestBody.required && (
               <span className="ml-1 text-red-500">*</span>
             )}
@@ -108,7 +110,7 @@ export function EndpointDetail({ endpoint }: { endpoint: ParsedEndpoint }) {
       {/* Responses */}
       {endpoint.responses.length > 0 && (
         <div>
-          <h4 className="mb-3 text-sm font-semibold text-foreground">Responses</h4>
+          <h4 className="mb-3 text-sm font-semibold text-foreground">{t("responses")}</h4>
           <div className="space-y-3">
             {endpoint.responses.map((r) => (
               <div key={r.status} className="rounded-lg border p-4">

@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "./intl"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import { toast } from "sonner"
 import KeysPage from "@/app/(dashboard)/keys/page"
@@ -55,6 +55,30 @@ async function generate() {
 }
 
 describe("API keys page", () => {
+  it("speaks Portuguese when the portal is in Portuguese", async () => {
+    vi.mocked(portalApi.listMySubscriptions).mockResolvedValue({
+      subscriptions: [base, { ...base, id: "s2", api_name: "Invoices", status: "pending" }],
+    })
+    render(<KeysPage />, { locale: "pt-BR" })
+    expect(await screen.findByRole("heading", { name: "Chaves de API" })).toBeTruthy()
+    expect(within(card("Invoices")).getByText("Pendente")).toBeTruthy()
+    expect(within(card("Invoices")).getByText(/aguarda aprovação/)).toBeTruthy()
+    vi.mocked(portalApi.issueKey).mockResolvedValue({ key: "test", issued_at: base.created_at, pending_environments: 1 })
+    fireEvent.click(within(card("Orders")).getByRole("button", { name: "Gerar chave" }))
+    const confirm = await screen.findByRole("dialog")
+    expect(within(confirm).getByText(/substitui qualquer chave/)).toBeTruthy()
+    await act(async () => { fireEvent.click(within(confirm).getByRole("button", { name: "Gerar chave" })) })
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("Sua chave para Orders")).toBeTruthy()
+    expect(within(dialog).getByText(/em 1 ambiente\./)).toBeTruthy()
+    expect(within(dialog).getByRole("button", { name: "Já guardei a chave" })).toBeTruthy()
+  })
+
+  it("dates a key in the portal's language", async () => {
+    show([{ ...base, has_key: true, key_issued_at: "2026-12-29T12:00:00Z" }])
+    expect(await screen.findByText(/^Key generated on Dec 29, 2026/)).toBeTruthy()
+  })
+
   it("asks before generating because another tab could have issued a key already", async () => {
     show([base])
     vi.mocked(portalApi.issueKey).mockResolvedValue({ key: "test", issued_at: base.created_at, pending_environments: 0 })

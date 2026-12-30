@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { Suspense } from "react"
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "./intl"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { toast } from "sonner"
 import ApiDetailPage from "@/app/(public)/apis/[id]/page"
@@ -40,13 +40,14 @@ const detail: PortalApiDetail = {
   ],
 }
 
-async function open(api: PortalApiDetail = detail) {
+async function open(api: PortalApiDetail = detail, locale: "en" | "pt-BR" = "en") {
   vi.mocked(portalApi.getAPI).mockResolvedValue(api)
   await act(async () => {
     render(
       <Suspense fallback={null}>
         <ApiDetailPage params={Promise.resolve({ id: "a1" })} />
       </Suspense>,
+      { locale },
     )
   })
   return screen.findByRole("heading", { name: "Orders" })
@@ -62,10 +63,10 @@ describe("API page", () => {
     const names = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent)
     expect(names).toEqual(["gold", "silver"])
     expect(within(plan("gold")).getByText("10 requests/sec")).toBeTruthy()
-    expect(within(plan("gold")).getByText(`${(50000).toLocaleString()} requests/month`)).toBeTruthy()
-    expect(within(plan("silver")).getByText(`${(1000).toLocaleString()} requests/day`)).toBeTruthy()
+    expect(within(plan("gold")).getByText("50,000 requests/month")).toBeTruthy()
+    expect(within(plan("silver")).getByText("1,000 requests/day")).toBeTruthy()
     expect(screen.queryByText("Popular")).toBeNull()
-    expect(screen.getByText("active")).toBeTruthy()
+    expect(screen.getByText("Active")).toBeTruthy()
     expect(screen.getByRole("link", { name: /View Docs/ }).getAttribute("href")).toBe("/apis/a1/docs")
   })
 
@@ -108,6 +109,25 @@ describe("API page", () => {
     fireEvent.click(within(plan("gold")).getByRole("button", { name: "Subscribe" }))
     expect(push).toHaveBeenCalledWith("/login?returnUrl=/apis/a1")
     expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
+  it("speaks Portuguese, with its number format, when the portal is in Portuguese", async () => {
+    await open(detail, "pt-BR")
+    expect(within(plan("gold")).getByText("10 requisições/s")).toBeTruthy()
+    expect(within(plan("gold")).getByText("50.000 requisições/mês")).toBeTruthy()
+    expect(within(plan("silver")).getByText("1.000 requisições/dia")).toBeTruthy()
+    expect(within(plan("silver")).getByText("Limite de taxa não informado")).toBeTruthy()
+    expect(screen.getByText("Ativa")).toBeTruthy()
+    fireEvent.click(within(plan("gold")).getByRole("button", { name: "Assinar" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("Confirmar assinatura")).toBeTruthy()
+    expect(within(dialog).getByText("50.000")).toBeTruthy()
+    expect(within(dialog).getByText("Não informada")).toBeTruthy()
+  })
+
+  it("shows a lifecycle it does not know as the backend sent it", async () => {
+    await open({ ...detail, lifecycle_status: "sunset" })
+    expect(screen.getByText("sunset")).toBeTruthy()
   })
 
   it("says when the API offers no plan yet", async () => {
