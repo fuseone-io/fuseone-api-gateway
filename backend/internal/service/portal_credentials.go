@@ -135,7 +135,8 @@ func (s *SubscriptionService) IssueKey(ctx context.Context, id, developer uuid.U
 	if err != nil {
 		return nil, errors.New("sealing the key failed")
 	}
-	issued, err := s.subRepo.SetPortalKey(ctx, id, developer, base64.StdEncoding.EncodeToString(sealed))
+	sealedKey := base64.StdEncoding.EncodeToString(sealed)
+	issued, err := s.subRepo.SetPortalKey(ctx, id, developer, sealedKey)
 	if errors.Is(err, repository.ErrPortalKeyRefused) {
 		return nil, ErrSubscriptionNotActive // changed meanwhile
 	}
@@ -143,14 +144,15 @@ func (s *SubscriptionService) IssueKey(ctx context.Context, id, developer uuid.U
 		return nil, err
 	}
 	failed, configured := s.reconcileCredential(ctx, id)
-	return &IssuedKey{Key: key, IssuedAt: issued, Pending: len(failed), Unconfirmed: s.unconfirmed(ctx, configured)}, nil
+	return &IssuedKey{Key: key, IssuedAt: issued, Pending: len(failed),
+		Unconfirmed: s.unconfirmed(ctx, id, sealedKey, configured)}, nil
 }
 
 // unconfirmed counts the environments of envs whose gateways the
 // capability view has not shown serving the current revision, waiting up
 // to confirmWait. A view that cannot be read confirms nothing; it never
 // fails the answer, which holds the key.
-func (s *SubscriptionService) unconfirmed(ctx context.Context, envs []uuid.UUID) int {
+func (s *SubscriptionService) unconfirmed(ctx context.Context, id uuid.UUID, sealedKey string, envs []uuid.UUID) int {
 	if s.observer == nil || len(envs) == 0 || s.confirmWait <= 0 {
 		return len(envs)
 	}
@@ -158,12 +160,38 @@ func (s *SubscriptionService) unconfirmed(ctx context.Context, envs []uuid.UUID)
 	defer cancel()
 	tick := time.NewTicker(max(s.confirmEvery, time.Millisecond))
 	defer tick.Stop()
+	deadline, _ := ctx.Deadline()
+	expired := func() bool { return ctx.Err() != nil || !time.Now().Before(deadline) }
 	left := slices.Clone(envs)
 	for {
-		left = slices.DeleteFunc(left, func(env uuid.UUID) bool {
+		next := left[:0]
+		for i, env := range left {
+			// Include this read and the environments not yet visited,
+			// keeping confirmations already obtained in this pass.
+			outstanding := len(next) + len(left) - i
+			if expired() {
+				return outstanding
+			}
 			view, err := s.observer.Capabilities(ctx, env)
-			return err == nil && view != nil && view.State == repository.StateOK
-		})
+			if expired() {
+				return outstanding
+			}
+			if err != nil || view == nil || view.State != repository.StateOK {
+				next = append(next, env)
+				continue
+			}
+			// OK is for the current configuration. A concurrent rotation
+			// can have replaced our key since reconciliation. Check after
+			// observing OK, without holding the credential lock while waiting.
+			cred, err := s.subRepo.PortalCredential(ctx, id)
+			if err != nil || expired() {
+				return outstanding
+			}
+			if cred == nil || cred.KeySealed != sealedKey {
+				return len(envs)
+			}
+		}
+		left = next
 		if len(left) == 0 {
 			return 0
 		}
