@@ -360,6 +360,12 @@ export default function UsersContent() {
   )
 }
 
+// Leave untouched values alone even when they were saved with padding.
+// For edits, compare the value we would send as well.
+function textChanged(value: string, original: string) {
+  return value !== original && value.trim() !== original
+}
+
 function UserDialog({
   open,
   onOpenChange,
@@ -404,11 +410,13 @@ function UserDialog({
   }, [editingUser, open, roles])
 
   const handleSubmit = async () => {
-    if (!username.trim()) {
+    const usernameChanged = !editingUser || textChanged(username, editingUser.username)
+    const displayNameChanged = !editingUser || textChanged(displayName, editingUser.display_name)
+    if (usernameChanged && !username.trim()) {
       toast.error(t("usernameRequired"))
       return
     }
-    if (!displayName.trim()) {
+    if (displayNameChanged && !displayName.trim()) {
       toast.error(t("displayNameRequired"))
       return
     }
@@ -430,15 +438,17 @@ function UserDialog({
       if (editingUser) {
         // Only what changed: a concurrent change to any other field is kept.
         const changes: UpdateUserRequest = {}
-        if (username.trim() !== editingUser.username) changes.username = username.trim()
-        if (email.trim() !== (editingUser.email || "")) changes.email = email.trim()
-        if (displayName.trim() !== editingUser.display_name) changes.display_name = displayName.trim()
+        if (usernameChanged) changes.username = username.trim()
+        if (textChanged(email, editingUser.email ?? "")) changes.email = email.trim()
+        if (displayNameChanged) changes.display_name = displayName.trim()
         if (roleId !== editingUser.role_id) changes.role_id = roleId
         if (isActive !== editingUser.is_active) changes.is_active = isActive
-        if (Object.keys(changes).length > 0) {
-          await api.updateUser(editingUser.id, changes)
-          toast.success(t("userUpdated"))
+        if (Object.keys(changes).length === 0) {
+          onOpenChange(false)
+          return
         }
+        await api.updateUser(editingUser.id, changes)
+        toast.success(t("userUpdated"))
       } else {
         await api.createUser({
           username: username.trim(),

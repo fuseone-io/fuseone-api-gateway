@@ -183,6 +183,9 @@ type updateUserRequest struct {
 // changes reads what the request changes, or why it cannot be written.
 func (req updateUserRequest) changes() (repository.AccountChanges, string) {
 	ch := repository.AccountChanges{IsActive: req.IsActive}
+	if req.Username == nil && req.Email == nil && req.DisplayName == nil && req.RoleID == nil && req.IsActive == nil {
+		return ch, "at least one editable field is required"
+	}
 	if req.Username != nil {
 		v := strings.TrimSpace(*req.Username)
 		if v == "" {
