@@ -49,7 +49,6 @@ import {
   TableRow,
 } from "@/components/ui/table"
 import { Textarea } from "@/components/ui/textarea"
-import { isEnvironmentChange } from "@/lib/active-environment"
 import { api, ApiError } from "@/lib/api-client"
 import {
   API_TOKEN_DEFAULT_EXPIRY_DAYS,
@@ -62,7 +61,6 @@ import {
   permissionsByResource,
 } from "@/lib/api-tokens"
 import { useApiTokenStore } from "@/stores/api-token-store"
-import { useEnvironmentStore } from "@/stores/environment-store"
 import type { ApiToken } from "@/types/api-token"
 import type { User } from "@/types/auth"
 
@@ -75,7 +73,8 @@ type Owner =
   | { kind: "missing" }
   | { kind: "failed" }
 
-const message = (err: unknown) => (err instanceof Error ? err.message : String(err))
+const message = (err: unknown, fallback: string) =>
+  err instanceof ApiError && err.status >= 400 && err.status < 500 ? err.message : fallback
 
 const when = (iso?: string) => (iso ? new Date(iso).toLocaleString() : "")
 
@@ -86,42 +85,40 @@ const STATUS_STYLE: Record<ApiToken["status"], string> = {
 }
 
 export default function ApiTokensContent() {
+  const requested = useSearchParams().get("owner")
+  const [attempt, setAttempt] = useState(0)
+  // A draft (including the wildcard) belongs to exactly one owner.
+  return (
+    <OwnerTokens
+      key={JSON.stringify([requested, attempt])}
+      requested={requested}
+      retry={() => setAttempt((n) => n + 1)}
+    />
+  )
+}
+
+function OwnerTokens({ requested, retry }: { requested: string | null; retry: () => void }) {
   const t = useTranslations("settings.apiTokens")
-  const params = useSearchParams()
-  const requested = params.get("owner")
-  // Reading the account and the owner again after an environment switch,
-  // which cancels reads in flight.
-  const environment = useEnvironmentStore((s) => s.activeEnvironmentId)
   const tokens = useApiTokenStore((s) => s.tokens)
   const loading = useApiTokenStore((s) => s.loading)
+  const failed = useApiTokenStore((s) => s.failed)
   const load = useApiTokenStore((s) => s.load)
   const revoke = useApiTokenStore((s) => s.revoke)
-
   const [me, setMe] = useState<User | null>(null)
-  // The owner as found for a request and environment; another pair is
-  // still loading.
-  const key = `${requested ?? ""}|${environment ?? ""}`
-  const [found, setFound] = useState<{ key: string; owner: Owner } | null>(null)
-  const owner: Owner = found?.key === key ? found.owner : { kind: "loading" }
+  const [owner, setOwner] = useState<Owner>({ kind: "loading" })
   const [creating, setCreating] = useState(false)
   const [revoking, setRevoking] = useState<ApiToken | null>(null)
 
   useEffect(() => {
     let live = true
-    const setOwner = (owner: Owner) => setFound({ key, owner })
-    const fail = (err: unknown) => {
-      if (!live || isEnvironmentChange(err)) return
-      setOwner({ kind: "failed" })
-      toast.error(message(err))
-    }
     api
-      .me()
+      .me("account")
       .then(async (who) => {
         if (!live) return
         setMe(who)
         if (!requested || requested === who.id) {
           setOwner({ kind: "self" })
-          void load(null)
+          void load(null, who.id)
           return
         }
         if (!holds(who.permissions ?? [], "users:read")) {
@@ -129,35 +126,41 @@ export default function ApiTokensContent() {
           return
         }
         try {
-          const [user, roles] = await Promise.all([api.getUser(requested), api.listRoles()])
+          const [user, roles] = await Promise.all([
+            api.getUser(requested, "account"),
+            api.listRoles("account"),
+          ])
           if (!live) return
           const role = roles.find((r) => r.id === user.role_id)
           setOwner({ kind: "other", user, permissions: role?.permissions ?? [] })
           void load(user.id)
         } catch (err) {
           if (live && err instanceof ApiError && err.status === 404) setOwner({ kind: "missing" })
-          else fail(err)
+          else if (live) setOwner({ kind: "failed" })
         }
       })
-      .catch(fail)
+      .catch(() => {
+        if (live) setOwner({ kind: "failed" })
+      })
     return () => {
       live = false
     }
-  }, [key, requested, load])
+  }, [requested, load])
 
   const mine = me?.permissions ?? []
   const other = owner.kind === "other" ? owner : null
   // Another user's tokens are changed with users:write; the caller's own in
   // the session alone.
   const canManage = owner.kind === "self" || (!!other && holds(mine, "users:write"))
-  const canIssue = canManage && (!other || other.user.is_active)
+  const inactive = me?.is_active === false || other?.user.is_active === false
+  const canIssue = canManage && !inactive && !failed
   const grantable = grantablePermissions(mine, other ? other.permissions : mine)
   const ready = owner.kind === "self" || owner.kind === "other"
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4">
-        <div>
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div className="min-w-0 flex-1 basis-64 [overflow-wrap:anywhere]">
           <h3 className="text-lg font-semibold">
             {other ? t("ownerTitle", { username: other.user.username }) : t("heading")}
           </h3>
@@ -186,11 +189,16 @@ export default function ApiTokensContent() {
 
       {owner.kind === "forbidden" && <p className="text-sm">{t("ownerNotAllowed")}</p>}
       {owner.kind === "missing" && <p className="text-sm">{t("ownerNotFound")}</p>}
-      {other && !other.user.is_active && (
+      {ready && inactive && (
         <p className="text-sm text-amber-600">{t("ownerInactive")}</p>
       )}
 
-      {owner.kind === "loading" || (ready && loading && tokens.length === 0) ? (
+      {owner.kind === "failed" || (ready && failed) ? (
+        <div role="alert" className="space-y-2 text-sm">
+          <p>{t("loadFailed")}</p>
+          <Button variant="outline" size="sm" onClick={retry}>{t("retry")}</Button>
+        </div>
+      ) : owner.kind === "loading" || (ready && loading && tokens.length === 0) ? (
         <div className="space-y-3">
           <Skeleton className="h-10 w-full" />
           <Skeleton className="h-10 w-3/4" />
@@ -275,7 +283,8 @@ export default function ApiTokensContent() {
 
       {creating && (
         <CreateTokenDialog
-          ownerId={other ? other.user.id : undefined}
+          ownerId={other?.user.id}
+          otherName={other?.user.username}
           wildcard={grantable.wildcard}
           permissions={grantable.permissions}
           onClose={() => setCreating(false)}
@@ -300,7 +309,7 @@ export default function ApiTokensContent() {
                 if (!target) return
                 revoke(target.id)
                   .then(() => toast.success(t("revoked")))
-                  .catch((err) => toast.error(message(err)))
+                  .catch((err) => toast.error(message(err, t("revokeFailed"))))
               }}
             >
               {t("revokeConfirm")}
@@ -315,6 +324,7 @@ export default function ApiTokensContent() {
 interface CreateTokenDialogProps {
   /** Another user's id; the caller's own token when left out. */
   ownerId?: string
+  otherName?: string
   wildcard: boolean
   permissions: string[]
   onClose: () => void
@@ -322,7 +332,7 @@ interface CreateTokenDialogProps {
 
 // The form, then the token created. The token is kept here alone, and gone
 // when the dialog closes: it is never stored, listed or asked for again.
-function CreateTokenDialog({ ownerId, wildcard, permissions, onClose }: CreateTokenDialogProps) {
+function CreateTokenDialog({ ownerId, otherName, wildcard, permissions, onClose }: CreateTokenDialogProps) {
   const t = useTranslations("settings.apiTokens")
   const added = useApiTokenStore((s) => s.added)
   const [name, setName] = useState("")
@@ -336,7 +346,10 @@ function CreateTokenDialog({ ownerId, wildcard, permissions, onClose }: CreateTo
 
   const all = selected.includes("*")
   const chosen = all ? ["*"] : selected
-  const valid = name.trim().length > 0 && chosen.length > 0
+  // The API trims and counts Unicode code points. Native maxlength uses UTF-16 units.
+  const longName = Array.from(name.trim()).length > API_TOKEN_NAME_MAX
+  const longDescription = Array.from(description.trim()).length > API_TOKEN_DESCRIPTION_MAX
+  const valid = !!name.trim() && !longName && !longDescription && chosen.length > 0
 
   const toggle = (perm: string) =>
     setSelected((s) => (s.includes(perm) ? s.filter((p) => p !== perm) : [...s, perm]))
@@ -357,19 +370,21 @@ function CreateTokenDialog({ ownerId, wildcard, permissions, onClose }: CreateTo
         added(created)
         setSecret(created.token)
       })
-      .catch((err) => toast.error(message(err)))
+      .catch((err) => toast.error(message(err, t("createFailed"))))
       .finally(() => {
         sending.current = false
         setPending(false)
       })
   }
 
-  const copy = () => {
+  const copy = async () => {
     if (!secret) return
-    navigator.clipboard
-      .writeText(secret)
-      .then(() => toast.success(t("copied")))
-      .catch(() => toast.error(t("copyFailed")))
+    try {
+      await navigator.clipboard.writeText(secret)
+      toast.success(t("copied"))
+    } catch {
+      toast.error(t("copyFailed"))
+    }
   }
 
   // Nothing closes the dialog while the creation is in flight, nor once
@@ -420,7 +435,10 @@ function CreateTokenDialog({ ownerId, wildcard, permissions, onClose }: CreateTo
           <>
             <DialogHeader>
               <DialogTitle>{t("newToken")}</DialogTitle>
-              <DialogDescription>{t("createDescription")}</DialogDescription>
+              <DialogDescription className="[overflow-wrap:anywhere]">
+                {t("createDescription")}
+                {otherName && " " + t("ownerTitle", { username: otherName })}
+              </DialogDescription>
             </DialogHeader>
             <div className="space-y-4 max-h-[60vh] overflow-y-auto pr-1">
               <div className="space-y-1.5">
@@ -428,19 +446,31 @@ function CreateTokenDialog({ ownerId, wildcard, permissions, onClose }: CreateTo
                 <Input
                   id="api-token-name"
                   value={name}
-                  maxLength={API_TOKEN_NAME_MAX}
+                  aria-invalid={longName}
+                  aria-describedby={longName ? "api-token-name-error" : undefined}
                   onChange={(e) => setName(e.target.value)}
                 />
+                {longName && (
+                  <p id="api-token-name-error" className="text-xs text-destructive">
+                    {t("tooLong", { max: API_TOKEN_NAME_MAX })}
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="api-token-description">{t("description")}</Label>
                 <Textarea
                   id="api-token-description"
                   value={description}
-                  maxLength={API_TOKEN_DESCRIPTION_MAX}
+                  aria-invalid={longDescription}
+                  aria-describedby={longDescription ? "api-token-description-error" : undefined}
                   rows={2}
                   onChange={(e) => setDescription(e.target.value)}
                 />
+                {longDescription && (
+                  <p id="api-token-description-error" className="text-xs text-destructive">
+                    {t("tooLong", { max: API_TOKEN_DESCRIPTION_MAX })}
+                  </p>
+                )}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="api-token-expiry">{t("expiry")}</Label>

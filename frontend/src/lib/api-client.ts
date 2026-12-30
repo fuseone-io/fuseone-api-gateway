@@ -212,8 +212,8 @@ export const api = {
     }
   },
 
-  me: () =>
-    request<{ data: import("@/types/auth").User }>("/api/auth/me").then((r) => r.data),
+  me: (scope: RequestScope = "environment") =>
+    request<{ data: import("@/types/auth").User }>("/api/auth/me", {}, undefined, scope).then((r) => r.data),
 
   // Profile
   updateProfile: (data: import("@/types/auth").UpdateProfileRequest) =>
@@ -863,8 +863,8 @@ export const api = {
     return request<{ data: import("@/types/auth").User[]; total: number }>(`/api/users${query ? "?" + query : ""}`)
   },
 
-  getUser: (id: string) =>
-    request<{ data: import("@/types/auth").User }>(`/api/users/${id}`).then((r) => r.data),
+  getUser: (id: string, scope: RequestScope = "environment") =>
+    request<{ data: import("@/types/auth").User }>(`/api/users/${encodeURIComponent(id)}`, {}, undefined, scope).then((r) => r.data),
 
   createUser: (data: import("@/types/auth").CreateUserRequest) =>
     request<{ data: import("@/types/auth").User }>("/api/users", {
@@ -888,8 +888,8 @@ export const api = {
     request<{ data: unknown }>(`/api/users/${id}`, { method: "DELETE" }),
 
   // Roles
-  listRoles: () =>
-    request<{ data: import("@/types/auth").Role[] }>("/api/roles").then((r) => r.data),
+  listRoles: (scope: RequestScope = "environment") =>
+    request<{ data: import("@/types/auth").Role[] }>("/api/roles", {}, undefined, scope).then((r) => r.data),
 
   getRole: (id: string) =>
     request<{ data: import("@/types/auth").Role }>(`/api/roles/${id}`).then((r) => r.data),

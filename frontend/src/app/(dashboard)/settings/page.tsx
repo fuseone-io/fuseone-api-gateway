@@ -95,8 +95,8 @@ export default function SettingsPage() {
 
       <Separator />
 
-      <Tabs value={activeTab} onValueChange={handleTabChange} orientation="vertical" className="min-h-[600px] gap-8">
-        <TabsList className="w-52 shrink-0 items-start sticky top-4 self-start bg-transparent p-0 gap-0.5 rounded-none">
+      <Tabs value={activeTab} onValueChange={handleTabChange} orientation="vertical" className="min-h-[600px] gap-8 max-sm:flex-col">
+        <TabsList className="w-52 shrink-0 items-start sticky top-4 self-start max-sm:static max-sm:w-full max-sm:grid max-sm:grid-cols-2 bg-transparent p-0 gap-0.5 rounded-none">
           {settingsSections.map((section) => (
             <TabsTrigger
               key={section.id}

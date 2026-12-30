@@ -2,59 +2,65 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { create } from "zustand"
-import { toast } from "sonner"
 import { api } from "@/lib/api-client"
 import type { ApiToken, CreatedApiToken } from "@/types/api-token"
 
-// The API tokens of one owner, as listed: never a token's secret, which
-// the creation dialog alone holds, until it is closed.
 interface ApiTokenState {
-  /** Whose tokens these are: null for the caller's own. */
   ownerId: string | null
   tokens: ApiToken[]
   loading: boolean
-  /** Lists ownerId's tokens, null for the caller's own. */
-  load: (ownerId: string | null) => Promise<void>
-  /** Adds a token just created, without its secret. */
+  failed: boolean
+  /** Omit the owner on the wire for self, but keep the actual account id locally. */
+  load: (ownerId: string | null, selfId?: string) => Promise<void>
   added: (created: CreatedApiToken) => void
-  /** Revokes a token, and keeps the server's answer. */
   revoke: (id: string) => Promise<ApiToken>
 }
 
-// Counts loads, so the answer for an owner left behind is not shown.
-let loads = 0
-
-function withoutSecret(created: CreatedApiToken): ApiToken {
-  // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  const { token: _secret, ...listed } = created
-  return listed
-}
+// Only the latest list can commit. Preserve writes completed since it started,
+// including a revocation of a token that did not appear in the previous list.
+let pending: Map<string, ApiToken> | null = null
 
 export const useApiTokenStore = create<ApiTokenState>()((set, get) => ({
   ownerId: null,
   tokens: [],
   loading: false,
+  failed: false,
 
-  load: async (ownerId) => {
-    const load = ++loads
-    set({ ownerId, loading: true, ...(get().ownerId === ownerId ? {} : { tokens: [] }) })
+  load: async (ownerId, selfId) => {
+    const changes = new Map<string, ApiToken>()
+    pending = changes
+    set({ ownerId: ownerId ?? selfId ?? null, tokens: [], loading: true, failed: false })
     try {
-      const tokens = await api.listApiTokens(ownerId ?? undefined)
-      if (load === loads) set({ tokens, loading: false })
-    } catch (err) {
-      if (load !== loads) return
-      set({ loading: false })
-      toast.error(err instanceof Error ? err.message : String(err))
+      const list = await api.listApiTokens(ownerId ?? undefined)
+      if (pending !== changes) return
+      pending = null
+      const rows = list.map((token) => {
+        const changed = changes.get(token.id)
+        changes.delete(token.id)
+        return changed ?? token
+      })
+      set({ tokens: [...Array.from(changes.values()).reverse(), ...rows], loading: false })
+    } catch {
+      if (pending !== changes) return
+      pending = null
+      set({ loading: false, failed: true })
     }
   },
 
   added: (created) => {
-    const token = withoutSecret(created)
-    set((s) => ({ tokens: [token, ...s.tokens.filter((t) => t.id !== token.id)] }))
+    const { ownerId } = get()
+    if (ownerId && created.owner_id !== ownerId) return
+    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+    const { token: _secret, ...listed } = created
+    pending?.set(listed.id, listed)
+    set((s) => ({ tokens: [listed, ...s.tokens.filter((t) => t.id !== listed.id)] }))
   },
 
   revoke: async (id) => {
     const revoked = await api.revokeApiToken(id)
+    const { ownerId } = get()
+    if (ownerId && revoked.owner_id !== ownerId) return revoked
+    pending?.set(revoked.id, revoked)
     set((s) => ({ tokens: s.tokens.map((t) => (t.id === revoked.id ? revoked : t)) }))
     return revoked
   },
