@@ -113,8 +113,10 @@ func (r *UserRepository) List(ctx context.Context, page, pageSize int) ([]model.
 	return users, total, nil
 }
 
+// Create inserts u. ErrUsernameTaken or ErrEmailTaken when another
+// account holds the name; ErrRoleNotFound when the role does not exist.
 func (r *UserRepository) Create(ctx context.Context, u *model.User) error {
-	return createUser(ctx, r.pool, u)
+	return accountRefused(createUser(ctx, r.pool, u))
 }
 
 func createUser(ctx context.Context, db interface {
@@ -125,16 +127,6 @@ func createUser(ctx context.Context, db interface {
 	return db.QueryRow(ctx, query,
 		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.RoleID, u.IsActive,
 	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
-}
-
-func (r *UserRepository) Update(ctx context.Context, u *model.User) error {
-	query := `UPDATE users SET username = $2, email = $3, display_name = $4,
-		role_id = $5, is_active = $6, avatar_url = $7, updated_at = NOW()
-		WHERE id = $1`
-	_, err := r.pool.Exec(ctx, query,
-		u.ID, u.Username, u.Email, u.DisplayName, u.RoleID, u.IsActive, u.AvatarURL,
-	)
-	return err
 }
 
 // ErrEmailTaken: another account holds the email.
@@ -151,6 +143,66 @@ func emailTaken(err error) error {
 		return ErrEmailTaken
 	}
 	return err
+}
+
+// ErrUsernameTaken: another account holds the username.
+var ErrUsernameTaken = errors.New("username already in use")
+
+// ErrRoleNotFound: the role given does not exist.
+var ErrRoleNotFound = errors.New("role not found")
+
+// The uniqueness of users.username and the reference of users.role_id (000001).
+const (
+	usersUsernameKey = "users_username_key"
+	usersRoleFKey    = "users_role_id_fkey"
+)
+
+// accountRefused tells a write the constraints of users refused:
+// ErrUsernameTaken, ErrEmailTaken or ErrRoleNotFound; err otherwise.
+func accountRefused(err error) error {
+	var pg *pgconn.PgError
+	if !errors.As(err, &pg) {
+		return err
+	}
+	switch {
+	case pg.Code == "23505" && pg.ConstraintName == usersUsernameKey:
+		return ErrUsernameTaken
+	case pg.Code == "23503" && pg.ConstraintName == usersRoleFKey:
+		return ErrRoleNotFound
+	}
+	return emailTaken(err)
+}
+
+// AccountChanges are the fields an administrator edits; a nil field is
+// kept. Email is written only when SetEmail, a nil Email clearing it.
+type AccountChanges struct {
+	Username    *string
+	DisplayName *string
+	SetEmail    bool
+	Email       *string
+	RoleID      *uuid.UUID
+	IsActive    *bool
+}
+
+// UpdateAccount writes the changes alone, in one statement: the avatar,
+// the password, TOTP, and any field not changed are left as they are,
+// whatever changed them meanwhile. It returns whether the account exists
+// and, if so, whether it is active once changed; ErrUsernameTaken,
+// ErrEmailTaken or ErrRoleNotFound when the change is refused.
+func (r *UserRepository) UpdateAccount(ctx context.Context, id uuid.UUID, ch AccountChanges) (found, active bool, err error) {
+	err = r.pool.QueryRow(ctx, `UPDATE users SET username = COALESCE($2, username),
+		display_name = COALESCE($3, display_name),
+		email = CASE WHEN $4 THEN $5 ELSE email END,
+		role_id = COALESCE($6, role_id), is_active = COALESCE($7, is_active), updated_at = NOW()
+		WHERE id = $1 RETURNING is_active`,
+		id, ch.Username, ch.DisplayName, ch.SetEmail, ch.Email, ch.RoleID, ch.IsActive).Scan(&active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, accountRefused(err)
+	}
+	return true, active, nil
 }
 
 // UpdateOwnProfile sets what users edit of their own account, and nothing
@@ -179,9 +231,26 @@ func (r *UserRepository) UpdateDisplayNameAndEmail(ctx context.Context, id uuid.
 	return tag.RowsAffected() == 1, nil
 }
 
-func (r *UserRepository) UpdatePassword(ctx context.Context, id uuid.UUID, hash string) error {
-	_, err := r.pool.Exec(ctx, "UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1", id, hash)
-	return err
+// ResetPassword sets the password hash and ends every session of the
+// user, in one transaction: both or neither. It reports whether the user
+// exists.
+func (r *UserRepository) ResetPassword(ctx context.Context, id uuid.UUID, hash string) (bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
+	tag, err := tx.Exec(ctx, "UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1", id, hash)
+	if err != nil {
+		return false, err
+	}
+	if tag.RowsAffected() != 1 {
+		return false, nil
+	}
+	if _, err := tx.Exec(ctx, revokeUserTokens, id); err != nil {
+		return false, err
+	}
+	return true, tx.Commit(ctx)
 }
 
 func (r *UserRepository) UpdateLastLogin(ctx context.Context, id uuid.UUID) error {

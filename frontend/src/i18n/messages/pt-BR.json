@@ -1240,6 +1240,8 @@
       "selectRoleRequired": "Por favor, selecione um papel",
       "userUpdated": "Usuário atualizado",
       "userCreated": "Usuário criado",
+      "usernameTaken": "Este nome de usuário já está em uso por outra conta.",
+      "emailTaken": "Este e-mail já está em uso por outra conta.",
       "failedToSave": "Falha ao salvar usuário",
       "minSixChars": "Mín. 6 caracteres",
       "selectRole": "Selecione o papel...",

@@ -5,8 +5,10 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -29,6 +31,28 @@ func NewUserHandler(userRepo *repository.UserRepository, auditor *middleware.Aud
 	return &UserHandler{userRepo: userRepo, auditor: auditor, logger: logger}
 }
 
+// internal answers a failure in general terms and logs its detail.
+func (h *UserHandler) internal(c *gin.Context, what string, err error) {
+	h.logger.Error(what, zap.Error(err))
+	c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Internal error"))
+}
+
+// refused answers a write the account's constraints refused, and reports
+// whether it was one.
+func refused(c *gin.Context, err error) bool {
+	switch {
+	case errors.Is(err, repository.ErrUsernameTaken):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("USERNAME_TAKEN", "Username already in use"))
+	case errors.Is(err, repository.ErrEmailTaken):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("EMAIL_TAKEN", "Email already in use"))
+	case errors.Is(err, repository.ErrRoleNotFound):
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "role not found"))
+	default:
+		return false
+	}
+	return true
+}
+
 // OnAccountDisabled schedules portal cleanup after a deactivation or deletion.
 func (h *UserHandler) OnAccountDisabled(f func(context.Context, uuid.UUID)) {
 	h.retirePortalConsumers = f
@@ -42,7 +66,7 @@ func (h *UserHandler) List(c *gin.Context) {
 
 	users, total, err := h.userRepo.ListWithSearch(c.Request.Context(), search, page, pageSize)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+		h.internal(c, "listing the users", err)
 		return
 	}
 
@@ -69,7 +93,7 @@ func (h *UserHandler) Get(c *gin.Context) {
 
 	user, err := h.userRepo.GetByID(c.Request.Context(), id)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+		h.internal(c, "reading a user", err)
 		return
 	}
 	if user == nil {
@@ -108,7 +132,7 @@ func (h *UserHandler) Create(c *gin.Context) {
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "failed to hash password"))
+		h.internal(c, "hashing a password", err)
 		return
 	}
 	hashStr := string(hash)
@@ -123,14 +147,19 @@ func (h *UserHandler) Create(c *gin.Context) {
 	}
 
 	if err := h.userRepo.Create(c.Request.Context(), user); err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
+		if !refused(c, err) {
+			h.internal(c, "creating a user", err)
+		}
 		return
 	}
 
 	// Fetch full user with role_name
 	created, err := h.userRepo.GetByID(c.Request.Context(), user.ID)
-	if err != nil || created == nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "user created but failed to fetch"))
+	if err == nil && created == nil {
+		err = errors.New("the user created is gone")
+	}
+	if err != nil {
+		h.internal(c, "reading the user created", err)
 		return
 	}
 	created.PasswordHash = nil
@@ -142,15 +171,51 @@ func (h *UserHandler) Create(c *gin.Context) {
 	c.JSON(http.StatusCreated, model.NewDataResponse(created))
 }
 
+// updateUserRequest: a field left out is kept as it is.
 type updateUserRequest struct {
-	Username    string  `json:"username" binding:"required"`
+	Username    *string `json:"username"`
 	Email       *string `json:"email"`
-	DisplayName string  `json:"display_name" binding:"required"`
-	RoleID      string  `json:"role_id" binding:"required"`
-	IsActive    bool    `json:"is_active"`
+	DisplayName *string `json:"display_name"`
+	RoleID      *string `json:"role_id"`
+	IsActive    *bool   `json:"is_active"`
 }
 
-// Update updates a user (not password).
+// changes reads what the request changes, or why it cannot be written.
+func (req updateUserRequest) changes() (repository.AccountChanges, string) {
+	ch := repository.AccountChanges{IsActive: req.IsActive}
+	if req.Username != nil {
+		v := strings.TrimSpace(*req.Username)
+		if v == "" {
+			return ch, "username must not be empty"
+		}
+		ch.Username = &v
+	}
+	if req.DisplayName != nil {
+		v := strings.TrimSpace(*req.DisplayName)
+		if v == "" {
+			return ch, "display_name must not be empty"
+		}
+		ch.DisplayName = &v
+	}
+	if req.Email != nil {
+		// an empty email clears it: no address, not an empty one
+		ch.SetEmail = true
+		if v := strings.TrimSpace(*req.Email); v != "" {
+			ch.Email = &v
+		}
+	}
+	if req.RoleID != nil {
+		roleID, err := uuid.Parse(*req.RoleID)
+		if err != nil {
+			return ch, "invalid role_id"
+		}
+		ch.RoleID = &roleID
+	}
+	return ch, ""
+}
+
+// Update writes the fields sent alone (never the password, TOTP or the
+// avatar): a concurrent change to any other is kept.
 func (h *UserHandler) Update(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -163,47 +228,42 @@ func (h *UserHandler) Update(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
-
-	roleID, err := uuid.Parse(req.RoleID)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "invalid role_id"))
+	changes, invalid := req.changes()
+	if invalid != "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", invalid))
 		return
 	}
 
-	existing, err := h.userRepo.GetByID(c.Request.Context(), id)
+	found, active, err := h.userRepo.UpdateAccount(c.Request.Context(), id, changes)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+		if !refused(c, err) {
+			h.internal(c, "updating a user", err)
+		}
 		return
 	}
-	if existing == nil {
+	if !found {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "user not found"))
 		return
 	}
 
-	existing.Username = req.Username
-	existing.Email = req.Email
-	existing.DisplayName = req.DisplayName
-	existing.RoleID = roleID
-	existing.IsActive = req.IsActive
-
-	if err := h.userRepo.Update(c.Request.Context(), existing); err != nil {
-		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
-		return
-	}
-
-	if !existing.IsActive && h.retirePortalConsumers != nil {
+	// The state as written, a deactivation meanwhile included.
+	if !active && h.retirePortalConsumers != nil {
 		h.retirePortalConsumers(c.Request.Context(), id)
 	}
+	idStr := id.String()
+	h.auditor.LogSuccess(c, "update", "user", &idStr, "")
+
 	updated, err := h.userRepo.GetByID(c.Request.Context(), id)
-	if err != nil || updated == nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "user updated but failed to fetch"))
+	if err != nil {
+		h.internal(c, "reading the user updated", err)
+		return
+	}
+	if updated == nil {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "user not found"))
 		return
 	}
 	updated.PasswordHash = nil
 	updated.TOTPSecret = ""
-
-	idStr := id.String()
-	h.auditor.LogSuccess(c, "update", "user", &idStr, "")
 
 	c.JSON(http.StatusOK, model.NewDataResponse(updated))
 }
@@ -212,7 +272,8 @@ type resetPasswordRequest struct {
 	NewPassword string `json:"new_password" binding:"required,min=6"`
 }
 
-// ResetPassword resets a user's password.
+// ResetPassword sets a user's password and ends the user's sessions,
+// both or neither.
 func (h *UserHandler) ResetPassword(c *gin.Context) {
 	id, err := uuid.Parse(c.Param("id"))
 	if err != nil {
@@ -228,12 +289,17 @@ func (h *UserHandler) ResetPassword(c *gin.Context) {
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "failed to hash password"))
+		h.internal(c, "hashing a password", err)
 		return
 	}
 
-	if err := h.userRepo.UpdatePassword(c.Request.Context(), id, string(hash)); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+	found, err := h.userRepo.ResetPassword(c.Request.Context(), id, string(hash))
+	if err != nil {
+		h.internal(c, "resetting a password", err)
+		return
+	}
+	if !found {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "user not found"))
 		return
 	}
 
@@ -260,7 +326,7 @@ func (h *UserHandler) Delete(c *gin.Context) {
 
 	existing, err := h.userRepo.GetByID(c.Request.Context(), id)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+		h.internal(c, "reading a user", err)
 		return
 	}
 	if existing == nil {
@@ -269,7 +335,7 @@ func (h *UserHandler) Delete(c *gin.Context) {
 	}
 
 	if err := h.userRepo.Delete(c.Request.Context(), id); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+		h.internal(c, "deleting a user", err)
 		return
 	}
 

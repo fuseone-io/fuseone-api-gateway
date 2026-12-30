@@ -54,9 +54,21 @@ import {
 } from "@/components/ui/table"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
-import { api } from "@/lib/api-client"
-import type { User, Role } from "@/types/auth"
+import { isEnvironmentChange } from "@/lib/active-environment"
+import { api, ApiError } from "@/lib/api-client"
+import type { User, Role, UpdateUserRequest } from "@/types/auth"
 import { toast } from "sonner"
+
+// A refusal of the API keeps its reason; a failure (5xx, a network error,
+// an answer that is not JSON) is told in the console's words.
+function showFailure(err: unknown, fallback: string, taken?: (code: string) => string | undefined) {
+  if (isEnvironmentChange(err)) return
+  if (err instanceof ApiError && err.status >= 400 && err.status < 500) {
+    toast.error((err.status === 409 && err.code && taken?.(err.code)) || err.message)
+  } else {
+    toast.error(fallback)
+  }
+}
 
 export default function UsersContent() {
   const t = useTranslations("settings.users")
@@ -88,7 +100,7 @@ export default function UsersContent() {
       setTotal(usersRes.total)
       setRoles(rolesData)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedToLoad"))
+      showFailure(err, t("failedToLoad"))
     } finally {
       setLoading(false)
     }
@@ -136,7 +148,7 @@ export default function UsersContent() {
       setDeleteUserId(null)
       fetchData()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedToDelete"))
+      showFailure(err, t("failedToDelete"))
     }
   }
 
@@ -416,14 +428,17 @@ function UserDialog({
     setSaving(true)
     try {
       if (editingUser) {
-        await api.updateUser(editingUser.id, {
-          username: username.trim(),
-          email: email.trim() || undefined,
-          display_name: displayName.trim(),
-          role_id: roleId,
-          is_active: isActive,
-        })
-        toast.success(t("userUpdated"))
+        // Only what changed: a concurrent change to any other field is kept.
+        const changes: UpdateUserRequest = {}
+        if (username.trim() !== editingUser.username) changes.username = username.trim()
+        if (email.trim() !== (editingUser.email || "")) changes.email = email.trim()
+        if (displayName.trim() !== editingUser.display_name) changes.display_name = displayName.trim()
+        if (roleId !== editingUser.role_id) changes.role_id = roleId
+        if (isActive !== editingUser.is_active) changes.is_active = isActive
+        if (Object.keys(changes).length > 0) {
+          await api.updateUser(editingUser.id, changes)
+          toast.success(t("userUpdated"))
+        }
       } else {
         await api.createUser({
           username: username.trim(),
@@ -437,7 +452,9 @@ function UserDialog({
       }
       onSaved()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedToSave"))
+      showFailure(err, t("failedToSave"), (code) =>
+        code === "USERNAME_TAKEN" ? t("usernameTaken") : code === "EMAIL_TAKEN" ? t("emailTaken") : undefined,
+      )
     } finally {
       setSaving(false)
     }
@@ -574,7 +591,7 @@ function ResetPasswordDialog({
       toast.success(t("passwordResetSuccess"))
       onOpenChange(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedToResetPassword"))
+      showFailure(err, t("failedToResetPassword"))
     } finally {
       setSaving(false)
     }
