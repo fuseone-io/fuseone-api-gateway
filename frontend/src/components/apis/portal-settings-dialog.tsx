@@ -107,8 +107,8 @@ export function PortalSettingsDialog({ apiId, open, onOpenChange }: PortalSettin
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <DialogHeader>
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 grid-rows-[auto_minmax(0,1fr)_auto] sm:max-w-lg">
+        <DialogHeader className="pr-7">
           <DialogTitle>{t("portalTitle")}</DialogTitle>
           <DialogDescription>{t("portalDescription")}</DialogDescription>
         </DialogHeader>
@@ -117,7 +117,7 @@ export function PortalSettingsDialog({ apiId, open, onOpenChange }: PortalSettin
             {t("portalLoadFailed")}
           </p>
         ) : (
-          <div className="space-y-5 py-2">
+          <div className="min-h-0 space-y-5 overflow-y-auto overscroll-contain px-1 py-2">
             <div className="flex items-center justify-between rounded-lg border p-3">
               <div>
                 <Label htmlFor="portal-visible">{t("portalVisible")}</Label>
@@ -134,7 +134,7 @@ export function PortalSettingsDialog({ apiId, open, onOpenChange }: PortalSettin
               ) : (
                 <div className="space-y-1.5">
                   {choices.map((choice) => (
-                    <label key={choice.id} className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm">
+                    <label key={choice.id} className="flex items-center gap-2 rounded-md border px-3 py-2 text-sm [overflow-wrap:anywhere]">
                       <Checkbox
                         checked={choice.offered}
                         onCheckedChange={(checked) => togglePlan(choice.id, checked === true)}
@@ -162,7 +162,7 @@ export function PortalSettingsDialog({ apiId, open, onOpenChange }: PortalSettin
               <Label>{t("portalCategories")}</Label>
               <div className="flex flex-wrap gap-1.5 items-center">
                 {categories.map((cat, i) => (
-                  <Badge key={cat} variant="secondary" className="text-xs gap-1 pl-2 pr-1">
+                  <Badge key={cat} variant="secondary" className="h-auto max-w-full gap-1 whitespace-normal pl-2 pr-1 text-xs [overflow-wrap:anywhere]">
                     {cat}
                     <button
                       type="button"

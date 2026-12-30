@@ -162,12 +162,18 @@ export default function ApplicationDetailPage() {
 
   const loadData = async () => {
     setLoading(true)
+    setConsumer(null)
+    setSubscriptions([])
+    setShowCredentials(false)
     try {
       const [consumerRes, plansRes] = await Promise.all([
         api.getResource("consumers", id),
         api.listResource("consumer-groups"),
       ])
-      const data = consumerRes as APISIXConsumer
+      // getResource returns a node. Its value holds the subscription label,
+      // plan and credentials. Never edit an empty or unrelated application.
+      const data = (consumerRes as { value?: APISIXConsumer } | null)?.value
+      if (!data || data.username !== id) throw new Error(t("notFound"))
       setConsumer(data)
       setDescription(data.desc || "")
       setPlanId(data.group_id || "")
@@ -250,6 +256,7 @@ export default function ApplicationDetailPage() {
       await api.updateResource("consumers", id, {
         username: id,
         desc: description || undefined,
+        labels: consumer?.labels,
         group_id: planId && planId !== "none" ? planId : undefined,
         plugins: Object.keys(plugins).length > 0 ? plugins : undefined,
       })
@@ -339,7 +346,7 @@ export default function ApplicationDetailPage() {
     <div className="space-y-6">
       <PageHeader
         title={`${t("detailTitle")}: ${id}`}
-        description={t("detailDescription")}
+        description={portalSubscription ? t("portalReadOnly") : t("detailDescription")}
         actions={
           <div className="flex gap-2">
             <Button
