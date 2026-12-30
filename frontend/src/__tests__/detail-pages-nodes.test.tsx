@@ -118,3 +118,105 @@ describe("console detail pages read the resource out of its node", () => {
     expect(shown.error).toHaveBeenCalled()
   })
 })
+
+// PUT replaces the resource. Check the JSON actually sent, including
+// options the console shows no input for.
+describe("console detail pages preserve configuration on PUT", () => {
+  async function payload(button = "save") {
+    const [, , body] = await save(button)
+    return JSON.parse(JSON.stringify(body))
+  }
+
+  it("retains the portal name and labels when editing the plan description", async () => {
+    const plan = { name: "Starter", desc: "Before", labels: { team: "web" }, plugins: limits }
+    await open(<PlanDetailPage />, "consumer-groups", "starter",
+      { ...plan, id: "starter", create_time: 10, update_time: 20 })
+    fireEvent.change(await screen.findByDisplayValue("Before"), { target: { value: "After" } })
+    expect(await payload()).toEqual({ ...plan, desc: "After" })
+  })
+
+  it("keeps global rule labels", async () => {
+    const rule = { plugins: limits, labels: { team: "edge" } }
+    await open(<GlobalRuleDetailPage />, "global-rules", "edge", { id: "edge", ...rule })
+    expect(await payload()).toEqual(rule)
+  })
+
+  it("keeps template fields outside the editor", async () => {
+    const template = { name: "internal", desc: "Template", plugins: limits }
+    await open(<PluginConfigDetailPage />, "plugin-configs", "tpl", { id: "tpl", ...template })
+    expect(await payload("saveTemplate")).toEqual(template)
+  })
+
+  it("does not turn an array into a writable empty plan", async () => {
+    await open(<PlanDetailPage />, "consumer-groups", "invalid", [])
+    await waitFor(() => expect(screen.queryByText("notFound") || screen.queryByRole("button", { name: "save" })).toBeTruthy())
+    expect(screen.queryByRole("button", { name: "save" })).toBeNull()
+    expect(screen.getByText("notFound")).toBeTruthy()
+  })
+
+  it("keeps stream routing constraints, service association and upstream options", async () => {
+    const route = {
+      name: "edge", desc: "Before", server_port: 9443, service_id: "svc",
+      labels: { team: "edge" }, snis: ["one.example", "two.example"], tls_passthrough: true,
+      upstream: {
+        type: "roundrobin", nodes: [{ host: "app", port: 443, weight: 1 }],
+        timeout: { connect: 3, send: 20, read: 10 }, retries: 2,
+      },
+    }
+    await open(<StreamRouteDetailPage />, "stream-routes", "tls", { id: "tls", ...route })
+    fireEvent.change(await screen.findByDisplayValue("Before"), { target: { value: "After" } })
+    expect(await payload()).toEqual({ ...route, desc: "After" })
+  })
+
+  it("keeps an IPv6 node next to an IPv4 node and reads the port after the last colon", async () => {
+    const nodes = { "[2001:db8::1]:6379": 2, "192.0.2.1:6379": 1 }
+    await open(<StreamRouteDetailPage />, "stream-routes", "cache",
+      { name: "cache", upstream: { type: "roundrobin", nodes } })
+    await screen.findByDisplayValue("cache")
+    expect(screen.getAllByPlaceholderText("Host").map((i) => (i as HTMLInputElement).value))
+      .toEqual(["2001:db8::1", "192.0.2.1"])
+    expect((await payload()).upstream.nodes).toEqual(nodes)
+  })
+
+  it("keeps a reference instead of introducing an inline upstream", async () => {
+    await open(<StreamRouteDetailPage />, "stream-routes", "ref", { name: "ref", upstream_id: "pool" })
+    expect(await payload()).toEqual({ name: "ref", upstream_id: "pool" })
+  })
+
+  const cert = "-----BEGIN CERTIFICATE-----\nExample\n-----END CERTIFICATE-----\n"
+  const ssl = { cert, snis: ["api.example"], type: "server", labels: { team: "edge" } }
+  async function certificate(fields: object) {
+    await open(<SSLDetailPage />, "ssls", "c1", { ...ssl, ...fields })
+    await screen.findByText("api.example")
+    fireEvent.change(screen.getByPlaceholderText(/BEGIN RSA PRIVATE KEY/), { target: { value: "example-input" } })
+  }
+
+  it("leaves a certificate without an explicit status enabled", async () => {
+    await certificate({})
+    const body = await payload()
+    expect(body.status).not.toBe(0)
+    expect(body.labels).toEqual(ssl.labels)
+  })
+
+  it("does not change an explicit verification depth of zero or a disabled status", async () => {
+    const client = { ca: "test CA", depth: 0 }
+    await certificate({ status: 0, client })
+    expect(await payload()).toMatchObject({ status: 0, client })
+  })
+
+  it("keeps both certificate fields byte for byte for the server's key carry-over", async () => {
+    const certs = ["alternate"]
+    await certificate({ status: 1, certs })
+    const body = await payload()
+    expect(body).toMatchObject({ cert, certs })
+    expect(body).not.toHaveProperty("keys")
+  })
+
+  it("does not orphan alternate keys when replacing the primary certificate", async () => {
+    await certificate({ status: 1, certs: ["alternate"] })
+    fireEvent.change(screen.getByDisplayValue(/BEGIN CERTIFICATE/), { target: { value: "changed" } })
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "save" })) })
+    expect(api.updateResource).not.toHaveBeenCalled()
+    expect(shown.error).toHaveBeenCalledWith("validation.multipleCertificates")
+  })
+})
