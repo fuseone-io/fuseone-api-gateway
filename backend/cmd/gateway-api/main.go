@@ -68,6 +68,7 @@ func main() {
 	// Initialize repositories
 	userRepo := repository.NewUserRepository(pool)
 	auditRepo := repository.NewAuditRepository(pool)
+	apiTokenRepo := repository.NewAPITokenRepository(pool)
 	secretRepo := repository.NewSecretRepository(pool)
 	apiDefRepo := repository.NewApiDefinitionRepository(pool)
 	debugLogRepo := repository.NewDebugLogRepository(pool)
@@ -397,15 +398,21 @@ func main() {
 	handler.RegisterPortalRoutes(r, portalHandler, cfg.Auth.JWTSecret)
 
 	// Authenticated endpoints
-	api := r.Group("/api", middleware.RequireAuth(cfg.Auth.JWTSecret), middleware.EnvironmentContext())
+	// A console session or an API token (automation acting as its owner).
+	api := r.Group("/api", middleware.RequireAuthOrToken(cfg.Auth.JWTSecret, apiTokenRepo, logger), middleware.EnvironmentContext())
 	{
 		api.GET("/auth/me", authHandler.Me)
-		api.PUT("/auth/profile", profileHandler.UpdateProfile)
-		api.POST("/auth/profile/password", profileHandler.ChangePassword)
-		api.POST("/auth/totp/setup", profileHandler.TOTPSetup)
-		api.POST("/auth/totp/enable", profileHandler.TOTPEnable)
-		api.POST("/auth/totp/disable", profileHandler.TOTPDisable)
-		api.POST("/auth/oauth/:provider/link", oauthAuthHandler.Link)
+		// One's own account takes a person's session, not an API token.
+		account := api.Group("/auth", middleware.RequireSession())
+		account.PUT("/profile", profileHandler.UpdateProfile)
+		account.POST("/profile/password", profileHandler.ChangePassword)
+		account.POST("/totp/setup", profileHandler.TOTPSetup)
+		account.POST("/totp/enable", profileHandler.TOTPEnable)
+		account.POST("/totp/disable", profileHandler.TOTPDisable)
+		account.POST("/oauth/:provider/link", oauthAuthHandler.Link)
+
+		// API tokens
+		handler.RegisterAPITokenRoutes(api, handler.NewAPITokenHandler(apiTokenRepo, userRepo, auditLogger, logger))
 
 		// Environments
 		envs := api.Group("/environments")

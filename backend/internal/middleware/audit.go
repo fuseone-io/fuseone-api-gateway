@@ -40,6 +40,10 @@ func (a *AuditLogger) Log(c *gin.Context, action, resourceType string, resourceI
 		Status:       status,
 		ErrorMessage: errorMessage,
 	}
+	if token, ok := GetAPITokenID(c); ok {
+		log.APITokenID = &token
+		log.APITokenName = GetAPITokenName(c)
+	}
 
 	ctx := context.WithoutCancel(c.Request.Context())
 	go func() {
