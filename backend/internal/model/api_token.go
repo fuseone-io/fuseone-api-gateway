@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/google/uuid"
@@ -95,6 +96,12 @@ var permissionPattern = regexp.MustCompile(`^(\*|[a-z][a-z0-9_]*:[a-z]+)$`)
 // resource:action.
 func ValidPermission(p string) bool {
 	return permissionPattern.MatchString(p)
+}
+
+// GrantsPermission checks one grant. In particular, only an explicit
+// wildcard can authorize a wildcard grant.
+func GrantsPermission(grants []string, permission string) bool {
+	return slices.Contains(grants, "*") || slices.Contains(grants, permission)
 }
 
 // APITokenIdentity is who a valid token acts as: its owner, with the

@@ -60,28 +60,20 @@ func RequireAuthOrToken(jwtSecret string, tokens TokenAuthenticator, logger *zap
 // EffectivePermissions is what both a token and its owner's role grant.
 // The wildcard on one side yields the other side's permissions.
 func EffectivePermissions(token, role []string) []string {
-	holds := func(set []string, p string) bool {
-		for _, q := range set {
-			if q == "*" || q == p {
-				return true
-			}
-		}
-		return false
-	}
 	from, within := token, role
-	if holds(token, "*") {
+	if model.GrantsPermission(token, "*") {
 		from, within = role, token
 	}
 	out := []string{}
 	for _, p := range from {
-		if holds(within, p) {
+		if model.GrantsPermission(within, p) {
 			out = append(out, p)
 		}
 	}
 	return out
 }
 
-// RequireSession refuses requests made with an API token: managing tokens
+// RequireSession refuses requests made with an API token: issuing tokens
 // and one's own account needs a person's session.
 func RequireSession() gin.HandlerFunc {
 	return func(c *gin.Context) {

@@ -24,10 +24,5 @@ func RequirePermission(permission string) gin.HandlerFunc {
 
 // HasPermission reports whether the request's user holds permission.
 func HasPermission(c *gin.Context, permission string) bool {
-	for _, p := range GetPermissions(c) {
-		if p == "*" || p == permission {
-			return true
-		}
-	}
-	return false
+	return model.GrantsPermission(GetPermissions(c), permission)
 }

@@ -5,6 +5,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -32,13 +33,12 @@ const (
 // behalf of a user, its owner.
 type APITokenHandler struct {
 	tokens  *repository.APITokenRepository
-	users   *repository.UserRepository
 	auditor *middleware.AuditLogger
 	logger  *zap.Logger
 }
 
-func NewAPITokenHandler(tokens *repository.APITokenRepository, users *repository.UserRepository, auditor *middleware.AuditLogger, logger *zap.Logger) *APITokenHandler {
-	return &APITokenHandler{tokens: tokens, users: users, auditor: auditor, logger: logger}
+func NewAPITokenHandler(tokens *repository.APITokenRepository, auditor *middleware.AuditLogger, logger *zap.Logger) *APITokenHandler {
+	return &APITokenHandler{tokens: tokens, auditor: auditor, logger: logger}
 }
 
 // RegisterAPITokenRoutes serves /api-tokens under the admin API. Creating
@@ -115,30 +115,8 @@ func (h *APITokenHandler) Create(c *gin.Context) {
 		}
 		owner = *req.OwnerID
 	}
-	user, err := h.users.GetByID(c.Request.Context(), owner)
-	if err != nil {
-		h.internal(c, "reading a token's owner", err)
-		return
-	}
-	if user == nil {
-		badRequest(c, "owner not found")
-		return
-	}
-	if !user.IsActive {
-		badRequest(c, "owner is inactive")
-		return
-	}
-	role, err := h.users.GetRoleByID(c.Request.Context(), user.RoleID)
-	if err != nil {
-		h.internal(c, "reading a token owner's role", err)
-		return
-	}
-	var rolePerms []string
-	if role != nil {
-		rolePerms = role.Permissions
-	}
 	for _, p := range req.Permissions {
-		if !middleware.HasPermission(c, p) || len(middleware.EffectivePermissions([]string{p}, rolePerms)) == 0 {
+		if !middleware.HasPermission(c, p) {
 			c.JSON(http.StatusForbidden, model.NewErrorResponse("FORBIDDEN", "permission not held: "+p))
 			return
 		}
@@ -151,7 +129,21 @@ func (h *APITokenHandler) Create(c *gin.Context) {
 	}
 	created, err := h.tokens.Create(c.Request.Context(), owner, caller, &req, shown, hash)
 	if err != nil {
-		h.internal(c, "storing an API token", err)
+		var denied *repository.TokenPermissionDenied
+		switch {
+		case errors.Is(err, repository.ErrTokenOwnerMissing):
+			badRequest(c, "owner not found")
+		case errors.Is(err, repository.ErrTokenOwnerInactive):
+			badRequest(c, "owner is inactive")
+		case errors.Is(err, repository.ErrTokenExpiry):
+			badRequest(c, "expires_at must be in the future")
+		case errors.Is(err, repository.ErrTokenIssuerDenied):
+			c.JSON(http.StatusForbidden, model.NewErrorResponse("FORBIDDEN", "Insufficient permissions"))
+		case errors.As(err, &denied):
+			c.JSON(http.StatusForbidden, model.NewErrorResponse("FORBIDDEN", denied.Error()))
+		default:
+			h.internal(c, "storing an API token", err)
+		}
 		return
 	}
 	id := created.ID.String()
@@ -201,7 +193,13 @@ func (h *APITokenHandler) visible(c *gin.Context, permission string) (*model.API
 		return nil, false
 	}
 	caller, _ := middleware.GetUserID(c)
-	if t == nil || (t.OwnerID != caller && !middleware.HasPermission(c, permission)) {
+	// Account owners can manage their tokens in a session. Automation
+	// can revoke itself, but needs users:write to revoke any other token.
+	own := t != nil && t.OwnerID == caller
+	if acting, ok := middleware.GetAPITokenID(c); ok && permission == "users:write" {
+		own = own && acting == id
+	}
+	if t == nil || (!own && !middleware.HasPermission(c, permission)) {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API token not found"))
 		return nil, false
 	}

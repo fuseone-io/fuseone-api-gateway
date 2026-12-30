@@ -39,16 +39,99 @@ func scanAPIToken(row pgx.Row) (*model.APIToken, error) {
 	return &t, nil
 }
 
-// Create stores a token by its hash.
+var (
+	ErrTokenOwnerMissing  = errors.New("owner not found")
+	ErrTokenOwnerInactive = errors.New("owner is inactive")
+	ErrTokenIssuerDenied  = errors.New("token issuer lacks current authority")
+	ErrTokenExpiry        = errors.New("expires_at must be in the future")
+)
+
+// TokenPermissionDenied names a requested permission missing at issuance.
+type TokenPermissionDenied struct{ Permission string }
+
+func (e *TokenPermissionDenied) Error() string {
+	return "permission not held: " + e.Permission
+}
+
+// Lock the account first. A new statement after that lock sees the role
+// actually assigned, even when the account changed while we waited. Keep
+// both shared locks until the grant commits.
+func tokenRole(ctx context.Context, tx pgx.Tx, id uuid.UUID) ([]string, error) {
+	var role uuid.UUID
+	var active bool
+	err := tx.QueryRow(ctx, "SELECT role_id, is_active FROM users WHERE id=$1 FOR SHARE", id).Scan(&role, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTokenOwnerMissing
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, ErrTokenOwnerInactive
+	}
+	var permissions []string
+	err = tx.QueryRow(ctx, "SELECT permissions FROM roles WHERE id=$1 FOR SHARE", role).Scan(&permissions)
+	return permissions, err
+}
+
+// The session has already authorized the request. Require the same
+// authority in the database before creating a long-lived credential.
+func checkTokenGrant(ctx context.Context, tx pgx.Tx, owner, issuer uuid.UUID, permissions []string) error {
+	if issuer != owner {
+		current, err := tokenRole(ctx, tx, issuer)
+		if errors.Is(err, ErrTokenOwnerMissing) || errors.Is(err, ErrTokenOwnerInactive) {
+			return ErrTokenIssuerDenied
+		}
+		if err != nil {
+			return err
+		}
+		if !model.GrantsPermission(current, "users:write") {
+			return ErrTokenIssuerDenied
+		}
+		if err := checkRequestedPermissions(current, permissions); err != nil {
+			return err
+		}
+	}
+	current, err := tokenRole(ctx, tx, owner)
+	if err != nil {
+		return err
+	}
+	return checkRequestedPermissions(current, permissions)
+}
+
+func checkRequestedPermissions(current, requested []string) error {
+	for _, p := range requested {
+		if !model.GrantsPermission(current, p) {
+			return &TokenPermissionDenied{p}
+		}
+	}
+	return nil
+}
+
+// Create checks the current grant and stores the token by its hash atomically.
 func (r *APITokenRepository) Create(ctx context.Context, owner, createdBy uuid.UUID, req *model.CreateAPITokenRequest, prefix, hash string) (*model.APIToken, error) {
-	row := r.pool.QueryRow(ctx, `WITH t AS (
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // a no-op after commit
+	if err := checkTokenGrant(ctx, tx, owner, createdBy, req.Permissions); err != nil {
+		return nil, err
+	}
+	row := tx.QueryRow(ctx, `WITH t AS (
 			INSERT INTO api_tokens (name, description, owner_id, created_by, token_hash, prefix, permissions, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *)
+			SELECT $1, $2, $3, $4, $5, $6, $7, $8 WHERE $8::timestamptz > clock_timestamp() RETURNING *)
 		SELECT `+apiTokenColumns+` FROM t JOIN users u ON u.id = t.owner_id`,
 		req.Name, req.Description, owner, createdBy, hash, prefix, req.Permissions, req.ExpiresAt)
 	t, err := scanAPIToken(row)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrTokenExpiry
+	}
 	if err != nil {
 		return nil, fmt.Errorf("storing an API token: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
 	}
 	return t, nil
 }

@@ -412,7 +412,7 @@ func main() {
 		account.POST("/oauth/:provider/link", oauthAuthHandler.Link)
 
 		// API tokens
-		handler.RegisterAPITokenRoutes(api, handler.NewAPITokenHandler(apiTokenRepo, userRepo, auditLogger, logger))
+		handler.RegisterAPITokenRoutes(api, handler.NewAPITokenHandler(apiTokenRepo, auditLogger, logger))
 
 		// Environments
 		envs := api.Group("/environments")
@@ -456,11 +456,13 @@ func main() {
 			ai.GET("/metrics/summary", middleware.RequirePermission("ai_metrics:read"), aiMetricsHandler.Summary)
 			ai.GET("/metrics/top-providers", middleware.RequirePermission("ai_metrics:read"), aiMetricsHandler.TopProviders)
 			ai.GET("/metrics/top-models", middleware.RequirePermission("ai_metrics:read"), aiMetricsHandler.TopModels)
-			// AI Assistant (any authenticated user)
-			ai.GET("/status", llmHandler.GetStatus)
-			ai.POST("/chat", llmHandler.Chat)
-			ai.POST("/chat/stream", llmHandler.ChatStream)
-			ai.POST("/generate-api", llmHandler.GenerateAPI)
+			// The interactive assistant has no delegated permission.
+			// Keep it session-only without changing AI metrics.
+			assistant := ai.Group("", middleware.RequireSession())
+			assistant.GET("/status", llmHandler.GetStatus)
+			assistant.POST("/chat", llmHandler.Chat)
+			assistant.POST("/chat/stream", llmHandler.ChatStream)
+			assistant.POST("/generate-api", llmHandler.GenerateAPI)
 		}
 
 		// Tracing

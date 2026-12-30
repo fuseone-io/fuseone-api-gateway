@@ -43,7 +43,7 @@ func newTokenAPI(t *testing.T) *tokenAPI {
 	p := &tokenAPI{t: t, pool: pool}
 	tokens := repository.NewAPITokenRepository(pool)
 	auditor := middleware.NewAuditLogger(repository.NewAuditRepository(pool), zap.NewNop())
-	h := NewAPITokenHandler(tokens, repository.NewUserRepository(pool), auditor, zap.NewNop())
+	h := NewAPITokenHandler(tokens, auditor, zap.NewNop())
 
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
