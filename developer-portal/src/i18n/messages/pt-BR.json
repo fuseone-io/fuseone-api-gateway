@@ -179,7 +179,8 @@
     "subscribing": "Assinando...",
     "subscribed": "Assinatura feita! Gere sua chave na página Chaves de API.",
     "requested": "Assinatura solicitada: ela aguarda aprovação. Depois de aprovada, gere sua chave na página Chaves de API.",
-    "subscribeFailed": "Não foi possível solicitar a assinatura. Tente novamente."
+    "subscribeFailed": "Não foi possível solicitar a assinatura. Tente novamente.",
+    "subscribeForbidden": "Sua conta não pode solicitar assinaturas. Peça acesso a um administrador."
   },
   "docs": {
     "noSpec": "Esta API não tem especificação OpenAPI.",
@@ -265,7 +266,8 @@
     "keyLabel": "Chave de API",
     "copy": "Copiar a chave",
     "pendingEnvironments": "A chave ainda está sendo configurada em {count, plural, one {# ambiente} other {# ambientes}}. Até a atualização terminar, a nova chave pode falhar ali e uma chave anterior pode continuar funcionando.",
-    "stored": "Já guardei a chave"
+    "stored": "Já guardei a chave",
+    "issueForbidden": "Sua conta não pode gerar chaves de API. Peça acesso a um administrador."
   },
   "settings": {
     "title": "Configurações",
@@ -283,5 +285,9 @@
     "saved": "Perfil atualizado",
     "saveFailed": "Não foi possível atualizar o perfil",
     "reloadFailed": "Suas alterações foram salvas, mas não foi possível recarregar seu perfil."
+  },
+  "access": {
+    "title": "Esta conta não tem acesso ao portal do desenvolvedor",
+    "text": "Você entrou, mas o perfil da sua conta não inclui o portal do desenvolvedor. Peça acesso a um administrador ou entre com outra conta."
   }
 }

@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   errorMessage,
+  isPermissionDenied,
   portalApi,
   type PortalApiDetail,
   type PortalPlan,
@@ -86,7 +87,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
       setConfirmPlan(null);
       router.push("/subscriptions");
     } catch (err) {
-      toast.error(errorMessage(err, t("subscribeFailed")));
+      toast.error(isPermissionDenied(err) ? t("subscribeForbidden") : errorMessage(err, t("subscribeFailed")));
     } finally {
       setSubscribing(false);
     }

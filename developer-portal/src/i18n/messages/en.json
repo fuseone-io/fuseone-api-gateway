@@ -179,7 +179,8 @@
     "subscribing": "Subscribing...",
     "subscribed": "Subscribed! Generate your key on the API Keys page.",
     "requested": "Subscription requested: it awaits approval. Once approved, generate your key on the API Keys page.",
-    "subscribeFailed": "The subscription could not be requested. Try again."
+    "subscribeFailed": "The subscription could not be requested. Try again.",
+    "subscribeForbidden": "Your account cannot request subscriptions. Ask an administrator for access."
   },
   "docs": {
     "noSpec": "No OpenAPI specification available for this API.",
@@ -265,7 +266,8 @@
     "keyLabel": "API key",
     "copy": "Copy key",
     "pendingEnvironments": "The key is still being set up in {count, plural, one {# environment} other {# environments}}. Until the update completes there, the new key may fail and a previous key may still work.",
-    "stored": "I have stored the key"
+    "stored": "I have stored the key",
+    "issueForbidden": "Your account cannot generate API keys. Ask an administrator for access."
   },
   "settings": {
     "title": "Settings",
@@ -283,5 +285,9 @@
     "saved": "Profile updated successfully",
     "saveFailed": "Failed to update profile",
     "reloadFailed": "Your changes were saved, but your profile could not be reloaded."
+  },
+  "access": {
+    "title": "This account has no access to the developer portal",
+    "text": "You are signed in, but your account's role does not include the developer portal. Ask an administrator for access, or sign in with another account."
   }
 }

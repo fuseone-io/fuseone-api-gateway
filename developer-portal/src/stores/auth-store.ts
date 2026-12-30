@@ -6,6 +6,7 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import {
+  isPermissionDenied,
   portalApi,
   type AuthResponse,
   type DeveloperProfile,
@@ -18,6 +19,9 @@ interface AuthState {
   user: AuthResponse["user"] | null;
   profile: DeveloperProfile | null;
   isAuthenticated: boolean;
+  // Whether the account's role gives access to the developer portal, as the
+  // last profile read found. Not kept across reloads.
+  portalAccess: "unknown" | "granted" | "denied";
 
   setAuth: (response: AuthResponse) => void;
   login: (username: string, password: string) => Promise<void>;
@@ -34,6 +38,7 @@ export const useAuthStore = create<AuthState>()(
       user: null,
       profile: null,
       isAuthenticated: false,
+      portalAccess: "unknown",
 
       setAuth: (response: AuthResponse) => {
         set({
@@ -42,6 +47,7 @@ export const useAuthStore = create<AuthState>()(
           user: response.user,
           profile: null,
           isAuthenticated: true,
+          portalAccess: "unknown",
         });
       },
 
@@ -62,14 +68,24 @@ export const useAuthStore = create<AuthState>()(
           user: null,
           profile: null,
           isAuthenticated: false,
+          portalAccess: "unknown",
         });
       },
 
       fetchProfile: async () => {
-        const profile = await portalApi.getProfile();
+        const token = get().token;
+        let profile: DeveloperProfile;
+        try {
+          profile = await portalApi.getProfile();
+        } catch (err) {
+          // A refusal of an earlier session says nothing of the current one.
+          if (isPermissionDenied(err) && get().token === token) set({ portalAccess: "denied" });
+          throw err;
+        }
         const { user } = get();
         if (!user || user.id !== profile.id) throw new Error("The signed-in account changed.");
         set({
+          portalAccess: "granted",
           profile,
           user: { ...user, full_name: profile.display_name, email: profile.email ?? "" },
         });

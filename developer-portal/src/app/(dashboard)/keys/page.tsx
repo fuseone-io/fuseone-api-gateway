@@ -21,6 +21,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   errorMessage,
+  isPermissionDenied,
   portalApi,
   type IssuedKey,
   type PortalSubscription,
@@ -70,7 +71,7 @@ export default function KeysPage() {
       setCopied(false);
       setIssued({ sub, key });
     } catch (err) {
-      toast.error(errorMessage(err, t("issueFailed")));
+      toast.error(isPermissionDenied(err) ? t("issueForbidden") : errorMessage(err, t("issueFailed")));
     } finally {
       setIssuing(null);
     }
