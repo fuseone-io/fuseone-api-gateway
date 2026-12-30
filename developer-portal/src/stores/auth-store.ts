@@ -40,6 +40,7 @@ export const useAuthStore = create<AuthState>()(
           token: response.token,
           refreshToken: response.refresh_token,
           user: response.user,
+          profile: null,
           isAuthenticated: true,
         });
       },
@@ -66,7 +67,12 @@ export const useAuthStore = create<AuthState>()(
 
       fetchProfile: async () => {
         const profile = await portalApi.getProfile();
-        set({ profile });
+        const { user } = get();
+        if (!user || user.id !== profile.id) throw new Error("The signed-in account changed.");
+        set({
+          profile,
+          user: { ...user, full_name: profile.display_name, email: profile.email ?? "" },
+        });
       },
     }),
     {

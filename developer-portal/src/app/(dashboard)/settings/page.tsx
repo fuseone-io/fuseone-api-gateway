@@ -11,53 +11,45 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useAuthStore } from "@/stores/auth-store";
-import { portalApi, ApiError } from "@/lib/api-client";
+import { errorMessage, portalApi } from "@/lib/api-client";
 
 export default function SettingsPage() {
   const { user, profile, fetchProfile } = useAuthStore();
-  const [form, setForm] = useState({
-    full_name: "",
-    email: "",
-    company: "",
-  });
-  const [loading, setLoading] = useState(false);
+  const [readState, setReadState] = useState<"loading" | "ready" | "failed">("loading");
+  const [changes, setChanges] = useState<{ display_name?: string; email?: string }>({});
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    fetchProfile();
+    fetchProfile().then(() => setReadState("ready")).catch(() => setReadState("failed"));
   }, [fetchProfile]);
 
-  useEffect(() => {
-    if (profile) {
-      setForm({
-        full_name: profile.full_name || "",
-        email: profile.email || "",
-        company: profile.company || "",
-      });
-    } else if (user) {
-      setForm({
-        full_name: user.full_name || "",
-        email: user.email || "",
-        company: "",
-      });
-    }
-  }, [profile, user]);
+  const ready = readState === "ready" && !!profile;
+  const name = ready ? changes.display_name ?? profile.display_name : "";
+  const email = ready ? changes.email ?? profile.email ?? "" : "";
+  // The backend ignores empty strings. Do not report a successful clear.
+  const clearing = ready && ((!!profile.display_name && !name.trim()) || (!!profile.email && !email.trim()));
+  const changed = ready && (name.trim() !== profile.display_name || email.trim() !== (profile.email ?? ""));
 
   const handleSave = async () => {
-    setLoading(true);
+    if (!changed || clearing || saving) return;
+    setSaving(true);
     try {
-      await portalApi.updateProfile(form);
-      await fetchProfile();
-      toast.success("Profile updated successfully");
+      await portalApi.updateProfile({ display_name: name.trim(), email: email.trim() });
     } catch (err) {
-      if (err instanceof ApiError) {
-        const body = err.data as { error?: { message?: string } } | undefined;
-        const msg = body?.error?.message || "Update failed";
-        toast.error(msg);
-      } else {
-        toast.error("Failed to update profile");
-      }
+      toast.error(errorMessage(err, "Failed to update profile"));
+      setSaving(false);
+      return;
+    }
+
+    try {
+      await fetchProfile();
+      setChanges({});
+      toast.success("Profile updated successfully");
+    } catch {
+      setReadState("failed");
+      toast.warning("Your changes were saved, but your profile could not be reloaded.");
     } finally {
-      setLoading(false);
+      setSaving(false);
     }
   };
 
@@ -78,6 +70,11 @@ export default function SettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {readState === "failed" && (
+            <p role="alert" className="text-sm text-destructive">
+              Your profile could not be loaded. Reload the page to try again.
+            </p>
+          )}
           <div className="space-y-2">
             <Label>Username</Label>
             <Input value={user?.username || ""} disabled className="bg-muted" />
@@ -87,11 +84,12 @@ export default function SettingsPage() {
           </div>
 
           <div className="space-y-2">
-            <Label htmlFor="full_name">Full Name</Label>
+            <Label htmlFor="display_name">Full Name</Label>
             <Input
-              id="full_name"
-              value={form.full_name}
-              onChange={(e) => setForm({ ...form, full_name: e.target.value })}
+              id="display_name"
+              value={name}
+              disabled={!ready || saving}
+              onChange={(e) => setChanges({ ...changes, display_name: e.target.value })}
             />
           </div>
 
@@ -100,24 +98,20 @@ export default function SettingsPage() {
             <Input
               id="email"
               type="email"
-              value={form.email}
-              onChange={(e) => setForm({ ...form, email: e.target.value })}
+              value={email}
+              disabled={!ready || saving}
+              onChange={(e) => setChanges({ ...changes, email: e.target.value })}
             />
           </div>
 
-          <div className="space-y-2">
-            <Label htmlFor="company">Company</Label>
-            <Input
-              id="company"
-              value={form.company}
-              onChange={(e) => setForm({ ...form, company: e.target.value })}
-              placeholder="Optional"
-            />
-          </div>
-
+          {clearing && (
+            <p role="alert" className="text-sm text-destructive">
+              You can change your name and email, but you cannot clear an existing value.
+            </p>
+          )}
           <div className="pt-2">
-            <Button onClick={handleSave} disabled={loading}>
-              {loading ? (
+            <Button onClick={handleSave} disabled={!changed || clearing || saving}>
+              {saving ? (
                 <span className="flex items-center gap-2">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   Saving...

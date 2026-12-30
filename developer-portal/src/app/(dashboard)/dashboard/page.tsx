@@ -14,14 +14,14 @@ import {
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useAuthStore } from "@/stores/auth-store";
-import { portalApi, type DeveloperProfile } from "@/lib/api-client";
 
 export default function DashboardPage() {
   const { user, fetchProfile, profile } = useAuthStore();
   const [loaded, setLoaded] = useState(false);
+  const [loadFailed, setLoadFailed] = useState(false);
 
   useEffect(() => {
-    fetchProfile().finally(() => setLoaded(true));
+    fetchProfile().then(() => setLoaded(true)).catch(() => setLoadFailed(true));
   }, [fetchProfile]);
 
   return (
@@ -36,6 +36,12 @@ export default function DashboardPage() {
         </p>
       </div>
 
+      {loadFailed && (
+        <p role="alert" className="mb-4 text-sm text-destructive">
+          Your profile and counts could not be loaded. Reload the page to try again.
+        </p>
+      )}
+
       {/* Stats cards */}
       <div className="mb-8 grid gap-4 sm:grid-cols-3">
         <Card className="shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
@@ -46,7 +52,7 @@ export default function DashboardPage() {
             <Layers className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold text-foreground">
+            <p data-testid="active-subscriptions" className="text-3xl font-bold text-foreground">
               {loaded ? (profile?.active_subscriptions ?? 0) : "-"}
             </p>
           </CardContent>
@@ -60,8 +66,8 @@ export default function DashboardPage() {
             <Key className="h-4 w-4 text-primary" />
           </CardHeader>
           <CardContent>
-            <p className="text-3xl font-bold text-foreground">
-              {loaded ? (profile?.total_keys ?? 0) : "-"}
+            <p data-testid="api-keys" className="text-3xl font-bold text-foreground">
+              {loaded ? (profile?.total_api_keys ?? 0) : "-"}
             </p>
           </CardContent>
         </Card>

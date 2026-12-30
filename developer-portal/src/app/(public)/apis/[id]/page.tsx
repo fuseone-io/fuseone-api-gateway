@@ -28,10 +28,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import {
+  errorMessage,
   portalApi,
   type PortalApiDetail,
   type PortalPlan,
-  ApiError,
 } from "@/lib/api-client";
 import { useAuthStore } from "@/stores/auth-store";
 
@@ -72,24 +72,15 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
     setSubscribing(true);
     try {
       const sub = await portalApi.subscribe(id, { plan_id: confirmPlan.id });
-      if (sub.status === "active" && sub.api_key) {
-        toast.success("Subscribed! Your API key has been generated.", {
-          description: "Go to your dashboard to view your keys.",
-          duration: 5000,
-        });
+      if (sub.status === "active") {
+        toast.success("Subscribed! Generate your key on the API Keys page.");
       } else {
-        toast.success("Subscription requested! Pending approval.");
+        toast.success("Subscription requested: it awaits approval. Once approved, generate your key on the API Keys page.");
       }
       setConfirmPlan(null);
       router.push("/subscriptions");
     } catch (err) {
-      if (err instanceof ApiError) {
-        const body = err.data as { error?: { message?: string } } | undefined;
-        const msg = body?.error?.message || "Subscribe failed";
-        toast.error(msg);
-      } else {
-        toast.error("Failed to subscribe.");
-      }
+      toast.error(errorMessage(err, "The subscription could not be requested. Try again."));
     } finally {
       setSubscribing(false);
     }
@@ -150,11 +141,11 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
           <div className="flex items-center gap-2">
             <Badge
               variant="outline"
-              className={lifecycleColors[api.lifecycle] || ""}
+              className={lifecycleColors[api.lifecycle_status] || ""}
             >
-              {api.lifecycle}
+              {api.lifecycle_status}
             </Badge>
-            {api.has_docs && (
+            {api.has_openapi_spec && (
               <Button variant="outline" size="sm" asChild>
                 <Link href={`/apis/${id}/docs`}>
                   <BookOpen className="mr-2 h-4 w-4" />
@@ -184,25 +175,18 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
       <div className="mb-6">
         <h2 className="text-xl font-semibold text-foreground">Available Plans</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Choose a plan that fits your needs.
+          Choose a plan that fits your needs. Your key works with this API alone.
         </p>
       </div>
 
       {api.plans && api.plans.length > 0 ? (
         <div className="grid gap-6 sm:grid-cols-2 lg:grid-cols-3">
-          {api.plans.map((plan, i) => (
+          {api.plans.map((plan) => (
             <div
               key={plan.id}
-              className={`relative flex flex-col rounded-2xl border bg-card p-6 shadow-[0_1px_4px_rgba(0,0,0,0.08)] transition-all hover:shadow-lg ${
-                i === 1 ? "ring-2 ring-primary" : ""
-              }`}
+              data-plan
+              className="relative flex flex-col rounded-2xl border bg-card p-6 shadow-[0_1px_4px_rgba(0,0,0,0.08)] transition-all hover:shadow-lg"
             >
-              {i === 1 && (
-                <div className="absolute -top-3 left-1/2 -translate-x-1/2 rounded-full bg-primary px-3 py-0.5 text-xs font-semibold text-primary-foreground">
-                  Popular
-                </div>
-              )}
-
               <h3 className="text-lg font-semibold text-foreground">{plan.name}</h3>
               <p className="mt-1 text-sm text-muted-foreground">
                 {plan.description || "Standard API access"}
@@ -214,7 +198,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <span className="text-muted-foreground">
                     {plan.rate_limit > 0
                       ? `${plan.rate_limit} requests/sec`
-                      : "Unlimited rate"}
+                      : "Rate limit not specified"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
@@ -222,7 +206,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <span className="text-muted-foreground">
                     {plan.quota_day > 0
                       ? `${plan.quota_day.toLocaleString()} requests/day`
-                      : "Unlimited daily"}
+                      : "Daily quota not specified"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2 text-sm">
@@ -230,7 +214,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
                   <span className="text-muted-foreground">
                     {plan.quota_month > 0
                       ? `${plan.quota_month.toLocaleString()} requests/month`
-                      : "Unlimited monthly"}
+                      : "Monthly quota not specified"}
                   </span>
                 </div>
               </div>
@@ -238,7 +222,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
               <div className="mt-auto">
                 <Button
                   className="w-full"
-                  variant={i === 1 ? "default" : "outline"}
+                  variant="outline"
                   onClick={() => handleSubscribe(plan)}
                 >
                   Subscribe
@@ -269,25 +253,25 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
             <div className="flex justify-between">
               <span className="text-muted-foreground">Rate Limit</span>
               <span>
-                {confirmPlan?.rate_limit
+                {confirmPlan && confirmPlan.rate_limit > 0
                   ? `${confirmPlan.rate_limit} req/s`
-                  : "Unlimited"}
+                  : "Not specified"}
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Daily Quota</span>
               <span>
-                {confirmPlan?.quota_day
+                {confirmPlan && confirmPlan.quota_day > 0
                   ? confirmPlan.quota_day.toLocaleString()
-                  : "Unlimited"}
+                  : "Not specified"}
               </span>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Monthly Quota</span>
               <span>
-                {confirmPlan?.quota_month
+                {confirmPlan && confirmPlan.quota_month > 0
                   ? confirmPlan.quota_month.toLocaleString()
-                  : "Unlimited"}
+                  : "Not specified"}
               </span>
             </div>
           </div>

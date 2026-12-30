@@ -5,7 +5,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import {
   LayoutDashboard,
   Layers,
@@ -34,13 +34,18 @@ export default function DashboardLayout({
   const router = useRouter();
   const { isAuthenticated, user, logout } = useAuthStore();
 
+  // On a direct visit the server snapshot is signed out. Wait for the
+  // browser to read the persisted session before deciding to redirect.
+  const [mounted, setMounted] = useState(false);
+  useEffect(() => setMounted(true), []);
+
   useEffect(() => {
-    if (!isAuthenticated) {
+    if (mounted && !isAuthenticated) {
       router.push(`/login?returnUrl=${encodeURIComponent(pathname)}`);
     }
-  }, [isAuthenticated, pathname, router]);
+  }, [mounted, isAuthenticated, pathname, router]);
 
-  if (!isAuthenticated) return null;
+  if (!mounted || !isAuthenticated) return null;
 
   return (
     <div className="flex min-h-screen">
@@ -108,7 +113,7 @@ export default function DashboardLayout({
       </aside>
 
       {/* Mobile header */}
-      <div className="flex flex-1 flex-col">
+      <div className="flex min-w-0 flex-1 flex-col">
         <header className="flex h-16 items-center justify-between border-b bg-background px-4 lg:hidden">
           <Link href="/dashboard" className="flex items-center gap-2">
             <img src="/logo-mark.svg" alt="FuseOne" className="h-7 w-7" />
