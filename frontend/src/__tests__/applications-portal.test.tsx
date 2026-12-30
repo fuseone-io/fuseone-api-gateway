@@ -1,7 +1,7 @@
 // Copyright 2026 FuseOne
 // SPDX-License-Identifier: Apache-2.0
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react"
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import ApplicationsPage from "@/app/(dashboard)/applications/page"
 import ApplicationDetailPage from "@/app/(dashboard)/applications/[id]/page"
@@ -33,7 +33,13 @@ const portalConsumer = {
   labels: { _fuseone_service: "svc-1", _fuseone_subscription: "s2" },
   plugins: { "key-auth": { key: "fo_x" } },
 }
-const consoleConsumer = { username: "ops", desc: "operations", plugins: { "key-auth": { key: "k" } } }
+const consoleConsumer = {
+  username: "ops",
+  desc: "operations",
+  group_id: "gold",
+  labels: { team: "operations" },
+  plugins: { "key-auth": { key: "k" } },
+}
 const groups = { total: 1, list: [{ key: "g", value: { id: "gold", desc: "Gold plan" } }] }
 
 function list(values: object[]) {
@@ -57,9 +63,10 @@ describe("applications list", () => {
 })
 
 describe("application detail", () => {
-  function open(consumer: object, subs: object[] = []) {
-    params.id = (consumer as { username: string }).username
-    vi.mocked(api.getResource).mockResolvedValue(consumer as never)
+  function open(consumer: { username: string }, subs: object[] = []) {
+    params.id = consumer.username
+    // getResource unwraps data, leaving the same { key, value } node as listResource.
+    vi.mocked(api.getResource).mockResolvedValue({ key: `/apisix/consumers/${params.id}`, value: consumer })
     vi.mocked(api.listResource).mockResolvedValue(groups as never)
     vi.mocked(api.listSubscriptions).mockResolvedValue(subs as never)
     render(<ApplicationDetailPage />)
@@ -70,6 +77,7 @@ describe("application detail", () => {
       { id: "s2", consumer_username: "dev-s2", api_definition_id: "a1", plan_id: "gold", origin: "portal", status: "active", requested_at: "2026-12-29T10:00:00Z" },
     ])
     expect(await screen.findByText("portalManaged")).toBeTruthy()
+    expect(screen.getByText("portalReadOnly")).toBeTruthy()
     expect(screen.getByRole("link", { name: /portalManagedLink/ }).getAttribute("href")).toBe("/apis/a1/subscriptions")
     expect(screen.queryByRole("button", { name: /save/ })).toBeNull()
     expect(screen.queryByRole("button", { name: /subscriptions.subscribe/ })).toBeNull()
@@ -78,10 +86,32 @@ describe("application detail", () => {
     await waitFor(() => expect(screen.getAllByText("Gold plan").length).toBeGreaterThan(0))
   })
 
-  it("keeps the console's applications editable", async () => {
+  it("keeps the portal application read-only when subscriptions cannot be loaded", async () => {
+    vi.mocked(api.listSubscriptions).mockRejectedValueOnce(new Error("unavailable"))
+    open(portalConsumer)
+    expect(await screen.findByText("portalManaged")).toBeTruthy()
+    expect(screen.queryByRole("link", { name: /portalManagedLink/ })).toBeNull()
+    expect(screen.queryByRole("button", { name: /save/ })).toBeNull()
+    expect(screen.getByDisplayValue("orders - ana")).toBeDisabled()
+  })
+
+  it.each([null, { username: "another" }])("does not edit a missing or mismatched consumer (%j)", async (value) => {
+    vi.mocked(api.getResource).mockResolvedValueOnce({ key: "/apisix/consumers/dev-s2", value })
+    open(portalConsumer)
+    expect(await screen.findByText("notFound")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: /save/ })).toBeNull()
+  })
+
+  it("keeps the console's applications editable and preserves their credentials and plan on save", async () => {
     open(consoleConsumer)
     expect(await screen.findByRole("button", { name: /save/ })).toBeTruthy()
     expect(screen.queryByText("portalManaged")).toBeNull()
-    expect(screen.getByDisplayValue("operations")).not.toBeDisabled()
+    const description = screen.getByDisplayValue("operations")
+    expect(description).not.toBeDisabled()
+    fireEvent.change(description, { target: { value: "updated" } })
+    fireEvent.click(screen.getByRole("button", { name: /save/ }))
+    await waitFor(() =>
+      expect(api.updateResource).toHaveBeenCalledWith("consumers", "ops", { ...consoleConsumer, desc: "updated" }),
+    )
   })
 })
