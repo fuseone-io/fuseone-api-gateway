@@ -214,16 +214,31 @@ func TestProfileEditRefusesAnEmailInUse(t *testing.T) {
 	}
 }
 
+// failUserWrites makes every update of users fail, with a message that
+// must not reach the answer.
+func failUserWrites(t *testing.T, pool *pgxpool.Pool) {
+	t.Helper()
+	for _, sql := range []string{
+		`CREATE FUNCTION synthetic_failure() RETURNS trigger LANGUAGE plpgsql AS
+			$$ BEGIN RAISE EXCEPTION 'synthetic storage failure'; END $$`,
+		`CREATE TRIGGER synthetic_failure BEFORE UPDATE ON users FOR EACH STATEMENT EXECUTE FUNCTION synthetic_failure()`,
+	} {
+		if _, err := pool.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 // An internal failure is answered in general terms; its detail is logged.
 func TestProfileEditFailureTellsNoDetail(t *testing.T) {
 	p := newProfileAPI(t)
 	ana := newAccount(t, p.pool, "ana", "developer")
-	w := p.put(ana, gin.H{"display_name": strings.Repeat("n", 300)})
+	failUserWrites(t, p.pool)
+	w := p.put(ana, gin.H{"display_name": "Ana Lima"})
 	if w.Code != http.StatusInternalServerError {
 		t.Fatalf("a failed write: %d %s", w.Code, w.Body)
 	}
-	if body := strings.ToLower(w.Body.String()); strings.Contains(body, "varchar") || strings.Contains(body, "too long") ||
-		strings.Contains(body, "sqlstate") {
+	if body := strings.ToLower(w.Body.String()); strings.Contains(body, "synthetic") || strings.Contains(body, "sqlstate") {
 		t.Fatalf("the answer tells the failure: %s", w.Body)
 	}
 	if p.logs.FilterMessageSnippet("profile").FilterFieldKey("error").Len() == 0 {
@@ -273,9 +288,10 @@ func TestPortalProfileEditFailureIsLogged(t *testing.T) {
 	p := newPortalRoutes(t)
 	core, logs := observer.New(zap.DebugLevel)
 	p.h.logger = zap.New(core)
+	failUserWrites(t, p.pool)
 	w := p.call(p.token(p.ana, "portal:read"), "PUT", "/api/portal/my/profile",
-		gin.H{"display_name": strings.Repeat("n", 300)})
-	if w.Code != http.StatusInternalServerError || strings.Contains(strings.ToLower(w.Body.String()), "too long") {
+		gin.H{"display_name": "Ana Lima"})
+	if w.Code != http.StatusInternalServerError || strings.Contains(strings.ToLower(w.Body.String()), "synthetic") {
 		t.Fatalf("a failed write: %d %s", w.Code, w.Body)
 	}
 	if logs.FilterMessageSnippet("profile").FilterFieldKey("error").Len() == 0 {
