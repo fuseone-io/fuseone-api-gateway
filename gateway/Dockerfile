@@ -22,4 +22,8 @@ RUN cargo build --release --locked && cp target/release/fuseone-gw /fuseone-gw
 FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 COPY --from=build /fuseone-gw /usr/local/bin/fuseone-gw
 EXPOSE 9080 9443 9091
+# What this build supports, by exact token: it enforces the service binding
+# it announces, and can refuse to start from its cache. The demo's installer
+# checks it before switching tags.
+LABEL io.fuseone.gw.capabilities="consumer-service-binding cache-start-refuse"
 ENTRYPOINT ["/usr/local/bin/fuseone-gw"]
