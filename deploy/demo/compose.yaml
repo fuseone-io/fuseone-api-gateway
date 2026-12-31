@@ -46,9 +46,12 @@ services:
     mem_limit: 512m
     restart: unless-stopped
 
+  # ship.sh loads these images locally. Keep the images checked by precheck.sh,
+  # including when logstore uses the same gateway tag.
   control-plane:
     <<: *hardened
     image: fuseone-gw-demo/control-plane:${TAG:?run install.sh}
+    pull_policy: never
     depends_on:
       postgres:
         condition: service_healthy
@@ -72,9 +75,15 @@ services:
   # The data plane. Follows the control plane; the WAF runs the rule set in
   # waf/ (the Core Rule Set, fetched by install.sh) for the profiles the
   # console binds. proxy-mirror is dropped: it was APISIX's, towards here.
+  # It never starts from its cache: each start, Docker's restarts included,
+  # waits for a snapshot from the control plane, and exits at the startup
+  # timeout without one (Docker starts it again). The cache is still kept
+  # and migrated. An image without the option refuses the argument.
   fuseone-gw:
     <<: *hardened
     image: fuseone-gw-demo/fuseone-gw:${TAG}
+    pull_policy: never
+    command: ["--control-plane-cache-start=refuse"]
     depends_on: [control-plane]
     environment:
       FUSEONE_GW_CONTROL_PLANE: control-plane:9443
@@ -105,6 +114,7 @@ services:
   logstore:
     <<: *hardened
     image: fuseone-gw-demo/fuseone-gw:${TAG}
+    pull_policy: never
     command: ["logs", "serve"]
     environment:
       FUSEONE_GW_LOGS_STORE: /logs/store

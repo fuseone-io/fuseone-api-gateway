@@ -251,6 +251,12 @@ export default function KeysPage() {
                   {t("pendingEnvironments", { count: issued.key.pending_environments })}
                 </p>
               )}
+              {(issued.key.unconfirmed_environments ?? 0) > 0 && (
+                <p className="flex items-start gap-2 rounded-md bg-amber-500/10 p-3 text-xs text-amber-700">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  {t("unconfirmedEnvironments", { count: issued.key.unconfirmed_environments ?? 0 })}
+                </p>
+              )}
             </div>
           )}
           <DialogFooter>
