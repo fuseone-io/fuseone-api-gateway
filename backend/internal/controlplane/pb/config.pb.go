@@ -128,7 +128,11 @@ type ConfigSnapshot struct {
 	// The whole configuration as JSON: one list per kind (routes, services,
 	// upstreams, consumers, plugin_configs, global_rules, consumer_groups,
 	// ssls, plugin_metadata, secrets), as the APISIX Admin API returns them.
-	Config        []byte `protobuf:"bytes,3,opt,name=config,proto3" json:"config,omitempty"`
+	Config []byte `protobuf:"bytes,3,opt,name=config,proto3" json:"config,omitempty"`
+	// This Watch call's stream, opaque: the data plane gives it back in each
+	// ApplyReport of this call, and forgets it when the call ends. Never part
+	// of the configuration or its cache. Empty from an earlier control plane.
+	Stream        string `protobuf:"bytes,4,opt,name=stream,proto3" json:"stream,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -184,6 +188,13 @@ func (x *ConfigSnapshot) GetConfig() []byte {
 	return nil
 }
 
+func (x *ConfigSnapshot) GetStream() string {
+	if x != nil {
+		return x.Stream
+	}
+	return ""
+}
+
 type ApplyReport struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The control plane revision the data plane serves (0: none yet).
@@ -198,7 +209,11 @@ type ApplyReport struct {
 	Errors []string `protobuf:"bytes,4,rep,name=errors,proto3" json:"errors,omitempty"`
 	// The GeoIP database it uses, none if absent: the console tells data
 	// planes with an outdated database by it.
-	Geoip         *GeoipDatabase `protobuf:"bytes,5,opt,name=geoip,proto3" json:"geoip,omitempty"`
+	Geoip *GeoipDatabase `protobuf:"bytes,5,opt,name=geoip,proto3" json:"geoip,omitempty"`
+	// The stream of the snapshot this report answers (ConfigSnapshot.stream),
+	// empty when the control plane sent none. A control plane confirms the
+	// revision applied by it alone.
+	Stream        string `protobuf:"bytes,6,opt,name=stream,proto3" json:"stream,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -266,6 +281,13 @@ func (x *ApplyReport) GetGeoip() *GeoipDatabase {
 		return x.Geoip
 	}
 	return nil
+}
+
+func (x *ApplyReport) GetStream() string {
+	if x != nil {
+		return x.Stream
+	}
+	return ""
 }
 
 type ApplyAck struct {
@@ -706,17 +728,19 @@ const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
 	"\bhostname\x18\x03 \x01(\tR\bhostname\x12!\n" +
 	"\fstream_ports\x18\x04 \x01(\tR\vstreamPorts\x12\"\n" +
-	"\fcapabilities\x18\x05 \x03(\tR\fcapabilities\"f\n" +
+	"\fcapabilities\x18\x05 \x03(\tR\fcapabilities\"~\n" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +
-	"\x06config\x18\x03 \x01(\fR\x06config\"\xad\x01\n" +
+	"\x06config\x18\x03 \x01(\fR\x06config\x12\x16\n" +
+	"\x06stream\x18\x04 \x01(\tR\x06stream\"\xc5\x01\n" +
 	"\vApplyReport\x12\x18\n" +
 	"\aserving\x18\x01 \x01(\x04R\aserving\x12\x18\n" +
 	"\arefused\x18\x02 \x01(\x04R\arefused\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x16\n" +
 	"\x06errors\x18\x04 \x03(\tR\x06errors\x12<\n" +
-	"\x05geoip\x18\x05 \x01(\v2&.fuseone.controlplane.v1.GeoipDatabaseR\x05geoip\"\n" +
+	"\x05geoip\x18\x05 \x01(\v2&.fuseone.controlplane.v1.GeoipDatabaseR\x05geoip\x12\x16\n" +
+	"\x06stream\x18\x06 \x01(\tR\x06stream\"\n" +
 	"\n" +
 	"\bApplyAck\"1\n" +
 	"\fGeoipRequest\x12!\n" +
