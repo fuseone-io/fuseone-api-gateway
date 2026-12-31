@@ -466,8 +466,10 @@ func (r *GatewayConfigRepository) SnapshotSince(ctx context.Context, env uuid.UU
 	for _, kind := range allKinds() {
 		out[kind] = []json.RawMessage{}
 	}
+	// The kinds every data plane takes: derived kinds (PlanKinds) are sent
+	// apart, to the streams that enforce them.
 	rows, err := tx.Query(ctx, `SELECT kind, value FROM gateway_resources
-		WHERE environment_id = $1 ORDER BY kind, resource_id`, env)
+		WHERE environment_id = $1 AND kind = ANY($2) ORDER BY kind, resource_id`, env, allKinds())
 	if err != nil {
 		return ConfigSnapshot{}, false, err
 	}
