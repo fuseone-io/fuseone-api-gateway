@@ -12,6 +12,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -282,7 +283,23 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 		grpc.KeepaliveParams(keepalive.ServerParameters{Time: time.Minute, Timeout: 20 * time.Second}),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{MinTime: 20 * time.Second, PermitWithoutStream: true}),
 	)
-	server := controlplane.NewServer(hub, dataPlanes, logger)
+	// This process as an instance of the registry: the console tells, per
+	// environment, what each stream of each replica sent and saw applied.
+	streams := repository.NewStreamRepository(pool)
+	host, _ := os.Hostname()
+	presence := controlplane.NewPresence(streams, host, buildVersion(), logger)
+	if err := presence.Start(ctx); err != nil {
+		return fmt.Errorf("registering this control plane instance: %w", err)
+	}
+	// Stopped in order, its streams close at once instead of expiring.
+	defer func() {
+		sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer scancel()
+		if err := presence.Stop(sctx); err != nil {
+			logger.Warn("recording this control plane instance's stop", zap.Error(err))
+		}
+	}()
+	server := controlplane.NewServer(hub, dataPlanes, streams, presence, logger)
 	// The GeoIP database: downloaded from MaxMind as the console set it up,
 	// kept in Postgres, streamed to every data plane.
 	geoipRepo := repository.NewGeoipRepository(pool)
@@ -298,6 +315,7 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go updater.Run(ctx, *geoipEvery)
+	go presence.Run(ctx)
 	go server.Geoip.Run(ctx, 30*time.Second)
 	listening := make(chan struct{})
 	go func() {
@@ -320,6 +338,18 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 		<-listening
 		return err
 	}
+}
+
+// buildVersion is the commit this binary was built from, as Go records it.
+func buildVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "vcs.revision" {
+				return s.Value[:min(len(s.Value), 12)]
+			}
+		}
+	}
+	return "unknown"
 }
 
 func envOr(key, def string) string {

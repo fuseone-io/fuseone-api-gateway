@@ -1531,6 +1531,18 @@ mod tests {
         compile(&snapshot(v), 1)
     }
 
+    /// The data plane announces the binding to the control plane, which
+    /// then sends it bound consumers: announcing it means enforcing it.
+    #[test]
+    fn announcing_the_binding_means_enforcing_it() {
+        assert_eq!(plugins::CAPABILITIES, [plugins::SERVICE_BINDING_CAPABILITY]);
+        let c = bound_consumers(json!({}));
+        assert_eq!(hit_with_key(&c, "/a", "key-a"), 0);
+        for other in ["/b-gold", "/b-open", "/loose"] {
+            assert_eq!(hit_with_key(&c, other, "key-a"), 403, "{other}");
+        }
+    }
+
     #[test]
     fn a_consumer_bound_to_a_service_reaches_only_that_service() {
         let c = bound_consumers(json!({}));
