@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,18 +29,35 @@ import (
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
-// fakeDataPlanes knows data planes by serial and records contacts.
+// fakeDataPlanes knows data planes by serial and records contacts. It is
+// also the stream registry: what a stream opened, sent and was told.
 type fakeDataPlanes struct {
 	mu      sync.Mutex
 	dps     map[string]*repository.DataPlane
 	seen    []repository.Contact
 	opened  []repository.Contact
+	opens   []repository.StreamOpen
 	applied []applied
-	// The connection of each data plane's current stream.
-	stream map[uuid.UUID]string
-	// Opened fails this many times.
+	// The connection of each data plane's current stream, and its id.
+	stream    map[uuid.UUID]string
+	currentID map[uuid.UUID]uuid.UUID
+	streams   map[uuid.UUID]*fakeStream
+	// What the registry was asked, in order: "sent <id> <rev>",
+	// "report <id>", "close <id>".
+	events []string
+	// Opened fails this many times; Sent fails while failSent.
 	failOpened int
-	health     map[uuid.UUID][]repository.HealthChecker
+	failSent   bool
+	// sentHook runs at the start of each Sent, without the lock.
+	sentHook func(id uuid.UUID, revision int64)
+	health   map[uuid.UUID][]repository.HealthChecker
+}
+
+type fakeStream struct {
+	dp      uuid.UUID
+	closed  bool
+	sent    []int64
+	reports []repository.StreamReport
 }
 
 func (f *fakeDataPlanes) RecordHealth(_ context.Context, id uuid.UUID, checkers []repository.HealthChecker) error {
@@ -57,7 +75,7 @@ type applied struct {
 	a  repository.Applied
 }
 
-func (f *fakeDataPlanes) Opened(_ context.Context, id uuid.UUID, c repository.Contact) error {
+func (f *fakeDataPlanes) Open(_ context.Context, id, _ uuid.UUID, c repository.Contact, s repository.StreamOpen) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.failOpened > 0 {
@@ -65,21 +83,114 @@ func (f *fakeDataPlanes) Opened(_ context.Context, id uuid.UUID, c repository.Co
 		return errors.New("registry down")
 	}
 	f.opened = append(f.opened, c)
+	f.opens = append(f.opens, s)
 	if f.stream == nil {
-		f.stream = map[uuid.UUID]string{}
+		f.stream, f.currentID, f.streams = map[uuid.UUID]string{}, map[uuid.UUID]uuid.UUID{}, map[uuid.UUID]*fakeStream{}
 	}
 	f.stream[id] = c.Addr
+	f.currentID[id] = s.ID
+	f.streams[s.ID] = &fakeStream{dp: id}
 	return nil
 }
 
-func (f *fakeDataPlanes) Applied(_ context.Context, id uuid.UUID, addr string, a repository.Applied) (bool, error) {
+func (f *fakeDataPlanes) Sent(_ context.Context, id uuid.UUID, revision int64) error {
+	f.mu.Lock()
+	hook := f.sentHook
+	f.mu.Unlock()
+	if hook != nil {
+		hook(id, revision)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.stream[id] != addr {
+	if f.failSent {
+		return errors.New("registry down")
+	}
+	st := f.streams[id]
+	if st == nil || st.closed {
+		return repository.ErrStreamGone
+	}
+	st.sent = append(st.sent, revision)
+	f.events = append(f.events, fmt.Sprintf("sent %s %d", id, revision))
+	return nil
+}
+
+func (f *fakeDataPlanes) Report(_ context.Context, r repository.StreamReport) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st := f.streams[r.Stream]
+	if st == nil || st.closed || st.dp != r.DataPlane {
+		return false, repository.ErrStreamGone
+	}
+	current := f.currentID[r.DataPlane] == r.Stream && f.stream[r.DataPlane] == r.Addr
+	if !r.WithID && !current {
 		return false, nil
 	}
-	f.applied = append(f.applied, applied{id, a})
-	return true, nil
+	st.reports = append(st.reports, r)
+	f.events = append(f.events, "report "+r.Stream.String())
+	if current {
+		f.applied = append(f.applied, applied{r.DataPlane, r.Applied})
+	}
+	return current, nil
+}
+
+func (f *fakeDataPlanes) Close(_ context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if st := f.streams[id]; st != nil {
+		st.closed = true
+	}
+	f.events = append(f.events, "close "+id.String())
+	return nil
+}
+
+// fakeInstances is the instance registry of a Presence.
+type fakeInstances struct {
+	mu         sync.Mutex
+	registered []repository.ControlPlaneInstance
+	stopped    []uuid.UUID
+	beats      int
+	sweeps     int
+	// What the next beats answer: dead instances, and lost streams.
+	dead    int
+	expired []uuid.UUID
+}
+
+func (f *fakeInstances) RegisterInstance(_ context.Context, i repository.ControlPlaneInstance) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.registered = append(f.registered, i)
+	return nil
+}
+
+func (f *fakeInstances) Beat(_ context.Context, _ uuid.UUID, streams []uuid.UUID) (bool, []uuid.UUID, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.beats++
+	if f.dead > 0 {
+		f.dead--
+		return false, nil, nil
+	}
+	var lost []uuid.UUID
+	for _, id := range streams {
+		if slices.Contains(f.expired, id) {
+			lost = append(lost, id)
+		}
+	}
+	return true, lost, nil
+}
+
+func (f *fakeInstances) StopInstance(_ context.Context, id uuid.UUID) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.stopped = append(f.stopped, id)
+	return nil
+}
+
+func (f *fakeInstances) Sweep(context.Context) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sweeps++
+	return 0, nil
 }
 
 func (f *fakeDataPlanes) BySerial(_ context.Context, serial string) (*repository.DataPlane, error) {
@@ -96,14 +207,17 @@ func (f *fakeDataPlanes) Seen(_ context.Context, _ uuid.UUID, c repository.Conta
 }
 
 type env struct {
-	ca     *pki.CA
-	addr   string
-	hub    *Hub
-	src    *fakeSource
-	dps    *fakeDataPlanes
-	envID  uuid.UUID
-	caPool *x509.CertPool
-	geoip  *GeoipHub
+	server   *Server
+	presence *Presence
+	inst     *fakeInstances
+	ca       *pki.CA
+	addr     string
+	hub      *Hub
+	src      *fakeSource
+	dps      *fakeDataPlanes
+	envID    uuid.UUID
+	caPool   *x509.CertPool
+	geoip    *GeoipHub
 }
 
 func start(t *testing.T) *env { return startWith(t, 0) }
@@ -111,6 +225,15 @@ func start(t *testing.T) *env { return startWith(t, 0) }
 // startWith starts a server that records a live stream's contact every
 // `heartbeat` (0: the default).
 func startWith(t *testing.T, heartbeat time.Duration) *env {
+	return startTuned(t, func(s *Server) {
+		if heartbeat > 0 {
+			s.Heartbeat = heartbeat
+		}
+	})
+}
+
+// startTuned starts a server set by tune before it serves.
+func startTuned(t *testing.T, tune func(*Server)) *env {
 	t.Helper()
 	ca, err := pki.NewCA("test CA", time.Hour)
 	if err != nil {
@@ -130,12 +253,16 @@ func startWith(t *testing.T, heartbeat time.Duration) *env {
 		dps: &fakeDataPlanes{dps: map[string]*repository.DataPlane{}}, caPool: x509.NewCertPool()}
 	e.caPool.AddCert(ca.Cert)
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsConf)))
-	server := NewServer(e.hub, e.dps, zap.NewNop())
+	e.inst = &fakeInstances{}
+	e.presence = NewPresence(e.inst, "cp-test", "test", zap.NewNop())
+	if err := e.presence.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	server := NewServer(e.hub, e.dps, e.dps, e.presence, zap.NewNop())
+	e.server = server
 	e.geoip = NewGeoipHub(&fakeGeoipSource{}, zap.NewNop())
 	server.Geoip = e.geoip
-	if heartbeat > 0 {
-		server.Heartbeat = heartbeat
-	}
+	tune(server)
 	pb.RegisterConfigDiscoveryServer(srv, server)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

@@ -208,10 +208,12 @@ func TestADeveloperIssuesTheKeyOfTheirSubscription(t *testing.T) {
 		t.Fatalf("issuing: %d %v %s", w.Code, w.Header(), w.Body)
 	}
 	issued := decode[struct {
-		Key     string `json:"key"`
-		Pending int    `json:"pending_environments"`
+		Key         string `json:"key"`
+		Pending     int    `json:"pending_environments"`
+		Unconfirmed *int   `json:"unconfirmed_environments"`
 	}](t, w)
-	if !strings.HasPrefix(issued.Key, "fo_") || issued.Pending != 0 {
+	// No capability view here: the count is answered all the same.
+	if !strings.HasPrefix(issued.Key, "fo_") || issued.Pending != 0 || issued.Unconfirmed == nil {
 		t.Fatalf("issued: %+v", issued)
 	}
 	mine := p.do(p.ana, "GET", "/my/subscriptions", nil)
