@@ -1,0 +1,2374 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+#
+# The contract of the FuseOne API Gateway admin API, version 1. The tests in
+# backend/internal/apiv1 hold the server to it: every route is here and
+# nothing else, each operation needs what it says, and every answer matches
+# its schema.
+openapi: 3.1.0
+info:
+  title: FuseOne API Gateway admin API
+  version: 1.0.0
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    The versioned admin API, for automation: CI/CD pipelines, Terraform,
+    scripts. A request authenticates with a console session or, for
+    automation, an API token, both as a bearer token:
+    `Authorization: Bearer fogw_...`.
+
+    **Permissions.** Each operation names the permission it needs in
+    `x-fuseone-permission`; one that needs none names its access in
+    `x-fuseone-access`: `public` (no credentials), `authenticated` (any
+    credentials) or `session` (a console session, never an API token). An
+    API token acts with the permissions it shares with its owner's current
+    role, and stops working while the owner is inactive. On `/auth/me`,
+    `permissions` describes what this request can do. A session also
+    receives `api_token_grants` for issuing tokens. A token cannot issue
+    other tokens.
+
+    **Environments.** Gateway resources and deployments belong to an
+    environment, which `X-Environment-ID` names. Without the header the
+    default environment is meant. A header that is not an environment ID is
+    refused with 400, and one of an environment that does not exist with
+    404: a request never falls back to the default environment.
+
+    **Errors.** Every error answers `{"error": {"code", "message"}}`. A
+    refusal (4xx) says why. A failure of the server (5xx) says no more than
+    its code; the detail is in the server's log.
+
+    **Gateway resources.** The configuration store checks what it can
+    without running them: a JSON object, its ID, the resources it names
+    (they must exist) and those still using one being deleted. The
+    gateway checks plugin configurations when it applies them, and reports
+    a revision it refuses. Global policies are platform flows on the
+    FuseOne Gateway; they are not part of version 1.0.
+
+    **Stability.** Within version 1, operations and fields are only added:
+    none is removed or changes meaning. A client must ignore fields it does
+    not know. The console's own `/api` paths are not part of this contract.
+servers:
+  - url: /api/v1
+security:
+  - bearer: []
+tags:
+  - name: Identity
+    description: Who the credentials act as.
+  - name: API tokens
+    description: Tokens that let automation act on behalf of a user.
+  - name: Environments
+    description: The environments requests name in X-Environment-ID.
+  - name: APIs
+    description: API definitions, and their deployment to environments.
+  - name: Gateway
+    description: The gateway's resources in an environment, as its configuration holds them.
+  - name: Contract
+    description: This document.
+
+paths:
+  /openapi.yaml:
+    get:
+      operationId: getContract
+      summary: This contract
+      tags: [Contract]
+      security: []
+      x-fuseone-access: public
+      responses:
+        "200":
+          description: The contract, as the server serves it.
+          content:
+            application/yaml:
+              schema:
+                type: string
+
+  /auth/me:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getMe
+      summary: The account the credentials act as
+      description: |
+        `permissions` are the permissions this request acts with: a
+        session's, or for an API token those it shares with its owner's
+        current role. `api_token_grants` are the permissions a new API token
+        can be given: those the session and the caller's current role share.
+        It is empty for an API token, which cannot create tokens, and for an
+        inactive account. The server checks a creation again.
+      tags: [Identity]
+      x-fuseone-access: authenticated
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api-tokens:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listApiTokens
+      summary: List API tokens
+      description: |
+        The caller's own tokens, or with `users:read` another user's
+        (`owner_id`). A token's secret is never listed.
+      tags: [API tokens]
+      x-fuseone-access: authenticated
+      parameters:
+        - name: owner_id
+          in: query
+          description: Another user's ID; needs users:read.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: The owner's tokens, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiTokenList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createApiToken
+      summary: Create an API token
+      description: |
+        Needs a console session: an API token cannot create tokens. Each
+        permission must be held by the session, by the caller's current role
+        and by the owner's current role; `*` only when all three hold `*`.
+        A token for another user (`owner_id`) needs `users:write`. The answer
+        is the only time the token itself is shown, with
+        `Cache-Control: no-store`.
+      tags: [API tokens]
+      x-fuseone-access: session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateApiTokenRequest"
+      responses:
+        "201":
+          description: The token, with its secret.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedApiTokenResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /api-tokens/{id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/TokenId"
+    get:
+      operationId: getApiToken
+      summary: Read an API token
+      description: The caller's own token, or with users:read another user's. Never its secret.
+      tags: [API tokens]
+      x-fuseone-access: authenticated
+      responses:
+        "200":
+          description: The token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiTokenResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: revokeApiToken
+      summary: Revoke an API token
+      description: |
+        The token stops working at once. A console session revokes the
+        caller's own tokens, and an API token itself; any other token needs
+        `users:write`. Revoking a revoked token answers it again. A token
+        the caller may not revoke is not found.
+      tags: [API tokens]
+      x-fuseone-access: authenticated
+      responses:
+        "200":
+          description: The revoked token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiTokenResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /environments:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listEnvironments
+      summary: List environments
+      tags: [Environments]
+      x-fuseone-access: authenticated
+      responses:
+        "200":
+          description: The environments.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnvironmentList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /environments/{id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/EnvironmentId"
+    get:
+      operationId: getEnvironment
+      summary: Read an environment
+      tags: [Environments]
+      x-fuseone-access: authenticated
+      responses:
+        "200":
+          description: The environment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EnvironmentResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listApis
+      summary: List API definitions
+      tags: [APIs]
+      x-fuseone-permission: apis:read
+      parameters:
+        - name: page
+          in: query
+          schema: {type: integer, minimum: 1, default: 1}
+        - name: page_size
+          in: query
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
+        - name: search
+          in: query
+          description: Part of the name or description.
+          schema: {type: string}
+        - name: sync_status
+          in: query
+          schema: {type: string}
+        - name: lifecycle_status
+          in: query
+          schema: {type: string}
+        - name: api_group_id
+          in: query
+          description: The versions of one API.
+          schema: {type: string, format: uuid}
+      responses:
+        "200":
+          description: A page of API definitions.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createApi
+      summary: Create an API definition
+      description: A draft until it is deployed to an environment.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApiDefinitionRequest"
+      responses:
+        "201":
+          description: The API definition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+    get:
+      operationId: getApi
+      summary: Read an API definition
+      tags: [APIs]
+      x-fuseone-permission: apis:read
+      responses:
+        "200":
+          description: The API definition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: updateApi
+      summary: Replace an API definition
+      description: Its deployments change when it is deployed again.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApiDefinitionRequest"
+      responses:
+        "200":
+          description: The API definition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteApi
+      summary: Delete an API definition
+      description: Removes it, and what its deployments made, from every environment.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/deploy:
+    parameters:
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    post:
+      operationId: deployApi
+      summary: Deploy an API definition to an environment
+      description: |
+        Writes the gateway resources the definition makes in the environment
+        X-Environment-ID names. A definition the gateway cannot run (a
+        policy whose plugin it does not run, a GraphQL filter it cannot
+        apply) or whose resources the gateway configuration refuses (a list
+        that does not exist, for one) is answered with 422 and the reason.
+        A draft with a field of the wrong type for deployment returns
+        422 with code `INVALID_DEFINITION`.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      responses:
+        "200":
+          description: The API definition, deployed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/deployments:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+    get:
+      operationId: listApiDeployments
+      summary: List an API definition's deployments
+      tags: [APIs]
+      x-fuseone-permission: apis:read
+      responses:
+        "200":
+          description: Its deployments, one per environment.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDeploymentList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/routes:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listRoutes
+      summary: List routes
+      description: A route matches requests (uri, host, methods) and sends them to an upstream or a service, through its plugins.
+      tags: [Gateway]
+      x-fuseone-permission: routes:read
+      responses:
+        "200":
+          description: The environment's routes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createRoute
+      summary: Create a route
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: routes:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/routes/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getRoute
+      summary: Read a route
+      tags: [Gateway]
+      x-fuseone-permission: routes:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putRoute
+      summary: Create or replace a route
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: routes:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchRoute
+      summary: Change part of a route
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: routes:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteRoute
+      summary: Delete a route
+      tags: [Gateway]
+      x-fuseone-permission: routes:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/services:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listServices
+      summary: List services
+      description: A service holds an upstream and plugins that its routes share.
+      tags: [Gateway]
+      x-fuseone-permission: services:read
+      responses:
+        "200":
+          description: The environment's services.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createService
+      summary: Create a service
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: services:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/services/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getService
+      summary: Read a service
+      tags: [Gateway]
+      x-fuseone-permission: services:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putService
+      summary: Create or replace a service
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: services:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchService
+      summary: Change part of a service
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: services:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteService
+      summary: Delete a service
+      tags: [Gateway]
+      x-fuseone-permission: services:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/upstreams:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listUpstreams
+      summary: List upstreams
+      description: An upstream is the set of nodes requests are balanced to, with its health checks.
+      tags: [Gateway]
+      x-fuseone-permission: upstreams:read
+      responses:
+        "200":
+          description: The environment's upstreams.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createUpstream
+      summary: Create a upstream
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: upstreams:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/upstreams/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getUpstream
+      summary: Read a upstream
+      tags: [Gateway]
+      x-fuseone-permission: upstreams:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putUpstream
+      summary: Create or replace a upstream
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: upstreams:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchUpstream
+      summary: Change part of a upstream
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: upstreams:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteUpstream
+      summary: Delete a upstream
+      tags: [Gateway]
+      x-fuseone-permission: upstreams:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/consumers:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listConsumers
+      summary: List consumers
+      description: A consumer is a caller of APIs, with its credentials (plugins such as key-auth) and its group (plan).
+      tags: [Gateway]
+      x-fuseone-permission: consumers:read
+      responses:
+        "200":
+          description: The environment's consumers.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createConsumer
+      summary: Create a consumer
+      description: The username is the consumer ID. Creation refuses an existing username.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConsumerBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/consumers/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getConsumer
+      summary: Read a consumer
+      tags: [Gateway]
+      x-fuseone-permission: consumers:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putConsumer
+      summary: Create or replace a consumer
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ConsumerBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchConsumer
+      summary: Change part of a consumer
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteConsumer
+      summary: Delete a consumer
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/consumer-groups:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listConsumerGroups
+      summary: List consumer groups
+      description: A consumer group holds plugins its consumers share; the developer portal's plans are consumer groups.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:read
+      responses:
+        "200":
+          description: The environment's consumer groups.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createConsumerGroup
+      summary: Create a consumer group
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/consumer-groups/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getConsumerGroup
+      summary: Read a consumer group
+      tags: [Gateway]
+      x-fuseone-permission: consumers:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putConsumerGroup
+      summary: Create or replace a consumer group
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchConsumerGroup
+      summary: Change part of a consumer group
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteConsumerGroup
+      summary: Delete a consumer group
+      tags: [Gateway]
+      x-fuseone-permission: consumers:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/ssls:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listCertificates
+      summary: List certificates
+      description: A certificate and its key, served for its SNIs. The key is never answered back.
+      tags: [Gateway]
+      x-fuseone-permission: ssl:read
+      responses:
+        "200":
+          description: The environment's certificates.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createCertificate
+      summary: Create a certificate
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: ssl:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/ssls/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getCertificate
+      summary: Read a certificate
+      tags: [Gateway]
+      x-fuseone-permission: ssl:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putCertificate
+      summary: Create or replace a certificate
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: ssl:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchCertificate
+      summary: Change part of a certificate
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: ssl:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteCertificate
+      summary: Delete a certificate
+      tags: [Gateway]
+      x-fuseone-permission: ssl:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/plugin-configs:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listPluginConfigs
+      summary: List plugin configs
+      description: A plugin config is a set of plugins that routes reference by plugin_config_id.
+      tags: [Gateway]
+      x-fuseone-permission: plugins:read
+      responses:
+        "200":
+          description: The environment's plugin configs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createPluginConfig
+      summary: Create a plugin config
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: plugins:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/plugin-configs/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getPluginConfig
+      summary: Read a plugin config
+      tags: [Gateway]
+      x-fuseone-permission: plugins:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putPluginConfig
+      summary: Create or replace a plugin config
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: plugins:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchPluginConfig
+      summary: Change part of a plugin config
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: plugins:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deletePluginConfig
+      summary: Delete a plugin config
+      tags: [Gateway]
+      x-fuseone-permission: plugins:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/stream-routes:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listStreamRoutes
+      summary: List stream routes
+      description: A stream route proxies TCP or UDP traffic on a port to an upstream.
+      tags: [Gateway]
+      x-fuseone-permission: stream_routes:read
+      responses:
+        "200":
+          description: The environment's stream routes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createStreamRoute
+      summary: Create a stream route
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
+      tags: [Gateway]
+      x-fuseone-permission: stream_routes:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "201":
+          description: The resource created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /gateway/stream-routes/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ResourceId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getStreamRoute
+      summary: Read a stream route
+      tags: [Gateway]
+      x-fuseone-permission: stream_routes:read
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: putStreamRoute
+      summary: Create or replace a stream route
+      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      tags: [Gateway]
+      x-fuseone-permission: stream_routes:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: patchStreamRoute
+      summary: Change part of a stream route
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      tags: [Gateway]
+      x-fuseone-permission: stream_routes:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GatewayResourceBody"
+      responses:
+        "200":
+          description: The resource.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GatewayResourceResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteStreamRoute
+      summary: Delete a stream route
+      tags: [Gateway]
+      x-fuseone-permission: stream_routes:write
+      responses:
+        "200":
+          description: Deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "502":
+          $ref: "#/components/responses/GatewayUnavailable"
+        "500":
+          $ref: "#/components/responses/InternalError"
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: A console session's token, or an API token (fogw_...).
+  parameters:
+    EnvironmentHeader:
+      name: X-Environment-ID
+      in: header
+      required: false
+      description: |
+        Every authenticated operation checks this header if present.
+        Supply one hyphenated UUID. Empty, repeated or malformed values
+        return 400. An unknown environment returns 404. Gateway resources
+        and deployment writes use the selected environment, or the default
+        when the header is absent. Other operations keep their usual scope.
+      schema:
+        type: string
+        format: uuid
+    TokenId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    EnvironmentId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ApiId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ResourceId:
+      name: id
+      in: path
+      required: true
+      description: The resource ID as one URL-encoded path segment. Encode literal percent signs, question marks and number signs.
+      schema:
+        type: string
+        minLength: 1
+  responses:
+    BadRequest:
+      description: The request is not valid; the message says why.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: No credentials, or credentials that are not valid any more.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Forbidden:
+      description: The credentials lack what the operation needs.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: What the request names does not exist.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Conflict:
+      description: The request conflicts with the current state; the message says why.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unprocessable:
+      description: The draft has an invalid field type or the gateway refused the deployment.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    InternalError:
+      description: The server failed. The answer says no more; the detail is in its log.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    GatewayUnavailable:
+      description: The gateway configuration could not be reached. The request may be retried.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              description: Stable, for programs, such as FORBIDDEN or NOT_FOUND.
+            message:
+              type: string
+              description: For people.
+            details: {}
+    Timestamp:
+      type: string
+      format: date-time
+    Permission:
+      type: string
+      description: "`{resource}:read`, `{resource}:write`, or `*` for all."
+      pattern: '^(\*|[a-z][a-z0-9_]*:[a-z]+)$'
+    MessageResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [message]
+          properties:
+            message:
+              type: string
+    Me:
+      type: object
+      required: [id, username, display_name, role_id, is_active, totp_enabled, created_at, updated_at, permissions, api_token_grants]
+      properties:
+        id: {type: string, format: uuid}
+        username: {type: string}
+        email: {type: string}
+        display_name: {type: string}
+        role_id: {type: string, format: uuid}
+        role_name: {type: string}
+        is_active: {type: boolean}
+        avatar_url: {type: string}
+        totp_enabled: {type: boolean}
+        last_login_at: {$ref: "#/components/schemas/Timestamp"}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+        permissions:
+          type: array
+          description: |
+            What this request acts with: the session's permissions, or for
+            an API token those it shares with its owner's current role.
+          items: {$ref: "#/components/schemas/Permission"}
+        api_token_grants:
+          type: array
+          description: |
+            What a new API token can be given: the permissions the session
+            and the caller's current role share. Empty for an API token and
+            for an inactive account.
+          items: {$ref: "#/components/schemas/Permission"}
+    MeResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/Me"}
+    ApiToken:
+      type: object
+      required: [id, name, description, owner_id, owner_username, prefix, permissions, expires_at, created_at, status]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: string}
+        owner_id: {type: string, format: uuid}
+        owner_username: {type: string}
+        created_by: {type: string, format: uuid}
+        prefix:
+          type: string
+          description: The start of the token, to recognize it; never enough to use it.
+        permissions:
+          type: array
+          description: The permissions it was given. It acts with those its owner's current role still holds.
+          items: {$ref: "#/components/schemas/Permission"}
+        expires_at: {$ref: "#/components/schemas/Timestamp"}
+        last_used_at: {$ref: "#/components/schemas/Timestamp"}
+        last_used_ip: {type: string}
+        revoked_at: {$ref: "#/components/schemas/Timestamp"}
+        revoked_by: {type: string, format: uuid}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        status:
+          type: string
+          enum: [active, expired, revoked]
+    ApiTokenResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ApiToken"}
+    ApiTokenList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/ApiToken"}
+    CreateApiTokenRequest:
+      type: object
+      required: [name, permissions, expires_at]
+      properties:
+        name:
+          type: string
+          description: Spaces around it are dropped.
+          minLength: 1
+          maxLength: 100
+        description:
+          type: string
+          maxLength: 500
+        permissions:
+          type: array
+          description: A permission listed twice is given once.
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/Permission"}
+        expires_at:
+          $ref: "#/components/schemas/Timestamp"
+          description: In the future, and at most 366 days away.
+        owner_id:
+          type: string
+          format: uuid
+          description: The user the token acts as; the caller by default. Another user needs users:write.
+    CreatedApiTokenResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          allOf:
+            - $ref: "#/components/schemas/ApiToken"
+            - type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                  description: The token. It is shown only here; keep it as a secret.
+                  pattern: '^fogw_[A-Za-z0-9_-]{43}$'
+    Environment:
+      type: object
+      required: [id, name, slug, description, color, sort_order, is_default, metrics_url, engine, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        slug: {type: string}
+        description: {type: string}
+        color: {type: string}
+        sort_order: {type: integer}
+        is_default:
+          type: boolean
+          description: The environment a request without X-Environment-ID acts on.
+        metrics_url: {type: string}
+        engine: {type: string}
+        created_by: {type: string, format: uuid}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+    EnvironmentResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/Environment"}
+    EnvironmentList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/Environment"}
+    ApiDefinitionRequest:
+      type: object
+      required: [name, definition]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        description:
+          type: string
+        definition:
+          type: object
+          description: The API's definition, as the console's editor makes it (endpoint, flows, policies).
+    ApiDefinition:
+      type: object
+      required: [id, name, description, definition, sync_status, route_ids, created_at, updated_at, version, api_group_id, lifecycle_status]
+      properties:
+        id: {type: string, format: uuid}
+        name: {type: string}
+        description: {type: string}
+        definition: {type: object}
+        sync_status:
+          type: string
+          description: draft, synced or out_of_sync.
+        service_id: {type: string}
+        route_ids:
+          type: [array, "null"]
+          items: {type: string}
+        created_by: {type: string, format: uuid}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+        deployed_at: {$ref: "#/components/schemas/Timestamp"}
+        version: {type: string}
+        api_group_id:
+          type: string
+          format: uuid
+          description: Shared by the versions of one API.
+        cloned_from_id: {type: string, format: uuid}
+        lifecycle_status: {type: string}
+        sunset_date: {$ref: "#/components/schemas/Timestamp"}
+    ApiDefinitionResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ApiDefinition"}
+    ApiDefinitionPage:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/ApiDefinition"}
+        meta:
+          type: object
+          required: [total, page, page_size]
+          properties:
+            total: {type: integer, minimum: 0}
+            page: {type: integer, minimum: 1}
+            page_size: {type: integer, minimum: 1, maximum: 100}
+    ApiDeployment:
+      type: object
+      required: [id, api_definition_id, environment_id, route_ids, sync_status, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        api_definition_id: {type: string, format: uuid}
+        environment_id: {type: string, format: uuid}
+        service_id: {type: string}
+        route_ids:
+          type: [array, "null"]
+          items: {type: string}
+        sync_status: {type: string}
+        deployed_at: {$ref: "#/components/schemas/Timestamp"}
+        deployed_by: {type: string, format: uuid}
+        definition_snapshot:
+          type: object
+          description: The definition as it was deployed.
+        promotion_request_id: {type: string, format: uuid}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+    ApiDeploymentList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/ApiDeployment"}
+    GatewayResourceBody:
+      type: object
+      description: |
+        The store checks the object and its resource references.
+        A successful write records configuration. The data plane validates
+        plugin configuration when it applies the revision.
+    ConsumerBody:
+      type: object
+      required: [username]
+      properties:
+        username:
+          type: string
+          minLength: 1
+          pattern: '^[^/]+$'
+          description: The consumer ID. On PUT this must match the path ID.
+    GatewayResource:
+      type: object
+      required: [key, value]
+      properties:
+        key:
+          type: string
+          description: Where the gateway configuration keeps it.
+        value:
+          type: object
+          required: [id]
+          properties:
+            id: {type: string}
+            create_time: {type: integer}
+            update_time: {type: integer}
+    GatewayResourceResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/GatewayResource"}
+    GatewayResourceList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [list, total]
+          properties:
+            list:
+              type: array
+              items: {$ref: "#/components/schemas/GatewayResource"}
+            total: {type: integer, minimum: 0}

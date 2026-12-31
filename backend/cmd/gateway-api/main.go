@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.uber.org/zap"
 
+	"github.com/fuseone/api-gateway/internal/apiv1"
 	"github.com/fuseone/api-gateway/internal/config"
 	"github.com/fuseone/api-gateway/internal/database"
 	"github.com/fuseone/api-gateway/internal/handler"
@@ -402,7 +403,21 @@ func main() {
 
 	// Authenticated endpoints
 	// A console session or an API token (automation acting as its owner).
-	api := r.Group("/api", middleware.RequireAuthOrToken(cfg.Auth.JWTSecret, apiTokenRepo, logger), middleware.EnvironmentContext())
+	authOrToken := middleware.RequireAuthOrToken(cfg.Auth.JWTSecret, apiTokenRepo, logger)
+	apiTokenHandler := handler.NewAPITokenHandler(apiTokenRepo, auditLogger, logger)
+
+	// The versioned admin API, for automation (api/openapi/v1.yaml).
+	apiv1.Mount(r, authOrToken, apiv1.Deps{
+		Auth:     authHandler,
+		Tokens:   apiTokenHandler,
+		APIs:     apiDefHandler,
+		Envs:     envRepo,
+		Registry: registry,
+		Audit:    auditLogger,
+		Logger:   logger,
+	})
+
+	api := r.Group("/api", authOrToken, middleware.EnvironmentContext())
 	{
 		api.GET("/auth/me", authHandler.Me)
 		// One's own account takes a person's session, not an API token.
@@ -415,7 +430,7 @@ func main() {
 		account.POST("/oauth/:provider/link", oauthAuthHandler.Link)
 
 		// API tokens
-		handler.RegisterAPITokenRoutes(api, handler.NewAPITokenHandler(apiTokenRepo, auditLogger, logger))
+		handler.RegisterAPITokenRoutes(api, apiTokenHandler)
 
 		// Environments
 		envs := api.Group("/environments")

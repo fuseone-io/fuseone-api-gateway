@@ -32,13 +32,49 @@ const (
 // APITokenHandler manages API tokens: automation calling the admin API on
 // behalf of a user, its owner.
 type APITokenHandler struct {
-	tokens  *repository.APITokenRepository
-	auditor *middleware.AuditLogger
-	logger  *zap.Logger
+	tokens    *repository.APITokenRepository
+	auditor   *middleware.AuditLogger
+	logger    *zap.Logger
+	versioned bool
 }
 
 func NewAPITokenHandler(tokens *repository.APITokenRepository, auditor *middleware.AuditLogger, logger *zap.Logger) *APITokenHandler {
 	return &APITokenHandler{tokens: tokens, auditor: auditor, logger: logger}
+}
+
+// Versioned applies the request schema for automation to a separate copy.
+func (h *APITokenHandler) Versioned() *APITokenHandler {
+	if h == nil {
+		return nil
+	}
+	v1 := *h
+	v1.versioned = true
+	return &v1
+}
+
+func (h *APITokenHandler) bindCreate(c *gin.Context, req *model.CreateAPITokenRequest) error {
+	if !h.versioned {
+		return c.ShouldBindJSON(req)
+	}
+	var owner *string
+	if err := bindV1Object(c, map[string]any{
+		"name": &req.Name, "description": &req.Description, "permissions": &req.Permissions,
+		"expires_at": &req.ExpiresAt, "owner_id": &owner,
+	}); err != nil {
+		return err
+	}
+	// maxLength applies to the supplied string, before trimming.
+	if utf8.RuneCountInString(req.Name) > apiTokenNameMax || utf8.RuneCountInString(req.Description) > apiTokenDescriptionMax {
+		return errors.New("invalid token name or description length")
+	}
+	if owner != nil {
+		id, err := uuid.Parse(*owner)
+		if err != nil || len(*owner) != 36 {
+			return errors.New("invalid owner_id")
+		}
+		req.OwnerID = &id
+	}
+	return nil
 }
 
 // RegisterAPITokenRoutes serves /api-tokens under the admin API. Creating
@@ -66,7 +102,7 @@ func badRequest(c *gin.Context, message string) {
 func (h *APITokenHandler) Create(c *gin.Context) {
 	caller, _ := middleware.GetUserID(c)
 	var req model.CreateAPITokenRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := h.bindCreate(c, &req); err != nil {
 		badRequest(c, "invalid request body")
 		return
 	}

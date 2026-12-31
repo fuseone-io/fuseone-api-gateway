@@ -19,12 +19,43 @@ import (
 )
 
 type ApiDefinitionHandler struct {
-	svc   *service.ApiDefinitionService
-	audit *middleware.AuditLogger
+	svc       *service.ApiDefinitionService
+	audit     *middleware.AuditLogger
+	versioned bool
 }
 
 func NewApiDefinitionHandler(svc *service.ApiDefinitionService, audit *middleware.AuditLogger) *ApiDefinitionHandler {
 	return &ApiDefinitionHandler{svc: svc, audit: audit}
+}
+
+// Versioned keeps the console's binding rules separate from the v1 schema.
+func (h *ApiDefinitionHandler) Versioned() *ApiDefinitionHandler {
+	if h == nil {
+		return nil
+	}
+	v1 := *h
+	v1.versioned = true
+	return &v1
+}
+
+// An API write in v1 is a single object. Read exact JSON field names and
+// keep the definition as raw JSON so numbers retain their original precision.
+func (h *ApiDefinitionHandler) bindDefinition(c *gin.Context, req *model.CreateApiDefinitionRequest) error {
+	if !h.versioned {
+		return c.ShouldBindJSON(req)
+	}
+	if err := bindV1Object(c, map[string]any{
+		"name": &req.Name, "description": &req.Description, "definition": &req.Definition,
+	}); err != nil {
+		return err
+	}
+	if req.Name == "" {
+		return errors.New("name must be a non-empty string")
+	}
+	if len(req.Definition) == 0 || req.Definition[0] != '{' {
+		return errors.New("definition must be an object")
+	}
+	return nil
 }
 
 // auditDetails wraps a plain string in JSON so it can be stored in the JSONB `details` column.
@@ -78,7 +109,7 @@ func (h *ApiDefinitionHandler) Get(c *gin.Context) {
 
 func (h *ApiDefinitionHandler) Create(c *gin.Context) {
 	var req model.CreateApiDefinitionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := h.bindDefinition(c, &req); err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
@@ -102,7 +133,7 @@ func (h *ApiDefinitionHandler) Update(c *gin.Context) {
 	}
 
 	var req model.UpdateApiDefinitionRequest
-	if err := c.ShouldBindJSON(&req); err != nil {
+	if err := h.bindDefinition(c, (*model.CreateApiDefinitionRequest)(&req)); err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
 		return
 	}
@@ -131,12 +162,27 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 
 	userID, _ := middleware.GetUserID(c)
 	def, err := h.svc.Deploy(c.Request.Context(), id, middleware.GetEnvironmentID(c), &userID)
+	if errors.Is(err, service.ErrApiNotFound) {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
+		return
+	}
+	if h.versioned && errors.Is(err, service.ErrDefinitionShape) {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("INVALID_DEFINITION", "The API definition contains a field of the wrong type"))
+		return
+	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
 		return
 	}
 	if errors.Is(err, service.ErrGraphQLMatchInvalid) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
+		return
+	}
+	// The gateway refused what the API makes of the definition: the
+	// definition is to be fixed, and the refusal says why.
+	var refused *service.GatewayError
+	if errors.As(err, &refused) && refused.Status >= 400 && refused.Status < 500 {
+		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GATEWAY_REFUSED", refused.Message))
 		return
 	}
 	if err != nil {
@@ -159,6 +205,10 @@ func (h *ApiDefinitionHandler) Delete(c *gin.Context) {
 	if err := h.svc.Delete(c.Request.Context(), id); err != nil {
 		if errors.Is(err, service.ErrConcurrentDeployment) {
 			c.JSON(http.StatusConflict, model.NewErrorResponse("CONCURRENT_DEPLOYMENT", err.Error()))
+			return
+		}
+		if errors.Is(err, service.ErrApiNotFound) {
+			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
 			return
 		}
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
@@ -347,6 +397,10 @@ func (h *ApiDefinitionHandler) ListDeployments(c *gin.Context) {
 	}
 
 	deployments, err := h.svc.ListDeployments(c.Request.Context(), id)
+	if errors.Is(err, service.ErrApiNotFound) {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
 		return

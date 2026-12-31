@@ -115,7 +115,7 @@ func refuseInvalidGraphQLMatch(definition json.RawMessage) error {
 		} `json:"flows"`
 	}
 	if err := json.Unmarshal(definition, &def); err != nil {
-		return fmt.Errorf("parsing definition: %w", err)
+		return fmt.Errorf("%w: %w", ErrDefinitionShape, err)
 	}
 	for _, f := range def.Flows {
 		// Publication reads the case-sensitive map key "graphql". A struct

@@ -1,0 +1,54 @@
+# Copyright 2026 FuseOne
+# SPDX-License-Identifier: Apache-2.0
+name: admin API contract
+
+# /api/v1 is held to backend/api/openapi/v1.yaml: its routes, what each
+# needs, and every answer, on a throwaway database.
+on:
+  push:
+    branches: [main]
+    paths: ['backend/**', '.github/workflows/api-contract.yml']
+  pull_request:
+    paths: ['backend/**', '.github/workflows/api-contract.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  contract:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    defaults:
+      run:
+        # bash -eo pipefail: a failing go test fails the step through tee
+        shell: bash
+        working-directory: backend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Contract tests
+        env:
+          TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres?sslmode=disable
+        # a test skipped for want of the database would pass for nothing
+        run: |
+          go test -count=1 -v ./internal/apiv1/... | tee contract.log
+          go test -count=1 -v ./internal/handler -run '^TestApiDefinitionRefusalsAreTheClients$' | tee -a contract.log
+          grep -q '^--- PASS: TestApiDefinitionRefusalsAreTheClients ' contract.log
+          if grep -q -- '--- SKIP' contract.log; then echo "a contract test was skipped"; exit 1; fi
