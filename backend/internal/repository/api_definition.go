@@ -369,3 +369,12 @@ func (r *ApiDefinitionRepository) GetActiveVersionInGroup(ctx context.Context, a
 	}
 	return d, nil
 }
+
+// OpenPlans counts the API's plans that keep it from being deleted: any
+// plan published once and not closed.
+func (r *ApiDefinitionRepository) OpenPlans(ctx context.Context, id uuid.UUID) (int, error) {
+	var n int
+	err := r.pool.QueryRow(ctx, `SELECT COUNT(*) FROM plans WHERE api_definition_id = $1
+		AND status <> 'closed' AND (status <> 'staging' OR published_once)`, id).Scan(&n)
+	return n, err
+}
