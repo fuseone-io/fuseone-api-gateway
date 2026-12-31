@@ -70,7 +70,13 @@ func (f *planFixture) configRevision(env uuid.UUID) int64 {
 // stored reads the projected resources of env, kind -> id -> value.
 func (f *planFixture) stored(env uuid.UUID) map[string]map[string]json.RawMessage {
 	f.t.Helper()
-	rows, err := f.pool.Query(f.ctx, `SELECT kind, resource_id, value FROM gateway_resources
+	// Permit the regression suite to run before and after moving the
+	// projection out of the table the previous CP streams verbatim.
+	table := "plan_projection_resources"
+	if f.int("SELECT count(*) WHERE to_regclass('plan_projection_resources') IS NULL") != 0 {
+		table = "gateway_resources"
+	}
+	rows, err := f.pool.Query(f.ctx, `SELECT kind, resource_id, value FROM `+table+`
 		WHERE environment_id = $1 AND kind = ANY($2)`, env, repository.PlanKinds)
 	if err != nil {
 		f.t.Fatal(err)
@@ -446,7 +452,7 @@ func TestProjectionTooLargeStoresNothing(t *testing.T) {
 }
 
 // What else governs access advances the generation of its environment
-// alone: adhering, the deployed pairs, the API's plan settings, and a
+// alone: adhering, the deployed pairs, and a
 // redeploy in plans mode, which also moves the deployment revision. A
 // legacy redeploy moves the revision only.
 func TestDeploymentChangesAdvanceTheirEnvironment(t *testing.T) {
@@ -488,9 +494,16 @@ func TestDeploymentChangesAdvanceTheirEnvironment(t *testing.T) {
 	if f.int(`SELECT revision FROM api_deployments WHERE id = $1`, dep) != rev+1 {
 		t.Fatal("the revision was written directly")
 	}
-	step("the plan settings", func() {
-		f.exec(`INSERT INTO api_plan_settings (api_definition_id, key_header) VALUES ($1, 'x-key')`, f.api)
+	// Draft settings take effect only when deployed in the target environment.
+	was := f.desired(f.hml)
+	f.exec(`INSERT INTO api_plan_settings (api_definition_id, key_header) VALUES ($1, 'x-key')`, f.api)
+	if f.desired(f.hml) != was || f.desired(f.prd) != prd {
+		t.Fatal("draft settings advanced a deployed environment")
+	}
+	step("deployment of plan settings", func() {
+		f.exec(`UPDATE api_deployments SET deployed_at=deployed_at+interval '1 second' WHERE id=$1`, dep)
 	})
+	rev++
 	step("leaving", func() {
 		f.exec(`DELETE FROM api_plan_adhesions WHERE api_definition_id = $1 AND environment_id = $2`, f.api, f.hml)
 	})
