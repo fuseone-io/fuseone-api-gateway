@@ -64,8 +64,12 @@ info:
     changes nothing: a gateway resource keeps its `update_time` and the
     environment its revision, so the gateway is not sent the configuration
     again, and an API definition keeps its `updated_at` and `sync_status`
-    and is not recorded in the audit log. A pipeline can therefore apply
-    its whole desired state on every run. Gateway resources are created or
+    and retains its published IDs on an unchanged write by slug. Successful
+    PUT and PATCH requests that change nothing leave no update audit entry.
+    Database JSON equality applies to API definitions. Gateway numbers retain
+    the fractional scale stored by PostgreSQL (1 and 1.0 differ, 1e-4 and
+    0.0001 agree). A pipeline can apply its whole desired state on every run.
+    Gateway resources are created or
     replaced under an ID the client chooses with `PUT /gateway/{kind}/{id}`,
     in the environment `X-Environment-ID` names. API definitions are global:
     a client chooses a slug for one with `PUT /apis/by-slug/{slug}`.
@@ -707,7 +711,10 @@ paths:
         deployed (`serviceId`, and each flow's `routeIds` and `routeId`,
         matched by the flow's `id`) wherever the body leaves them out, so a
         client may send its definition without them and a later deployment
-        reuses the same routes. Deploy with `POST /apis/{id}/deploy`.
+        reuses the same routes in that environment. If present, `flows` must
+        be an array and each flow must have a unique non-empty string `id`.
+        Keep it stable when editing or reordering flows. Deploy with
+        `POST /apis/{id}/deploy`.
       tags: [APIs]
       x-fuseone-permission: apis:write
       requestBody:
@@ -715,7 +722,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ApiDefinitionRequest"
+              $ref: "#/components/schemas/ApiSlugRequest"
       responses:
         "200":
           description: The API definition, replaced or already as sent.
@@ -2754,6 +2761,22 @@ components:
         data:
           type: array
           items: {$ref: "#/components/schemas/Environment"}
+    ApiSlugRequest:
+      allOf:
+        - $ref: "#/components/schemas/ApiDefinitionRequest"
+        - type: object
+          properties:
+            definition:
+              type: object
+              properties:
+                flows:
+                  type: array
+                  description: Each id must be unique within this array.
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id: {type: string, minLength: 1}
     ApiDefinitionRequest:
       type: object
       required: [name, definition]

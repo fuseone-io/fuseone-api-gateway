@@ -366,7 +366,7 @@ func (h *GatewaySecretManagerHandler) save(c *gin.Context, create bool) {
 		conf["desc"] = strings.TrimSpace(req.Desc)
 	}
 	body, _ := json.Marshal(conf)
-	result, err := client.CreateWithID(c.Request.Context(), "secrets/"+typ, name, body)
+	result, changed, err := client.WriteResource(c.Request.Context(), http.MethodPut, "secrets/"+typ, name, body)
 	details := fmt.Sprintf(`{"type":%q,"name":%q}`, typ, name)
 	action, status := "UPDATE", http.StatusOK
 	if create {
@@ -377,7 +377,9 @@ func (h *GatewaySecretManagerHandler) save(c *gin.Context, create bool) {
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse("GATEWAY_ERROR", err.Error()))
 		return
 	}
-	h.audit.LogSuccess(c, action, "secret_manager", &id, details)
+	if changed {
+		h.audit.LogSuccess(c, action, "secret_manager", &id, details)
+	}
 	var node service.APISIXSingleResponse
 	var saved map[string]any
 	if json.Unmarshal(result, &node) != nil || json.Unmarshal(node.Value, &saved) != nil {

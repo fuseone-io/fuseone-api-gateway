@@ -4,7 +4,6 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"go.uber.org/zap"
 
+	"github.com/fuseone/api-gateway/internal/jsonvalue"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/google/uuid"
@@ -82,15 +82,7 @@ func (s *ApiDefinitionService) Update(ctx context.Context, id uuid.UUID, req *mo
 // changed: what is stored, sent again, leaves it as it is, in sync with its
 // deployments if it was. Nil when there is no such definition.
 func (s *ApiDefinitionService) Replace(ctx context.Context, id uuid.UUID, req *model.UpdateApiDefinitionRequest) (*model.ApiDefinition, bool, error) {
-	changed, err := s.repo.Replace(ctx, id, req.Name, req.Description, req.Definition)
-	if err != nil {
-		return nil, false, err
-	}
-	d, err := s.repo.GetByID(ctx, id)
-	if d == nil {
-		changed = false
-	}
-	return d, changed, err
+	return s.repo.Replace(ctx, id, req.Name, req.Description, req.Definition)
 }
 
 // GetBySlug is the definition the slug names, or nil.
@@ -115,9 +107,7 @@ func (s *ApiDefinitionService) UpsertBySlug(ctx context.Context, slug string, re
 func keepPublishedIDs(stored, sent json.RawMessage) (json.RawMessage, error) {
 	decode := func(raw json.RawMessage) map[string]any {
 		var m map[string]any
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		if dec.Decode(&m) != nil {
+		if jsonvalue.Decode(raw, &m) != nil {
 			return nil
 		}
 		return m
@@ -443,12 +433,13 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		Labels    map[string]string `json:"labels"`
 	}
 
-	if err := json.Unmarshal(definition, &def); err != nil {
+	if err := jsonvalue.Decode(definition, &def); err != nil {
 		return fmt.Errorf("%w: %w", ErrDefinitionShape, err)
 	}
 
 	// The routes this environment holds from its last deployment, read
 	// before anything is written to the gateway.
+	var localRoutes map[string]map[string]string
 	var envRouteIDs []string
 	var envServiceID string
 	if s.deployRepo != nil && envID != uuid.Nil {
@@ -458,6 +449,17 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		}
 		if prev != nil && prev.ServiceID != nil {
 			envServiceID = *prev.ServiceID
+		}
+		if existing.Slug != nil && prev != nil {
+			localRoutes = deploymentRoutes(prev.DefinitionSnapshot)
+			// A legacy edit by ID can still leave ambiguous flow IDs.
+			seen := make(map[string]bool, len(def.Flows))
+			for _, f := range def.Flows {
+				if seen[f.ID] {
+					delete(localRoutes, f.ID)
+				}
+				seen[f.ID] = true
+			}
 		}
 		if prev != nil && len(prev.RouteIDs) > 0 {
 			if err := json.Unmarshal(prev.RouteIDs, &envRouteIDs); err != nil {
@@ -665,6 +667,11 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 			}
 
 			priorID := existingRouteIDs[strat.key]
+			// A colliding ID on another target can leave that target's
+			// replacement in the global editor. Reuse only IDs owned here.
+			if local := localRoutes[flow.ID][strat.key]; local != "" && oldRouteIDs[local] && !oldRouteIDs[priorID] {
+				priorID = local
+			}
 			routeID, err := publishResource(ctx, client, "routes", priorID, oldRouteIDs[priorID], routePayload)
 			if err != nil {
 				return fmt.Errorf("publishing route (%s): %w", strat.key, err)
@@ -702,6 +709,32 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		return nil
 	}
 	return s.repo.SavePublishedIDs(ctx, envID, id, existing.UpdatedAt, definition, updatedDef, serviceID, allNewRouteIDs)
+}
+
+// deploymentRoutes indexes the destination's last snapshot by flow and
+// strategy. Never infer an association by position or from a duplicate.
+func deploymentRoutes(snapshot json.RawMessage) map[string]map[string]string {
+	var prev struct {
+		Flows []struct {
+			ID     string            `json:"id"`
+			Routes map[string]string `json:"routeIds"`
+		} `json:"flows"`
+	}
+	if json.Unmarshal(snapshot, &prev) != nil {
+		return nil
+	}
+	ids := make(map[string]map[string]string, len(prev.Flows))
+	for _, f := range prev.Flows {
+		if f.ID == "" {
+			continue
+		}
+		if _, duplicate := ids[f.ID]; duplicate {
+			ids[f.ID] = nil
+			continue
+		}
+		ids[f.ID] = f.Routes
+	}
+	return ids
 }
 
 // resolveVersionedURI builds a path-versioned URI: /{version}{contextPath}{flowURI}
@@ -1279,7 +1312,7 @@ func splitKey(key string) []string {
 // updateDefinitionWithRouteIDs writes serviceId and per-flow routeId/routeIds into the definition JSON.
 func updateDefinitionWithRouteIDs(definition json.RawMessage, serviceID string, flowMappings []flowRouteMapping) json.RawMessage {
 	var defMap map[string]interface{}
-	if err := json.Unmarshal(definition, &defMap); err != nil {
+	if err := jsonvalue.Decode(definition, &defMap); err != nil {
 		return definition
 	}
 

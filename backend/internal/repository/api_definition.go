@@ -147,7 +147,7 @@ func (r *ApiDefinitionRepository) Create(ctx context.Context, d *model.ApiDefini
 // none did. A deployed definition that changes is out of sync with its
 // deployments; any other is a draft.
 const replaceDefinition = `UPDATE api_definitions
-	SET name = $2, description = $3, definition = $4, updated_at = NOW(),
+	SET name = $2, description = $3, definition = $4, updated_at = clock_timestamp(),
 	    sync_status = CASE WHEN sync_status IN ('synced', 'out_of_sync') THEN 'out_of_sync' ELSE 'draft' END
 	WHERE id = $1 AND (name, description, definition) IS DISTINCT FROM ($2, $3, $4::jsonb)
 	RETURNING ` + apiDefColumns
@@ -167,15 +167,21 @@ func (r *ApiDefinitionRepository) Update(ctx context.Context, id uuid.UUID, name
 // Replace replaces the definition with id, and tells whether anything
 // changed: a write of what is stored leaves it, its status and its
 // updated_at as they are.
-func (r *ApiDefinitionRepository) Replace(ctx context.Context, id uuid.UUID, name, description string, definition json.RawMessage) (bool, error) {
-	_, err := scanApiDef(r.pool.QueryRow(ctx, replaceDefinition, id, name, description, definition))
+func (r *ApiDefinitionRepository) Replace(ctx context.Context, id uuid.UUID, name, description string, definition json.RawMessage) (*model.ApiDefinition, bool, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	stored, err := scanApiDef(tx.QueryRow(ctx, `SELECT `+apiDefColumns+` FROM api_definitions WHERE id=$1 FOR UPDATE`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("updating api definition: %w", err)
+		return nil, false, fmt.Errorf("reading api definition: %w", err)
 	}
-	return true, nil
+	d, result, err := replaceLocked(ctx, tx, stored, name, description, definition)
+	return d, result == UpsertUpdated, err
 }
 
 // GetBySlug is the definition the slug names, or nil.
@@ -251,12 +257,18 @@ func (r *ApiDefinitionRepository) upsertBySlug(ctx context.Context, slug, name, 
 	if err != nil {
 		return nil, UpsertUnchanged, err
 	}
-	updated, err := scanApiDef(tx.QueryRow(ctx, replaceDefinition, stored.ID, name, description, merged))
+	return replaceLocked(ctx, tx, stored, name, description, merged)
+}
+
+// Return the row from this write, including a no-op. Reading it again
+// after commit could return a later edit or lose the result to a delete.
+func replaceLocked(ctx context.Context, tx pgx.Tx, stored *model.ApiDefinition, name, description string, definition json.RawMessage) (*model.ApiDefinition, Upserted, error) {
+	updated, err := scanApiDef(tx.QueryRow(ctx, replaceDefinition, stored.ID, name, description, definition))
 	switch {
 	case errors.Is(err, pgx.ErrNoRows):
 		return stored, UpsertUnchanged, tx.Commit(ctx)
 	case err != nil:
-		return nil, UpsertUnchanged, fmt.Errorf("replacing api definition %s: %w", slug, err)
+		return nil, UpsertUnchanged, fmt.Errorf("replacing api definition %s: %w", stored.ID, err)
 	}
 	return updated, UpsertUpdated, tx.Commit(ctx)
 }

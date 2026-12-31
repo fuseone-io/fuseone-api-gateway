@@ -184,7 +184,10 @@ type Write struct {
 	Prepare func(r Reader) (json.RawMessage, error)
 	// Create: ErrExists if the id is in use. Delete: Value is not used.
 	Create, Delete bool
-	Check          func(list Lister) error
+	// KeepNumberScale distinguishes 1 from 1.0 even if update_time
+	// has not ticked yet. Other writers keep jsonb equality.
+	KeepNumberScale bool
+	Check           func(list Lister) error
 }
 
 type txReader struct {
@@ -267,7 +270,11 @@ func applyWrite(ctx context.Context, tx pgx.Tx, env uuid.UUID, next int64, w Wri
 			err = ErrExists
 		}
 	default:
-		tag, err = tx.Exec(ctx, upsertResource, env, w.Kind, w.ID, w.Value, next)
+		query := upsertResource
+		if w.KeepNumberScale {
+			query += ` OR gateway_resources.value::text IS DISTINCT FROM EXCLUDED.value::text`
+		}
+		tag, err = tx.Exec(ctx, query, env, w.Kind, w.ID, w.Value, next)
 	}
 	return err == nil && tag.RowsAffected() > 0, err
 }

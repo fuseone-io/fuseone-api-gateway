@@ -193,6 +193,28 @@ func (h *ApiDefinitionHandler) GetBySlug(c *gin.Context) {
 	c.JSON(http.StatusOK, model.NewDataResponse(def))
 }
 
+// A pipeline can omit route IDs only if each flow has a stable key.
+// Keep this condition specific to the new operation.
+func stableFlowIDs(raw json.RawMessage) bool {
+	var def map[string]json.RawMessage
+	if json.Unmarshal(raw, &def) != nil {
+		return false
+	}
+	var flows []map[string]json.RawMessage
+	if data, ok := def["flows"]; ok && (string(data) == "null" || json.Unmarshal(data, &flows) != nil) {
+		return false
+	}
+	seen := make(map[string]bool, len(flows))
+	for _, flow := range flows {
+		var id string
+		if json.Unmarshal(flow["id"], &id) != nil || id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
 // UpsertBySlug creates the definition a client names (201), or replaces it
 // (200); sent again unchanged, it changes nothing and records nothing.
 func (h *ApiDefinitionHandler) UpsertBySlug(c *gin.Context) {
@@ -203,6 +225,10 @@ func (h *ApiDefinitionHandler) UpsertBySlug(c *gin.Context) {
 	var req model.UpdateApiDefinitionRequest
 	if err := h.bindDefinition(c, (*model.CreateApiDefinitionRequest)(&req)); err != nil {
 		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
+		return
+	}
+	if !stableFlowIDs(req.Definition) {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "flows must be an array with a unique, non-empty string id per flow"))
 		return
 	}
 	userID, _ := middleware.GetUserID(c)
