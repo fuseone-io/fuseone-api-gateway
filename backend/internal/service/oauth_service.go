@@ -329,7 +329,8 @@ func (s *OAuthService) activeUser(ctx context.Context, id uuid.UUID) (*model.Use
 	if err != nil {
 		return nil, fmt.Errorf("fetching linked user: %w", err)
 	}
-	if user == nil || !user.IsActive {
+	// A service account signs in as no one, single sign-on included.
+	if user == nil || !user.IsActive || user.Kind != model.UserKindPerson {
 		return nil, ErrLinkedUserUnavailable
 	}
 	return user, nil

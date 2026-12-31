@@ -116,4 +116,6 @@ type APITokenIdentity struct {
 	Username         string
 	Role             string
 	RolePermissions  []string
+	// OwnerKind is person or service.
+	OwnerKind string
 }

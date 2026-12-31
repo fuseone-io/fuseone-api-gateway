@@ -31,6 +31,7 @@ func (a *AuditLogger) Log(c *gin.Context, action, resourceType string, resourceI
 	log := &model.AuditLog{
 		UserID:       userID,
 		UserName:     userName,
+		ActorKind:    GetActorKind(c),
 		Action:       action,
 		ResourceType: resourceType,
 		ResourceID:   resourceID,

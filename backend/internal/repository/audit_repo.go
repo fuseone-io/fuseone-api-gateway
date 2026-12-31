@@ -21,11 +21,11 @@ func NewAuditRepository(pool *pgxpool.Pool) *AuditRepository {
 }
 
 func (r *AuditRepository) Create(ctx context.Context, log *model.AuditLog) error {
-	query := `INSERT INTO audit_logs (user_id, user_name, action, resource_type, resource_id, details, ip_address, user_agent, status, error_message, api_token_id, api_token_name)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING id, created_at`
+	query := `INSERT INTO audit_logs (user_id, user_name, action, resource_type, resource_id, details, ip_address, user_agent, status, error_message, api_token_id, api_token_name, actor_kind)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id, created_at`
 	return r.pool.QueryRow(ctx, query,
 		log.UserID, log.UserName, log.Action, log.ResourceType, log.ResourceID,
-		log.Details, log.IPAddress, log.UserAgent, log.Status, log.ErrorMessage, log.APITokenID, log.APITokenName,
+		log.Details, log.IPAddress, log.UserAgent, log.Status, log.ErrorMessage, log.APITokenID, log.APITokenName, actorKind(log.ActorKind),
 	).Scan(&log.ID, &log.CreatedAt)
 }
 
@@ -85,7 +85,7 @@ func (r *AuditRepository) List(ctx context.Context, filter AuditFilter) (*model.
 
 	offset := (filter.Page - 1) * filter.PageSize
 	query := fmt.Sprintf(`SELECT id, user_id, user_name, action, resource_type, resource_id,
-		details, ip_address, user_agent, status, error_message, api_token_id, api_token_name, created_at
+		details, ip_address, user_agent, status, error_message, api_token_id, api_token_name, created_at, actor_kind
 		FROM audit_logs %s ORDER BY created_at DESC LIMIT $%d OFFSET $%d`,
 		where, argIdx, argIdx+1)
 	args = append(args, filter.PageSize, offset)
@@ -101,7 +101,7 @@ func (r *AuditRepository) List(ctx context.Context, filter AuditFilter) (*model.
 		var l model.AuditLog
 		if err := rows.Scan(
 			&l.ID, &l.UserID, &l.UserName, &l.Action, &l.ResourceType, &l.ResourceID,
-			&l.Details, &l.IPAddress, &l.UserAgent, &l.Status, &l.ErrorMessage, &l.APITokenID, &l.APITokenName, &l.CreatedAt,
+			&l.Details, &l.IPAddress, &l.UserAgent, &l.Status, &l.ErrorMessage, &l.APITokenID, &l.APITokenName, &l.CreatedAt, &l.ActorKind,
 		); err != nil {
 			return nil, fmt.Errorf("scanning audit log: %w", err)
 		}
@@ -114,4 +114,13 @@ func (r *AuditRepository) List(ctx context.Context, filter AuditFilter) (*model.
 		Page:       filter.Page,
 		PageSize:   filter.PageSize,
 	}, nil
+}
+
+// actorKind is the kind an entry records: a person's unless a service
+// account acted.
+func actorKind(kind string) string {
+	if kind == model.UserKindService {
+		return kind
+	}
+	return model.UserKindPerson
 }

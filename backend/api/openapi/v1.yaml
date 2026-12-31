@@ -22,11 +22,18 @@ info:
     `x-fuseone-permission`; one that needs none names its access in
     `x-fuseone-access`: `public` (no credentials), `authenticated` (any
     credentials) or `session` (a console session, never an API token). An
-    API token acts with the permissions it shares with its owner's current
-    role, and stops working while the owner is inactive. On `/auth/me`,
-    `permissions` describes what this request can do. A session also
-    receives `api_token_grants` for issuing tokens. A token cannot issue
-    other tokens.
+    operation with `x-fuseone-session-required: true` needs a console
+    session on top of its permission. An API token acts with the
+    permissions it shares with its owner's current role, and stops working
+    while the owner is inactive. On `/auth/me`, `permissions` describes
+    what this request can do. A session also receives `api_token_grants`
+    for issuing tokens. A token cannot issue other tokens.
+
+    **Service accounts.** A token for a pipeline belongs to a service
+    account, an identity of its own that no person's departure affects: it
+    has a role, as a person does, and acts only with its tokens. People
+    manage service accounts in a console session. What a service account
+    does is recorded as its own.
 
     **Environments.** Gateway resources and deployments belong to an
     environment, which `X-Environment-ID` names. Without the header the
@@ -56,7 +63,9 @@ tags:
   - name: Identity
     description: Who the credentials act as.
   - name: API tokens
-    description: Tokens that let automation act on behalf of a user.
+    description: A person's own tokens, for tools acting on their behalf.
+  - name: Service accounts
+    description: Identities for automation that belong to no person, and their tokens.
   - name: Environments
     description: The environments requests name in X-Environment-ID.
   - name: APIs
@@ -119,8 +128,9 @@ paths:
       operationId: listApiTokens
       summary: List API tokens
       description: |
-        The caller's own tokens, or with `users:read` another user's
-        (`owner_id`). A token's secret is never listed.
+        The caller's own tokens, or with `users:read` another person's
+        (`owner_id`). A token's secret is never listed. A service account's
+        tokens are listed under its account; its token is refused here.
       tags: [API tokens]
       x-fuseone-access: authenticated
       parameters:
@@ -154,7 +164,8 @@ paths:
         Needs a console session: an API token cannot create tokens. Each
         permission must be held by the session, by the caller's current role
         and by the owner's current role; `*` only when all three hold `*`.
-        A token for another user (`owner_id`) needs `users:write`. The answer
+        A token for another person (`owner_id`) needs `users:write`; a
+        service account's tokens are issued under its account. The answer
         is the only time the token itself is shown, with
         `Cache-Control: no-store`.
       tags: [API tokens]
@@ -193,7 +204,10 @@ paths:
     get:
       operationId: getApiToken
       summary: Read an API token
-      description: The caller's own token, or with users:read another user's. Never its secret.
+      description: |
+        The caller's own token, or with users:read another person's. Never
+        its secret. A service account's token is not found here, and its
+        token is refused.
       tags: [API tokens]
       x-fuseone-access: authenticated
       responses:
@@ -207,6 +221,8 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -218,7 +234,8 @@ paths:
         The token stops working at once. A console session revokes the
         caller's own tokens, and an API token itself; any other token needs
         `users:write`. Revoking a revoked token answers it again. A token
-        the caller may not revoke is not found.
+        the caller may not revoke, or a service account's, is not found. A
+        service account's token is refused.
       tags: [API tokens]
       x-fuseone-access: authenticated
       responses:
@@ -232,6 +249,277 @@ paths:
           $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /service-accounts:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listServiceAccounts
+      summary: List service accounts
+      description: Every service account, retired ones included, by username.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:read
+      responses:
+        "200":
+          description: The service accounts.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceAccountList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createServiceAccount
+      summary: Create a service account
+      description: |
+        An identity for automation that belongs to no person: it has no
+        password, email or second factor, and acts only with its tokens.
+        Needs a console session holding `service_accounts:write`, which the
+        caller's current role must still grant. Every permission of the role
+        given must be held by the session and by the caller's current role.
+        A username stays taken, by a person or a service account, even once
+        its account is retired.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:write
+      x-fuseone-session-required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServiceAccountRequest"
+      responses:
+        "201":
+          description: The service account, active.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceAccountResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /service-accounts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ServiceAccountId"
+    get:
+      operationId: getServiceAccount
+      summary: Read a service account
+      description: A person's ID is no service account's.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:read
+      responses:
+        "200":
+          description: The service account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceAccountResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: updateServiceAccount
+      summary: Change or suspend a service account
+      description: |
+        Changes the fields sent. `status` suspends the account (its tokens
+        stop working, and none is issued) or makes it active again, when
+        its tokens work again unless revoked or expired. A new role, or
+        making the account active again, must stay within what the session
+        and the caller's current role hold. A retired account answers 409
+        `SERVICE_ACCOUNT_RETIRED`. Needs a console session.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:write
+      x-fuseone-session-required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateServiceAccountRequest"
+      responses:
+        "200":
+          description: The service account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceAccountResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: retireServiceAccount
+      summary: Retire a service account
+      description: |
+        Ends the account for good: it cannot be made active again, and its
+        username stays taken. While a token of the account is neither
+        revoked nor expired the answer is 409 `TOKENS_ACTIVE`; revoke them
+        first. Retiring a retired account answers it again. Needs a console
+        session.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:write
+      x-fuseone-session-required: true
+      responses:
+        "200":
+          description: The retired service account.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceAccountResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /service-accounts/{id}/tokens:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ServiceAccountId"
+    get:
+      operationId: listServiceAccountTokens
+      summary: List a service account's tokens
+      description: Newest first, revoked and expired ones included. A token's secret is never listed.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:read
+      responses:
+        "200":
+          description: The account's tokens.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiTokenList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createServiceAccountToken
+      summary: Issue a service account's token
+      description: |
+        A token acting as the service account, while it is active. Each
+        permission must be held by the session, by the caller's current
+        role and by the account's current role. No such token holds `*`,
+        `users:write` or `service_accounts:write` (400). A suspended or
+        retired account answers 409 `SERVICE_ACCOUNT_SUSPENDED` or
+        `SERVICE_ACCOUNT_RETIRED`. The answer is the only time the token
+        itself is shown, with `Cache-Control: no-store`. Needs a console
+        session.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:write
+      x-fuseone-session-required: true
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateServiceAccountTokenRequest"
+      responses:
+        "201":
+          description: The token, with its secret.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedApiTokenResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /service-accounts/{id}/tokens/{tokenId}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ServiceAccountId"
+      - name: tokenId
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+    delete:
+      operationId: revokeServiceAccountToken
+      summary: Revoke a service account's token
+      description: |
+        The token stops working at once. A token of another account, or of
+        a person, is not found here. Revoking a revoked token answers it
+        again. Needs a console session.
+      tags: [Service accounts]
+      x-fuseone-permission: service_accounts:write
+      x-fuseone-session-required: true
+      responses:
+        "200":
+          description: The revoked token.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiTokenResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
         "500":
@@ -1989,6 +2277,13 @@ components:
       schema:
         type: string
         format: uuid
+    ServiceAccountId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
     TokenId:
       name: id
       in: path
@@ -2102,10 +2397,14 @@ components:
               type: string
     Me:
       type: object
-      required: [id, username, display_name, role_id, is_active, totp_enabled, created_at, updated_at, permissions, api_token_grants]
+      required: [id, username, kind, display_name, role_id, is_active, totp_enabled, created_at, updated_at, permissions, api_token_grants]
       properties:
         id: {type: string, format: uuid}
         username: {type: string}
+        kind:
+          type: string
+          enum: [person, service]
+          description: A person, or a service account acting with one of its tokens.
         email: {type: string}
         display_name: {type: string}
         role_id: {type: string, format: uuid}
@@ -2136,13 +2435,17 @@ components:
         data: {$ref: "#/components/schemas/Me"}
     ApiToken:
       type: object
-      required: [id, name, description, owner_id, owner_username, prefix, permissions, expires_at, created_at, status]
+      required: [id, name, description, owner_id, owner_username, owner_kind, prefix, permissions, expires_at, created_at, status]
       properties:
         id: {type: string, format: uuid}
         name: {type: string}
         description: {type: string}
         owner_id: {type: string, format: uuid}
         owner_username: {type: string}
+        owner_kind:
+          type: string
+          enum: [person, service]
+          description: Whom the token acts as, a person or a service account.
         created_by: {type: string, format: uuid}
         prefix:
           type: string
@@ -2196,7 +2499,95 @@ components:
         owner_id:
           type: string
           format: uuid
-          description: The user the token acts as; the caller by default. Another user needs users:write.
+          description: The person the token acts as; the caller by default. Another person needs users:write.
+    ServiceAccount:
+      type: object
+      required: [id, username, display_name, description, role_id, role_name, status, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        username:
+          type: string
+          description: Fixed once the account is created.
+        display_name: {type: string}
+        description: {type: string}
+        role_id: {type: string, format: uuid}
+        role_name: {type: string}
+        status:
+          type: string
+          enum: [active, suspended, retired]
+        created_by:
+          type: string
+          format: uuid
+          description: The person who created it; absent once that person is deleted.
+        retired_at: {$ref: "#/components/schemas/Timestamp"}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+    ServiceAccountResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ServiceAccount"}
+    ServiceAccountList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/ServiceAccount"}
+    CreateServiceAccountRequest:
+      type: object
+      required: [username, display_name, role_id]
+      properties:
+        username:
+          type: string
+          description: Spaces around it are dropped.
+          minLength: 1
+          maxLength: 100
+        display_name:
+          type: string
+          description: Spaces around it are dropped.
+          minLength: 1
+          maxLength: 255
+        description:
+          type: string
+          maxLength: 500
+        role_id: {type: string, format: uuid}
+    UpdateServiceAccountRequest:
+      type: object
+      properties:
+        display_name:
+          type: string
+          description: Spaces around it are dropped.
+          minLength: 1
+          maxLength: 255
+        description:
+          type: string
+          maxLength: 500
+        role_id: {type: string, format: uuid}
+        status:
+          type: string
+          enum: [active, suspended]
+    CreateServiceAccountTokenRequest:
+      type: object
+      required: [name, permissions, expires_at]
+      properties:
+        name:
+          type: string
+          description: Spaces around it are dropped.
+          minLength: 1
+          maxLength: 100
+        description:
+          type: string
+          maxLength: 500
+        permissions:
+          type: array
+          description: A permission listed twice is given once. Never `*`, `users:write` or `service_accounts:write`.
+          minItems: 1
+          maxItems: 100
+          items: {$ref: "#/components/schemas/Permission"}
+        expires_at:
+          $ref: "#/components/schemas/Timestamp"
+          description: In the future, and at most 366 days away.
     CreatedApiTokenResponse:
       type: object
       required: [data]
