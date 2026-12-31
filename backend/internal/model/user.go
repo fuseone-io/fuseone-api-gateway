@@ -24,6 +24,8 @@ type User struct {
 	LastLoginAt  *time.Time `db:"last_login_at" json:"last_login_at,omitempty"`
 	CreatedAt    time.Time  `db:"created_at" json:"created_at"`
 	UpdatedAt    time.Time  `db:"updated_at" json:"updated_at"`
+	// Kind is person or service (UserKindPerson, UserKindService).
+	Kind string `db:"kind" json:"kind"`
 }
 
 type Role struct {

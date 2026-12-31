@@ -27,6 +27,7 @@ import (
 type Deps struct {
 	Auth     *handler.AuthHandler
 	Tokens   *handler.APITokenHandler
+	Accounts *handler.ServiceAccountHandler
 	APIs     *handler.ApiDefinitionHandler
 	Envs     repository.EnvironmentQuerier
 	Registry *service.APISIXClientRegistry
@@ -61,6 +62,7 @@ func Mount(r *gin.Engine, auth gin.HandlerFunc, d Deps) {
 	v1 := r.Group("/api/v1", HideServerErrors(logger), auth, environment(d.Envs, logger))
 	v1.GET("/auth/me", d.Auth.Me)
 	handler.RegisterAPITokenRoutes(v1, d.Tokens.Versioned())
+	handler.RegisterServiceAccountRoutes(v1, d.Accounts.Versioned())
 
 	envs := environments{repo: d.Envs, logger: logger}
 	v1.GET("/environments", envs.list)

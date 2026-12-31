@@ -405,11 +405,13 @@ func main() {
 	// A console session or an API token (automation acting as its owner).
 	authOrToken := middleware.RequireAuthOrToken(cfg.Auth.JWTSecret, apiTokenRepo, logger)
 	apiTokenHandler := handler.NewAPITokenHandler(apiTokenRepo, auditLogger, logger)
+	serviceAccountHandler := handler.NewServiceAccountHandler(repository.NewServiceAccountRepository(pool), apiTokenRepo, auditLogger, logger)
 
 	// The versioned admin API, for automation (api/openapi/v1.yaml).
 	apiv1.Mount(r, authOrToken, apiv1.Deps{
 		Auth:     authHandler,
 		Tokens:   apiTokenHandler,
+		Accounts: serviceAccountHandler,
 		APIs:     apiDefHandler,
 		Envs:     envRepo,
 		Registry: registry,
@@ -431,6 +433,8 @@ func main() {
 
 		// API tokens
 		handler.RegisterAPITokenRoutes(api, apiTokenHandler)
+		// Service accounts: automation's identities, and their tokens
+		handler.RegisterServiceAccountRoutes(api, serviceAccountHandler)
 
 		// Environments
 		envs := api.Group("/environments")

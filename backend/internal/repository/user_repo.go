@@ -27,14 +27,14 @@ func NewUserRepository(pool *pgxpool.Pool) *UserRepository {
 
 const userSelectColumns = `u.id, u.username, u.email, u.display_name, u.password_hash,
 	u.role_id, r.name as role_name, u.is_active, u.avatar_url,
-	u.totp_secret, u.totp_enabled, u.last_login_at, u.created_at, u.updated_at`
+	u.totp_secret, u.totp_enabled, u.last_login_at, u.created_at, u.updated_at, u.kind`
 
 func scanUser(row pgx.Row, extra ...any) (*model.User, error) {
 	var u model.User
 	fields := []any{
 		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
 		&u.RoleID, &u.RoleName, &u.IsActive, &u.AvatarURL,
-		&u.TOTPSecret, &u.TOTPEnabled, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt,
+		&u.TOTPSecret, &u.TOTPEnabled, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt, &u.Kind,
 	}
 	if err := row.Scan(append(fields, extra...)...); err != nil {
 		return nil, err
@@ -50,6 +50,21 @@ func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.User
 	}
 	if err != nil {
 		return nil, fmt.Errorf("getting user by id: %w", err)
+	}
+	return user, nil
+}
+
+// GetPersonByID is the person with id, or nil: a service account is not
+// one.
+func (r *UserRepository) GetPersonByID(ctx context.Context, id uuid.UUID) (*model.User, error) {
+	query := fmt.Sprintf(`SELECT %s FROM users u JOIN roles r ON r.id = u.role_id
+		WHERE u.id = $1 AND u.kind = 'person'`, userSelectColumns)
+	user, err := scanUser(r.pool.QueryRow(ctx, query, id))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("getting person by id: %w", err)
 	}
 	return user, nil
 }
@@ -93,6 +108,8 @@ func (r *UserRepository) GetByEmail(ctx context.Context, email string) (*model.U
 	return user, nil
 }
 
+// List is a page of people, newest first: service accounts are listed
+// apart.
 func (r *UserRepository) List(ctx context.Context, page, pageSize int) ([]model.User, int, error) {
 	if page < 1 {
 		page = 1
@@ -103,13 +120,13 @@ func (r *UserRepository) List(ctx context.Context, page, pageSize int) ([]model.
 	offset := (page - 1) * pageSize
 
 	var total int
-	err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users").Scan(&total)
+	err := r.pool.QueryRow(ctx, "SELECT COUNT(*) FROM users WHERE kind = 'person'").Scan(&total)
 	if err != nil {
 		return nil, 0, fmt.Errorf("counting users: %w", err)
 	}
 
 	query := fmt.Sprintf(`SELECT %s FROM users u JOIN roles r ON r.id = u.role_id
-		ORDER BY u.created_at DESC LIMIT $1 OFFSET $2`, userSelectColumns)
+		WHERE u.kind = 'person' ORDER BY u.created_at DESC LIMIT $1 OFFSET $2`, userSelectColumns)
 	rows, err := r.pool.Query(ctx, query, pageSize, offset)
 	if err != nil {
 		return nil, 0, fmt.Errorf("listing users: %w", err)
@@ -138,10 +155,10 @@ func createUser(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, u *model.User) error {
 	query := `INSERT INTO users (username, email, display_name, password_hash, role_id, is_active)
-		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at, updated_at`
+		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at, updated_at, kind`
 	return db.QueryRow(ctx, query,
 		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.RoleID, u.IsActive,
-	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
+	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt, &u.Kind)
 }
 
 // ErrEmailTaken: another account holds the email.
@@ -199,7 +216,7 @@ type AccountChanges struct {
 	IsActive    *bool
 }
 
-// UpdateAccount writes the changes alone, in one statement: the avatar,
+// UpdateAccount writes the changes to a person alone, in one statement: the avatar,
 // the password, TOTP, and any field not changed are left as they are,
 // whatever changed them meanwhile. It returns whether the account exists
 // and, if so, whether it is active once changed; ErrUsernameTaken,
@@ -209,7 +226,7 @@ func (r *UserRepository) UpdateAccount(ctx context.Context, id uuid.UUID, ch Acc
 		display_name = COALESCE($3, display_name),
 		email = CASE WHEN $4 THEN $5 ELSE email END,
 		role_id = COALESCE($6, role_id), is_active = COALESCE($7, is_active), updated_at = NOW()
-		WHERE id = $1 RETURNING is_active`,
+		WHERE id = $1 AND kind = 'person' RETURNING is_active`,
 		id, ch.Username, ch.DisplayName, ch.SetEmail, ch.Email, ch.RoleID, ch.IsActive).Scan(&active)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, false, nil
@@ -247,15 +264,15 @@ func (r *UserRepository) UpdateDisplayNameAndEmail(ctx context.Context, id uuid.
 }
 
 // ResetPassword sets the password hash and ends every session of the
-// user, in one transaction: both or neither. It reports whether the user
-// exists.
+// person, in one transaction: both or neither. It reports whether the
+// person exists.
 func (r *UserRepository) ResetPassword(ctx context.Context, id uuid.UUID, hash string) (bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // a no-op once committed
-	tag, err := tx.Exec(ctx, "UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1", id, hash)
+	tag, err := tx.Exec(ctx, "UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1 AND kind = 'person'", id, hash)
 	if err != nil {
 		return false, err
 	}
@@ -333,11 +350,21 @@ func (r *UserRepository) DisableTOTP(ctx context.Context, id uuid.UUID, password
 	return tag.RowsAffected() == 1, nil
 }
 
+// Delete deletes the person with id, if there is one.
 func (r *UserRepository) Delete(ctx context.Context, id uuid.UUID) error {
-	_, err := r.pool.Exec(ctx, "DELETE FROM users WHERE id = $1", id)
+	_, err := r.DeletePerson(ctx, id)
 	return err
 }
 
+// DeletePerson deletes the person with id, and reports whether there was
+// one: a service account is retired, never deleted.
+func (r *UserRepository) DeletePerson(ctx context.Context, id uuid.UUID) (bool, error) {
+	tag, err := r.pool.Exec(ctx, "DELETE FROM users WHERE id = $1 AND kind = 'person'", id)
+	return tag.RowsAffected() == 1, err
+}
+
+// ListWithSearch is a page of people, newest first, whose username, email
+// or display name contains search: service accounts are listed apart.
 func (r *UserRepository) ListWithSearch(ctx context.Context, search string, page, pageSize int) ([]model.User, int, error) {
 	if page < 1 {
 		page = 1
@@ -349,14 +376,14 @@ func (r *UserRepository) ListWithSearch(ctx context.Context, search string, page
 
 	var total int
 	var args []interface{}
-	countQuery := "SELECT COUNT(*) FROM users"
-	listQuery := fmt.Sprintf(`SELECT %s FROM users u JOIN roles r ON r.id = u.role_id`, userSelectColumns)
+	countQuery := "SELECT COUNT(*) FROM users u WHERE u.kind = 'person'"
+	listQuery := fmt.Sprintf(`SELECT %s FROM users u JOIN roles r ON r.id = u.role_id WHERE u.kind = 'person'`, userSelectColumns)
 
 	if search != "" {
-		filter := " WHERE (u.username ILIKE $1 OR u.email ILIKE $1 OR u.display_name ILIKE $1)"
+		filter := " AND (u.username ILIKE $1 OR u.email ILIKE $1 OR u.display_name ILIKE $1)"
 		pattern := "%" + search + "%"
 		args = append(args, pattern)
-		countQuery = "SELECT COUNT(*) FROM users u" + filter
+		countQuery += filter
 		listQuery += filter
 		listQuery += " ORDER BY u.created_at DESC LIMIT $2 OFFSET $3"
 		args = append(args, pageSize, offset)
@@ -509,7 +536,7 @@ func (r *UserRepository) IssueRefreshToken(ctx context.Context, user *model.User
 
 	var id uuid.UUID
 	err = tx.QueryRow(ctx, `SELECT id FROM users
-        WHERE id = $1 AND is_active AND username = $2 AND role_id = $3
+        WHERE id = $1 AND kind = 'person' AND is_active AND username = $2 AND role_id = $3
           AND password_hash IS NOT DISTINCT FROM $4
           AND totp_enabled = $5 AND (NOT totp_enabled OR totp_secret = $6)
         FOR NO KEY UPDATE`, user.ID, user.Username, user.RoleID, user.PasswordHash, user.TOTPEnabled, user.TOTPSecret).Scan(&id)

@@ -18,6 +18,9 @@ import (
 const (
 	APITokenIDKey   contextKey = "api_token_id"
 	APITokenNameKey contextKey = "api_token_name"
+	// ActorKindKey is who the request acts as: a person, or a service
+	// account (with one of its tokens). A session is a person's.
+	ActorKindKey contextKey = "actor_kind"
 )
 
 // TokenAuthenticator finds who an API token acts as: nil when the token
@@ -53,6 +56,7 @@ func RequireAuthOrToken(jwtSecret string, tokens TokenAuthenticator, logger *zap
 		c.Set(string(PermsKey), EffectivePermissions(id.TokenPermissions, id.RolePermissions))
 		c.Set(string(APITokenIDKey), id.TokenID)
 		c.Set(string(APITokenNameKey), id.TokenName)
+		c.Set(string(ActorKindKey), id.OwnerKind)
 		c.Next()
 	}
 }
@@ -94,6 +98,28 @@ func GetAPITokenID(c *gin.Context) (uuid.UUID, bool) {
 	}
 	id, ok := val.(uuid.UUID)
 	return id, ok
+}
+
+// GetActorKind is who the request acts as: person (a session, or a
+// personal token) or service (a service account's token).
+func GetActorKind(c *gin.Context) string {
+	if kind, _ := c.Get(string(ActorKindKey)); kind == model.UserKindService {
+		return model.UserKindService
+	}
+	return model.UserKindPerson
+}
+
+// RequirePerson refuses a service account: what a person's own tokens or
+// account are is not an automation's to manage.
+func RequirePerson() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if GetActorKind(c) != model.UserKindPerson {
+			c.AbortWithStatusJSON(http.StatusForbidden,
+				model.NewErrorResponse("FORBIDDEN", "Not allowed for a service account"))
+			return
+		}
+		c.Next()
+	}
 }
 
 // GetAPITokenName is the name of the API token the request came with.

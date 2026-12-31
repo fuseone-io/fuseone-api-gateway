@@ -164,7 +164,10 @@ func TestTheDeclaredPermissionAloneReachesEachOperation(t *testing.T) {
 		}
 		// Missing targets and non-object bodies keep this a read-only probe.
 		path := strings.TrimPrefix(concrete(op.Path), base)
-		w := send(x, op.Method, path, sessionWith(t, permission), "[]")
+		// A person in the database, as the writes that check the
+		// grantor's current role need.
+		_, session := x.user("probe", permission)
+		w := send(x, op.Method, path, session, "[]")
 		switch w.Code {
 		case http.StatusOK, http.StatusBadRequest, http.StatusNotFound:
 		default:

@@ -126,9 +126,9 @@ func (s *AuthService) ConfirmOwner(ctx context.Context, userID uuid.UUID, passwo
 // checkCredentials checks a password, then the second factor. The password
 // is checked first: only who knows it learns more about the account, such
 // as that it is disabled. A missing account or password costs a comparison
-// too.
+// too, and so does a service account, which signs in as no one.
 func checkCredentials(user *model.User, password, totpCode string) error {
-	if user == nil || user.PasswordHash == nil {
+	if user == nil || user.Kind != model.UserKindPerson || user.PasswordHash == nil {
 		_ = compareHash(absentHash(), []byte(password))
 		return ErrInvalidCredentials
 	}
@@ -163,7 +163,7 @@ func (s *AuthService) RefreshAccessToken(ctx context.Context, refreshTokenStr st
 	if err != nil {
 		return nil, fmt.Errorf("finding user: %w", err)
 	}
-	if user == nil {
+	if user == nil || user.Kind != model.UserKindPerson {
 		return nil, ErrInvalidRefreshToken
 	}
 	if !user.IsActive {

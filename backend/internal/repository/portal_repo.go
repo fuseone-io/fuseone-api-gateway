@@ -225,7 +225,7 @@ func (r *PortalRepository) GetPortalStats(ctx context.Context) (apiCount int, de
 	err = r.pool.QueryRow(ctx,
 		`SELECT
 			(SELECT COUNT(*) FROM api_definitions WHERE portal_visible = true AND lifecycle_status = 'active'),
-			(SELECT COUNT(*) FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'developer' AND u.is_active = true)`,
+			(SELECT COUNT(*) FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'developer' AND u.is_active = true AND u.kind = 'person')`,
 	).Scan(&apiCount, &developerCount)
 	return
 }

@@ -91,7 +91,7 @@ func (h *UserHandler) Get(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), id)
+	user, err := h.userRepo.GetPersonByID(c.Request.Context(), id)
 	if err != nil {
 		h.internal(c, "reading a user", err)
 		return
@@ -162,7 +162,7 @@ func (h *UserHandler) Create(c *gin.Context) {
 	}
 
 	// Fetch full user with role_name
-	created, err := h.userRepo.GetByID(c.Request.Context(), user.ID)
+	created, err := h.userRepo.GetPersonByID(c.Request.Context(), user.ID)
 	if err == nil && created == nil {
 		err = errors.New("the user created is gone")
 	}
@@ -273,7 +273,7 @@ func (h *UserHandler) Update(c *gin.Context) {
 	idStr := id.String()
 	h.auditor.LogSuccess(c, "update", "user", &idStr, "")
 
-	updated, err := h.userRepo.GetByID(c.Request.Context(), id)
+	updated, err := h.userRepo.GetPersonByID(c.Request.Context(), id)
 	if err != nil {
 		h.internal(c, "reading the user updated", err)
 		return
@@ -344,18 +344,20 @@ func (h *UserHandler) Delete(c *gin.Context) {
 		return
 	}
 
-	existing, err := h.userRepo.GetByID(c.Request.Context(), id)
+	existing, err := h.userRepo.GetPersonByID(c.Request.Context(), id)
 	if err != nil {
 		h.internal(c, "reading a user", err)
 		return
 	}
-	if existing == nil {
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "user not found"))
-		return
+	deleted := false
+	if existing != nil {
+		if deleted, err = h.userRepo.DeletePerson(c.Request.Context(), id); err != nil {
+			h.internal(c, "deleting a user", err)
+			return
+		}
 	}
-
-	if err := h.userRepo.Delete(c.Request.Context(), id); err != nil {
-		h.internal(c, "deleting a user", err)
+	if !deleted {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "user not found"))
 		return
 	}
 

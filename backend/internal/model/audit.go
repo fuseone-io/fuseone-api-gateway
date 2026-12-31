@@ -25,6 +25,9 @@ type AuditLog struct {
 	APITokenID   *uuid.UUID `db:"api_token_id" json:"api_token_id,omitempty"`
 	APITokenName string     `db:"api_token_name" json:"api_token_name,omitempty"`
 	CreatedAt    time.Time  `db:"created_at" json:"created_at"`
+
+	// ActorKind is who acted: a person, or an automation (service).
+	ActorKind string `db:"actor_kind" json:"actor_kind"`
 }
 
 type AuditListResponse struct {
