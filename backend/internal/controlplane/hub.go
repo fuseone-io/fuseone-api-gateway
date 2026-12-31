@@ -50,8 +50,11 @@ type Sub struct {
 	env     uuid.UUID
 	serial  string
 	updates chan Snapshot
-	kicked  chan struct{}
-	once    sync.Once
+	// plans: signalled on each change notice of the environment, a new
+	// revision or not (an access generation moves without one).
+	plans  chan struct{}
+	kicked chan struct{}
+	once   sync.Once
 }
 
 // Updates delivers newer snapshots. It holds one at most: a data plane that
@@ -60,6 +63,16 @@ func (s *Sub) Updates() <-chan Snapshot { return s.updates }
 
 // Kicked is closed when the subscription's certificate was revoked.
 func (s *Sub) Kicked() <-chan struct{} { return s.kicked }
+
+// Plans is signalled when the environment may have a new plans variant.
+func (s *Sub) Plans() <-chan struct{} { return s.plans }
+
+func (s *Sub) signal() {
+	select {
+	case s.plans <- struct{}{}:
+	default: // one pending is enough
+	}
+}
 
 // deliver hands snap, unless the subscription was ended (revoked): it
 // gets no configuration after.
@@ -92,7 +105,7 @@ func (h *Hub) WatchRevocations(r Revocations) {
 // returns the environment's current snapshot.
 func (h *Hub) Subscribe(ctx context.Context, env uuid.UUID, serial string) (*Sub, Snapshot, error) {
 	sub := &Sub{env: env, serial: serial,
-		updates: make(chan Snapshot, 1), kicked: make(chan struct{})}
+		updates: make(chan Snapshot, 1), kicked: make(chan struct{}), plans: make(chan struct{}, 1)}
 	// The lookup and the registration happen under one lock: otherwise the
 	// environment's last subscriber could leave in between, taking the
 	// environment out of the hub, and this one would never hear of a change.
@@ -154,6 +167,7 @@ func (h *Hub) Changed(ctx context.Context, env uuid.UUID) error {
 	if !watched {
 		return nil
 	}
+	h.signalPlans(env)
 	read, changed, err := h.src.SnapshotSince(ctx, env, known)
 	if err != nil || !changed {
 		return err
@@ -210,6 +224,17 @@ func (h *Hub) Kick(serials []string) {
 			if slices.Contains(serials, sub.serial) {
 				sub.once.Do(func() { close(sub.kicked) })
 			}
+		}
+	}
+}
+
+// signalPlans tells env's subscribers to read their plans variant again.
+func (h *Hub) signalPlans(env uuid.UUID) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if st, ok := h.envs[env]; ok {
+		for sub := range st.subs {
+			sub.signal()
 		}
 	}
 }

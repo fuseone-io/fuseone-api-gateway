@@ -300,6 +300,13 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 		}
 	}()
 	server := controlplane.NewServer(hub, dataPlanes, streams, presence, logger)
+	// Streams that announce api-plans get the plans variant and leases;
+	// the projector keeps each environment's projection up, on every
+	// replica (a stale projection is never stored).
+	plans := repository.NewPlanRepository(pool)
+	server.Plans = controlplane.OpenedPlans(plans, sealer,
+		func(m string) { logger.Warn("certificate key not streamed", zap.String("why", m)) })
+	projector := controlplane.NewPlanProjector(plans, time.Second, logger)
 	// The GeoIP database: downloaded from MaxMind as the console set it up,
 	// kept in Postgres, streamed to every data plane.
 	geoipRepo := repository.NewGeoipRepository(pool)
@@ -316,6 +323,7 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	defer cancel()
 	go updater.Run(ctx, *geoipEvery)
 	go presence.Run(ctx)
+	go projector.Run(ctx)
 	go server.Geoip.Run(ctx, 30*time.Second)
 	listening := make(chan struct{})
 	go func() {

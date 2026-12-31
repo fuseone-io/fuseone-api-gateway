@@ -890,6 +890,8 @@ async fn report_loop(
                 sha256: g.sha256.clone(),
             }),
             stream: now.stream.clone(),
+            // Not announced yet: no access generation to confirm.
+            confirmed_access_generation: 0,
         };
         match tokio::time::timeout(timeout, client.report(req)).await {
             Ok(Ok(_)) => {
@@ -1916,6 +1918,7 @@ mod tests {
                 "consumer_groups": [], "ssls": [], "plugin_metadata": []}))
             .unwrap(),
             stream: String::new(),
+            ..Default::default()
         }
     }
 

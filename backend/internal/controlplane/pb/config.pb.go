@@ -48,7 +48,10 @@ type WatchRequest struct {
 	// _fuseone_service label on that service's routes alone; without it, the
 	// control plane leaves every such consumer out of what it sends this
 	// stream. Each stream tells its own: nothing is carried over from the
-	// certificate, an earlier stream or the version.
+	// certificate, an earlier stream or the version. With "api-plans" it
+	// enforces plans: it gets the plan kinds, their access generation and
+	// leases (ConfigSnapshot), and confirms the generation it applies
+	// (ApplyReport); without it, none of these.
 	Capabilities  []string `protobuf:"bytes,5,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -132,7 +135,21 @@ type ConfigSnapshot struct {
 	// This Watch call's stream, opaque: the data plane gives it back in each
 	// ApplyReport of this call, and forgets it when the call ends. Never part
 	// of the configuration or its cache. Empty from an earlier control plane.
-	Stream        string `protobuf:"bytes,4,opt,name=stream,proto3" json:"stream,omitempty"`
+	Stream string `protobuf:"bytes,4,opt,name=stream,proto3" json:"stream,omitempty"`
+	// To a stream that announced "api-plans" only. The access generation the
+	// plan kinds of config (plan_manifests, plans, plan_access) are of; a new
+	// generation can come at the same revision. 0 to other streams.
+	AccessGeneration uint64 `protobuf:"varint,5,opt,name=access_generation,json=accessGeneration,proto3" json:"access_generation,omitempty"`
+	// To a stream that announced "api-plans" only: a first lease for exactly
+	// this snapshot (environment, revision and access generation), absent when
+	// none can be granted. Use it only once this snapshot is applied.
+	Lease *AccessLease `protobuf:"bytes,6,opt,name=lease,proto3" json:"lease,omitempty"`
+	// To a stream that announced "api-plans" only, alone: a renewal of the
+	// lease of what this stream confirmed. Such a message carries no
+	// configuration, no revision and no access generation; it changes nothing
+	// but the lease, and it is never a snapshot to apply. A message with both a
+	// renewal and a configuration is invalid.
+	LeaseRenewal  *AccessLease `protobuf:"bytes,7,opt,name=lease_renewal,json=leaseRenewal,proto3" json:"lease_renewal,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -195,6 +212,107 @@ func (x *ConfigSnapshot) GetStream() string {
 	return ""
 }
 
+func (x *ConfigSnapshot) GetAccessGeneration() uint64 {
+	if x != nil {
+		return x.AccessGeneration
+	}
+	return 0
+}
+
+func (x *ConfigSnapshot) GetLease() *AccessLease {
+	if x != nil {
+		return x.Lease
+	}
+	return nil
+}
+
+func (x *ConfigSnapshot) GetLeaseRenewal() *AccessLease {
+	if x != nil {
+		return x.LeaseRenewal
+	}
+	return nil
+}
+
+// How long a data plane may admit calls to APIs that adhered to plans with
+// the configuration it holds. Valid only for that environment, revision and
+// access generation. Times are the control plane's database clock, in
+// milliseconds since the epoch; the end is exclusive.
+type AccessLease struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	EnvironmentId    string                 `protobuf:"bytes,1,opt,name=environment_id,json=environmentId,proto3" json:"environment_id,omitempty"`
+	ConfigRevision   uint64                 `protobuf:"varint,2,opt,name=config_revision,json=configRevision,proto3" json:"config_revision,omitempty"`
+	AccessGeneration uint64                 `protobuf:"varint,3,opt,name=access_generation,json=accessGeneration,proto3" json:"access_generation,omitempty"`
+	IssuedAtUnixMs   int64                  `protobuf:"varint,4,opt,name=issued_at_unix_ms,json=issuedAtUnixMs,proto3" json:"issued_at_unix_ms,omitempty"`
+	NotAfterUnixMs   int64                  `protobuf:"varint,5,opt,name=not_after_unix_ms,json=notAfterUnixMs,proto3" json:"not_after_unix_ms,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *AccessLease) Reset() {
+	*x = AccessLease{}
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AccessLease) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AccessLease) ProtoMessage() {}
+
+func (x *AccessLease) ProtoReflect() protoreflect.Message {
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AccessLease.ProtoReflect.Descriptor instead.
+func (*AccessLease) Descriptor() ([]byte, []int) {
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *AccessLease) GetEnvironmentId() string {
+	if x != nil {
+		return x.EnvironmentId
+	}
+	return ""
+}
+
+func (x *AccessLease) GetConfigRevision() uint64 {
+	if x != nil {
+		return x.ConfigRevision
+	}
+	return 0
+}
+
+func (x *AccessLease) GetAccessGeneration() uint64 {
+	if x != nil {
+		return x.AccessGeneration
+	}
+	return 0
+}
+
+func (x *AccessLease) GetIssuedAtUnixMs() int64 {
+	if x != nil {
+		return x.IssuedAtUnixMs
+	}
+	return 0
+}
+
+func (x *AccessLease) GetNotAfterUnixMs() int64 {
+	if x != nil {
+		return x.NotAfterUnixMs
+	}
+	return 0
+}
+
 type ApplyReport struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
 	// The control plane revision the data plane serves (0: none yet).
@@ -213,14 +331,18 @@ type ApplyReport struct {
 	// The stream of the snapshot this report answers (ConfigSnapshot.stream),
 	// empty when the control plane sent none. A control plane confirms the
 	// revision applied by it alone.
-	Stream        string `protobuf:"bytes,6,opt,name=stream,proto3" json:"stream,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Stream string `protobuf:"bytes,6,opt,name=stream,proto3" json:"stream,omitempty"`
+	// With "api-plans": the access generation of the snapshot served, applied
+	// whole with its plan protection. A renewal follows only a report of the
+	// revision and generation last sent on this stream.
+	ConfirmedAccessGeneration uint64 `protobuf:"varint,7,opt,name=confirmed_access_generation,json=confirmedAccessGeneration,proto3" json:"confirmed_access_generation,omitempty"`
+	unknownFields             protoimpl.UnknownFields
+	sizeCache                 protoimpl.SizeCache
 }
 
 func (x *ApplyReport) Reset() {
 	*x = ApplyReport{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[2]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -232,7 +354,7 @@ func (x *ApplyReport) String() string {
 func (*ApplyReport) ProtoMessage() {}
 
 func (x *ApplyReport) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[2]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -245,7 +367,7 @@ func (x *ApplyReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyReport.ProtoReflect.Descriptor instead.
 func (*ApplyReport) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{2}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{3}
 }
 
 func (x *ApplyReport) GetServing() uint64 {
@@ -290,6 +412,13 @@ func (x *ApplyReport) GetStream() string {
 	return ""
 }
 
+func (x *ApplyReport) GetConfirmedAccessGeneration() uint64 {
+	if x != nil {
+		return x.ConfirmedAccessGeneration
+	}
+	return 0
+}
+
 type ApplyAck struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -298,7 +427,7 @@ type ApplyAck struct {
 
 func (x *ApplyAck) Reset() {
 	*x = ApplyAck{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[3]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -310,7 +439,7 @@ func (x *ApplyAck) String() string {
 func (*ApplyAck) ProtoMessage() {}
 
 func (x *ApplyAck) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[3]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -323,7 +452,7 @@ func (x *ApplyAck) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ApplyAck.ProtoReflect.Descriptor instead.
 func (*ApplyAck) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{3}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{4}
 }
 
 type GeoipRequest struct {
@@ -336,7 +465,7 @@ type GeoipRequest struct {
 
 func (x *GeoipRequest) Reset() {
 	*x = GeoipRequest{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[4]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -348,7 +477,7 @@ func (x *GeoipRequest) String() string {
 func (*GeoipRequest) ProtoMessage() {}
 
 func (x *GeoipRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[4]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -361,7 +490,7 @@ func (x *GeoipRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GeoipRequest.ProtoReflect.Descriptor instead.
 func (*GeoipRequest) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{4}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *GeoipRequest) GetKnownSha256() string {
@@ -389,7 +518,7 @@ type GeoipChunk struct {
 
 func (x *GeoipChunk) Reset() {
 	*x = GeoipChunk{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[5]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -401,7 +530,7 @@ func (x *GeoipChunk) String() string {
 func (*GeoipChunk) ProtoMessage() {}
 
 func (x *GeoipChunk) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[5]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -414,7 +543,7 @@ func (x *GeoipChunk) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GeoipChunk.ProtoReflect.Descriptor instead.
 func (*GeoipChunk) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{5}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *GeoipChunk) GetSha256() string {
@@ -465,7 +594,7 @@ type GeoipDatabase struct {
 
 func (x *GeoipDatabase) Reset() {
 	*x = GeoipDatabase{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[6]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -477,7 +606,7 @@ func (x *GeoipDatabase) String() string {
 func (*GeoipDatabase) ProtoMessage() {}
 
 func (x *GeoipDatabase) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[6]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -490,7 +619,7 @@ func (x *GeoipDatabase) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GeoipDatabase.ProtoReflect.Descriptor instead.
 func (*GeoipDatabase) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{6}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *GeoipDatabase) GetDatabaseType() string {
@@ -524,7 +653,7 @@ type HealthReport struct {
 
 func (x *HealthReport) Reset() {
 	*x = HealthReport{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[7]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -536,7 +665,7 @@ func (x *HealthReport) String() string {
 func (*HealthReport) ProtoMessage() {}
 
 func (x *HealthReport) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[7]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -549,7 +678,7 @@ func (x *HealthReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthReport.ProtoReflect.Descriptor instead.
 func (*HealthReport) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{7}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *HealthReport) GetCheckers() []*HealthChecker {
@@ -574,7 +703,7 @@ type HealthChecker struct {
 
 func (x *HealthChecker) Reset() {
 	*x = HealthChecker{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[8]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -586,7 +715,7 @@ func (x *HealthChecker) String() string {
 func (*HealthChecker) ProtoMessage() {}
 
 func (x *HealthChecker) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[8]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -599,7 +728,7 @@ func (x *HealthChecker) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthChecker.ProtoReflect.Descriptor instead.
 func (*HealthChecker) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{8}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *HealthChecker) GetOwner() string {
@@ -641,7 +770,7 @@ type HealthNode struct {
 
 func (x *HealthNode) Reset() {
 	*x = HealthNode{}
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[9]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -653,7 +782,7 @@ func (x *HealthNode) String() string {
 func (*HealthNode) ProtoMessage() {}
 
 func (x *HealthNode) ProtoReflect() protoreflect.Message {
-	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[9]
+	mi := &file_fuseone_controlplane_v1_config_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -666,7 +795,7 @@ func (x *HealthNode) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HealthNode.ProtoReflect.Descriptor instead.
 func (*HealthNode) Descriptor() ([]byte, []int) {
-	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{9}
+	return file_fuseone_controlplane_v1_config_proto_rawDescGZIP(), []int{10}
 }
 
 func (x *HealthNode) GetHost() string {
@@ -728,19 +857,29 @@ const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
 	"\bhostname\x18\x03 \x01(\tR\bhostname\x12!\n" +
 	"\fstream_ports\x18\x04 \x01(\tR\vstreamPorts\x12\"\n" +
-	"\fcapabilities\x18\x05 \x03(\tR\fcapabilities\"~\n" +
+	"\fcapabilities\x18\x05 \x03(\tR\fcapabilities\"\xb2\x02\n" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +
 	"\x06config\x18\x03 \x01(\fR\x06config\x12\x16\n" +
-	"\x06stream\x18\x04 \x01(\tR\x06stream\"\xc5\x01\n" +
+	"\x06stream\x18\x04 \x01(\tR\x06stream\x12+\n" +
+	"\x11access_generation\x18\x05 \x01(\x04R\x10accessGeneration\x12:\n" +
+	"\x05lease\x18\x06 \x01(\v2$.fuseone.controlplane.v1.AccessLeaseR\x05lease\x12I\n" +
+	"\rlease_renewal\x18\a \x01(\v2$.fuseone.controlplane.v1.AccessLeaseR\fleaseRenewal\"\xe0\x01\n" +
+	"\vAccessLease\x12%\n" +
+	"\x0eenvironment_id\x18\x01 \x01(\tR\renvironmentId\x12'\n" +
+	"\x0fconfig_revision\x18\x02 \x01(\x04R\x0econfigRevision\x12+\n" +
+	"\x11access_generation\x18\x03 \x01(\x04R\x10accessGeneration\x12)\n" +
+	"\x11issued_at_unix_ms\x18\x04 \x01(\x03R\x0eissuedAtUnixMs\x12)\n" +
+	"\x11not_after_unix_ms\x18\x05 \x01(\x03R\x0enotAfterUnixMs\"\x85\x02\n" +
 	"\vApplyReport\x12\x18\n" +
 	"\aserving\x18\x01 \x01(\x04R\aserving\x12\x18\n" +
 	"\arefused\x18\x02 \x01(\x04R\arefused\x12\x14\n" +
 	"\x05error\x18\x03 \x01(\tR\x05error\x12\x16\n" +
 	"\x06errors\x18\x04 \x03(\tR\x06errors\x12<\n" +
 	"\x05geoip\x18\x05 \x01(\v2&.fuseone.controlplane.v1.GeoipDatabaseR\x05geoip\x12\x16\n" +
-	"\x06stream\x18\x06 \x01(\tR\x06stream\"\n" +
+	"\x06stream\x18\x06 \x01(\tR\x06stream\x12>\n" +
+	"\x1bconfirmed_access_generation\x18\a \x01(\x04R\x19confirmedAccessGeneration\"\n" +
 	"\n" +
 	"\bApplyAck\"1\n" +
 	"\fGeoipRequest\x12!\n" +
@@ -792,36 +931,39 @@ func file_fuseone_controlplane_v1_config_proto_rawDescGZIP() []byte {
 	return file_fuseone_controlplane_v1_config_proto_rawDescData
 }
 
-var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 10)
+var file_fuseone_controlplane_v1_config_proto_msgTypes = make([]protoimpl.MessageInfo, 11)
 var file_fuseone_controlplane_v1_config_proto_goTypes = []any{
 	(*WatchRequest)(nil),   // 0: fuseone.controlplane.v1.WatchRequest
 	(*ConfigSnapshot)(nil), // 1: fuseone.controlplane.v1.ConfigSnapshot
-	(*ApplyReport)(nil),    // 2: fuseone.controlplane.v1.ApplyReport
-	(*ApplyAck)(nil),       // 3: fuseone.controlplane.v1.ApplyAck
-	(*GeoipRequest)(nil),   // 4: fuseone.controlplane.v1.GeoipRequest
-	(*GeoipChunk)(nil),     // 5: fuseone.controlplane.v1.GeoipChunk
-	(*GeoipDatabase)(nil),  // 6: fuseone.controlplane.v1.GeoipDatabase
-	(*HealthReport)(nil),   // 7: fuseone.controlplane.v1.HealthReport
-	(*HealthChecker)(nil),  // 8: fuseone.controlplane.v1.HealthChecker
-	(*HealthNode)(nil),     // 9: fuseone.controlplane.v1.HealthNode
+	(*AccessLease)(nil),    // 2: fuseone.controlplane.v1.AccessLease
+	(*ApplyReport)(nil),    // 3: fuseone.controlplane.v1.ApplyReport
+	(*ApplyAck)(nil),       // 4: fuseone.controlplane.v1.ApplyAck
+	(*GeoipRequest)(nil),   // 5: fuseone.controlplane.v1.GeoipRequest
+	(*GeoipChunk)(nil),     // 6: fuseone.controlplane.v1.GeoipChunk
+	(*GeoipDatabase)(nil),  // 7: fuseone.controlplane.v1.GeoipDatabase
+	(*HealthReport)(nil),   // 8: fuseone.controlplane.v1.HealthReport
+	(*HealthChecker)(nil),  // 9: fuseone.controlplane.v1.HealthChecker
+	(*HealthNode)(nil),     // 10: fuseone.controlplane.v1.HealthNode
 }
 var file_fuseone_controlplane_v1_config_proto_depIdxs = []int32{
-	6, // 0: fuseone.controlplane.v1.ApplyReport.geoip:type_name -> fuseone.controlplane.v1.GeoipDatabase
-	8, // 1: fuseone.controlplane.v1.HealthReport.checkers:type_name -> fuseone.controlplane.v1.HealthChecker
-	9, // 2: fuseone.controlplane.v1.HealthChecker.nodes:type_name -> fuseone.controlplane.v1.HealthNode
-	0, // 3: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
-	2, // 4: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
-	4, // 5: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:input_type -> fuseone.controlplane.v1.GeoipRequest
-	7, // 6: fuseone.controlplane.v1.ConfigDiscovery.ReportHealth:input_type -> fuseone.controlplane.v1.HealthReport
-	1, // 7: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
-	3, // 8: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
-	5, // 9: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:output_type -> fuseone.controlplane.v1.GeoipChunk
-	3, // 10: fuseone.controlplane.v1.ConfigDiscovery.ReportHealth:output_type -> fuseone.controlplane.v1.ApplyAck
-	7, // [7:11] is the sub-list for method output_type
-	3, // [3:7] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	2,  // 0: fuseone.controlplane.v1.ConfigSnapshot.lease:type_name -> fuseone.controlplane.v1.AccessLease
+	2,  // 1: fuseone.controlplane.v1.ConfigSnapshot.lease_renewal:type_name -> fuseone.controlplane.v1.AccessLease
+	7,  // 2: fuseone.controlplane.v1.ApplyReport.geoip:type_name -> fuseone.controlplane.v1.GeoipDatabase
+	9,  // 3: fuseone.controlplane.v1.HealthReport.checkers:type_name -> fuseone.controlplane.v1.HealthChecker
+	10, // 4: fuseone.controlplane.v1.HealthChecker.nodes:type_name -> fuseone.controlplane.v1.HealthNode
+	0,  // 5: fuseone.controlplane.v1.ConfigDiscovery.Watch:input_type -> fuseone.controlplane.v1.WatchRequest
+	3,  // 6: fuseone.controlplane.v1.ConfigDiscovery.Report:input_type -> fuseone.controlplane.v1.ApplyReport
+	5,  // 7: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:input_type -> fuseone.controlplane.v1.GeoipRequest
+	8,  // 8: fuseone.controlplane.v1.ConfigDiscovery.ReportHealth:input_type -> fuseone.controlplane.v1.HealthReport
+	1,  // 9: fuseone.controlplane.v1.ConfigDiscovery.Watch:output_type -> fuseone.controlplane.v1.ConfigSnapshot
+	4,  // 10: fuseone.controlplane.v1.ConfigDiscovery.Report:output_type -> fuseone.controlplane.v1.ApplyAck
+	6,  // 11: fuseone.controlplane.v1.ConfigDiscovery.WatchGeoip:output_type -> fuseone.controlplane.v1.GeoipChunk
+	4,  // 12: fuseone.controlplane.v1.ConfigDiscovery.ReportHealth:output_type -> fuseone.controlplane.v1.ApplyAck
+	9,  // [9:13] is the sub-list for method output_type
+	5,  // [5:9] is the sub-list for method input_type
+	5,  // [5:5] is the sub-list for extension type_name
+	5,  // [5:5] is the sub-list for extension extendee
+	0,  // [0:5] is the sub-list for field type_name
 }
 
 func init() { file_fuseone_controlplane_v1_config_proto_init() }
@@ -835,7 +977,7 @@ func file_fuseone_controlplane_v1_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_fuseone_controlplane_v1_config_proto_rawDesc), len(file_fuseone_controlplane_v1_config_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   10,
+			NumMessages:   11,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
