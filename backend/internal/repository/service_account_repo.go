@@ -45,13 +45,17 @@ func (e *RoleBeyondGrantor) Error() string {
 }
 
 const serviceAccountColumns = `u.id, u.username, u.display_name, u.description, u.role_id, r.name,
-	u.is_active, u.retired_at, u.created_by, u.created_at, u.updated_at`
+	u.is_active, u.retired_at, u.created_by, u.created_at, u.updated_at, r.permissions, c.username`
+
+// serviceAccountJoins reads, next to the account u, its role r and its
+// creator c, when that person still exists.
+const serviceAccountJoins = `JOIN roles r ON r.id = u.role_id LEFT JOIN users c ON c.id = u.created_by`
 
 func scanServiceAccount(row pgx.Row) (*model.ServiceAccount, error) {
 	var a model.ServiceAccount
 	var active bool
 	err := row.Scan(&a.ID, &a.Username, &a.DisplayName, &a.Description, &a.RoleID, &a.RoleName,
-		&active, &a.RetiredAt, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt)
+		&active, &a.RetiredAt, &a.CreatedBy, &a.CreatedAt, &a.UpdatedAt, &a.RolePermissions, &a.CreatedByUsername)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +99,7 @@ func checkRoleWithin(ctx context.Context, tx pgx.Tx, role uuid.UUID, session, gr
 		return err
 	}
 	for _, p := range permissions {
-		if !model.GrantsPermission(session, p) || !model.GrantsPermission(grantor, p) {
+		if !within([]string{p}, session, grantor) {
 			return &RoleBeyondGrantor{p}
 		}
 	}
@@ -131,7 +135,7 @@ func (r *ServiceAccountRepository) Create(ctx context.Context, by uuid.UUID, ses
 		a, err = scanServiceAccount(tx.QueryRow(ctx, `WITH u AS (
 				INSERT INTO users (username, display_name, description, role_id, kind, is_active, created_by)
 				VALUES ($1, $2, $3, $4, 'service', TRUE, $5) RETURNING *)
-			SELECT `+serviceAccountColumns+` FROM u JOIN roles r ON r.id = u.role_id`,
+			SELECT `+serviceAccountColumns+` FROM u `+serviceAccountJoins,
 			req.Username, req.DisplayName, req.Description, req.RoleID, by))
 		if err != nil {
 			return accountRefused(err)
@@ -151,7 +155,7 @@ func (r *ServiceAccountRepository) Get(ctx context.Context, id uuid.UUID) (*mode
 
 func readServiceAccount(ctx context.Context, q queryRower, id uuid.UUID) (*model.ServiceAccount, error) {
 	a, err := scanServiceAccount(q.QueryRow(ctx, `SELECT `+serviceAccountColumns+`
-		FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.kind = 'service'`, id))
+		FROM users u `+serviceAccountJoins+` WHERE u.id = $1 AND u.kind = 'service'`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -164,7 +168,7 @@ func readServiceAccount(ctx context.Context, q queryRower, id uuid.UUID) (*model
 // List is every service account, retired ones included, by name.
 func (r *ServiceAccountRepository) List(ctx context.Context) ([]model.ServiceAccount, error) {
 	rows, err := r.pool.Query(ctx, `SELECT `+serviceAccountColumns+`
-		FROM users u JOIN roles r ON r.id = u.role_id WHERE u.kind = 'service' ORDER BY u.username`)
+		FROM users u `+serviceAccountJoins+` WHERE u.kind = 'service' ORDER BY u.username`)
 	if err != nil {
 		return nil, fmt.Errorf("listing service accounts: %w", err)
 	}
@@ -235,7 +239,7 @@ func (r *ServiceAccountRepository) Update(ctx context.Context, id, by uuid.UUID,
 				UPDATE users SET display_name = COALESCE($2, display_name), description = COALESCE($3, description),
 					role_id = $4, is_active = $5, updated_at = NOW()
 				WHERE id = $1 RETURNING *)
-			SELECT `+serviceAccountColumns+` FROM u JOIN roles r ON r.id = u.role_id`,
+			SELECT `+serviceAccountColumns+` FROM u `+serviceAccountJoins,
 			id, req.DisplayName, req.Description, role, active))
 		if err != nil {
 			return accountRefused(err)
@@ -278,7 +282,7 @@ func (r *ServiceAccountRepository) Retire(ctx context.Context, id, by uuid.UUID)
 		a, err = scanServiceAccount(tx.QueryRow(ctx, `WITH u AS (
 				UPDATE users SET is_active = FALSE, retired_at = NOW(), updated_at = NOW()
 				WHERE id = $1 RETURNING *)
-			SELECT `+serviceAccountColumns+` FROM u JOIN roles r ON r.id = u.role_id`, id))
+			SELECT `+serviceAccountColumns+` FROM u `+serviceAccountJoins, id))
 		changed = err == nil
 		return err
 	})
@@ -286,4 +290,48 @@ func (r *ServiceAccountRepository) Retire(ctx context.Context, id, by uuid.UUID)
 		return nil, false, err
 	}
 	return a, changed, nil
+}
+
+// AssignableRoles are the roles `by`, whose session holds session, may give
+// a service account now: those whose every permission both the session and
+// by's current role hold, by name. ErrTokenIssuerDenied unless by may
+// manage service accounts.
+func (r *ServiceAccountRepository) AssignableRoles(ctx context.Context, by uuid.UUID, session []string) ([]model.AssignableRole, error) {
+	var out []model.AssignableRole
+	err := r.inTx(ctx, func(tx pgx.Tx) error {
+		grantor, err := grantorRole(ctx, tx, by)
+		if err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT id, name, description, permissions FROM roles ORDER BY name, id`)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out = []model.AssignableRole{}
+		for rows.Next() {
+			var role model.AssignableRole
+			if err := rows.Scan(&role.ID, &role.Name, &role.Description, &role.Permissions); err != nil {
+				return err
+			}
+			if within(role.Permissions, session, grantor) {
+				out = append(out, role)
+			}
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// within reports whether session and grantor both hold every permission.
+func within(permissions, session, grantor []string) bool {
+	for _, p := range permissions {
+		if !model.GrantsPermission(session, p) || !model.GrantsPermission(grantor, p) {
+			return false
+		}
+	}
+	return true
 }

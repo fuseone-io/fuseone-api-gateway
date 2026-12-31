@@ -60,6 +60,14 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   { group: "Audit Log", permissions: ["audit:read"] },
   { group: "Environments", permissions: ["environments:write"] },
   { group: "Users & Roles", permissions: ["users:read", "users:write"] },
+  {
+    // Independent of each other and of users: managing service accounts
+    // also needs a person's session (handler/service_account.go).
+    group: "Service Accounts",
+    label: "serviceAccounts",
+    permissions: ["service_accounts:read", "service_accounts:write"],
+    note: "serviceAccountsNote",
+  },
   { group: "Settings", permissions: ["settings:read", "settings:write"] },
 ] as const
 

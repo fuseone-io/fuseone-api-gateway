@@ -38,6 +38,19 @@ type ServiceAccount struct {
 	RetiredAt   *time.Time `json:"retired_at,omitempty"`
 	CreatedAt   time.Time  `json:"created_at"`
 	UpdatedAt   time.Time  `json:"updated_at"`
+
+	// RolePermissions are what its role grants now.
+	RolePermissions []string `json:"role_permissions"`
+	// CreatedByUsername names the person in CreatedBy, while they exist.
+	CreatedByUsername *string `json:"created_by_username,omitempty"`
+}
+
+// AssignableRole is a role the caller may give a service account now.
+type AssignableRole struct {
+	ID          uuid.UUID `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Permissions []string  `json:"permissions"`
 }
 
 // CreateServiceAccountRequest is a new service account; it starts active.

@@ -6,7 +6,7 @@
 import { useEffect, useState, useCallback } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { KeySquare, ScrollText, Search } from "lucide-react"
+import { KeySquare, ScrollText, Search, ServerCog } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Input } from "@/components/ui/input"
 import {
@@ -158,6 +158,12 @@ export default function AuditPage() {
                   </TableCell>
                   <TableCell className="font-medium">
                     {log.user_name}
+                    {log.actor_kind === "service" && (
+                      <Badge variant="outline" className="ml-2 gap-1 font-normal">
+                        <ServerCog className="h-3 w-3" />
+                        <span>{t("serviceAccountActor")}</span>
+                      </Badge>
+                    )}
                     {log.api_token_name && (
                       <Badge
                         variant="secondary"

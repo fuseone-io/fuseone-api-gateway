@@ -18,6 +18,8 @@ export interface User {
   permissions?: string[]
   /** From /auth/me: what this session and the current issuer role both grant. */
   api_token_grants?: string[]
+  /** A person, or a service account acting with one of its tokens. */
+  kind?: "person" | "service"
 }
 
 export interface TokenResponse {
@@ -102,5 +104,7 @@ export interface AuditLog {
   /** The API token the action was taken with, if any. */
   api_token_id?: string
   api_token_name?: string
+  /** Who acted: a person, or a service account with one of its tokens. */
+  actor_kind?: "person" | "service"
   created_at: string
 }
