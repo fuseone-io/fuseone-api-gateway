@@ -61,6 +61,7 @@ func newTokenAPI(t *testing.T) *tokenAPI {
 		c.JSON(http.StatusOK, gin.H{})
 	})
 	api.PUT("/auth/profile", middleware.RequireSession(), probe)
+	api.GET("/auth/me", NewAuthHandler(nil, repository.NewUserRepository(pool), auditor, zap.NewNop()).Me)
 	RegisterAPITokenRoutes(api, h)
 	p.r = r
 	return p

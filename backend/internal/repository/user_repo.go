@@ -29,14 +29,14 @@ const userSelectColumns = `u.id, u.username, u.email, u.display_name, u.password
 	u.role_id, r.name as role_name, u.is_active, u.avatar_url,
 	u.totp_secret, u.totp_enabled, u.last_login_at, u.created_at, u.updated_at`
 
-func scanUser(row pgx.Row) (*model.User, error) {
+func scanUser(row pgx.Row, extra ...any) (*model.User, error) {
 	var u model.User
-	err := row.Scan(
+	fields := []any{
 		&u.ID, &u.Username, &u.Email, &u.DisplayName, &u.PasswordHash,
 		&u.RoleID, &u.RoleName, &u.IsActive, &u.AvatarURL,
 		&u.TOTPSecret, &u.TOTPEnabled, &u.LastLoginAt, &u.CreatedAt, &u.UpdatedAt,
-	)
-	if err != nil {
+	}
+	if err := row.Scan(append(fields, extra...)...); err != nil {
 		return nil, err
 	}
 	return &u, nil
@@ -52,6 +52,21 @@ func (r *UserRepository) GetByID(ctx context.Context, id uuid.UUID) (*model.User
 		return nil, fmt.Errorf("getting user by id: %w", err)
 	}
 	return user, nil
+}
+
+// GetByIDWithRolePermissions reads the user and the current role from
+// the same snapshot. The role may have changed since the session began.
+func (r *UserRepository) GetByIDWithRolePermissions(ctx context.Context, id uuid.UUID) (*model.User, []string, error) {
+	query := fmt.Sprintf(`SELECT %s, r.permissions FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, userSelectColumns)
+	var permissions []string
+	user, err := scanUser(r.pool.QueryRow(ctx, query, id), &permissions)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("getting user and current role: %w", err)
+	}
+	return user, permissions, nil
 }
 
 func (r *UserRepository) GetByUsername(ctx context.Context, username string) (*model.User, error) {

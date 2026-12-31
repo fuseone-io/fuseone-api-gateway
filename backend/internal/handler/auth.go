@@ -80,8 +80,13 @@ func (h *AuthHandler) Me(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
+	user, role, err := h.userRepo.GetByIDWithRolePermissions(c.Request.Context(), userID)
+	if err != nil {
+		h.logger.Error("reading account and role", zap.Error(err))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Internal error"))
+		return
+	}
+	if user == nil {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
 		return
 	}
@@ -89,5 +94,19 @@ func (h *AuthHandler) Me(c *gin.Context) {
 	user.PasswordHash = nil
 	user.TOTPSecret = ""
 
-	c.JSON(http.StatusOK, model.NewDataResponse(user))
+	// The authority of this request is unchanged. Issuance also needs a
+	// session and the current issuer role. The transaction checks again.
+	perms := middleware.GetPermissions(c)
+	if perms == nil {
+		perms = []string{}
+	}
+	grants := []string{}
+	if _, token := middleware.GetAPITokenID(c); !token && user.IsActive {
+		grants = middleware.EffectivePermissions(perms, role)
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(struct {
+		*model.User
+		Permissions    []string `json:"permissions"`
+		APITokenGrants []string `json:"api_token_grants"`
+	}{user, perms, grants}))
 }

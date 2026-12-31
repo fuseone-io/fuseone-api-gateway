@@ -4,6 +4,7 @@
 "use client"
 
 import { Fragment } from "react"
+import { usePathname, useSearchParams } from "next/navigation"
 import { useEnvironmentStore } from "@/stores/environment-store"
 
 /**
@@ -13,5 +14,11 @@ import { useEnvironmentStore } from "@/stores/environment-store"
  */
 export function EnvironmentScope({ children }: { children: React.ReactNode }) {
   const environmentId = useEnvironmentStore((s) => s.activeEnvironmentId)
-  return <Fragment key={environmentId ?? "none"}>{children}</Fragment>
+  // Account tokens are independent of the environment. Even the first
+  // automatic choice of a default must keep the one-time dialog mounted.
+  const path = usePathname()
+  const params = useSearchParams()
+  const tokens = path === "/settings/api-tokens" ||
+    (path === "/settings" && params?.get("tab") === "api-tokens")
+  return <Fragment key={tokens ? "account:tokens" : environmentId ?? "none"}>{children}</Fragment>
 }

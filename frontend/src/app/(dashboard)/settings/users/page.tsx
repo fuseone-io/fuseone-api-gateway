@@ -4,11 +4,13 @@
 "use client"
 
 import { useCallback, useEffect, useState } from "react"
+import Link from "next/link"
 import { useTranslations } from "next-intl"
 import {
   Eye,
   EyeOff,
   KeyRound,
+  KeySquare,
   Loader2,
   Pencil,
   Plus,
@@ -252,6 +254,15 @@ export default function UsersContent() {
                       </TableCell>
                       <TableCell className="text-right">
                         <div className="flex items-center justify-end gap-1">
+                          <Button variant="ghost" size="icon" className="h-7 w-7" asChild>
+                            <Link
+                              href={`/settings?tab=api-tokens&owner=${encodeURIComponent(user.id)}`}
+                              title={t("apiTokens")}
+                              aria-label={t("apiTokens")}
+                            >
+                              <KeySquare className="h-3.5 w-3.5" />
+                            </Link>
+                          </Button>
                           <Button
                             variant="ghost"
                             size="icon"
