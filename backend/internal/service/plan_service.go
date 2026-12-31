@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -204,6 +205,19 @@ func (s *PlanService) UpdateOffer(ctx context.Context, id uuid.UUID, ifMatch int
 		return nil, err
 	}
 	if err := s.repo.Tx(ctx, func(tx pgx.Tx) error {
+		p, err := s.repo.GetPlan(ctx, tx, id, "FOR UPDATE")
+		if err != nil {
+			return err
+		}
+		if p.Version != ifMatch {
+			return repository.ErrPlanVersion
+		}
+		if p.Status == model.PlanClosed {
+			return &repository.PlanStateError{Constraint: "plans_status_transition", Message: "a closed plan is not edited"}
+		}
+		if p.Name == o.Name && p.Description == o.Description && p.Position == o.Position && p.Validation == o.Validation && slices.Equal(p.Characteristics, o.Characteristics) {
+			return nil
+		}
 		return s.repo.UpdateOffer(ctx, tx, id, ifMatch, o)
 	}); err != nil {
 		return nil, err
@@ -287,6 +301,16 @@ func (s *PlanService) SetPlanStatus(ctx context.Context, id uuid.UUID, ifMatch i
 		return nil, invalid("action", "publish, deprecate or close")
 	}
 	if err := s.repo.Tx(ctx, func(tx pgx.Tx) error {
+		p, err := s.repo.GetPlan(ctx, tx, id, "FOR UPDATE")
+		if err != nil {
+			return err
+		}
+		if p.Version != ifMatch {
+			return repository.ErrPlanVersion
+		}
+		if p.Status == to {
+			return nil
+		}
 		return s.repo.SetPlanStatus(ctx, tx, id, ifMatch, to)
 	}); err != nil {
 		return nil, err
@@ -407,7 +431,8 @@ func (s *PlanService) DecideSubscription(ctx context.Context, actor, id uuid.UUI
 			return repository.ErrPlanVersion
 		}
 		// approve and resume both go to accepted: from pending, from paused.
-		if (action == SubscriptionApprove && cur.Status != model.PlanSubscriptionPending) ||
+		if cur.Status == to ||
+			(action == SubscriptionApprove && cur.Status != model.PlanSubscriptionPending) ||
 			(action == SubscriptionResume && cur.Status != model.PlanSubscriptionPaused) {
 			return &repository.PlanStateError{Constraint: "plan_subscriptions_status_transition",
 				Message: "cannot " + action + " a " + cur.Status + " subscription"}
@@ -559,10 +584,15 @@ func (s *PlanService) RevokeKey(ctx context.Context, actor, id uuid.UUID, reason
 // ---- environments
 
 // AcceptOfflineWindow records an operator's acceptance of the window for an
-// environment (60 s to 24 h). Without it, no API there adheres to plans.
+// environment (5 minutes to 24 h). Without it, no API there adheres to plans.
 func (s *PlanService) AcceptOfflineWindow(ctx context.Context, actor, env uuid.UUID, window time.Duration) error {
-	if window < time.Minute || window > 24*time.Hour || window%time.Second != 0 {
-		return invalid("offline_window", "whole seconds, from 1 minute to 24 hours")
+	if actor == uuid.Nil {
+		return invalid("actor", "an operator is required")
+	}
+	// Allow for the 60 s admission margin and a clock up to 60 s ahead,
+	// with the first renewal scheduled one third into the window.
+	if window < 5*time.Minute || window > 24*time.Hour || window%time.Second != 0 {
+		return invalid("offline_window", "whole seconds, from 5 minutes to 24 hours")
 	}
 	return s.repo.AcceptOfflineWindow(ctx, env, int(window/time.Second), actor)
 }

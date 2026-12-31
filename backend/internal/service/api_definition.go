@@ -178,11 +178,17 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 		return ErrApiNotFound
 	}
 	// Before anything leaves the gateway: an API with open plans stays whole.
-	if open, err := s.repo.OpenPlans(ctx, id); err != nil {
+	release, open, err := s.repo.GuardPlanDeletion(ctx, id)
+	if err != nil {
 		return err
-	} else if open > 0 {
+	}
+	if open {
 		return ErrApiHasOpenPlans
 	}
+	if release == nil {
+		return ErrConcurrentDeployment
+	}
+	defer release()
 
 	// The editable copy can belong to another environment or be a draft
 	// with no IDs. Deleting the API cascades to all of these records.

@@ -11,9 +11,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // PlanInvalidError is a refused plan field: a 400.
@@ -101,9 +104,62 @@ var planAuthPolicies = []string{"key-auth", "basic-auth", "jwt-auth", "hmac-auth
 	"wolf-rbac", "multi-auth", "jwe-decrypt", "openid-connect", "authz-keycloak", "authz-casdoor",
 	"forward-auth", "opa", "client-cert", "consumer-restriction"}
 
+// Check the input before decoding into structs: encoding/json accepts
+// duplicate names and case aliases, including a later null filter.
+func uniquePlanFields(d *json.Decoder, depth int) error {
+	if depth > 64 {
+		return errors.New("plan document nested too deeply")
+	}
+	tok, err := d.Token()
+	if err != nil {
+		return err
+	}
+	switch tok {
+	case json.Delim('{'):
+		names := map[string]bool{}
+		for d.More() {
+			tok, err := d.Token()
+			if err != nil {
+				return err
+			}
+			name, ok := tok.(string)
+			if !ok {
+				return errors.New("expected an object member")
+			}
+			normalized := strings.ToUpper(name)
+			if names[normalized] {
+				return errors.New("duplicate object member")
+			}
+			names[normalized] = true
+			if err := uniquePlanFields(d, depth+1); err != nil {
+				return err
+			}
+		}
+	case json.Delim('['):
+		for d.More() {
+			if err := uniquePlanFields(d, depth+1); err != nil {
+				return err
+			}
+		}
+	default:
+		return nil
+	}
+	_, err = d.Token()
+	return err
+}
+
 // decodeStrict reads one JSON value, refusing unknown fields and keeping
 // numbers as written.
 func decodeStrict(raw []byte, dst any) error {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '{' || !utf8.Valid(raw) {
+		return errors.New("expected a JSON object")
+	}
+	check := json.NewDecoder(bytes.NewReader(raw))
+	check.UseNumber()
+	if err := uniquePlanFields(check, 0); err != nil {
+		return err
+	}
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.DisallowUnknownFields()
 	d.UseNumber()
@@ -181,7 +237,7 @@ func (r *PlanRules) validate() error {
 		if err := ids.take(field, f.ID); err != nil {
 			return err
 		}
-		if len(f.Name) > 255 {
+		if utf8.RuneCountInString(f.Name) > 255 {
 			return invalid(field+".name", "at most 255 characters")
 		}
 		if err := validMethods(field+".methods", f.Methods, false); err != nil {
@@ -267,13 +323,16 @@ func validPaths(field string, paths []string, required bool) error {
 }
 
 func validPath(p string) error {
-	if len(p) == 0 || p[0] != '/' || len(p) > 512 {
+	if len(p) == 0 || p[0] != '/' || utf8.RuneCountInString(p) > 512 {
 		return errors.New("starts with / and has at most 512 characters")
 	}
 	for _, c := range p {
 		if c <= ' ' || c == 0x7f || c == '?' || c == '#' || c == '\\' || c == '%' {
 			return errors.New("no spaces, control characters, ?, #, \\ or %")
 		}
+	}
+	if strings.Contains(p, "//") {
+		return errors.New("no empty segment")
 	}
 	body := p
 	if strings.HasSuffix(p, "/*") {
@@ -319,9 +378,61 @@ func (p *PlanPolicy) validate(field, phase string, ids planIDs) error {
 	case "limit-count", "limit-req":
 		// The gateway scopes counters: environment, API, plan, this policy's
 		// id and the subscription (keyless: the effective client address).
-		for _, k := range []string{"key", "key_type", "group"} {
+		for _, k := range []string{"key", "key_type", "group", "rules"} {
 			if _, ok := p.Config[k]; ok {
 				return invalid(field+".config."+k, "a plan's counters are scoped by the gateway")
+			}
+		}
+		// Per-rule keys in limit-count.rules also override the counter scope.
+		if p.Name == "limit-count" {
+			for _, k := range []string{"count", "time_window"} {
+				n, _ := p.Config[k].(json.Number)
+				v, err := strconv.ParseUint(n.String(), 10, 64)
+				if err != nil || v == 0 {
+					return invalid(field+".config."+k, "a positive integer")
+				}
+			}
+			for _, k := range []string{"redis_password", "sentinel_password"} {
+				if value, ok := p.Config[k]; ok {
+					ref, _ := value.(string)
+					if !strings.HasPrefix(ref, "$secret://") || len(ref) <= len("$secret://") {
+						return invalid(field+".config."+k, "use a secret reference")
+					}
+				}
+			}
+		} else {
+			for _, k := range []string{"rate", "burst"} {
+				n, _ := p.Config[k].(json.Number)
+				v, err := n.Float64()
+				if err != nil || v < 0 || k == "rate" && v == 0 {
+					return invalid(field+".config."+k, "rate must be positive and burst non-negative")
+				}
+			}
+			if policy, ok := p.Config["policy"]; ok && policy != "local" {
+				return invalid(field+".config.policy", "limit-req is local")
+			}
+		}
+	case "ip-restriction":
+		white, w := p.Config["whitelist"]
+		black, b := p.Config["blacklist"]
+		if w == b {
+			return invalid(field+".config", "exactly one of whitelist and blacklist")
+		}
+		list := white
+		if b {
+			list = black
+		}
+		entries, _ := list.([]any)
+		if len(entries) == 0 {
+			return invalid(field+".config", "nonempty IP list")
+		}
+		for _, entry := range entries {
+			val, _ := entry.(string)
+			if a, err := netip.ParseAddr(val); err == nil && a.Zone() == "" {
+				continue
+			}
+			if _, err := netip.ParsePrefix(val); err != nil {
+				return invalid(field+".config", "expected an IP or CIDR")
 			}
 		}
 	case "proxy-rewrite", "response-rewrite":
@@ -351,6 +462,9 @@ func (p *PlanPolicy) validate(field, phase string, ids planIDs) error {
 
 // ParsePlanFilter validates an API's own mandatory filter (null: none).
 func ParsePlanFilter(raw json.RawMessage) (json.RawMessage, error) {
+	if len(raw) > planRulesMaxBytes {
+		return nil, invalid("filter", "larger than %d bytes", planRulesMaxBytes)
+	}
 	if len(bytes.TrimSpace(raw)) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 		return nil, nil
 	}

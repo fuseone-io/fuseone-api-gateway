@@ -166,11 +166,15 @@ CREATE TABLE plan_keys (
     expires_at      TIMESTAMPTZ,
     -- Set when another key replaced this one in a planned rotation.
     grace_until     TIMESTAMPTZ,
-    replaced_by     UUID REFERENCES plan_keys(id),
+    replaced_by     UUID,
     revoked_at      TIMESTAMPTZ,
     revoked_by      UUID REFERENCES users(id) ON DELETE SET NULL,
     revoked_reason  TEXT,
     CONSTRAINT plan_keys_verifier_key UNIQUE (verifier),
+    CONSTRAINT plan_keys_subscription_id_key UNIQUE (subscription_id, id),
+    CONSTRAINT plan_keys_same_subscription FOREIGN KEY (subscription_id, replaced_by)
+        REFERENCES plan_keys (subscription_id, id),
+    CONSTRAINT plan_keys_not_self CHECK (replaced_by IS DISTINCT FROM id),
     CONSTRAINT plan_keys_replacement CHECK ((replaced_by IS NULL) = (grace_until IS NULL)),
     CONSTRAINT plan_keys_revocation CHECK ((revoked_at IS NULL) = (revoked_reason IS NULL))
 );
@@ -195,7 +199,7 @@ CREATE TABLE plan_access_generations (
 ALTER TABLE environments
     ADD COLUMN plans_offline_window_seconds INT
         CONSTRAINT environments_plans_window_range
-        CHECK (plans_offline_window_seconds BETWEEN 60 AND 86400),
+        CHECK (plans_offline_window_seconds BETWEEN 300 AND 86400),
     ADD COLUMN plans_window_accepted_by UUID REFERENCES users(id) ON DELETE SET NULL,
     ADD COLUMN plans_window_accepted_at TIMESTAMPTZ;
 
@@ -207,8 +211,16 @@ ALTER TABLE api_deployments
 
 -- The plan revisions a deployment serves, and those a promotion carries or
 -- would restore. They keep the revisions from going.
+-- Both ends must refer to the same API. Keep the original insert shape:
+-- the trigger derives the API from the plan and both FKs enforce it.
+ALTER TABLE api_deployments ADD CONSTRAINT api_deployments_plan_api_key UNIQUE (id, api_definition_id);
+ALTER TABLE promotion_requests ADD CONSTRAINT promotion_requests_plan_api_key UNIQUE (id, api_definition_id);
+
 CREATE TABLE api_deployment_plans (
-    api_deployment_id UUID NOT NULL REFERENCES api_deployments(id) ON DELETE CASCADE,
+    api_definition_id UUID NOT NULL,
+    api_deployment_id UUID NOT NULL,
+    FOREIGN KEY (api_deployment_id, api_definition_id)
+        REFERENCES api_deployments (id, api_definition_id) ON DELETE CASCADE,
     plan_id           UUID NOT NULL,
     revision          INT NOT NULL,
     PRIMARY KEY (api_deployment_id, plan_id),
@@ -216,7 +228,10 @@ CREATE TABLE api_deployment_plans (
         REFERENCES plan_revisions (plan_id, revision)
 );
 CREATE TABLE promotion_plan_revisions (
-    promotion_request_id UUID NOT NULL REFERENCES promotion_requests(id) ON DELETE CASCADE,
+    api_definition_id UUID NOT NULL,
+    promotion_request_id UUID NOT NULL,
+    FOREIGN KEY (promotion_request_id, api_definition_id)
+        REFERENCES promotion_requests (id, api_definition_id) ON DELETE CASCADE,
     slot                 TEXT NOT NULL CONSTRAINT promotion_plan_revisions_slot CHECK (slot IN ('promoted', 'target_previous')),
     plan_id              UUID NOT NULL,
     revision             INT NOT NULL,
@@ -224,6 +239,17 @@ CREATE TABLE promotion_plan_revisions (
     CONSTRAINT promotion_plan_revisions_revision_fkey FOREIGN KEY (plan_id, revision)
         REFERENCES plan_revisions (plan_id, revision)
 );
+
+CREATE FUNCTION plan_revision_api() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    SELECT api_definition_id INTO NEW.api_definition_id FROM plans WHERE id = NEW.plan_id;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER api_deployment_plan_api BEFORE INSERT OR UPDATE ON api_deployment_plans
+    FOR EACH ROW EXECUTE FUNCTION plan_revision_api();
+CREATE TRIGGER promotion_plan_api BEFORE INSERT OR UPDATE ON promotion_plan_revisions
+    FOR EACH ROW EXECUTE FUNCTION plan_revision_api();
 
 -- An API in an environment that adhered to plans. Once there, it stays in
 -- plans mode: no deployment of it there may be 'legacy', whoever writes it,
@@ -289,6 +315,19 @@ BEGIN
     RETURN NULL;
 END
 $$;
+CREATE TRIGGER plan_keys_advance_del AFTER DELETE ON plan_keys
+    REFERENCING OLD TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION plan_keys_advance();
+
+CREATE FUNCTION plan_window_changed() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    PERFORM plan_access_advance(ARRAY[NEW.id]);
+    RETURN NULL;
+END
+$$;
+CREATE TRIGGER plan_window_changed AFTER UPDATE OF plans_offline_window_seconds ON environments
+    FOR EACH ROW WHEN (OLD.plans_offline_window_seconds IS DISTINCT FROM NEW.plans_offline_window_seconds)
+    EXECUTE FUNCTION plan_window_changed();
+
 CREATE TRIGGER plan_keys_advance_ins AFTER INSERT ON plan_keys
     REFERENCING NEW TABLE AS changed FOR EACH STATEMENT EXECUTE FUNCTION plan_keys_advance();
 CREATE TRIGGER plan_keys_advance_upd AFTER UPDATE ON plan_keys
@@ -303,7 +342,13 @@ BEGIN
         RAISE EXCEPTION 'a plan belongs to its API for good' USING ERRCODE = 'check_violation',
             CONSTRAINT = 'plans_api_fixed';
     END IF;
-    IF OLD.published_once AND NEW.security IS DISTINCT FROM OLD.security THEN
+    IF NEW.latest_revision IS DISTINCT FROM OLD.latest_revision AND
+       (NEW.latest_revision IS NULL OR NEW.latest_revision <> COALESCE(OLD.latest_revision, 0) + 1
+        OR NOT EXISTS (SELECT 1 FROM plan_revisions WHERE plan_id = NEW.id AND revision = NEW.latest_revision)) THEN
+        RAISE EXCEPTION 'latest must point to the next stored revision'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'plan_revisions_sequence';
+    END IF;
+    IF (OLD.published_once OR OLD.latest_revision IS NOT NULL) AND NEW.security IS DISTINCT FROM OLD.security THEN
         RAISE EXCEPTION 'the security of a published plan is fixed' USING ERRCODE = 'check_violation',
             CONSTRAINT = 'plans_security_fixed';
     END IF;
@@ -324,6 +369,12 @@ BEGIN
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'plans_keyless_not_deprecated';
         END IF;
         IF NEW.status = 'published' THEN
+            -- API deletion holds the matching exclusive transaction lock
+            -- across preflight and cleanup. Never wait behind cleanup.
+            IF NOT pg_try_advisory_xact_lock_shared(hashtextextended('plans:' || NEW.api_definition_id::text, 0)) THEN
+                RAISE EXCEPTION 'the API is being removed'
+                    USING ERRCODE = 'check_violation', CONSTRAINT = 'plans_api_deleting';
+            END IF;
             NEW.published_once := TRUE;
         END IF;
         IF NEW.status = 'closed' THEN
@@ -379,6 +430,15 @@ CREATE TRIGGER plans_status_changed AFTER UPDATE OF status ON plans FOR EACH ROW
 CREATE FUNCTION plan_revisions_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
     IF TG_OP = 'UPDATE' THEN
+        -- The author FK is ON DELETE SET NULL. Only the FK cleanup of
+        -- a disappeared author is allowed, with exactly the same revision.
+        IF OLD.created_by IS NOT NULL AND NEW.created_by IS NULL
+           AND NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.created_by)
+           AND (NEW.plan_id, NEW.revision, NEW.security, NEW.body, NEW.body_hash, NEW.created_at)
+               IS NOT DISTINCT FROM
+               (OLD.plan_id, OLD.revision, OLD.security, OLD.body, OLD.body_hash, OLD.created_at) THEN
+            RETURN NEW;
+        END IF;
         RAISE EXCEPTION 'a plan revision never changes' USING ERRCODE = 'check_violation',
             CONSTRAINT = 'plan_revisions_immutable';
     END IF;
@@ -417,7 +477,7 @@ BEGIN
     RETURN NEW;
 END
 $$;
-CREATE TRIGGER plan_revisions_insert BEFORE INSERT ON plan_revisions
+CREATE TRIGGER plan_revisions_insert AFTER INSERT ON plan_revisions
     FOR EACH ROW EXECUTE FUNCTION plan_revisions_insert();
 
 ------------------------------------------------------------------------
@@ -516,6 +576,17 @@ BEGIN
             RAISE EXCEPTION 'keys are issued to accepted subscriptions'
                 USING ERRCODE = 'check_violation', CONSTRAINT = 'plan_keys_subscription_accepted';
         END IF;
+        -- A suspended owner can still have an accepted subscription.
+        -- Hold the active owner through commit so deactivation either
+        -- precedes this check or sees the committed key to revoke it.
+        PERFORM 1 FROM applications a JOIN users u ON u.id = a.owner_id
+            WHERE a.id = s.application_id AND a.status = 'active'
+              AND u.is_active AND (to_jsonb(u) ->> 'retired_at') IS NULL
+            FOR SHARE OF u;
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'the owner must be active for issuance'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'plan_keys_owner_active';
+        END IF;
         IF NEW.revoked_at IS NOT NULL OR NEW.replaced_by IS NOT NULL THEN
             RAISE EXCEPTION 'a new key is valid' USING ERRCODE = 'check_violation',
                 CONSTRAINT = 'plan_keys_fixed';
@@ -553,6 +624,12 @@ CREATE FUNCTION applications_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE
     owner_active BOOLEAN;
 BEGIN
+    IF TG_OP = 'UPDATE' AND NEW.owner_id IS DISTINCT FROM OLD.owner_id
+       AND NOT (OLD.status = 'archived' AND NEW.owner_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM users WHERE id = OLD.owner_id)) THEN
+        RAISE EXCEPTION 'an application keeps its owner'
+            USING ERRCODE = 'check_violation', CONSTRAINT = 'applications_owner_fixed';
+    END IF;
     IF TG_OP = 'INSERT' OR NEW.owner_id IS DISTINCT FROM OLD.owner_id THEN
         IF NEW.owner_id IS NOT NULL THEN
             SELECT u.is_active AND (to_jsonb(u) ->> 'retired_at') IS NULL INTO owner_active FROM users u WHERE u.id = NEW.owner_id FOR SHARE;
@@ -637,6 +714,17 @@ CREATE TRIGGER plan_owner_deleted BEFORE DELETE ON users FOR EACH ROW
 
 CREATE FUNCTION api_deployments_keep_plans_mode() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
+    -- Take the same transaction lock in either insertion order.
+    PERFORM pg_advisory_xact_lock(hashtextextended('adhesion:' || NEW.api_definition_id::text ||
+        ':' || NEW.environment_id::text, 0));
+    IF TG_TABLE_NAME = 'api_plan_adhesions' THEN
+        IF EXISTS (SELECT 1 FROM api_deployments WHERE api_definition_id = NEW.api_definition_id
+                AND environment_id = NEW.environment_id AND auth_mode = 'legacy') THEN
+            RAISE EXCEPTION 'switch the deployment before recording adhesion'
+                USING ERRCODE = 'check_violation', CONSTRAINT = 'api_deployments_plans_adhered';
+        END IF;
+        RETURN NEW;
+    END IF;
     IF NEW.auth_mode = 'legacy' AND EXISTS (SELECT 1 FROM api_plan_adhesions
             WHERE api_definition_id = NEW.api_definition_id AND environment_id = NEW.environment_id) THEN
         RAISE EXCEPTION 'this API adhered to plans in this environment: it is deployed in plans mode'
@@ -645,6 +733,8 @@ BEGIN
     RETURN NEW;
 END
 $$;
+CREATE TRIGGER api_adhesions_keep_plans_mode BEFORE INSERT OR UPDATE ON api_plan_adhesions
+    FOR EACH ROW EXECUTE FUNCTION api_deployments_keep_plans_mode();
 CREATE TRIGGER api_deployments_keep_plans_mode BEFORE INSERT OR UPDATE ON api_deployments
     FOR EACH ROW EXECUTE FUNCTION api_deployments_keep_plans_mode();
 
@@ -652,10 +742,17 @@ CREATE TRIGGER api_deployments_keep_plans_mode BEFORE INSERT OR UPDATE ON api_de
 -- (plan_subscriptions:write) and issuing or revoking keys (plan_keys:write)
 -- are distinct grants. Editors edit plans and applications; deciding and
 -- keys stay with admins unless a role is given them.
-UPDATE roles
-SET permissions = permissions || '["plans:read", "plans:write", "applications:read", "applications:write", "plan_subscriptions:read"]'::jsonb
-WHERE name = 'editor' AND NOT permissions ? 'plans:read';
+-- Remember exactly what this migration added, for a lossless downgrade.
+CREATE TABLE plan_seed_grants (
+    role_id UUID PRIMARY KEY REFERENCES roles(id) ON DELETE CASCADE,
+    added TEXT[] NOT NULL
+);
+INSERT INTO plan_seed_grants(role_id, added)
+SELECT r.id, ARRAY(
+    SELECT g FROM unnest(ARRAY['plans:read', 'applications:read', 'plan_subscriptions:read']
+       || CASE WHEN r.name = 'editor' THEN ARRAY['plans:write', 'applications:write'] ELSE ARRAY[]::text[] END) g
+    WHERE NOT r.permissions ? g)
+FROM roles r WHERE r.is_system AND r.name IN ('editor', 'viewer');
 
-UPDATE roles
-SET permissions = permissions || '["plans:read", "applications:read", "plan_subscriptions:read"]'::jsonb
-WHERE name = 'viewer' AND NOT permissions ? 'plans:read';
+UPDATE roles r SET permissions = r.permissions || to_jsonb(g.added)
+FROM plan_seed_grants g WHERE g.role_id = r.id AND cardinality(g.added) > 0;

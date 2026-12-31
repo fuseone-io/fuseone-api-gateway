@@ -1,7 +1,18 @@
 -- Removes plans, applications, their subscriptions and keys, and the
 -- columns 000069 added. The legacy model was never touched.
-UPDATE roles SET permissions = permissions - 'plans:read' - 'plans:write' - 'applications:read'
-    - 'applications:write' - 'plan_subscriptions:read' - 'plan_subscriptions:write' - 'plan_keys:write';
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM api_plan_adhesions) THEN
+        RAISE EXCEPTION 'remove all plan adhesions before reverting 000069';
+    END IF;
+END
+$$;
+UPDATE roles r SET permissions = r.permissions - g.added
+FROM plan_seed_grants g WHERE g.role_id = r.id;
+DROP TABLE plan_seed_grants;
+
+DROP TRIGGER IF EXISTS plan_window_changed ON environments;
+DROP FUNCTION IF EXISTS plan_window_changed();
 
 DROP TRIGGER IF EXISTS plan_owner_disabled ON users;
 DROP TRIGGER IF EXISTS plan_owner_deleted ON users;
@@ -10,6 +21,9 @@ DROP TRIGGER IF EXISTS api_deployments_keep_plans_mode ON api_deployments;
 DROP TABLE IF EXISTS api_plan_adhesions;
 DROP TABLE IF EXISTS promotion_plan_revisions;
 DROP TABLE IF EXISTS api_deployment_plans;
+DROP FUNCTION IF EXISTS plan_revision_api();
+ALTER TABLE api_deployments DROP CONSTRAINT IF EXISTS api_deployments_plan_api_key;
+ALTER TABLE promotion_requests DROP CONSTRAINT IF EXISTS promotion_requests_plan_api_key;
 DROP TABLE IF EXISTS plan_access_generations;
 DROP TABLE IF EXISTS plan_keys;
 DROP TABLE IF EXISTS plan_subscriptions;

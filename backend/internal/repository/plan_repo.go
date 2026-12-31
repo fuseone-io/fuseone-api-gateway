@@ -140,6 +140,19 @@ func noRows(err error) error {
 	return err
 }
 
+// An update guarded by both version and value can legitimately affect no
+// rows. Check the version even for a repeat of the stored value.
+func unchangedVersion(ctx context.Context, tx pgx.Tx, table string, id uuid.UUID, want int64) error {
+	var got int64
+	if err := tx.QueryRow(ctx, "SELECT version FROM "+table+" WHERE id=$1 FOR UPDATE", id).Scan(&got); err != nil {
+		return noRows(err)
+	}
+	if got != want {
+		return ErrPlanVersion
+	}
+	return nil
+}
+
 // ---- applications
 
 const applicationColumns = `a.id, a.slug, a.name, a.description, a.owner_id, COALESCE(u.kind, ''), a.status,
@@ -172,7 +185,10 @@ func (r *PlanRepository) InsertApplication(ctx context.Context, tx pgx.Tx, slug,
 func (r *PlanRepository) UpdateApplication(ctx context.Context, tx pgx.Tx, id uuid.UUID, version int64,
 	name, description string) error {
 	tag, err := tx.Exec(ctx, `UPDATE applications SET name = $3, description = $4, version = version + 1,
-		updated_at = NOW() WHERE id = $1 AND version = $2`, id, version, name, description)
+		updated_at = NOW() WHERE id = $1 AND version = $2 AND (name, description) IS DISTINCT FROM ($3::text, $4::text)`, id, version, name, description)
+	if err == nil && tag.RowsAffected() == 0 {
+		return unchangedVersion(ctx, tx, "applications", id, version)
+	}
 	if err != nil {
 		return err
 	}
@@ -283,7 +299,10 @@ func (r *PlanRepository) UpdateOffer(ctx context.Context, tx pgx.Tx, id uuid.UUI
 
 func (r *PlanRepository) UpdateDraft(ctx context.Context, tx pgx.Tx, id uuid.UUID, version int64, draft []byte) error {
 	tag, err := tx.Exec(ctx, `UPDATE plans SET draft = $3, version = version + 1, updated_at = NOW()
-		WHERE id = $1 AND version = $2`, id, version, draft)
+		WHERE id = $1 AND version = $2 AND draft IS DISTINCT FROM $3::jsonb`, id, version, draft)
+	if err == nil && tag.RowsAffected() == 0 {
+		return unchangedVersion(ctx, tx, "plans", id, version)
+	}
 	if err != nil {
 		return err
 	}
@@ -361,13 +380,19 @@ func (r *PlanRepository) PutAPISettings(ctx context.Context, tx pgx.Tx, s model.
 	}
 	tag, err := tx.Exec(ctx, `UPDATE api_plan_settings SET key_header = $3, upstream_authorization = $4, filter = $5,
 			version = version + 1, updated_by = NULLIF($6, '00000000-0000-0000-0000-000000000000'::uuid), updated_at = NOW()
-		WHERE api_definition_id = $1 AND version = $2`,
+		WHERE api_definition_id = $1 AND version = $2
+          AND (key_header, upstream_authorization, filter) IS DISTINCT FROM ($3::text,$4::text,$5::jsonb)`,
 		s.APIDefinitionID, s.Version, s.KeyHeader, s.UpstreamAuthorization, nullJSON(s.Filter), by)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
-		return ErrPlanVersion
+		var current int64
+		err := tx.QueryRow(ctx, "SELECT version FROM api_plan_settings WHERE api_definition_id=$1 FOR UPDATE", s.APIDefinitionID).Scan(&current)
+		if errors.Is(err, pgx.ErrNoRows) || (err == nil && current != s.Version) {
+			return ErrPlanVersion
+		}
+		return err
 	}
 	return nil
 }
