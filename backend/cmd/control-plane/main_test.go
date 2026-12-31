@@ -228,7 +228,7 @@ func TestServeStreamsTheConfigToAnIssuedDataPlane(t *testing.T) {
 
 func TestServeRefusesADatabaseWithoutTheSchema(t *testing.T) {
 	pool, dsn := testdb.Pool(t)
-	if _, err := pool.Exec(context.Background(), `DROP TABLE data_planes`); err != nil {
+	if _, err := pool.Exec(context.Background(), `DROP TABLE data_planes CASCADE`); err != nil {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
