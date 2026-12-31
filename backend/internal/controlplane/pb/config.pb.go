@@ -42,7 +42,14 @@ type WatchRequest struct {
 	// The ports the data plane may open for stream routes, TCP or UDP (its
 	// --stream-ports and --stream-udp-ports together, e.g. "9100-9199,5432";
 	// empty: none). The console warns of stream routes on other ports.
-	StreamPorts   string `protobuf:"bytes,4,opt,name=stream_ports,json=streamPorts,proto3" json:"stream_ports,omitempty"`
+	StreamPorts string `protobuf:"bytes,4,opt,name=stream_ports,json=streamPorts,proto3" json:"stream_ports,omitempty"`
+	// What this data plane enforces, by exact name. With
+	// "consumer-service-binding" it serves a consumer carrying the
+	// _fuseone_service label on that service's routes alone; without it, the
+	// control plane leaves every such consumer out of what it sends this
+	// stream. Each stream tells its own: nothing is carried over from the
+	// certificate, an earlier stream or the version.
+	Capabilities  []string `protobuf:"bytes,5,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -103,6 +110,13 @@ func (x *WatchRequest) GetStreamPorts() string {
 		return x.StreamPorts
 	}
 	return ""
+}
+
+func (x *WatchRequest) GetCapabilities() []string {
+	if x != nil {
+		return x.Capabilities
+	}
+	return nil
 }
 
 type ConfigSnapshot struct {
@@ -686,12 +700,13 @@ var File_fuseone_controlplane_v1_config_proto protoreflect.FileDescriptor
 
 const file_fuseone_controlplane_v1_config_proto_rawDesc = "" +
 	"\n" +
-	"$fuseone/controlplane/v1/config.proto\x12\x17fuseone.controlplane.v1\"\x8e\x01\n" +
+	"$fuseone/controlplane/v1/config.proto\x12\x17fuseone.controlplane.v1\"\xb2\x01\n" +
 	"\fWatchRequest\x12%\n" +
 	"\x0eknown_revision\x18\x01 \x01(\x04R\rknownRevision\x12\x18\n" +
 	"\aversion\x18\x02 \x01(\tR\aversion\x12\x1a\n" +
 	"\bhostname\x18\x03 \x01(\tR\bhostname\x12!\n" +
-	"\fstream_ports\x18\x04 \x01(\tR\vstreamPorts\"f\n" +
+	"\fstream_ports\x18\x04 \x01(\tR\vstreamPorts\x12\"\n" +
+	"\fcapabilities\x18\x05 \x03(\tR\fcapabilities\"f\n" +
 	"\x0eConfigSnapshot\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\x04R\brevision\x12 \n" +
 	"\venvironment\x18\x02 \x01(\tR\venvironment\x12\x16\n" +

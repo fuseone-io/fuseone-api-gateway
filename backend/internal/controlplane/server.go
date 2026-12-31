@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -129,7 +130,36 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		s.logger.Warn("recording a data plane's stream", zap.String("name", dp.Name), zap.Error(err))
 		return status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
-	send := func(snap repository.ConfigSnapshot) error {
+	// What the stream gets depends on what its own request tells, never on
+	// the certificate, an earlier stream or the version: a data plane that
+	// does not enforce service bindings gets no bound consumer.
+	bindings := slices.Contains(req.Capabilities, CapabilityServiceBinding)
+	if !bindings {
+		s.logger.Info("data plane did not announce service binding support, omitting bound consumers",
+			zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug))
+	}
+	send := func(snap Snapshot) error {
+		config, err := snap.Config(bindings)
+		if err != nil {
+			// Never the configuration as read instead: it could hand a
+			// credential without its binding.
+			s.logger.Error("configuration not sent: it cannot be prepared for the data plane",
+				zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug),
+				zap.Int64("revision", snap.Revision), zap.Error(err))
+			return status.Error(codes.Unavailable, "configuration unavailable")
+		}
+		withheld, inconsistent := snap.Withheld()
+		if inconsistent > 0 {
+			snap.warnOnce(func() {
+				s.logger.Warn("consumers with a service binding that names no service are sent to no data plane",
+					zap.String("environment", dp.EnvironmentSlug), zap.Int64("revision", snap.Revision),
+					zap.Int("consumers", inconsistent))
+			})
+		}
+		if !bindings && withheld > 0 {
+			s.logger.Debug("bound consumers left out", zap.String("name", dp.Name),
+				zap.Int64("revision", snap.Revision), zap.Int("consumers", withheld))
+		}
 		// A revocation may have committed while opening the stream or
 		// reading this snapshot, before the listener could process it.
 		current, _, err := s.dataPlane(ctx)
@@ -145,7 +175,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		default:
 		}
 		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
-			Environment: dp.EnvironmentSlug, Config: snap.JSON}); err != nil {
+			Environment: dp.EnvironmentSlug, Config: config}); err != nil {
 			return err
 		}
 		if err := s.dps.Seen(ctx, dp.ID, contact(snap.Revision)); err != nil {

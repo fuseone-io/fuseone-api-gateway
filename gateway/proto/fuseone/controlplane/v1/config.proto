@@ -48,6 +48,13 @@ message WatchRequest {
   // --stream-ports and --stream-udp-ports together, e.g. "9100-9199,5432";
   // empty: none). The console warns of stream routes on other ports.
   string stream_ports = 4;
+  // What this data plane enforces, by exact name. With
+  // "consumer-service-binding" it serves a consumer carrying the
+  // _fuseone_service label on that service's routes alone; without it, the
+  // control plane leaves every such consumer out of what it sends this
+  // stream. Each stream tells its own: nothing is carried over from the
+  // certificate, an earlier stream or the version.
+  repeated string capabilities = 5;
 }
 
 message ConfigSnapshot {
