@@ -8,7 +8,8 @@
  * (e.g. "APIs" bundles apis + routes + services + upstreams).
  * The `permissions` array holds the user-facing toggle keys (read / write),
  * and `bundled` lists extra backend permissions that are silently
- * included when the corresponding action is selected.
+ * included when the corresponding action is selected. A permission a role
+ * holds that no group offers is kept as it is.
  */
 
 export type PermissionGroup = {
@@ -16,6 +17,12 @@ export type PermissionGroup = {
   permissions: readonly string[]
   /** Extra backend permissions auto-included per action (read/write). */
   bundled?: Readonly<Record<string, readonly string[]>>
+  /** Permissions an action is of no use without, selected with it. */
+  requires?: Readonly<Record<string, readonly string[]>>
+  /** Optional translation keys in settings.roles. */
+  label?: string
+  actionLabels?: Readonly<Record<string, string>>
+  note?: string
 }
 
 export const PERMISSION_GROUPS: PermissionGroup[] = [
@@ -28,6 +35,16 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
     },
   },
   { group: "Applications & Plans", permissions: ["consumers:read", "consumers:write"] },
+  {
+    // The portal's own pages need portal:read; subscribing and issuing a
+    // key need portal:subscribe as well (handler/portal_routes.go).
+    group: "Developer Portal",
+    label: "developerPortal",
+    actionLabels: { "portal:read": "portalRead", "portal:subscribe": "portalSubscribe" },
+    permissions: ["portal:read", "portal:subscribe"],
+    requires: { "portal:subscribe": ["portal:read"] },
+    note: "portalSubscribeNeedsRead",
+  },
   { group: "Policies", permissions: ["plugins:read", "plugins:write"] },
   { group: "Global Policies", permissions: ["global_rules:read", "global_rules:write"] },
   { group: "SSL Certificates", permissions: ["ssl:read", "ssl:write"] },
@@ -46,6 +63,56 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
   { group: "Settings", permissions: ["settings:read", "settings:write"] },
 ] as const
 
+const OFFERED = new Set(PERMISSION_GROUPS.flatMap((g) => g.permissions))
+
+const REQUIRES: ReadonlyMap<string, readonly string[]> = new Map(
+  PERMISSION_GROUPS.flatMap((g) => Object.entries(g.requires ?? {})),
+)
+
+// Expand only actions the administrator selects. A saved role can have
+// apis:write without some or all of the other write permissions.
+export function selectPermission(perms: readonly string[], perm: string): string[] {
+  const next = new Set(perms)
+  const add = (p: string) => {
+    if (next.has(p)) return
+    for (const grant of expandPermissions([p])) next.add(grant)
+    for (const r of REQUIRES.get(p) ?? []) add(r)
+  }
+  add(perm)
+  return Array.from(next)
+}
+
+/** Clear perm, and what requires it. */
+export function clearPermission(perms: readonly string[], perm: string): string[] {
+  const gone = new Set(expandPermissions([perm]))
+  let grew = true
+  while (grew) {
+    grew = false
+    for (const [p, needs] of REQUIRES) {
+      if (!gone.has(p) && needs.some((n) => gone.has(n))) {
+        gone.add(p)
+        grew = true
+      }
+    }
+  }
+  return perms.filter((p) => !gone.has(p))
+}
+
+/** The permissions outside the catalog. */
+export function otherPermissions(perms: readonly string[]): string[] {
+  return perms.filter((p) => !OFFERED.has(p))
+}
+
+/** Every permission the groups offer, and the others perms holds. */
+export function selectAllPermissions(perms: readonly string[]): string[] {
+  return expandPermissions([...OFFERED, ...otherPermissions(perms)])
+}
+
+/** No permission the groups offer; the others perms holds are kept. */
+export function clearAllPermissions(perms: readonly string[]): string[] {
+  return otherPermissions(collapsePermissions(perms))
+}
+
 /** Expand a set of UI permissions into the full set including bundled ones. */
 export function expandPermissions(perms: string[]): string[] {
   const expanded = new Set(perms)
@@ -60,14 +127,20 @@ export function expandPermissions(perms: string[]): string[] {
   return Array.from(expanded)
 }
 
-/** Collapse backend permissions back to UI permissions (hide bundled ones). */
-export function collapsePermissions(perms: string[]): string[] {
-  const bundledSet = new Set<string>()
+/**
+ * Collapse backend permissions back to UI permissions: hide the ones bundled
+ * with an action the role holds. One bundled with an action it does not
+ * hold is the role's own, and is kept.
+ */
+export function collapsePermissions(perms: readonly string[]): string[] {
+  const held = new Set(perms)
+  const hidden = new Set<string>()
   for (const group of PERMISSION_GROUPS) {
     if (!group.bundled) continue
-    for (const extras of Object.values(group.bundled)) {
-      for (const e of extras) bundledSet.add(e)
+    for (const [trigger, extras] of Object.entries(group.bundled)) {
+      if (!held.has(trigger)) continue
+      for (const e of extras) hidden.add(e)
     }
   }
-  return perms.filter((p) => !bundledSet.has(p))
+  return perms.filter((p) => !hidden.has(p))
 }

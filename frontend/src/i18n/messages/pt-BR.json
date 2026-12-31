@@ -1282,6 +1282,13 @@
       "selectAll": "Selecionar Todos",
       "clear": "Limpar",
       "permissionsSelected": "{count} permissões selecionadas",
+      "developerPortal": "Portal do Desenvolvedor",
+      "portalRead": "Ler",
+      "portalSubscribe": "Assinar",
+      "portalSubscribeNeedsRead": "Para solicitar assinaturas e emitir chaves, o desenvolvedor precisa de Ler e Assinar. Ler dá acesso à área privada do portal. Marcar Assinar também marca Ler. Desmarcar Ler desmarca Assinar.",
+      "fullAccessNote": "Acesso Total concede todas as permissões, mesmo com todas as opções abaixo desmarcadas. Para limitar este papel, desmarque Acesso Total e selecione as permissões que deseja manter.",
+      "otherPermissions": "Outras permissões",
+      "otherPermissionsNote": "Este papel tem estas permissões, que este console não lista. Salvar as mantém como estão.",
       "createRole": "Criar Papel"
     },
     "notifications": {
