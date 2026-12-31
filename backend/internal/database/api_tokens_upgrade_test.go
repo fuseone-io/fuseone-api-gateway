@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/jackc/pgx/v5/pgxpool"
-	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/database"
 	"github.com/fuseone/api-gateway/internal/testdb"
@@ -75,7 +74,9 @@ func TestAPITokensAfterALaterMigration(t *testing.T) {
 		t.Fatal("api_tokens before 000066")
 	}
 
-	if err := database.RunMigrations(ctx, pool, zap.NewNop()); err != nil {
+	// Up to the release with 000066 and 000067 (000068 makes no table): the
+	// tables of later migrations are not this test's.
+	if err := database.MigrateBefore(ctx, pool, plansMigration); err != nil {
 		t.Fatal(err)
 	}
 	if table, cols := apiTokenSchema(t, pool); !table || cols != 2 {
@@ -89,8 +90,13 @@ func TestAPITokensAfterALaterMigration(t *testing.T) {
 		t.Fatalf("%d tables, want the %d there were plus api_tokens", after, before)
 	}
 	pending, err := database.Pending(ctx, pool)
-	if err != nil || len(pending) != 0 {
-		t.Fatalf("pending after the upgrade: %v %v", pending, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range pending {
+		if p < plansMigration {
+			t.Fatalf("pending after the upgrade: %v", pending)
+		}
 	}
 }
 
