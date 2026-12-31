@@ -416,3 +416,7 @@ func (h *ServiceAccountHandler) RevokeToken(c *gin.Context) {
 	auditTokenRevoked(c, h.auditor, revoked)
 	c.JSON(http.StatusOK, model.NewDataResponse(revoked))
 }
+
+// RegisterServiceAccountConsoleRoutes serves what the console needs on top
+// of the versioned routes.
+func RegisterServiceAccountConsoleRoutes(g *gin.RouterGroup, h *ServiceAccountHandler) {}

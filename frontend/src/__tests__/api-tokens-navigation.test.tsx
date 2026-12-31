@@ -34,6 +34,7 @@ vi.mock("@/app/(dashboard)/settings/profile/page", () => ({ default: () => null 
 vi.mock("@/app/(dashboard)/settings/ai-providers/page", () => ({ default: () => null }))
 vi.mock("@/app/(dashboard)/settings/geoip/page", () => ({ default: () => null }))
 vi.mock("@/app/(dashboard)/settings/api-tokens/page", () => ({ default: () => null }))
+vi.mock("@/app/(dashboard)/settings/service-accounts/page", () => ({ default: () => null }))
 
 beforeEach(() => {
   nav.params = new URLSearchParams()
@@ -58,6 +59,15 @@ describe("API tokens in settings", () => {
     const general = await screen.findByRole("tab", { name: "tabs.general" })
     await act(async () => { fireEvent.mouseDown(general, { button: 0 }) })
     expect(nav.replace).toHaveBeenCalledWith("/settings", { scroll: false })
+  })
+
+  it("sit next to service accounts, which keep the account they show to themselves", async () => {
+    nav.params = new URLSearchParams("tab=service-accounts&account=s1")
+    render(<SettingsPage />)
+    expect(await screen.findByRole("tab", { name: "tabs.serviceAccounts" })).toHaveAttribute("data-state", "active")
+    const tokens = screen.getByRole("tab", { name: "tabs.apiTokens" })
+    await act(async () => { fireEvent.mouseDown(tokens, { button: 0 }) })
+    expect(nav.replace).toHaveBeenCalledWith("/settings?tab=api-tokens", { scroll: false })
   })
 
   it("are a step away from each user", async () => {
