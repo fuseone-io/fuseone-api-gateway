@@ -42,9 +42,9 @@ type PortalPlan struct {
 // DeveloperRegistration is the signup request for the developer portal.
 type DeveloperRegistration struct {
 	Username string `json:"username" binding:"required,min=3,max=50"`
-	Email    string `json:"email" binding:"required,email"`
+	Email    string `json:"email" binding:"required,email,max=255"`
 	Password string `json:"password" binding:"required,min=8"`
-	FullName string `json:"full_name"`
+	FullName string `json:"full_name" binding:"max=255"`
 	Company  string `json:"company"`
 }
 

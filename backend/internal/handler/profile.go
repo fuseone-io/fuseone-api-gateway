@@ -54,6 +54,14 @@ func (h *ProfileHandler) UpdateProfile(c *gin.Context) {
 	if email != nil && *email == "" {
 		email = nil // no address, not an empty one
 	}
+	sent := ""
+	if email != nil {
+		sent = *email
+	}
+	if long := overLength(displayNameField(req.DisplayName), emailField(sent)); long != "" {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", long))
+		return
+	}
 	found, err := h.userRepo.UpdateOwnProfile(c.Request.Context(), userID, req.DisplayName, email, req.AvatarURL)
 	switch {
 	case errors.Is(err, repository.ErrEmailTaken):
