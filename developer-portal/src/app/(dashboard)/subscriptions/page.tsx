@@ -3,6 +3,7 @@
 
 "use client";
 
+import { useSessionExpiry } from "@/lib/session-expiry";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { Loader2, Layers, ExternalLink } from "lucide-react";
@@ -23,6 +24,7 @@ export default function SubscriptionsPage() {
   const [subscriptions, setSubscriptions] = useState<PortalSubscription[]>([]);
   const [loadFailed, setLoadFailed] = useState(false);
   const [loading, setLoading] = useState(true);
+  const sessionExpired = useSessionExpiry();
   const t = useTranslations("subscriptions");
   const tCommon = useTranslations("common");
   const format = useFormatter();
@@ -32,9 +34,11 @@ export default function SubscriptionsPage() {
     portalApi
       .listMySubscriptions()
       .then((r) => setSubscriptions(r.subscriptions || []))
-      .catch(() => setLoadFailed(true))
+      .catch((err) => {
+        if (!sessionExpired(err)) setLoadFailed(true);
+      })
       .finally(() => setLoading(false));
-  }, []);
+  }, [sessionExpired]);
 
   return (
     <div className="mx-auto max-w-5xl">

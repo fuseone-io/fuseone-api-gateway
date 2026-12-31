@@ -26,6 +26,8 @@ const auth = {
   user: { id: "u1", username: "ana", email: "ana@example.com", full_name: "Ana Souza", role: "developer" },
   register,
   logout: vi.fn(),
+  portalAccess: "granted",
+  fetchProfile: vi.fn().mockResolvedValue(undefined),
 }
 vi.mock("@/stores/auth-store", () => ({ useAuthStore: () => auth }))
 vi.mock("sonner", () => ({ toast: { success: vi.fn(), error: vi.fn() } }))

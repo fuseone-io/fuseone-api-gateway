@@ -268,21 +268,15 @@ func (h *PortalHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "user not found"}})
+	// The name and the email alone: a concurrent change to the role or the
+	// account's state is never written back.
+	found, err := h.userRepo.UpdateDisplayNameAndEmail(c.Request.Context(), userID, body.DisplayName, body.Email)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update profile"}})
 		return
 	}
-
-	if body.DisplayName != "" {
-		user.DisplayName = body.DisplayName
-	}
-	if body.Email != "" {
-		user.Email = &body.Email
-	}
-
-	if err := h.userRepo.Update(c.Request.Context(), user); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to update profile"}})
+	if !found {
+		c.JSON(http.StatusNotFound, gin.H{"error": gin.H{"message": "user not found"}})
 		return
 	}
 

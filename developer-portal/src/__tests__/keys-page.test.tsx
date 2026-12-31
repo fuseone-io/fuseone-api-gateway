@@ -245,6 +245,18 @@ describe("API keys page", () => {
     expect(screen.queryByRole("dialog")).toBeNull()
   })
 
+  it("says when the account's role may not generate keys", async () => {
+    show([base])
+    vi.mocked(portalApi.issueKey).mockRejectedValue(
+      new ApiError(403, "Forbidden", { error: { code: "FORBIDDEN", message: "Insufficient permissions" } }),
+    )
+    await generate()
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith("Your account cannot generate API keys. Ask an administrator for access."),
+    )
+    expect(screen.queryByRole("dialog")).toBeNull()
+  })
+
   it("invites to subscribe when there is nothing to show", async () => {
     show([{ ...base, status: "revoked" }])
     expect(await screen.findByText("No subscriptions yet")).toBeTruthy()

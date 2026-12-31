@@ -155,6 +155,15 @@ export function errorMessage(err: unknown, fallback: string): string {
   return fallback;
 }
 
+// isPermissionDenied tells whether err refused the request because the
+// account's role lacks a portal permission (403 FORBIDDEN), unlike a
+// signed-out session (401) or a refusal of the handler's own.
+export function isPermissionDenied(err: unknown): boolean {
+  if (!(err instanceof ApiError) || err.status !== 403) return false;
+  const body = err.data as { error?: { code?: unknown } } | undefined;
+  return body?.error?.code === "FORBIDDEN";
+}
+
 // Raw token response from backend (uses access_token, not token)
 interface RawTokenResponse {
   access_token: string;

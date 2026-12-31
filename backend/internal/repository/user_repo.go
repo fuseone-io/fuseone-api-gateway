@@ -135,6 +135,18 @@ func (r *UserRepository) Update(ctx context.Context, u *model.User) error {
 	return err
 }
 
+// UpdateDisplayNameAndEmail sets the user's display name and email, each
+// only when not empty, and nothing else. It reports whether the user
+// exists.
+func (r *UserRepository) UpdateDisplayNameAndEmail(ctx context.Context, id uuid.UUID, displayName, email string) (bool, error) {
+	tag, err := r.pool.Exec(ctx, `UPDATE users SET display_name = COALESCE(NULLIF($2, ''), display_name),
+		email = COALESCE(NULLIF($3, ''), email), updated_at = NOW() WHERE id = $1`, id, displayName, email)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
+}
+
 func (r *UserRepository) UpdatePassword(ctx context.Context, id uuid.UUID, hash string) error {
 	_, err := r.pool.Exec(ctx, "UPDATE users SET password_hash = $2, updated_at = NOW() WHERE id = $1", id, hash)
 	return err

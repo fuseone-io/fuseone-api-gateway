@@ -3,6 +3,7 @@
 
 "use client";
 
+import { useSessionExpiry } from "@/lib/session-expiry";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { AlertTriangle, Check, Copy, Key, Loader2, RefreshCw } from "lucide-react";
@@ -21,6 +22,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   errorMessage,
+  isPermissionDenied,
   portalApi,
   type IssuedKey,
   type PortalSubscription,
@@ -44,6 +46,7 @@ export default function KeysPage() {
   const [issuing, setIssuing] = useState<string | null>(null);
   const [issued, setIssued] = useState<{ sub: PortalSubscription; key: IssuedKey } | null>(null);
   const [copied, setCopied] = useState(false);
+  const sessionExpired = useSessionExpiry();
   const t = useTranslations("keys");
   const tCommon = useTranslations("common");
   const format = useFormatter();
@@ -53,9 +56,11 @@ export default function KeysPage() {
     portalApi
       .listMySubscriptions()
       .then((r) => setSubscriptions(r.subscriptions.filter((s) => s.status !== "revoked")))
-      .catch(() => setLoadFailed(true))
+      .catch((err) => {
+        if (!sessionExpired(err)) setLoadFailed(true);
+      })
       .finally(() => setLoading(false));
-  }, []);
+  }, [sessionExpired]);
 
   const issue = async (sub: PortalSubscription) => {
     // Every response needs its own uninterrupted chance to be copied.
@@ -70,7 +75,8 @@ export default function KeysPage() {
       setCopied(false);
       setIssued({ sub, key });
     } catch (err) {
-      toast.error(errorMessage(err, t("issueFailed")));
+      if (sessionExpired(err)) return;
+      toast.error(isPermissionDenied(err) ? t("issueForbidden") : errorMessage(err, t("issueFailed")));
     } finally {
       setIssuing(null);
     }

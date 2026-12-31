@@ -5,7 +5,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   LayoutDashboard,
   Layers,
@@ -18,6 +18,7 @@ import { useTranslations } from "next-intl";
 import { Button } from "@/components/ui/button";
 import { LocaleSwitcher } from "@/components/locale-switcher";
 import { useAuthStore } from "@/stores/auth-store";
+import { ApiError } from "@/lib/api-client";
 import { cn } from "@/lib/utils";
 
 const navItems = [
@@ -34,22 +35,67 @@ export default function DashboardLayout({
 }) {
   const pathname = usePathname();
   const router = useRouter();
-  const { isAuthenticated, user, logout } = useAuthStore();
+  const { isAuthenticated, user, token, logout, fetchProfile, portalAccess } = useAuthStore();
   const t = useTranslations("nav");
   const tCommon = useTranslations("common");
+  const tAccess = useTranslations("access");
 
   // On a direct visit the server snapshot is signed out. Wait for the
   // browser to read the persisted session before deciding to redirect.
+  const signingOut = useRef(false);
   const [mounted, setMounted] = useState(false);
   useEffect(() => setMounted(true), []);
 
   useEffect(() => {
-    if (mounted && !isAuthenticated) {
+    if (mounted && !isAuthenticated && !signingOut.current) {
       router.push(`/login?returnUrl=${encodeURIComponent(pathname)}`);
     }
   }, [mounted, isAuthenticated, pathname, router]);
 
+  // Reading the profile tells whether the account's role gives access to
+  // the portal. An expired session signs out, which asks to sign in again.
+  // Any other failure is left to the page, which reports its own.
+  const [checked, setChecked] = useState<{ token: string | null } | null>(null);
+  useEffect(() => {
+    if (!mounted || !isAuthenticated) return;
+    let current = true;
+    fetchProfile()
+      .catch((err) => {
+        if (current && err instanceof ApiError && err.status === 401) logout();
+      })
+      .finally(() => {
+        if (current) setChecked({ token });
+      });
+    return () => {
+      current = false;
+    };
+  }, [mounted, isAuthenticated, token, fetchProfile, logout]);
+
+  const signOut = () => {
+    signingOut.current = true;
+    logout();
+    router.push("/");
+  };
+
   if (!mounted || !isAuthenticated) return null;
+
+  if (portalAccess === "denied") {
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-muted/20 p-6">
+        <div className="w-full min-w-0 max-w-md rounded-2xl border bg-card p-5 sm:p-8 text-center shadow-[0_1px_4px_rgba(0,0,0,0.08)]">
+          <h1 className="text-xl font-semibold text-foreground">{tAccess("title")}</h1>
+          <p className="mt-2 text-sm text-muted-foreground">{tAccess("text")}</p>
+          <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+            <LocaleSwitcher />
+            <Button variant="outline" asChild>
+              <Link href="/apis">{tCommon("browseApis")}</Link>
+            </Button>
+            <Button onClick={signOut}>{tCommon("signOut")}</Button>
+          </div>
+        </div>
+      </main>
+    );
+  }
 
   return (
     <div className="flex min-h-screen">
@@ -108,10 +154,7 @@ export default function DashboardLayout({
             variant="ghost"
             size="sm"
             className="w-full justify-start text-sidebar-muted-foreground hover:text-sidebar-foreground"
-            onClick={() => {
-              logout();
-              router.push("/");
-            }}
+            onClick={signOut}
           >
             <LogOut className="mr-2 h-4 w-4" />
             {tCommon("signOut")}
@@ -133,10 +176,7 @@ export default function DashboardLayout({
               variant="ghost"
               size="sm"
               aria-label={tCommon("signOut")}
-              onClick={() => {
-                logout();
-                router.push("/");
-              }}
+              onClick={signOut}
             >
               <LogOut className="h-4 w-4" />
             </Button>
@@ -163,7 +203,7 @@ export default function DashboardLayout({
         </nav>
 
         {/* Content */}
-        <main className="flex-1 bg-muted/20 p-6 lg:p-8">{children}</main>
+        <main className="flex-1 bg-muted/20 p-6 lg:p-8">{checked && checked.token === token ? children : null}</main>
       </div>
     </div>
   );

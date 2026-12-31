@@ -3,6 +3,7 @@
 
 "use client";
 
+import { useSessionExpiry } from "@/lib/session-expiry";
 import { useState, useEffect, use } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -30,6 +31,7 @@ import {
 } from "@/components/ui/dialog";
 import {
   errorMessage,
+  isPermissionDenied,
   portalApi,
   type PortalApiDetail,
   type PortalPlan,
@@ -47,6 +49,7 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
   const { id } = use(params);
   const router = useRouter();
   const { isAuthenticated } = useAuthStore();
+  const sessionExpired = useSessionExpiry();
   const t = useTranslations("apiDetail");
   const tCommon = useTranslations("common");
   const format = useFormatter();
@@ -86,7 +89,12 @@ export default function ApiDetailPage({ params }: { params: Promise<{ id: string
       setConfirmPlan(null);
       router.push("/subscriptions");
     } catch (err) {
-      toast.error(errorMessage(err, t("subscribeFailed")));
+      if (sessionExpired(err)) {
+        setConfirmPlan(null);
+        router.push(`/login?returnUrl=/apis/${id}`);
+        return;
+      }
+      toast.error(isPermissionDenied(err) ? t("subscribeForbidden") : errorMessage(err, t("subscribeFailed")));
     } finally {
       setSubscribing(false);
     }
