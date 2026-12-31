@@ -3894,5 +3894,179 @@ mod tests {
             assert_eq!(served(&store), ["a"]);
             assert!(grant(&store).is_none());
         }
+
+        fn review_cache(pki: &Pki) -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(pki.path("cache.json")).unwrap()).unwrap()
+        }
+
+        #[test]
+        fn review_recovery_gets_a_new_ack_for_the_same_pair() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(variant(7, 3, false)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            assert!(grant(&store).is_none());
+            cp.push(&call, leased(7, 3));
+            wait_for("fresh lease", || grant(&store).is_some());
+            let r = quiet(&mut cp, Duration::from_secs(2))
+                .expect("no fresh ACK for the recovered snapshot");
+            assert_eq!(
+                (r.stream, r.serving, r.confirmed_access_generation),
+                (call.stream, 7, 3)
+            );
+        }
+
+        #[test]
+        fn review_renewal_needs_an_initial_grant() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(variant(7, 3, false)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            send(&cp, &call, renewal(7, 3, now_ms() + 10 * MIN));
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            assert!(grant(&store).is_none());
+        }
+
+        #[test]
+        fn review_refused_snapshot_on_reconnect_cannot_renew_previous_stream() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let first = cp.next_call();
+            cp.next_report();
+            let original = grant(&store);
+            let mut bad = leased(8, 4);
+            bad.config = b"{".to_vec();
+            *cp.current.lock().unwrap() = Some(bad);
+            drop(first);
+            let second = cp.next_call();
+            assert_eq!(cp.next_report().refused, 8);
+            send(&cp, &second, renewal(7, 3, now_ms() + 10 * MIN));
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            assert_eq!(grant(&store), original);
+        }
+
+        #[test]
+        fn review_wrong_environment_name_cannot_renew() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let original = grant(&store);
+            let mut r = renewal(7, 3, now_ms() + 10 * MIN);
+            r.environment = "other".into();
+            send(&cp, &call, r);
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            assert_eq!(grant(&store), original);
+        }
+
+        #[test]
+        fn review_environment_uuid_cannot_change_with_a_slug() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let mut moved = leased(8, 4);
+            moved.environment = "other".into();
+            moved.lease.as_mut().unwrap().environment_id =
+                "00000000-0000-4000-8000-00000000e002".into();
+            cp.push(&call, moved);
+            let report = cp.next_report();
+            assert_ne!(report.confirmed_access_generation, 4);
+            assert!(!grant(&store).is_some_and(|g| g.access_generation == 4));
+        }
+
+        #[test]
+        fn review_bad_plan_set_leaves_no_live_or_cached_grant() {
+            let pki = Pki::new(None);
+            let mut bad = variant(7, 3, true);
+            bad.lease = leased(7, 3).lease;
+            let mut cp = Server::start(&pki, Some(bad));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            assert_eq!(cp.next_report().confirmed_access_generation, 0);
+            assert!(review_cache(&pki).get("lease").is_none());
+            assert!(grant(&store).is_none());
+        }
+
+        #[test]
+        fn review_renewal_cannot_extend_different_cached_bytes() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let mut other = review_cache(&pki);
+            other["config"]["routes"][0]["id"] = serde_json::json!("different");
+            std::fs::write(pki.path("cache.json"), other.to_string()).unwrap();
+            let until = now_ms() + 10 * MIN;
+            send(&cp, &call, renewal(7, 3, until));
+            wait_for("the live renewal", || {
+                grant(&store).is_some_and(|g| g.not_after_unix_ms == until)
+            });
+            assert_ne!(review_cache(&pki)["lease"]["not_after_unix_ms"], until);
+        }
+
+        #[test]
+        fn review_a_failed_composition_never_persists_a_grant() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let mut cfg = announcing(&pki, &cp.addr, Duration::from_millis(900));
+            cfg.cache_start = CacheStart::Refuse;
+            let result = provider::start(
+                Source::ControlPlane(cfg),
+                Some(pki.path("absent-dir")),
+                vec![],
+                Duration::from_millis(100),
+            );
+            assert!(result.is_err());
+            assert_eq!(cp.next_report().refused, 7);
+            if pki.path("cache.json").exists() {
+                assert!(review_cache(&pki).get("lease").is_none());
+            }
+        }
+
+        #[test]
+        fn review_offline_cache_must_match_the_node_and_original_bytes() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let _store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let _call = cp.next_call();
+            cp.next_report();
+            let other = Pki::new(None);
+            std::fs::copy(pki.path("cache.json"), other.path("cache.json")).unwrap();
+            let mut cache = review_cache(&pki);
+            cache["config"]["routes"][0]["id"] = serde_json::json!("new");
+            std::fs::write(pki.path("cache.json"), cache.to_string()).unwrap();
+            for node in [&other, &pki] {
+                let offline =
+                    start_dp(announcing(node, &closed_port(), Duration::from_millis(500))).unwrap();
+                assert!(!offline.load().access.admits_now());
+            }
+        }
+
+        #[test]
+        fn review_a_lease_needs_a_valid_uuid_and_a_named_stream() {
+            for id in [
+                "",
+                "invalid",
+                "00000000-0000-0000-0000-000000000000",
+                ENV_ID,
+            ] {
+                let pki = Pki::new(None);
+                let mut s = leased(7, 3);
+                s.lease.as_mut().unwrap().environment_id = id.into();
+                let mut cp = Server::start(&pki, Some(s));
+                if id == ENV_ID {
+                    cp.stamp_streams(false);
+                }
+                let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+                cp.next_report();
+                assert!(grant(&store).is_none());
+            }
+        }
     }
 }

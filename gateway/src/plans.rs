@@ -907,4 +907,107 @@ mod tests {
         assert!(matches!(access.state(), PlanState::Broken));
         assert!(!warnings.is_empty());
     }
+
+    #[test]
+    fn review_does_not_restore_a_clock_budget_on_restart() {
+        let now = Instant::now();
+        let g = grant(T, T + 5 * MIN);
+        // A clock 60s behind at receipt. After 239s of real time the
+        // original monotonic limit allows at most one further second.
+        let cached = Lease::cached(g, T - MIN, T + 179_000, now).unwrap();
+        assert!(!cached.admits(T + 180_000, now + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn review_clock_rejects_unbounded_windows_and_overflow() {
+        let now = Instant::now();
+        for end in [T + 299_999, T + 86_400_001, i64::MAX] {
+            assert!(
+                Lease::live(grant(T, end), T, now).is_err(),
+                "accepted {end}"
+            );
+        }
+        assert!(Lease::live(grant(i64::MIN, i64::MAX), T, now).is_err());
+    }
+
+    #[test]
+    fn review_key_intervals_do_not_round_the_start_down() {
+        let (m, p, mut a) = whole();
+        a[0]["keys"][0]["not_before"] = json!("2026-12-01T00:00:00.000900Z");
+        let set = build(&m, &p, &a).unwrap();
+        assert_eq!(set.key(TOKEN).unwrap().not_before_ms, 1_796_083_200_001);
+    }
+
+    #[test]
+    fn review_key_times_require_a_real_date_and_offset() {
+        for bad in [
+            "2026-02-31T00:00:00Z",
+            "2026-01-01T01:00:00+24:70",
+            "2026-01-01T01:00:00.123456789xZ",
+        ] {
+            let (m, p, mut a) = whole();
+            a[0]["keys"][0]["not_before"] = json!(bad);
+            assert!(build(&m, &p, &a).is_err(), "accepted {bad}");
+        }
+        // The database can return years outside the i64 nanosecond range.
+        let (m, p, mut a) = whole();
+        a[0]["keys"][0]["not_after"] = json!("2400-01-01T00:00:00Z");
+        assert!(build(&m, &p, &a).is_ok());
+    }
+
+    #[test]
+    fn review_plan_identity_and_cardinality() {
+        type Change = fn(&mut Vec<Value>, &mut Vec<Value>, &mut Vec<Value>);
+        let cases: &[(&str, Change)] = &[
+            ("null pairs", |m, p, a| {
+                m[0]["plans"] = Value::Null;
+                p.clear();
+                a.clear();
+            }),
+            ("zero revision", |m, p, _| {
+                m[0]["plans"][0]["revision"] = json!(0);
+                p[0]["revision"] = json!(0);
+            }),
+            ("zero deployment revision", |m, _, _| {
+                m[0]["deployment_revision"] = json!(0)
+            }),
+            ("bad header", |m, _, _| {
+                m[0]["key_header"] = json!(" api/key ")
+            }),
+            ("keyless deprecated", |_, p, _| {
+                p[1]["status"] = json!("deprecated")
+            }),
+            ("two keyless", |_, p, a| {
+                p[0]["security"] = json!("keyless");
+                a.clear();
+            }),
+            ("same subscription twice", |_, _, a| {
+                let mut row = a[0].clone();
+                row["keys"] = json!([]);
+                a.push(row);
+            }),
+            ("same key id twice", |_, _, a| {
+                let mut key = a[0]["keys"][0].clone();
+                key["verifier"] = json!(verifier_of("second"));
+                a[0]["keys"].as_array_mut().unwrap().push(key);
+            }),
+        ];
+        let mut accepted = Vec::new();
+        for (name, change) in cases {
+            let (mut m, mut p, mut a) = whole();
+            change(&mut m, &mut p, &mut a);
+            if build(&m, &p, &a).is_ok() {
+                accepted.push(name);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted {accepted:?}");
+    }
+
+    #[test]
+    fn review_invalid_values_are_not_echoed_in_reports() {
+        let (m, mut p, a) = whole();
+        p[0]["security"] = json!("test-private-marker");
+        let errors = build(&m, &p, &a).unwrap_err();
+        assert!(!errors.join(" ").contains("test-private-marker"));
+    }
 }
