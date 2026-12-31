@@ -13,6 +13,9 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /control-pla
 # fuseone-gw data planes. Mount the PKI directory at /pki.
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab AS control-plane
 COPY --from=builder /control-plane /control-plane
+# What this build supports, by exact token: each stream gets only the
+# consumers its data plane enforces. The demo's installer checks it.
+LABEL io.fuseone.cp.capabilities="consumer-service-binding-filter"
 ENV CONTROL_PLANE_PKI_DIR=/pki
 EXPOSE 9443
 ENTRYPOINT ["/control-plane"]
