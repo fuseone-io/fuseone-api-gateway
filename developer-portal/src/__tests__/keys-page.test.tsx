@@ -159,6 +159,68 @@ describe("API keys page", () => {
     expect(within(dialog).getByText(/2 environments/)).toBeTruthy()
   })
 
+  it("says when the gateway has not confirmed the key, apart from where it is still being set up", async () => {
+    show([base])
+    vi.mocked(portalApi.issueKey).mockResolvedValue({
+      key: "fo_k",
+      issued_at: "2026-12-29T12:00:00Z",
+      pending_environments: 1,
+      unconfirmed_environments: 2,
+    })
+    await generate()
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(/still being set up in 1 environment\./)).toBeTruthy()
+    const unconfirmed = within(dialog).getByText(/has not yet confirmed .* in 2 environments\./)
+    expect(unconfirmed.textContent).not.toMatch(/refus|reject|invalid/i)
+    expect(within(dialog).getByDisplayValue("fo_k")).toBeTruthy()
+  })
+
+  it("names one unconfirmed environment in the singular", async () => {
+    show([base])
+    vi.mocked(portalApi.issueKey).mockResolvedValue({
+      key: "fo_k",
+      issued_at: "2026-12-29T12:00:00Z",
+      pending_environments: 0,
+      unconfirmed_environments: 1,
+    })
+    await generate()
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText(/has not yet confirmed .* in 1 environment\./)).toBeTruthy()
+    expect(within(dialog).queryByText(/still being set up/)).toBeNull()
+  })
+
+  it("shows no confirmation warning when an earlier backend leaves the count out", async () => {
+    show([base])
+    vi.mocked(portalApi.issueKey).mockResolvedValue({
+      key: "fo_k",
+      issued_at: "2026-12-29T12:00:00Z",
+      pending_environments: 0,
+    })
+    await generate()
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByDisplayValue("fo_k")).toBeTruthy()
+    expect(within(dialog).queryByText(/has not yet confirmed/)).toBeNull()
+  })
+
+  for (const [count, text] of [[1, /ainda não confirmou .* em 1 ambiente\./], [3, /ainda não confirmou .* em 3 ambientes\./]] as const) {
+    it(`says in Portuguese that ${count} environment(s) did not confirm the key`, async () => {
+      vi.mocked(portalApi.listMySubscriptions).mockResolvedValue({ subscriptions: [base] })
+      render(<KeysPage />, { locale: "pt-BR" })
+      vi.mocked(portalApi.issueKey).mockResolvedValue({
+        key: "fo_k",
+        issued_at: "2026-12-29T12:00:00Z",
+        pending_environments: 0,
+        unconfirmed_environments: count,
+      })
+      fireEvent.click(await screen.findByRole("button", { name: "Gerar chave" }))
+      const confirm = await screen.findByRole("dialog")
+      await act(async () => { fireEvent.click(within(confirm).getByRole("button", { name: "Gerar chave" })) })
+      const dialog = await screen.findByRole("dialog")
+      const unconfirmed = within(dialog).getByText(text)
+      expect(unconfirmed.textContent).not.toMatch(/recus|rejeit|inválid/i)
+    })
+  }
+
   it("issues keys for active subscriptions only", async () => {
     show([
       { ...base, id: "p", api_name: "Pending API", status: "pending" },
