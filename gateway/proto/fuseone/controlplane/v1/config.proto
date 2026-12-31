@@ -48,6 +48,13 @@ message WatchRequest {
   // --stream-ports and --stream-udp-ports together, e.g. "9100-9199,5432";
   // empty: none). The console warns of stream routes on other ports.
   string stream_ports = 4;
+  // What this data plane enforces, by exact name. With
+  // "consumer-service-binding" it serves a consumer carrying the
+  // _fuseone_service label on that service's routes alone; without it, the
+  // control plane leaves every such consumer out of what it sends this
+  // stream. Each stream tells its own: nothing is carried over from the
+  // certificate, an earlier stream or the version.
+  repeated string capabilities = 5;
 }
 
 message ConfigSnapshot {
@@ -59,6 +66,10 @@ message ConfigSnapshot {
   // upstreams, consumers, plugin_configs, global_rules, consumer_groups,
   // ssls, plugin_metadata, secrets), as the APISIX Admin API returns them.
   bytes config = 3;
+  // This Watch call's stream, opaque: the data plane gives it back in each
+  // ApplyReport of this call, and forgets it when the call ends. Never part
+  // of the configuration or its cache. Empty from an earlier control plane.
+  string stream = 4;
 }
 
 message ApplyReport {
@@ -75,6 +86,10 @@ message ApplyReport {
   // The GeoIP database it uses, none if absent: the console tells data
   // planes with an outdated database by it.
   GeoipDatabase geoip = 5;
+  // The stream of the snapshot this report answers (ConfigSnapshot.stream),
+  // empty when the control plane sent none. A control plane confirms the
+  // revision applied by it alone.
+  string stream = 6;
 }
 
 message ApplyAck {}

@@ -12,7 +12,10 @@
 //! The last snapshot received can be kept in a cache file, so that a data
 //! plane restarted while the control plane is unreachable still serves its
 //! last configuration. The credentials of secret managers are never written
-//! to it: they live in memory only.
+//! to it: they live in memory only. With `--control-plane-cache-start=refuse`
+//! the cache is never served at startup: only a snapshot received and
+//! applied in this run starts the data plane, and the cache is only
+//! migrated to this version's form.
 //!
 //! The control plane also streams the GeoIP database it keeps (`WatchGeoip`),
 //! unless the gateway reads its own file (`--geoip-database`): it is checked,
@@ -69,6 +72,24 @@ pub struct ControlPlane {
     pub report_timeout: Duration,
     /// Take the GeoIP database from the control plane.
     pub geoip: bool,
+    /// What a start does with the cache when no snapshot came in time.
+    pub cache_start: CacheStart,
+}
+
+/// The image label naming what a start supports beyond the control plane's
+/// capabilities: `--control-plane-cache-start=refuse`.
+pub const CACHE_START_REFUSE_CAPABILITY: &str = "cache-start-refuse";
+
+/// What a start does with the cache when the control plane sent no
+/// snapshot that could be applied before the startup deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CacheStart {
+    /// Serve the cache.
+    #[default]
+    Serve,
+    /// Fail the start: only a snapshot received and applied in this run
+    /// starts the data plane. The cache is still migrated, never served.
+    Refuse,
 }
 
 /// Snapshots up to this size are accepted (tonic's default is 4 MiB).
@@ -176,6 +197,119 @@ struct Cached {
     // References and file-backed managers are still usable offline.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     unavailable_managers: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    bound_consumers: Vec<BoundConsumer>,
+}
+
+/// A consumer carrying a service binding, which the cache keeps out of
+/// `config`, and where it was in the consumers list: a data plane of an
+/// earlier version, which does not enforce the binding, reads `config`
+/// alone (unknown fields are ignored).
+#[derive(Serialize, Deserialize)]
+struct BoundConsumer {
+    index: usize,
+    consumer: Box<RawValue>,
+}
+
+/// Whether a consumer, as written, carries a service binding, valid or not.
+fn carries_binding(c: &serde_json::Value) -> bool {
+    c.get("labels")
+        .and_then(|l| l.as_object())
+        .is_some_and(|l| {
+            l.contains_key(crate::plugins::SERVICE_LABEL)
+                || l.contains_key(crate::plugins::SUBSCRIPTION_LABEL)
+        })
+}
+
+/// Whether its binding names a service.
+fn names_a_service(c: &serde_json::Value) -> bool {
+    c.get("labels")
+        .and_then(|l| l.get(crate::plugins::SERVICE_LABEL))
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| !s.trim().is_empty())
+}
+
+impl Cached {
+    /// The configuration with the bound consumers in their places. Those
+    /// whose binding names no service are left out.
+    fn joined(&self) -> Result<String, String> {
+        if self.bound_consumers.is_empty() {
+            return Ok(self.config.get().to_string());
+        }
+        let mut v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let config = v
+            .as_object_mut()
+            .ok_or("the cached configuration is not an object")?;
+        let list = config
+            .entry("consumers")
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if list.is_null() {
+            *list = serde_json::Value::Array(Vec::new());
+        }
+        let list = list
+            .as_array_mut()
+            .ok_or("the cached consumers are not a list")?;
+        self.merge_bound(list);
+        Ok(v.to_string())
+    }
+
+    fn merge_bound(&self, list: &mut Vec<serde_json::Value>) {
+        if self.bound_consumers.is_empty() {
+            return;
+        }
+        let mut bound: Vec<&BoundConsumer> = self.bound_consumers.iter().collect();
+        bound.sort_by_key(|b| b.index);
+        let mut plain = std::mem::take(list).into_iter();
+        let mut dropped = 0;
+        for b in bound {
+            // Indices refer to the original list, including omitted entries.
+            // Consume the gap once instead of shifting the tail at each insert.
+            let gap = b.index.saturating_sub(list.len() + dropped);
+            list.extend(plain.by_ref().take(gap));
+            match serde_json::from_str::<serde_json::Value>(b.consumer.get()) {
+                Ok(c) if names_a_service(&c) => list.push(c),
+                _ => dropped += 1,
+            }
+        }
+        list.extend(plain);
+        if dropped > 0 {
+            warn!("the config cache holds {dropped} bound consumers whose binding names no service: they are left out");
+        }
+    }
+
+    /// Moves the bound consumers written in `config`, as earlier versions
+    /// cached them, to `bound_consumers`. Returns whether there were any.
+    fn separate_bound(&mut self) -> Result<bool, String> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let Some(list) = v.get_mut("consumers").and_then(|c| c.as_array_mut()) else {
+            return Ok(false);
+        };
+        if !list.iter().any(carries_binding) {
+            return Ok(false);
+        }
+        self.merge_bound(list);
+        let mut bound = Vec::new();
+        let mut dropped = 0;
+        for c in std::mem::take(list) {
+            if !carries_binding(&c) {
+                list.push(c);
+            } else if names_a_service(&c) {
+                let index = list.len() + bound.len();
+                let consumer = RawValue::from_string(c.to_string()).map_err(|e| e.to_string())?;
+                bound.push(BoundConsumer { index, consumer });
+            } else {
+                dropped += 1;
+            }
+        }
+        if dropped > 0 {
+            warn!("omitted {dropped} consumers without a usable service binding from the config cache");
+        }
+        self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
+        self.bound_consumers = bound;
+        Ok(true)
+    }
 }
 
 /// Follows the control plane: what it sent last, and what is served.
@@ -205,6 +339,8 @@ struct Follower {
 /// What a data plane tells the control plane it serves.
 #[derive(Debug, Clone, PartialEq)]
 struct Report {
+    /// The stream of the Watch call whose snapshot it answers.
+    stream: String,
     serving: u64,
     refused: Option<(u64, String)>,
     errors: Vec<String>,
@@ -230,8 +366,9 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 impl Follower {
-    fn report(&self) -> Report {
+    fn report(&self, stream: &str) -> Report {
         Report {
+            stream: stream.to_string(),
             serving: self.serving,
             refused: self.refused.clone(),
             errors: self.errors.clone(),
@@ -250,6 +387,21 @@ impl Follower {
         let text =
             std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
         let mut snapshot = Snapshot::from_json(text)?;
+        // An earlier control plane can still send a subscription without
+        // a usable service. Apply the cache rule to the live revision too.
+        let count = snapshot.consumers.len();
+        snapshot
+            .consumers
+            .retain(|c| match c.labels.get(crate::plugins::SERVICE_LABEL) {
+                Some(name) => !name.trim().is_empty(),
+                None => !c.labels.contains_key(crate::plugins::SUBSCRIPTION_LABEL),
+            });
+        let dropped = count - snapshot.consumers.len();
+        if dropped > 0 {
+            warn!(
+                "revision {revision}: omitted {dropped} consumers without a usable service binding"
+            );
+        }
         // The control plane opens the certificate keys the console recorded
         // (sealed in Postgres). A certificate without a PEM key (none was
         // recorded, or the control plane could not open it) cannot be served.
@@ -277,7 +429,23 @@ impl Follower {
             snapshot.secrets.retain(|m| !omitted.contains(&m.id));
         } else if let Some(path) = &self.cache {
             if let Err(e) = write_cache(path, revision, environment, text).await {
-                warn!("writing the config cache {}: {e}", path.display());
+                // The cache in place holds an earlier revision: a start
+                // without the control plane must not serve it (a key since
+                // removed, or bound consumers an earlier version reads).
+                // What was received is served all the same.
+                match tokio::fs::remove_file(path).await {
+                    Ok(()) => warn!(
+                        "writing the config cache {}: {e}; the previous cache was removed",
+                        path.display()
+                    ),
+                    Err(r) if r.kind() == std::io::ErrorKind::NotFound => {
+                        warn!("writing the config cache {}: {e}", path.display())
+                    }
+                    Err(r) => error!(
+                        "writing the config cache {}: {e}, and the previous cache could not be removed ({r}): a start without the control plane would serve an earlier revision; remove it",
+                        path.display()
+                    ),
+                }
             }
         }
         info!("control plane revision {revision} of environment {environment}");
@@ -325,6 +493,58 @@ impl Follower {
         Ok(())
     }
 
+    /// Why a start without a snapshot applied in this run fails: the
+    /// cache is migrated, never served. Says nothing of what the cache or
+    /// a refused revision holds.
+    async fn refuse_cache(&self, endpoint: &str, why: &str) -> String {
+        let refused = match &self.refused {
+            Some((revision, _)) => format!(", revision {revision} refused"),
+            None => String::new(),
+        };
+        let cache = match self.migrate_cache().await {
+            Ok(_) => String::new(),
+            Err(e) => {
+                let path = self.cache.as_deref().unwrap_or(std::path::Path::new(""));
+                format!(
+                    "; the cache migration is pending ({}: {e}). Do not start an earlier version until the file is replaced or removed with the node stopped",
+                    path.display()
+                )
+            }
+        };
+        format!(
+            "control plane {endpoint}: no revision applied before the startup deadline ({why}{refused}); the cache is not served (--control-plane-cache-start=refuse){cache}"
+        )
+    }
+
+    /// Moves the cache of an earlier version to this version's form
+    /// without serving it, as a start that serves it would: bound
+    /// consumers apart, credentials out. Follows no link, opens no special
+    /// file, and removes nothing: a file it cannot rewrite stays as it was.
+    /// Returns whether it rewrote the file.
+    async fn migrate_cache(&self) -> Result<bool, String> {
+        let Some(path) = &self.cache else {
+            return Ok(false);
+        };
+        let Some(text) = read_regular(path)? else {
+            return Ok(false);
+        };
+        const UNREADABLE: &str = "it is not a cache this version reads";
+        let mut cached: Cached = serde_json::from_str(&text).map_err(|_| UNREADABLE)?;
+        let moved = cached.separate_bound().map_err(|_| UNREADABLE)?;
+        let stripped = cached.strip_credentials().map_err(|_| UNREADABLE)?;
+        if !(moved || stripped) {
+            return Ok(false);
+        }
+        persist_cache(path, &cached, TmpFile::Keep)
+            .await
+            .map_err(|e| format!("it could not be rewritten ({e})"))?;
+        info!(
+            "{}: migrated to this version's form, not served",
+            path.display()
+        );
+        Ok(true)
+    }
+
     /// Serves the cache, if there is one. Returns whether it did.
     async fn load_cache(&mut self) -> Result<bool, String> {
         let Some(path) = self.cache.clone() else {
@@ -337,10 +557,25 @@ impl Follower {
         };
         let mut cached: Cached =
             serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-        // Older data planes wrote inline credentials. Migrate the file even
+        // Older data planes wrote inline credentials, and bound consumers in
+        // the configuration an earlier version reads. Migrate the file even
         // when the control plane is unavailable on the first start after upgrade.
-        if cached.strip_credentials()? {
-            if let Err(e) = persist_cache(&path, &cached).await {
+        let moved = cached.separate_bound()?;
+        let stripped = cached.strip_credentials()?;
+        if moved || stripped {
+            if let Err(e) = persist_cache(&path, &cached, TmpFile::Replace).await {
+                if moved {
+                    // An earlier version started next would serve them
+                    // without their binding: neither serve nor keep it.
+                    let removed = match tokio::fs::remove_file(&path).await {
+                        Ok(()) => "it was removed".to_string(),
+                        Err(r) => format!("it could not be removed ({r}): remove it before starting an earlier version"),
+                    };
+                    return Err(format!(
+                        "{}: a cache of an earlier version holds bound consumers and could not be rewritten ({e}); {removed}",
+                        path.display()
+                    ));
+                }
                 warn!(
                     "could not migrate {}: {e}. The old cache may still contain credentials",
                     path.display()
@@ -353,10 +588,11 @@ impl Follower {
                 cached.revision, cached.unavailable_managers.len()
             );
         }
+        let config = cached.joined()?;
         self.accept(
             cached.revision,
             &cached.environment,
-            cached.config.get().as_bytes(),
+            config.as_bytes(),
             Some(&cached.unavailable_managers),
         )
         .await?;
@@ -421,7 +657,9 @@ impl Cached {
 /// Writes the cache atomically: a crash never leaves half a file. The
 /// credentials of secret managers are left out: a data plane restarted
 /// while the control plane is away serves the cache, but its managers
-/// fetch nothing until the control plane sends them again.
+/// fetch nothing until the control plane sends them again. The bound
+/// consumers are kept apart from `config`, out of an earlier version's
+/// reach.
 async fn write_cache(
     path: &std::path::Path,
     revision: u64,
@@ -433,16 +671,33 @@ async fn write_cache(
         environment: environment.to_string(),
         config: RawValue::from_string(config.to_owned()).map_err(|e| e.to_string())?,
         unavailable_managers: BTreeSet::new(),
+        bound_consumers: Vec::new(),
     };
+    cached.separate_bound()?;
     cached.strip_credentials()?;
-    persist_cache(path, &cached).await
+    persist_cache(path, &cached, TmpFile::Replace).await
 }
 
-async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), String> {
+/// What a write does with a temporary file already there.
+#[derive(Clone, Copy, PartialEq)]
+enum TmpFile {
+    /// Remove it: one a crash left behind.
+    Replace,
+    /// Keep it, and fail.
+    Keep,
+}
+
+async fn persist_cache(
+    path: &std::path::Path,
+    cached: &Cached,
+    tmp_file: TmpFile,
+) -> Result<(), String> {
     let body = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     // It holds certificate keys: readable by this user only.
-    let _ = tokio::fs::remove_file(&tmp).await;
+    if tmp_file == TmpFile::Replace {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -457,6 +712,36 @@ async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), St
     tokio::fs::rename(&tmp, path)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// A regular file's text; `None` when there is nothing at `path`. A link,
+/// even a broken one, or a special file (a FIFO would block the start) is
+/// refused, and the file is checked again once open.
+fn read_regular(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("it cannot be inspected ({})", e.kind())),
+        Ok(m) if !m.file_type().is_file() => return Err("it is not a regular file".into()),
+        Ok(_) => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "it is not a regular file".to_string(),
+            _ => format!("it cannot be read ({})", e.kind()),
+        })?;
+    let regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+    if !regular {
+        return Err("it is not a regular file".into());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("it cannot be read ({})", e.kind()))?;
+    Ok(Some(text))
 }
 
 fn hostname() -> String {
@@ -496,6 +781,10 @@ async fn watch(
         version: env!("CARGO_PKG_VERSION").to_string(),
         hostname: hostname(),
         stream_ports: crate::stream::allowed().to_string(),
+        capabilities: crate::plugins::CAPABILITIES
+            .iter()
+            .map(|c| c.to_string())
+            .collect(),
     };
     // Reports go on their own task: a slow control plane never holds the
     // next snapshot back. Ended with this stream.
@@ -513,11 +802,15 @@ async fn watch(
         _ = &mut until_deadline => return (false, TIMED_OUT.into()),
     };
     let mut got = false;
+    // This call's stream, as its snapshots name it: the reports of this
+    // call give it back, and it ends with the call.
+    let mut stream_id = String::new();
     loop {
         tokio::select! {
             msg = stream.message() => match msg {
                 Ok(Some(snap)) => {
                     got = true;
+                    stream_id.clone_from(&snap.stream);
                     match f.accept(snap.revision, &snap.environment, &snap.config, None).await {
                         Ok(()) => {
                             if let Some(s) = startup.take() {
@@ -530,7 +823,7 @@ async fn watch(
                             f.refused = Some((snap.revision, e));
                         }
                     }
-                    reports.send_replace(Some(f.report()));
+                    reports.send_replace(Some(f.report(&stream_id)));
                 }
                 Ok(None) => return (got, "the control plane ended the stream".into()),
                 Err(e) => return (got, describe(&e)),
@@ -542,7 +835,7 @@ async fn watch(
                 }
                 if got {
                     reports.send_if_modified(|r| {
-                        let now = Some(f.report());
+                        let now = Some(f.report(&stream_id));
                         let changed = *r != now;
                         *r = now;
                         changed
@@ -596,6 +889,7 @@ async fn report_loop(
                 build_epoch: g.build_epoch,
                 sha256: g.sha256.clone(),
             }),
+            stream: now.stream.clone(),
         };
         match tokio::time::timeout(timeout, client.report(req)).await {
             Ok(Ok(_)) => {
@@ -662,22 +956,25 @@ async fn follow(
             if Instant::now() < s.deadline {
                 startup = Some(s);
             } else {
-                let fallback = match f.load_cache().await {
-                    Ok(true) => {
-                        warn!(
+                let fallback = match cp.cache_start {
+                    CacheStart::Refuse => Err(f.refuse_cache(&cp.endpoint, &why).await),
+                    CacheStart::Serve => match f.load_cache().await {
+                        Ok(true) => {
+                            warn!(
                             "control plane {} unreachable ({why}): serving the cached revision {}",
                             cp.endpoint, f.known
                         );
-                        Ok(())
-                    }
-                    Ok(false) => Err(format!(
-                        "control plane {} unreachable and no cache: {why}",
-                        cp.endpoint
-                    )),
-                    Err(e) => Err(format!(
-                        "control plane {} unreachable ({why}), and the cache failed: {e}",
-                        cp.endpoint
-                    )),
+                            Ok(())
+                        }
+                        Ok(false) => Err(format!(
+                            "control plane {} unreachable and no cache: {why}",
+                            cp.endpoint
+                        )),
+                        Err(e) => Err(format!(
+                            "control plane {} unreachable ({why}), and the cache failed: {e}",
+                            cp.endpoint
+                        )),
+                    },
                 };
                 let failed = fallback.is_err();
                 let _ = s.ready.send(fallback);
@@ -1241,6 +1538,7 @@ mod tests {
                 startup_timeout: timeout,
                 report_timeout: REPORT_TIMEOUT,
                 geoip: false,
+                cache_start: CacheStart::Serve,
             }
         }
     }
@@ -1301,6 +1599,9 @@ mod tests {
         req: WatchRequest,
         cn: String,
         tls13_group: String,
+        /// The stream id this call's snapshots carry (empty: a control
+        /// plane from before stream ids).
+        stream: String,
         tx: mpsc::Sender<Result<ConfigSnapshot, Status>>,
     }
 
@@ -1320,6 +1621,10 @@ mod tests {
         held: Arc<AtomicBool>,
         geoip: GeoipFake,
         health: HealthFake,
+        /// Whether each Watch call gets a stream id of its own, and how
+        /// many calls came.
+        stamp: Arc<AtomicBool>,
+        watches: Arc<std::sync::atomic::AtomicU64>,
     }
 
     /// Clears `held` when the held report ends, however it ends.
@@ -1386,14 +1691,22 @@ mod tests {
                 .expect("connect info");
             let (cn, group) = info.0.split_once('|').unwrap();
             let (tx, rx) = mpsc::channel(8);
+            let n = self.watches.fetch_add(1, Ordering::SeqCst) + 1;
+            let stream = if self.stamp.load(Ordering::SeqCst) {
+                format!("stream-{n}")
+            } else {
+                String::new()
+            };
             let current = self.current.lock().unwrap().clone();
-            if let Some(snap) = current {
+            if let Some(mut snap) = current {
+                snap.stream = stream.clone();
                 tx.send(Ok(snap)).await.unwrap();
             }
             let _ = self.calls.send(Call {
                 req: req.into_inner(),
                 cn: cn.into(),
                 tls13_group: group.into(),
+                stream,
                 tx,
             });
             Ok(Response::new(ReceiverStream::new(rx)))
@@ -1444,6 +1757,7 @@ mod tests {
         held: Arc<AtomicBool>,
         geoip: GeoipFake,
         health: HealthFake,
+        stamp: Arc<AtomicBool>,
     }
 
     impl Server {
@@ -1514,6 +1828,7 @@ mod tests {
             let held = Arc::new(AtomicBool::new(false));
             let geoip = GeoipFake::default();
             let health = HealthFake::default();
+            let stamp = Arc::new(AtomicBool::new(true));
             let fake = Fake {
                 current: current.clone(),
                 calls: calls_tx,
@@ -1524,6 +1839,8 @@ mod tests {
                 held: held.clone(),
                 geoip: geoip.clone(),
                 health: health.clone(),
+                stamp: stamp.clone(),
+                watches: Default::default(),
             };
             rt.spawn(
                 tonic::transport::Server::builder()
@@ -1541,7 +1858,14 @@ mod tests {
                 held,
                 geoip,
                 health,
+                stamp,
             }
+        }
+
+        /// Whether later Watch calls get a stream id: false plays a
+        /// control plane from before stream ids.
+        fn stamp_streams(&self, stamp: bool) {
+            self.stamp.store(stamp, Ordering::SeqCst);
         }
 
         /// Whether the held report is still waiting to be released.
@@ -1567,9 +1891,11 @@ mod tests {
                 .unwrap()
         }
 
-        /// Makes `snap` current and pushes it on `call`'s stream.
-        fn push(&self, call: &Call, snap: ConfigSnapshot) {
+        /// Makes `snap` current and pushes it on `call`'s stream, with
+        /// that call's stream id.
+        fn push(&self, call: &Call, mut snap: ConfigSnapshot) {
             *self.current.lock().unwrap() = Some(snap.clone());
+            snap.stream = call.stream.clone();
             self.rt.block_on(call.tx.send(Ok(snap))).unwrap();
         }
     }
@@ -1589,6 +1915,7 @@ mod tests {
                 "upstreams": [], "consumers": [], "plugin_configs": [], "global_rules": [],
                 "consumer_groups": [], "ssls": [], "plugin_metadata": []}))
             .unwrap(),
+            stream: String::new(),
         }
     }
 
@@ -2063,6 +2390,291 @@ mod tests {
         eventually(&store, &["a", "b"]);
     }
 
+    /// An application, a subscription's consumer bound to svc-a, a
+    /// consumer bound by hand to svc-b and another application; with
+    /// `secrets`, a manager whose token is written inline.
+    fn bound_snapshot(revision: u64, secrets: bool) -> ConfigSnapshot {
+        let mut snap = routes(revision, &["a"]);
+        let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        config["consumers"] = serde_json::json!([
+            {"username": "app", "plugins": {"key-auth": {"key": "k-app"}}},
+            {"username": "dev-a", "labels": {"_fuseone_service": "svc-a", "_fuseone_subscription": "s1"},
+             "plugins": {"key-auth": {"key": "fo_bound_a"}}},
+            {"username": "partner", "labels": {"_fuseone_service": "svc-b"},
+             "plugins": {"key-auth": {"key": "k-bound-partner"}}},
+            {"username": "app2", "labels": {"team": "ops"}, "plugins": {"key-auth": {"key": "k-app2"}}}
+        ]);
+        if secrets {
+            config["secrets"] = serde_json::json!([
+                {"id": "vault/1", "uri": "https://v", "prefix": "kv", "token": "hvs.PLAIN"}
+            ]);
+        }
+        snap.config = serde_json::to_vec(&config).unwrap();
+        snap
+    }
+
+    /// What a data plane of an earlier version reads of a cache file.
+    #[derive(Deserialize)]
+    struct EarlierCache {
+        config: Box<RawValue>,
+    }
+
+    fn consumer_names(config: &str) -> Vec<String> {
+        Snapshot::from_json(config)
+            .unwrap()
+            .consumers
+            .iter()
+            .map(|c| c.username.clone())
+            .collect()
+    }
+
+    fn served_consumers(store: &Store) -> Vec<String> {
+        let mut names: Vec<_> = store.load().consumers.by_name.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    /// The bound consumers are not in what an earlier version reads, which
+    /// does not enforce the binding; this version gets them back in place.
+    fn assert_split(text: &str) {
+        let earlier: EarlierCache = serde_json::from_str(text).unwrap();
+        assert!(
+            !earlier.config.get().contains("_fuseone_")
+                && !earlier.config.get().contains("k-bound"),
+            "an earlier version reads bound consumers: {}",
+            earlier.config.get()
+        );
+        assert_eq!(consumer_names(earlier.config.get()), ["app", "app2"]);
+        let cached: Cached = serde_json::from_str(text).unwrap();
+        assert_eq!(cached.bound_consumers.len(), 2);
+        assert_eq!(
+            consumer_names(&cached.joined().unwrap()),
+            ["app", "dev-a", "partner", "app2"]
+        );
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn the_watch_request_announces_the_service_binding() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(call.req.capabilities, ["consumer-service-binding"]);
+    }
+
+    #[tokio::test]
+    async fn the_cache_keeps_bound_consumers_out_of_what_an_earlier_version_reads() {
+        for secrets in [false, true] {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let snap = bound_snapshot(3, secrets);
+            write_cache(&path, 3, "prod", std::str::from_utf8(&snap.config).unwrap())
+                .await
+                .unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_split(&text);
+            assert!(!text.contains("hvs.PLAIN"), "a manager's token cached");
+            let cached: Cached = serde_json::from_str(&text).unwrap();
+            assert_eq!(cached.unavailable_managers.len(), usize::from(secrets));
+            assert_eq!(mode(&path), 0o600);
+        }
+    }
+
+    #[test]
+    fn recomposing_keeps_the_valid_bindings_in_their_places() {
+        let raw = |v: serde_json::Value| RawValue::from_string(v.to_string()).unwrap();
+        let cached = Cached {
+            revision: 1,
+            environment: "prod".into(),
+            config: raw(serde_json::json!({"consumers": [
+                {"username": "app"}, {"username": "app2"}
+            ]})),
+            unavailable_managers: BTreeSet::new(),
+            bound_consumers: vec![
+                BoundConsumer {
+                    index: 1,
+                    consumer: raw(serde_json::json!(
+                    {"username": "dev-a", "labels": {"_fuseone_service": "svc-a"}})),
+                },
+                BoundConsumer {
+                    index: 2,
+                    consumer: raw(serde_json::json!(
+                    {"username": "empty", "labels": {"_fuseone_service": ""}})),
+                },
+                BoundConsumer {
+                    index: 2,
+                    consumer: raw(serde_json::json!(
+                    {"username": "orphan", "labels": {"_fuseone_subscription": "s"}})),
+                },
+                BoundConsumer {
+                    index: 3,
+                    consumer: raw(serde_json::json!("not a consumer")),
+                },
+                BoundConsumer {
+                    index: 9,
+                    consumer: raw(serde_json::json!(
+                    {"username": "partner", "labels": {"_fuseone_service": "svc-b"}})),
+                },
+            ],
+        };
+        assert_eq!(
+            consumer_names(&cached.joined().unwrap()),
+            ["app", "dev-a", "app2", "partner"]
+        );
+    }
+
+    #[test]
+    fn dropping_an_invalid_binding_preserves_the_relative_order_of_the_rest() {
+        let mut cached = Cached {
+            revision: 1,
+            environment: "prod".into(),
+            config: RawValue::from_string(
+                serde_json::json!({"consumers": [
+                    {"username":"app"},
+                    {"username":"orphan","labels":{"_fuseone_subscription":"s"}},
+                    {"username":"first","labels":{"_fuseone_service":"svc-a"}},
+                    {"username":"second","labels":{"_fuseone_service":"svc-b"}},
+                    {"username":"last"}
+                ]})
+                .to_string(),
+            )
+            .unwrap(),
+            unavailable_managers: BTreeSet::new(),
+            bound_consumers: Vec::new(),
+        };
+        let expected = ["app", "first", "second", "last"];
+        assert!(cached.separate_bound().unwrap());
+        assert_eq!(consumer_names(&cached.joined().unwrap()), expected);
+        // A cache already split by an earlier build may still have an
+        // invalid entry. Its position must count even when it is dropped.
+        cached.bound_consumers[0].consumer = RawValue::from_string("null".into()).unwrap();
+        assert_eq!(
+            consumer_names(&cached.joined().unwrap()),
+            ["app", "second", "last"]
+        );
+    }
+
+    #[test]
+    fn an_earlier_control_planes_incomplete_bindings_are_omitted_live_and_offline() {
+        let pki = Pki::new(None);
+        let mut snap = bound_snapshot(9, false);
+        let mut cfg: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+        cfg["consumers"][1]["labels"] = serde_json::json!({"_fuseone_subscription":"s1"});
+        cfg["consumers"][2]["labels"] = serde_json::json!({"_fuseone_service":"  "});
+        snap.config = serde_json::to_vec(&cfg).unwrap();
+        let cp = Server::start(&pki, Some(snap));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served_consumers(&store), ["app", "app2"]);
+        let cache = std::fs::read_to_string(pki.path("cache.json")).unwrap();
+        let cached: Cached = serde_json::from_str(&cache).unwrap();
+        assert_eq!(consumer_names(&cached.joined().unwrap()), ["app", "app2"]);
+        assert!(!cache.contains("fo_bound_a") && !cache.contains("k-bound-partner"));
+    }
+
+    #[test]
+    fn upgrading_offline_moves_bound_consumers_out_of_the_previous_versions_cache() {
+        for secrets in [false, true] {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&bound_snapshot(7, secrets).config).unwrap();
+            let old = serde_json::json!({"revision": 7, "environment": "prod", "config": config});
+            std::fs::write(&path, old.to_string()).unwrap();
+
+            let store =
+                start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(
+                served_consumers(&store),
+                ["app", "app2", "dev-a", "partner"]
+            );
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert_split(&text);
+            assert!(!text.contains("hvs.PLAIN"));
+            assert_eq!(mode(&path), 0o600);
+        }
+    }
+
+    #[test]
+    fn upgrading_online_rewrites_the_previous_versions_cache() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let config: serde_json::Value =
+            serde_json::from_slice(&bound_snapshot(7, false).config).unwrap();
+        let old = serde_json::json!({"revision": 7, "environment": "prod", "config": config});
+        std::fs::write(&path, old.to_string()).unwrap();
+
+        let cp = Server::start(&pki, Some(bound_snapshot(8, true)));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(
+            served_consumers(&store),
+            ["app", "app2", "dev-a", "partner"]
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_split(&text);
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(cached.revision, 8);
+        assert!(!text.contains("hvs.PLAIN"));
+    }
+
+    /// A revision the cache cannot take is still served; the cache it
+    /// replaces is dropped, so a restart never serves an older revision,
+    /// a key since removed or a bound consumer inline.
+    #[test]
+    fn a_failed_cache_write_drops_the_previous_cache_and_still_serves() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let mut cp = Server::start(&pki, Some(bound_snapshot(7, false)));
+        let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert!(path.exists());
+        // The temporary file cannot be created.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let mut next = bound_snapshot(8, false);
+        let mut config: serde_json::Value = serde_json::from_slice(&next.config).unwrap();
+        config["consumers"].as_array_mut().unwrap().remove(1);
+        next.config = serde_json::to_vec(&config).unwrap();
+        cp.push(&call, next);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while served_consumers(&store) != ["app", "app2", "partner"] {
+            assert!(
+                Instant::now() < deadline,
+                "serving {:?}",
+                served_consumers(&store)
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!path.exists(), "the previous cache is kept");
+    }
+
+    /// A cache of an earlier version with bound consumers inline that
+    /// cannot be rewritten is not served, and is removed: the start fails
+    /// instead, and an earlier version started next finds no cache.
+    #[test]
+    fn a_previous_versions_cache_that_cannot_be_rewritten_is_not_served() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let config: serde_json::Value =
+            serde_json::from_slice(&bound_snapshot(7, false).config).unwrap();
+        let old = serde_json::json!({"revision": 7, "environment": "prod", "config": config});
+        std::fs::write(&path, old.to_string()).unwrap();
+        // The temporary file cannot be created.
+        std::fs::create_dir(path.with_extension("tmp")).unwrap();
+        let started = start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500)));
+        assert!(
+            started.is_err(),
+            "a cache with bound consumers inline was served"
+        );
+        assert!(
+            !path.exists(),
+            "the cache with bound consumers inline is kept"
+        );
+    }
+
     #[test]
     fn reconnects_saying_which_revision_it_serves() {
         let pki = Pki::new(None);
@@ -2074,6 +2686,80 @@ mod tests {
         assert_eq!(again.req.known_revision, 7);
         cp.push(&again, routes(9, &["c"]));
         eventually(&store, &["c"]);
+    }
+
+    /// Each report names the stream of the Watch call whose snapshot it
+    /// answers: the control plane confirms a revision applied by it.
+    #[test]
+    fn reports_name_the_stream_of_their_watch_call() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert!(!call.stream.is_empty());
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (7, call.stream.as_str()));
+        cp.push(&call, routes(8, &["a", "b"]));
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (8, call.stream.as_str()));
+    }
+
+    /// A new Watch call forgets the stream of the one before: its reports
+    /// name its own, or none from a control plane that sends none, even
+    /// when the revision served is the same.
+    #[test]
+    fn a_new_watch_call_reports_its_own_stream_only() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let first = cp.next_call();
+        assert_eq!(cp.next_report().stream, first.stream);
+
+        drop(first); // the stream ends
+        let second = cp.next_call();
+        assert_ne!(second.stream, "");
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (7, second.stream.as_str()));
+
+        cp.stamp_streams(false); // an earlier control plane
+        drop(second);
+        let third = cp.next_call();
+        assert_eq!(third.stream, "");
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.stream.as_str()), (7, ""));
+    }
+
+    /// The report of a first snapshot refused still names its stream.
+    #[test]
+    fn a_refused_first_snapshot_is_reported_with_its_stream() {
+        let pki = Pki::new(None);
+        let mut bad = routes(7, &["a"]);
+        bad.config = b"{not json".to_vec();
+        let mut cp = Server::start(&pki, Some(bad));
+        let dp = pki.data_plane(&cp.addr, Duration::from_secs(3));
+        let started = std::thread::spawn(move || start_dp(dp).map(|_| ()));
+        let call = cp.next_call();
+        let r = cp.next_report();
+        assert_eq!((r.serving, r.refused), (0, 7));
+        assert_eq!(r.stream, call.stream);
+        assert!(started.join().unwrap().is_err());
+    }
+
+    /// The stream id belongs to the Watch call: never to the cache.
+    #[test]
+    fn the_cache_never_holds_the_stream() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let _store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+        let call = cp.next_call();
+        assert_eq!(cp.next_report().stream, call.stream);
+        let cached = std::fs::read_to_string(&path).unwrap();
+        assert!(cached.contains("\"routes\""));
+        assert!(
+            !cached.contains(&call.stream),
+            "the cache holds the stream id"
+        );
     }
 
     #[test]
@@ -2334,5 +3020,252 @@ mod tests {
         let started = Instant::now();
         assert!(start_dp(cp).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    // --- --control-plane-cache-start=refuse --------------------------------
+
+    fn refusing(pki: &Pki, endpoint: &str, timeout: Duration) -> ControlPlane {
+        ControlPlane {
+            cache_start: CacheStart::Refuse,
+            ..pki.data_plane(endpoint, timeout)
+        }
+    }
+
+    /// The cache of the previous release: bound consumers inline,
+    /// credentials included.
+    fn earlier_cache(path: &Path, revision: u64) -> Vec<u8> {
+        let config: serde_json::Value =
+            serde_json::from_slice(&bound_snapshot(revision, true).config).unwrap();
+        let old =
+            serde_json::json!({"revision": revision, "environment": "prod", "config": config})
+                .to_string()
+                .into_bytes();
+        std::fs::write(path, &old).unwrap();
+        old
+    }
+
+    /// A cache this version wrote online.
+    fn split_cache(path: &Path, snap: &ConfigSnapshot) -> Vec<u8> {
+        let config = std::str::from_utf8(&snap.config).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(write_cache(path, snap.revision, &snap.environment, config))
+            .unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// The error of a start that must fail, within `within`.
+    fn refused_within(cp: ControlPlane, within: Duration) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(start_dp(cp).err());
+        });
+        rx.recv_timeout(within)
+            .expect("the start did not end")
+            .expect("started without a snapshot applied in this run")
+    }
+
+    /// No content of the cache or of a snapshot in the error.
+    fn assert_stable(err: &str) {
+        assert!(err.contains("not served"), "{err}");
+        for secret in ["k-app", "fo_bound", "k-bound", "hvs.PLAIN", "_fuseone_"] {
+            assert!(!err.contains(secret), "{secret} in the error: {err}");
+        }
+    }
+
+    #[test]
+    fn refusing_the_cache_keeps_a_split_cache_intact_without_the_control_plane() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let before = split_cache(&path, &bound_snapshot(7, true));
+        let geoip = geoip_cache(&path);
+        std::fs::write(&geoip, b"kept database").unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&geoip).unwrap(), b"kept database");
+    }
+
+    #[test]
+    fn refusing_the_cache_still_migrates_an_earlier_versions_cache() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        earlier_cache(&path, 7);
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_split(&text);
+        assert!(!text.contains("hvs.PLAIN"));
+        assert_eq!(mode(&path), 0o600);
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(cached.revision, 7);
+    }
+
+    /// A migration that cannot be written leaves the file as it was, says
+    /// so, and serves nothing.
+    #[test]
+    fn refusing_the_cache_leaves_a_migration_it_cannot_write_pending() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let old = earlier_cache(&path, 7);
+        // The temporary file cannot be created.
+        let tmp = path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(err.contains("earlier version"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the cache was changed");
+        assert!(tmp.is_dir(), "the temporary path was removed");
+    }
+
+    #[test]
+    fn refusing_the_cache_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let target = pki.path("elsewhere.json");
+        let old = earlier_cache(&target, 7);
+        symlink(&target, &path).unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), old);
+
+        // Nor a broken one.
+        std::fs::remove_file(&path).unwrap();
+        symlink(pki.path("missing.json"), &path).unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert!(!pki.path("missing.json").exists());
+    }
+
+    #[test]
+    fn refusing_the_cache_opens_no_special_file() {
+        use std::os::unix::fs::FileTypeExt;
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+    }
+
+    /// Only a snapshot applied in this run starts the data plane: what the
+    /// cache held and the revision no longer has is never served.
+    #[test]
+    fn refusing_the_cache_starts_on_the_revision_received() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        split_cache(&path, &bound_snapshot(7, false));
+        let mut next = bound_snapshot(8, false);
+        let mut config: serde_json::Value = serde_json::from_slice(&next.config).unwrap();
+        config["consumers"].as_array_mut().unwrap().remove(0); // app and its key
+        next.config = serde_json::to_vec(&config).unwrap();
+        let cp = Server::start(&pki, Some(next));
+        let store = start_dp(refusing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served_consumers(&store), ["app2", "dev-a", "partner"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("k-app\""), "the removed key is still cached");
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(cached.revision, 8);
+    }
+
+    /// A control plane that answers the stream but sends nothing does not
+    /// start the data plane.
+    #[test]
+    fn refusing_the_cache_fails_against_a_silent_control_plane() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let before = split_cache(&path, &bound_snapshot(7, false));
+        let mut cp = Server::start(&pki, None);
+        let err = refused_within(
+            refusing(&pki, &cp.addr, Duration::from_secs(1)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        let call = cp.next_call();
+        assert_eq!(
+            call.req.known_revision, 0,
+            "the cache revision was taken as known"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Nor does one whose revision cannot be applied.
+    #[test]
+    fn refusing_the_cache_fails_against_a_revision_that_cannot_be_applied() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let before = split_cache(&path, &bound_snapshot(7, false));
+        let mut bad = routes(9, &["b"]);
+        bad.config = b"{\"routes\": 5}".to_vec();
+        let _cp = Server::start(&pki, Some(bad));
+        let err = refused_within(
+            refusing(&pki, &_cp.addr, Duration::from_secs(1)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert!(err.contains("revision 9 refused"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Once started, the data plane follows the control plane as always:
+    /// it keeps serving while it is away, and takes what comes next.
+    #[test]
+    fn once_started_refusing_the_cache_follows_through_a_disconnection() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(refusing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served(&store), ["a"]);
+        drop(cp.next_call()); // the stream ends
+        let again = cp.next_call();
+        assert_eq!(again.req.known_revision, 7);
+        cp.push(&again, routes(9, &["c"]));
+        eventually(&store, &["c"]);
+        drop(again);
+        drop(cp);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(served(&store), ["c"]);
+    }
+
+    /// The image label declares what this version supports, token by token.
+    #[test]
+    fn the_image_declares_what_this_version_supports() {
+        let dockerfile =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Dockerfile")).unwrap();
+        let last = dockerfile.rsplit("\nFROM ").next().unwrap();
+        let label = last
+            .lines()
+            .find_map(|l| l.strip_prefix("LABEL io.fuseone.gw.capabilities="))
+            .expect("the final stage has no capabilities label");
+        let tokens: Vec<&str> = label.trim_matches('"').split(' ').collect();
+        let mut want = crate::plugins::CAPABILITIES.to_vec();
+        want.push(CACHE_START_REFUSE_CAPABILITY);
+        assert_eq!(tokens, want);
     }
 }
