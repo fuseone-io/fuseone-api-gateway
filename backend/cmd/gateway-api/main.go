@@ -162,8 +162,11 @@ func main() {
 
 	// Subscription service + handler
 	// portal subscriptions' keys are sealed with the secrets' key
+	// an issued key waits a little for the gateways to confirm it, so the
+	// portal can tell where they have not yet
+	streamRepo := repository.NewStreamRepository(pool)
 	subscriptionService := service.NewSubscriptionService(subRepo, deployRepo, envRepo, registry, logger).
-		WithPortalKeys(cryptoService)
+		WithPortalKeys(cryptoService).WithCapabilities(streamRepo, 3*time.Second, 200*time.Millisecond)
 	subscriptionHandler := handler.NewSubscriptionHandler(subscriptionService, auditLogger)
 	// a deployment gives the API's subscribers their plan in its environment
 	// (and takes it from one the API left): at once, off the request; what
@@ -290,7 +293,7 @@ func main() {
 	}
 	geoipHandler := handler.NewGeoipHandler(geoipRepo, geoipUpdater, sealer, auditLogger)
 	dataPlaneHandler := handler.NewDataPlaneHandler(dataPlaneRepo,
-		gatewayConfigRepo, envOf, auditLogger)
+		gatewayConfigRepo, envOf, auditLogger).WithCapabilities(streamRepo)
 
 	// Access logs: each environment's log engine (fuseone-gw's log store,
 	// read through `fuseone-gw logs serve`).
@@ -524,6 +527,7 @@ func main() {
 
 		// Data planes: anyone who sees monitoring sees them; revoking is an admin's.
 		api.GET("/data-planes", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.List)
+		api.GET("/data-planes/capabilities", middleware.RequirePermission("monitoring:read"), dataPlaneHandler.Capabilities)
 		api.POST("/data-planes/:name/revoke", middleware.RequirePermission("settings:write"), dataPlaneHandler.Revoke)
 		api.GET("/geoip", middleware.RequirePermission("settings:read"), geoipHandler.Get)
 		api.PUT("/geoip", middleware.RequirePermission("settings:write"), geoipHandler.Update)

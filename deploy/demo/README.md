@@ -65,6 +65,62 @@ the stack and runs `bootstrap`. Credentials end up in `credentials.txt` (mode 60
 Cloudflare side: proxied DNS records for the four hosts, an Origin Rule sending
 them to port 2087, and an Access application on `gateway-console.fuseone.io`.
 
+## Starts and the configuration cache
+
+fuseone-gw keeps the last configuration it received in `cache/config.json`,
+with the GeoIP database beside it (`cache/config.geoip.mmdb`). Here it runs
+with `--control-plane-cache-start=refuse`: no start serves the cache, Docker's
+restarts and a host reboot included. Each start waits for a snapshot from the
+control plane and applies it before it takes traffic. Without one by the
+startup timeout (30 s), it exits, and Docker starts it again. The cache is
+still written, and migrated to the running version's form, so that the file
+an earlier version could read holds no subscription key outside its binding.
+
+`install.sh` runs `precheck.sh` before it changes anything (`.env`, the
+firewall, the certificates or a container), then again right before
+`docker compose up`. Both checks only read:
+
+- the images of the tag given, or of the installed tag, must declare what
+  this kit relies on: `io.fuseone.gw.capabilities` with
+  `consumer-service-binding` and `cache-start-refuse`, and
+  `io.fuseone.cp.capabilities` with `consumer-service-binding-filter`.
+  A tag names whatever was loaded last under it (`NO_BUILD=1 ship.sh`
+  ships images built elsewhere), so the images themselves are checked.
+  Services using either image keep `pull_policy: never` to use the local
+  images even for the `latest` tag. Avoid retagging them during installation.
+- the resolved Compose services must use these images with the kit's
+  entrypoints and commands, including `--control-plane-cache-start=refuse`
+  on `fuseone-gw`. Its control plane address and cache mount must match the
+  ones checked here. The log store shares the gateway image. Checking the
+  image names alone would miss a change to the gateway service in a local
+  override. The installer clears an exported `TAG` before both checks.
+- `cache/` must be a directory and `cache/config.json` a regular file, or
+  absent. Links and special files are refused.
+
+The first check renders the intended tag even on a fresh install. A refusal
+there leaves the installation untouched. The second check uses the actual
+environment and stops before the first `compose up`. It does not undo earlier
+setup work. Neither check prints the resolved configuration or cache.
+
+## Moving to an earlier version
+
+`ship.sh` replaces this kit, and the installer that checks it, before
+`install.sh` runs. A release from before the service binding, or images
+without the labels above, cannot be verified by this kit. Older control
+planes may send every consumer to every data plane. Older gateways may
+start from a stale cache. Before shipping an earlier version:
+
+1. Stop the gateway (`docker compose stop fuseone-gw`) and keep it out of
+   traffic.
+2. Move `cache/config.json` out of `cache/` yourself, keep it with the
+   rollback backup, and check that it is gone. Leave the GeoIP database.
+3. Start the earlier gateway only once a control plane that filters each
+   stream by what its data plane enforces is serving the environment.
+
+A complete earlier kit with its own control plane stays outside this safe
+path, and no check on the gateway's start keeps a control plane from being
+replaced later.
+
 ## WAF
 
 `waf/rules.conf` is the rule set: Coraza's recommended configuration

@@ -24,6 +24,8 @@ type fakeSource struct {
 	revs   map[uuid.UUID]int64
 	reads  int
 	builds int
+	// body, if set, is the configuration of env at rev.
+	body func(env uuid.UUID, rev int64) string
 }
 
 func (f *fakeSource) set(env uuid.UUID, rev int64) {
@@ -41,6 +43,9 @@ func (f *fakeSource) SnapshotSince(_ context.Context, env uuid.UUID, known int64
 		return repository.ConfigSnapshot{Revision: rev}, false, nil
 	}
 	f.builds++
+	if f.body != nil {
+		return repository.ConfigSnapshot{Revision: rev, JSON: json.RawMessage(f.body(env, rev))}, true, nil
+	}
 	return repository.ConfigSnapshot{Revision: rev, JSON: json.RawMessage(fmt.Sprintf(`{"rev":%d}`, rev))}, true, nil
 }
 
@@ -153,7 +158,7 @@ func TestUnchangedRevisionsBuildNoSnapshot(t *testing.T) {
 	}
 }
 
-func next(t *testing.T, s *Sub) repository.ConfigSnapshot {
+func next(t *testing.T, s *Sub) Snapshot {
 	t.Helper()
 	select {
 	case snap := <-s.Updates():
@@ -161,7 +166,7 @@ func next(t *testing.T, s *Sub) repository.ConfigSnapshot {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no update")
 	}
-	return repository.ConfigSnapshot{}
+	return Snapshot{}
 }
 
 func none(t *testing.T, s *Sub) {
@@ -354,7 +359,7 @@ func TestAChangeDuringTheFirstSubscriptionIsNotMissed(t *testing.T) {
 
 	type subscribed struct {
 		sub  *Sub
-		snap repository.ConfigSnapshot
+		snap Snapshot
 	}
 	done := make(chan subscribed)
 	go func() {
