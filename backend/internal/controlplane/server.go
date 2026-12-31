@@ -5,6 +5,7 @@ package controlplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -294,6 +295,8 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		if current.ID != dp.ID || current.EnvironmentID != dp.EnvironmentID {
 			return status.Error(codes.PermissionDenied, "data plane registration changed")
 		}
+		// The final lease read can block. Check the end signals after it.
+		ready := last == nil || last()
 		select {
 		case <-sub.Kicked():
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
@@ -303,7 +306,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			return ctx.Err()
 		default:
 		}
-		if last != nil && !last() {
+		if !ready {
 			return nil
 		}
 		if err := stream.Send(msg); err != nil {
@@ -333,87 +336,103 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			Environment: dp.EnvironmentSlug, Config: config, Stream: streamID.String()}, true, nil)
 	}
 
-	// A plans stream: what it was last sent, mirrored outside the turn.
+	// Only Watch reads these. The matching report state lives under turn.
 	var sentPlan repository.LeaseState
-	sentAny := false
+	var sentHash [sha256.Size]byte
+	sentAny, leased := false, false
 	renew := time.NewTimer(time.Hour)
 	renew.Stop()
 	defer renew.Stop()
-	// sendPlans reads the plans variant and sends it, unless it is what
-	// was sent last; only the first send ends the stream when it fails.
-	// A first lease goes with it when that read grants one, the variant is
-	// whole, and a new read right before sending grants the same.
-	sendPlans := func(first bool) error {
-		unavailable := func(err error) error {
-			if first {
-				return err
+
+	// A tick also checks the full variant: a missing row, changed bytes or
+	// an over-budget snapshot must not extend a previous lease. A notice
+	// can send a new snapshot, never accelerate the renewal schedule.
+	sendPlans := func(tick bool) error {
+		unavailable := func() error {
+			if !sentAny {
+				return status.Error(codes.Unavailable, "configuration unavailable")
 			}
 			return nil
 		}
 		v, err := s.Plans.PlanVariant(ctx, dp.EnvironmentID)
 		if err != nil {
 			s.logger.Warn("reading the plans configuration", zap.String("environment", dp.EnvironmentSlug), zap.Error(err))
-			return unavailable(status.Error(codes.Unavailable, "configuration unavailable"))
+			return unavailable()
 		}
-		if sentAny && v.Revision == sentPlan.ConfigRevision && v.State.Materialized == sentPlan.Materialized &&
-			v.State.Incarnation == sentPlan.Incarnation {
+		// Reports identify only the stream and the two counters. Never
+		// reuse that identity after recovery, even for equal numbers.
+		if sentAny && (v.State.Incarnation != sentPlan.Incarnation ||
+			v.Revision < sentPlan.ConfigRevision || v.State.Materialized < sentPlan.Materialized) {
+			return status.Error(codes.Unavailable, "configuration identity changed: open a new stream")
+		}
+		same := sentAny && v.Revision == sentPlan.ConfigRevision && v.State.Materialized == sentPlan.Materialized
+		grant := v.Complete && v.Revision == v.State.ConfigRevision && v.State.Grantable() == nil
+		if same && (!grant || leased && !tick) {
 			return nil
 		}
 		config, err := prepare(newSnapshot(repository.ConfigSnapshot{Revision: v.Revision, JSON: v.JSON}))
 		if err != nil {
-			return unavailable(err)
+			return unavailable()
 		}
 		msg := &pb.ConfigSnapshot{Revision: uint64(v.Revision), Environment: dp.EnvironmentSlug, Config: config,
 			Stream: streamID.String(), AccessGeneration: uint64(v.State.Materialized)}
-		if v.Complete && v.State.Grantable() == nil {
+		if grant {
 			msg.Lease = leaseOf(v.State, dp.EnvironmentID)
 		}
 		if n := proto.Size(msg); n > s.maxVariant() {
 			s.logger.Error("plans configuration not sent: over the size a data plane takes",
 				zap.String("environment", dp.EnvironmentSlug), zap.Int64("revision", v.Revision),
 				zap.Int("bytes", n), zap.Int("limit", s.maxVariant()))
-			return unavailable(status.Error(codes.Unavailable, "configuration unavailable"))
+			return unavailable()
 		}
+		digest := sha256.Sum256(config)
+		if same && digest != sentHash {
+			return status.Error(codes.Unavailable, "configuration changed at the same revision and generation: open a new stream")
+		}
+		if same && leased {
+			renewal := &pb.ConfigSnapshot{Environment: dp.EnvironmentSlug, Stream: streamID.String()}
+			return transmit(renewal, false, func() bool {
+				if !live.plan.confirmed {
+					return false
+				}
+				// A Report or the registry lookup may have taken time.
+				// Use only the authoritative read under this turn.
+				st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID)
+				if err != nil || !sameGrant(live.plan.sent, st) {
+					return false
+				}
+				renewal.LeaseRenewal = leaseOf(st, dp.EnvironmentID)
+				return true
+			})
+		}
+		// Initial send, a new pair, or recovery after a withheld grant.
+		// In the last case retry only when a first lease can go with it.
 		err = transmit(msg, true, func() bool {
 			if msg.Lease != nil {
 				if st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID); err != nil || !sameGrant(v.State, st) {
 					msg.Lease = nil
 				}
 			}
-			live.plan = planStream{sent: v.State, hasSent: true}
+			if same && msg.Lease == nil {
+				return false
+			}
+			live.plan = planStream{sent: v.State, leased: msg.Lease != nil}
 			return true
 		})
 		if err != nil {
 			return err
 		}
-		sentPlan, sentAny = v.State, true
-		renew.Reset(s.renewEvery(v.State.WindowSeconds))
+		if !same || msg.Lease != nil {
+			sentPlan, sentHash, sentAny, leased = v.State, digest, true, msg.Lease != nil
+			if !tick {
+				renew.Reset(s.renewEvery(sentPlan.WindowSeconds))
+			}
+		}
 		return nil
-	}
-	// renewLease renews the lease of what this stream confirmed, from a
-	// new read; a newer granted state goes whole instead.
-	renewLease := func() error {
-		defer renew.Reset(s.renewEvery(sentPlan.WindowSeconds))
-		st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID)
-		if err != nil {
-			s.logger.Warn("reading the lease state", zap.String("environment", dp.EnvironmentSlug), zap.Error(err))
-			return nil
-		}
-		if st.Grantable() != nil {
-			return nil
-		}
-		if !sameGrant(sentPlan, st) {
-			return sendPlans(false)
-		}
-		msg := &pb.ConfigSnapshot{Environment: dp.EnvironmentSlug, Stream: streamID.String(),
-			LeaseRenewal: leaseOf(st, dp.EnvironmentID)}
-		return transmit(msg, false, func() bool {
-			return live.plan.hasSent && live.plan.confirmed && sameGrant(live.plan.sent, st)
-		})
 	}
 
 	if plans {
-		if err := sendPlans(true); err != nil {
+		if err := sendPlans(false); err != nil {
 			return err
 		}
 	} else if err := send(snap); err != nil {
@@ -448,9 +467,11 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 				}
 			}
 		case <-renew.C:
-			if err := renewLease(); err != nil {
+			if err := sendPlans(true); err != nil {
 				return err
 			}
+			// A full send during the tick may have changed the window.
+			renew.Reset(s.renewEvery(sentPlan.WindowSeconds))
 		case snap := <-sub.Updates():
 			if plans {
 				if err := sendPlans(false); err != nil {
@@ -552,9 +573,6 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	if err != nil {
 		return nil, err
 	}
-	if req.Serving > math.MaxInt64 || req.Refused > math.MaxInt64 {
-		return nil, status.Error(codes.InvalidArgument, "revision out of range")
-	}
 	notTaken := status.Error(codes.FailedPrecondition, "not the data plane's current stream")
 	var live *liveStream
 	if req.Stream != "" {
@@ -594,6 +612,12 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	if !live.recorded {
 		return nil, status.Error(codes.Unavailable, "the stream's first send is not recorded yet")
 	}
+	// Even a refusal we fail to persist must withdraw the old ACK.
+	// A positive report counts only once the registry accepted it.
+	live.plan.confirmed = false
+	if req.Serving > math.MaxInt64 || req.Refused > math.MaxInt64 {
+		return nil, status.Error(codes.InvalidArgument, "revision out of range")
+	}
 	why := req.Error
 	if len(why) > maxApplyError {
 		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
@@ -616,15 +640,7 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
 		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
-	if live.plan.hasSent {
-		// Only this stream's report of what it was last sent, applied
-		// whole with its plan protection, confirms; any other report
-		// withdraws a confirmation.
-		live.plan.confirmed = req.Stream != "" && req.Refused == 0 &&
-			int64(req.Serving) == live.plan.sent.ConfigRevision &&
-			int64(req.ConfirmedAccessGeneration) == live.plan.sent.Materialized &&
-			!planProtectionError(req.Errors)
-	}
+	live.plan.confirmed = live.plan.accepts(req)
 	if req.Stream == "" && !current {
 		// Not from the current stream's connection: what it says is past,
 		// and it must not take it as told.

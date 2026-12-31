@@ -246,13 +246,19 @@ func (r *PlanRepository) ReadProjection(ctx context.Context, env uuid.UUID) (Pla
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only
 
+	return readProjectionIn(ctx, tx, env)
+}
+
+// readProjectionIn also lets a variant check its stored rows against the
+// effective set using the same snapshot and the same projection rules.
+func readProjectionIn(ctx context.Context, tx pgx.Tx, env uuid.UUID) (PlanProjection, error) {
 	p := PlanProjection{Environment: env, Kinds: map[string]map[string]json.RawMessage{}}
 	for _, k := range PlanKinds {
 		p.Kinds[k] = map[string]json.RawMessage{}
 	}
 	// Absence is never a converged generation. Only a writer that
 	// changes authoritative access can initialize a generation.
-	err = tx.QueryRow(ctx, `SELECT desired,incarnation FROM plan_access_generations
+	err := tx.QueryRow(ctx, `SELECT desired,incarnation FROM plan_access_generations
         WHERE environment_id=$1`, env).Scan(&p.Generation, &p.incarnation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PlanProjection{}, ErrLeaseNoGeneration

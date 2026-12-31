@@ -6,17 +6,19 @@ package repository
 import (
 	"context"
 	"encoding/json"
-	"fmt"
+	"reflect"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+
+	"github.com/fuseone/api-gateway/internal/jsonvalue"
 )
 
 // PlanVariant is the configuration a stream that enforces plans receives:
 // every generic kind and the derived plan kinds, at Revision, with the
 // lease state of the same read. Its plan kinds are of State.Materialized.
-// Complete is false when the derived parts do not meet: a manifest naming
-// a (plan, revision) absent from the plans, or access to a plan not there.
+// Complete means a converged projection matches the whole effective set,
+// including the manifest of a deployment with no effective plans.
 type PlanVariant struct {
 	Revision int64
 	JSON     json.RawMessage
@@ -42,68 +44,58 @@ func (r *PlanRepository) PlanVariant(ctx context.Context, env uuid.UUID) (PlanVa
 	for _, k := range kinds {
 		out[k] = []json.RawMessage{}
 	}
-	rows, err := tx.Query(ctx, `SELECT kind, value FROM gateway_resources
-			WHERE environment_id = $1 AND kind = ANY($2)
-		UNION ALL SELECT kind, value FROM plan_projection_resources WHERE environment_id = $1
-		ORDER BY 1, 2`, env, allKinds())
+	// Internal references alone cannot reveal a missing manifest or
+	// subscription. Check against the same transaction's effective set.
+	// A pending projection can be streamed but cannot grant access.
+	var expected PlanProjection
+	if state.HasGeneration && state.Desired == state.Materialized && !state.NeedsProjection {
+		expected, err = readProjectionIn(ctx, tx, env)
+		if err != nil {
+			return PlanVariant{}, err
+		}
+		v.Complete = true
+	}
+
+	// The resource order is part of the variant: the gateway uses the
+	// route index to break ties. Match SnapshotSince even on legacy routes.
+	rows, err := tx.Query(ctx, `SELECT kind, resource_id, value FROM gateway_resources
+        WHERE environment_id = $1 AND kind = ANY($2)
+        UNION ALL SELECT kind, resource_id, value FROM plan_projection_resources WHERE environment_id = $1
+        ORDER BY kind, resource_id`, env, allKinds())
 	if err != nil {
 		return PlanVariant{}, err
 	}
+	defer rows.Close()
 	for rows.Next() {
-		var kind string
+		var kind, id string
 		var value json.RawMessage
-		if err := rows.Scan(&kind, &value); err != nil {
-			rows.Close()
+		if err := rows.Scan(&kind, &id, &value); err != nil {
 			return PlanVariant{}, err
 		}
 		out[kind] = append(out[kind], value)
+		if byID, derived := expected.Kinds[kind]; derived && v.Complete {
+			want, ok := byID[id]
+			v.Complete = ok && sameResource(want, value)
+			delete(byID, id)
+		}
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return PlanVariant{}, err
 	}
-	if v.Complete, err = planSetComplete(out); err != nil {
-		return PlanVariant{}, err
+	for _, remaining := range expected.Kinds {
+		if len(remaining) != 0 {
+			v.Complete = false
+		}
 	}
 	v.JSON, err = json.Marshal(out)
 	return v, err
 }
 
-// planSetComplete tells whether every plan pair a manifest names and every
-// plan an access names is among the plans, at that revision.
-func planSetComplete(out map[string][]json.RawMessage) (bool, error) {
-	plans := map[string]int{}
-	for _, raw := range out["plans"] {
-		var p struct {
-			ID       string `json:"id"`
-			Revision int    `json:"revision"`
-		}
-		if err := json.Unmarshal(raw, &p); err != nil {
-			return false, fmt.Errorf("derived plan: %w", err)
-		}
-		plans[p.ID] = p.Revision
-	}
-	for _, raw := range out["plan_manifests"] {
-		var m planManifest
-		if err := json.Unmarshal(raw, &m); err != nil {
-			return false, fmt.Errorf("derived manifest: %w", err)
-		}
-		for _, pair := range m.Plans {
-			if rev, ok := plans[pair.PlanID.String()]; !ok || rev != pair.Revision {
-				return false, nil
-			}
-		}
-	}
-	for _, raw := range out["plan_access"] {
-		var a projectedAccess
-		if err := json.Unmarshal(raw, &a); err != nil {
-			return false, fmt.Errorf("derived access: %w", err)
-		}
-		if _, ok := plans[a.PlanID.String()]; !ok {
-			return false, nil
-		}
-	}
-	return true, nil
+// Postgres jsonb can reorder object members and change whitespace. Keep
+// all numbers exact, in particular deployment revisions above 2^53.
+func sameResource(want, stored json.RawMessage) bool {
+	var a, b any
+	return jsonvalue.Decode(want, &a) == nil && jsonvalue.Decode(stored, &b) == nil && reflect.DeepEqual(a, b)
 }
 
 // PendingProjections lists the environments whose access generation is

@@ -5,7 +5,6 @@ package controlplane
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -80,28 +79,21 @@ func sameGrant(a, b repository.LeaseState) bool {
 		b.Materialized == a.Materialized && b.Incarnation == a.Incarnation
 }
 
-// planErrorPrefix marks a report's error in plan protection: the data
-// plane names a plan resource first ("plan_access s1: ..."). Such an
-// error confirms nothing.
-var planErrorPrefixes = []string{"plan_manifests ", "plans ", "plan_access ", "plan "}
-
-func planProtectionError(errs []string) bool {
-	for _, e := range errs {
-		for _, p := range planErrorPrefixes {
-			if strings.HasPrefix(e, p) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// planStream is what a plans stream was last sent and what it confirmed,
-// protected by its liveStream's turn.
+// planStream is the snapshot that actually received a lease on this
+// stream, and its confirmation. Protected by the liveStream's turn.
 type planStream struct {
 	sent      repository.LeaseState
-	hasSent   bool
+	leased    bool
 	confirmed bool
+}
+
+// The list of partial failures is bounded at the gateway, so checking
+// message prefixes cannot establish that protection was built in full.
+func (p planStream) accepts(r *pb.ApplyReport) bool {
+	return p.leased && r.Stream != "" && r.Serving != 0 && r.Refused == 0 &&
+		r.Error == "" && len(r.Errors) == 0 &&
+		r.Serving == uint64(p.sent.ConfigRevision) &&
+		r.ConfirmedAccessGeneration == uint64(p.sent.Materialized)
 }
 
 // ProjectionStore is what the projector works on
