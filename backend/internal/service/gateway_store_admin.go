@@ -13,6 +13,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -396,6 +397,11 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 				return nil, err
 			}
 		}
+		// A write that changes nothing keeps what is stored, its
+		// update_time and seals included: the revision does not move.
+		if found && a.unchanged(previous, raw) {
+			raw = previous
+		}
 		return raw, nil
 	}
 	w := repository.Write{Kind: t.kind, ID: stored, Create: create, Prepare: prepare}
@@ -410,6 +416,52 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 		status = http.StatusCreated
 	}
 	return status, node(t, id, raw), nil
+}
+
+// unchanged tells whether next stores what previous does, but for its
+// update_time, with what is sealed in either compared opened: sealing the
+// same key twice gives two seals.
+func (a *storeAdmin) unchanged(previous, next json.RawMessage) bool {
+	decode := func(raw json.RawMessage) (map[string]any, bool) {
+		var m map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		return m, dec.Decode(&m) == nil && m != nil
+	}
+	p, okP := decode(previous)
+	n, okN := decode(next)
+	if !okP || !okN {
+		return false
+	}
+	delete(p, "update_time")
+	delete(n, "update_time")
+	return reflect.DeepEqual(a.opened(p), a.opened(n))
+}
+
+// sealedValue is what a sealed string holds, kept apart from a plain
+// string with the same text: a field sent in clear never equals a sealed one.
+type sealedValue struct{ plain string }
+
+// opened is v with each sealed string it holds opened; one that does not
+// open stays as it was sealed, equal only to the same seal.
+func (a *storeAdmin) opened(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			x[k] = a.opened(e)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = a.opened(e)
+		}
+	case string:
+		if a.sealer != nil && sealing.IsSealed(x) {
+			if plain, err := a.sealer.Open(x); err == nil {
+				return sealedValue{plain}
+			}
+		}
+	}
+	return v
 }
 
 // sealKeys keeps the certificate's private keys sealed, as the recorder

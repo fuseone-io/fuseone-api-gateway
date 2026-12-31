@@ -4,6 +4,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,27 +74,96 @@ func (s *ApiDefinitionService) Create(ctx context.Context, req *model.CreateApiD
 }
 
 func (s *ApiDefinitionService) Update(ctx context.Context, id uuid.UUID, req *model.UpdateApiDefinitionRequest) (*model.ApiDefinition, error) {
-	existing, err := s.repo.GetByID(ctx, id)
+	d, _, err := s.Replace(ctx, id, req)
+	return d, err
+}
+
+// Replace replaces the definition with id, and tells whether anything
+// changed: what is stored, sent again, leaves it as it is, in sync with its
+// deployments if it was. Nil when there is no such definition.
+func (s *ApiDefinitionService) Replace(ctx context.Context, id uuid.UUID, req *model.UpdateApiDefinitionRequest) (*model.ApiDefinition, bool, error) {
+	changed, err := s.repo.Replace(ctx, id, req.Name, req.Description, req.Definition)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if existing == nil {
-		return nil, nil
+	d, err := s.repo.GetByID(ctx, id)
+	if d == nil {
+		changed = false
 	}
+	return d, changed, err
+}
 
-	// Determine new sync status
-	newStatus := "draft"
-	if existing.SyncStatus == "synced" {
-		newStatus = "out_of_sync"
-	} else if existing.SyncStatus == "out_of_sync" {
-		newStatus = "out_of_sync"
-	}
+// GetBySlug is the definition the slug names, or nil.
+func (s *ApiDefinitionService) GetBySlug(ctx context.Context, slug string) (*model.ApiDefinition, error) {
+	return s.repo.GetBySlug(ctx, slug)
+}
 
-	if err := s.repo.Update(ctx, id, req.Name, req.Description, req.Definition, newStatus); err != nil {
-		return nil, err
-	}
+// UpsertBySlug creates the draft the slug names, or replaces the one it
+// names. The client sends its definition as it writes it: the IDs the
+// gateway gave the stored one are kept (keepPublishedIDs), so a definition
+// sent again unchanged changes nothing.
+func (s *ApiDefinitionService) UpsertBySlug(ctx context.Context, slug string, req *model.UpdateApiDefinitionRequest, userID *uuid.UUID) (*model.ApiDefinition, repository.Upserted, error) {
+	return s.repo.UpsertBySlug(ctx, slug, req.Name, req.Description, req.Definition, userID, keepPublishedIDs)
+}
 
-	return s.repo.GetByID(ctx, id)
+// keepPublishedIDs gives the definition sent the IDs a deployment wrote
+// into the stored one, where the definition sent has none: the service's
+// (serviceId) and, by the flow's id, each flow's routes (routeIds and
+// routeId). A deployment finds its routes by them; without them it would
+// make new ones. A flow without an id, or whose id two flows share, keeps
+// nothing. What the client sends is never replaced.
+func keepPublishedIDs(stored, sent json.RawMessage) (json.RawMessage, error) {
+	decode := func(raw json.RawMessage) map[string]any {
+		var m map[string]any
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if dec.Decode(&m) != nil {
+			return nil
+		}
+		return m
+	}
+	prev, next := decode(stored), decode(sent)
+	if prev == nil || next == nil {
+		return sent, nil
+	}
+	absent := func(m map[string]any, k string) bool { v, ok := m[k]; return !ok || v == nil }
+	kept := false
+	keep := func(from, to map[string]any, k string) {
+		if v, ok := from[k]; ok && v != nil && absent(to, k) {
+			to[k] = v
+			kept = true
+		}
+	}
+	keep(prev, next, "serviceId")
+	flows := func(m map[string]any) map[string]map[string]any {
+		byID := map[string]map[string]any{}
+		seen := map[string]int{}
+		list, _ := m["flows"].([]any)
+		for _, f := range list {
+			flow, _ := f.(map[string]any)
+			if id, _ := flow["id"].(string); id != "" {
+				seen[id]++
+				byID[id] = flow
+			}
+		}
+		for id, n := range seen {
+			if n > 1 {
+				delete(byID, id)
+			}
+		}
+		return byID
+	}
+	previous := flows(prev)
+	for id, flow := range flows(next) {
+		if before, ok := previous[id]; ok {
+			keep(before, flow, "routeIds")
+			keep(before, flow, "routeId")
+		}
+	}
+	if !kept {
+		return sent, nil
+	}
+	return json.Marshal(next)
 }
 
 // ErrConcurrentDeployment means the API was published again while it

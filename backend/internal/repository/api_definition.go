@@ -6,6 +6,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -18,7 +19,7 @@ import (
 
 const apiDefColumns = `id, name, description, definition, sync_status, service_id,
 		route_ids, created_by, created_at, updated_at, deployed_at,
-		version, api_group_id, cloned_from_id, lifecycle_status, sunset_date`
+		version, api_group_id, cloned_from_id, lifecycle_status, sunset_date, slug`
 
 type ApiDefinitionRepository struct {
 	pool *pgxpool.Pool
@@ -33,7 +34,7 @@ func scanApiDef(row pgx.Row) (*model.ApiDefinition, error) {
 	err := row.Scan(&d.ID, &d.Name, &d.Description, &d.Definition, &d.SyncStatus,
 		&d.ServiceID, &d.RouteIDs, &d.CreatedBy, &d.CreatedAt,
 		&d.UpdatedAt, &d.DeployedAt,
-		&d.Version, &d.ApiGroupID, &d.ClonedFromID, &d.LifecycleStatus, &d.SunsetDate)
+		&d.Version, &d.ApiGroupID, &d.ClonedFromID, &d.LifecycleStatus, &d.SunsetDate, &d.Slug)
 	return &d, err
 }
 
@@ -44,7 +45,7 @@ func scanApiDefs(rows pgx.Rows) ([]model.ApiDefinition, error) {
 		if err := rows.Scan(&d.ID, &d.Name, &d.Description, &d.Definition, &d.SyncStatus,
 			&d.ServiceID, &d.RouteIDs, &d.CreatedBy, &d.CreatedAt,
 			&d.UpdatedAt, &d.DeployedAt,
-			&d.Version, &d.ApiGroupID, &d.ClonedFromID, &d.LifecycleStatus, &d.SunsetDate); err != nil {
+			&d.Version, &d.ApiGroupID, &d.ClonedFromID, &d.LifecycleStatus, &d.SunsetDate, &d.Slug); err != nil {
 			return nil, fmt.Errorf("scanning api definition: %w", err)
 		}
 		defs = append(defs, d)
@@ -141,6 +142,16 @@ func (r *ApiDefinitionRepository) Create(ctx context.Context, d *model.ApiDefini
 	).Scan(&d.ID, &d.CreatedAt, &d.UpdatedAt, &d.ApiGroupID)
 }
 
+// replaceDefinition replaces a definition's name, description and
+// definition, and returns it, only if one of them changes: no row means
+// none did. A deployed definition that changes is out of sync with its
+// deployments; any other is a draft.
+const replaceDefinition = `UPDATE api_definitions
+	SET name = $2, description = $3, definition = $4, updated_at = NOW(),
+	    sync_status = CASE WHEN sync_status IN ('synced', 'out_of_sync') THEN 'out_of_sync' ELSE 'draft' END
+	WHERE id = $1 AND (name, description, definition) IS DISTINCT FROM ($2, $3, $4::jsonb)
+	RETURNING ` + apiDefColumns
+
 func (r *ApiDefinitionRepository) Update(ctx context.Context, id uuid.UUID, name, description string, definition json.RawMessage, syncStatus string) error {
 	_, err := r.pool.Exec(ctx,
 		`UPDATE api_definitions
@@ -151,6 +162,103 @@ func (r *ApiDefinitionRepository) Update(ctx context.Context, id uuid.UUID, name
 		return fmt.Errorf("updating api definition: %w", err)
 	}
 	return nil
+}
+
+// Replace replaces the definition with id, and tells whether anything
+// changed: a write of what is stored leaves it, its status and its
+// updated_at as they are.
+func (r *ApiDefinitionRepository) Replace(ctx context.Context, id uuid.UUID, name, description string, definition json.RawMessage) (bool, error) {
+	_, err := scanApiDef(r.pool.QueryRow(ctx, replaceDefinition, id, name, description, definition))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("updating api definition: %w", err)
+	}
+	return true, nil
+}
+
+// GetBySlug is the definition the slug names, or nil.
+func (r *ApiDefinitionRepository) GetBySlug(ctx context.Context, slug string) (*model.ApiDefinition, error) {
+	d, err := scanApiDef(r.pool.QueryRow(ctx,
+		`SELECT `+apiDefColumns+` FROM api_definitions WHERE slug = $1`, slug))
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("reading api definition by slug: %w", err)
+	}
+	return d, nil
+}
+
+// Upserted is what UpsertBySlug did.
+type Upserted int
+
+const (
+	UpsertUnchanged Upserted = iota
+	UpsertCreated
+	UpsertUpdated
+)
+
+// errSlugVanished is a definition deleted between the insert that found it
+// and the lock: the upsert starts again.
+var errSlugVanished = errors.New("the definition was deleted while being written")
+
+// UpsertBySlug creates the draft the slug names, or replaces the name,
+// description and definition of the one it names, with what keep makes of
+// the stored definition and the one sent. Nothing is written when they are
+// what is stored. Clients racing on one slug make one definition: the
+// unique index sends all but the first to the replacement, which the row
+// lock orders.
+func (r *ApiDefinitionRepository) UpsertBySlug(ctx context.Context, slug, name, description string, definition json.RawMessage,
+	createdBy *uuid.UUID, keep func(stored, sent json.RawMessage) (json.RawMessage, error)) (*model.ApiDefinition, Upserted, error) {
+	for range 3 {
+		d, result, err := r.upsertBySlug(ctx, slug, name, description, definition, createdBy, keep)
+		if !errors.Is(err, errSlugVanished) {
+			return d, result, err
+		}
+	}
+	return nil, UpsertUnchanged, fmt.Errorf("upserting api definition %s: %w", slug, errSlugVanished)
+}
+
+func (r *ApiDefinitionRepository) upsertBySlug(ctx context.Context, slug, name, description string, definition json.RawMessage,
+	createdBy *uuid.UUID, keep func(stored, sent json.RawMessage) (json.RawMessage, error)) (*model.ApiDefinition, Upserted, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, UpsertUnchanged, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	created, err := scanApiDef(tx.QueryRow(ctx, `INSERT INTO api_definitions
+			(slug, name, description, definition, sync_status, created_by, version, lifecycle_status)
+		VALUES ($1, $2, $3, $4, 'draft', $5, 'v1', $6)
+		ON CONFLICT (slug) WHERE slug IS NOT NULL DO NOTHING
+		RETURNING `+apiDefColumns, slug, name, description, definition, createdBy, model.LifecycleDraft))
+	switch {
+	case err == nil:
+		return created, UpsertCreated, tx.Commit(ctx)
+	case !errors.Is(err, pgx.ErrNoRows):
+		return nil, UpsertUnchanged, fmt.Errorf("creating api definition %s: %w", slug, err)
+	}
+	stored, err := scanApiDef(tx.QueryRow(ctx,
+		`SELECT `+apiDefColumns+` FROM api_definitions WHERE slug = $1 FOR UPDATE`, slug))
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return nil, UpsertUnchanged, errSlugVanished
+	case err != nil:
+		return nil, UpsertUnchanged, fmt.Errorf("reading api definition %s: %w", slug, err)
+	}
+	merged, err := keep(stored.Definition, definition)
+	if err != nil {
+		return nil, UpsertUnchanged, err
+	}
+	updated, err := scanApiDef(tx.QueryRow(ctx, replaceDefinition, stored.ID, name, description, merged))
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return stored, UpsertUnchanged, tx.Commit(ctx)
+	case err != nil:
+		return nil, UpsertUnchanged, fmt.Errorf("replacing api definition %s: %w", slug, err)
+	}
+	return updated, UpsertUpdated, tx.Commit(ctx)
 }
 
 // SavePublishedIDs updates the editable copy only when its timestamp
