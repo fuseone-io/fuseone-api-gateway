@@ -21,7 +21,10 @@ type AuditLog struct {
 	UserAgent    string    `db:"user_agent" json:"user_agent"`
 	Status       string    `db:"status" json:"status"`
 	ErrorMessage string    `db:"error_message" json:"error_message,omitempty"`
-	CreatedAt    time.Time `db:"created_at" json:"created_at"`
+	// The API token the action came with, as it was named then.
+	APITokenID   *uuid.UUID `db:"api_token_id" json:"api_token_id,omitempty"`
+	APITokenName string     `db:"api_token_name" json:"api_token_name,omitempty"`
+	CreatedAt    time.Time  `db:"created_at" json:"created_at"`
 }
 
 type AuditListResponse struct {
