@@ -381,6 +381,18 @@ func TestEveryOperationAnswersAsTheContractSays(t *testing.T) {
 		}
 		x.call("DELETE", "/apis/"+danglingID, admin, "", nil, 200)
 		x.call("DELETE", "/apis/"+id, admin, "", nil, 200)
+
+		// The client names the definition, and sending it again converges.
+		byKey := map[string]any{"name": "orders", "description": "by slug", "definition": definition}
+		x.call("GET", "/apis/by-slug/contract-orders", admin, "", nil, 404)
+		x.call("GET", "/apis/by-slug/Not-A-Slug", admin, "", nil, 400)
+		x.call("PUT", "/apis/by-slug/Not-A-Slug", admin, "", byKey, 400)
+		x.call("PUT", "/apis/by-slug/contract-orders", admin, "", `{"name":"orders"}`, 400)
+		slugged := x.call("PUT", "/apis/by-slug/contract-orders", admin, "", byKey, 201).data(t)
+		x.call("PUT", "/apis/by-slug/contract-orders", admin, "", byKey, 200)
+		x.call("GET", "/apis/by-slug/contract-orders", admin, "", nil, 200)
+		x.call("DELETE", "/apis/"+slugged["id"].(string), admin, "", nil, 200)
+		x.call("GET", "/apis/by-slug/contract-orders", admin, "", nil, 404)
 	})
 
 	if len(x.seen) == 0 {
