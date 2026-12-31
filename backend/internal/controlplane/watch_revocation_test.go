@@ -29,12 +29,13 @@ import (
 
 type registryWithHooks struct {
 	*repository.DataPlaneRepository
+	*repository.StreamRepository
 	onOpen func()
 	lookup func(context.Context, []string) ([]string, error)
 }
 
-func (r *registryWithHooks) Opened(ctx context.Context, id uuid.UUID, c repository.Contact) error {
-	if err := r.DataPlaneRepository.Opened(ctx, id, c); err != nil {
+func (r *registryWithHooks) Open(ctx context.Context, id, env uuid.UUID, c repository.Contact, s repository.StreamOpen) error {
+	if err := r.StreamRepository.Open(ctx, id, env, c, s); err != nil {
 		return err
 	}
 	if r.onOpen != nil {
@@ -96,10 +97,15 @@ func TestARevokedCertificateGetsNoConfiguration(t *testing.T) {
 				}
 			}
 			write("one")
-			registry := &registryWithHooks{DataPlaneRepository: dps}
+			streams := repository.NewStreamRepository(pool)
+			registry := &registryWithHooks{DataPlaneRepository: dps, StreamRepository: streams}
 			hub := NewHub(cfg)
 			hub.WatchRevocations(registry)
-			server := NewServer(hub, registry, zap.NewNop())
+			presence := NewPresence(streams, "cp-test", "test", zap.NewNop())
+			if err := presence.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			server := NewServer(hub, registry, registry, presence, zap.NewNop())
 			cert := &x509.Certificate{SerialNumber: big.NewInt(11)}
 			p := &peer.Peer{Addr: &net.TCPAddr{}, AuthInfo: credentials.TLSInfo{State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}}}
 			stream := &recordingConfigStream{ctx: peer.NewContext(ctx, p)}
