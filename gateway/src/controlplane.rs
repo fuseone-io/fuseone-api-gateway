@@ -3271,4 +3271,319 @@ mod tests {
         want.push(CACHE_START_REFUSE_CAPABILITY);
         assert_eq!(tokens, want);
     }
+    // Plan protection, on streams that announce api-plans.
+    mod plans_stream {
+        use super::*;
+        use crate::plans::Grant;
+
+        const ENV_ID: &str = "00000000-0000-4000-8000-00000000e001";
+        const API: &str = "00000000-0000-4000-8000-0000000000a1";
+        const GOLD: &str = "00000000-0000-4000-8000-0000000000b1";
+        const MIN: i64 = 60_000;
+
+        fn now_ms() -> i64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        }
+
+        fn announcing(pki: &Pki, endpoint: &str, timeout: Duration) -> ControlPlane {
+            let mut cp = pki.data_plane(endpoint, timeout);
+            cp.plans = true;
+            cp
+        }
+
+        fn lease(revision: u64, generation: u64, issued: i64, not_after: i64) -> pb::AccessLease {
+            pb::AccessLease {
+                environment_id: ENV_ID.into(),
+                config_revision: revision,
+                access_generation: generation,
+                issued_at_unix_ms: issued,
+                not_after_unix_ms: not_after,
+            }
+        }
+
+        /// Route `a` and a manifest closing the API: a whole plan set.
+        /// `broken` names a plan the set does not hold.
+        fn variant(revision: u64, generation: u64, broken: bool) -> ConfigSnapshot {
+            let mut snap = routes(revision, &["a"]);
+            let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+            let pairs = if broken {
+                serde_json::json!([{"plan_id": GOLD, "revision": 1}])
+            } else {
+                serde_json::json!([])
+            };
+            config["plan_manifests"] = serde_json::json!([{"id": API,
+                "deployment_id": "00000000-0000-4000-8000-0000000000f1", "deployment_revision": 1,
+                "key_header": "apikey", "key_query": null, "upstream_authorization": "reserved",
+                "previous_key_headers": [], "filter": null, "plans": pairs}]);
+            config["plans"] = serde_json::json!([]);
+            config["plan_access"] = serde_json::json!([]);
+            snap.config = serde_json::to_vec(&config).unwrap();
+            snap.access_generation = generation;
+            snap
+        }
+
+        fn leased(revision: u64, generation: u64) -> ConfigSnapshot {
+            let mut snap = variant(revision, generation, false);
+            let now = now_ms();
+            snap.lease = Some(lease(revision, generation, now, now + 5 * MIN));
+            snap
+        }
+
+        fn renewal(revision: u64, generation: u64, not_after: i64) -> ConfigSnapshot {
+            ConfigSnapshot {
+                environment: "prod".into(),
+                lease_renewal: Some(lease(revision, generation, now_ms(), not_after)),
+                ..Default::default()
+            }
+        }
+
+        /// Sends `snap` on `call`'s stream as it is, without making it
+        /// what a new call gets.
+        fn send(cp: &Server, call: &Call, mut snap: ConfigSnapshot) {
+            snap.stream = call.stream.clone();
+            cp.rt.block_on(call.tx.send(Ok(snap))).unwrap();
+        }
+
+        fn grant(store: &Store) -> Option<Grant> {
+            store.load().access.lease().map(|l| l.grant().clone())
+        }
+
+        fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn quiet(cp: &mut Server, d: Duration) -> Option<ApplyReport> {
+            cp.rt
+                .block_on(async { tokio::time::timeout(d, cp.reports.recv()).await })
+                .ok()
+                .flatten()
+        }
+
+        #[test]
+        fn the_watch_request_announces_api_plans_when_it_enforces_them() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
+            let _store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            assert_eq!(
+                call.req.capabilities,
+                ["consumer-service-binding", "api-plans"]
+            );
+        }
+
+        #[test]
+        fn takes_the_first_lease_with_the_snapshot_it_applied_and_confirms_its_generation() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!(
+                (r.serving, r.confirmed_access_generation, r.refused),
+                (7, 3, 0)
+            );
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            let g = grant(&store).expect("no lease");
+            assert_eq!(
+                (
+                    g.environment_id.as_str(),
+                    g.config_revision,
+                    g.access_generation
+                ),
+                (ENV_ID, 7, 3)
+            );
+            assert!(store.load().access.admits_now());
+        }
+
+        #[test]
+        fn plans_are_left_alone_unless_announced() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 0));
+            assert!(grant(&store).is_none());
+        }
+
+        #[test]
+        fn a_lease_for_another_pair_or_from_a_clock_far_off_is_not_taken() {
+            let now = now_ms();
+            for (name, l) in [
+                ("other generation", lease(7, 2, now, now + 5 * MIN)),
+                ("other revision", lease(6, 3, now, now + 5 * MIN)),
+                (
+                    "issued long ago",
+                    lease(7, 3, now - 10 * MIN, now + 10 * MIN),
+                ),
+                ("issued ahead", lease(7, 3, now + 10 * MIN, now + 20 * MIN)),
+            ] {
+                let pki = Pki::new(None);
+                let mut snap = variant(7, 3, false);
+                snap.lease = Some(l);
+                let mut cp = Server::start(&pki, Some(snap));
+                let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+                let r = cp.next_report();
+                assert_eq!((r.serving, r.confirmed_access_generation), (7, 3), "{name}");
+                assert!(grant(&store).is_none(), "{name}");
+                assert!(!store.load().access.admits_now(), "{name}");
+            }
+        }
+
+        #[test]
+        fn a_renewal_replaces_the_lease_without_a_new_build_or_report() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let built = store.load().revision;
+            let until = now_ms() + 10 * MIN;
+            send(&cp, &call, renewal(7, 3, until));
+            wait_for("the renewal", || {
+                grant(&store).is_some_and(|g| g.not_after_unix_ms == until)
+            });
+            assert_eq!(store.load().revision, built);
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            // The cache holds it, with the configuration it is of.
+            let cached: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(pki.path("cache.json")).unwrap())
+                    .unwrap();
+            assert_eq!(cached["revision"], 7);
+            assert_eq!(cached["access_generation"], 3);
+            assert_eq!(cached["lease"]["not_after_unix_ms"], until);
+        }
+
+        #[test]
+        fn a_renewal_that_does_not_fit_is_ignored() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let first = grant(&store).unwrap();
+            let until = now_ms() + 10 * MIN;
+            let mut with_config = renewal(7, 3, until);
+            with_config.config = routes(8, &["b"]).config;
+            with_config.revision = 8;
+            let mut other_stream = renewal(7, 3, until);
+            other_stream.stream = "stream-0".into();
+            for (name, snap) in [
+                ("with a configuration", with_config),
+                ("other generation", renewal(7, 2, until)),
+                ("other revision", renewal(8, 3, until)),
+                ("from long ago", {
+                    let mut r = renewal(7, 3, until);
+                    r.lease_renewal.as_mut().unwrap().issued_at_unix_ms = now_ms() - 10 * MIN;
+                    r
+                }),
+            ] {
+                send(&cp, &call, snap);
+                assert!(
+                    quiet(&mut cp, Duration::from_millis(300)).is_none(),
+                    "{name}"
+                );
+                assert_eq!(grant(&store).as_ref(), Some(&first), "{name}");
+                assert_eq!(served(&store), ["a"], "{name}");
+            }
+            // Sent as it is: a renewal naming another stream.
+            cp.rt.block_on(call.tx.send(Ok(other_stream))).unwrap();
+            assert!(quiet(&mut cp, Duration::from_millis(300)).is_none());
+            assert_eq!(grant(&store).as_ref(), Some(&first));
+        }
+
+        #[test]
+        fn a_new_generation_at_the_same_revision_is_applied_and_confirmed() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            cp.push(&call, variant(7, 4, false));
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 4));
+            // The lease was of generation 3.
+            assert!(grant(&store).is_none());
+            cp.push(&call, leased(7, 4));
+            wait_for("the lease of generation 4", || {
+                grant(&store).is_some_and(|g| g.access_generation == 4)
+            });
+        }
+
+        #[test]
+        fn a_plan_set_that_does_not_hold_together_confirms_no_generation() {
+            let pki = Pki::new(None);
+            let mut snap = variant(7, 3, true);
+            let now = now_ms();
+            snap.lease = Some(lease(7, 3, now, now + 5 * MIN));
+            let mut cp = Server::start(&pki, Some(snap));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 0));
+            assert!(
+                r.errors.iter().any(|e| e.starts_with("plan_manifests ")),
+                "{:?}",
+                r.errors
+            );
+            assert!(!store.load().access.admits_now());
+        }
+
+        #[test]
+        fn a_restart_offline_takes_the_cached_lease_with_its_configuration() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            cp.next_report();
+            let live = grant(&store).unwrap();
+
+            let down = announcing(&pki, &closed_port(), Duration::from_millis(500));
+            let store = start_dp(down).unwrap();
+            assert_eq!(served(&store), ["a"]);
+            assert_eq!(grant(&store).as_ref(), Some(&live));
+            assert!(store.load().access.admits_now());
+        }
+
+        #[test]
+        fn a_restart_offline_with_an_expired_lease_admits_nothing() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&variant(7, 3, false).config).unwrap();
+            let now = now_ms();
+            let cached = serde_json::json!({"revision": 7, "environment": "prod", "config": config,
+                "access_generation": 3,
+                "lease": {"environment_id": ENV_ID, "config_revision": 7, "access_generation": 3,
+                    "issued_at_unix_ms": now - 10 * MIN, "not_after_unix_ms": now - 5 * MIN,
+                    "received_at_unix_ms": now - 10 * MIN}});
+            std::fs::write(&path, cached.to_string()).unwrap();
+            let store =
+                start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(served(&store), ["a"]);
+            assert!(!store.load().access.admits_now());
+        }
+
+        #[test]
+        fn a_cached_lease_of_another_pair_is_not_taken() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&variant(7, 3, false).config).unwrap();
+            let now = now_ms();
+            let cached = serde_json::json!({"revision": 7, "environment": "prod", "config": config,
+                "access_generation": 3,
+                "lease": {"environment_id": ENV_ID, "config_revision": 7, "access_generation": 2,
+                    "issued_at_unix_ms": now, "not_after_unix_ms": now + 5 * MIN,
+                    "received_at_unix_ms": now}});
+            std::fs::write(&path, cached.to_string()).unwrap();
+            let store =
+                start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(served(&store), ["a"]);
+            assert!(grant(&store).is_none());
+        }
+    }
 }

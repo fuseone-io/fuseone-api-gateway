@@ -22,6 +22,7 @@ pub mod lua;
 pub mod metrics;
 pub mod mirror;
 pub mod pipeline;
+pub mod plans;
 pub mod plugins;
 pub mod provider;
 pub mod proxy;
