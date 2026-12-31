@@ -303,6 +303,10 @@ func (h *ApiDefinitionHandler) Delete(c *gin.Context) {
 			c.JSON(http.StatusConflict, model.NewErrorResponse("CONCURRENT_DEPLOYMENT", err.Error()))
 			return
 		}
+		if errors.Is(err, service.ErrApiHasOpenPlans) {
+			c.JSON(http.StatusConflict, model.NewErrorResponse("API_HAS_OPEN_PLANS", err.Error()))
+			return
+		}
 		if errors.Is(err, service.ErrApiNotFound) {
 			c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
 			return

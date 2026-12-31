@@ -166,6 +166,9 @@ var ErrDefinitionShape = errors.New("parsing definition")
 // ErrApiNotFound is an API definition that does not exist.
 var ErrApiNotFound = errors.New("not found")
 
+// ErrApiHasOpenPlans: an API is deleted once its plans are closed.
+var ErrApiHasOpenPlans = errors.New("the API has open plans: close them first")
+
 func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 	existing, err := s.repo.GetByID(ctx, id)
 	if err != nil {
@@ -174,6 +177,18 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 	if existing == nil {
 		return ErrApiNotFound
 	}
+	// Before anything leaves the gateway: an API with open plans stays whole.
+	release, open, err := s.repo.GuardPlanDeletion(ctx, id)
+	if err != nil {
+		return err
+	}
+	if open {
+		return ErrApiHasOpenPlans
+	}
+	if release == nil {
+		return ErrConcurrentDeployment
+	}
+	defer release()
 
 	// The editable copy can belong to another environment or be a draft
 	// with no IDs. Deleting the API cascades to all of these records.
@@ -198,7 +213,7 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 		}
 		removed, err := s.repo.DeleteIfUndeployed(ctx, id)
 		if err != nil {
-			return err
+			return openPlansError(err)
 		}
 		if !removed {
 			return ErrConcurrentDeployment
@@ -215,7 +230,17 @@ func (s *ApiDefinitionService) Delete(ctx context.Context, id uuid.UUID) error {
 		}
 	}
 
-	return s.repo.Delete(ctx, id)
+	return openPlansError(s.repo.Delete(ctx, id))
+}
+
+// openPlansError is ErrApiHasOpenPlans for the refusal of a plan opened
+// while the API was being deleted.
+func openPlansError(err error) error {
+	var state *repository.PlanStateError
+	if errors.As(repository.PlanError(err), &state) && state.Constraint == "plans_open" {
+		return ErrApiHasOpenPlans
+	}
+	return err
 }
 
 // Deletion is idempotent so that a partial cleanup can be retried.

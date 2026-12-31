@@ -22,11 +22,12 @@ const apiDefColumns = `id, name, description, definition, sync_status, service_i
 		version, api_group_id, cloned_from_id, lifecycle_status, sunset_date, slug`
 
 type ApiDefinitionRepository struct {
-	pool *pgxpool.Pool
+	pool        *pgxpool.Pool
+	deleteSlots chan struct{}
 }
 
 func NewApiDefinitionRepository(pool *pgxpool.Pool) *ApiDefinitionRepository {
-	return &ApiDefinitionRepository{pool: pool}
+	return &ApiDefinitionRepository{pool: pool, deleteSlots: make(chan struct{}, 4)}
 }
 
 func scanApiDef(row pgx.Row) (*model.ApiDefinition, error) {
@@ -368,4 +369,53 @@ func (r *ApiDefinitionRepository) GetActiveVersionInGroup(ctx context.Context, a
 		return nil, fmt.Errorf("getting active version in group: %w", err)
 	}
 	return d, nil
+}
+
+// GuardPlanDeletion excludes publication while the individual environments
+// are cleaned up. No database row locks span gateway calls. A publisher
+// takes the corresponding shared transaction lock in plans_guard.
+// On success the caller must invoke release even if the request is canceled.
+func (r *ApiDefinitionRepository) GuardPlanDeletion(ctx context.Context, id uuid.UUID) (release func(), open bool, err error) {
+	// Cleanup uses the normal pool, including with MaxConns=1. Detach the
+	// guard so a burst of deletes cannot occupy every slot while waiting
+	// for more connections. Bound these extra connections and close them
+	// rather than returning a connection with an uncertain lock to the pool.
+	select {
+	case r.deleteSlots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, false, ctx.Err()
+	}
+	pooled, err := r.pool.Acquire(ctx)
+	if err != nil {
+		<-r.deleteSlots
+		return nil, false, err
+	}
+	conn := pooled.Hijack()
+	closeGuard := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		_ = conn.Close(cleanup) // disconnect rolls back the guard transaction
+		<-r.deleteSlots
+	}
+	defer func() {
+		if release == nil {
+			closeGuard()
+		}
+	}()
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return nil, false, err
+	}
+	var acquired bool
+	err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended('plans:' || $1::uuid::text, 0))`, id).Scan(&acquired)
+	if err != nil || !acquired {
+		return nil, false, err
+	}
+	// Read after acquiring the lock, with a fresh statement snapshot.
+	err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT FROM plans WHERE api_definition_id=$1
+        AND status<>'closed' AND (status<>'staging' OR published_once))`, id).Scan(&open)
+	if err != nil || open {
+		return nil, open, err
+	}
+	return closeGuard, false, nil
 }
