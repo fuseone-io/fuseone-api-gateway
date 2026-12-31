@@ -854,6 +854,70 @@ export const api = {
       "account",
     ).then((r) => r.data),
 
+  // Service accounts: identities for automation, and their tokens. They
+  // belong to no environment.
+  listServiceAccounts: () =>
+    request<{ data: import("@/types/service-account").ServiceAccount[] | null }>(
+      "/api/service-accounts", {}, undefined, "account",
+    ).then((r) => r.data ?? []),
+
+  getServiceAccount: (id: string) =>
+    request<{ data: import("@/types/service-account").ServiceAccount }>(
+      `/api/service-accounts/${encodeURIComponent(id)}`, {}, undefined, "account",
+    ).then((r) => r.data),
+
+  createServiceAccount: (data: import("@/types/service-account").CreateServiceAccountRequest) =>
+    request<{ data: import("@/types/service-account").ServiceAccount }>(
+      "/api/service-accounts",
+      { method: "POST", body: JSON.stringify(data) },
+      undefined,
+      "account",
+    ).then((r) => r.data),
+
+  /** Send only the fields that change. */
+  updateServiceAccount: (id: string, changes: import("@/types/service-account").UpdateServiceAccountRequest) =>
+    request<{ data: import("@/types/service-account").ServiceAccount }>(
+      `/api/service-accounts/${encodeURIComponent(id)}`,
+      { method: "PATCH", body: JSON.stringify(changes) },
+      undefined,
+      "account",
+    ).then((r) => r.data),
+
+  retireServiceAccount: (id: string) =>
+    request<{ data: import("@/types/service-account").ServiceAccount }>(
+      `/api/service-accounts/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+      undefined,
+      "account",
+    ).then((r) => r.data),
+
+  listServiceAccountTokens: (id: string) =>
+    request<{ data: import("@/types/api-token").ApiToken[] | null }>(
+      `/api/service-accounts/${encodeURIComponent(id)}/tokens`, {}, undefined, "account",
+    ).then((r) => r.data ?? []),
+
+  createServiceAccountToken: (id: string, data: import("@/types/service-account").CreateServiceAccountTokenRequest) =>
+    request<{ data: import("@/types/api-token").CreatedApiToken }>(
+      `/api/service-accounts/${encodeURIComponent(id)}/tokens`,
+      { method: "POST", body: JSON.stringify(data) },
+      undefined,
+      "account",
+    ).then((r) => r.data),
+
+  revokeServiceAccountToken: (id: string, tokenId: string) =>
+    request<{ data: import("@/types/api-token").ApiToken }>(
+      `/api/service-accounts/${encodeURIComponent(id)}/tokens/${encodeURIComponent(tokenId)}`,
+      { method: "DELETE" },
+      undefined,
+      "account",
+    ).then((r) => r.data),
+
+  /** The roles the caller may give a service account now; no users:read needed. */
+  listAssignableRoles: () =>
+    request<{ data: import("@/types/service-account").AssignableRole[] | null }>(
+      "/api/service-accounts/roles", {}, undefined, "account",
+    ).then((r) => r.data ?? []),
+
   listUsers: (params?: { search?: string; page?: number; page_size?: number }) => {
     const qs = new URLSearchParams()
     if (params?.search) qs.set("search", params.search)

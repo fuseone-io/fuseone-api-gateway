@@ -416,3 +416,26 @@ func (h *ServiceAccountHandler) RevokeToken(c *gin.Context) {
 	auditTokenRevoked(c, h.auditor, revoked)
 	c.JSON(http.StatusOK, model.NewDataResponse(revoked))
 }
+
+// RegisterServiceAccountConsoleRoutes serves what the console needs on top
+// of the versioned routes: the roles a manager may give a service account,
+// for a manager without users:read.
+func RegisterServiceAccountConsoleRoutes(g *gin.RouterGroup, h *ServiceAccountHandler) {
+	g.GET("/service-accounts/roles", middleware.RequireSession(),
+		middleware.RequirePermission(repository.ServiceAccountManagement), h.AssignableRoles)
+}
+
+// AssignableRoles are the roles the caller may give a service account now,
+// with what the form needs of them alone. Creating or changing an account
+// checks the same again.
+func (h *ServiceAccountHandler) AssignableRoles(c *gin.Context) {
+	by, _ := middleware.GetUserID(c)
+	roles, err := h.accounts.AssignableRoles(c.Request.Context(), by, middleware.GetPermissions(c))
+	if err != nil {
+		if !accountRefused(c, err) {
+			h.internal(c, "listing assignable roles", err)
+		}
+		return
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(roles))
+}

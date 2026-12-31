@@ -8,6 +8,9 @@ export const AUDIT_ACTION_OPTIONS: readonly { value: string; labelKey: string }[
   { value: "update", labelKey: "actionUpdate" },
   { value: "delete", labelKey: "actionDelete" },
   { value: "revoke", labelKey: "actionRevoke" },
+  { value: "suspend", labelKey: "actionSuspend" },
+  { value: "reactivate", labelKey: "actionReactivate" },
+  { value: "retire", labelKey: "actionRetire" },
   { value: "login", labelKey: "actionLogin" },
   { value: "logout", labelKey: "actionLogout" },
 ]
@@ -25,4 +28,5 @@ export const AUDIT_RESOURCE_OPTIONS: readonly { value: string; labelKey: string 
   { value: "user", labelKey: "resourceUser" },
   { value: "role", labelKey: "resourceRole" },
   { value: "api_token", labelKey: "resourceApiToken" },
+  { value: "service_account", labelKey: "resourceServiceAccount" },
 ]

@@ -435,6 +435,7 @@ func main() {
 		handler.RegisterAPITokenRoutes(api, apiTokenHandler)
 		// Service accounts: automation's identities, and their tokens
 		handler.RegisterServiceAccountRoutes(api, serviceAccountHandler)
+		handler.RegisterServiceAccountConsoleRoutes(api, serviceAccountHandler)
 
 		// Environments
 		envs := api.Group("/environments")

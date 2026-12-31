@@ -58,7 +58,9 @@ func newServiceAccountAPI(t *testing.T) *tokenAPI {
 	api.PUT("/users/:id", middleware.RequirePermission("users:write"), people.Update)
 	api.POST("/users/:id/reset-password", middleware.RequirePermission("users:write"), people.ResetPassword)
 	api.DELETE("/users/:id", middleware.RequirePermission("users:write"), people.Delete)
-	RegisterServiceAccountRoutes(api, NewServiceAccountHandler(repository.NewServiceAccountRepository(pool), tokens, auditor, zap.NewNop()))
+	accounts := NewServiceAccountHandler(repository.NewServiceAccountRepository(pool), tokens, auditor, zap.NewNop())
+	RegisterServiceAccountRoutes(api, accounts)
+	RegisterServiceAccountConsoleRoutes(api, accounts)
 
 	reg := service.NewAPISIXClientRegistry(repository.NewEnvironmentRepository(pool), zap.NewNop())
 	reg.SetStore(repository.NewGatewayConfigRepository(pool))

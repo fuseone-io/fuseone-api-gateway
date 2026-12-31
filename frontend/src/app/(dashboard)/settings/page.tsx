@@ -19,6 +19,7 @@ import {
   Database,
   Globe2,
   Layers,
+  ServerCog,
   Settings,
 } from "lucide-react"
 import { Separator } from "@/components/ui/separator"
@@ -37,6 +38,7 @@ import ProfileContent from "./profile/page"
 import AIProvidersContent from "./ai-providers/page"
 import GeoipSettingsContent from "./geoip/page"
 import ApiTokensContent from "./api-tokens/page"
+import ServiceAccountsContent from "./service-accounts/page"
 
 interface SettingsSection {
   id: string
@@ -53,6 +55,7 @@ const settingsSections: SettingsSection[] = [
   { id: "users", titleKey: "users", icon: Users, ready: true },
   { id: "roles", titleKey: "roles", icon: ShieldCheck, ready: true },
   { id: "api-tokens", titleKey: "apiTokens", icon: KeySquare, ready: true },
+  { id: "service-accounts", titleKey: "serviceAccounts", icon: ServerCog, ready: true },
   { id: "oauth", titleKey: "oauth", icon: Globe, ready: true },
   { id: "notifications", titleKey: "notifications", icon: Bell, ready: true },
   { id: "tracing", titleKey: "tracing", icon: Activity, ready: true },
@@ -76,6 +79,8 @@ export default function SettingsPage() {
     const params = new URLSearchParams(searchParams.toString())
     // Whose API tokens to show belongs to that section alone.
     if (value !== "api-tokens") params.delete("owner")
+    // So does the service account shown.
+    if (value !== "service-accounts") params.delete("account")
     if (value === DEFAULT_TAB) {
       params.delete("tab")
     } else {
@@ -117,6 +122,7 @@ export default function SettingsPage() {
           <TabsContent value="users"><UsersContent /></TabsContent>
           <TabsContent value="roles"><RolesContent /></TabsContent>
           <TabsContent value="api-tokens"><ApiTokensContent /></TabsContent>
+          <TabsContent value="service-accounts"><ServiceAccountsContent /></TabsContent>
           <TabsContent value="notifications"><NotificationsContent /></TabsContent>
           <TabsContent value="oauth"><OAuthContent /></TabsContent>
           <TabsContent value="tracing"><TracingContent /></TabsContent>

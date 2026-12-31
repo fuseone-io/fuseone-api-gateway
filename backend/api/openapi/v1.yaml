@@ -2510,7 +2510,7 @@ components:
           description: The person the token acts as; the caller by default. Another person needs users:write.
     ServiceAccount:
       type: object
-      required: [id, username, display_name, description, role_id, role_name, status, created_at, updated_at]
+      required: [id, username, display_name, description, role_id, role_name, role_permissions, status, created_at, updated_at]
       properties:
         id: {type: string, format: uuid}
         username:
@@ -2520,6 +2520,13 @@ components:
         description: {type: string}
         role_id: {type: string, format: uuid}
         role_name: {type: string}
+        role_permissions:
+          type: array
+          description: |
+            Current role entries, including custom names. A token can only use
+            permissions it shares with the role. Issuance still requires valid
+            token permission names.
+          items: {type: string}
         status:
           type: string
           enum: [active, suspended, retired]
@@ -2527,6 +2534,9 @@ components:
           type: string
           format: uuid
           description: The person who created it; absent once that person is deleted.
+        created_by_username:
+          type: string
+          description: That person's username, while they exist.
         retired_at: {$ref: "#/components/schemas/Timestamp"}
         created_at: {$ref: "#/components/schemas/Timestamp"}
         updated_at: {$ref: "#/components/schemas/Timestamp"}
