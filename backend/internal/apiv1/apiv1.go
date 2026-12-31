@@ -77,6 +77,9 @@ func Mount(r *gin.Engine, auth gin.HandlerFunc, d Deps) {
 	apis.DELETE("/:id", middleware.RequirePermission("apis:write"), definitions.Delete)
 	apis.POST("/:id/deploy", middleware.RequirePermission("apis:write"), definitions.Deploy)
 	apis.GET("/:id/deployments", middleware.RequirePermission("apis:read"), definitions.ListDeployments)
+	// The client names a definition by its slug, to converge on it.
+	apis.GET("/by-slug/:slug", middleware.RequirePermission("apis:read"), definitions.GetBySlug)
+	apis.PUT("/by-slug/:slug", middleware.RequirePermission("apis:write"), definitions.UpsertBySlug)
 
 	for _, res := range gatewayResources {
 		h := handler.NewAPISIXResourceHandler(d.Registry, d.Audit, res.kind).Versioned(logger)

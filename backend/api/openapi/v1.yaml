@@ -8,7 +8,7 @@
 openapi: 3.1.0
 info:
   title: FuseOne API Gateway admin API
-  version: 1.0.0
+  version: 1.1.0
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -59,6 +59,20 @@ info:
     **Stability.** Within version 1, operations and fields are only added:
     none is removed or changes meaning. A client must ignore fields it does
     not know. The console's own `/api` paths are not part of this contract.
+
+    **Repeated writes.** A write that would leave a resource as it is
+    changes nothing: a gateway resource keeps its `update_time` and the
+    environment its revision, so the gateway is not sent the configuration
+    again, and an API definition keeps its `updated_at` and `sync_status`
+    and retains its published IDs on an unchanged write by slug. Successful
+    PUT and PATCH requests that change nothing leave no update audit entry.
+    Database JSON equality applies to API definitions. Gateway numbers retain
+    the fractional scale stored by PostgreSQL (1 and 1.0 differ, 1e-4 and
+    0.0001 agree). A pipeline can apply its whole desired state on every run.
+    Gateway resources are created or
+    replaced under an ID the client chooses with `PUT /gateway/{kind}/{id}`,
+    in the environment `X-Environment-ID` names. API definitions are global:
+    a client chooses a slug for one with `PUT /apis/by-slug/{slug}`.
 servers:
   - url: /api/v1
 security:
@@ -654,6 +668,84 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
+  /apis/by-slug/{slug}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiSlug"
+    get:
+      operationId: getApiBySlug
+      summary: Read an API definition by its slug
+      tags: [APIs]
+      x-fuseone-permission: apis:read
+      responses:
+        "200":
+          description: The API definition.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    put:
+      operationId: upsertApiBySlug
+      summary: Create or replace an API definition by its slug
+      description: |
+        Creates the API definition with this slug (201), or replaces the one
+        that has it (200). Slugs are unique across every environment, and
+        clients racing to create the same slug make one definition: one of
+        them receives 201, the others 200. The slug comes from the path
+        only, a body naming one is refused, and it never changes; a
+        definition created with `POST /apis` has none.
+
+        A body that matches the definition changes nothing: `updated_at`
+        and `sync_status` stay as they are and the audit log records no
+        write. The server keeps the IDs it assigned when the definition was
+        deployed (`serviceId`, and each flow's `routeIds` and `routeId`,
+        matched by the flow's `id`) wherever the body leaves them out, so a
+        client may send its definition without them and a later deployment
+        reuses the same routes in that environment. If present, `flows` must
+        be an array and each flow must have a unique non-empty string `id`.
+        Keep it stable when editing or reordering flows. Deploy with
+        `POST /apis/{id}/deploy`.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApiSlugRequest"
+      responses:
+        "200":
+          description: The API definition, replaced or already as sent.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "201":
+          description: The API definition, created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiDefinitionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /apis/{id}:
     parameters:
       - $ref: "#/components/parameters/EnvironmentHeader"
@@ -683,7 +775,11 @@ paths:
     put:
       operationId: updateApi
       summary: Replace an API definition
-      description: Its deployments change when it is deployed again.
+      description: |
+        Its deployments change when it is deployed again. A body that
+        matches the definition changes nothing: `updated_at` and
+        `sync_status` stay as they are and the audit log records no update.
+        The definition's slug, if it has one, is kept.
       tags: [APIs]
       x-fuseone-permission: apis:write
       requestBody:
@@ -891,7 +987,7 @@ paths:
     put:
       operationId: putRoute
       summary: Create or replace a route
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: routes:write
       requestBody:
@@ -924,7 +1020,7 @@ paths:
     patch:
       operationId: patchRoute
       summary: Change part of a route
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: routes:write
       requestBody:
@@ -1075,7 +1171,7 @@ paths:
     put:
       operationId: putService
       summary: Create or replace a service
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: services:write
       requestBody:
@@ -1108,7 +1204,7 @@ paths:
     patch:
       operationId: patchService
       summary: Change part of a service
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: services:write
       requestBody:
@@ -1259,7 +1355,7 @@ paths:
     put:
       operationId: putUpstream
       summary: Create or replace a upstream
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: upstreams:write
       requestBody:
@@ -1292,7 +1388,7 @@ paths:
     patch:
       operationId: patchUpstream
       summary: Change part of a upstream
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: upstreams:write
       requestBody:
@@ -1440,7 +1536,7 @@ paths:
     put:
       operationId: putConsumer
       summary: Create or replace a consumer
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: consumers:write
       requestBody:
@@ -1473,7 +1569,7 @@ paths:
     patch:
       operationId: patchConsumer
       summary: Change part of a consumer
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: consumers:write
       requestBody:
@@ -1624,7 +1720,7 @@ paths:
     put:
       operationId: putConsumerGroup
       summary: Create or replace a consumer group
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: consumers:write
       requestBody:
@@ -1657,7 +1753,7 @@ paths:
     patch:
       operationId: patchConsumerGroup
       summary: Change part of a consumer group
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: consumers:write
       requestBody:
@@ -1808,7 +1904,7 @@ paths:
     put:
       operationId: putCertificate
       summary: Create or replace a certificate
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: ssl:write
       requestBody:
@@ -1841,7 +1937,7 @@ paths:
     patch:
       operationId: patchCertificate
       summary: Change part of a certificate
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: ssl:write
       requestBody:
@@ -1992,7 +2088,7 @@ paths:
     put:
       operationId: putPluginConfig
       summary: Create or replace a plugin config
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: plugins:write
       requestBody:
@@ -2025,7 +2121,7 @@ paths:
     patch:
       operationId: patchPluginConfig
       summary: Change part of a plugin config
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: plugins:write
       requestBody:
@@ -2176,7 +2272,7 @@ paths:
     put:
       operationId: putStreamRoute
       summary: Create or replace a stream route
-      description: Replaces the whole resource with the body, creating it under this ID if there is none.
+      description: Replaces the whole resource with the body, creating it under this ID if there is none. Sending what the resource already holds changes nothing, and the environment keeps its revision.
       tags: [Gateway]
       x-fuseone-permission: stream_routes:write
       requestBody:
@@ -2209,7 +2305,7 @@ paths:
     patch:
       operationId: patchStreamRoute
       summary: Change part of a stream route
-      description: Merges the body into the resource (JSON merge patch); a field set to null is removed.
+      description: Merges the body into the resource (JSON merge patch); a field set to null is removed. A patch that changes nothing leaves the resource and the environment's revision as they are.
       tags: [Gateway]
       x-fuseone-permission: stream_routes:write
       requestBody:
@@ -2313,6 +2409,16 @@ components:
       schema:
         type: string
         format: uuid
+    ApiSlug:
+      name: slug
+      in: path
+      required: true
+      description: 1 to 100 lower-case letters, digits or hyphens, starting and ending with a letter or digit.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+        pattern: "^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$"
     ResourceId:
       name: id
       in: path
@@ -2655,9 +2761,27 @@ components:
         data:
           type: array
           items: {$ref: "#/components/schemas/Environment"}
+    ApiSlugRequest:
+      allOf:
+        - $ref: "#/components/schemas/ApiDefinitionRequest"
+        - type: object
+          properties:
+            definition:
+              type: object
+              properties:
+                flows:
+                  type: array
+                  description: Each id must be unique within this array.
+                  items:
+                    type: object
+                    required: [id]
+                    properties:
+                      id: {type: string, minLength: 1}
     ApiDefinitionRequest:
       type: object
       required: [name, definition]
+      description: A body with a `slug` field is refused; a slug is named by the path of `PUT /apis/by-slug/{slug}` only.
+      not: {required: [slug]}
       properties:
         name:
           type: string
@@ -2675,6 +2799,9 @@ components:
         name: {type: string}
         description: {type: string}
         definition: {type: object}
+        slug:
+          type: string
+          description: The slug the definition was created with by `PUT /apis/by-slug/{slug}`; absent otherwise.
         sync_status:
           type: string
           description: draft, synced or out_of_sync.

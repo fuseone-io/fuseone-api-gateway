@@ -15,6 +15,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/service"
 )
 
@@ -44,10 +45,17 @@ func (h *ApiDefinitionHandler) bindDefinition(c *gin.Context, req *model.CreateA
 	if !h.versioned {
 		return c.ShouldBindJSON(req)
 	}
+	// A slug is named by the path of PUT /apis/by-slug/{slug} only; a body
+	// naming one is refused rather than ignored, so a client never believes
+	// it set or moved one.
+	var slug json.RawMessage
 	if err := bindV1Object(c, map[string]any{
-		"name": &req.Name, "description": &req.Description, "definition": &req.Definition,
+		"name": &req.Name, "description": &req.Description, "definition": &req.Definition, "slug": &slug,
 	}); err != nil {
 		return err
+	}
+	if slug != nil {
+		return errors.New("slug is set by the path of PUT /apis/by-slug/{slug} only")
 	}
 	if req.Name == "" {
 		return errors.New("name must be a non-empty string")
@@ -138,7 +146,7 @@ func (h *ApiDefinitionHandler) Update(c *gin.Context) {
 		return
 	}
 
-	def, err := h.svc.Update(c.Request.Context(), id, &req)
+	def, changed, err := h.svc.Replace(c.Request.Context(), id, &req)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
 		return
@@ -148,8 +156,96 @@ func (h *ApiDefinitionHandler) Update(c *gin.Context) {
 		return
 	}
 
-	idStr := id.String()
-	h.audit.LogSuccess(c, "UPDATE", "api_definition", &idStr, auditDetails(""))
+	// What is stored, sent again, is no change to record.
+	if changed {
+		idStr := id.String()
+		h.audit.LogSuccess(c, "UPDATE", "api_definition", &idStr, auditDetails(""))
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(def))
+}
+
+// apiSlugParam is the request's slug, or false once the refusal is sent.
+func apiSlugParam(c *gin.Context) (string, bool) {
+	slug := c.Param("slug")
+	if !model.ValidApiSlug(slug) {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_SLUG",
+			"slug must be 1 to 100 lower-case letters, digits or inner hyphens"))
+		return "", false
+	}
+	return slug, true
+}
+
+// GetBySlug reads the definition a client named.
+func (h *ApiDefinitionHandler) GetBySlug(c *gin.Context) {
+	slug, ok := apiSlugParam(c)
+	if !ok {
+		return
+	}
+	def, err := h.svc.GetBySlug(c.Request.Context(), slug)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
+		return
+	}
+	if def == nil {
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
+		return
+	}
+	c.JSON(http.StatusOK, model.NewDataResponse(def))
+}
+
+// A pipeline can omit route IDs only if each flow has a stable key.
+// Keep this condition specific to the new operation.
+func stableFlowIDs(raw json.RawMessage) bool {
+	var def map[string]json.RawMessage
+	if json.Unmarshal(raw, &def) != nil {
+		return false
+	}
+	var flows []map[string]json.RawMessage
+	if data, ok := def["flows"]; ok && (string(data) == "null" || json.Unmarshal(data, &flows) != nil) {
+		return false
+	}
+	seen := make(map[string]bool, len(flows))
+	for _, flow := range flows {
+		var id string
+		if json.Unmarshal(flow["id"], &id) != nil || id == "" || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
+// UpsertBySlug creates the definition a client names (201), or replaces it
+// (200); sent again unchanged, it changes nothing and records nothing.
+func (h *ApiDefinitionHandler) UpsertBySlug(c *gin.Context) {
+	slug, ok := apiSlugParam(c)
+	if !ok {
+		return
+	}
+	var req model.UpdateApiDefinitionRequest
+	if err := h.bindDefinition(c, (*model.CreateApiDefinitionRequest)(&req)); err != nil {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", err.Error()))
+		return
+	}
+	if !stableFlowIDs(req.Definition) {
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("BAD_REQUEST", "flows must be an array with a unique, non-empty string id per flow"))
+		return
+	}
+	userID, _ := middleware.GetUserID(c)
+	def, result, err := h.svc.UpsertBySlug(c.Request.Context(), slug, &req, &userID)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DB_ERROR", err.Error()))
+		return
+	}
+	idStr := def.ID.String()
+	switch result {
+	case repository.UpsertCreated:
+		h.audit.LogSuccess(c, "CREATE", "api_definition", &idStr, auditDetails(req.Name))
+		c.JSON(http.StatusCreated, model.NewDataResponse(def))
+		return
+	case repository.UpsertUpdated:
+		h.audit.LogSuccess(c, "UPDATE", "api_definition", &idStr, auditDetails(""))
+	}
 	c.JSON(http.StatusOK, model.NewDataResponse(def))
 }
 

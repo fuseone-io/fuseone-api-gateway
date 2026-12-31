@@ -17,6 +17,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+
+	"github.com/fuseone/api-gateway/internal/jsonvalue"
 )
 
 // Prefix marks a sealed value.
@@ -76,7 +78,7 @@ func IsSealed(v string) bool { return strings.HasPrefix(v, Prefix) }
 // value, already sealed) when it holds the same certificate.
 func (s *Sealer) SealSSLKeys(readBack, sent, previous json.RawMessage) (json.RawMessage, error) {
 	var out, in, prev map[string]any
-	if err := json.Unmarshal(readBack, &out); err != nil || out == nil {
+	if err := jsonvalue.Decode(readBack, &out); err != nil || out == nil {
 		return nil, fmt.Errorf("certificate: %w", err)
 	}
 	_ = json.Unmarshal(sent, &in)
@@ -153,7 +155,7 @@ func (s *Sealer) OpenSnapshot(snap json.RawMessage) (json.RawMessage, []string) 
 	var problems []string
 	changed := false
 	var ssls []map[string]any
-	if json.Unmarshal(all["ssls"], &ssls) == nil && len(ssls) > 0 {
+	if jsonvalue.Decode(all["ssls"], &ssls) == nil && len(ssls) > 0 {
 		for _, ssl := range ssls {
 			if err := s.openSSL(ssl); err != nil {
 				delete(ssl, "key")
@@ -168,7 +170,7 @@ func (s *Sealer) OpenSnapshot(snap json.RawMessage) (json.RawMessage, []string) 
 		all["ssls"], changed = raw, true
 	}
 	var managers []map[string]any
-	if json.Unmarshal(all["secrets"], &managers) == nil && len(managers) > 0 {
+	if jsonvalue.Decode(all["secrets"], &managers) == nil && len(managers) > 0 {
 		usable := managers[:0]
 		for _, m := range managers {
 			complete := true
@@ -236,7 +238,7 @@ func plainCredential(v any) (string, bool) {
 // manager id hold a credential in clear.
 func HasPlainSecretCredentials(id string, value json.RawMessage) bool {
 	var m map[string]any
-	if json.Unmarshal(value, &m) != nil {
+	if jsonvalue.Decode(value, &m) != nil {
 		return false
 	}
 	for _, path := range credentialPaths(id) {
@@ -254,7 +256,7 @@ func (s *Sealer) SealSecretCredentials(id string, value json.RawMessage) (json.R
 		return value, nil
 	}
 	var m map[string]any
-	if err := json.Unmarshal(value, &m); err != nil {
+	if err := jsonvalue.Decode(value, &m); err != nil {
 		return nil, err
 	}
 	for _, path := range credentialPaths(id) {

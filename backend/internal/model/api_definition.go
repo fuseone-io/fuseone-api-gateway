@@ -5,6 +5,7 @@ package model
 
 import (
 	"encoding/json"
+	"regexp"
 	"time"
 
 	"github.com/google/uuid"
@@ -35,7 +36,17 @@ type ApiDefinition struct {
 	ClonedFromID    *uuid.UUID       `db:"cloned_from_id" json:"cloned_from_id,omitempty"`
 	LifecycleStatus string           `db:"lifecycle_status" json:"lifecycle_status"`
 	SunsetDate      *time.Time       `db:"sunset_date" json:"sunset_date,omitempty"`
+
+	// The client's name for it (PUT /api/v1/apis/by-slug/{slug}), if any.
+	Slug *string `db:"slug" json:"slug,omitempty"`
 }
+
+// apiSlug is a slug's grammar, as the database checks it: lower-case
+// letters, digits and inner hyphens, 1 to 100 of them.
+var apiSlug = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$`)
+
+// ValidApiSlug tells whether s can name an API definition.
+func ValidApiSlug(s string) bool { return apiSlug.MatchString(s) }
 
 type CreateApiDefinitionRequest struct {
 	Name        string          `json:"name"`

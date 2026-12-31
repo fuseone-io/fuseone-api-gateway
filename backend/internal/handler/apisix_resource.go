@@ -186,14 +186,16 @@ func (h *APISIXResourceHandler) Update(c *gin.Context) {
 		return
 	}
 
-	result, err := client.Update(c.Request.Context(), h.resourceName, h.clientID(id), body)
+	result, changed, err := client.WriteResource(c.Request.Context(), http.MethodPut, h.resourceName, h.clientID(id), body)
 	if err != nil {
 		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), auditError(err))
 		h.failed(c, "APISIX_ERROR", err)
 		return
 	}
 
-	h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, auditSummary(body))
+	if changed {
+		h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, auditSummary(body))
+	}
 	c.JSON(http.StatusOK, model.NewDataResponse(json.RawMessage(result)))
 }
 
@@ -211,14 +213,16 @@ func (h *APISIXResourceHandler) Patch(c *gin.Context) {
 		return
 	}
 
-	result, err := client.Patch(c.Request.Context(), h.resourceName, h.clientID(id), body)
+	result, changed, err := client.WriteResource(c.Request.Context(), http.MethodPatch, h.resourceName, h.clientID(id), body)
 	if err != nil {
 		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), auditError(err))
 		h.failed(c, "APISIX_ERROR", err)
 		return
 	}
 
-	h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, auditSummary(body))
+	if changed {
+		h.audit.LogSuccess(c, "UPDATE", h.resourceName, &id, auditSummary(body))
+	}
 	c.JSON(http.StatusOK, model.NewDataResponse(json.RawMessage(result)))
 }
 

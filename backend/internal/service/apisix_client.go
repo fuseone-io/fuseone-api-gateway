@@ -194,30 +194,30 @@ func (c *APISIXClient) Create(ctx context.Context, resource string, data json.Ra
 }
 
 func (c *APISIXClient) CreateWithID(ctx context.Context, resource, id string, data json.RawMessage) (json.RawMessage, error) {
-	resp, err := c.do(ctx, http.MethodPut, "/"+resource+"/"+id, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-
-	return c.readResponse(resp)
+	return c.Update(ctx, resource, id, data)
 }
 
 func (c *APISIXClient) Update(ctx context.Context, resource, id string, data json.RawMessage) (json.RawMessage, error) {
-	resp, err := c.do(ctx, http.MethodPut, "/"+resource+"/"+id, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
-
-	return c.readResponse(resp)
+	result, _, err := c.WriteResource(ctx, http.MethodPut, resource, id, data)
+	return result, err
 }
 
 func (c *APISIXClient) Patch(ctx context.Context, resource, id string, data json.RawMessage) (json.RawMessage, error) {
-	resp, err := c.do(ctx, http.MethodPatch, "/"+resource+"/"+id, bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
+	result, _, err := c.WriteResource(ctx, http.MethodPatch, resource, id, data)
+	return result, err
+}
 
-	return c.readResponse(resp)
+// WriteResource reports whether the store changed under the revision lock.
+func (c *APISIXClient) WriteResource(ctx context.Context, method, resource, id string, data json.RawMessage) (json.RawMessage, bool, error) {
+	if method != http.MethodPut && method != http.MethodPatch {
+		return nil, false, fmt.Errorf("unsupported write method %s", method)
+	}
+	resp, err := c.do(ctx, method, "/"+resource+"/"+id, bytes.NewReader(data))
+	if err != nil {
+		return nil, false, err
+	}
+	result, err := c.readResponse(resp)
+	return result, err == nil && resp.Header.Get(unchangedHeader) != "1", err
 }
 
 func (c *APISIXClient) Delete(ctx context.Context, resource, id string) error {

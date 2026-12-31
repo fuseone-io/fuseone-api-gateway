@@ -13,13 +13,16 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
+	"github.com/fuseone/api-gateway/internal/jsonvalue"
 	"github.com/fuseone/api-gateway/internal/pluginschemas"
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/sealing"
@@ -158,7 +161,11 @@ func (a *storeAdmin) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 		return reply(req, http.StatusInternalServerError, map[string]string{"error_msg": err.Error()}), nil
 	}
-	return reply(req, status, out), nil
+	resp := reply(req, status, out)
+	if _, ok := out.(unchangedNode); ok {
+		resp.Header.Set(unchangedHeader, "1")
+	}
+	return resp, nil
 }
 
 // target is the resource a path names: its kind as stored, the Admin API
@@ -245,11 +252,17 @@ func (a *storeAdmin) serve(ctx context.Context, method, path string, body []byte
 	return 0, nil, refuse(http.StatusMethodNotAllowed, "method %s not allowed", method)
 }
 
+// Private to the in-process transport. The public response stays the
+// same and the handler can skip the audit entry without a second read.
+const unchangedHeader = "X-Fuseone-Store-Unchanged"
+
+type unchangedNode map[string]any
+
 // node is the Admin API's answer for one resource; certificate keys are
 // never read back.
 func node(t target, id string, v json.RawMessage) map[string]any {
 	var value map[string]any
-	_ = json.Unmarshal(v, &value)
+	_ = jsonvalue.Decode(v, &value)
 	if t.kind == "ssls" {
 		delete(value, "key")
 		delete(value, "keys")
@@ -304,7 +317,7 @@ func merge(base, patch any) any {
 
 func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, create bool) (int, any, error) {
 	var sent map[string]any
-	if err := json.Unmarshal(body, &sent); err != nil || sent == nil {
+	if err := jsonvalue.Decode(body, &sent); err != nil || sent == nil {
 		return 0, nil, refuse(http.StatusBadRequest, "invalid request body: a JSON object is needed")
 	}
 	id := t.id
@@ -331,8 +344,9 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 	}
 	stored := t.prefix + id
 	var (
-		raw   json.RawMessage
-		found bool
+		raw       json.RawMessage
+		found     bool
+		unchanged bool
 	)
 	// read, merged and checked under the revision lock, so a write made
 	// meanwhile is not lost; Create refuses an id in use rather than
@@ -356,7 +370,7 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 			}
 		}
 		var prev map[string]any
-		_ = json.Unmarshal(previous, &prev)
+		_ = jsonvalue.Decode(previous, &prev)
 		value := sent
 		if patch {
 			value, _ = merge(prev, sent).(map[string]any)
@@ -396,9 +410,15 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 				return nil, err
 			}
 		}
+		// A write that changes nothing keeps what is stored, its
+		// update_time and seals included: the revision does not move.
+		unchanged = found && a.unchanged(previous, raw)
+		if unchanged {
+			raw = previous
+		}
 		return raw, nil
 	}
-	w := repository.Write{Kind: t.kind, ID: stored, Create: create, Prepare: prepare}
+	w := repository.Write{Kind: t.kind, ID: stored, Create: create, Prepare: prepare, KeepNumberScale: true}
 	if _, err := a.store.Write(ctx, a.env, w); err != nil {
 		if errors.Is(err, repository.ErrExists) {
 			return 0, nil, refuse(http.StatusBadRequest, "%s %s exists", t.kind, id)
@@ -409,14 +429,97 @@ func (a *storeAdmin) put(ctx context.Context, t target, body []byte, patch, crea
 	if !found {
 		status = http.StatusCreated
 	}
-	return status, node(t, id, raw), nil
+	result := node(t, id, raw)
+	if unchanged {
+		return status, unchangedNode(result), nil
+	}
+	return status, result, nil
+}
+
+// unchanged tells whether next stores what previous does, but for its
+// update_time, with what is sealed in either compared opened: sealing the
+// same key twice gives two seals.
+func (a *storeAdmin) unchanged(previous, next json.RawMessage) bool {
+	decode := func(raw json.RawMessage) (map[string]any, bool) {
+		var m map[string]any
+		err := jsonvalue.Decode(raw, &m)
+		return m, err == nil && m != nil
+	}
+	p, okP := decode(previous)
+	n, okN := decode(next)
+	if !okP || !okN {
+		return false
+	}
+	delete(p, "update_time")
+	delete(n, "update_time")
+	return reflect.DeepEqual(a.opened(p), a.opened(n))
+}
+
+// sealedValue is what a sealed string holds, kept apart from a plain
+// string with the same text: a field sent in clear never equals a sealed one.
+type sealedValue struct{ plain string }
+
+// opened is v with each sealed string it holds opened; one that does not
+// open stays as it was sealed, equal only to the same seal.
+func (a *storeAdmin) opened(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, e := range x {
+			x[k] = a.opened(e)
+		}
+	case []any:
+		for i, e := range x {
+			x[i] = a.opened(e)
+		}
+	case json.Number:
+		return comparableNumber(x)
+	case string:
+		if a.sealer != nil && sealing.IsSealed(x) {
+			if plain, err := a.sealer.Open(x); err == nil {
+				return sealedValue{plain}
+			}
+		}
+	}
+	return v
+}
+
+// PostgreSQL jsonb expands exponents, keeps the fractional scale and
+// drops the sign of zero. Compare that representation without expanding
+// a client-supplied exponent into a potentially very long string.
+type decimalKey struct {
+	negative     bool
+	digits       string
+	power, scale int64
+}
+
+func comparableNumber(n json.Number) any {
+	mantissa, negative := strings.CutPrefix(n.String(), "-")
+	var exponent int64
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		e, err := strconv.ParseInt(mantissa[i+1:], 10, 32)
+		if err != nil {
+			return n
+		}
+		exponent = e
+		mantissa = mantissa[:i]
+	}
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	power := exponent - int64(len(fraction))
+	scale := max(0, -power)
+	if digits == "" {
+		return decimalKey{scale: scale}
+	}
+	significant := strings.TrimRight(digits, "0")
+	power += int64(len(digits) - len(significant))
+	return decimalKey{negative, significant, power, scale}
 }
 
 // sealKeys keeps the certificate's private keys sealed, as the recorder
 // does for APISIX environments; without a sealer they are not kept.
 func (a *storeAdmin) sealKeys(value json.RawMessage, sent []byte, previous json.RawMessage) (json.RawMessage, error) {
 	var m map[string]any
-	if err := json.Unmarshal(value, &m); err != nil {
+	if err := jsonvalue.Decode(value, &m); err != nil {
 		return nil, err
 	}
 	delete(m, "key")
