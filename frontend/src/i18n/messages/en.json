@@ -1564,6 +1564,8 @@
     "twoFactorEnabledToast": "Two-factor authentication enabled",
     "twoFactorDisabledToast": "Two-factor authentication disabled",
     "failedSetup2FA": "Failed to setup 2FA",
+    "failedEnable2FA": "Failed to enable 2FA",
+    "failedDisable2FA": "Failed to disable 2FA",
     "invalidCode": "Invalid code",
     "invalidPassword": "Invalid password",
     "language": "Language",

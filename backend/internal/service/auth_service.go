@@ -91,7 +91,10 @@ func (s *AuthService) Login(ctx context.Context, req LoginRequest) (*TokenRespon
 		return nil, fmt.Errorf("generating access token: %w", err)
 	}
 
-	refreshToken, err := s.generateRefreshToken(ctx, user.ID)
+	refreshToken, err := s.generateRefreshToken(ctx, user, nil)
+	if errors.Is(err, repository.ErrAccountChanged) {
+		return nil, ErrInvalidCredentials
+	}
 	if err != nil {
 		return nil, fmt.Errorf("generating refresh token: %w", err)
 	}
@@ -156,16 +159,18 @@ func (s *AuthService) RefreshAccessToken(ctx context.Context, refreshTokenStr st
 		return nil, ErrInvalidRefreshToken
 	}
 
-	// Do not issue a replacement after a failed write.
-	if err := s.userRepo.RevokeRefreshToken(ctx, hash); err != nil {
-		return nil, fmt.Errorf("revoking refresh token: %w", err)
-	}
-
 	user, err := s.userRepo.GetByID(ctx, rt.UserID)
-	if err != nil || user == nil {
+	if err != nil {
 		return nil, fmt.Errorf("finding user: %w", err)
 	}
+	if user == nil {
+		return nil, ErrInvalidRefreshToken
+	}
 	if !user.IsActive {
+		// A disabled account gets no replacement. Retire this token as before.
+		if err := s.userRepo.RevokeRefreshToken(ctx, hash); err != nil {
+			return nil, fmt.Errorf("revoking refresh token: %w", err)
+		}
 		return nil, ErrAccountDisabled
 	}
 
@@ -179,7 +184,10 @@ func (s *AuthService) RefreshAccessToken(ctx context.Context, refreshTokenStr st
 		return nil, fmt.Errorf("generating access token: %w", err)
 	}
 
-	newRefreshToken, err := s.generateRefreshToken(ctx, user.ID)
+	newRefreshToken, err := s.generateRefreshToken(ctx, user, rt)
+	if errors.Is(err, repository.ErrAccountChanged) {
+		return nil, ErrInvalidRefreshToken
+	}
 	if err != nil {
 		return nil, fmt.Errorf("generating refresh token: %w", err)
 	}
@@ -225,19 +233,19 @@ func (s *AuthService) generateAccessToken(user *model.User, role *model.Role) (s
 	return tokenStr, expiresAt, nil
 }
 
-func (s *AuthService) generateRefreshToken(ctx context.Context, userID uuid.UUID) (string, error) {
+func (s *AuthService) generateRefreshToken(ctx context.Context, user *model.User, previous *model.RefreshToken) (string, error) {
 	tokenID := uuid.New()
 	tokenStr := tokenID.String()
 	hash := hashToken(tokenStr)
 
 	rt := &model.RefreshToken{
 		ID:        uuid.New(),
-		UserID:    userID,
+		UserID:    user.ID,
 		TokenHash: hash,
 		ExpiresAt: time.Now().AddDate(0, 0, s.cfg.RefreshExpiryDays),
 	}
 
-	if err := s.userRepo.CreateRefreshToken(ctx, rt); err != nil {
+	if err := s.userRepo.IssueRefreshToken(ctx, user, previous, rt); err != nil {
 		return "", fmt.Errorf("storing refresh token: %w", err)
 	}
 
