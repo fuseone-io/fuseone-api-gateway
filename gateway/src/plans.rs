@@ -74,10 +74,8 @@ pub struct Manifest {
     pub key_header: String,
     pub key_query: Option<String>,
     pub upstream_authorization: UpstreamAuthorization,
-    #[serde(deserialize_with = "null_as_empty")]
     pub previous_key_headers: Vec<String>,
     pub filter: Value,
-    #[serde(deserialize_with = "null_as_empty")]
     pub plans: Vec<PlanRef>,
 }
 
@@ -101,7 +99,6 @@ struct AccessRow {
     plan_id: Uuid,
     application_id: Uuid,
     api_id: Uuid,
-    #[serde(deserialize_with = "null_as_empty")]
     keys: Vec<KeyRow>,
 }
 
@@ -112,14 +109,6 @@ struct KeyRow {
     verifier: String,
     not_before: String,
     not_after: Option<String>,
-}
-
-fn null_as_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
 }
 
 /// A key of an effective subscription, by the digest of the key.
@@ -168,20 +157,24 @@ fn digest_of(verifier: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// A strict RFC 3339 time with a date, a time and a zone, in ms.
-fn instant_ms(v: &str) -> Option<i64> {
-    let (date, rest) = v.split_once('T')?;
-    if date.len() != 10 || !rest.contains([':']) {
+/// Match the projector's RFC 3339 timestamps. Do not pass these through
+/// the log parser's nanosecond epoch (overflow beyond 2262). Keep only
+/// fully usable milliseconds at the two edges of a key's interval.
+fn instant_ms(v: &str, start: bool) -> Option<i64> {
+    let (_, time) = v.split_once('T')?;
+    let fraction = time
+        .split_once('.')
+        .map(|(_, f)| f.bytes().take_while(u8::is_ascii_digit).count());
+    if fraction.is_some_and(|n| !(1..=9).contains(&n)) {
         return None;
     }
-    let zoned = rest.ends_with('Z') || {
-        let tail = rest.get(rest.len().saturating_sub(6)..)?;
-        (tail.starts_with('+') || tail.starts_with('-')) && tail.as_bytes()[3] == b':'
-    };
-    if !zoned {
+    let parsed = chrono::DateTime::parse_from_rfc3339(v).ok()?;
+    let ns = parsed.timestamp_subsec_nanos();
+    if ns >= 1_000_000_000 {
         return None;
     }
-    crate::logstore::layout::parse_time(v).map(|ns| ns.div_euclid(1_000_000))
+    let ms = parsed.timestamp_millis();
+    Some(ms + i64::from(start && !ns.is_multiple_of(1_000_000)))
 }
 
 fn rows<'a, T: Deserialize<'a>>(
@@ -193,12 +186,10 @@ fn rows<'a, T: Deserialize<'a>>(
         .iter()
         .enumerate()
         .filter_map(|(i, v)| {
-            let name = v
-                .get("id")
-                .and_then(Value::as_str)
-                .map_or_else(|| format!("#{i}"), str::to_string);
+            // Diagnostics are logged and reported. Serde errors and raw
+            // identifiers can include arbitrary input, including secrets.
             T::deserialize(v)
-                .map_err(|e| errors.push(format!("{kind} {name}: {e}")))
+                .map_err(|_| errors.push(format!("{kind} #{i}: invalid record")))
                 .ok()
         })
         .collect()
@@ -214,23 +205,39 @@ impl PlanSet {
     ) -> Result<PlanSet, Vec<String>> {
         let mut errors = Vec::new();
         let mut set = PlanSet::default();
+        let mut keyless = HashSet::new();
         for p in rows::<Plan>("plans", plans, &mut errors) {
             let id = p.id;
+            if id.is_nil() || p.api_id.is_nil() || p.revision <= 0 {
+                errors.push(format!("plans {id}: invalid identity or revision"));
+            }
+            if p.security == Security::Keyless
+                && (p.status != Status::Published || !keyless.insert(p.api_id))
+            {
+                errors.push(format!("plans {id}: invalid or duplicate keyless plan"));
+            }
             if set.plans.insert(id, p).is_some() {
                 errors.push(format!("plans {id}: listed twice"));
             }
         }
         let mut referenced = HashSet::new();
+        let mut deployments = HashSet::new();
         for m in rows::<Manifest>("plan_manifests", manifests, &mut errors) {
             let id = m.id;
-            let name = m.key_header.trim();
-            if name.is_empty() || name.bytes().any(|b| !b.is_ascii_graphic() || b == b':') {
+            if id.is_nil()
+                || m.deployment_id.is_nil()
+                || m.deployment_revision <= 0
+                || !deployments.insert(m.deployment_id)
+            {
                 errors.push(format!(
-                    "plan_manifests {id}: key_header is not a header name"
+                    "plan_manifests {id}: invalid deployment identity or revision"
                 ));
             }
-            if m.key_query.as_deref().is_some_and(|q| q.trim().is_empty()) {
-                errors.push(format!("plan_manifests {id}: key_query is empty"));
+            // The P1 writer currently accepts only this source.
+            if m.key_header != "apikey" || m.key_query.is_some() {
+                errors.push(format!(
+                    "plan_manifests {id}: unsupported credential source"
+                ));
             }
             for r in &m.plans {
                 match set.plans.get(&r.plan_id) {
@@ -238,6 +245,9 @@ impl PlanSet {
                         "plan_manifests {id}: plan {} is not in the set",
                         r.plan_id
                     )),
+                    Some(p) if p.api_id != id => {
+                        errors.push(format!("plan_manifests {id}: plan of another API"))
+                    }
                     Some(p) if p.revision != r.revision => errors.push(format!(
                         "plan_manifests {id}: plan {} is at revision {}, not {}",
                         r.plan_id, p.revision, r.revision
@@ -256,13 +266,24 @@ impl PlanSet {
             }
         }
         for (id, p) in &set.plans {
-            match set.manifests.get(&p.api_id) {
-                Some(m) if m.plans.iter().any(|r| r.plan_id == *id) => {}
-                Some(_) | None => errors.push(format!("plans {id}: in no manifest of its API")),
+            if !set.manifests.contains_key(&p.api_id) || !referenced.contains(id) {
+                errors.push(format!("plans {id}: in no manifest of its API"));
             }
         }
+        let mut subscriptions = HashSet::new();
+        let mut applications = HashSet::new();
+        let mut key_ids = HashSet::new();
         for a in rows::<AccessRow>("plan_access", access, &mut errors) {
             let id = a.id;
+            if id.is_nil()
+                || a.application_id.is_nil()
+                || !subscriptions.insert(id)
+                || !applications.insert((a.api_id, a.application_id))
+            {
+                errors.push(format!(
+                    "plan_access {id}: invalid or repeated subscription"
+                ));
+            }
             let Some(plan) = set.plans.get(&a.plan_id) else {
                 errors.push(format!(
                     "plan_access {id}: plan {} is not in the set",
@@ -279,6 +300,9 @@ impl PlanSet {
                 continue;
             }
             for k in a.keys {
+                if k.id.is_nil() || !key_ids.insert(k.id) {
+                    errors.push(format!("plan_access {id}: invalid or repeated key id"));
+                }
                 let Some(digest) = digest_of(&k.verifier) else {
                     errors.push(format!(
                         "plan_access {id}: key {}: not a sha256:v1 verifier",
@@ -286,14 +310,14 @@ impl PlanSet {
                     ));
                     continue;
                 };
-                let Some(not_before_ms) = instant_ms(&k.not_before) else {
+                let Some(not_before_ms) = instant_ms(&k.not_before, true) else {
                     errors.push(format!(
                         "plan_access {id}: key {}: not_before is not an RFC 3339 time",
                         k.id
                     ));
                     continue;
                 };
-                let not_after_ms = match k.not_after.as_deref().map(instant_ms) {
+                let not_after_ms = match k.not_after.as_deref().map(|v| instant_ms(v, false)) {
                     None => None,
                     Some(Some(t)) if t > not_before_ms => Some(t),
                     Some(Some(_)) => {
@@ -378,6 +402,9 @@ pub struct Lease {
     taken: Instant,
     /// How long after `taken` it lasts, in ms.
     budget_ms: i64,
+    // Suspend-inclusive time on Linux. This anchor survives a process
+    // restart within the same boot, unlike std::time::Instant.
+    pub(crate) boot_ms: Option<i64>,
 }
 
 pub fn wall_ms() -> i64 {
@@ -386,53 +413,96 @@ pub fn wall_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn boot_ms() -> Option<i64> {
+    let mut stamp = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: stamp is a valid writable timespec for this synchronous call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut stamp) } != 0 {
+        return None;
+    }
+    i64::try_from(i128::from(stamp.tv_sec) * 1000 + i128::from(stamp.tv_nsec) / 1_000_000).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn boot_ms() -> Option<i64> {
+    None
+}
+
 impl Lease {
     /// A lease just received from the control plane. Refused when this
     /// clock is further from the control plane's than the bound.
     pub fn live(grant: Grant, now_ms: i64, now: Instant) -> Result<Lease, String> {
-        if grant.not_after_unix_ms <= grant.issued_at_unix_ms {
-            return Err("the lease ends before it starts".into());
+        let duration = grant
+            .not_after_unix_ms
+            .checked_sub(grant.issued_at_unix_ms)
+            .filter(|n| (300_000..=86_400_000).contains(n))
+            .ok_or("invalid offline window")?;
+        if grant.issued_at_unix_ms <= 0
+            || now_ms.abs_diff(grant.issued_at_unix_ms) > MAX_CLOCK_ERROR_MS as u64
+        {
+            return Err("synchronize the clock before taking this lease".into());
         }
-        let off = now_ms - grant.issued_at_unix_ms;
-        if off.abs() > MAX_CLOCK_ERROR_MS {
-            return Err(format!(
-                "this clock is {} s off the control plane's: synchronize it",
-                off / 1000
-            ));
+        if Uuid::parse_str(&grant.environment_id)
+            .ok()
+            .is_none_or(|id| id.is_nil() || id.to_string() != grant.environment_id)
+        {
+            return Err("invalid lease environment".into());
         }
-        let budget_ms = grant.not_after_unix_ms - grant.issued_at_unix_ms;
+        let budget_ms = duration.min(grant.not_after_unix_ms.saturating_sub(now_ms));
         Ok(Lease {
             grant,
             taken_at_ms: now_ms,
             taken: now,
             budget_ms,
+            boot_ms: boot_ms(),
         })
     }
 
-    /// A lease read from the cache, received at `received_ms`. The time
-    /// spent offline is known only from the wall clock: one earlier than
-    /// the receipt cannot be trusted.
-    pub fn cached(
+    // Reconstruct the original budget, including the observed skew at
+    // receipt. The cache reader also requires a matching boot and subtracts
+    // elapsed boot time below. An old cache with wall time alone cannot grant.
+    pub(crate) fn cached(
         grant: Grant,
         received_ms: i64,
         now_ms: i64,
         now: Instant,
     ) -> Result<Lease, String> {
-        if grant.not_after_unix_ms <= grant.issued_at_unix_ms {
-            return Err("the lease ends before it starts".into());
-        }
         if now_ms < received_ms {
-            return Err(
-                "this clock is earlier than when the lease was received: synchronize it".into(),
-            );
+            return Err("clock before lease receipt".into());
         }
-        let budget_ms = grant.not_after_unix_ms - now_ms;
-        Ok(Lease {
-            grant,
-            taken_at_ms: received_ms,
-            taken: now,
-            budget_ms,
-        })
+        let mut l = Self::live(grant, received_ms, now)?;
+        l.budget_ms = l
+            .budget_ms
+            .saturating_sub(now_ms.saturating_sub(received_ms));
+        Ok(l)
+    }
+
+    pub(crate) fn resume(
+        grant: Grant,
+        received_ms: i64,
+        receipt_boot_ms: i64,
+    ) -> Result<Self, String> {
+        let now_ms = wall_ms();
+        let mut l = Self::cached(grant, received_ms, now_ms, Instant::now())?;
+        let elapsed = l
+            .boot_ms
+            .and_then(|current| current.checked_sub(receipt_boot_ms))
+            .filter(|v| *v >= 0)
+            .ok_or("boot time unavailable")?;
+        let wall = now_ms.saturating_sub(received_ms);
+        if wall.abs_diff(elapsed) > MAX_CLOCK_ERROR_MS as u64 {
+            return Err("clock discontinuity".into());
+        }
+        l.budget_ms = l
+            .budget_ms
+            .saturating_sub(elapsed.saturating_sub(wall).max(0));
+        if !l.admits_now() {
+            return Err("cached lease expired".into());
+        }
+        Ok(l)
     }
 
     pub fn grant(&self) -> &Grant {
@@ -448,12 +518,21 @@ impl Lease {
     /// margin, by the wall clock and by the time since it was taken.
     pub fn admits(&self, now_ms: i64, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.taken).as_millis() as i64;
-        now_ms + ADMISSION_MARGIN_MS < self.grant.not_after_unix_ms
-            && elapsed + ADMISSION_MARGIN_MS < self.budget_ms
+        now_ms.saturating_add(ADMISSION_MARGIN_MS) < self.grant.not_after_unix_ms
+            && elapsed.saturating_add(ADMISSION_MARGIN_MS) < self.budget_ms
     }
 
     pub fn admits_now(&self) -> bool {
         self.admits(wall_ms(), Instant::now())
+            && self.boot_ms.is_none_or(|start| {
+                boot_ms().is_some_and(|current| {
+                    current >= start
+                        && current
+                            .saturating_sub(start)
+                            .saturating_add(ADMISSION_MARGIN_MS)
+                            < self.budget_ms
+                })
+            })
     }
 }
 
@@ -526,7 +605,7 @@ impl Access {
     /// Returns whether it was installed.
     pub fn install(&self, lease: Option<Arc<Lease>>) -> bool {
         match lease {
-            Some(l) if Some(l.grant.pair()) != self.pair => false,
+            Some(l) if !self.ready() || Some(l.grant.pair()) != self.pair => false,
             l => {
                 self.lease.store(l);
                 true
@@ -778,7 +857,7 @@ mod tests {
 
     fn grant(issued: i64, not_after: i64) -> Grant {
         Grant {
-            environment_id: "env-1".into(),
+            environment_id: "00000000-0000-4000-8000-00000000e001".into(),
             config_revision: 7,
             access_generation: 3,
             issued_at_unix_ms: issued,
