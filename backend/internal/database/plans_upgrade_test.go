@@ -32,7 +32,7 @@ func legacyFingerprint(t *testing.T, pool *pgxpool.Pool) string {
 		(SELECT string_agg(to_jsonb(x)::text, ',' ORDER BY x.subscription_id) FROM portal_credentials x),
 		(SELECT string_agg(to_jsonb(x)::text, ',' ORDER BY x.environment_id, x.kind, x.resource_id)
 			FROM gateway_resources x WHERE kind IN ('consumers', 'consumer_groups')),
-		(SELECT string_agg((to_jsonb(x) - 'auth_mode')::text, ',' ORDER BY x.id) FROM api_deployments x),
+		(SELECT string_agg((to_jsonb(x) - 'auth_mode' - 'revision' - 'plan_settings_snapshot')::text, ',' ORDER BY x.id) FROM api_deployments x),
 		(SELECT string_agg(name || permissions::text, ',' ORDER BY name) FROM roles WHERE name NOT IN ('editor', 'viewer'))))`).Scan(&s)
 	if err != nil {
 		t.Fatal(err)
@@ -162,11 +162,7 @@ func TestPlansMigrationGoesBackAndComesAgain(t *testing.T) {
 	before := legacyFingerprint(t, pool)
 	editor := rolePermissions(t, pool, "editor")
 
-	down, err := migrations.FS.ReadFile(plansMigration + ".down.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(down)); err != nil {
+	if err := revertFrom(ctx, pool, plansMigration); err != nil {
 		t.Fatalf("down: %v", err)
 	}
 	for _, n := range plansTables {

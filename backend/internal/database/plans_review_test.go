@@ -9,6 +9,7 @@ import (
 	"github.com/fuseone/api-gateway/internal/testdb"
 	"github.com/fuseone/api-gateway/migrations"
 	"go.uber.org/zap"
+	"strings"
 	"testing"
 )
 
@@ -33,11 +34,7 @@ func TestReviewPlanRollbackKeepsOtherRoleGrants(t *testing.T) {
 	if !edit {
 		t.Error("an existing read grant prevented other grants")
 	}
-	down, err := migrations.FS.ReadFile(plansMigration + ".down.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(down)); err != nil {
+	if err := revertFrom(ctx, pool, plansMigration); err != nil {
 		t.Fatal(err)
 	}
 	if before != rolePermissions(t, pool, "editor") {
@@ -50,7 +47,10 @@ func TestReviewPlanRollbackKeepsOtherRoleGrants(t *testing.T) {
 
 func TestReviewPlanRollbackRefusesActiveAdhesions(t *testing.T) {
 	ctx := context.Background()
-	pool, _ := testdb.Pool(t)
+	pool, _ := testdb.Empty(t)
+	if err := database.MigrateBefore(ctx, pool, planProjectionMigration); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO api_definitions(name,definition) VALUES ('active','{}');
  INSERT INTO api_plan_adhesions(api_definition_id,environment_id) SELECT a.id,e.id FROM api_definitions a CROSS JOIN environments e WHERE e.is_default`); err != nil {
 		t.Fatal(err)
@@ -59,7 +59,7 @@ func TestReviewPlanRollbackRefusesActiveAdhesions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pool.Exec(ctx, string(down)); err == nil {
-		t.Fatal("down silently removed an active adhesion")
+	if _, err := pool.Exec(ctx, string(down)); err == nil || !strings.Contains(err.Error(), "remove all plan adhesions") {
+		t.Fatalf("000069 must refuse its own downgrade with an active adhesion: %v", err)
 	}
 }
