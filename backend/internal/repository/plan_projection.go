@@ -22,8 +22,8 @@ import (
 // leaves them out.
 var PlanKinds = []string{"plan_manifests", "plans", "plan_access"}
 
-// planProjectionBudget bounds the serialized size of a projection, before
-// any compression. A projection over it is refused whole.
+// planProjectionBudget bounds the full stored JSON snapshot including
+// ordinary resources. The CP must also measure each final wire variant.
 var planProjectionBudget = 32 << 20
 
 var (
@@ -48,14 +48,15 @@ var (
 // exists (a missing row is not a converged 0,0), the accepted offline
 // window and the database's time.
 type LeaseState struct {
-	HasRevision    bool
-	ConfigRevision int64
-	HasGeneration  bool
-	Desired        int64
-	Materialized   int64
-	WindowSeconds  int
-	WindowAccepted bool
-	Now            time.Time
+	HasRevision     bool
+	ConfigRevision  int64
+	HasGeneration   bool
+	Desired         int64
+	Materialized    int64
+	WindowSeconds   int
+	WindowAccepted  bool
+	NeedsProjection bool
+	Now             time.Time
 }
 
 // Grantable is nil when a lease may be granted from s.
@@ -65,9 +66,9 @@ func (s LeaseState) Grantable() error {
 		return ErrLeaseNoRevision
 	case !s.HasGeneration:
 		return ErrLeaseNoGeneration
-	case s.Desired != s.Materialized:
+	case s.NeedsProjection || s.Desired != s.Materialized:
 		return ErrLeaseNotConverged
-	case !s.WindowAccepted || s.WindowSeconds <= 0:
+	case !s.WindowAccepted || s.WindowSeconds < 300 || s.WindowSeconds > 86400:
 		return ErrLeaseNoWindow
 	}
 	return nil
@@ -87,9 +88,12 @@ func (r *PlanRepository) LeaseState(ctx context.Context, env uuid.UUID) (LeaseSt
 	err = tx.QueryRow(ctx, `SELECT
 			(SELECT revision FROM gateway_config_revisions WHERE environment_id = e.id),
 			g.desired, g.materialized,
-			e.plans_offline_window_seconds::bigint, e.plans_window_accepted_at, NOW()
+			e.plans_offline_window_seconds::bigint, e.plans_window_accepted_at, NOW(),
+            CASE WHEN g.materialized=0 THEN EXISTS(
+                SELECT FROM api_deployments d WHERE d.environment_id=e.id AND d.auth_mode='plans')
+                ELSE FALSE END
 		FROM environments e LEFT JOIN plan_access_generations g ON g.environment_id = e.id
-		WHERE e.id = $1`, env).Scan(&rev, &desired, &materialized, &window, &accepted, &s.Now)
+		WHERE e.id = $1`, env).Scan(&rev, &desired, &materialized, &window, &accepted, &s.Now, &s.NeedsProjection)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return LeaseState{}, fmt.Errorf("%w: %s", ErrEnvironmentNotFound, env)
 	}
@@ -114,17 +118,55 @@ func (r *PlanRepository) LeaseState(ctx context.Context, env uuid.UUID) (LeaseSt
 type PlanProjection struct {
 	Environment uuid.UUID
 	Generation  int64
+	incarnation uuid.UUID
 	Kinds       map[string]map[string]json.RawMessage
 }
 
-func (p PlanProjection) size() int {
-	n := 0
-	for _, byID := range p.Kinds {
-		for id, v := range byID {
-			n += len(id) + len(v)
+// Check the exact encoded length of the object of resource arrays in
+// this transaction. Count the framing once. Stream each jsonb value
+// through the same JSON encoder used for gateway snapshots, so escaping,
+// empty arrays and separators are accounted for without a second full copy.
+func checkPlanSnapshotSize(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
+	kinds := append(allKinds(), PlanKinds...)
+	empty := make(map[string][]json.RawMessage, len(kinds))
+	for _, k := range kinds {
+		empty[k] = []json.RawMessage{}
+	}
+	frame, err := json.Marshal(empty)
+	if err != nil {
+		return err
+	}
+	n := len(frame)
+	if n > planProjectionBudget {
+		return ErrProjectionTooLarge
+	}
+	rows, err := tx.Query(ctx, `SELECT kind,value FROM gateway_resources WHERE environment_id=$1 AND kind=ANY($2)
+        UNION ALL SELECT kind,value FROM plan_projection_resources WHERE environment_id=$1`, env, allKinds())
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	seen := make(map[string]bool, len(kinds))
+	for rows.Next() {
+		var kind string
+		var raw json.RawMessage
+		if err := rows.Scan(&kind, &raw); err != nil {
+			return err
+		}
+		b, err := json.Marshal(raw)
+		if err != nil {
+			return err
+		}
+		if seen[kind] {
+			n++
+		}
+		seen[kind] = true
+		n += len(b)
+		if n > planProjectionBudget {
+			return ErrProjectionTooLarge
 		}
 	}
-	return n
+	return rows.Err()
 }
 
 type planPair struct {
@@ -199,17 +241,22 @@ func (r *PlanRepository) ReadProjection(ctx context.Context, env uuid.UUID) (Pla
 	for _, k := range PlanKinds {
 		p.Kinds[k] = map[string]json.RawMessage{}
 	}
-	// The generation first: what follows is of it or later, never earlier.
-	if err := tx.QueryRow(ctx, `SELECT COALESCE((SELECT desired FROM plan_access_generations
-		WHERE environment_id = $1), 0)`, env).Scan(&p.Generation); err != nil {
+	// Absence is never a converged generation. Only a writer that
+	// changes authoritative access can initialize a generation.
+	err = tx.QueryRow(ctx, `SELECT desired,incarnation FROM plan_access_generations
+        WHERE environment_id=$1`, env).Scan(&p.Generation, &p.incarnation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlanProjection{}, ErrLeaseNoGeneration
+	}
+	if err != nil {
 		return PlanProjection{}, err
 	}
 
 	manifests := map[uuid.UUID]*planManifest{}
-	rows, err := tx.Query(ctx, `SELECT d.api_definition_id, d.id, d.revision,
-			COALESCE(s.key_header, 'apikey'), COALESCE(s.upstream_authorization, 'reserved'), s.filter
-		FROM api_deployments d LEFT JOIN api_plan_settings s ON s.api_definition_id = d.api_definition_id
-		WHERE d.environment_id = $1 AND d.auth_mode = 'plans'`, env)
+	rows, err := tx.Query(ctx, `SELECT d.api_definition_id,d.id,d.revision,
+        d.plan_settings_snapshot->>'key_header', d.plan_settings_snapshot->>'upstream_authorization',
+        d.plan_settings_snapshot->'filter'
+        FROM api_deployments d WHERE d.environment_id=$1 AND d.auth_mode='plans'`, env)
 	if err != nil {
 		return PlanProjection{}, err
 	}
@@ -344,18 +391,16 @@ func (r *PlanRepository) ReadProjection(ctx context.Context, env uuid.UUID) (Pla
 // stored anything: false when that generation is materialized already.
 // A generation that moved is ErrProjectionStale: nothing is written.
 func (r *PlanRepository) StoreProjection(ctx context.Context, p PlanProjection) (bool, error) {
-	if p.size() > planProjectionBudget {
-		return false, ErrProjectionTooLarge
-	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
-	if _, err := tx.Exec(ctx, `INSERT INTO gateway_config_revisions (environment_id)
+	created, err := tx.Exec(ctx, `INSERT INTO gateway_config_revisions (environment_id)
 		SELECT id FROM environments WHERE id = $1 FOR KEY SHARE
-		ON CONFLICT DO NOTHING`, p.Environment); err != nil {
+		ON CONFLICT DO NOTHING`, p.Environment)
+	if err != nil {
 		return false, err
 	}
 	var current int64
@@ -367,25 +412,29 @@ func (r *PlanRepository) StoreProjection(ctx context.Context, p PlanProjection) 
 	}
 	// The generation last. Waiting here waits for an access change in
 	// flight, which then moves desired: the swap below refuses.
-	if _, err := tx.Exec(ctx, `INSERT INTO plan_access_generations (environment_id) VALUES ($1)
-		ON CONFLICT DO NOTHING`, p.Environment); err != nil {
-		return false, err
-	}
 	var desired, materialized int64
-	if err := tx.QueryRow(ctx, `SELECT desired, materialized FROM plan_access_generations
-		WHERE environment_id = $1 FOR UPDATE`, p.Environment).Scan(&desired, &materialized); err != nil {
+	var incarnation uuid.UUID
+	err = tx.QueryRow(ctx, `SELECT desired,materialized,incarnation FROM plan_access_generations
+        WHERE environment_id=$1 FOR UPDATE`, p.Environment).Scan(&desired, &materialized, &incarnation)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrLeaseNoGeneration
+	}
+	if err != nil {
 		return false, err
 	}
-	if desired != p.Generation {
+	if incarnation != p.incarnation || desired != p.Generation {
 		return false, ErrProjectionStale
 	}
-	if materialized == p.Generation {
-		// Stored already; the commit keeps a new generation row.
-		return false, tx.Commit(ctx)
+	if created.RowsAffected() > 0 && materialized != 0 {
+		// Loss of a previously published revision requires recovery.
+		return false, ErrLeaseNoRevision
 	}
-	if _, err := tx.Exec(ctx, `UPDATE plan_access_generations SET materialized = $2, updated_at = NOW()
-		WHERE environment_id = $1`, p.Environment, p.Generation); err != nil {
-		return false, err
+	if materialized == p.Generation {
+		if materialized == 0 && len(p.Kinds["plan_manifests"]) > 0 {
+			return false, ErrLeaseNotConverged
+		}
+		// Do not commit a synthetic revision on a no-op.
+		return false, nil
 	}
 
 	next := current + 1
@@ -398,18 +447,33 @@ func (r *PlanRepository) StoreProjection(ctx context.Context, p PlanProjection) 
 		}
 		sort.Strings(ids)
 		for _, id := range ids {
-			tag, err := tx.Exec(ctx, upsertResource, p.Environment, kind, id, byID[id], next)
+			tag, err := tx.Exec(ctx, `INSERT INTO plan_projection_resources (environment_id,kind,resource_id,value,revision)
+                    VALUES ($1,$2,$3,$4,$5) ON CONFLICT(environment_id,kind,resource_id) DO UPDATE
+                    SET value=EXCLUDED.value, revision=EXCLUDED.revision
+                    WHERE plan_projection_resources.value IS DISTINCT FROM EXCLUDED.value`,
+				p.Environment, kind, id, byID[id], next)
 			if err != nil {
 				return false, err
 			}
 			changed = changed || tag.RowsAffected() > 0
 		}
-		tag, err := tx.Exec(ctx, `DELETE FROM gateway_resources
+		tag, err := tx.Exec(ctx, `DELETE FROM plan_projection_resources
 			WHERE environment_id = $1 AND kind = $2 AND NOT (resource_id = ANY($3))`, p.Environment, kind, ids)
 		if err != nil {
 			return false, err
 		}
 		changed = changed || tag.RowsAffected() > 0
+	}
+	// An empty projection must always be removable, even when the
+	// legacy-only snapshot is larger than the plans budget.
+	if len(p.Kinds["plan_manifests"]) != 0 {
+		if err := checkPlanSnapshotSize(ctx, tx, p.Environment); err != nil {
+			return false, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `UPDATE plan_access_generations SET materialized=$2, updated_at=NOW()
+        WHERE environment_id=$1`, p.Environment, p.Generation); err != nil {
+		return false, err
 	}
 	if changed {
 		if _, err := tx.Exec(ctx, `UPDATE gateway_config_revisions SET revision = $2, updated_at = NOW()
