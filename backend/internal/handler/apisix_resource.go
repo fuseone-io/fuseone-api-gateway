@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
@@ -51,6 +53,34 @@ var refusalCodes = map[int]string{
 	http.StatusBadRequest: "INVALID_RESOURCE",
 	http.StatusNotFound:   "NOT_FOUND",
 	http.StatusConflict:   "CONFLICT",
+}
+
+// Gin has decoded the path segment. Escape it once when building the
+// internal URL, keeping the original identifier for audit records.
+func (h *APISIXResourceHandler) clientID(id string) string {
+	if h.versioned {
+		return url.PathEscape(id)
+	}
+	return id
+}
+
+// Reject POST identifiers that a single /{id} segment cannot address.
+// The store chooses a consumer's username and other resources' optional id.
+func (h *APISIXResourceHandler) addressable(body []byte) bool {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return true // The store reports invalid bodies through the usual audit path.
+	}
+	field := "id"
+	if h.resourceName == "consumers" {
+		field = "username"
+	}
+	raw, ok := fields[field]
+	if !ok {
+		return true
+	}
+	var id string
+	return json.Unmarshal(raw, &id) != nil || !strings.Contains(id, "/")
 }
 
 // failed answers an error of the environment's client (ENVIRONMENT_ERROR)
@@ -103,7 +133,7 @@ func (h *APISIXResourceHandler) Get(c *gin.Context) {
 
 	id := c.Param("id")
 
-	result, err := client.Get(c.Request.Context(), h.resourceName, id)
+	result, err := client.Get(c.Request.Context(), h.resourceName, h.clientID(id))
 	if err != nil {
 		h.failed(c, "APISIX_ERROR", err)
 		return
@@ -125,6 +155,12 @@ func (h *APISIXResourceHandler) Create(c *gin.Context) {
 		return
 	}
 
+	if h.versioned && !h.addressable(body) {
+		const reason = "Resource ID must fit one path segment without a slash"
+		h.audit.LogError(c, "CREATE", h.resourceName, nil, auditSummary(body), reason)
+		c.JSON(http.StatusBadRequest, model.NewErrorResponse("INVALID_RESOURCE", reason))
+		return
+	}
 	result, err := client.Create(c.Request.Context(), h.resourceName, body)
 	if err != nil {
 		h.audit.LogError(c, "CREATE", h.resourceName, nil, auditSummary(body), auditError(err))
@@ -150,7 +186,7 @@ func (h *APISIXResourceHandler) Update(c *gin.Context) {
 		return
 	}
 
-	result, err := client.Update(c.Request.Context(), h.resourceName, id, body)
+	result, err := client.Update(c.Request.Context(), h.resourceName, h.clientID(id), body)
 	if err != nil {
 		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), auditError(err))
 		h.failed(c, "APISIX_ERROR", err)
@@ -175,7 +211,7 @@ func (h *APISIXResourceHandler) Patch(c *gin.Context) {
 		return
 	}
 
-	result, err := client.Patch(c.Request.Context(), h.resourceName, id, body)
+	result, err := client.Patch(c.Request.Context(), h.resourceName, h.clientID(id), body)
 	if err != nil {
 		h.audit.LogError(c, "UPDATE", h.resourceName, &id, auditSummary(body), auditError(err))
 		h.failed(c, "APISIX_ERROR", err)
@@ -195,7 +231,7 @@ func (h *APISIXResourceHandler) Delete(c *gin.Context) {
 
 	id := c.Param("id")
 
-	if err := client.Delete(c.Request.Context(), h.resourceName, id); err != nil {
+	if err := client.Delete(c.Request.Context(), h.resourceName, h.clientID(id)); err != nil {
 		h.audit.LogError(c, "DELETE", h.resourceName, &id, "", auditError(err))
 		h.failed(c, "APISIX_ERROR", err)
 		return

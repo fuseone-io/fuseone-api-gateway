@@ -100,6 +100,9 @@ func (s *ApiDefinitionService) Update(ctx context.Context, id uuid.UUID, req *mo
 // was being removed. Its deployment must be cleaned up before deletion.
 var ErrConcurrentDeployment = errors.New("the API was deployed during deletion; retry the deletion")
 
+// ErrDefinitionShape identifies a draft that cannot be decoded for deployment.
+var ErrDefinitionShape = errors.New("parsing definition")
+
 // ErrApiNotFound is an API definition that does not exist.
 var ErrApiNotFound = errors.New("not found")
 
@@ -371,7 +374,7 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 	}
 
 	if err := json.Unmarshal(definition, &def); err != nil {
-		return fmt.Errorf("parsing definition: %w", err)
+		return fmt.Errorf("%w: %w", ErrDefinitionShape, err)
 	}
 
 	// The routes this environment holds from its last deployment, read

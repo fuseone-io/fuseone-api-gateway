@@ -60,20 +60,21 @@ func Mount(r *gin.Engine, auth gin.HandlerFunc, d Deps) {
 
 	v1 := r.Group("/api/v1", HideServerErrors(logger), auth, environment(d.Envs, logger))
 	v1.GET("/auth/me", d.Auth.Me)
-	handler.RegisterAPITokenRoutes(v1, d.Tokens)
+	handler.RegisterAPITokenRoutes(v1, d.Tokens.Versioned())
 
 	envs := environments{repo: d.Envs, logger: logger}
 	v1.GET("/environments", envs.list)
 	v1.GET("/environments/:id", envs.get)
 
 	apis := v1.Group("/apis")
-	apis.GET("", middleware.RequirePermission("apis:read"), d.APIs.List)
-	apis.POST("", middleware.RequirePermission("apis:write"), d.APIs.Create)
-	apis.GET("/:id", middleware.RequirePermission("apis:read"), d.APIs.Get)
-	apis.PUT("/:id", middleware.RequirePermission("apis:write"), d.APIs.Update)
-	apis.DELETE("/:id", middleware.RequirePermission("apis:write"), d.APIs.Delete)
-	apis.POST("/:id/deploy", middleware.RequirePermission("apis:write"), d.APIs.Deploy)
-	apis.GET("/:id/deployments", middleware.RequirePermission("apis:read"), d.APIs.ListDeployments)
+	definitions := d.APIs.Versioned()
+	apis.GET("", middleware.RequirePermission("apis:read"), listParameters, definitions.List)
+	apis.POST("", middleware.RequirePermission("apis:write"), definitions.Create)
+	apis.GET("/:id", middleware.RequirePermission("apis:read"), definitions.Get)
+	apis.PUT("/:id", middleware.RequirePermission("apis:write"), definitions.Update)
+	apis.DELETE("/:id", middleware.RequirePermission("apis:write"), definitions.Delete)
+	apis.POST("/:id/deploy", middleware.RequirePermission("apis:write"), definitions.Deploy)
+	apis.GET("/:id/deployments", middleware.RequirePermission("apis:read"), definitions.ListDeployments)
 
 	for _, res := range gatewayResources {
 		h := handler.NewAPISIXResourceHandler(d.Registry, d.Audit, res.kind).Versioned(logger)
@@ -94,13 +95,13 @@ func Mount(r *gin.Engine, auth gin.HandlerFunc, d Deps) {
 // by mistake. Without the header, the default environment is meant.
 func environment(envs repository.EnvironmentQuerier, logger *zap.Logger) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		header := c.GetHeader("X-Environment-ID")
-		if header == "" {
+		header := c.Request.Header.Values("X-Environment-ID")
+		if len(header) == 0 {
 			c.Next()
 			return
 		}
-		id, err := uuid.Parse(header)
-		if err != nil {
+		id, valid := singleUUID(header)
+		if !valid {
 			c.AbortWithStatusJSON(http.StatusBadRequest,
 				model.NewErrorResponse("INVALID_ENVIRONMENT", "X-Environment-ID must be an environment ID"))
 			return

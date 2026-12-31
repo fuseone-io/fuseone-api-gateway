@@ -49,4 +49,6 @@ jobs:
         # a test skipped for want of the database would pass for nothing
         run: |
           go test -count=1 -v ./internal/apiv1/... | tee contract.log
+          go test -count=1 -v ./internal/handler -run '^TestApiDefinitionRefusalsAreTheClients$' | tee -a contract.log
+          grep -q '^--- PASS: TestApiDefinitionRefusalsAreTheClients ' contract.log
           if grep -q -- '--- SKIP' contract.log; then echo "a contract test was skipped"; exit 1; fi

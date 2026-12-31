@@ -23,7 +23,10 @@ info:
     `x-fuseone-access`: `public` (no credentials), `authenticated` (any
     credentials) or `session` (a console session, never an API token). An
     API token acts with the permissions it shares with its owner's current
-    role, and stops working while the owner is inactive.
+    role, and stops working while the owner is inactive. On `/auth/me`,
+    `permissions` describes what this request can do. A session also
+    receives `api_token_grants` for issuing tokens. A token cannot issue
+    other tokens.
 
     **Environments.** Gateway resources and deployments belong to an
     environment, which `X-Environment-ID` names. Without the header the
@@ -80,6 +83,8 @@ paths:
                 type: string
 
   /auth/me:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
     get:
       operationId: getMe
       summary: The account the credentials act as
@@ -99,6 +104,8 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MeResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
@@ -106,6 +113,8 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
   /api-tokens:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
     get:
       operationId: listApiTokens
       summary: List API tokens
@@ -134,6 +143,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
     post:
@@ -157,6 +168,10 @@ paths:
       responses:
         "201":
           description: The token, with its secret.
+          headers:
+            Cache-Control:
+              required: true
+              schema: {type: string, const: no-store}
           content:
             application/json:
               schema:
@@ -167,10 +182,13 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
   /api-tokens/{id}:
     parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
       - $ref: "#/components/parameters/TokenId"
     get:
       operationId: getApiToken
@@ -219,6 +237,8 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
   /environments:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
     get:
       operationId: listEnvironments
       summary: List environments
@@ -231,12 +251,17 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/EnvironmentList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
   /environments/{id}:
     parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
       - $ref: "#/components/parameters/EnvironmentId"
     get:
       operationId: getEnvironment
@@ -259,6 +284,8 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
   /apis:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
     get:
       operationId: listApis
       summary: List API definitions
@@ -270,7 +297,7 @@ paths:
           schema: {type: integer, minimum: 1, default: 1}
         - name: page_size
           in: query
-          schema: {type: integer, minimum: 1, default: 50}
+          schema: {type: integer, minimum: 1, maximum: 100, default: 50}
         - name: search
           in: query
           description: Part of the name or description.
@@ -292,10 +319,14 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ApiDefinitionPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
     post:
@@ -323,10 +354,13 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
   /apis/{id}:
     parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
       - $ref: "#/components/parameters/ApiId"
     get:
       operationId: getApi
@@ -417,6 +451,8 @@ paths:
         policy whose plugin it does not run, a GraphQL filter it cannot
         apply) or whose resources the gateway configuration refuses (a list
         that does not exist, for one) is answered with 422 and the reason.
+        A draft with a field of the wrong type for deployment returns
+        422 with code `INVALID_DEFINITION`.
       tags: [APIs]
       x-fuseone-permission: apis:write
       responses:
@@ -440,6 +476,7 @@ paths:
           $ref: "#/components/responses/InternalError"
   /apis/{id}/deployments:
     parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
       - $ref: "#/components/parameters/ApiId"
     get:
       operationId: listApiDeployments
@@ -494,7 +531,10 @@ paths:
     post:
       operationId: createRoute
       summary: Create a route
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: routes:write
       requestBody:
@@ -675,7 +715,10 @@ paths:
     post:
       operationId: createService
       summary: Create a service
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: services:write
       requestBody:
@@ -856,7 +899,10 @@ paths:
     post:
       operationId: createUpstream
       summary: Create a upstream
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: upstreams:write
       requestBody:
@@ -1037,7 +1083,7 @@ paths:
     post:
       operationId: createConsumer
       summary: Create a consumer
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: The username is the consumer ID. Creation refuses an existing username.
       tags: [Gateway]
       x-fuseone-permission: consumers:write
       requestBody:
@@ -1045,7 +1091,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/GatewayResourceBody"
+              $ref: "#/components/schemas/ConsumerBody"
       responses:
         "201":
           description: The resource created.
@@ -1106,7 +1152,7 @@ paths:
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/GatewayResourceBody"
+              $ref: "#/components/schemas/ConsumerBody"
       responses:
         "200":
           description: The resource.
@@ -1218,7 +1264,10 @@ paths:
     post:
       operationId: createConsumerGroup
       summary: Create a consumer group
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: consumers:write
       requestBody:
@@ -1399,7 +1448,10 @@ paths:
     post:
       operationId: createCertificate
       summary: Create a certificate
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: ssl:write
       requestBody:
@@ -1580,7 +1632,10 @@ paths:
     post:
       operationId: createPluginConfig
       summary: Create a plugin config
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: plugins:write
       requestBody:
@@ -1761,7 +1816,10 @@ paths:
     post:
       operationId: createStreamRoute
       summary: Create a stream route
-      description: The ID is drawn by the server. To choose it, use PUT.
+      description: |
+        An optional non-empty string `id` selects the ID. Omit it for a
+        generated ID. The ID must fit one path segment without a slash.
+        Creating an existing ID returns 400.
       tags: [Gateway]
       x-fuseone-permission: stream_routes:write
       requestBody:
@@ -1923,9 +1981,11 @@ components:
       in: header
       required: false
       description: |
-        The environment the request acts on. Without it, the default
-        environment. Not an environment ID: 400. An environment that does
-        not exist: 404.
+        Every authenticated operation checks this header if present.
+        Supply one hyphenated UUID. Empty, repeated or malformed values
+        return 400. An unknown environment returns 404. Gateway resources
+        and deployment writes use the selected environment, or the default
+        when the header is absent. Other operations keep their usual scope.
       schema:
         type: string
         format: uuid
@@ -1954,7 +2014,7 @@ components:
       name: id
       in: path
       required: true
-      description: The resource's ID in the gateway configuration.
+      description: The resource ID as one URL-encoded path segment. Encode literal percent signs, question marks and number signs.
       schema:
         type: string
         minLength: 1
@@ -1990,7 +2050,7 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
     Unprocessable:
-      description: The gateway refuses what the request would make; the message says why.
+      description: The draft has an invalid field type or the gateway refused the deployment.
       content:
         application/json:
           schema:
@@ -2238,7 +2298,7 @@ components:
           properties:
             total: {type: integer, minimum: 0}
             page: {type: integer, minimum: 1}
-            page_size: {type: integer, minimum: 1}
+            page_size: {type: integer, minimum: 1, maximum: 100}
     ApiDeployment:
       type: object
       required: [id, api_definition_id, environment_id, route_ids, sync_status, created_at, updated_at]
@@ -2269,9 +2329,18 @@ components:
     GatewayResourceBody:
       type: object
       description: |
-        The resource, in the gateway configuration's shape. The gateway
-        checks it against the resource's schema and refuses what does not
-        fit with 400.
+        The store checks the object and its resource references.
+        A successful write records configuration. The data plane validates
+        plugin configuration when it applies the revision.
+    ConsumerBody:
+      type: object
+      required: [username]
+      properties:
+        username:
+          type: string
+          minLength: 1
+          pattern: '^[^/]+$'
+          description: The consumer ID. On PUT this must match the path ID.
     GatewayResource:
       type: object
       required: [key, value]

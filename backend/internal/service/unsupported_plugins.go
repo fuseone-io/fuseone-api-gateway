@@ -40,7 +40,7 @@ func refuseUnsupportedPlugins(definition json.RawMessage) error {
 		} `json:"flows"`
 	}
 	if err := json.Unmarshal(definition, &def); err != nil {
-		return fmt.Errorf("parsing definition: %w", err)
+		return fmt.Errorf("%w: %w", ErrDefinitionShape, err)
 	}
 	for _, f := range def.Flows {
 		for _, p := range f.Policies {
