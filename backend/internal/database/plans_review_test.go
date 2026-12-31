@@ -7,7 +7,6 @@ import (
 	"context"
 	"github.com/fuseone/api-gateway/internal/database"
 	"github.com/fuseone/api-gateway/internal/testdb"
-	"github.com/fuseone/api-gateway/migrations"
 	"go.uber.org/zap"
 	"testing"
 )
@@ -33,11 +32,7 @@ func TestReviewPlanRollbackKeepsOtherRoleGrants(t *testing.T) {
 	if !edit {
 		t.Error("an existing read grant prevented other grants")
 	}
-	down, err := migrations.FS.ReadFile(plansMigration + ".down.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(down)); err != nil {
+	if err := revertFrom(ctx, pool, plansMigration); err != nil {
 		t.Fatal(err)
 	}
 	if before != rolePermissions(t, pool, "editor") {
@@ -55,11 +50,7 @@ func TestReviewPlanRollbackRefusesActiveAdhesions(t *testing.T) {
  INSERT INTO api_plan_adhesions(api_definition_id,environment_id) SELECT a.id,e.id FROM api_definitions a CROSS JOIN environments e WHERE e.is_default`); err != nil {
 		t.Fatal(err)
 	}
-	down, err := migrations.FS.ReadFile(plansMigration + ".down.sql")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := pool.Exec(ctx, string(down)); err == nil {
+	if err := revertFrom(ctx, pool, plansMigration); err == nil {
 		t.Fatal("down silently removed an active adhesion")
 	}
 }
