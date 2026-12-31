@@ -12,7 +12,10 @@
 //! The last snapshot received can be kept in a cache file, so that a data
 //! plane restarted while the control plane is unreachable still serves its
 //! last configuration. The credentials of secret managers are never written
-//! to it: they live in memory only.
+//! to it: they live in memory only. With `--control-plane-cache-start=refuse`
+//! the cache is never served at startup: only a snapshot received and
+//! applied in this run starts the data plane, and the cache is only
+//! migrated to this version's form.
 //!
 //! The control plane also streams the GeoIP database it keeps (`WatchGeoip`),
 //! unless the gateway reads its own file (`--geoip-database`): it is checked,
@@ -69,6 +72,24 @@ pub struct ControlPlane {
     pub report_timeout: Duration,
     /// Take the GeoIP database from the control plane.
     pub geoip: bool,
+    /// What a start does with the cache when no snapshot came in time.
+    pub cache_start: CacheStart,
+}
+
+/// The image label naming what a start supports beyond the control plane's
+/// capabilities: `--control-plane-cache-start=refuse`.
+pub const CACHE_START_REFUSE_CAPABILITY: &str = "cache-start-refuse";
+
+/// What a start does with the cache when the control plane sent no
+/// snapshot that could be applied before the startup deadline.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum CacheStart {
+    /// Serve the cache.
+    #[default]
+    Serve,
+    /// Fail the start: only a snapshot received and applied in this run
+    /// starts the data plane. The cache is still migrated, never served.
+    Refuse,
 }
 
 /// Snapshots up to this size are accepted (tonic's default is 4 MiB).
@@ -469,6 +490,58 @@ impl Follower {
         Ok(())
     }
 
+    /// Why a start without a snapshot applied in this run fails: the
+    /// cache is migrated, never served. Says nothing of what the cache or
+    /// a refused revision holds.
+    async fn refuse_cache(&self, endpoint: &str, why: &str) -> String {
+        let refused = match &self.refused {
+            Some((revision, _)) => format!(", revision {revision} refused"),
+            None => String::new(),
+        };
+        let cache = match self.migrate_cache().await {
+            Ok(_) => String::new(),
+            Err(e) => {
+                let path = self.cache.as_deref().unwrap_or(std::path::Path::new(""));
+                format!(
+                    "; the cache migration is pending ({}: {e}). Do not start an earlier version until the file is replaced or removed with the node stopped",
+                    path.display()
+                )
+            }
+        };
+        format!(
+            "control plane {endpoint}: no revision applied before the startup deadline ({why}{refused}); the cache is not served (--control-plane-cache-start=refuse){cache}"
+        )
+    }
+
+    /// Moves the cache of an earlier version to this version's form
+    /// without serving it, as a start that serves it would: bound
+    /// consumers apart, credentials out. Follows no link, opens no special
+    /// file, and removes nothing: a file it cannot rewrite stays as it was.
+    /// Returns whether it rewrote the file.
+    async fn migrate_cache(&self) -> Result<bool, String> {
+        let Some(path) = &self.cache else {
+            return Ok(false);
+        };
+        let Some(text) = read_regular(path)? else {
+            return Ok(false);
+        };
+        const UNREADABLE: &str = "it is not a cache this version reads";
+        let mut cached: Cached = serde_json::from_str(&text).map_err(|_| UNREADABLE)?;
+        let moved = cached.separate_bound().map_err(|_| UNREADABLE)?;
+        let stripped = cached.strip_credentials().map_err(|_| UNREADABLE)?;
+        if !(moved || stripped) {
+            return Ok(false);
+        }
+        persist_cache(path, &cached, TmpFile::Keep)
+            .await
+            .map_err(|e| format!("it could not be rewritten ({e})"))?;
+        info!(
+            "{}: migrated to this version's form, not served",
+            path.display()
+        );
+        Ok(true)
+    }
+
     /// Serves the cache, if there is one. Returns whether it did.
     async fn load_cache(&mut self) -> Result<bool, String> {
         let Some(path) = self.cache.clone() else {
@@ -487,7 +560,7 @@ impl Follower {
         let moved = cached.separate_bound()?;
         let stripped = cached.strip_credentials()?;
         if moved || stripped {
-            if let Err(e) = persist_cache(&path, &cached).await {
+            if let Err(e) = persist_cache(&path, &cached, TmpFile::Replace).await {
                 if moved {
                     // An earlier version started next would serve them
                     // without their binding: neither serve nor keep it.
@@ -599,14 +672,29 @@ async fn write_cache(
     };
     cached.separate_bound()?;
     cached.strip_credentials()?;
-    persist_cache(path, &cached).await
+    persist_cache(path, &cached, TmpFile::Replace).await
 }
 
-async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), String> {
+/// What a write does with a temporary file already there.
+#[derive(Clone, Copy, PartialEq)]
+enum TmpFile {
+    /// Remove it: one a crash left behind.
+    Replace,
+    /// Keep it, and fail.
+    Keep,
+}
+
+async fn persist_cache(
+    path: &std::path::Path,
+    cached: &Cached,
+    tmp_file: TmpFile,
+) -> Result<(), String> {
     let body = serde_json::to_vec(cached).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("tmp");
     // It holds certificate keys: readable by this user only.
-    let _ = tokio::fs::remove_file(&tmp).await;
+    if tmp_file == TmpFile::Replace {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -621,6 +709,36 @@ async fn persist_cache(path: &std::path::Path, cached: &Cached) -> Result<(), St
     tokio::fs::rename(&tmp, path)
         .await
         .map_err(|e| e.to_string())
+}
+
+/// A regular file's text; `None` when there is nothing at `path`. A link,
+/// even a broken one, or a special file (a FIFO would block the start) is
+/// refused, and the file is checked again once open.
+fn read_regular(path: &std::path::Path) -> Result<Option<String>, String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("it cannot be inspected ({})", e.kind())),
+        Ok(m) if !m.file_type().is_file() => return Err("it is not a regular file".into()),
+        Ok(_) => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| match e.raw_os_error() {
+            Some(libc::ELOOP) => "it is not a regular file".to_string(),
+            _ => format!("it cannot be read ({})", e.kind()),
+        })?;
+    let regular = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+    if !regular {
+        return Err("it is not a regular file".into());
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text)
+        .map_err(|e| format!("it cannot be read ({})", e.kind()))?;
+    Ok(Some(text))
 }
 
 fn hostname() -> String {
@@ -830,22 +948,25 @@ async fn follow(
             if Instant::now() < s.deadline {
                 startup = Some(s);
             } else {
-                let fallback = match f.load_cache().await {
-                    Ok(true) => {
-                        warn!(
+                let fallback = match cp.cache_start {
+                    CacheStart::Refuse => Err(f.refuse_cache(&cp.endpoint, &why).await),
+                    CacheStart::Serve => match f.load_cache().await {
+                        Ok(true) => {
+                            warn!(
                             "control plane {} unreachable ({why}): serving the cached revision {}",
                             cp.endpoint, f.known
                         );
-                        Ok(())
-                    }
-                    Ok(false) => Err(format!(
-                        "control plane {} unreachable and no cache: {why}",
-                        cp.endpoint
-                    )),
-                    Err(e) => Err(format!(
-                        "control plane {} unreachable ({why}), and the cache failed: {e}",
-                        cp.endpoint
-                    )),
+                            Ok(())
+                        }
+                        Ok(false) => Err(format!(
+                            "control plane {} unreachable and no cache: {why}",
+                            cp.endpoint
+                        )),
+                        Err(e) => Err(format!(
+                            "control plane {} unreachable ({why}), and the cache failed: {e}",
+                            cp.endpoint
+                        )),
+                    },
                 };
                 let failed = fallback.is_err();
                 let _ = s.ready.send(fallback);
@@ -1409,6 +1530,7 @@ mod tests {
                 startup_timeout: timeout,
                 report_timeout: REPORT_TIMEOUT,
                 geoip: false,
+                cache_start: CacheStart::Serve,
             }
         }
     }
@@ -2787,5 +2909,252 @@ mod tests {
         let started = Instant::now();
         assert!(start_dp(cp).is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    // --- --control-plane-cache-start=refuse --------------------------------
+
+    fn refusing(pki: &Pki, endpoint: &str, timeout: Duration) -> ControlPlane {
+        ControlPlane {
+            cache_start: CacheStart::Refuse,
+            ..pki.data_plane(endpoint, timeout)
+        }
+    }
+
+    /// The cache of the previous release: bound consumers inline,
+    /// credentials included.
+    fn earlier_cache(path: &Path, revision: u64) -> Vec<u8> {
+        let config: serde_json::Value =
+            serde_json::from_slice(&bound_snapshot(revision, true).config).unwrap();
+        let old =
+            serde_json::json!({"revision": revision, "environment": "prod", "config": config})
+                .to_string()
+                .into_bytes();
+        std::fs::write(path, &old).unwrap();
+        old
+    }
+
+    /// A cache this version wrote online.
+    fn split_cache(path: &Path, snap: &ConfigSnapshot) -> Vec<u8> {
+        let config = std::str::from_utf8(&snap.config).unwrap();
+        tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(write_cache(path, snap.revision, &snap.environment, config))
+            .unwrap();
+        std::fs::read(path).unwrap()
+    }
+
+    /// The error of a start that must fail, within `within`.
+    fn refused_within(cp: ControlPlane, within: Duration) -> String {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(start_dp(cp).err());
+        });
+        rx.recv_timeout(within)
+            .expect("the start did not end")
+            .expect("started without a snapshot applied in this run")
+    }
+
+    /// No content of the cache or of a snapshot in the error.
+    fn assert_stable(err: &str) {
+        assert!(err.contains("not served"), "{err}");
+        for secret in ["k-app", "fo_bound", "k-bound", "hvs.PLAIN", "_fuseone_"] {
+            assert!(!err.contains(secret), "{secret} in the error: {err}");
+        }
+    }
+
+    #[test]
+    fn refusing_the_cache_keeps_a_split_cache_intact_without_the_control_plane() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let before = split_cache(&path, &bound_snapshot(7, true));
+        let geoip = geoip_cache(&path);
+        std::fs::write(&geoip, b"kept database").unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(&geoip).unwrap(), b"kept database");
+    }
+
+    #[test]
+    fn refusing_the_cache_still_migrates_an_earlier_versions_cache() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        earlier_cache(&path, 7);
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_split(&text);
+        assert!(!text.contains("hvs.PLAIN"));
+        assert_eq!(mode(&path), 0o600);
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(cached.revision, 7);
+    }
+
+    /// A migration that cannot be written leaves the file as it was, says
+    /// so, and serves nothing.
+    #[test]
+    fn refusing_the_cache_leaves_a_migration_it_cannot_write_pending() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let old = earlier_cache(&path, 7);
+        // The temporary file cannot be created.
+        let tmp = path.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(err.contains("earlier version"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), old, "the cache was changed");
+        assert!(tmp.is_dir(), "the temporary path was removed");
+    }
+
+    #[test]
+    fn refusing_the_cache_follows_no_link() {
+        use std::os::unix::fs::symlink;
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let target = pki.path("elsewhere.json");
+        let old = earlier_cache(&target, 7);
+        symlink(&target, &path).unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert_eq!(std::fs::read(&target).unwrap(), old);
+
+        // Nor a broken one.
+        std::fs::remove_file(&path).unwrap();
+        symlink(pki.path("missing.json"), &path).unwrap();
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(std::fs::symlink_metadata(&path).unwrap().is_symlink());
+        assert!(!pki.path("missing.json").exists());
+    }
+
+    #[test]
+    fn refusing_the_cache_opens_no_special_file() {
+        use std::os::unix::fs::FileTypeExt;
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let c = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let err = refused_within(
+            refusing(&pki, &closed_port(), Duration::from_millis(500)),
+            Duration::from_secs(10),
+        );
+        assert!(err.contains("migration is pending"), "{err}");
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_fifo());
+    }
+
+    /// Only a snapshot applied in this run starts the data plane: what the
+    /// cache held and the revision no longer has is never served.
+    #[test]
+    fn refusing_the_cache_starts_on_the_revision_received() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        split_cache(&path, &bound_snapshot(7, false));
+        let mut next = bound_snapshot(8, false);
+        let mut config: serde_json::Value = serde_json::from_slice(&next.config).unwrap();
+        config["consumers"].as_array_mut().unwrap().remove(0); // app and its key
+        next.config = serde_json::to_vec(&config).unwrap();
+        let cp = Server::start(&pki, Some(next));
+        let store = start_dp(refusing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served_consumers(&store), ["app2", "dev-a", "partner"]);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("k-app\""), "the removed key is still cached");
+        let cached: Cached = serde_json::from_str(&text).unwrap();
+        assert_eq!(cached.revision, 8);
+    }
+
+    /// A control plane that answers the stream but sends nothing does not
+    /// start the data plane.
+    #[test]
+    fn refusing_the_cache_fails_against_a_silent_control_plane() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let before = split_cache(&path, &bound_snapshot(7, false));
+        let mut cp = Server::start(&pki, None);
+        let err = refused_within(
+            refusing(&pki, &cp.addr, Duration::from_secs(1)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        let call = cp.next_call();
+        assert_eq!(
+            call.req.known_revision, 0,
+            "the cache revision was taken as known"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Nor does one whose revision cannot be applied.
+    #[test]
+    fn refusing_the_cache_fails_against_a_revision_that_cannot_be_applied() {
+        let pki = Pki::new(None);
+        let path = pki.path("cache.json");
+        let before = split_cache(&path, &bound_snapshot(7, false));
+        let mut bad = routes(9, &["b"]);
+        bad.config = b"{\"routes\": 5}".to_vec();
+        let _cp = Server::start(&pki, Some(bad));
+        let err = refused_within(
+            refusing(&pki, &_cp.addr, Duration::from_secs(1)),
+            Duration::from_secs(10),
+        );
+        assert_stable(&err);
+        assert!(err.contains("revision 9 refused"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    /// Once started, the data plane follows the control plane as always:
+    /// it keeps serving while it is away, and takes what comes next.
+    #[test]
+    fn once_started_refusing_the_cache_follows_through_a_disconnection() {
+        let pki = Pki::new(None);
+        let mut cp = Server::start(&pki, Some(routes(7, &["a"])));
+        let store = start_dp(refusing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+        assert_eq!(served(&store), ["a"]);
+        drop(cp.next_call()); // the stream ends
+        let again = cp.next_call();
+        assert_eq!(again.req.known_revision, 7);
+        cp.push(&again, routes(9, &["c"]));
+        eventually(&store, &["c"]);
+        drop(again);
+        drop(cp);
+        std::thread::sleep(Duration::from_millis(1500));
+        assert_eq!(served(&store), ["c"]);
+    }
+
+    /// The image label declares what this version supports, token by token.
+    #[test]
+    fn the_image_declares_what_this_version_supports() {
+        let dockerfile =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/Dockerfile")).unwrap();
+        let last = dockerfile.rsplit("\nFROM ").next().unwrap();
+        let label = last
+            .lines()
+            .find_map(|l| l.strip_prefix("LABEL io.fuseone.gw.capabilities="))
+            .expect("the final stage has no capabilities label");
+        let tokens: Vec<&str> = label.trim_matches('"').split(' ').collect();
+        let mut want = crate::plugins::CAPABILITIES.to_vec();
+        want.push(CACHE_START_REFUSE_CAPABILITY);
+        assert_eq!(tokens, want);
     }
 }
