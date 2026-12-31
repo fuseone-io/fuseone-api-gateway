@@ -1240,6 +1240,8 @@
       "selectRoleRequired": "Please select a role",
       "userUpdated": "User updated",
       "userCreated": "User created",
+      "usernameTaken": "This username is already in use by another account.",
+      "emailTaken": "This email is already in use by another account.",
       "failedToSave": "Failed to save user",
       "minSixChars": "Min. 6 characters",
       "selectRole": "Select a role...",

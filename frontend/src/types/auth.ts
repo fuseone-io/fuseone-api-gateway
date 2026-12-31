@@ -42,12 +42,13 @@ export interface CreateUserRequest {
   is_active: boolean
 }
 
+/** A field left out is kept as it is; an empty email clears it. */
 export interface UpdateUserRequest {
-  username: string
+  username?: string
   email?: string
-  display_name: string
-  role_id: string
-  is_active: boolean
+  display_name?: string
+  role_id?: string
+  is_active?: boolean
 }
 
 export interface ResetPasswordRequest {
