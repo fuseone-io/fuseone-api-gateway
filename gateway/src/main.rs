@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use clap::Parser;
-use fuseone_gw::controlplane::ControlPlane;
+use fuseone_gw::controlplane::{CacheStart, ControlPlane};
 use fuseone_gw::deadline::WithHeaderDeadline;
 use fuseone_gw::dns::DnsCache;
 use fuseone_gw::provider::{self, Source};
@@ -80,6 +80,17 @@ struct Args {
         default_value_t = 30
     )]
     control_plane_startup_timeout_secs: u64,
+
+    /// What a start does with the cache when no snapshot from the control
+    /// plane could be applied before the startup timeout: `serve` it, or
+    /// `refuse` to start (the cache is migrated, never served).
+    #[arg(
+        long,
+        env = "FUSEONE_GW_CONTROL_PLANE_CACHE_START",
+        value_enum,
+        default_value_t = CacheStart::Serve
+    )]
+    control_plane_cache_start: CacheStart,
 
     /// Proxy listener.
     #[arg(long, env = "FUSEONE_GW_LISTEN", default_value = "0.0.0.0:9080")]
@@ -580,6 +591,9 @@ fn main() {
         logs(role);
     }
 
+    if args.control_plane_cache_start == CacheStart::Refuse && args.control_plane.is_none() {
+        fail("--control-plane-cache-start=refuse needs --control-plane");
+    }
     let source = match (
         &args.config,
         &args.admin_url,
@@ -604,6 +618,7 @@ fn main() {
             report_timeout: fuseone_gw::controlplane::REPORT_TIMEOUT,
             // a file of its own wins over the control plane's database
             geoip: args.geoip_database.is_none(),
+            cache_start: args.control_plane_cache_start,
         }),
         _ => {
             eprintln!(
