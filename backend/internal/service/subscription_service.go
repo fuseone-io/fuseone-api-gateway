@@ -45,6 +45,10 @@ type SubscriptionService struct {
 	logger      *zap.Logger
 	// crypto seals the portal subscriptions' keys (WithPortalKeys).
 	crypto *CryptoService
+	// observer tells whether the gateways took an issued key
+	// (WithCapabilities), within confirmWait, read every confirmEvery.
+	observer                  CapabilityObserver
+	confirmWait, confirmEvery time.Duration
 }
 
 func NewSubscriptionService(
@@ -139,7 +143,7 @@ func transitionError(err error, want string) error {
 // synced reconciles sub's consumer after a transition, and answers it.
 func (s *SubscriptionService) synced(ctx context.Context, sub *model.Subscription, releasing bool) (*model.Subscription, error) {
 	if sub.Origin == model.SubscriptionFromPortal {
-		failed := s.reconcileCredential(ctx, sub.ID)
+		failed, _ := s.reconcileCredential(ctx, sub.ID)
 		got, err := s.subRepo.GetByID(ctx, sub.ID)
 		if err != nil {
 			return nil, err
