@@ -7,53 +7,79 @@ export const plansCategory: DocCategory = {
   slug: "plans",
   title: "Planos de Consumo",
   description:
-    "Configure grupos de consumidores com limites de taxa e políticas compartilhadas.",
+    "Configure grupos de consumidores com limites de taxa e outras políticas comuns.",
   icon: "CreditCard",
   articles: [
     {
       slug: "visao-geral-planos",
       title: "Visão Geral de Planos",
       description:
-        "Entenda como planos agrupam consumidores e aplicam políticas compartilhadas de rate limiting.",
+        "Veja como os planos agrupam consumidores, quais políticas prevalecem e como os limites são contados.",
       icon: "CreditCard",
       tags: ["planos", "consumer-groups", "rate-limit", "políticas", "overview"],
       content: [
         {
           id: "o-que-sao",
           title: "O que são Planos",
-          body: `Planos são **grupos de consumidores** (consumer groups) que compartilham políticas e limites de taxa. Eles permitem definir níveis de acesso diferentes para suas APIs.
+          body: `Um plano é um **grupo de consumidores** (consumer group). Ele reúne uma descrição e políticas, em geral \`limit-req\`, \`limit-count\` e \`limit-conn\`, que valem para cada aplicação (consumer) do grupo.
 
 **Exemplos de planos:**
 
-| Plano | Rate Limit | Descrição |
-|-------|-----------|-----------|
-| **Free** | 100 req/hora | Acesso básico para testes e desenvolvimento |
-| **Starter** | 1.000 req/hora | Para aplicações em produção com tráfego leve |
-| **Business** | 10.000 req/hora | Para aplicações com tráfego moderado |
-| **Enterprise** | 100.000 req/hora | Para grandes integrações e parceiros |
+| Plano | Política | Uso |
+|-------|----------|-----|
+| **free** | \`limit-count\`: 100 requisições por hora | Testes e desenvolvimento |
+| **starter** | \`limit-count\`: 1.000 requisições por hora | Produção com tráfego leve |
+| **business** | \`limit-req\`: 50 req/s, e \`limit-count\`: 1.000.000 por dia | Tráfego moderado |
 
 **Conceitos principais:**
 
-- **ID do plano** — identificador único (ex: \`plan-free\`, \`plan-business\`)
-- **Descrição** — texto explicativo do plano
-- **Plugins** — políticas aplicadas a todos os membros do grupo (rate-limit, etc.)
-- **Membros** — aplicações (consumers) vinculadas ao plano`,
+- **ID do plano** — identificador com letras, dígitos, \`-\` e \`_\` (ex: \`plan-free\`). Use o mesmo ID em todos os ambientes.
+- **Descrição** — texto exibido no console e no portal.
+- **Políticas** — plugins aplicados a cada membro do plano.
+- **Membros** — aplicações atribuídas ao plano à mão ou por uma assinatura aprovada.
+
+Criar ou editar um plano exige a permissão \`consumers:write\`.`,
         },
         {
           id: "como-funciona",
           title: "Como Funciona",
-          body: `Quando uma aplicação está vinculada a um plano, as políticas do plano são aplicadas **antes** das políticas individuais da aplicação.
+          body: `Para aplicar as políticas do plano, o gateway precisa identificar a aplicação antes de combinar as políticas do consumidor com as da rota. A autenticação pode vir de uma regra global, de um fluxo \`pre\` ou da própria rota. Uma autenticação feita somente no fluxo \`post\` ocorre depois dessa combinação.
 
-**Ordem de execução:**
+**Quando o mesmo plugin está em vários lugares**, a configuração do consumidor prevalece sobre a do plano, e a do plano prevalece sobre a da rota. Por exemplo, um \`limit-count\` no plano substitui o \`limit-count\` da rota para os membros do plano.
 
-1. Políticas globais (Global Policies)
-2. Políticas do **plano** (consumer group)
-3. Políticas da **rota** (API flow)
-4. Políticas da **aplicação** (consumer)
+Um membro que aponta para um plano inexistente recebe 503.`,
+        },
+        {
+          id: "quem-conta",
+          title: "Como o Gateway Conta as Requisições",
+          body: `Dentro da política do plano, a **chave** (\`key\`) do plugin determina quais requisições usam o mesmo contador.
 
-Isso significa que um rate limit no plano afeta **todas** as aplicações do grupo de forma compartilhada. Por exemplo, se o plano "Free" tem limite de 100 req/hora e 3 aplicações estão nele, as 3 juntas não podem exceder 100 requisições por hora.
+- \`remote_addr\` — o endereço IP do cliente. É o valor que o console sugere. Aplicações atrás do mesmo endereço dividem o mesmo limite.
+- \`consumer_name\` — a aplicação autenticada. Cada membro do plano tem o seu contador.
 
-> **Dica:** Para limites individuais por aplicação, configure o rate-limit diretamente na aplicação, não no plano.`,
+O \`limit-req\` exige uma \`key\`. No \`limit-count\` com uma única janela, sem \`key\` vale \`remote_addr\`.
+
+Com \`consumer_name\`, as requisições da mesma aplicação se somam entre as rotas que usam a mesma política do plano. Para cotas independentes, configure o limite em cada rota, sem um grupo de contadores compartilhado nem uma política do plano ou do consumidor que o substitua.
+
+**Onde o contador fica:**
+
+- Com \`policy: local\`, cada instância do gateway tem os seus contadores. É a única política do \`limit-req\` e do \`limit-conn\`.
+- Para uma cota dividida entre as instâncias, use uma política Redis do \`limit-count\`.
+
+\`\`\`json
+{
+  "limit-count": {
+    "count": 10000,
+    "time_window": 86400,
+    "key": "consumer_name",
+    "rejected_code": 429
+  }
+}
+\`\`\`
+
+Esse exemplo permite a cada aplicação 10.000 requisições por janela de 24 horas, em cada instância do gateway.
+
+> **Atenção:** Trocar a chave altera quais requisições dividem o limite. Revise as cotas dos planos em uso antes da mudança.`,
         },
       ],
     },
@@ -61,35 +87,36 @@ Isso significa que um rate limit no plano afeta **todas** as aplicações do gru
       slug: "configurando-planos",
       title: "Configurando Planos",
       description:
-        "Crie planos com rate limiting e vincule aplicações para controlar o acesso às APIs.",
+        "Crie planos, atribua aplicações e entenda como mudanças e exclusões chegam ao gateway.",
       icon: "Settings",
-      tags: ["planos", "configuração", "rate-limit", "criação"],
+      tags: ["planos", "configuração", "rate-limit", "criação", "exclusão"],
       content: [
         {
           id: "criando-plano",
           title: "Criando um Plano",
-          body: `Para criar um novo plano:
+          body: `Para criar um plano:
 
 1. Acesse **Planos** no menu lateral
 2. Clique em **Novo Plano**
-3. Preencha o formulário:
-   - **ID** — identificador único (ex: \`plan-starter\`)
-   - **Descrição** — o que o plano oferece
-4. Configure as políticas desejadas (rate-limit, etc.)
-5. Salve o plano
+3. Em **Nome**, informe o ID do plano. Preencha a **Descrição** se desejar.
+4. Adicione as políticas desejadas
+5. Clique em **Criar Plano**.
 
-**Exemplo de configuração com rate-limit:**
+Crie o plano em cada ambiente onde as APIs que o oferecem estão publicadas, com o mesmo ID.
+
+**Exemplo com uma cota por aplicação:**
 
 \`\`\`json
 {
   "id": "plan-starter",
-  "desc": "Plano Starter - 1000 req/hora",
+  "desc": "Plano Starter - 1000 req/hora por aplicação",
   "plugins": {
     "limit-count": {
       "count": 1000,
       "time_window": 3600,
+      "key": "consumer_name",
       "rejected_code": 429,
-      "rejected_msg": "Limite do plano excedido. Faça upgrade para continuar."
+      "rejected_msg": "Limite do plano excedido."
     }
   }
 }
@@ -97,41 +124,55 @@ Isso significa que um rate limit no plano afeta **todas** as aplicações do gru
         },
         {
           id: "vinculando-aplicacoes",
-          title: "Vinculando Aplicações",
-          body: `Para vincular uma aplicação a um plano:
+          title: "Atribuindo Aplicações",
+          body: `Há três formas de vincular uma aplicação a um plano.
 
-1. Acesse **Aplicações** no menu lateral
-2. Edite a aplicação desejada
-3. No campo **Plano**, selecione o plano desejado
-4. Salve as alterações
+- **À mão** — em **Aplicações**, edite a aplicação e escolha o **Plano**. Para tirá-la do plano, escolha **Sem plano**.
+- **Assinatura do console** — a aprovação com plano atribui o plano à aplicação nos ambientes de publicação ou, antes da primeira publicação, no ambiente padrão. O backend mantém um plano já atribuído à mão. A aplicação continua usando as próprias credenciais. A assinatura, por si só, não controla o acesso às rotas.
+- **Assinatura do portal** — a aprovação permite ao desenvolvedor gerar a chave. Com a chave emitida, o backend configura uma aplicação própria da assinatura nos ambientes onde a API está publicada.
 
-A aplicação passa a herdar todas as políticas do plano imediatamente. Você pode verificar o plano atual de cada aplicação na lista de aplicações (coluna "Plano").
+A aplicação usa o mesmo plano em todas as rotas que a identificam nessa etapa do processamento. As mudanças entram em vigor quando o gateway recebe a nova configuração. A cada minuto, o backend tenta sincronizar as atribuições pendentes das assinaturas.`,
+        },
+        {
+          id: "excluindo-plano",
+          title: "Excluindo um Plano",
+          body: `Um plano não pode ser excluído enquanto houver aplicações nele. O diálogo mostra a contagem e desabilita a confirmação nesse caso.
 
-**Removendo do plano:**
+1. Para as aplicações atribuídas à mão, escolha outro plano ou **Sem plano**.
+2. Suspenda ou revogue as assinaturas que ainda atribuem o plano e aguarde a atualização dos ambientes. Se várias assinaturas mantêm o vínculo, trate todas.
+3. Exclua o plano.
 
-Para desvincular, edite a aplicação e remova a seleção do plano. As políticas do plano deixam de ser aplicadas imediatamente.`,
+Tirar um plano da oferta de uma API impede novos pedidos dele, mas não encerra as assinaturas ativas.`,
+        },
+        {
+          id: "portal",
+          title: "Planos no Portal do Desenvolvedor",
+          body: `O portal mostra o nome (ou o ID), a descrição e até três números de cada plano:
+
+| No portal | Vem de |
+|-----------|--------|
+| Requisições por segundo | A parte inteira de \`limit-req.rate\`; sem ela, \`limit-count.count\` com \`time_window: 1\` |
+| Cota diária | \`limit-count.count\` com \`time_window: 86400\` |
+| Cota mensal | \`limit-count.count\` com uma janela de 28 a 31 dias, em segundos |
+
+O portal indica “Limite de taxa não informado”, “Cota diária não informada” ou “Cota mensal não informada” quando falta o respectivo número. Uma taxa abaixo de uma requisição por segundo pode valer sem aparecer no cartão.`,
         },
         {
           id: "boas-praticas",
           title: "Boas Práticas",
           body: `**Nomenclatura:**
 - Use IDs descritivos: \`plan-free\`, \`plan-pro\`, \`plan-enterprise\`
-- Inclua limites na descrição para fácil referência
+- Inclua os limites na descrição, que o portal exibe
 
-**Rate Limiting:**
-- Defina limites realistas baseados na capacidade do seu backend
-- Use \`limit-count\` para limites por janela de tempo (mais previsível)
-- Considere \`limit-req\` para controle de burst (mais granular)
+**Limites:**
+- Defina limites realistas para a capacidade do seu backend
+- Use \`consumer_name\` como chave quando cada aplicação deve ter o seu limite
+- Use \`limit-count\` para cotas por janela de tempo e \`limit-req\` para controle de taxa e burst
+- Mantenha as políticas iguais em todos os ambientes, para que o portal mostre o que os desenvolvedores recebem
 
-**Monitoramento:**
-- Acompanhe as métricas de cada plano via analytics
-- Configure alertas para planos próximos do limite
-- Revise periodicamente se os limites estão adequados
-
-**Migração entre planos:**
-- Altere o plano da aplicação a qualquer momento
-- A mudança é imediata — novos limites passam a valer instantaneamente
-- Sem downtime ou interrupção de serviço`,
+**Mudança de plano:**
+- Revise os limites antes de mudar a chave de um plano em uso
+- Confirme no console que as atualizações dos ambientes terminaram`,
         },
       ],
     },

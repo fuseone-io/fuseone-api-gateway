@@ -31,9 +31,10 @@ import {
   SelectValue,
 } from "@/components/ui/select"
 import { PageHeader } from "@/components/page-header"
-import { api } from "@/lib/api-client"
+import { api, resourceFields, resourceValue } from "@/lib/api-client"
 import type { APISIXSSL } from "@/types/apisix"
 
+const DEFAULT_PROTOCOLS = ["TLSv1.2", "TLSv1.3"]
 const TLS_PROTOCOLS = [
   { value: "TLSv1.1", label: "TLS 1.1", deprecated: true },
   { value: "TLSv1.2", label: "TLS 1.2", deprecated: false },
@@ -89,7 +90,7 @@ export default function SSLDetailPage() {
   const [skipUriInput, setSkipUriInput] = useState("")
 
   // Settings
-  const [protocols, setProtocols] = useState<string[]>(["TLSv1.2", "TLSv1.3"])
+  const [protocols, setProtocols] = useState<string[]>(DEFAULT_PROTOCOLS)
   const [enabled, setEnabled] = useState(true)
 
   useEffect(() => {
@@ -99,19 +100,19 @@ export default function SSLDetailPage() {
   const loadData = async () => {
     setLoading(true)
     try {
-      const data = (await api.getResource("ssls", id)) as APISIXSSL
+      const data = resourceValue<APISIXSSL>(await api.getResource("ssls", id))
       setSslData(data)
       setCertType(data.type || "server")
       setCert(data.cert || "")
-      setKey(data.key || "")
-      setSnis(data.snis || [])
-      setEnabled(data.status === 1)
-      setProtocols(data.ssl_protocols || ["TLSv1.2", "TLSv1.3"])
+      setKey("")
+      setSnis(Array.from(new Set([...(data.snis ?? []), ...(data.sni ? [data.sni] : [])])))
+      setEnabled(data.status !== 0)
+      setProtocols(data.ssl_protocols || DEFAULT_PROTOCOLS)
 
       if (data.client?.ca) {
         setEnableMtls(true)
         setClientCA(data.client.ca)
-        setVerifyDepth(data.client.depth || 1)
+        setVerifyDepth(data.client.depth ?? 1)
         setSkipUris(data.client.skip_mtls_uri_regex || [])
       }
     } catch (err) {
@@ -154,8 +155,16 @@ export default function SSLDetailPage() {
   }
 
   const handleSave = async () => {
+    if (!sslData) return
     if (!cert.trim()) {
       toast.error(t("validation.certRequired"))
+      return
+    }
+    // The server can carry over the sealed alternate keys only if cert
+    // and certs are byte-identical. This form has just one key input.
+    const unchanged = cert.trim() === sslData.cert?.trim()
+    if (sslData.certs?.length && !unchanged) {
+      toast.error(t("validation.multipleCertificates"))
       return
     }
     if (!key.trim()) {
@@ -174,19 +183,23 @@ export default function SSLDetailPage() {
     setSaving(true)
     try {
       await api.updateResource("ssls", id, {
-        cert: cert.trim(),
+        ...resourceFields(sslData),
+        cert: unchanged ? sslData.cert : cert.trim(),
+        keys: undefined,
+        sni: undefined,
         key: key.trim(),
         snis,
         type: certType,
         client: enableMtls
           ? {
+              ...sslData.client,
               ca: clientCA.trim(),
               depth: verifyDepth,
               skip_mtls_uri_regex:
                 skipUris.length > 0 ? skipUris : undefined,
             }
           : undefined,
-        ssl_protocols: protocols.length > 0 ? protocols : undefined,
+        ssl_protocols: protocols !== DEFAULT_PROTOCOLS && protocols.length ? protocols : undefined,
         status: enabled ? 1 : 0,
       })
       toast.success(t("toasts.saved"))
@@ -432,11 +445,11 @@ export default function SSLDetailPage() {
                   <Label>{t("verifyDepth")}</Label>
                   <Input
                     type="number"
-                    min={1}
+                    min={0}
                     max={10}
                     value={verifyDepth}
                     onChange={(e) =>
-                      setVerifyDepth(parseInt(e.target.value) || 1)
+                      setVerifyDepth(Math.max(0, parseInt(e.target.value || "1", 10)))
                     }
                     className="w-24"
                   />

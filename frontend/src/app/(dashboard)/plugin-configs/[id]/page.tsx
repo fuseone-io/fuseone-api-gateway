@@ -38,7 +38,7 @@ import { PLUGINS, getCategoryMeta } from "@/lib/constants"
 import { PLUGIN_FORM_REGISTRY } from "@/lib/plugin-forms"
 import { PluginFormRenderer } from "@/components/flow/plugin-form-renderer"
 import { PolicyGallery } from "@/components/flow/policy-gallery"
-import { api } from "@/lib/api-client"
+import { api, resourceFields, resourceValue } from "@/lib/api-client"
 import type { APISIXPluginConfig } from "@/types/apisix"
 
 export default function EditPolicyTemplatePage() {
@@ -49,6 +49,7 @@ export default function EditPolicyTemplatePage() {
   const tc = useTranslations("common")
 
   const [loading, setLoading] = useState(true)
+  const [template, setTemplate] = useState<APISIXPluginConfig | null>(null)
   const [notFound, setNotFound] = useState(false)
   const [saving, setSaving] = useState(false)
   const [name, setName] = useState("")
@@ -65,7 +66,8 @@ export default function EditPolicyTemplatePage() {
     api
       .getResource("plugin-configs", id)
       .then((data) => {
-        const tpl = data as APISIXPluginConfig
+        const tpl = resourceValue<APISIXPluginConfig>(data)
+        setTemplate(tpl)
         setName(tpl.desc || "")
         setLabels(tpl.labels || {})
         setPlugins((tpl.plugins as Record<string, Record<string, unknown>>) || {})
@@ -75,6 +77,7 @@ export default function EditPolicyTemplatePage() {
   }, [id])
 
   const handleSave = async () => {
+    if (!template) return
     if (!name.trim()) {
       toast.error(t("nameRequired"))
       return
@@ -86,6 +89,7 @@ export default function EditPolicyTemplatePage() {
     setSaving(true)
     try {
       await api.updateResource("plugin-configs", id, {
+        ...resourceFields(template),
         desc: name.trim(),
         plugins,
         labels: Object.keys(labels).length > 0 ? labels : undefined,

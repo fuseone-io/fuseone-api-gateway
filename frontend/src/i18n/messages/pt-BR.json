@@ -2480,7 +2480,7 @@
     "identityDescription": "Identificação básica para este consumidor de API",
     "nameHint": "Apenas alfanuméricos, hifens e underscores",
     "plan": "Plano",
-    "planDescription": "Atribua um grupo de consumidores para limites de taxa e políticas compartilhadas",
+    "planDescription": "Atribua um grupo de consumidores cujas políticas, como limites de taxa, valem para esta aplicação",
     "planSelectPlaceholder": "Selecione um plano (opcional)",
     "noPlan": "Sem plano",
     "authentication": "Autenticação",
@@ -2577,7 +2577,7 @@
   },
   "plans": {
     "title": "Planos",
-    "description": "Grupos de consumidores com limites de taxa e políticas compartilhadas",
+    "description": "Grupos de consumidores que aplicam políticas comuns, como limites de taxa, a seus membros",
     "newPlan": "Novo Plano",
     "searchPlaceholder": "Buscar planos...",
     "tableHeaders": {
@@ -2590,7 +2590,8 @@
     "createFirst": "Crie seu primeiro plano",
     "deleteDialog": {
       "title": "Excluir Plano",
-      "description": "Tem certeza que deseja excluir este plano? Todos os membros serão desvinculados. Esta ação não pode ser desfeita."
+      "description": "Excluir o plano {name}? Esta ação não pode ser desfeita. Um plano não pode ser excluído enquanto houver aplicações nele: mova para outro plano as aplicações que você atribuiu manualmente e altere as assinaturas que gerenciam as demais.",
+      "hasMembers": "{count, plural, one {# aplicação pertence} other {# aplicações pertencem}} a este plano."
     },
     "toasts": {
       "deleted": "Plano excluído",
@@ -2611,7 +2612,7 @@
       "nameFormat": "O nome deve conter apenas letras, números, hifens e underscores"
     },
     "policies": "Políticas",
-    "policiesDescription": "Políticas compartilhadas aplicadas a todos os membros deste plano",
+    "policiesDescription": "Políticas aplicadas a cada membro deste plano. Um limite conta pela chave definida no plugin: remote_addr conta por endereço IP do cliente, consumer_name por aplicação.",
     "noPolicies": "Nenhuma política configurada",
     "noPoliciesConfigured": "Nenhuma política configurada. Adicione políticas a este plano.",
     "addPolicy": "Adicionar Política",
@@ -2679,6 +2680,7 @@
     "tlsProtocols": "Protocolos TLS",
     "statusHint": "Ativar ou desativar este certificado",
     "validation": {
+      "multipleCertificates": "Este registro inclui vários certificados. Para substituí-los, envie o conjunto com as respectivas chaves pela API administrativa.",
       "certRequired": "O certificado PEM é obrigatório",
       "keyRequired": "A chave privada PEM é obrigatória",
       "sniRequired": "Pelo menos um domínio SNI é obrigatório",

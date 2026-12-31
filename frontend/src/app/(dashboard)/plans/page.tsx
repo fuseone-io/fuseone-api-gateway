@@ -44,14 +44,15 @@ import {
 } from "@/components/ui/alert-dialog"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
-import { api } from "@/lib/api-client"
+import { isEnvironmentChange } from "@/lib/active-environment"
+import { api, ApiError } from "@/lib/api-client"
 import type { APISIXConsumer, APISIXConsumerGroup } from "@/types/apisix"
 
 export default function PlansPage() {
   const t = useTranslations("plans")
   const tc = useTranslations("common")
   const [plans, setPlans] = useState<APISIXConsumerGroup[]>([])
-  const [memberCounts, setMemberCounts] = useState<Record<string, number>>({})
+  const [memberCounts, setMemberCounts] = useState(() => new Map<string, number>())
   const [loading, setLoading] = useState(true)
   const [deleteId, setDeleteId] = useState<string | null>(null)
   const [search, setSearch] = useState("")
@@ -66,9 +67,9 @@ export default function PlansPage() {
       const planItems = (plansData?.list || []).map((n) => n.value as APISIXConsumerGroup)
       const consumerItems = (consumersData?.list || []).map((n) => n.value as APISIXConsumer)
 
-      const counts: Record<string, number> = {}
+      const counts = new Map<string, number>()
       for (const c of consumerItems) {
-        if (c.group_id) counts[c.group_id] = (counts[c.group_id] || 0) + 1
+        if (c.group_id) counts.set(c.group_id, (counts.get(c.group_id) ?? 0) + 1)
       }
       setMemberCounts(counts)
       setPlans(planItems)
@@ -90,11 +91,17 @@ export default function PlansPage() {
       toast.success(t("toasts.deleted"))
       fetchData()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("toasts.failedDelete"))
+      // A refusal keeps the gateway's reason; a failure is told in the
+      // console's words.
+      if (isEnvironmentChange(err)) return
+      toast.error(err instanceof ApiError && err.status >= 400 && err.status < 500 ? err.message : t("toasts.failedDelete"))
     } finally {
       setDeleteId(null)
     }
   }
+
+  // The gateway refuses to delete a plan a consumer belongs to.
+  const deleteMembers = deleteId ? memberCounts.get(deleteId) ?? 0 : 0
 
   const filtered = useMemo(() => {
     if (!search) return plans
@@ -185,7 +192,7 @@ export default function PlansPage() {
                     </Badge>
                   </TableCell>
                   <TableCell className="text-sm">
-                    {t("memberCount", { count: memberCounts[plan.id || ""] || 0 })}
+                    {t("memberCount", { count: memberCounts.get(plan.id || "") ?? 0 })}
                   </TableCell>
                   <TableCell>
                     <DropdownMenu>
@@ -225,10 +232,15 @@ export default function PlansPage() {
             <AlertDialogDescription>
               {t("deleteDialog.description", { name: deleteId || "" })}
             </AlertDialogDescription>
+            {deleteMembers > 0 && (
+              <p className="text-sm text-destructive">
+                {t("deleteDialog.hasMembers", { count: deleteMembers })}
+              </p>
+            )}
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>{tc("cancel")}</AlertDialogCancel>
-            <AlertDialogAction onClick={handleDelete}>{tc("delete")}</AlertDialogAction>
+            <AlertDialogAction onClick={handleDelete} disabled={deleteMembers > 0}>{tc("delete")}</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
