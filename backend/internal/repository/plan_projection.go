@@ -378,6 +378,19 @@ func readProjectionIn(ctx context.Context, tx pgx.Tx, env uuid.UUID) (PlanProjec
 		if keyID == nil {
 			continue
 		}
+		// The effective start is the later of the two starts, and the
+		// end is the earliest of expiry, grace and subscription end.
+		// Keep only intersections with at least one full millisecond
+		// for the gateway, without dropping the subscription itself.
+		if notAfter != nil {
+			first := notBefore.Truncate(time.Millisecond)
+			if first.Before(*notBefore) {
+				first = first.Add(time.Millisecond)
+			}
+			if !first.Before(notAfter.Truncate(time.Millisecond)) {
+				continue
+			}
+		}
 		k := projectedKey{ID: *keyID, Verifier: *verifier, NotBefore: stamp(*notBefore)}
 		if notAfter != nil {
 			s := stamp(*notAfter)
