@@ -135,7 +135,10 @@ func (x *exchange) call(method, path, bearer, env string, body any, want int) re
 	w := httptest.NewRecorder()
 	x.r.ServeHTTP(w, req)
 	if w.Code != want {
-		x.t.Errorf("%s %s: %d, want %d: %s", method, path, w.Code, want, w.Body)
+		x.t.Errorf("%s %s: %d, want %d", method, path, w.Code, want)
+	}
+	if method == "POST" && path == "/api-tokens" && w.Code == 201 && w.Header().Get("Cache-Control") != "no-store" {
+		x.t.Error("the token response requires Cache-Control: no-store")
 	}
 	var sent []byte
 	if json.Valid(raw) {
@@ -200,7 +203,7 @@ func TestEveryOperationAnswersAsTheContractSays(t *testing.T) {
 		token, _ := created["token"].(string)
 		id, _ := created["id"].(string)
 		if !strings.HasPrefix(token, "fogw_") || id == "" {
-			t.Fatalf("created %v", created)
+			t.Fatal("the token response lacks an ID or a secret in the expected format")
 		}
 		x.call("GET", "/api-tokens", admin, "", nil, 200)
 		x.call("GET", "/api-tokens/"+id, admin, "", nil, 200)

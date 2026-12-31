@@ -25,7 +25,7 @@ const (
 	specURL = "file:///openapi-v1.json"
 )
 
-var methods = []string{"get", "post", "put", "patch", "delete"}
+var methods = []string{"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 
 // spec is the contract, read as JSON reads it.
 type spec struct {
@@ -63,6 +63,7 @@ func loadSpec(t *testing.T) *spec {
 	}
 	c := jsonschema.NewCompiler()
 	c.DefaultDraft(jsonschema.Draft2020)
+	c.AssertFormat()
 	if err := c.AddResource(specURL, inst); err != nil {
 		t.Fatalf("the contract cannot be read as schemas: %v", err)
 	}
@@ -195,7 +196,7 @@ func (s *spec) match(method, path string) (operation, bool) {
 func (s *spec) validate(t *testing.T, ref string, body []byte, what string) {
 	t.Helper()
 	if err := s.fits(t, ref, body); err != nil {
-		t.Errorf("%s does not match %s: %v\nbody: %s", what, ref, err, body)
+		t.Errorf("%s does not match %s: %v", what, ref, err)
 	}
 }
 
@@ -225,15 +226,15 @@ func (s *spec) checkExchange(t *testing.T, method, path string, reqBody []byte, 
 	if reqBody != nil {
 		if body := obj(op.Op["requestBody"]); body != nil {
 			if ref, ok := jsonRef(body); ok {
-				if err := s.fits(t, ref, reqBody); err != nil && status < 400 {
-					t.Errorf("%s accepted (%d) a request %s does not admit: %v\nbody: %s", what, status, ref, err, reqBody)
+				if err := s.fits(t, ref, reqBody); err != nil && (status < 400 || status >= 500) {
+					t.Errorf("%s answered %d for a request %s does not admit: %v", what, status, ref, err)
 				}
 			}
 		}
 	}
 	resp, ok := s.response(op, status)
 	if !ok {
-		t.Errorf("%s answered %d, which the contract does not document: %s", what, status, respBody)
+		t.Errorf("%s answered %d, which the contract does not document", what, status)
 		return what
 	}
 	if ref, ok := jsonRef(resp); ok {
