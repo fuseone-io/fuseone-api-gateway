@@ -6,6 +6,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 
+	"github.com/fuseone/api-gateway/internal/middleware"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
 
@@ -99,5 +101,77 @@ func TestDataPlanesAreListedAndRevoked(t *testing.T) {
 	}
 	if got := strings.Join(audit.actions, ","); got != "REVOKE" {
 		t.Fatalf("audit %s", got)
+	}
+}
+
+type fakeCapabilities struct {
+	env  uuid.UUID
+	view *repository.CapabilityView
+	err  error
+}
+
+func (f *fakeCapabilities) Capabilities(_ context.Context, env uuid.UUID) (*repository.CapabilityView, error) {
+	if env != f.env {
+		panic("wrong environment")
+	}
+	return f.view, f.err
+}
+
+func capabilitiesRouter(h *DataPlaneHandler) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/data-planes/capabilities", h.Capabilities)
+	return r
+}
+
+func TestCapabilitiesAreReadForTheSelectedEnvironment(t *testing.T) {
+	selected, env := uuid.New(), uuid.New()
+	view := &repository.CapabilityView{Revision: 7, State: repository.StateOK, Scope: repository.ScopeObservedStreams,
+		Reasons: map[string]int{}, DataPlanes: []repository.DataPlaneCapabilities{{Name: "edge-1", State: repository.StateOK}}}
+	h := NewDataPlaneHandler(&fakeDataPlaneStore{env: env}, fakeRevisions{7},
+		func(_ context.Context, id uuid.UUID) (uuid.UUID, error) {
+			if id != selected {
+				t.Fatalf("selected %s", id)
+			}
+			return env, nil
+		}, &fakeAuditor{}).WithCapabilities(&fakeCapabilities{env: env, view: view})
+	r := gin.New()
+	r.Use(func(c *gin.Context) { c.Set(middleware.EnvironmentIDKey, selected) })
+	r.GET("/data-planes/capabilities", h.Capabilities)
+	w := call(r, "GET", "/data-planes/capabilities", "")
+	var out struct {
+		Data repository.CapabilityView `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if out.Data.State != repository.StateOK || out.Data.Revision != 7 || out.Data.DataPlanes[0].Name != "edge-1" {
+		t.Fatalf("view %+v", out.Data)
+	}
+}
+
+func TestCapabilitiesTellNoInternalError(t *testing.T) {
+	env := uuid.New()
+	h := NewDataPlaneHandler(&fakeDataPlaneStore{env: env}, fakeRevisions{7},
+		func(context.Context, uuid.UUID) (uuid.UUID, error) { return env, nil }, &fakeAuditor{}).
+		WithCapabilities(&fakeCapabilities{env: env, err: errors.New("pq: relation secret_detail")})
+	w := call(capabilitiesRouter(h), "GET", "/data-planes/capabilities", "")
+	var out struct {
+		Data repository.CapabilityView `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != http.StatusOK || out.Data.State != repository.StateUnknown ||
+		out.Data.Reasons[repository.ReasonRegistryUnavailable] != 1 || strings.Contains(w.Body.String(), "secret_detail") {
+		t.Fatalf("registry error: %d %s", w.Code, w.Body)
+	}
+
+	broken := NewDataPlaneHandler(&fakeDataPlaneStore{env: env}, fakeRevisions{7},
+		func(context.Context, uuid.UUID) (uuid.UUID, error) {
+			return uuid.Nil, errors.New("dial tcp secret_host")
+		},
+		&fakeAuditor{}).WithCapabilities(&fakeCapabilities{env: env})
+	w = call(capabilitiesRouter(broken), "GET", "/data-planes/capabilities", "")
+	if w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "secret_host") {
+		t.Fatalf("environment error: %d %s", w.Code, w.Body)
 	}
 }
