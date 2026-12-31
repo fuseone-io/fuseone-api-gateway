@@ -6,6 +6,545 @@
 //! read strictly and checked as one set, and the access lease that lets a
 //! data plane admit calls to adhered APIs.
 
+use arc_swap::ArcSwapOption;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+/// What a data plane announces when it enforces plans.
+pub const CAPABILITY: &str = "api-plans";
+
+/// Taken from the end of a lease: a call is admitted only while the clock
+/// plus this margin is before the end.
+pub const ADMISSION_MARGIN_MS: i64 = 60_000;
+
+/// The most this node's clock may differ from the control plane's when a
+/// lease arrives. Beyond it the error bound of the clock is unknown: the
+/// lease is not taken until the clock is synchronized.
+pub const MAX_CLOCK_ERROR_MS: i64 = 60_000;
+
+/// The (control plane revision, access generation) a snapshot is of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Pair {
+    pub revision: u64,
+    pub generation: u64,
+}
+
+/// How a plan selects its callers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Security {
+    ApiKey,
+    Keyless,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    Published,
+    Deprecated,
+}
+
+/// What reaches the upstream in `Authorization`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamAuthorization {
+    Reserved,
+    Passthrough,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRef {
+    pub plan_id: Uuid,
+    pub revision: i64,
+}
+
+/// `plan_manifests`: one per API deployed in plans mode, even with no
+/// effective plan (a deliberate closure).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub id: Uuid,
+    pub deployment_id: Uuid,
+    pub deployment_revision: i64,
+    pub key_header: String,
+    pub key_query: Option<String>,
+    pub upstream_authorization: UpstreamAuthorization,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub previous_key_headers: Vec<String>,
+    pub filter: Value,
+    #[serde(deserialize_with = "null_as_empty")]
+    pub plans: Vec<PlanRef>,
+}
+
+/// `plans`: one per deployed (plan, revision) still in force.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Plan {
+    pub id: Uuid,
+    pub revision: i64,
+    pub api_id: Uuid,
+    pub security: Security,
+    pub status: Status,
+    pub filter: Value,
+    pub flows: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessRow {
+    id: Uuid,
+    plan_id: Uuid,
+    application_id: Uuid,
+    api_id: Uuid,
+    #[serde(deserialize_with = "null_as_empty")]
+    keys: Vec<KeyRow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeyRow {
+    id: Uuid,
+    verifier: String,
+    not_before: String,
+    not_after: Option<String>,
+}
+
+fn null_as_empty<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(d)?.unwrap_or_default())
+}
+
+/// A key of an effective subscription, by the digest of the key.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeyEntry {
+    pub id: Uuid,
+    pub subscription: Uuid,
+    pub application: Uuid,
+    pub plan: Uuid,
+    pub api: Uuid,
+    /// Its interval, in ms since the epoch; the end is exclusive.
+    pub not_before_ms: i64,
+    pub not_after_ms: Option<i64>,
+}
+
+/// The plan kinds of one snapshot, checked as one set.
+#[derive(Debug, Default)]
+pub struct PlanSet {
+    manifests: HashMap<Uuid, Manifest>,
+    plans: HashMap<Uuid, Plan>,
+    keys: HashMap<[u8; 32], KeyEntry>,
+}
+
+/// The verifier the backend keeps of a key.
+pub fn verifier_of(token: &str) -> String {
+    format!("sha256:v1:{}", hex(&openssl::sha::sha256(token.as_bytes())))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn digest_of(verifier: &str) -> Option<[u8; 32]> {
+    let h = verifier.strip_prefix("sha256:v1:")?;
+    if h.len() != 64
+        || !h
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(&h[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+/// A strict RFC 3339 time with a date, a time and a zone, in ms.
+fn instant_ms(v: &str) -> Option<i64> {
+    let (date, rest) = v.split_once('T')?;
+    if date.len() != 10 || !rest.contains([':']) {
+        return None;
+    }
+    let zoned = rest.ends_with('Z') || {
+        let tail = rest.get(rest.len().saturating_sub(6)..)?;
+        (tail.starts_with('+') || tail.starts_with('-')) && tail.as_bytes()[3] == b':'
+    };
+    if !zoned {
+        return None;
+    }
+    crate::logstore::layout::parse_time(v).map(|ns| ns.div_euclid(1_000_000))
+}
+
+fn rows<'a, T: Deserialize<'a>>(
+    kind: &str,
+    values: &'a [Value],
+    errors: &mut Vec<String>,
+) -> Vec<T> {
+    values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| {
+            let name = v
+                .get("id")
+                .and_then(Value::as_str)
+                .map_or_else(|| format!("#{i}"), str::to_string);
+            T::deserialize(v)
+                .map_err(|e| errors.push(format!("{kind} {name}: {e}")))
+                .ok()
+        })
+        .collect()
+}
+
+impl PlanSet {
+    /// Reads the three kinds and checks they hold together. Any error makes
+    /// the whole set unusable; each names the kind it was found in.
+    pub fn build(
+        manifests: &[Value],
+        plans: &[Value],
+        access: &[Value],
+    ) -> Result<PlanSet, Vec<String>> {
+        let mut errors = Vec::new();
+        let mut set = PlanSet::default();
+        for p in rows::<Plan>("plans", plans, &mut errors) {
+            let id = p.id;
+            if set.plans.insert(id, p).is_some() {
+                errors.push(format!("plans {id}: listed twice"));
+            }
+        }
+        let mut referenced = HashSet::new();
+        for m in rows::<Manifest>("plan_manifests", manifests, &mut errors) {
+            let id = m.id;
+            let name = m.key_header.trim();
+            if name.is_empty() || name.bytes().any(|b| !b.is_ascii_graphic() || b == b':') {
+                errors.push(format!(
+                    "plan_manifests {id}: key_header is not a header name"
+                ));
+            }
+            if m.key_query.as_deref().is_some_and(|q| q.trim().is_empty()) {
+                errors.push(format!("plan_manifests {id}: key_query is empty"));
+            }
+            for r in &m.plans {
+                match set.plans.get(&r.plan_id) {
+                    None => errors.push(format!(
+                        "plan_manifests {id}: plan {} is not in the set",
+                        r.plan_id
+                    )),
+                    Some(p) if p.revision != r.revision => errors.push(format!(
+                        "plan_manifests {id}: plan {} is at revision {}, not {}",
+                        r.plan_id, p.revision, r.revision
+                    )),
+                    Some(_) => {}
+                }
+                if !referenced.insert(r.plan_id) {
+                    errors.push(format!(
+                        "plan_manifests {id}: plan {} named twice",
+                        r.plan_id
+                    ));
+                }
+            }
+            if set.manifests.insert(id, m).is_some() {
+                errors.push(format!("plan_manifests {id}: listed twice"));
+            }
+        }
+        for (id, p) in &set.plans {
+            match set.manifests.get(&p.api_id) {
+                Some(m) if m.plans.iter().any(|r| r.plan_id == *id) => {}
+                Some(_) | None => errors.push(format!("plans {id}: in no manifest of its API")),
+            }
+        }
+        for a in rows::<AccessRow>("plan_access", access, &mut errors) {
+            let id = a.id;
+            let Some(plan) = set.plans.get(&a.plan_id) else {
+                errors.push(format!(
+                    "plan_access {id}: plan {} is not in the set",
+                    a.plan_id
+                ));
+                continue;
+            };
+            if plan.api_id != a.api_id {
+                errors.push(format!("plan_access {id}: not of the API of its plan"));
+                continue;
+            }
+            if plan.security != Security::ApiKey {
+                errors.push(format!("plan_access {id}: its plan takes no key"));
+                continue;
+            }
+            for k in a.keys {
+                let Some(digest) = digest_of(&k.verifier) else {
+                    errors.push(format!(
+                        "plan_access {id}: key {}: not a sha256:v1 verifier",
+                        k.id
+                    ));
+                    continue;
+                };
+                let Some(not_before_ms) = instant_ms(&k.not_before) else {
+                    errors.push(format!(
+                        "plan_access {id}: key {}: not_before is not an RFC 3339 time",
+                        k.id
+                    ));
+                    continue;
+                };
+                let not_after_ms = match k.not_after.as_deref().map(instant_ms) {
+                    None => None,
+                    Some(Some(t)) if t > not_before_ms => Some(t),
+                    Some(Some(_)) => {
+                        errors.push(format!(
+                            "plan_access {id}: key {}: ends before it starts",
+                            k.id
+                        ));
+                        continue;
+                    }
+                    Some(None) => {
+                        errors.push(format!(
+                            "plan_access {id}: key {}: not_after is not an RFC 3339 time",
+                            k.id
+                        ));
+                        continue;
+                    }
+                };
+                let entry = KeyEntry {
+                    id: k.id,
+                    subscription: id,
+                    application: a.application_id,
+                    plan: a.plan_id,
+                    api: a.api_id,
+                    not_before_ms,
+                    not_after_ms,
+                };
+                if set.keys.insert(digest, entry).is_some() {
+                    errors.push(format!(
+                        "plan_access {id}: key {}: the same key is listed twice",
+                        k.id
+                    ));
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(set)
+        } else {
+            Err(errors)
+        }
+    }
+
+    pub fn manifest(&self, api: &Uuid) -> Option<&Manifest> {
+        self.manifests.get(api)
+    }
+
+    pub fn plan(&self, id: &Uuid) -> Option<&Plan> {
+        self.plans.get(id)
+    }
+
+    /// The effective key a caller presented, by its digest.
+    pub fn key(&self, token: &str) -> Option<&KeyEntry> {
+        self.keys.get(&openssl::sha::sha256(token.as_bytes()))
+    }
+}
+
+/// An access lease as the control plane grants it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Grant {
+    pub environment_id: String,
+    pub config_revision: u64,
+    pub access_generation: u64,
+    pub issued_at_unix_ms: i64,
+    pub not_after_unix_ms: i64,
+}
+
+impl Grant {
+    pub fn pair(&self) -> Pair {
+        Pair {
+            revision: self.config_revision,
+            generation: self.access_generation,
+        }
+    }
+}
+
+/// A lease this node took: the grant, and the monotonic bound that counts
+/// from when it was taken.
+#[derive(Debug)]
+pub struct Lease {
+    grant: Grant,
+    /// When it was taken, on the wall clock (ms) and the monotonic one.
+    taken_at_ms: i64,
+    taken: Instant,
+    /// How long after `taken` it lasts, in ms.
+    budget_ms: i64,
+}
+
+pub fn wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+impl Lease {
+    /// A lease just received from the control plane. Refused when this
+    /// clock is further from the control plane's than the bound.
+    pub fn live(grant: Grant, now_ms: i64, now: Instant) -> Result<Lease, String> {
+        if grant.not_after_unix_ms <= grant.issued_at_unix_ms {
+            return Err("the lease ends before it starts".into());
+        }
+        let off = now_ms - grant.issued_at_unix_ms;
+        if off.abs() > MAX_CLOCK_ERROR_MS {
+            return Err(format!(
+                "this clock is {} s off the control plane's: synchronize it",
+                off / 1000
+            ));
+        }
+        let budget_ms = grant.not_after_unix_ms - grant.issued_at_unix_ms;
+        Ok(Lease {
+            grant,
+            taken_at_ms: now_ms,
+            taken: now,
+            budget_ms,
+        })
+    }
+
+    /// A lease read from the cache, received at `received_ms`. The time
+    /// spent offline is known only from the wall clock: one earlier than
+    /// the receipt cannot be trusted.
+    pub fn cached(
+        grant: Grant,
+        received_ms: i64,
+        now_ms: i64,
+        now: Instant,
+    ) -> Result<Lease, String> {
+        if grant.not_after_unix_ms <= grant.issued_at_unix_ms {
+            return Err("the lease ends before it starts".into());
+        }
+        if now_ms < received_ms {
+            return Err(
+                "this clock is earlier than when the lease was received: synchronize it".into(),
+            );
+        }
+        let budget_ms = grant.not_after_unix_ms - now_ms;
+        Ok(Lease {
+            grant,
+            taken_at_ms: received_ms,
+            taken: now,
+            budget_ms,
+        })
+    }
+
+    pub fn grant(&self) -> &Grant {
+        &self.grant
+    }
+
+    /// When it was received, on the wall clock (ms).
+    pub fn received_at_ms(&self) -> i64 {
+        self.taken_at_ms
+    }
+
+    /// Whether a new call is admitted at this time: before the end less the
+    /// margin, by the wall clock and by the time since it was taken.
+    pub fn admits(&self, now_ms: i64, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.taken).as_millis() as i64;
+        now_ms + ADMISSION_MARGIN_MS < self.grant.not_after_unix_ms
+            && elapsed + ADMISSION_MARGIN_MS < self.budget_ms
+    }
+
+    pub fn admits_now(&self) -> bool {
+        self.admits(wall_ms(), Instant::now())
+    }
+}
+
+/// What a compiled snapshot knows of plans.
+#[derive(Debug)]
+pub enum PlanState {
+    /// The snapshot carries no plan kinds.
+    Absent,
+    Ready(PlanSet),
+    /// The plan kinds do not hold together: nothing they protect is served.
+    Broken,
+}
+
+/// The plan state of a compiled snapshot and the lease of its pair, which
+/// a renewal replaces without a new build.
+#[derive(Debug)]
+pub struct Access {
+    pair: Option<Pair>,
+    state: PlanState,
+    lease: ArcSwapOption<Lease>,
+}
+
+impl Default for Access {
+    fn default() -> Self {
+        Access {
+            pair: None,
+            state: PlanState::Absent,
+            lease: ArcSwapOption::empty(),
+        }
+    }
+}
+
+impl Access {
+    pub fn compile(s: &crate::config::Snapshot, warnings: &mut Vec<String>) -> Access {
+        let state = match (&s.plan_manifests, &s.plans, &s.plan_access) {
+            (None, None, None) => PlanState::Absent,
+            (Some(m), Some(p), Some(a)) => match PlanSet::build(m, p, a) {
+                Ok(set) => PlanState::Ready(set),
+                Err(errors) => {
+                    warnings.extend(errors);
+                    PlanState::Broken
+                }
+            },
+            _ => {
+                warnings.push("plan kinds: the snapshot holds only some of them".into());
+                PlanState::Broken
+            }
+        };
+        Access {
+            pair: s.access_pair,
+            state,
+            lease: ArcSwapOption::empty(),
+        }
+    }
+
+    pub fn pair(&self) -> Option<Pair> {
+        self.pair
+    }
+
+    pub fn state(&self) -> &PlanState {
+        &self.state
+    }
+
+    /// Whether the plan set is whole.
+    pub fn ready(&self) -> bool {
+        matches!(self.state, PlanState::Ready(_))
+    }
+
+    /// Installs `lease` when it is of this snapshot's pair (or clears it).
+    /// Returns whether it was installed.
+    pub fn install(&self, lease: Option<Arc<Lease>>) -> bool {
+        match lease {
+            Some(l) if Some(l.grant.pair()) != self.pair => false,
+            l => {
+                self.lease.store(l);
+                true
+            }
+        }
+    }
+
+    pub fn lease(&self) -> Option<Arc<Lease>> {
+        self.lease.load_full()
+    }
+
+    /// Whether a new call to an adhered API is admitted now: a whole plan
+    /// set and a lease of its pair still in force.
+    pub fn admits_now(&self) -> bool {
+        self.ready() && self.lease.load().as_ref().is_some_and(|l| l.admits_now())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

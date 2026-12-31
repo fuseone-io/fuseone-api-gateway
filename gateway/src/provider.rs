@@ -104,6 +104,7 @@ impl Source {
                     lists: Vec::new(),
                     protos: parse_admin_list(&protos)?,
                     stream_routes: parse_admin_list(&stream_routes)?,
+                    ..Snapshot::default()
                 })
             }
             Source::ControlPlane(_) => Err("the control plane streams, it is not polled".into()),
