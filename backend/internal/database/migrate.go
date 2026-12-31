@@ -33,6 +33,11 @@ func RunMigrations(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger) 
 // the install began. Only the transaction introducing the engine column
 // can consume this mark to set the seed's initial engine.
 func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before string) error {
+	return migrateFS(ctx, pool, logger, migrations.FS, before)
+}
+
+// migrateFS is migrate with the migrations of fsys.
+func migrateFS(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, fsys fs.FS, before string) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquiring a connection for migrations: %w", err)
@@ -64,7 +69,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before
 		return err
 	}
 
-	entries, err := fs.ReadDir(migrations.FS, ".")
+	entries, err := fs.ReadDir(fsys, ".")
 	if err != nil {
 		return fmt.Errorf("reading migrations directory: %w", err)
 	}
@@ -92,7 +97,7 @@ func migrate(ctx context.Context, pool *pgxpool.Pool, logger *zap.Logger, before
 			continue
 		}
 
-		content, err := fs.ReadFile(migrations.FS, fileName)
+		content, err := fs.ReadFile(fsys, fileName)
 		if err != nil {
 			return fmt.Errorf("reading migration %s: %w", fileName, err)
 		}

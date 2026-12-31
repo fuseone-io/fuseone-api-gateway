@@ -81,7 +81,7 @@ func reviewRoute(t *testing.T, ctx context.Context, w *repository.GatewayConfigR
 	}
 }
 
-func reviewSnap(t *testing.T, snap repository.ConfigSnapshot, want int64) {
+func reviewSnap(t *testing.T, snap Snapshot, want int64) {
 	t.Helper()
 	var doc struct{ Routes []struct{ URI string } }
 	if err := json.Unmarshal(snap.JSON, &doc); err != nil || snap.Revision != want || len(doc.Routes) != 1 || doc.Routes[0].URI != fmt.Sprintf("/v%d", want) {
