@@ -68,7 +68,16 @@ export const useServiceAccountStore = create<ServiceAccountState>()((set, get) =
     set({ accountId, tokens: [], tokensLoading: true, tokensFailed: false })
     try {
       const tokens = await api.listServiceAccountTokens(accountId)
-      if (mine === tokenListing) set({ tokens, tokensLoading: false })
+      if (mine !== tokenListing) return
+      // Loading cleared the previous rows. Any rows now present were issued
+      // after this GET began and may already have been revoked locally.
+      set((s) => {
+        const recent = new Set(s.tokens.map((token) => token.id))
+        return {
+          tokens: [...s.tokens, ...tokens.filter((token) => !recent.has(token.id))],
+          tokensLoading: false,
+        }
+      })
     } catch {
       if (mine === tokenListing) set({ tokensLoading: false, tokensFailed: true })
     }

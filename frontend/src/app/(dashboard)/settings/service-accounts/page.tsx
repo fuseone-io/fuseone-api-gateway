@@ -145,16 +145,16 @@ export default function ServiceAccountsContent() {
     )
   }
   const perms = me.permissions ?? []
-  if (!holds(perms, READ)) return <p className="text-sm">{t("notAllowed")}</p>
-
+  const canRead = holds(perms, READ)
   const canWrite = holds(perms, WRITE)
+  if (!canRead && !canWrite) return <p className="text-sm">{t("notAllowed")}</p>
   // Older servers only return permissions. An explicit empty grant stays empty.
   const issuer = me.api_token_grants ?? perms
   // A draft, a dialog and the tokens belong to exactly one account.
-  return accountId ? (
+  return canRead && accountId ? (
     <AccountDetail key={accountId} id={accountId} canWrite={canWrite} issuer={issuer} assignable={assignable} />
   ) : (
-    <AccountList canWrite={canWrite} assignable={assignable} />
+    <AccountList canRead={canRead} canWrite={canWrite} assignable={assignable} />
   )
 }
 
@@ -171,7 +171,7 @@ function useAccountLink() {
   }
 }
 
-function AccountList({ canWrite, assignable }: { canWrite: boolean; assignable: Assignable }) {
+function AccountList({ canRead, canWrite, assignable }: { canRead: boolean; canWrite: boolean; assignable: Assignable }) {
   const t = useTranslations("settings.serviceAccounts")
   const accounts = useServiceAccountStore((s) => s.accounts)
   const loading = useServiceAccountStore((s) => s.loading)
@@ -181,8 +181,8 @@ function AccountList({ canWrite, assignable }: { canWrite: boolean; assignable: 
   const [creating, setCreating] = useState(false)
 
   useEffect(() => {
-    void load()
-  }, [load])
+    if (canRead) void load()
+  }, [canRead, load])
 
   return (
     <div className="space-y-6">
@@ -199,7 +199,9 @@ function AccountList({ canWrite, assignable }: { canWrite: boolean; assignable: 
         )}
       </div>
 
-      {failed ? (
+      {!canRead ? (
+        <p className="text-sm text-muted-foreground">{t("createOnly")}</p>
+      ) : failed ? (
         <div role="alert" className="space-y-2 text-sm">
           <p>{t("loadFailed")}</p>
           <Button variant="outline" size="sm" onClick={() => void load()}>{t("retry")}</Button>
@@ -261,7 +263,7 @@ function AccountList({ canWrite, assignable }: { canWrite: boolean; assignable: 
           assignable={assignable}
           onCreated={(created) => {
             setCreating(false)
-            open(created.id)
+            if (canRead) open(created.id)
           }}
           onClose={() => setCreating(false)}
         />
@@ -469,12 +471,19 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
     setRoleId(a.role_id)
   }
 
+  // The console also serves a literal /roles route at this level.
+  const reserved = id === "roles" || id === "." || id === ".."
   useEffect(() => {
+    if (reserved) return
     let live = true
     api
       .getServiceAccount(id)
       .then((a) => {
         if (!live) return
+        if (!a?.id) {
+          setState("missing")
+          return
+        }
         adopt(a)
         setState("ready")
       })
@@ -483,7 +492,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
     return () => {
       live = false
     }
-  }, [id, attempt, loadTokens])
+  }, [id, attempt, loadTokens, reserved])
 
   const backLink = (
     <Button variant="link" size="sm" className="px-0 h-auto text-xs" onClick={() => back(null)}>
@@ -492,7 +501,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
     </Button>
   )
 
-  if (state === "missing") {
+  if (reserved || state === "missing") {
     return <div className="space-y-2">{backLink}<p className="text-sm">{t("notFound")}</p></div>
   }
   if (state === "failed") {
@@ -558,7 +567,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
   }
 
   const act = (what: Exclude<Confirming, null>) => {
-    if (busy.current) return
+    if (busy.current || (what === "retire" && live > 0)) return
     busy.current = true
     setActing(true)
     const request =
@@ -567,12 +576,21 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
         : api.updateServiceAccount(account.id, { status: what === "suspend" ? "suspended" : "active" })
     request
       .then((a) => {
-        // Only the state changes here: a draft of the other fields stays.
+        // The response can include another manager's edits. Preserve only
+        // fields we actually drafted, or a later PATCH would undo those edits.
         setAccount(a)
+        if (changes?.display_name === undefined) setDisplayName(a.display_name)
+        if (changes?.description === undefined) setDescription(a.description)
+        if (changes?.role_id === undefined) setRoleId(a.role_id)
         upsert(a)
         toast.success(t(what === "suspend" ? "suspendedToast" : what === "reactivate" ? "reactivatedToast" : "retiredToast"))
       })
-      .catch((err) => toast.error(refusal(t, err)))
+      .catch((err) => {
+        toast.error(refusal(t, err))
+        if (err instanceof ApiError && err.code === "TOKENS_ACTIVE" && useServiceAccountStore.getState().accountId === id) {
+          void loadTokens(id)
+        }
+      })
       .finally(() => {
         busy.current = false
         setActing(false)
@@ -607,7 +625,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
       )}
 
       {editable ? (
-        <div className="rounded-lg border p-4 space-y-4">
+        <fieldset disabled={saving || acting} className="min-w-0 rounded-lg border p-4 space-y-4">
           <TextField
             id="service-account-display-name"
             label={t("displayName")}
@@ -646,7 +664,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
             </Button>
           </div>
           {live > 0 && <p className="text-xs text-muted-foreground">{t("revokeTokensFirst", { count: live })}</p>}
-        </div>
+        </fieldset>
       ) : (
         <dl className="rounded-lg border p-4 grid gap-2 text-sm sm:grid-cols-[auto_1fr] [overflow-wrap:anywhere]">
           <dt className="text-muted-foreground">{t("description")}</dt>
@@ -663,7 +681,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
             <p className="text-xs text-muted-foreground mt-1">{t("tokensNote")}</p>
           </div>
           {editable && !suspended && (
-            <Button size="sm" onClick={() => setIssuing(true)}>
+            <Button size="sm" disabled={saving || acting} onClick={() => setIssuing(true)}>
               <Plus className="h-3.5 w-3.5 mr-1.5" />
               {t("newToken")}
             </Button>
@@ -674,25 +692,30 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
             <p>{t("loadFailed")}</p>
             <Button variant="outline" size="sm" onClick={() => void loadTokens(id)}>{t("retry")}</Button>
           </div>
-        ) : tokensLoading && tokens.length === 0 ? (
-          <Skeleton className="h-10 w-full" />
-        ) : tokens.length === 0 ? (
-          <p className="text-sm text-muted-foreground">{tt("empty")}</p>
-        ) : (
+        ) : null}
+        {tokens.length > 0 ? (
           <ApiTokenTable tokens={tokens} canRevoke={canWrite} onRevoke={setRevoking} />
-        )}
+        ) : tokensLoading ? (
+          <Skeleton className="h-10 w-full" />
+        ) : !tokensFailed ? (
+          <p className="text-sm text-muted-foreground">{tt("empty")}</p>
+        ) : null}
       </div>
 
       <AlertDialog open={!!confirming} onOpenChange={(open) => !open && !acting && setConfirming(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>{confirming && t(`${confirming}Title`)}</AlertDialogTitle>
-            <AlertDialogDescription>{confirming && t(`${confirming}Note`)}</AlertDialogDescription>
+            <AlertDialogDescription>
+              {confirming === "retire" && live > 0
+                ? t("revokeTokensFirst", { count: live })
+                : confirming && t(`${confirming}Note`)}
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={acting}>{t("cancel")}</AlertDialogCancel>
             <AlertDialogAction
-              disabled={acting}
+              disabled={acting || (confirming === "retire" && live > 0)}
               className={confirming === "reactivate" ? undefined : "bg-destructive text-white hover:bg-destructive/90"}
               onClick={(e) => {
                 // The dialog closes once the server answers.
@@ -714,7 +737,7 @@ function AccountDetail({ id, canWrite, issuer, assignable }: AccountDetailProps)
             </>
           }
           wildcard={false}
-          permissions={serviceTokenPermissions(issuer, account.role_permissions)}
+          permissions={serviceTokenPermissions(issuer, account.role_permissions ?? [])}
           notes={<p className="text-xs text-muted-foreground">{t("serviceTokenNote")}</p>}
           issue={(request) => api.createServiceAccountToken(account.id, request)}
           failure={(err) => refusal(t, err)}

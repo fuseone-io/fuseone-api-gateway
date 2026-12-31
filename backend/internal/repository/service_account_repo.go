@@ -59,6 +59,10 @@ func scanServiceAccount(row pgx.Row) (*model.ServiceAccount, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A JSON null in a legacy role means no grants. Both APIs promise an array.
+	if a.RolePermissions == nil {
+		a.RolePermissions = []string{}
+	}
 	switch {
 	case a.RetiredAt != nil:
 		a.Status = model.ServiceAccountRetired
@@ -313,6 +317,9 @@ func (r *ServiceAccountRepository) AssignableRoles(ctx context.Context, by uuid.
 			var role model.AssignableRole
 			if err := rows.Scan(&role.ID, &role.Name, &role.Description, &role.Permissions); err != nil {
 				return err
+			}
+			if role.Permissions == nil {
+				role.Permissions = []string{}
 			}
 			if within(role.Permissions, session, grantor) {
 				out = append(out, role)

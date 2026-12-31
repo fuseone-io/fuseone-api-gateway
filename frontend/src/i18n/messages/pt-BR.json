@@ -1585,6 +1585,7 @@
       "heading": "Contas de serviço",
       "subtitle": "Identidades para automações, como Terraform, Terrakube ou pipelines de CI/CD, que não pertencem a uma pessoa. Os tokens delas continuam funcionando quando quem as criou sai.",
       "notAllowed": "Você precisa da permissão Ler contas de serviço para ver esta página.",
+      "createOnly": "Você pode criar uma conta de serviço. Para ver as contas, é preciso ter a permissão Ler contas de serviço.",
       "newAccount": "Nova conta de serviço",
       "loadFailed": "Não foi possível carregar as contas de serviço.",
       "retry": "Tentar novamente",

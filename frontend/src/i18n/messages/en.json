@@ -1585,6 +1585,7 @@
       "heading": "Service accounts",
       "subtitle": "Identities for automation, such as Terraform, Terrakube or CI/CD pipelines, that belong to no person. Their tokens keep working when the person who created them leaves.",
       "notAllowed": "You need the Read service accounts permission to see this page.",
+      "createOnly": "You can create a service account. Viewing accounts requires Read service accounts.",
       "newAccount": "New service account",
       "loadFailed": "Could not load service accounts.",
       "retry": "Try again",

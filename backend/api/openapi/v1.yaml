@@ -2522,8 +2522,11 @@ components:
         role_name: {type: string}
         role_permissions:
           type: array
-          description: What its role grants now. A token of the account acts with those it shares with this list.
-          items: {$ref: "#/components/schemas/Permission"}
+          description: |
+            Current role entries, including custom names. A token can only use
+            permissions it shares with the role. Issuance still requires valid
+            token permission names.
+          items: {type: string}
         status:
           type: string
           enum: [active, suspended, retired]
