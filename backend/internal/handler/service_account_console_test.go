@@ -154,3 +154,18 @@ func TestServiceAccountShowsItsRoleAndCreator(t *testing.T) {
 		t.Errorf("a deleted creator still referenced: %s", w.Body)
 	}
 }
+
+func TestAssignableRolesAlwaysListPermissions(t *testing.T) {
+	p := newServiceAccountAPI(t)
+	_, session := p.manager("manager", managerPerms...)
+	empty := p.role()
+	for _, r := range p.assignable(session) {
+		if r.ID == empty {
+			if r.Permissions == nil || len(r.Permissions) != 0 {
+				t.Error("expected an empty permissions array")
+			}
+			return
+		}
+	}
+	t.Fatal("empty role missing")
+}

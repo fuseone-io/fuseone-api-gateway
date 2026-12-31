@@ -208,7 +208,8 @@ describe("creating a service account", () => {
     await click("newAccount")
     const dialog = await screen.findByRole("dialog")
     fireEvent.click(within(dialog).getByRole("combobox", { name: "role" }))
-    await act(async () => { fireEvent.click(await screen.findByRole("option", { name: "readers" })) })
+    const readers = await screen.findByRole("option", { name: "readers" })
+    await act(async () => { fireEvent.click(readers) })
     fireEvent.change(within(dialog).getByLabelText("username"), { target: { value: "terrakube" } })
     fireEvent.change(within(dialog).getByLabelText("displayName"), { target: { value: "T" } })
     await click("create", dialog)
@@ -222,7 +223,8 @@ describe("creating a service account", () => {
     await click("newAccount")
     const dialog = await screen.findByRole("dialog")
     fireEvent.click(within(dialog).getByRole("combobox", { name: "role" }))
-    await act(async () => { fireEvent.click(await screen.findByRole("option", { name: "readers" })) })
+    const readers = await screen.findByRole("option", { name: "readers" })
+    await act(async () => { fireEvent.click(readers) })
     fireEvent.change(within(dialog).getByLabelText("displayName"), { target: { value: "CI" } })
     const create = within(dialog).getByRole("button", { name: "create" })
     fireEvent.change(within(dialog).getByLabelText("username"), { target: { value: "🍋".repeat(101) } })
@@ -473,5 +475,139 @@ describe("service account messages", () => {
       const section = (messages as unknown as { settings: { serviceAccounts: unknown } }).settings.serviceAccounts
       expect(JSON.stringify(section ?? {})).not.toMatch(/apisix/i)
     }
+  })
+})
+
+describe("service account edits and pending requests", () => {
+  it("lets a write-only manager create without listing or opening accounts", async () => {
+    vi.mocked(api.me).mockResolvedValue(me([WRITE, "routes:read"]))
+    vi.mocked(api.listAssignableRoles).mockResolvedValue([roles[1]])
+    vi.mocked(api.createServiceAccount).mockResolvedValue(account({ id: "new" }))
+    render(<ServiceAccountsContent />)
+    await screen.findByRole("button", { name: "newAccount" })
+    await click("newAccount")
+    const dialog = await screen.findByRole("dialog")
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "role" }))
+    const readers = await screen.findByRole("option", { name: "readers" })
+    await act(async () => { fireEvent.click(readers) })
+    fireEvent.change(within(dialog).getByLabelText("username"), { target: { value: "tool" } })
+    fireEvent.change(within(dialog).getByLabelText("displayName"), { target: { value: "Tool" } })
+    await click("create", dialog)
+    expect(api.createServiceAccount).toHaveBeenCalledTimes(1)
+    expect(api.listServiceAccounts).not.toHaveBeenCalled()
+    expect(api.getServiceAccount).not.toHaveBeenCalled()
+    expect(api.listServiceAccountTokens).not.toHaveBeenCalled()
+    expect(nav.replace).not.toHaveBeenCalled()
+    expect(shown.success).toHaveBeenCalledWith("created")
+    noPeopleOrRoles()
+  })
+
+  it("does not send an old role or old name after suspending with a draft", async () => {
+    const remote = account({ role_id: "r2", role_name: "readers", display_name: "New name", status: "suspended" })
+    vi.mocked(api.updateServiceAccount).mockResolvedValueOnce(remote).mockResolvedValueOnce({ ...remote, description: "mine" })
+    await openAccount()
+    fireEvent.change(screen.getByLabelText("description"), { target: { value: "mine" } })
+    await click("suspend")
+    await click("suspendConfirm", await screen.findByRole("alertdialog"))
+    await click("save")
+    expect(api.updateServiceAccount).toHaveBeenLastCalledWith("sa1", { description: "mine" })
+  })
+
+  it("adopts concurrent edits when the draft is clean on reactivation", async () => {
+    vi.mocked(api.getServiceAccount).mockResolvedValue(account({ status: "suspended" }))
+    vi.mocked(api.updateServiceAccount).mockResolvedValue(account({ description: "changed remotely" }))
+    await openAccount()
+    await click("reactivate")
+    await click("reactivateConfirm", await screen.findByRole("alertdialog"))
+    expect(screen.getByLabelText("description")).toHaveValue("changed remotely")
+    expect(screen.getByRole("button", { name: "save" })).toBeDisabled()
+  })
+
+  it("keeps a deliberately selected role through a status change", async () => {
+    vi.mocked(api.updateServiceAccount).mockResolvedValue(account({ status: "suspended" }))
+    await openAccount()
+    fireEvent.click(screen.getByRole("combobox", { name: "role" }))
+    const readers = await screen.findByRole("option", { name: "readers" })
+    await act(async () => { fireEvent.click(readers) })
+    await click("suspend")
+    await click("suspendConfirm", await screen.findByRole("alertdialog"))
+    await click("save")
+    expect(api.updateServiceAccount).toHaveBeenLastCalledWith("sa1", { role_id: "r2" })
+  })
+
+  it("prevents edits and conflicting actions while save is pending", async () => {
+    let answer!: (a: ServiceAccount) => void
+    vi.mocked(api.updateServiceAccount).mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    await openAccount()
+    fireEvent.change(screen.getByLabelText("description"), { target: { value: "first" } })
+    await click("save")
+    expect(screen.getByLabelText("description")).toBeDisabled()
+    expect(screen.getByLabelText("displayName")).toBeDisabled()
+    expect(screen.getByRole("combobox", { name: "role" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "suspend" })).toBeDisabled()
+    expect(screen.getByRole("button", { name: "newToken" })).toBeDisabled()
+    await act(async () => answer(account({ description: "first" })))
+    expect(screen.getByLabelText("description")).toBeEnabled()
+  })
+
+  it("keeps a token issued after a list request and merges the older rows", async () => {
+    let answer!: (tokens: ApiToken[]) => void
+    vi.mocked(api.listServiceAccountTokens).mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    await openAccount()
+    const store = useServiceAccountStore
+    act(() => store.getState().issued({ ...token({ id: "new" }), token: SECRET }))
+    await act(async () => answer([token({ status: "revoked" })]))
+    expect(store.getState().tokens.map((item) => item.id)).toEqual(["new", "t1"])
+    expect(JSON.stringify(store.getState())).not.toContain(SECRET)
+    expect(screen.getByRole("button", { name: "retire" })).toBeDisabled()
+  })
+
+  it("shows the issued token and a retry after a failed list", async () => {
+    vi.mocked(api.listServiceAccountTokens).mockRejectedValue(new Error("offline"))
+    await openAccount()
+    await screen.findByText("loadFailed")
+    act(() => useServiceAccountStore.getState().issued({ ...token(), token: SECRET }))
+    expect(screen.getByText("fogw_abcdefg…")).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "retry" })).toBeInTheDocument()
+    expect(screen.getByRole("button", { name: "retire" })).toBeDisabled()
+  })
+
+  it("refreshes tokens when retirement is refused after another manager issued one", async () => {
+    vi.mocked(api.listServiceAccountTokens).mockResolvedValueOnce([]).mockResolvedValueOnce([token()])
+    vi.mocked(api.retireServiceAccount).mockRejectedValue(new ApiError("live", 409, "TOKENS_ACTIVE"))
+    await openAccount()
+    await click("retire")
+    await click("retireConfirm", await screen.findByRole("alertdialog"))
+    expect(shown.error).toHaveBeenCalledWith("errors.tokensActive")
+    expect(api.listServiceAccountTokens).toHaveBeenCalledTimes(2)
+    expect(await screen.findByText("fogw_abcdefg…")).toBeInTheDocument()
+  })
+
+  it("stops a pending retirement confirmation once the list reports a live token", async () => {
+    let answer!: (tokens: ApiToken[]) => void
+    vi.mocked(api.listServiceAccountTokens).mockReturnValue(new Promise((resolve) => { answer = resolve }))
+    await openAccount()
+    await click("retire")
+    const dialog = await screen.findByRole("alertdialog")
+    await act(async () => answer([token()]))
+    expect(within(dialog).getByRole("button", { name: "retireConfirm" })).toBeDisabled()
+    expect(within(dialog).getByText(/revokeTokensFirst/)).toBeInTheDocument()
+  })
+
+  it("handles an earlier server with no role permissions without crashing", async () => {
+    vi.mocked(api.getServiceAccount).mockResolvedValue(account({ role_permissions: undefined }))
+    await openAccount()
+    await click("newToken")
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).queryAllByRole("checkbox")).toHaveLength(0)
+    expect(within(dialog).getByRole("button", { name: "create" })).toBeDisabled()
+  })
+
+  it("does not mistake the roles endpoint for a service account", async () => {
+    nav.params.set("account", "roles")
+    vi.mocked(api.getServiceAccount).mockResolvedValue(roles as unknown as ServiceAccount)
+    render(<ServiceAccountsContent />)
+    expect(await screen.findByText("notFound")).toBeInTheDocument()
+    expect(screen.queryByRole("button", { name: "newToken" })).toBeNull()
   })
 })
