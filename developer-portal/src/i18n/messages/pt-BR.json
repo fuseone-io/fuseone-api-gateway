@@ -285,6 +285,7 @@
     "saving": "Salvando...",
     "saved": "Perfil atualizado",
     "saveFailed": "Não foi possível atualizar o perfil",
+    "emailTaken": "Este e-mail já está em uso por outra conta.",
     "reloadFailed": "Suas alterações foram salvas, mas não foi possível recarregar seu perfil."
   },
   "access": {

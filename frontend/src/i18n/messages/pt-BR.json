@@ -1532,6 +1532,7 @@
     "roleContactAdmin": "Entre em contato com um administrador para alterar seu papel",
     "profileUpdated": "Perfil atualizado",
     "failedUpdateProfile": "Falha ao atualizar perfil",
+    "emailTaken": "Este e-mail já está em uso por outra conta.",
     "changePassword": "Alterar Senha",
     "updatePassword": "Atualize a senha da sua conta",
     "currentPassword": "Senha Atual",

@@ -4,10 +4,12 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
+	"go.uber.org/zap"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/fuseone/api-gateway/internal/middleware"
@@ -18,19 +20,22 @@ import (
 type ProfileHandler struct {
 	userRepo *repository.UserRepository
 	audit    *middleware.AuditLogger
+	logger   *zap.Logger
 }
 
-func NewProfileHandler(userRepo *repository.UserRepository, audit *middleware.AuditLogger) *ProfileHandler {
-	return &ProfileHandler{userRepo: userRepo, audit: audit}
+func NewProfileHandler(userRepo *repository.UserRepository, audit *middleware.AuditLogger, logger *zap.Logger) *ProfileHandler {
+	return &ProfileHandler{userRepo: userRepo, audit: audit, logger: logger}
 }
 
 type updateProfileRequest struct {
 	DisplayName string  `json:"display_name" binding:"required"`
 	Email       *string `json:"email"`
-	AvatarURL   string  `json:"avatar_url"`
+	AvatarURL   *string `json:"avatar_url"`
 }
 
-// UpdateProfile updates the current user's profile (display name, email, avatar).
+// UpdateProfile updates the current user's profile: display name, email
+// (cleared when absent or empty) and avatar (kept when absent), nothing
+// else of the account.
 func (h *ProfileHandler) UpdateProfile(c *gin.Context) {
 	userID, ok := middleware.GetUserID(c)
 	if !ok {
@@ -44,23 +49,27 @@ func (h *ProfileHandler) UpdateProfile(c *gin.Context) {
 		return
 	}
 
-	user, err := h.userRepo.GetByID(c.Request.Context(), userID)
-	if err != nil || user == nil {
-		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
-		return
+	email := req.Email
+	if email != nil && *email == "" {
+		email = nil // no address, not an empty one
 	}
-
-	user.DisplayName = req.DisplayName
-	user.Email = req.Email
-	user.AvatarURL = req.AvatarURL
-
-	if err := h.userRepo.Update(c.Request.Context(), user); err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", err.Error()))
+	found, err := h.userRepo.UpdateOwnProfile(c.Request.Context(), userID, req.DisplayName, email, req.AvatarURL)
+	switch {
+	case errors.Is(err, repository.ErrEmailTaken):
+		c.JSON(http.StatusConflict, model.NewErrorResponse("EMAIL_TAKEN", "Email already in use"))
+		return
+	case err != nil:
+		h.logger.Error("updating the profile", zap.String("user", userID.String()), zap.Error(err))
+		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Failed to update profile"))
+		return
+	case !found:
+		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "User not found"))
 		return
 	}
 
 	updated, err := h.userRepo.GetByID(c.Request.Context(), userID)
 	if err != nil || updated == nil {
+		h.logger.Error("reading the profile updated", zap.String("user", userID.String()), zap.Error(err))
 		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("INTERNAL", "Profile updated but failed to fetch"))
 		return
 	}
