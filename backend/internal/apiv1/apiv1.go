@@ -27,6 +27,7 @@ import (
 type Deps struct {
 	Auth     *handler.AuthHandler
 	Tokens   *handler.APITokenHandler
+	Accounts *handler.ServiceAccountHandler
 	APIs     *handler.ApiDefinitionHandler
 	Envs     repository.EnvironmentQuerier
 	Registry *service.APISIXClientRegistry

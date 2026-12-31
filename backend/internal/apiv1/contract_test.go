@@ -82,6 +82,11 @@ func TestTheContractIsWellFormed(t *testing.T) {
 		case perm == "" && !slices.Contains(accesses, access):
 			t.Errorf("%s: x-fuseone-permission or x-fuseone-access (%v) is required", what, accesses)
 		}
+		// A management write needs a person's session on top of its
+		// permission: no token, however wide, makes one.
+		if required, set := op.Op["x-fuseone-session-required"]; set && (required != true || perm == "") {
+			t.Errorf("%s: x-fuseone-session-required is true, on an operation with a permission", what)
+		}
 		public := access == "public"
 		if sec, set := op.Op["security"].([]any); public != (set && len(sec) == 0) {
 			t.Errorf("%s: a public operation, and only one, has security: []", what)

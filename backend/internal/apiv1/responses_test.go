@@ -65,6 +65,7 @@ func newExchange(t *testing.T) *exchange {
 	apiv1.Mount(r, middleware.RequireAuthOrToken(contractSecret, tokens, nop), apiv1.Deps{
 		Auth:     handler.NewAuthHandler(nil, repository.NewUserRepository(pool), audit, nop),
 		Tokens:   handler.NewAPITokenHandler(tokens, audit, nop),
+		Accounts: handler.NewServiceAccountHandler(repository.NewServiceAccountRepository(pool), tokens, audit, nop),
 		APIs:     handler.NewApiDefinitionHandler(apis, audit),
 		Envs:     envs,
 		Registry: registry,
@@ -293,6 +294,55 @@ func TestEveryOperationAnswersAsTheContractSays(t *testing.T) {
 		})
 	}
 
+	t.Run("service accounts", func(t *testing.T) {
+		var role string
+		if err := x.pool.QueryRow(context.Background(), `INSERT INTO roles (name, permissions)
+			VALUES ('contract-automation', '["routes:read"]') RETURNING id`).Scan(&role); err != nil {
+			t.Fatal(err)
+		}
+		x.call("GET", "/service-accounts", admin, "", nil, 200)
+		x.call("POST", "/service-accounts", admin, "", map[string]any{"username": "", "display_name": "x", "role_id": role}, 400)
+		sa := x.call("POST", "/service-accounts", admin, "", map[string]any{
+			"username": "contract-ci", "display_name": "Contract CI", "description": "pipelines", "role_id": role}, 201).data(t)
+		id, _ := sa["id"].(string)
+		if id == "" || sa["status"] != "active" {
+			t.Fatalf("created %v", sa)
+		}
+		x.call("POST", "/service-accounts", admin, "", map[string]any{"username": "contract-ci", "display_name": "x", "role_id": role}, 409)
+		p := "/service-accounts/" + id
+		x.call("GET", p, admin, "", nil, 200)
+		x.call("GET", "/service-accounts/"+uuid.NewString(), admin, "", nil, 404)
+		x.call("GET", "/service-accounts/not-an-id", admin, "", nil, 400)
+		x.call("PATCH", p, admin, "", map[string]any{"description": "updated"}, 200)
+		x.call("PATCH", p, admin, "", map[string]any{"status": "gone"}, 400)
+		x.call("PATCH", "/service-accounts/"+uuid.NewString(), admin, "", map[string]any{"description": "x"}, 404)
+		expires := time.Now().Add(30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+		x.call("POST", p+"/tokens", admin, "", map[string]any{"name": "ci", "permissions": []string{"*"}, "expires_at": expires}, 400)
+		x.call("POST", p+"/tokens", admin, "", map[string]any{"name": "ci", "permissions": []string{"routes:write"}, "expires_at": expires}, 403)
+		created := x.call("POST", p+"/tokens", admin, "", map[string]any{"name": "ci", "permissions": []string{"routes:read"}, "expires_at": expires}, 201).data(t)
+		token, _ := created["token"].(string)
+		tokenID, _ := created["id"].(string)
+		x.call("GET", p+"/tokens", admin, "", nil, 200)
+		x.call("GET", "/service-accounts/"+uuid.NewString()+"/tokens", admin, "", nil, 404)
+		me := x.call("GET", "/auth/me", token, "", nil, 200).data(t)
+		if me["kind"] != "service" {
+			t.Errorf("me %v", me)
+		}
+		x.call("GET", "/gateway/routes", token, env, nil, 200)
+		x.call("POST", "/service-accounts", token, "", map[string]any{"username": "x", "display_name": "x", "role_id": role}, 403)
+		x.call("DELETE", p, admin, "", nil, 409)
+		x.call("PATCH", p, admin, "", map[string]any{"status": "suspended"}, 200)
+		x.call("POST", p+"/tokens", admin, "", map[string]any{"name": "ci", "permissions": []string{"routes:read"}, "expires_at": expires}, 409)
+		x.call("GET", "/auth/me", token, "", nil, 401)
+		x.call("DELETE", p+"/tokens/"+uuid.NewString(), admin, "", nil, 404)
+		x.call("DELETE", p+"/tokens/"+tokenID, admin, "", nil, 200)
+		x.call("DELETE", "/service-accounts/"+uuid.NewString(), admin, "", nil, 404)
+		retired := x.call("DELETE", p, admin, "", nil, 200).data(t)
+		if retired["status"] != "retired" {
+			t.Errorf("retired %v", retired)
+		}
+	})
+
 	t.Run("APIs", func(t *testing.T) {
 		definition := json.RawMessage(`{"name":"orders","endpoint":{"nodes":{"example:80":1}},"flows":[{"id":"f1","name":"list","entrypoint":{"uri":"/orders","methods":["GET"]}}]}`)
 		x.call("POST", "/apis", admin, "", `{"name":"orders"}`, 400)
@@ -335,5 +385,30 @@ func TestEveryOperationAnswersAsTheContractSays(t *testing.T) {
 
 	if len(x.seen) == 0 {
 		t.Fatal("nothing was exercised")
+	}
+}
+
+// An operation that needs a person's session refuses every token, a
+// personal one holding everything included.
+func TestSessionOperationsRefuseEveryToken(t *testing.T) {
+	x := newExchange(t)
+	_, admin := x.user("admin", "*")
+	expires := time.Now().Add(30 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	created := x.call("POST", "/api-tokens", admin, "", map[string]any{
+		"name": "everything", "permissions": []string{"*"}, "expires_at": expires}, 201).data(t)
+	token, _ := created["token"].(string)
+	checked := 0
+	for _, op := range x.s.operations() {
+		if op.Op["x-fuseone-session-required"] != true && op.Op["x-fuseone-access"] != "session" {
+			continue
+		}
+		checked++
+		w := send(x, op.Method, strings.TrimPrefix(concrete(op.Path), base), token, "{}")
+		if w.Code != 403 {
+			t.Errorf("%s with a personal token holding *: %d %s", op.key(), w.Code, w.Body)
+		}
+	}
+	if checked < 6 {
+		t.Errorf("%d operations need a session; service accounts add five writes", checked)
 	}
 }

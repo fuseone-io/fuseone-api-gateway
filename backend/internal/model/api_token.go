@@ -41,6 +41,8 @@ type APIToken struct {
 	CreatedAt     time.Time  `json:"created_at"`
 	// Status is active, expired or revoked, as of the answer.
 	Status string `json:"status"`
+	// OwnerKind is person or service.
+	OwnerKind string `json:"owner_kind"`
 }
 
 // StatusAt is active, expired or revoked at now.
