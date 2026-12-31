@@ -131,6 +131,26 @@ func (h *PortalHandler) GetSpec(c *gin.Context) {
 	}
 }
 
+// registrationTaken answers a name another account holds, in the words
+// the portal reads, and reports whether err was one.
+func registrationTaken(c *gin.Context, err error) bool {
+	switch {
+	case errors.Is(err, repository.ErrUsernameTaken):
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "username already taken"}})
+	case errors.Is(err, repository.ErrEmailTaken):
+		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "email already registered"}})
+	default:
+		return false
+	}
+	return true
+}
+
+// registrationFailed answers a failure in general terms and logs its detail.
+func (h *PortalHandler) registrationFailed(c *gin.Context, what string, err error) {
+	h.logger.Error(what, zap.Error(err))
+	c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to create account"}})
+}
+
 // Register creates a new developer account.
 func (h *PortalHandler) Register(c *gin.Context) {
 	var req model.DeveloperRegistration
@@ -141,20 +161,25 @@ func (h *PortalHandler) Register(c *gin.Context) {
 
 	ctx := c.Request.Context()
 
-	// Check if username already taken
-	existing, _ := h.userRepo.GetByUsername(ctx, req.Username)
-	if existing != nil {
-		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "username already taken"}})
+	// The checks spare hashing a password for a name taken; the insert
+	// refuses a name taken since, in the same words.
+	existing, err := h.userRepo.GetByUsername(ctx, req.Username)
+	if err != nil {
+		h.registrationFailed(c, "checking the username", err)
 		return
 	}
-
-	// Check if email already taken
-	if req.Email != "" {
-		existing, _ = h.userRepo.GetByEmail(ctx, req.Email)
-		if existing != nil {
-			c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "email already registered"}})
-			return
-		}
+	if existing != nil {
+		registrationTaken(c, repository.ErrUsernameTaken)
+		return
+	}
+	existing, err = h.userRepo.GetByEmail(ctx, req.Email)
+	if err != nil {
+		h.registrationFailed(c, "checking the email", err)
+		return
+	}
+	if existing != nil {
+		registrationTaken(c, repository.ErrEmailTaken)
+		return
 	}
 
 	// Get developer role
@@ -183,8 +208,9 @@ func (h *PortalHandler) Register(c *gin.Context) {
 	}
 
 	if err := h.portalRepo.RegisterDeveloper(ctx, user); err != nil {
-		h.logger.Error("registering developer", zap.Error(err))
-		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to create account"}})
+		if !registrationTaken(c, err) {
+			h.registrationFailed(c, "registering developer", err)
+		}
 		return
 	}
 

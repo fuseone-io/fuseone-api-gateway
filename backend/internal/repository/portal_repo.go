@@ -127,12 +127,14 @@ func (r *PortalRepository) GetAPIOpenAPISpec(ctx context.Context, id uuid.UUID) 
 }
 
 // RegisterDeveloper creates a new user with the developer role.
+// ErrUsernameTaken or ErrEmailTaken when another account holds the name,
+// however recently; ErrRoleNotFound when the role does not exist.
 func (r *PortalRepository) RegisterDeveloper(ctx context.Context, u *model.User) error {
 	query := `INSERT INTO users (username, email, display_name, password_hash, role_id, is_active)
 		VALUES ($1, $2, $3, $4, $5, true) RETURNING id, created_at, updated_at`
-	return r.pool.QueryRow(ctx, query,
+	return accountRefused(r.pool.QueryRow(ctx, query,
 		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.RoleID,
-	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
+	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt))
 }
 
 // GetDeveloperProfile returns a developer profile with stats.
