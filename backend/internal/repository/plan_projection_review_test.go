@@ -231,3 +231,45 @@ func TestReviewProjectionFullSnapshotBudget(t *testing.T) {
 		t.Fatalf("exact budget failed: %t %v", ok, err)
 	}
 }
+
+// A subscription may start after the key expires or its rotation grace
+// ends. Keep the subscription and other keys. Never send an interval the
+// gateway cannot represent as a nonempty set of whole milliseconds.
+func TestProjectionOmitsEmptyKeyIntersections(t *testing.T) {
+	f := newPlanFixture(t)
+	p := f.plan(f.api, "pro", "api_key", "published")
+	s := f.sub(p, f.app("shop", f.person("ana")), f.hml, "accepted")
+	f.exec("UPDATE plan_subscriptions SET starts_at=date_trunc('second',NOW()) + interval '2 hours 900 microseconds' WHERE id=$1", s)
+	for i, delta := range []string{"-1 hour", "0 seconds", "200 microseconds"} {
+		f.exec(`INSERT INTO plan_keys (subscription_id, verifier, hint, expires_at)
+            SELECT id, 'sha256:v1:' || repeat($2,64),'abcd', starts_at + $3::text::interval
+            FROM plan_subscriptions WHERE id=$1`, s, []string{"a", "b", "c"}[i], delta)
+	}
+	f.acceptWindow(f.hml)
+	f.deployPlans(f.api, f.hml, p)
+	f.projectForReview(f.hml)
+	a := decode[projectedAccess](t, f.stored(f.hml)["plan_access"][s.String()])
+	if len(a.Keys) != 0 {
+		t.Errorf("%d keys with no complete millisecond", len(a.Keys))
+	}
+	valid := f.id(`INSERT INTO plan_keys (subscription_id, verifier, hint, expires_at)
+        SELECT id,'sha256:v1:' || repeat('d',64),'abcd',starts_at + interval '1100 microseconds'
+        FROM plan_subscriptions WHERE id=$1 RETURNING id`, s)
+	old := f.key(s)
+	current := f.key(s)
+	f.exec("UPDATE plan_keys SET grace_until=NOW(), replaced_by=$1 WHERE id=$2", current, old)
+	f.projectForReview(f.hml)
+	a = decode[projectedAccess](t, f.stored(f.hml)["plan_access"][s.String()])
+	if len(a.Keys) != 2 {
+		t.Errorf("want only a one-millisecond key and an open-ended key, got %d keys", len(a.Keys))
+	}
+	for _, k := range a.Keys {
+		if k.ID != valid.String() && k.ID != current.String() {
+			t.Error("unexpected key in projection")
+		}
+	}
+	v, err := f.repo().PlanVariant(f.ctx, f.hml)
+	if err != nil || !v.Complete || v.State.Grantable() != nil {
+		t.Fatalf("incomplete variant: %v, complete=%v, grantable=%v", err, v.Complete, v.State.Grantable())
+	}
+}
