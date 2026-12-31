@@ -23,7 +23,10 @@ info:
     `x-fuseone-access`: `public` (no credentials), `authenticated` (any
     credentials) or `session` (a console session, never an API token). An
     operation with `x-fuseone-session-required: true` needs a console
-    session on top of its permission. An API token acts with the
+    session on top of its permission. Operations marked
+    `x-fuseone-person-required: true` accept a person's session or personal
+    API token. Service account tokens receive 403 on those operations.
+    An API token acts with the
     permissions it shares with its owner's current role, and stops working
     while the owner is inactive. On `/auth/me`, `permissions` describes
     what this request can do. A session also receives `api_token_grants`
@@ -33,7 +36,8 @@ info:
     account, an identity of its own that no person's departure affects: it
     has a role, as a person does, and acts only with its tokens. People
     manage service accounts in a console session. What a service account
-    does is recorded as its own.
+    does is recorded as its own. Service account names and descriptions
+    must fit their length limits before surrounding whitespace is trimmed.
 
     **Environments.** Gateway resources and deployments belong to an
     environment, which `X-Environment-ID` names. Without the header the
@@ -133,6 +137,7 @@ paths:
         tokens are listed under its account; its token is refused here.
       tags: [API tokens]
       x-fuseone-access: authenticated
+      x-fuseone-person-required: true
       parameters:
         - name: owner_id
           in: query
@@ -210,6 +215,7 @@ paths:
         token is refused.
       tags: [API tokens]
       x-fuseone-access: authenticated
+      x-fuseone-person-required: true
       responses:
         "200":
           description: The token.
@@ -238,6 +244,7 @@ paths:
         service account's token is refused.
       tags: [API tokens]
       x-fuseone-access: authenticated
+      x-fuseone-person-required: true
       responses:
         "200":
           description: The revoked token.
@@ -351,7 +358,8 @@ paths:
       operationId: updateServiceAccount
       summary: Change or suspend a service account
       description: |
-        Changes the fields sent. `status` suspends the account (its tokens
+        Send at least one editable field. Only those fields are changed.
+        `status` suspends the account (its tokens
         stop working, and none is issued) or makes it active again, when
         its tokens work again unless revoked or expired. A new role, or
         making the account active again, must stay within what the session
@@ -2554,6 +2562,11 @@ components:
         role_id: {type: string, format: uuid}
     UpdateServiceAccountRequest:
       type: object
+      anyOf:
+        - required: [display_name]
+        - required: [description]
+        - required: [role_id]
+        - required: [status]
       properties:
         display_name:
           type: string

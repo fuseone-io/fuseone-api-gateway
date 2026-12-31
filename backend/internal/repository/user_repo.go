@@ -155,10 +155,10 @@ func createUser(ctx context.Context, db interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }, u *model.User) error {
 	query := `INSERT INTO users (username, email, display_name, password_hash, role_id, is_active)
-		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at, updated_at`
+		VALUES ($1, $2, $3, $4, $5, $6) RETURNING id, created_at, updated_at, kind`
 	return db.QueryRow(ctx, query,
 		u.Username, u.Email, u.DisplayName, u.PasswordHash, u.RoleID, u.IsActive,
-	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
+	).Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt, &u.Kind)
 }
 
 // ErrEmailTaken: another account holds the email.

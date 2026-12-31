@@ -76,11 +76,12 @@ func accountNotFound(c *gin.Context) {
 	c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "service account not found"))
 }
 
-// accountID is the service account the path names, or 400.
-func accountID(c *gin.Context) (uuid.UUID, bool) {
-	id, err := uuid.Parse(c.Param("id"))
-	if err != nil {
-		badRequest(c, "invalid service account ID")
+// pathID applies the UUID format of the v1 schema to both path parameters.
+func (h *ServiceAccountHandler) pathID(c *gin.Context, param, label string) (uuid.UUID, bool) {
+	raw := c.Param(param)
+	id, err := uuid.Parse(raw)
+	if err != nil || (h.versioned && len(raw) != 36) {
+		badRequest(c, "invalid "+label+" ID")
 		return uuid.Nil, false
 	}
 	return id, true
@@ -117,7 +118,7 @@ func (h *ServiceAccountHandler) audit(c *gin.Context, action string, a *model.Se
 
 // checkNames trims the names and description sent and answers 400 unless
 // they fit: a nil field is not checked.
-func checkNames(c *gin.Context, username, displayName, description *string) bool {
+func (h *ServiceAccountHandler) checkNames(c *gin.Context, username, displayName, description *string) bool {
 	fields := []accountField{}
 	for _, f := range []struct {
 		value    *string
@@ -133,8 +134,14 @@ func checkNames(c *gin.Context, username, displayName, description *string) bool
 		if f.value == nil {
 			continue
 		}
-		*f.value = strings.TrimSpace(*f.value)
-		field := f.field(*f.value)
+		raw := *f.value
+		*f.value = strings.TrimSpace(raw)
+		measured := *f.value
+		if h.versioned {
+			// OpenAPI maxLength applies to the value supplied by the client.
+			measured = raw
+		}
+		field := f.field(measured)
 		if f.required && *f.value == "" {
 			badRequest(c, field.name+" is required")
 			return false
@@ -198,7 +205,7 @@ func (h *ServiceAccountHandler) Create(c *gin.Context) {
 		badRequest(c, "role_id is required")
 		return
 	}
-	if !checkNames(c, &req.Username, &req.DisplayName, &req.Description) {
+	if !h.checkNames(c, &req.Username, &req.DisplayName, &req.Description) {
 		return
 	}
 	by, _ := middleware.GetUserID(c)
@@ -226,7 +233,7 @@ func (h *ServiceAccountHandler) List(c *gin.Context) {
 // account is the service account the path names, answering 400 or 404
 // when there is none.
 func (h *ServiceAccountHandler) account(c *gin.Context) (*model.ServiceAccount, bool) {
-	id, ok := accountID(c)
+	id, ok := h.pathID(c, "id", "service account")
 	if !ok {
 		return nil, false
 	}
@@ -252,13 +259,17 @@ func (h *ServiceAccountHandler) Get(c *gin.Context) {
 // Update changes what is sent. Suspending is reversible; a new role, or
 // making the account active again, must stay within what the person holds.
 func (h *ServiceAccountHandler) Update(c *gin.Context) {
-	id, ok := accountID(c)
+	id, ok := h.pathID(c, "id", "service account")
 	if !ok {
 		return
 	}
 	var req model.UpdateServiceAccountRequest
 	if err := h.bindUpdate(c, &req); err != nil {
 		badRequest(c, "invalid request body")
+		return
+	}
+	if req.DisplayName == nil && req.Description == nil && req.RoleID == nil && req.Status == nil {
+		badRequest(c, "at least one of display_name, description, role_id or status is required")
 		return
 	}
 	if req.Status != nil && *req.Status != model.ServiceAccountActive && *req.Status != model.ServiceAccountSuspended {
@@ -269,7 +280,7 @@ func (h *ServiceAccountHandler) Update(c *gin.Context) {
 		badRequest(c, "invalid role_id")
 		return
 	}
-	if !checkNames(c, nil, req.DisplayName, req.Description) {
+	if !h.checkNames(c, nil, req.DisplayName, req.Description) {
 		return
 	}
 	by, _ := middleware.GetUserID(c)
@@ -295,12 +306,12 @@ func (h *ServiceAccountHandler) Update(c *gin.Context) {
 // Retire ends a service account for good once none of its tokens is live.
 // Its name stays taken.
 func (h *ServiceAccountHandler) Retire(c *gin.Context) {
-	id, ok := accountID(c)
+	id, ok := h.pathID(c, "id", "service account")
 	if !ok {
 		return
 	}
 	by, _ := middleware.GetUserID(c)
-	a, err := h.accounts.Retire(c.Request.Context(), id, by)
+	a, changed, err := h.accounts.Retire(c.Request.Context(), id, by)
 	if err != nil {
 		if !accountRefused(c, err) {
 			h.internal(c, "retiring a service account", err)
@@ -311,7 +322,9 @@ func (h *ServiceAccountHandler) Retire(c *gin.Context) {
 		accountNotFound(c)
 		return
 	}
-	h.audit(c, "retire", a, map[string]any{})
+	if changed {
+		h.audit(c, "retire", a, map[string]any{})
+	}
 	c.JSON(http.StatusOK, model.NewDataResponse(a))
 }
 
@@ -333,7 +346,7 @@ func (h *ServiceAccountHandler) ListTokens(c *gin.Context) {
 // permission must be held by the person issuing it, in the session and in
 // the current role, and by the account's current role.
 func (h *ServiceAccountHandler) IssueToken(c *gin.Context) {
-	id, ok := accountID(c)
+	id, ok := h.pathID(c, "id", "service account")
 	if !ok {
 		return
 	}
@@ -380,13 +393,12 @@ func (h *ServiceAccountHandler) IssueToken(c *gin.Context) {
 // RevokeToken ends one of the service account's tokens at once. Revoking
 // it again answers the same token.
 func (h *ServiceAccountHandler) RevokeToken(c *gin.Context) {
-	id, ok := accountID(c)
+	id, ok := h.pathID(c, "id", "service account")
 	if !ok {
 		return
 	}
-	tokenID, err := uuid.Parse(c.Param("tokenId"))
-	if err != nil {
-		badRequest(c, "invalid token ID")
+	tokenID, ok := h.pathID(c, "tokenId", "token")
+	if !ok {
 		return
 	}
 	by, _ := middleware.GetUserID(c)

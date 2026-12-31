@@ -146,7 +146,11 @@ func (r *ServiceAccountRepository) Create(ctx context.Context, by uuid.UUID, ses
 
 // Get is the service account id names, or nil: a person is none.
 func (r *ServiceAccountRepository) Get(ctx context.Context, id uuid.UUID) (*model.ServiceAccount, error) {
-	a, err := scanServiceAccount(r.pool.QueryRow(ctx, `SELECT `+serviceAccountColumns+`
+	return readServiceAccount(ctx, r.pool, id)
+}
+
+func readServiceAccount(ctx context.Context, q queryRower, id uuid.UUID) (*model.ServiceAccount, error) {
+	a, err := scanServiceAccount(q.QueryRow(ctx, `SELECT `+serviceAccountColumns+`
 		FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.kind = 'service'`, id))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -179,12 +183,18 @@ func (r *ServiceAccountRepository) List(ctx context.Context) ([]model.ServiceAcc
 // lockAccount locks the service account id names against issuance and
 // other changes until the transaction ends: nil when there is none.
 func lockAccount(ctx context.Context, tx pgx.Tx, id uuid.UUID) (*model.ServiceAccount, error) {
-	a, err := scanServiceAccount(tx.QueryRow(ctx, `SELECT `+serviceAccountColumns+`
-		FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.kind = 'service' FOR UPDATE OF u`, id))
+	// Lock the user alone. If another transaction changes role_id while
+	// we wait, a join in the locking query can lose the row. Read the
+	// role in a new statement after acquiring the lock.
+	var locked uuid.UUID
+	err := tx.QueryRow(ctx, `SELECT id FROM users WHERE id = $1 AND kind = 'service' FOR UPDATE`, id).Scan(&locked)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
-	return a, err
+	if err != nil {
+		return nil, err
+	}
+	return readServiceAccount(ctx, tx, locked)
 }
 
 // Update applies the changes sent by `by`, whose session holds session: a
@@ -242,7 +252,9 @@ func (r *ServiceAccountRepository) Update(ctx context.Context, id, by uuid.UUID,
 // taken. A retired account is answered as it is. It returns nil when there
 // is no such account; ErrServiceAccountTokensActive while a token of the
 // account is neither revoked nor expired; ErrTokenIssuerDenied.
-func (r *ServiceAccountRepository) Retire(ctx context.Context, id, by uuid.UUID) (*model.ServiceAccount, error) {
+// The boolean reports whether this call actually retired the account.
+func (r *ServiceAccountRepository) Retire(ctx context.Context, id, by uuid.UUID) (*model.ServiceAccount, bool, error) {
+	var changed bool
 	var a *model.ServiceAccount
 	err := r.inTx(ctx, func(tx pgx.Tx) error {
 		if _, err := grantorRole(ctx, tx, by); err != nil {
@@ -267,10 +279,11 @@ func (r *ServiceAccountRepository) Retire(ctx context.Context, id, by uuid.UUID)
 				UPDATE users SET is_active = FALSE, retired_at = NOW(), updated_at = NOW()
 				WHERE id = $1 RETURNING *)
 			SELECT `+serviceAccountColumns+` FROM u JOIN roles r ON r.id = u.role_id`, id))
+		changed = err == nil
 		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return a, nil
+	return a, changed, nil
 }
