@@ -267,33 +267,17 @@ func TestARenewalNeedsThisStreamsConfirmation(t *testing.T) {
 	wantLease(t, r.LeaseRenewal, e.envID, 7, 3, later.Now)
 }
 
-// What confirms nothing: another generation or revision, a refusal, an
-// error in plan protection, a report that names no stream. An error
-// elsewhere does not hold the renewal back.
+// A different pair, a refusal, any partial error or an unnamed report
+// must leave the stream unconfirmed.
 func TestReportsThatConfirmNothing(t *testing.T) {
-	for name, tc := range map[string]struct {
-		report func(stream string) *pb.ApplyReport
-		renews bool
-	}{
-		"other generation": {func(s string) *pb.ApplyReport {
-			return &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 2, Stream: s}
-		}, false},
-		"no generation": {func(s string) *pb.ApplyReport { return &pb.ApplyReport{Serving: 7, Stream: s} }, false},
-		"other revision": {func(s string) *pb.ApplyReport {
-			return &pb.ApplyReport{Serving: 6, ConfirmedAccessGeneration: 3, Stream: s}
-		}, false},
-		"refused": {func(s string) *pb.ApplyReport {
-			return &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 3, Refused: 7, Error: "bad", Stream: s}
-		}, false},
-		"plan error": {func(s string) *pb.ApplyReport {
-			return &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 3, Errors: []string{"plan_access s1: bad key"}, Stream: s}
-		}, false},
-		"no stream named": {func(string) *pb.ApplyReport {
-			return &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 3}
-		}, false},
-		"route error": {func(s string) *pb.ApplyReport {
-			return &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 3, Errors: []string{"route r9: script: x"}, Stream: s}
-		}, true},
+	for name, change := range map[string]func(*pb.ApplyReport){
+		"other generation": func(r *pb.ApplyReport) { r.ConfirmedAccessGeneration = 2 },
+		"no generation":    func(r *pb.ApplyReport) { r.ConfirmedAccessGeneration = 0 },
+		"other revision":   func(r *pb.ApplyReport) { r.Serving = 6 },
+		"refused":          func(r *pb.ApplyReport) { r.Refused = 7; r.Error = "bad" },
+		"plan error":       func(r *pb.ApplyReport) { r.Errors = []string{"plan_access s1: bad key"} },
+		"no stream named":  func(r *pb.ApplyReport) { r.Stream = "" },
+		"route error":      func(r *pb.ApplyReport) { r.Errors = []string{"route r9: script: x"} },
 	} {
 		t.Run(name, func(t *testing.T) {
 			e, fp := startPlans(t, nil)
@@ -301,13 +285,10 @@ func TestReportsThatConfirmNothing(t *testing.T) {
 			c, _ := e.dataPlane(t, "edge-1", true)
 			stream, _ := watchPlans(t, c)
 			msgs := messages(t, stream)
-			first := nextMsg(t, msgs, "first")
-			_ = confirm(t, c, tc.report(first.Stream))
-			if tc.renews {
-				if r := nextMsg(t, msgs, "renewal"); r.LeaseRenewal == nil {
-					t.Fatalf("got %v", r)
-				}
-				return
+			report := reviewACK(nextMsg(t, msgs, "first"))
+			change(report)
+			if err := confirm(t, c, report); err != nil {
+				t.Fatal(err)
 			}
 			noMsg(t, msgs, 300*time.Millisecond, "a renewal")
 		})
@@ -393,14 +374,17 @@ func TestReconnectingNeedsANewConfirmation(t *testing.T) {
 	nextMsg(t, m1, "renewal")
 	cancel1()
 
-	s2, _ := watchPlans(t, c)
+	s2, err := c.Watch(t.Context(), &pb.WatchRequest{KnownRevision: first.Revision, Capabilities: []string{CapabilityAPIPlans, CapabilityServiceBinding}})
+	if err != nil {
+		t.Fatal(err)
+	}
 	m2 := messages(t, s2)
 	again := nextMsg(t, m2, "first again")
-	if again.Lease == nil || again.Stream == first.Stream {
+	if len(again.Config) == 0 || again.Lease == nil || again.Stream == first.Stream {
 		t.Fatalf("first again %v", again)
 	}
 	noMsg(t, m2, 300*time.Millisecond, "a renewal carried over")
-	err := confirm(t, c, &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 3, Stream: first.Stream})
+	err = confirm(t, c, &pb.ApplyReport{Serving: 7, ConfirmedAccessGeneration: 3, Stream: first.Stream})
 	if status.Code(err) != codes.FailedPrecondition {
 		t.Fatalf("the old stream's report: %v", err)
 	}
