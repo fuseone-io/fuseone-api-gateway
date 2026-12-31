@@ -53,7 +53,10 @@ message WatchRequest {
   // _fuseone_service label on that service's routes alone; without it, the
   // control plane leaves every such consumer out of what it sends this
   // stream. Each stream tells its own: nothing is carried over from the
-  // certificate, an earlier stream or the version.
+  // certificate, an earlier stream or the version. With "api-plans" it
+  // enforces plans: it gets the plan kinds, their access generation and
+  // leases (ConfigSnapshot), and confirms the generation it applies
+  // (ApplyReport); without it, none of these.
   repeated string capabilities = 5;
 }
 
@@ -70,6 +73,32 @@ message ConfigSnapshot {
   // ApplyReport of this call, and forgets it when the call ends. Never part
   // of the configuration or its cache. Empty from an earlier control plane.
   string stream = 4;
+  // To a stream that announced "api-plans" only. The access generation the
+  // plan kinds of config (plan_manifests, plans, plan_access) are of; a new
+  // generation can come at the same revision. 0 to other streams.
+  uint64 access_generation = 5;
+  // To a stream that announced "api-plans" only: a first lease for exactly
+  // this snapshot (environment, revision and access generation), absent when
+  // none can be granted. Use it only once this snapshot is applied.
+  AccessLease lease = 6;
+  // To a stream that announced "api-plans" only, alone: a renewal of the
+  // lease of what this stream confirmed. Such a message carries no
+  // configuration, no revision and no access generation; it changes nothing
+  // but the lease, and it is never a snapshot to apply. A message with both a
+  // renewal and a configuration is invalid.
+  AccessLease lease_renewal = 7;
+}
+
+// How long a data plane may admit calls to APIs that adhered to plans with
+// the configuration it holds. Valid only for that environment, revision and
+// access generation. Times are the control plane's database clock, in
+// milliseconds since the epoch; the end is exclusive.
+message AccessLease {
+  string environment_id = 1;
+  uint64 config_revision = 2;
+  uint64 access_generation = 3;
+  int64 issued_at_unix_ms = 4;
+  int64 not_after_unix_ms = 5;
 }
 
 message ApplyReport {
@@ -90,6 +119,10 @@ message ApplyReport {
   // empty when the control plane sent none. A control plane confirms the
   // revision applied by it alone.
   string stream = 6;
+  // With "api-plans": the access generation of the snapshot served, applied
+  // whole with its plan protection. A renewal follows only a report of the
+  // revision and generation last sent on this stream.
+  uint64 confirmed_access_generation = 7;
 }
 
 message ApplyAck {}

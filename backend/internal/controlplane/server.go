@@ -5,8 +5,10 @@ package controlplane
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"math"
 	"regexp"
@@ -21,6 +23,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/fuseone/api-gateway/internal/controlplane/pb"
 	"github.com/fuseone/api-gateway/internal/controlplane/pki"
@@ -85,6 +88,33 @@ type Server struct {
 	// Geoip, when set, is the GeoIP database WatchGeoip streams; without
 	// it the stream stays quiet.
 	Geoip *GeoipHub
+	// Plans, when set, serves the streams that announce api-plans: the
+	// plans variant, its access generation and leases. Without it such a
+	// stream is served as any other.
+	Plans PlanSource
+	// RenewEvery is how often a plans stream's lease is renewed; 0: a
+	// third of the accepted window.
+	RenewEvery time.Duration
+	// MaxVariantBytes bounds a plans snapshot as sent; 0: the default.
+	MaxVariantBytes int
+}
+
+func (s *Server) maxVariant() int {
+	if s.MaxVariantBytes > 0 {
+		return s.MaxVariantBytes
+	}
+	return DefaultMaxVariantBytes
+}
+
+// renewEvery is how often a lease of a window is renewed.
+func (s *Server) renewEvery(window int) time.Duration {
+	if s.RenewEvery > 0 {
+		return s.RenewEvery
+	}
+	if window < 300 {
+		window = 300
+	}
+	return time.Duration(window) * time.Second / 3
 }
 
 func NewServer(hub *Hub, dps DataPlanes, streams Streams, presence *Presence, logger *zap.Logger) *Server {
@@ -178,6 +208,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 	// the certificate, an earlier stream or the version: a data plane that
 	// does not enforce service bindings gets no bound consumer.
 	bindings := slices.Contains(req.Capabilities, CapabilityServiceBinding)
+	plans := s.Plans != nil && slices.Contains(req.Capabilities, CapabilityAPIPlans)
 	form := repository.FormLegacy
 	if bindings {
 		form = repository.FormEnforcing
@@ -208,7 +239,8 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		s.logger.Info("data plane did not announce service binding support, omitting bound consumers",
 			zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug))
 	}
-	send := func(snap Snapshot) (sendErr error) {
+	// prepare is the configuration snap's stream gets.
+	prepare := func(snap Snapshot) (json.RawMessage, error) {
 		config, err := snap.Config(bindings)
 		if err != nil {
 			// Never the configuration as read instead: it could hand a
@@ -216,7 +248,7 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			s.logger.Error("configuration not sent: it cannot be prepared for the data plane",
 				zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug),
 				zap.Int64("revision", snap.Revision), zap.Error(err))
-			return status.Error(codes.Unavailable, "configuration unavailable")
+			return nil, status.Error(codes.Unavailable, "configuration unavailable")
 		}
 		withheld, inconsistent := snap.Withheld()
 		if inconsistent > 0 {
@@ -230,6 +262,13 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			s.logger.Debug("bound consumers left out", zap.String("name", dp.Name),
 				zap.Int64("revision", snap.Revision), zap.Int("consumers", withheld))
 		}
+		return config, nil
+	}
+	// transmit sends msg holding the stream's turn, after the last
+	// revocation check. last, if set, runs under the turn right before
+	// sending, and may withhold the message. A snapshot (record) is
+	// recorded as sent; a renewal is not.
+	transmit := func(msg *pb.ConfigSnapshot, record bool, last func() bool) (sendErr error) {
 		// Wait for Report before the last revocation check. The registry
 		// can change while a report is being recorded.
 		select {
@@ -256,6 +295,8 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		if current.ID != dp.ID || current.EnvironmentID != dp.EnvironmentID {
 			return status.Error(codes.PermissionDenied, "data plane registration changed")
 		}
+		// The final lease read can block. Check the end signals after it.
+		ready := last == nil || last()
 		select {
 		case <-sub.Kicked():
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
@@ -265,23 +306,136 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			return ctx.Err()
 		default:
 		}
-		if err := stream.Send(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
-			Environment: dp.EnvironmentSlug, Config: config, Stream: streamID.String()}); err != nil {
+		if !ready {
+			return nil
+		}
+		if err := stream.Send(msg); err != nil {
 			return err
+		}
+		if !record {
+			return nil
 		}
 		// Not recorded, it could never be confirmed: the stream ends, and
 		// the data plane comes back on a new one.
-		if err := s.streams.Sent(ctx, streamID, snap.Revision); err != nil {
+		if err := s.streams.Sent(ctx, streamID, int64(msg.Revision)); err != nil {
 			s.logger.Warn("recording what a data plane was sent", zap.String("name", dp.Name), zap.Error(err))
 			return status.Error(codes.Unavailable, "data plane registry unavailable")
 		}
 		live.recorded = true
-		if err := s.dps.Seen(ctx, dp.ID, contact(snap.Revision)); err != nil {
+		if err := s.dps.Seen(ctx, dp.ID, contact(int64(msg.Revision))); err != nil {
 			s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
 		}
 		return nil
 	}
-	if err := send(snap); err != nil {
+	send := func(snap Snapshot) error {
+		config, err := prepare(snap)
+		if err != nil {
+			return err
+		}
+		return transmit(&pb.ConfigSnapshot{Revision: uint64(snap.Revision),
+			Environment: dp.EnvironmentSlug, Config: config, Stream: streamID.String()}, true, nil)
+	}
+
+	// Only Watch reads these. The matching report state lives under turn.
+	var sentPlan repository.LeaseState
+	var sentHash [sha256.Size]byte
+	sentAny, leased := false, false
+	renew := time.NewTimer(time.Hour)
+	renew.Stop()
+	defer renew.Stop()
+
+	// A tick also checks the full variant: a missing row, changed bytes or
+	// an over-budget snapshot must not extend a previous lease. A notice
+	// can send a new snapshot, never accelerate the renewal schedule.
+	sendPlans := func(tick bool) error {
+		unavailable := func() error {
+			if !sentAny {
+				return status.Error(codes.Unavailable, "configuration unavailable")
+			}
+			return nil
+		}
+		v, err := s.Plans.PlanVariant(ctx, dp.EnvironmentID)
+		if err != nil {
+			s.logger.Warn("reading the plans configuration", zap.String("environment", dp.EnvironmentSlug), zap.Error(err))
+			return unavailable()
+		}
+		// Reports identify only the stream and the two counters. Never
+		// reuse that identity after recovery, even for equal numbers.
+		if sentAny && (v.State.Incarnation != sentPlan.Incarnation ||
+			v.Revision < sentPlan.ConfigRevision || v.State.Materialized < sentPlan.Materialized) {
+			return status.Error(codes.Unavailable, "configuration identity changed: open a new stream")
+		}
+		same := sentAny && v.Revision == sentPlan.ConfigRevision && v.State.Materialized == sentPlan.Materialized
+		grant := v.Complete && v.Revision == v.State.ConfigRevision && v.State.Grantable() == nil
+		if same && (!grant || leased && !tick) {
+			return nil
+		}
+		config, err := prepare(newSnapshot(repository.ConfigSnapshot{Revision: v.Revision, JSON: v.JSON}))
+		if err != nil {
+			return unavailable()
+		}
+		msg := &pb.ConfigSnapshot{Revision: uint64(v.Revision), Environment: dp.EnvironmentSlug, Config: config,
+			Stream: streamID.String(), AccessGeneration: uint64(v.State.Materialized)}
+		if grant {
+			msg.Lease = leaseOf(v.State, dp.EnvironmentID)
+		}
+		if n := proto.Size(msg); n > s.maxVariant() {
+			s.logger.Error("plans configuration not sent: over the size a data plane takes",
+				zap.String("environment", dp.EnvironmentSlug), zap.Int64("revision", v.Revision),
+				zap.Int("bytes", n), zap.Int("limit", s.maxVariant()))
+			return unavailable()
+		}
+		digest := sha256.Sum256(config)
+		if same && digest != sentHash {
+			return status.Error(codes.Unavailable, "configuration changed at the same revision and generation: open a new stream")
+		}
+		if same && leased {
+			renewal := &pb.ConfigSnapshot{Environment: dp.EnvironmentSlug, Stream: streamID.String()}
+			return transmit(renewal, false, func() bool {
+				if !live.plan.confirmed {
+					return false
+				}
+				// A Report or the registry lookup may have taken time.
+				// Use only the authoritative read under this turn.
+				st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID)
+				if err != nil || !sameGrant(live.plan.sent, st) {
+					return false
+				}
+				renewal.LeaseRenewal = leaseOf(st, dp.EnvironmentID)
+				return true
+			})
+		}
+		// Initial send, a new pair, or recovery after a withheld grant.
+		// In the last case retry only when a first lease can go with it.
+		err = transmit(msg, true, func() bool {
+			if msg.Lease != nil {
+				if st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID); err != nil || !sameGrant(v.State, st) {
+					msg.Lease = nil
+				}
+			}
+			if same && msg.Lease == nil {
+				return false
+			}
+			live.plan = planStream{sent: v.State, leased: msg.Lease != nil}
+			return true
+		})
+		if err != nil {
+			return err
+		}
+		if !same || msg.Lease != nil {
+			sentPlan, sentHash, sentAny, leased = v.State, digest, true, msg.Lease != nil
+			if !tick {
+				renew.Reset(s.renewEvery(sentPlan.WindowSeconds))
+			}
+		}
+		return nil
+	}
+
+	if plans {
+		if err := sendPlans(false); err != nil {
+			return err
+		}
+	} else if err := send(snap); err != nil {
 		return err
 	}
 	sent := snap.Revision
@@ -292,6 +446,9 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 	for {
 		select {
 		case <-beat.C:
+			if plans {
+				sent = sentPlan.ConfigRevision
+			}
 			if err := s.dps.Seen(ctx, dp.ID, contact(sent)); err != nil {
 				s.logger.Warn("recording data plane contact", zap.String("name", dp.Name), zap.Error(err))
 			}
@@ -303,7 +460,25 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			return status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
 		case <-live.gone:
 			return status.Error(codes.Unavailable, "stream no longer recorded: open a new one")
+		case <-sub.Plans():
+			if plans {
+				if err := sendPlans(false); err != nil {
+					return err
+				}
+			}
+		case <-renew.C:
+			if err := sendPlans(true); err != nil {
+				return err
+			}
+			// A full send during the tick may have changed the window.
+			renew.Reset(s.renewEvery(sentPlan.WindowSeconds))
 		case snap := <-sub.Updates():
+			if plans {
+				if err := sendPlans(false); err != nil {
+					return err
+				}
+				continue
+			}
 			if snap.Revision <= sent {
 				continue
 			}
@@ -398,9 +573,6 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	if err != nil {
 		return nil, err
 	}
-	if req.Serving > math.MaxInt64 || req.Refused > math.MaxInt64 {
-		return nil, status.Error(codes.InvalidArgument, "revision out of range")
-	}
 	notTaken := status.Error(codes.FailedPrecondition, "not the data plane's current stream")
 	var live *liveStream
 	if req.Stream != "" {
@@ -440,6 +612,12 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 	if !live.recorded {
 		return nil, status.Error(codes.Unavailable, "the stream's first send is not recorded yet")
 	}
+	// Even a refusal we fail to persist must withdraw the old ACK.
+	// A positive report counts only once the registry accepted it.
+	live.plan.confirmed = false
+	if req.Serving > math.MaxInt64 || req.Refused > math.MaxInt64 {
+		return nil, status.Error(codes.InvalidArgument, "revision out of range")
+	}
 	why := req.Error
 	if len(why) > maxApplyError {
 		why = strings.ToValidUTF8(why[:maxApplyError], "") + "…"
@@ -462,6 +640,7 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		s.logger.Warn("recording what a data plane serves", zap.String("name", dp.Name), zap.Error(err))
 		return nil, status.Error(codes.Unavailable, "data plane registry unavailable")
 	}
+	live.plan.confirmed = live.plan.accepts(req)
 	if req.Stream == "" && !current {
 		// Not from the current stream's connection: what it says is past,
 		// and it must not take it as told.

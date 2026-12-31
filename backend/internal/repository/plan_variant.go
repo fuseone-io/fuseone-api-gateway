@@ -1,0 +1,114 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+package repository
+
+import (
+	"context"
+	"encoding/json"
+	"reflect"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+
+	"github.com/fuseone/api-gateway/internal/jsonvalue"
+)
+
+// PlanVariant is the configuration a stream that enforces plans receives:
+// every generic kind and the derived plan kinds, at Revision, with the
+// lease state of the same read. Its plan kinds are of State.Materialized.
+// Complete means a converged projection matches the whole effective set,
+// including the manifest of a deployment with no effective plans.
+type PlanVariant struct {
+	Revision int64
+	JSON     json.RawMessage
+	State    LeaseState
+	Complete bool
+}
+
+// PlanVariant reads env's plans variant in one read-only repeatable-read
+// transaction: the lease state first, then both kinds of resources.
+func (r *PlanRepository) PlanVariant(ctx context.Context, env uuid.UUID) (PlanVariant, error) {
+	tx, err := r.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return PlanVariant{}, err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck // read-only
+	state, err := leaseStateIn(ctx, tx, env)
+	if err != nil {
+		return PlanVariant{}, err
+	}
+	v := PlanVariant{Revision: state.ConfigRevision, State: state}
+	kinds := append(allKinds(), PlanKinds...)
+	out := make(map[string][]json.RawMessage, len(kinds))
+	for _, k := range kinds {
+		out[k] = []json.RawMessage{}
+	}
+	// Internal references alone cannot reveal a missing manifest or
+	// subscription. Check against the same transaction's effective set.
+	// A pending projection can be streamed but cannot grant access.
+	var expected PlanProjection
+	if state.HasGeneration && state.Desired == state.Materialized && !state.NeedsProjection {
+		expected, err = readProjectionIn(ctx, tx, env)
+		if err != nil {
+			return PlanVariant{}, err
+		}
+		v.Complete = true
+	}
+
+	// The resource order is part of the variant: the gateway uses the
+	// route index to break ties. Match SnapshotSince even on legacy routes.
+	rows, err := tx.Query(ctx, `SELECT kind, resource_id, value FROM gateway_resources
+        WHERE environment_id = $1 AND kind = ANY($2)
+        UNION ALL SELECT kind, resource_id, value FROM plan_projection_resources WHERE environment_id = $1
+        ORDER BY kind, resource_id`, env, allKinds())
+	if err != nil {
+		return PlanVariant{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, id string
+		var value json.RawMessage
+		if err := rows.Scan(&kind, &id, &value); err != nil {
+			return PlanVariant{}, err
+		}
+		out[kind] = append(out[kind], value)
+		if byID, derived := expected.Kinds[kind]; derived && v.Complete {
+			want, ok := byID[id]
+			v.Complete = ok && sameResource(want, value)
+			delete(byID, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return PlanVariant{}, err
+	}
+	for _, remaining := range expected.Kinds {
+		if len(remaining) != 0 {
+			v.Complete = false
+		}
+	}
+	v.JSON, err = json.Marshal(out)
+	return v, err
+}
+
+// Postgres jsonb can reorder object members and change whitespace. Keep
+// all numbers exact, in particular deployment revisions above 2^53.
+func sameResource(want, stored json.RawMessage) bool {
+	var a, b any
+	return jsonvalue.Decode(want, &a) == nil && jsonvalue.Decode(stored, &b) == nil && reflect.DeepEqual(a, b)
+}
+
+// PendingProjections lists the environments whose access generation is
+// ahead of its projection, or that have a deployment in plans mode with
+// nothing materialized yet.
+func (r *PlanRepository) PendingProjections(ctx context.Context) ([]uuid.UUID, error) {
+	rows, err := r.pool.Query(ctx, `SELECT environment_id FROM plan_access_generations g
+		WHERE g.desired > g.materialized
+		   OR (g.materialized = 0 AND EXISTS (SELECT FROM api_deployments d
+				WHERE d.environment_id = g.environment_id AND d.auth_mode = 'plans'))
+		ORDER BY environment_id`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[uuid.UUID])
+}

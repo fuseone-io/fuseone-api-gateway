@@ -48,11 +48,14 @@ var (
 // exists (a missing row is not a converged 0,0), the accepted offline
 // window and the database's time.
 type LeaseState struct {
-	HasRevision     bool
-	ConfigRevision  int64
-	HasGeneration   bool
-	Desired         int64
-	Materialized    int64
+	HasRevision    bool
+	ConfigRevision int64
+	HasGeneration  bool
+	Desired        int64
+	Materialized   int64
+	// Incarnation identifies the generation row: a row recreated with the
+	// same counters is another one.
+	Incarnation     uuid.UUID
 	WindowSeconds   int
 	WindowAccepted  bool
 	NeedsProjection bool
@@ -82,18 +85,24 @@ func (r *PlanRepository) LeaseState(ctx context.Context, env uuid.UUID) (LeaseSt
 		return LeaseState{}, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only
+	return leaseStateIn(ctx, tx, env)
+}
+
+// leaseStateIn reads env's lease state in tx.
+func leaseStateIn(ctx context.Context, tx pgx.Tx, env uuid.UUID) (LeaseState, error) {
 	var s LeaseState
 	var rev, desired, materialized, window *int64
+	var incarnation *uuid.UUID
 	var accepted *time.Time
-	err = tx.QueryRow(ctx, `SELECT
+	err := tx.QueryRow(ctx, `SELECT
 			(SELECT revision FROM gateway_config_revisions WHERE environment_id = e.id),
-			g.desired, g.materialized,
+			g.desired, g.materialized, g.incarnation,
 			e.plans_offline_window_seconds::bigint, e.plans_window_accepted_at, NOW(),
             CASE WHEN g.materialized=0 THEN EXISTS(
                 SELECT FROM api_deployments d WHERE d.environment_id=e.id AND d.auth_mode='plans')
                 ELSE FALSE END
 		FROM environments e LEFT JOIN plan_access_generations g ON g.environment_id = e.id
-		WHERE e.id = $1`, env).Scan(&rev, &desired, &materialized, &window, &accepted, &s.Now, &s.NeedsProjection)
+		WHERE e.id = $1`, env).Scan(&rev, &desired, &materialized, &incarnation, &window, &accepted, &s.Now, &s.NeedsProjection)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return LeaseState{}, fmt.Errorf("%w: %s", ErrEnvironmentNotFound, env)
 	}
@@ -103,8 +112,8 @@ func (r *PlanRepository) LeaseState(ctx context.Context, env uuid.UUID) (LeaseSt
 	if rev != nil {
 		s.HasRevision, s.ConfigRevision = true, *rev
 	}
-	if desired != nil && materialized != nil {
-		s.HasGeneration, s.Desired, s.Materialized = true, *desired, *materialized
+	if desired != nil && materialized != nil && incarnation != nil {
+		s.HasGeneration, s.Desired, s.Materialized, s.Incarnation = true, *desired, *materialized, *incarnation
 	}
 	if window != nil {
 		s.WindowSeconds = int(*window)
@@ -237,13 +246,19 @@ func (r *PlanRepository) ReadProjection(ctx context.Context, env uuid.UUID) (Pla
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // read-only
 
+	return readProjectionIn(ctx, tx, env)
+}
+
+// readProjectionIn also lets a variant check its stored rows against the
+// effective set using the same snapshot and the same projection rules.
+func readProjectionIn(ctx context.Context, tx pgx.Tx, env uuid.UUID) (PlanProjection, error) {
 	p := PlanProjection{Environment: env, Kinds: map[string]map[string]json.RawMessage{}}
 	for _, k := range PlanKinds {
 		p.Kinds[k] = map[string]json.RawMessage{}
 	}
 	// Absence is never a converged generation. Only a writer that
 	// changes authoritative access can initialize a generation.
-	err = tx.QueryRow(ctx, `SELECT desired,incarnation FROM plan_access_generations
+	err := tx.QueryRow(ctx, `SELECT desired,incarnation FROM plan_access_generations
         WHERE environment_id=$1`, env).Scan(&p.Generation, &p.incarnation)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return PlanProjection{}, ErrLeaseNoGeneration

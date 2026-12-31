@@ -59,6 +59,8 @@ type liveStream struct {
 	turn chan struct{}
 	// Protected by turn. A stream is tracked before the first send.
 	recorded bool
+	// Protected by turn: what a plans stream was sent and confirmed.
+	plan planStream
 	// gone: closed when the registry no longer holds the stream open.
 	gone chan struct{}
 	once sync.Once
