@@ -295,6 +295,59 @@ func TestTheFirstAdhesionDeploysInPlansModeThenMarks(t *testing.T) {
 	}
 }
 
+// A redeployment of an adhered API is checked as it writes its routes,
+// not as they were bound before: a definition that adds its own
+// authentication is refused, and the bound routes stay as they were.
+func TestARedeploymentOfAnAdheredAPIIsCheckedAsWritten(t *testing.T) {
+	// The publication's own check, with and without the store's guard.
+	for _, guarded := range []bool{true, false} {
+		t.Run(map[bool]string{true: "guarded store", false: "publication check"}[guarded], func(t *testing.T) {
+			redeployWithAuth(t, guarded)
+		})
+	}
+}
+
+func redeployWithAuth(t *testing.T, guarded bool) {
+	f := newAdhesionFixture(t, true)
+	if !guarded {
+		f.store.SetChangeGuard(nil)
+	}
+	api := f.api(`[]`)
+	if _, err := f.svc.Adhere(f.ctx, api.ID, f.env, &f.admin); err != nil {
+		t.Fatal(err)
+	}
+	bound := func() string {
+		var v string
+		f.must(f.pool.QueryRow(f.ctx, `SELECT coalesce(string_agg(value::text, ',' ORDER BY resource_id), '')
+			FROM plan_bound_routes WHERE environment_id = $1`, f.env).Scan(&v))
+		return v
+	}
+	before := bound()
+	// Edited as the console and the admin API edit it: the published IDs
+	// kept, so the redeployment rewrites the same route.
+	cur, err := f.defs.GetByID(f.ctx, api.ID)
+	f.must(err)
+	if !strings.Contains(string(cur.Definition), `"routeId"`) {
+		t.Fatalf("the definition kept no published route ID: %s", cur.Definition)
+	}
+	withAuth := strings.Replace(string(cur.Definition), `"policies": []`,
+		`"policies": [{"id": "p1", "name": "key-auth", "enabled": true, "config": {}}]`, 1)
+	withAuth = strings.Replace(withAuth, `"policies":[]`,
+		`"policies":[{"id":"p1","name":"key-auth","enabled":true,"config":{}}]`, 1)
+	if !strings.Contains(withAuth, "key-auth") {
+		t.Fatalf("no policies to change in %s", cur.Definition)
+	}
+	f.must(f.defs.Update(f.ctx, api.ID, api.Name, "", json.RawMessage(withAuth), "draft"))
+	_, err = f.svc.Deploy(f.ctx, api.ID, f.env, &f.admin)
+	var refused *AdhesionRefusedError
+	if !errors.As(err, &refused) || len(refused.Blockers) == 0 || refused.Blockers[0].Code != BlockCompetingAuth {
+		t.Fatalf("redeploy with key-auth: %v, want a refusal for %s", err, BlockCompetingAuth)
+	}
+	if after := bound(); after != before || strings.Contains(after, "key-auth") {
+		t.Fatalf("the bound routes changed: %s → %s", before, after)
+	}
+}
+
 func TestARefusedAdhesionLeavesTheEnvironmentAsItWas(t *testing.T) {
 	f := newAdhesionFixture(t, false)
 	api := f.api(`[]`)

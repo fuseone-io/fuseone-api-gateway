@@ -274,6 +274,15 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
 		return
 	}
+	// Where the API adhered to its plans, a definition that would bypass
+	// them is refused: each blocker is a code and where it was found.
+	var adhesion *service.AdhesionRefusedError
+	if errors.As(err, &adhesion) {
+		resp := model.NewErrorResponse("ADHESION_REFUSED", service.ErrAdhesionRefused.Error())
+		resp.Error.Details = adhesion.Blockers
+		c.JSON(http.StatusConflict, resp)
+		return
+	}
 	// The gateway refused what the API makes of the definition: the
 	// definition is to be fixed, and the refusal says why.
 	var refused *service.GatewayError

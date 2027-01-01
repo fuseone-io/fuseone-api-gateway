@@ -116,6 +116,8 @@ func AdhesionViewIn(ctx context.Context, q AdhesionQuerier, api, env uuid.UUID) 
 	}
 	rows.Close()
 	// A bound route is checked as its calls go: the route, not its stub.
+	// A route a publication has just written in place of its stub is
+	// checked as written: it is what will be bound.
 	rows, err = q.Query(ctx, `SELECT resource_id, value FROM plan_bound_routes WHERE environment_id = $1
 		ORDER BY resource_id`, env)
 	if err != nil {
@@ -128,7 +130,7 @@ func AdhesionViewIn(ctx context.Context, q AdhesionQuerier, api, env uuid.UUID) 
 		if err := rows.Scan(&id, &value); err != nil {
 			return AdhesionView{}, err
 		}
-		if stub, ok := v.Resources["routes"][id]; ok {
+		if stub, ok := v.Resources["routes"][id]; ok && isPlanStub(stub) {
 			if v.Stubs == nil {
 				v.Stubs = map[string]json.RawMessage{}
 			}

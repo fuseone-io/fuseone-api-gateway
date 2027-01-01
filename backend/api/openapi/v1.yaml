@@ -97,6 +97,10 @@ tags:
     description: An API's plans, which decide who may call it, and how.
   - name: Applications
     description: The applications that subscribe to plans.
+  - name: Plan subscriptions
+    description: Applications subscribed to plans, one environment at a time.
+  - name: Plan keys
+    description: The keys of subscriptions, issued once and revoked at once.
   - name: Gateway
     description: The gateway's resources in an environment, as its configuration holds them.
   - name: Contract
@@ -854,6 +858,10 @@ paths:
         that does not exist, for one) is answered with 422 and the reason.
         A draft with a field of the wrong type for deployment returns
         422 with code `INVALID_DEFINITION`.
+        Where the API adhered to its plans, a definition that would bypass
+        them (an authentication of its own, a shared cache, a local reply)
+        is refused with 409 and code `ADHESION_REFUSED`; `details` lists
+        each blocker as a code and the resource it was found in.
       tags: [APIs]
       x-fuseone-permission: apis:write
       responses:
@@ -871,6 +879,8 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "422":
           $ref: "#/components/responses/Unprocessable"
         "500":
@@ -1524,6 +1534,451 @@ paths:
           $ref: "#/components/responses/PreconditionFailed"
         "428":
           $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listPlanSubscriptions
+      summary: List the subscriptions of an environment
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:read
+      parameters:
+        - $ref: "#/components/parameters/SubscriptionApiFilter"
+        - $ref: "#/components/parameters/SubscriptionPlanFilter"
+        - $ref: "#/components/parameters/SubscriptionApplicationFilter"
+        - $ref: "#/components/parameters/SubscriptionStatusFilter"
+      responses:
+        "200":
+          description: The environment's subscriptions, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: requestPlanSubscription
+      summary: Subscribe an application to a plan
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        The plan must be published and take keys, and the application must be
+        active. An application has one open subscription per API and
+        environment (409).
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePlanSubscriptionRequest"
+      responses:
+        "201":
+          description: "The subscription, pending or, on a plan with `validation: auto`, accepted at once."
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    get:
+      operationId: getPlanSubscription
+      summary: Read a subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:read
+      responses:
+        "200":
+          description: The subscription.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}/approve:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    post:
+      operationId: approvePlanSubscription
+      summary: Approve a pending subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        A deprecated plan approves none (409).
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The subscription.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}/reject:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    post:
+      operationId: rejectPlanSubscription
+      summary: Reject a pending subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        Its slot is freed.
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The subscription.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}/pause:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    post:
+      operationId: pausePlanSubscription
+      summary: Pause an accepted subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        Its keys stop working until it is resumed; they are not revoked.
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The subscription.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}/resume:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    post:
+      operationId: resumePlanSubscription
+      summary: Resume a paused subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The subscription.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}/close:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    post:
+      operationId: closePlanSubscription
+      summary: Close a subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        For good: its keys are revoked at once. The audit log records how many.
+      tags: [Plan subscriptions]
+      x-fuseone-permission: plan_subscriptions:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The subscription.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanSubscriptionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-subscriptions/{id}/keys:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/SubscriptionId"
+    get:
+      operationId: listPlanKeys
+      summary: List a subscription's keys
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+      tags: [Plan keys]
+      x-fuseone-permission: plan_subscriptions:read
+      responses:
+        "200":
+          description: What is kept of its keys, to recognize them, never a token or what verifies one.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanKeyList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: issuePlanKey
+      summary: Issue a key to a subscription
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        Issues a key to an accepted subscription and answers the token once,
+        with `Cache-Control: no-store`: it is not kept, and cannot be read
+        again. A subscription with a valid key gets another only as a rotation
+        (`rotate: true`, 409 otherwise): the keys it replaces keep working for
+        `grace_seconds` (2 hours by default, 0 to 604800). `If-Match` is the
+        subscription's `ETag`, which each issuance advances, so a repeated
+        request never issues a second key.
+      tags: [Plan keys]
+      x-fuseone-permission: plan_keys:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IssuePlanKeyRequest"
+      responses:
+        "201":
+          description: The key, and the token, shown this once.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IssuedPlanKeyResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /plan-keys/{id}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/PlanKeyId"
+    post:
+      operationId: revokePlanKey
+      summary: Revoke a key
+      description: |
+        Needs `X-Environment-ID`: a subscription, and its keys, belong to one
+        environment. Without it the request is refused with 400; a subscription
+        or key of another environment is not found (404).
+
+        Ends the key at once, its grace included. Revoking it again changes
+        nothing.
+      tags: [Plan keys]
+      x-fuseone-permission: plan_keys:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/RevokePlanKeyRequest"
+      responses:
+        "200":
+          description: The key, revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanKeyResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
   /gateway/routes:
@@ -3103,6 +3558,38 @@ components:
       schema:
         type: string
         pattern: '^"[0-9]+"$'
+    SubscriptionId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PlanKeyId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SubscriptionApiFilter:
+      name: api_id
+      in: query
+      schema: {type: string, format: uuid}
+    SubscriptionPlanFilter:
+      name: plan_id
+      in: query
+      schema: {type: string, format: uuid}
+    SubscriptionApplicationFilter:
+      name: application_id
+      in: query
+      schema: {type: string, format: uuid}
+    SubscriptionStatusFilter:
+      name: status
+      in: query
+      schema:
+        type: string
+        enum: [pending, accepted, paused, rejected, closed]
     ResourceId:
       name: id
       in: path
@@ -3747,6 +4234,103 @@ components:
       required: [data]
       properties:
         data: {$ref: "#/components/schemas/PlanRevision"}
+    PlanSubscription:
+      type: object
+      required: [id, api_definition_id, plan_id, application_id, environment_id, status, starts_at, ends_at,
+        request_comment, version, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        api_definition_id: {type: string, format: uuid}
+        plan_id: {type: string, format: uuid}
+        application_id: {type: string, format: uuid}
+        environment_id: {type: string, format: uuid}
+        status:
+          type: string
+          enum: [pending, accepted, paused, rejected, closed]
+        starts_at: {type: [string, "null"], format: date-time}
+        ends_at: {type: [string, "null"], format: date-time}
+        request_comment: {type: string}
+        decided_at: {$ref: "#/components/schemas/Timestamp"}
+        closed_at: {$ref: "#/components/schemas/Timestamp"}
+        close_reason: {type: string}
+        version: {type: integer, minimum: 1}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+    PlanSubscriptionResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/PlanSubscription"}
+    PlanSubscriptionList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/PlanSubscription"}
+    CreatePlanSubscriptionRequest:
+      type: object
+      required: [plan_id, application_id]
+      properties:
+        plan_id: {type: string, format: uuid}
+        application_id: {type: string, format: uuid}
+        starts_at: {$ref: "#/components/schemas/Timestamp"}
+        ends_at: {$ref: "#/components/schemas/Timestamp"}
+        comment: {type: string, maxLength: 2000}
+    PlanKey:
+      type: object
+      required: [id, subscription_id, hint, created_at, expires_at, grace_until, replaced_by, revoked_at]
+      additionalProperties: false
+      properties:
+        id: {type: string, format: uuid}
+        subscription_id: {type: string, format: uuid}
+        hint:
+          type: string
+          description: The token's last characters, to recognize it; never enough to use it.
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        expires_at: {type: [string, "null"], format: date-time}
+        grace_until:
+          type: [string, "null"]
+          format: date-time
+          description: Replaced, it works until then.
+        replaced_by: {type: [string, "null"], format: uuid}
+        revoked_at: {type: [string, "null"], format: date-time}
+        revoked_reason: {type: [string, "null"]}
+    PlanKeyResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/PlanKey"}
+    PlanKeyList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/PlanKey"}
+    IssuePlanKeyRequest:
+      type: object
+      properties:
+        rotate: {type: boolean, default: false}
+        grace_seconds: {type: integer, minimum: 0, maximum: 604800}
+        expires_at: {$ref: "#/components/schemas/Timestamp"}
+    IssuedPlanKeyResponse:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: object
+          required: [key, token]
+          properties:
+            key: {$ref: "#/components/schemas/PlanKey"}
+            token:
+              type: string
+              description: The key. It is shown only here; keep it as a secret.
+              pattern: '^fo_pk_[A-Za-z0-9_-]{43}$'
+    RevokePlanKeyRequest:
+      type: object
+      properties:
+        reason: {type: string, maxLength: 255}
     GatewayResourceBody:
       type: object
       description: |

@@ -408,11 +408,19 @@ const (
 )
 
 func (s *PlanService) DecideSubscription(ctx context.Context, actor, id uuid.UUID, ifMatch int64, action string) (*model.PlanSubscription, error) {
+	sub, _, err := s.DecideSubscriptionEnding(ctx, actor, id, ifMatch, action)
+	return sub, err
+}
+
+// DecideSubscriptionEnding decides a subscription, and says how much
+// access that ended: the keys a rejection or a close revoked.
+func (s *PlanService) DecideSubscriptionEnding(ctx context.Context, actor, id uuid.UUID, ifMatch int64, action string) (*model.PlanSubscription, AccessEnded, error) {
+	var ended AccessEnded
 	to := map[string]string{SubscriptionApprove: model.PlanSubscriptionAccepted, SubscriptionReject: model.PlanSubscriptionRejected,
 		SubscriptionPause: model.PlanSubscriptionPaused, SubscriptionResume: model.PlanSubscriptionAccepted,
 		SubscriptionClose: model.PlanSubscriptionClosed}[action]
 	if to == "" {
-		return nil, invalid("action", "approve, reject, pause, resume or close")
+		return nil, ended, invalid("action", "approve, reject, pause, resume or close")
 	}
 	err := s.repo.Tx(ctx, func(tx pgx.Tx) error {
 		cur, err := s.repo.GetSubscription(ctx, tx, id, "")
@@ -439,12 +447,16 @@ func (s *PlanService) DecideSubscription(ctx context.Context, actor, id uuid.UUI
 		}
 		decided := action == SubscriptionApprove || action == SubscriptionReject
 		reason := map[string]string{SubscriptionReject: "rejected_by_operator", SubscriptionClose: "closed_by_operator"}[action]
-		return s.repo.SetSubscriptionStatus(ctx, tx, id, ifMatch, to, reason, decided, actor)
+		ended, err = s.ending(ctx, tx, repository.AccessOfSubscription, id, func() error {
+			return s.repo.SetSubscriptionStatus(ctx, tx, id, ifMatch, to, reason, decided, actor)
+		})
+		return err
 	})
 	if err != nil {
-		return nil, err
+		return nil, AccessEnded{}, err
 	}
-	return s.GetSubscription(ctx, id)
+	sub, err := s.GetSubscription(ctx, id)
+	return sub, ended, err
 }
 
 // ---- keys
@@ -454,6 +466,8 @@ type IssuedPlanKey struct {
 	Token               string
 	Key                 *model.PlanKey
 	SubscriptionVersion int64
+	// Replaced is how many valid keys a rotation put in their grace.
+	Replaced int
 }
 
 // PlanKeyOptions: Rotate replaces the valid keys, which keep working for
@@ -517,10 +531,15 @@ func (s *PlanService) IssueKey(ctx context.Context, actor, sub uuid.UUID, ifMatc
 			return err
 		}
 		valid := false
+		out.Replaced = 0
 		for _, k := range keys {
 			if k.RevokedAt == nil && k.GraceUntil == nil && (k.ExpiresAt == nil || k.ExpiresAt.After(now)) {
 				valid = true
+				out.Replaced++
 			}
+		}
+		if !o.Rotate {
+			out.Replaced = 0
 		}
 		if valid && !o.Rotate {
 			return ErrPlanKeyExists
