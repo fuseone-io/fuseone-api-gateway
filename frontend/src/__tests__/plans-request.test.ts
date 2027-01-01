@@ -260,3 +260,39 @@ describe("review d7c1aae: account boundaries", () => {
     usePlansStore.getState().reset()
   })
 })
+
+describe("a 401 belongs to the credential it was sent with", () => {
+  beforeEach(() => discardIssuedPlanKeys())
+
+  it("leaves the session alone when this tab renewed the token since the request left", async () => {
+    const calls = heldFetch()
+    const signing = api.login("someone", "fixture")
+    calls.at(-1)!.answer(200, { data: { access_token: "access-1", refresh_token: "refresh-1" } })
+    await signing
+    const issuing = issuePlanKey("s1", 1, false)
+    calls.at(-1)!.answer(201, { data: { ...issued, token: "fixture" } })
+    await issuing
+    const listing = api.listPlans("a1")
+    const late = calls.at(-1)!
+    const renewing = api.refresh()
+    calls.at(-1)!.answer(200, { data: { access_token: "access-2", refresh_token: "refresh-2" } })
+    await renewing
+    late.answer(401, { error: { code: "UNAUTHORIZED", message: "expired" } })
+    await expect(listing).rejects.toThrow()
+    expect(localStorage.getItem("access_token")).toBe("access-2")
+    expect(localStorage.getItem("session_id")).toBeTruthy()
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+  })
+
+  it("still ends the session when the credential it was sent with is the current one", async () => {
+    const calls = heldFetch()
+    const signing = api.login("someone", "fixture")
+    calls.at(-1)!.answer(200, { data: { access_token: "access-1", refresh_token: "refresh-1" } })
+    await signing
+    const listing = api.listPlans("a1")
+    calls.at(-1)!.answer(401, { error: { code: "UNAUTHORIZED", message: "expired" } })
+    await expect(listing).rejects.toThrow()
+    expect(localStorage.getItem("access_token")).toBeNull()
+    expect(localStorage.getItem("session_id")).toBeNull()
+  })
+})

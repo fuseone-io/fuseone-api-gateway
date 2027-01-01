@@ -626,3 +626,60 @@ describe("review d7c1aae: panel refreshes in the same scope", () => {
     expect(usePlansStore.getState().plans[0]).toMatchObject({ status: "closed", version: 3 })
   })
 })
+
+describe("plans console: the page across sessions", () => {
+  const otherTab = (key: string, oldValue: string | null, newValue: string | null) =>
+    act(async () => { window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue })) })
+
+  it("reads the page again, as the new session, when another tab signs in", async () => {
+    serve()
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("gold")).toBeTruthy()
+    vi.mocked(api.listPlans).mockResolvedValue([plan({ id: "p9", slug: "platinum", name: "Platinum" })])
+    await otherTab("session_id", "A", "B")
+    expect(screen.queryByText("gold")).toBeNull()
+    expect(await screen.findByText("platinum")).toBeTruthy()
+  })
+
+  it("clears the page without reading it again when another tab signs out", async () => {
+    serve()
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("gold")).toBeTruthy()
+    const reads = vi.mocked(api.listPlans).mock.calls.length
+    await otherTab("access_token", "A", null)
+    expect(screen.queryByText("gold")).toBeNull()
+    expect(usePlansStore.getState().plans).toEqual([])
+    expect(vi.mocked(api.listPlans).mock.calls.length).toBe(reads)
+  })
+
+  it("keeps a close when an earlier reload of the plans fails after it", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    const slow = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(slow.promise)
+    const reloading = usePlansStore.getState().reloadPlans()
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 2 }))
+    await usePlansStore.getState().planAction("p1", "close", 1)
+    slow.reject(new ApiError("boom", 500))
+    await reloading
+    const state = usePlansStore.getState()
+    expect(state.plans[0]).toMatchObject({ status: "closed", version: 2 })
+    expect(state.plansStale).toBe(false)
+  })
+
+  it("keeps the subscriptions read after a close when an earlier read of them fails", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const slow = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce([sub({ status: "closed", version: 3 })])
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 2 }))
+    const refresh = usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    await usePlansStore.getState().planAction("p1", "close", 1)
+    slow.reject(new ApiError("boom", 500))
+    await expect(refresh).resolves.toBeUndefined()
+    const state = usePlansStore.getState()
+    expect(state.subscriptions[0]).toMatchObject({ status: "closed", version: 3 })
+    expect(state.errors.subscriptions).toBeUndefined()
+  })
+})
