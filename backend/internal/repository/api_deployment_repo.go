@@ -89,6 +89,10 @@ func (r *ApiDeploymentRepository) Publish(ctx context.Context, env uuid.UUID, fn
 		return err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
+	// The one writer of route plan bindings (000072), for this transaction.
+	if _, err := tx.Exec(ctx, `SELECT set_config('fuseone.plan_binding_writer', 'publication', true)`); err != nil {
+		return err
+	}
 	_, err = changeAndCommit(ctx, tx, env, func(tx pgx.Tx, next int64) (bool, error) {
 		p := &publication{tx: tx, pool: r.pool, env: env, next: next}
 		if err := fn(context.WithValue(ctx, publicationKey{}, p)); err != nil {
