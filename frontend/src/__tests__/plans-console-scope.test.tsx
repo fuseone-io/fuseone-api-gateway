@@ -1126,3 +1126,34 @@ describe("review 54cb4af: one panel, one full read, one partial read and one 403
     }
   }
 })
+
+describe("plans console: a refusal on a partial read is the panel's, an outage is not", () => {
+  it("clears the stale warning when a reload of the plans is refused", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.listPlans).mockRejectedValueOnce(new ApiError("unavailable", 503))
+    await usePlansStore.getState().reloadPlans()
+    expect(usePlansStore.getState().plansStale).toBe(true)
+    vi.mocked(api.listPlans).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await usePlansStore.getState().reloadPlans()
+    const state = usePlansStore.getState()
+    expect(state.errors.plans).toBe("forbidden")
+    expect(state.plans).toEqual([])
+    expect(state.plansStale).toBe(false)
+  })
+
+  it("answers a refused key refresh in the panel, and an outage to the caller", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await expect(usePlansStore.getState().subscriptionChanged("s1", "env-a")).resolves.toBeUndefined()
+    expect(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 2 })])
+    await usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    expect(usePlansStore.getState().subscriptions[0].version).toBe(2)
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("unavailable", 503))
+    await expect(usePlansStore.getState().subscriptionChanged("s1", "env-a")).rejects.toThrow()
+    expect(usePlansStore.getState().errors.subscriptions).toBeUndefined()
+    expect(usePlansStore.getState().subscriptions[0].version).toBe(2)
+  })
+})
