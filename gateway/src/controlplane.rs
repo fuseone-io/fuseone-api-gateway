@@ -4238,5 +4238,138 @@ mod tests {
                 assert!(grant(&store).is_none());
             }
         }
+
+        // A restored CP can reuse the same counters with a new stream.
+        // Do not confirm an earlier snapshot on a refresh of local inputs.
+        fn replace_watch(cp: &mut Server, old: Call, next: ConfigSnapshot) -> Call {
+            *cp.current.lock().unwrap() = Some(next);
+            cp.rt
+                .block_on(
+                    old.tx
+                        .send(Err(Status::unavailable("configuration identity changed"))),
+                )
+                .unwrap();
+            let new = cp.next_call();
+            assert_ne!(new.stream, old.stream);
+            new
+        }
+
+        fn check_refusal_survives_refresh(rejected: ConfigSnapshot) {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let first = cp.next_call();
+            assert_eq!(cp.next_report().confirmed_access_generation, 3);
+            let original = grant(&store);
+            let second = replace_watch(&mut cp, first, rejected);
+            let report = cp.next_report();
+            assert_eq!(report.stream, second.stream);
+            assert_eq!(
+                (
+                    report.serving,
+                    report.refused,
+                    report.confirmed_access_generation
+                ),
+                (7, 7, 0)
+            );
+            assert!(!report.error.is_empty());
+            // The follower refreshes every 100 ms. It can still recompose
+            // the old snapshot, which is not a delivery on the second Watch.
+            if let Some(r) = quiet(&mut cp, Duration::from_millis(550)) {
+                assert_eq!(r.stream, second.stream);
+                assert_eq!(
+                    (r.serving, r.refused, r.confirmed_access_generation),
+                    (7, 7, 0),
+                    "refresh replaced the refusal on {}: error={:?}, errors={:?}",
+                    r.stream,
+                    r.error,
+                    r.errors
+                );
+            }
+            assert_eq!(grant(&store), original);
+            assert_eq!(served(&store), ["a"]);
+
+            // A real application can clear the refusal.
+            let third = replace_watch(&mut cp, second, leased(7, 3));
+            let ok = cp.next_report();
+            assert_eq!(ok.stream, third.stream);
+            assert_eq!(
+                (ok.serving, ok.refused, ok.confirmed_access_generation),
+                (7, 0, 3)
+            );
+            assert!(ok.error.is_empty());
+        }
+
+        #[test]
+        fn review_watch_refused_uuid_cannot_be_confirmed_by_a_refresh() {
+            let mut rejected = leased(7, 3);
+            rejected.lease.as_mut().unwrap().environment_id =
+                "00000000-0000-4000-8000-00000000e002".into();
+            check_refusal_survives_refresh(rejected);
+        }
+
+        #[test]
+        fn review_watch_refused_config_cannot_be_confirmed_by_a_refresh() {
+            let mut rejected = leased(7, 3);
+            let mut config: serde_json::Value = serde_json::from_slice(&rejected.config).unwrap();
+            config["routes"][0]["plugins"] = serde_json::json!(123);
+            rejected.config = serde_json::to_vec(&config).unwrap();
+            check_refusal_survives_refresh(rejected);
+        }
+
+        #[test]
+        fn review_watch_recovery_can_apply_a_lower_revision_after_a_refusal() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let first = cp.next_call();
+            assert_eq!(cp.next_report().confirmed_access_generation, 3);
+            let mut bad = leased(8, 4);
+            bad.config = b"{".to_vec();
+            cp.push(&first, bad);
+            assert_eq!(cp.next_report().refused, 8);
+
+            let second = replace_watch(&mut cp, first, leased(6, 2));
+            let r = cp.next_report();
+            assert_eq!(r.stream, second.stream);
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (6, 0, 2)
+            );
+            assert!(r.error.is_empty() && r.errors.is_empty());
+            let until = now_ms() + 10 * MIN;
+            send(&cp, &second, renewal(6, 2, until));
+            wait_for("renewal on the recovered stream", || {
+                grant(&store).is_some_and(|g| g.not_after_unix_ms == until)
+            });
+        }
+
+        #[test]
+        fn review_watch_a_failed_composition_can_be_retried_on_refresh() {
+            let pki = Pki::new(None);
+            let dir = pki.path("certs");
+            std::fs::create_dir(&dir).unwrap();
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = provider::start(
+                Source::ControlPlane(announcing(&pki, &cp.addr, Duration::from_secs(10))),
+                Some(dir.clone()),
+                vec![],
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let first = cp.next_call();
+            cp.next_report();
+            std::fs::remove_dir(&dir).unwrap();
+            cp.push(&first, leased(8, 4));
+            assert_eq!(cp.next_report().refused, 8);
+            std::fs::create_dir(&dir).unwrap();
+            let r = cp.next_report();
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (8, 0, 4)
+            );
+            assert!(r.error.is_empty() && r.errors.is_empty());
+            assert!(grant(&store).is_none());
+        }
     }
 }
