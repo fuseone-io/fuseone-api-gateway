@@ -4,6 +4,7 @@
 import { create } from "zustand"
 import { api, ApiError } from "@/lib/api-client"
 import { activeEnvironmentId, isEnvironmentChange, onEnvironmentChange } from "@/lib/active-environment"
+import { onSessionEnd } from "@/lib/auth-session"
 import type {
   AdhereRequest,
   ApiAdhesion,
@@ -21,9 +22,14 @@ import type {
 // another API or environment clears it at once, and any answer started in
 // the scope left (reads and writes alike) is dropped, even after A → B → A.
 // Each panel is read on its own: a role that cannot read one still sees
-// the others. A load that overlaps a change (an adhesion, a close, a
-// reply to a write) keeps the change: a panel changed since the load
-// started keeps what the change committed.
+// the others. A read that overlaps a change (an adhesion, a close, a
+// reply to a write) keeps the change: a panel changed since the read
+// started takes the read item by item, each at its higher version, and
+// keeps what the read did not return; a failed read leaves it as it is.
+//
+// All of it belongs to the sign-in session too: its end (see
+// lib/auth-session) clears it and drops every answer still to come; when
+// another session follows, session advances and the pages read again.
 export type PlansPanel = "plans" | "subscriptions" | "adhesion" | "applications"
 export type PanelFailure = "forbidden" | "failed"
 
@@ -42,6 +48,8 @@ interface PlansState {
   errors: Partial<Record<PlansPanel, PanelFailure>>
   /** The plans shown may no longer be what the environment serves: a read after a change failed. */
   plansStale: boolean
+  /** Advances when another sign-in session replaces this one: the pages read again. */
+  session: number
 
   reset: () => void
   load: (apiId: string) => Promise<void>
@@ -77,7 +85,7 @@ const empty = {
   plansStale: false,
 }
 
-const initial = { apiId: null, environmentId: null, ...empty }
+const initial = { apiId: null, environmentId: null, ...empty, session: 0 }
 
 // scope changes at every reset, API change and environment switch: an
 // answer started in an earlier scope is not used. reads orders the loads
@@ -88,6 +96,20 @@ let reads = 0
 // alone a panel that changed since it started.
 const changes: Record<PlansPanel, number> = { plans: 0, subscriptions: 0, adhesion: 0, applications: 0 }
 const changed = (...panels: PlansPanel[]) => { for (const p of panels) changes[p]++ }
+
+type Versioned = { id: string; version: number }
+// What a read of a list commits: as read, if the panel did not change
+// since the read started (before); else the read item by item at the
+// higher version of each, and what it did not return kept as it is.
+const settle = <T extends Versioned>(panel: PlansPanel, before: number, current: T[], read: T[]): T[] => {
+  if (changes[panel] === before) return read
+  const kept = new Map(current.map((x) => [x.id, x]))
+  const seen = new Set(read.map((x) => x.id))
+  return [
+    ...read.map((x) => { const c = kept.get(x.id); return c && c.version > x.version ? c : x }),
+    ...current.filter((x) => !seen.has(x.id)),
+  ]
+}
 
 const failure = (err: unknown): PanelFailure =>
   err instanceof ApiError && err.status === 403 ? "forbidden" : "failed"
@@ -110,7 +132,7 @@ export const usePlansStore = create<PlansState>()((set, get) => {
     reset: () => {
       scope++
       reads++
-      set({ ...initial })
+      set((s) => ({ ...initial, session: s.session }))
     },
 
     load: async (apiId) => {
@@ -136,14 +158,19 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       const next: Partial<PlansState> = {}
       const errors: Partial<Record<PlansPanel, PanelFailure>> = {}
       const kept = get().errors
+      const now = get()
       results.forEach((r, i) => {
         const panel = panels[i][0]
-        // Changed meanwhile: what the change committed is newer than this read.
-        if (changes[panel] !== before[panel]) {
+        const moved = changes[panel] !== before[panel]
+        // Changed meanwhile: a failure or the adhesion read says nothing newer.
+        if (moved && (r.status === "rejected" || panel === "adhesion")) {
           if (kept[panel]) errors[panel] = kept[panel]
           return
         }
-        if (r.status === "fulfilled") Object.assign(next, { [panel]: r.value })
+        if (r.status === "fulfilled" && panel !== "adhesion") {
+          const list = now[panel] as Versioned[]
+          Object.assign(next, { [panel]: settle(panel, before[panel], list, r.value as Versioned[]) })
+        } else if (r.status === "fulfilled") Object.assign(next, { [panel]: r.value })
         else if (!isEnvironmentChange(r.reason)) {
           errors[panel] = failure(r.reason)
           // A panel that failed shows nothing of an earlier read.
@@ -157,18 +184,24 @@ export const usePlansStore = create<PlansState>()((set, get) => {
     loadApplications: async () => {
       const mine = ++reads
       const myScope = scope
+      const before = changes.applications
       set({ loading: true })
       try {
-        const applications = await api.listPlanApplications()
+        const read = await api.listPlanApplications()
         if (mine !== reads || myScope !== scope) return
-        changed("applications")
         set((s) => {
+          const applications = settle("applications", before, s.applications, read)
           const errors = { ...s.errors }
           delete errors.applications
           return { applications, errors, failed: Object.keys(errors).length > 0, loading: false, ready: true }
         })
+        changed("applications")
       } catch (err) {
         if (mine !== reads || myScope !== scope || isEnvironmentChange(err)) return
+        if (changes.applications !== before) {
+          set({ loading: false, ready: true })
+          return
+        }
         changed("applications")
         set((s) => ({ applications: [], errors: { ...s.errors, applications: failure(err) }, failed: true,
           loading: false, ready: true }))
@@ -197,17 +230,19 @@ export const usePlansStore = create<PlansState>()((set, get) => {
         // Closing ends its subscriptions and keys. The close is done even
         // if they cannot be read again (a role without that read, a
         // failure): the panel then says so, and shows none of the old ones.
+        const before = changes.subscriptions
         try {
-          await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (subscriptions) => {
-            changed("subscriptions")
+          await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (read) => {
             set((s) => {
               const errors = { ...s.errors }
               delete errors.subscriptions
-              return { subscriptions, errors, failed: Object.keys(errors).length > 0 }
+              return { subscriptions: settle("subscriptions", before, s.subscriptions, read), errors,
+                failed: Object.keys(errors).length > 0 }
             })
+            changed("subscriptions")
           })
         } catch (err) {
-          if (mine === scope && !isEnvironmentChange(err)) {
+          if (mine === scope && !isEnvironmentChange(err) && changes.subscriptions === before) {
             changed("subscriptions")
             set((s) => ({ subscriptions: [], errors: { ...s.errors, subscriptions: failure(err) }, failed: true }))
           }
@@ -220,17 +255,20 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       const apiId = get().apiId
       if (!apiId) return
       const mine = scope
+      const before = changes.plans
       try {
-        const plans = await api.listPlans(apiId)
+        const read = await api.listPlans(apiId)
         if (mine !== scope) return
-        changed("plans")
         set((s) => {
           const errors = { ...s.errors }
           delete errors.plans
-          return { plans, errors, failed: Object.keys(errors).length > 0, plansStale: false }
+          return { plans: settle("plans", before, s.plans, read), errors, failed: Object.keys(errors).length > 0,
+            plansStale: false }
         })
+        changed("plans")
       } catch (err) {
-        if (mine !== scope || isEnvironmentChange(err)) return
+        // A change committed since says more than this failure.
+        if (mine !== scope || isEnvironmentChange(err) || changes.plans !== before) return
         changed("plans")
         set({ plansStale: true })
       }
@@ -262,14 +300,16 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       const { apiId, environmentId: here } = get()
       if (!apiId) return
       if (environmentId !== undefined && environmentId !== here) return
+      const before = changes.subscriptions
       try {
-        await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (subscriptions) => {
-          if (!subscriptions.some((x) => x.id === subscriptionId)) return
+        await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (read) => {
+          if (!read.some((x) => x.id === subscriptionId)) return
+          set((s) => ({ subscriptions: settle("subscriptions", before, s.subscriptions, read) }))
           changed("subscriptions")
-          set({ subscriptions })
         })
       } catch (err) {
-        if (!isEnvironmentChange(err)) throw err
+        // A change committed since says more than this failure.
+        if (!isEnvironmentChange(err) && changes.subscriptions === before) throw err
       }
     },
 
@@ -300,6 +340,14 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       })
     },
   }
+})
+
+// The end of the sign-in session drops what it read and every answer still
+// to come; a session that follows reads again (session advances).
+onSessionEnd((next) => {
+  scope++
+  reads++
+  usePlansStore.setState((s) => ({ ...initial, session: next === "replaced" ? s.session + 1 : s.session }))
 })
 
 // A switch leaves the scope at once: nothing of the environment left stays

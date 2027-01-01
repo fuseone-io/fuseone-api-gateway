@@ -166,21 +166,34 @@ export function DiffViewer({ diff }: { diff: DiffResult }) {
   )
 }
 
+/** Whether a promotion can run as the target was when it was asked (see plans_refusal). */
+export function promotionRunnable(diff?: DiffResult | null): boolean {
+  return !diff?.plans_refusal
+}
+
 /**
  * What a promotion changes, as recorded when it was asked. A target
  * without a deployment of the API (target_absent) shows that, and the
- * plans the promotion starts serving there; an older promotion that
- * recorded nothing keeps the older notice.
+ * plans the promotion would serve there. One that cannot run as the target
+ * is (plans_refusal) shows them as a preview, with what to do first. An
+ * older promotion that recorded nothing keeps the older notice.
  */
 export function PromotionChanges({ diff }: { diff?: DiffResult | null }) {
   const t = useTranslations("promotions")
   if (!diff) {
     return <div className="text-center py-4 text-sm text-muted-foreground">{t("noPreviousDeployment")}</div>
   }
+  const refusal = diff.plans_refusal
+  const known = ["adhere_target", "legacy_target", "unrecorded"]
   return (
     <div className="space-y-2">
       {diff.target_absent && <p className="text-sm text-muted-foreground">{t("targetAbsent")}</p>}
-      <h4 className="text-sm font-medium mb-2">{t("changes")}</h4>
+      {refusal && (
+        <p role="note" className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 text-sm">
+          {t(`plansRefusal.${known.includes(refusal) ? refusal : "unrecorded"}`)}
+        </p>
+      )}
+      <h4 className="text-sm font-medium mb-2">{refusal ? t("preview") : t("changes")}</h4>
       <DiffViewer diff={diff} />
     </div>
   )

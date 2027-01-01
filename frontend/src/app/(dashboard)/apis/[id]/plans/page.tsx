@@ -33,15 +33,17 @@ export default function ApiPlansPage() {
   const loaded = usePlansStore((s) => s.ready && s.apiId === id && s.environmentId === environment)
   const [name, setName] = useState<string | null>(null)
 
+  // session: another sign-in replaced this one; read again as it.
+  const session = usePlansStore((s) => s.session)
   useEffect(() => {
     void load(id)
-  }, [id, environment, load])
+  }, [id, environment, load, session])
 
   useEffect(() => {
     let current = true
     api.getApi(id).then((rec) => { if (current) setName(rec?.name ?? null) }, () => {})
     return () => { current = false }
-  }, [id])
+  }, [id, session])
 
   return (
     <div className="space-y-6">

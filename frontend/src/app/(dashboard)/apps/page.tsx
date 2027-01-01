@@ -51,9 +51,11 @@ export default function PlanApplicationsPage() {
   const [draft, setDraft] = useState({ slug: "", name: "", description: "" })
   const [archiving, setArchiving] = useState<PlanApplication | null>(null)
 
+  // session: another sign-in replaced this one; read again as it.
+  const session = usePlansStore((s) => s.session)
   useEffect(() => {
     void loadApplications()
-  }, [loadApplications])
+  }, [loadApplications, session])
 
   const create = async () => {
     try {

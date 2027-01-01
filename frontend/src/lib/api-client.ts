@@ -9,7 +9,7 @@ import {
   EnvironmentChangedError,
 } from "@/lib/active-environment"
 import { quietEnvironmentChanges } from "@/lib/environment-toasts"
-import { clearSession, startSession } from "@/lib/auth-session"
+import { clearSession, currentSessionId, startSession } from "@/lib/auth-session"
 
 quietEnvironmentChanges(toast)
 
@@ -102,6 +102,8 @@ async function request<T>(
   scope: RequestScope = "environment",
 ): Promise<T> {
   const token = getToken()
+  // The session the request is sent in: a 401 ends that one only.
+  const sentSession = currentSessionId()
   const headers: HeadersInit = {
     "Content-Type": "application/json",
     ...options.headers,
@@ -145,6 +147,11 @@ async function request<T>(
         throw new ApiError(reason, 401, problem?.error?.code)
       }
       if (authStep === "login") throw new ApiError("Unauthorized", 401)
+    }
+    // Refused with a credential this tab no longer holds (a sign-in or a
+    // renewal since it was sent): the current session is not this one.
+    if (getToken() !== token || currentSessionId() !== sentSession) {
+      throw new ApiError("Unauthorized", 401)
     }
     clearTokens()
     if (typeof window !== "undefined") {

@@ -1865,8 +1865,14 @@
         "none": "No deployment"
       }
     },
-    "targetAbsent": "The target environment has no deployment of this API: the promotion creates it, with every plan below.",
-    "reviewStale": "The target environment changed since this promotion was reviewed. It was not deployed: ask for a new promotion."
+    "targetAbsent": "The target environment has no deployment of this API.",
+    "reviewStale": "The target environment changed since this promotion was reviewed. It was not deployed: ask for a new promotion.",
+    "preview": "Preview of the plan changes",
+    "plansRefusal": {
+      "adhere_target": "This promotion cannot be deployed: the API has not adhered to plans in the target environment, and a promotion does not make it adhere. The list below is a preview. Adhere the API to plans in the target environment, then request a new promotion.",
+      "legacy_target": "This promotion cannot be deployed: the API adhered to plans in the target environment, and this promotion would take it back to the legacy model. The list below is a preview.",
+      "unrecorded": "This promotion cannot be deployed: the source does not record the plans it would carry, and the API adhered to plans in the target environment. The list below is a preview. Deploy the API in the source environment, then request a new promotion."
+    }
   },
   "secrets": {
     "title": "Secrets",

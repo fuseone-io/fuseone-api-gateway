@@ -387,6 +387,11 @@ func (s *PlanService) RequestSubscription(ctx context.Context, actor uuid.UUID, 
 	}
 	var id uuid.UUID
 	err := s.repo.Tx(ctx, func(tx pgx.Tx) error {
+		// The environment before the plan, as its removal takes them: a
+		// removal in flight is waited for, and then refuses the request.
+		if err := s.repo.LockSubscriptionEnvironment(ctx, tx, in.Environment); err != nil {
+			return err
+		}
 		p, err := s.repo.GetPlan(ctx, tx, in.Plan, "FOR SHARE")
 		if err != nil {
 			return err

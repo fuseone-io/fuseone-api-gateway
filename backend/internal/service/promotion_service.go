@@ -89,15 +89,29 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 		return nil, fmt.Errorf("getting target deployment: %w", err)
 	}
 
+	// What the promotion would do there: a plan closed serves nowhere,
+	// before or after, and is left out. Whether it can run as it is: the
+	// publication refuses one that does not fit the target's mode.
+	closed, err := s.deployRepo.ClosedPlans(ctx, req.ApiDefinitionID, req.TargetEnvID)
+	if err != nil {
+		return nil, err
+	}
+	adhered, err := s.deployRepo.Adhered(ctx, req.ApiDefinitionID, req.TargetEnvID)
+	if err != nil {
+		return nil, fmt.Errorf("reading the target's adhesion: %w", err)
+	}
+	refusal := promotionRefusal(sourcePlans, adhered)
 	if targetSnapshot != nil {
 		diff, err := ComputeDiff(targetSnapshot, snapshot)
 		if err != nil {
 			s.logger.Warn("failed to compute diff", zap.Error(err))
 		} else {
-			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff, Plans: diffPlans(targetPlans, true, sourcePlans)})
+			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff,
+				Plans: withoutPlans(diffPlans(targetPlans, true, sourcePlans), closed), PlansRefusal: refusal})
 		}
 	} else if plans := diffPlans(nil, false, sourcePlans); plans != nil {
-		diffSummary, _ = json.Marshal(promotionDiff{TargetAbsent: true, Plans: plans})
+		diffSummary, _ = json.Marshal(promotionDiff{TargetAbsent: true, Plans: withoutPlans(plans, closed),
+			PlansRefusal: refusal})
 	}
 
 	promo := &model.PromotionRequest{
@@ -178,8 +192,13 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot,
 		promotionPublication{plans: promoted, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error {
 			// The target's plans as the publication found them must give
-			// the plan changes the approver reviewed.
-			if reviewStale(promo.DiffSummary, diffPlans(previousPlans, previous != nil, promoted)) {
+			// the plan changes the approver reviewed, but for plans closed
+			// since, which stay closed.
+			closed, err := s.deployRepo.ClosedPlans(ctx, promo.ApiDefinitionID, promo.TargetEnvID)
+			if err != nil {
+				return err
+			}
+			if reviewStale(promo.DiffSummary, diffPlans(previousPlans, previous != nil, promoted), closed) {
 				return ErrPromotionReviewStale
 			}
 			marked, err := s.promoRepo.MarkDeployed(ctx, tx, id, previous)
@@ -283,6 +302,9 @@ type promotionDiff struct {
 	// definition's changes are then not listed, its plans are.
 	TargetAbsent bool      `json:"target_absent,omitempty"`
 	Plans        *planDiff `json:"plans,omitempty"`
+	// PlansRefusal: why the publication refuses this promotion as the
+	// target is now (see promotionRefusal); its plans are then a preview.
+	PlansRefusal string `json:"plans_refusal,omitempty"`
 }
 
 // ErrPromotionReviewStale refuses a promotion whose target's plans moved
@@ -291,24 +313,42 @@ type promotionDiff struct {
 var ErrPromotionReviewStale = errors.New("the target's plans changed since the promotion was reviewed")
 
 // reviewStale reports whether the plan changes now differ from those
-// reviewed, stored in the promotion's diff.
-func reviewStale(reviewed json.RawMessage, now *planDiff) bool {
+// reviewed, stored in the promotion's diff, leaving out on both sides the
+// plans closed (closed): one closed after the review stays closed.
+func reviewStale(reviewed json.RawMessage, now *planDiff, closed map[uuid.UUID]bool) bool {
 	var stored struct {
-		Plans json.RawMessage `json:"plans"`
+		Plans *planDiff `json:"plans"`
 	}
 	if len(reviewed) > 0 {
 		if err := json.Unmarshal(reviewed, &stored); err != nil {
 			return true
 		}
 	}
-	if now == nil {
-		return len(stored.Plans) > 0 && string(stored.Plans) != "null"
+	was, is := withoutPlans(stored.Plans, closed), withoutPlans(now, closed)
+	if was == nil || is == nil {
+		return (was == nil) != (is == nil)
 	}
-	current, err := json.Marshal(now)
-	if err != nil {
+	a, errA := json.Marshal(was)
+	b, errB := json.Marshal(is)
+	if errA != nil || errB != nil {
 		return true
 	}
-	return !samePlanSettings(stored.Plans, current)
+	return !samePlanSettings(a, b)
+}
+
+// withoutPlans is d without the revision changes of the plans in leave.
+func withoutPlans(d *planDiff, leave map[uuid.UUID]bool) *planDiff {
+	if d == nil || len(leave) == 0 {
+		return d
+	}
+	kept := *d
+	kept.Revisions = make([]planRevisionChange, 0, len(d.Revisions))
+	for _, c := range d.Revisions {
+		if !leave[c.PlanID] {
+			kept.Revisions = append(kept.Revisions, c)
+		}
+	}
+	return &kept
 }
 
 // planDiff compares what governs access in the target and in what is

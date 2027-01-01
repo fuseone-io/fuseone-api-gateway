@@ -1865,8 +1865,14 @@
         "none": "Sem implantação"
       }
     },
-    "targetAbsent": "O ambiente de destino não tem implantação desta API: a promoção a cria, com todos os planos abaixo.",
-    "reviewStale": "O ambiente de destino mudou desde a revisão desta promoção. Ela não foi implantada: solicite uma nova promoção."
+    "targetAbsent": "O ambiente de destino não tem implantação desta API.",
+    "reviewStale": "O ambiente de destino mudou desde a revisão desta promoção. Ela não foi implantada: solicite uma nova promoção.",
+    "preview": "Prévia das mudanças de planos",
+    "plansRefusal": {
+      "adhere_target": "Esta promoção não pode ser implantada: a API não aderiu aos planos no ambiente de destino, e uma promoção não faz essa adesão. A lista abaixo é uma prévia. Faça a adesão da API aos planos no ambiente de destino e depois solicite uma nova promoção.",
+      "legacy_target": "Esta promoção não pode ser implantada: a API aderiu aos planos no ambiente de destino, e esta promoção a levaria de volta ao modelo legado. A lista abaixo é uma prévia.",
+      "unrecorded": "Esta promoção não pode ser implantada: a origem não registra os planos que ela levaria, e a API aderiu aos planos no ambiente de destino. A lista abaixo é uma prévia. Implante a API no ambiente de origem e depois solicite uma nova promoção."
+    }
   },
   "secrets": {
     "title": "Segredos",
