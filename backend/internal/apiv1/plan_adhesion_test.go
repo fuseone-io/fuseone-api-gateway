@@ -6,6 +6,7 @@ package apiv1_test
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/google/uuid"
@@ -145,5 +146,39 @@ func TestARefusedAdhesionListsItsBlockers(t *testing.T) {
 	}
 	if x.call("GET", "/apis/"+api+"/adhesion", admin, env, nil, 200).data(t)["state"] != repository.AdhesionNone {
 		t.Fatal("a refused adhesion left the API adhered")
+	}
+}
+
+// A plan tells where it is deployed, and at which revision: the console
+// shows the revision an environment serves and what closing it ends.
+func TestAPlanListsTheEnvironmentsThatServeIt(t *testing.T) {
+	x := newExchange(t)
+	_, admin := x.user("admin", "*")
+	env := x.env.String()
+	api, plan, _ := published(t, x, admin, "deployed-plans")
+	deployments := func(p map[string]any) []any {
+		t.Helper()
+		d, ok := p["deployments"].([]any)
+		if !ok {
+			t.Fatalf("no deployments: %v", p)
+		}
+		return d
+	}
+	before := x.call("GET", "/apis/"+api+"/plans/"+plan, admin, "", nil, 200).data(t)
+	if d := deployments(before); len(d) != 0 {
+		t.Fatalf("before the adhesion: %v", d)
+	}
+	x.call("POST", "/apis/"+api+"/adhesion", admin, env, map[string]any{"offline_window_seconds": 900, "unlisted_nodes_retired": true}, 200)
+	want := []any{map[string]any{"environment_id": env, "revision": float64(1)}}
+	got := x.call("GET", "/apis/"+api+"/plans/"+plan, admin, "", nil, 200).data(t)
+	if d := deployments(got); !reflect.DeepEqual(d, want) {
+		t.Fatalf("get: %v", d)
+	}
+	var list struct {
+		Data []map[string]any `json:"data"`
+	}
+	r := x.call("GET", "/apis/"+api+"/plans", admin, "", nil, 200)
+	if err := json.Unmarshal(r.body, &list); err != nil || len(list.Data) != 1 || !reflect.DeepEqual(deployments(list.Data[0]), want) {
+		t.Fatalf("list: %s", r.body)
 	}
 }
