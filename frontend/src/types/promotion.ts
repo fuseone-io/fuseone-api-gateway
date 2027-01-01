@@ -46,10 +46,12 @@ export interface DiffResult {
   changed?: DiffEntry[]
   /** What a promotion changes of the target's plans; absent in promotions that recorded none. */
   plans?: PlanDiff
+  /** The target had no deployment of the API when the promotion was asked: everything is added. */
+  target_absent?: boolean
 }
 
-/** unknown: a deployment recorded before modes were. */
-export type DeploymentAuthMode = "plans" | "legacy" | "unknown" | string
+/** unknown: a deployment recorded before modes were; none: no deployment (a target without the API). */
+export type DeploymentAuthMode = "plans" | "legacy" | "unknown" | "none" | string
 
 export interface PlanDiff {
   mode: { from: DeploymentAuthMode; to: DeploymentAuthMode }

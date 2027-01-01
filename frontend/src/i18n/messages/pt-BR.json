@@ -1861,9 +1861,12 @@
       "modes": {
         "plans": "Planos",
         "legacy": "Legado",
-        "unknown": "Não registrado"
+        "unknown": "Não registrado",
+        "none": "Sem implantação"
       }
-    }
+    },
+    "targetAbsent": "O ambiente de destino não tem implantação desta API: a promoção a cria, com todos os planos abaixo.",
+    "reviewStale": "O ambiente de destino mudou desde a revisão desta promoção. Ela não foi implantada: solicite uma nova promoção."
   },
   "secrets": {
     "title": "Segredos",
@@ -3478,7 +3481,9 @@
       "copyFailed": "Não foi possível copiar a chave. Selecione-a e copie manualmente.",
       "expiredState": "Expirada",
       "replacedState": "Substituída",
-      "activeUntil": "Ativa até {until}"
+      "activeUntil": "Ativa até {until}",
+      "issuedFor": "Para a aplicação {application}, assinatura {subscription}.",
+      "unknownApplication": "(não lida)"
     },
     "offer": {
       "description": "Como este plano aparece no portal do desenvolvedor.",

@@ -3,6 +3,7 @@
 
 import { api } from "@/lib/api-client"
 import { activeEnvironmentId } from "@/lib/active-environment"
+import { onSessionEnd } from "@/lib/auth-session"
 import { usePlansStore } from "@/stores/plans-store"
 
 // Plan keys just issued, each shown once. They live here, in the tab's
@@ -10,7 +11,10 @@ import { usePlansStore } from "@/stores/plans-store"
 // They outlive an environment switch, which remounts the page that asked
 // for them. Replies are shown one at a time, in the order they arrived:
 // the next one only once the current one is acknowledged. The end of the
-// session forgets them all, and drops any reply still on its way.
+// session (a sign-in that replaces it, here or in another tab, a sign-out
+// or its expiry: see lib/auth-session) forgets them all, and drops any
+// reply still on its way. Each keeps whom it was issued for, as read when
+// it was asked: the page may have moved to another API since.
 //
 // The dialog that shows them may be rendered in several places (the
 // dashboard's environment scope, and the subscriptions table): the host
@@ -20,6 +24,9 @@ export interface IssuedPlanKey {
   token: string
   subscriptionId: string
   environmentId: string | null
+  /** The subscription's application, if the page had read it; its name, if it had read that too. */
+  applicationId: string | null
+  applicationName: string | null
 }
 
 let queue: IssuedPlanKey[] = []
@@ -61,12 +68,17 @@ export function discardIssuedPlanKeys() {
 export async function issuePlanKey(subscriptionId: string, version: number, rotate: boolean): Promise<void> {
   const mine = session
   const environmentId = activeEnvironmentId()
+  const { subscriptions, applications } = usePlansStore.getState()
+  const applicationId = subscriptions.find((x) => x.id === subscriptionId)?.application_id ?? null
+  const applicationName = applications.find((a) => a.id === applicationId)?.name ?? null
   const answer = await api.issuePlanKey(subscriptionId, version, { rotate })
   if (mine !== session) return
-  queue = [...queue, { token: answer.token, subscriptionId, environmentId }]
+  queue = [...queue, { token: answer.token, subscriptionId, environmentId, applicationId, applicationName }]
   notify()
   await usePlansStore.getState().subscriptionChanged(subscriptionId, environmentId)
 }
+
+onSessionEnd(discardIssuedPlanKeys)
 
 // Which mounted dialog shows the key.
 const primaries = new Set<symbol>()
