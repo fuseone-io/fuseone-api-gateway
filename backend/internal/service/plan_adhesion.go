@@ -1,0 +1,357 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/google/uuid"
+
+	"github.com/fuseone/api-gateway/internal/model"
+	"github.com/fuseone/api-gateway/internal/repository"
+)
+
+// What keeps an API from adhering to plans in an environment, or from being
+// deployed there once it adhered.
+const (
+	// The environment's offline window was not accepted.
+	BlockOfflineWindow = "offline_window"
+	// Legacy dependencies of the API: portal plans, open subscriptions,
+	// consumers bound to its service.
+	BlockLegacyPortalPlans   = "legacy_portal_plans"
+	BlockLegacySubscriptions = "legacy_subscriptions"
+	BlockBoundConsumers      = "bound_consumers"
+	// More than one published keyless plan.
+	BlockKeyless = "keyless_plans"
+	// In the configuration a route of the API runs with: authentication
+	// other than the plan's, a write to the key or the consumer's identity
+	// headers, a shared cache, a local reply ahead of the plan's decision.
+	BlockCompetingAuth = "competing_authentication"
+	BlockIdentityWrite = "identity_write"
+	BlockSharedCache   = "shared_cache"
+	BlockLocalReply    = "local_reply"
+	// A route of another API, or of none, already serving a path of a new
+	// API.
+	BlockBroaderRoute = "broader_route"
+)
+
+// ErrAdhesionRefused: the API cannot adhere, or be deployed in plans mode,
+// as it is. The error is an *AdhesionRefusedError.
+var ErrAdhesionRefused = errors.New("the API cannot be protected by its plans as it is")
+
+// AdhesionBlocker is one reason, and where it was found: a kind and an id,
+// with the plugin when there is one. Never a setting's value.
+type AdhesionBlocker struct {
+	Code     string `json:"code"`
+	Resource string `json:"resource"`
+}
+
+// AdhesionRefusedError lists every blocker found.
+type AdhesionRefusedError struct {
+	Blockers []AdhesionBlocker
+}
+
+func (e *AdhesionRefusedError) Error() string {
+	parts := make([]string, 0, len(e.Blockers))
+	for _, b := range e.Blockers {
+		parts = append(parts, b.Code+" ("+b.Resource+")")
+	}
+	return ErrAdhesionRefused.Error() + ": " + strings.Join(parts, ", ")
+}
+
+func (e *AdhesionRefusedError) Unwrap() error { return ErrAdhesionRefused }
+
+// The key header of P1 and the identity headers the gateway sets from the
+// selected subscription.
+var planIdentityHeaders = []string{"apikey", "x-consumer-username", "x-credential-identifier", "x-consumer-custom-id"}
+
+var (
+	// Plugins that can write any header, the identity's included.
+	planIdentityWriters = []string{"script", "http-callout"}
+	planSharedCaches    = []string{"proxy-cache", "graphql-proxy-cache", "ai-cache"}
+	// Plugins that answer in place of the upstream.
+	planLocalReplies = []string{"mocking", "redirect", "public-api", "ai-proxy", "ai-proxy-multi", "api-composition"}
+)
+
+// classifyPlugin is the blocker a plugin is in a plans-mode route's
+// configuration, or "". Controls that only refuse (limits, restrictions,
+// validation) and CORS stay.
+func classifyPlugin(name string, conf json.RawMessage) string {
+	switch {
+	case slices.Contains(planAuthPolicies, name):
+		return BlockCompetingAuth
+	case slices.Contains(planIdentityWriters, name):
+		return BlockIdentityWrite
+	case slices.Contains(planSharedCaches, name):
+		return BlockSharedCache
+	case slices.Contains(planLocalReplies, name):
+		return BlockLocalReply
+	}
+	var c map[string]json.RawMessage
+	_ = json.Unmarshal(conf, &c)
+	switch name {
+	case "fault-injection":
+		if _, abort := c["abort"]; abort {
+			return BlockLocalReply
+		}
+	case "proxy-rewrite":
+		for _, h := range rewrittenHeaders(c["headers"]) {
+			if slices.Contains(planIdentityHeaders, strings.ToLower(h)) {
+				return BlockIdentityWrite
+			}
+		}
+	}
+	return ""
+}
+
+// rewrittenHeaders names the headers a proxy-rewrite changes, in either of
+// its shapes: set/add/remove, or a flat map of names to values.
+func rewrittenHeaders(raw json.RawMessage) []string {
+	var m map[string]json.RawMessage
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	var out []string
+	for k, v := range m {
+		switch k {
+		case "set", "add":
+			var named map[string]json.RawMessage
+			if json.Unmarshal(v, &named) == nil {
+				for n := range named {
+					out = append(out, n)
+				}
+				continue
+			}
+		case "remove":
+			var names []string
+			if json.Unmarshal(v, &names) == nil {
+				out = append(out, names...)
+				continue
+			}
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+type adhesionRoute struct {
+	ID             string                     `json:"id"`
+	URI            string                     `json:"uri"`
+	URIs           []string                   `json:"uris"`
+	Host           string                     `json:"host"`
+	Hosts          []string                   `json:"hosts"`
+	Methods        []string                   `json:"methods"`
+	ServiceID      string                     `json:"service_id"`
+	PluginConfigID string                     `json:"plugin_config_id"`
+	Labels         map[string]string          `json:"labels"`
+	Plugins        map[string]json.RawMessage `json:"plugins"`
+}
+
+func (r adhesionRoute) uris() []string {
+	if len(r.URIs) > 0 {
+		return r.URIs
+	}
+	if r.URI != "" {
+		return []string{r.URI}
+	}
+	return nil
+}
+
+func (r adhesionRoute) hosts() []string {
+	if len(r.Hosts) > 0 {
+		return r.Hosts
+	}
+	if r.Host != "" {
+		return []string{r.Host}
+	}
+	return nil
+}
+
+// covers: other serves some call route does, path, host and method.
+func covers(other, route adhesionRoute) bool {
+	path := false
+	for _, o := range other.uris() {
+		for _, u := range route.uris() {
+			if o == u || (strings.HasSuffix(o, "*") && strings.HasPrefix(u, strings.TrimSuffix(o, "*"))) {
+				path = true
+			}
+		}
+	}
+	return path && overlap(other.hosts(), route.hosts(), hostMatches) &&
+		overlap(other.Methods, route.Methods, strings.EqualFold)
+}
+
+// overlap: either side unrestricted, or some pair matches.
+func overlap(a, b []string, match func(x, y string) bool) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return true
+	}
+	for _, x := range a {
+		for _, y := range b {
+			if match(x, y) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hostMatches(a, b string) bool {
+	a, b = strings.ToLower(a), strings.ToLower(b)
+	wild := func(w, h string) bool { return strings.HasPrefix(w, "*.") && strings.HasSuffix(h, w[1:]) }
+	return a == b || wild(a, b) || wild(b, a)
+}
+
+type pluginHolder struct {
+	Plugins map[string]json.RawMessage `json:"plugins"`
+}
+
+// verifyAdhesion is the one check of the API whose service is serviceID in
+// the environment v reads: for its adhesion (newAPI: it had no deployment
+// there) and for each of its deployments in plans mode.
+func verifyAdhesion(v repository.AdhesionView, serviceID string, newAPI bool) []AdhesionBlocker {
+	var out []AdhesionBlocker
+	add := func(code, resource string) {
+		b := AdhesionBlocker{Code: code, Resource: resource}
+		if !slices.Contains(out, b) {
+			out = append(out, b)
+		}
+	}
+	if !v.WindowAccepted {
+		add(BlockOfflineWindow, "environment")
+	}
+	if v.LegacyPortalPlans > 0 {
+		add(BlockLegacyPortalPlans, "api_plans")
+	}
+	if v.OpenSubscriptions > 0 {
+		add(BlockLegacySubscriptions, "subscriptions")
+	}
+	if v.PublishedKeyless > 1 {
+		add(BlockKeyless, "plans")
+	}
+	sorted := func(kind string) []string {
+		ids := make([]string, 0, len(v.Resources[kind]))
+		for id := range v.Resources[kind] {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	for _, id := range sorted("consumers") {
+		var c struct {
+			Labels map[string]string `json:"labels"`
+		}
+		if json.Unmarshal(v.Resources["consumers"][id], &c) == nil && serviceID != "" &&
+			c.Labels["_fuseone_service"] == serviceID {
+			add(BlockBoundConsumers, "consumers/"+id)
+		}
+	}
+	check := func(where string, plugins map[string]json.RawMessage) {
+		for _, name := range slices.Sorted(maps.Keys(plugins)) {
+			if code := classifyPlugin(name, plugins[name]); code != "" {
+				add(code, where+": "+name)
+			}
+		}
+	}
+	holder := func(kind, id string) (pluginHolder, bool) {
+		var h pluginHolder
+		raw, ok := v.Resources[kind][id]
+		return h, ok && json.Unmarshal(raw, &h) == nil
+	}
+	var own, others []adhesionRoute
+	for _, id := range sorted("routes") {
+		var r adhesionRoute
+		if json.Unmarshal(v.Resources["routes"][id], &r) != nil {
+			continue
+		}
+		r.ID = id
+		if serviceID != "" && (r.Labels["_fuseone_api"] == serviceID || r.ServiceID == serviceID) {
+			own = append(own, r)
+		} else {
+			others = append(others, r)
+		}
+	}
+	for _, r := range own {
+		check("routes/"+r.ID, r.Plugins)
+		if r.PluginConfigID != "" {
+			pc, ok := holder("plugin_configs", r.PluginConfigID)
+			if !ok {
+				// Nothing known of what it would run: it may authenticate.
+				add(BlockCompetingAuth, "plugin_configs/"+r.PluginConfigID+": not found")
+			}
+			check("plugin_configs/"+r.PluginConfigID, pc.Plugins)
+		}
+	}
+	if svc, ok := holder("services", serviceID); ok {
+		check("services/"+serviceID, svc.Plugins)
+	}
+	// Every global rule runs; a platform flow may apply to any route.
+	for _, kind := range []string{"global_rules", "platform_flows"} {
+		for _, id := range sorted(kind) {
+			h, _ := holder(kind, id)
+			check(kind+"/"+id, h.Plugins)
+		}
+	}
+	if newAPI {
+		for _, r := range own {
+			for _, o := range others {
+				if covers(o, r) {
+					add(BlockBroaderRoute, "routes/"+o.ID)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// adhesionKey marks a deployment that records the API's adhesion.
+type adhesionKey struct{}
+
+// Adhere deploys the API's editable definition to env in plans mode and
+// records its adhesion there, in one publication: the deployment first,
+// then the mark. Nothing is written when the check refuses it or a step
+// fails. Adhering again redeploys in plans mode.
+func (s *ApiDefinitionService) Adhere(ctx context.Context, id, env uuid.UUID, by *uuid.UUID) (*model.ApiDefinition, error) {
+	if s.deployRepo == nil || env == uuid.Nil {
+		return nil, fmt.Errorf("an adhesion names its environment")
+	}
+	return s.deploy(context.WithValue(ctx, adhesionKey{}, true), id, env, by, nil, nil)
+}
+
+// plansMode reports, in the publication, whether this deployment of api is
+// in plans mode, and whether it also records the adhesion.
+func (s *ApiDefinitionService) plansMode(ctx context.Context, api, env uuid.UUID) (plans, adhering bool, err error) {
+	if s.deployRepo == nil || env == uuid.Nil {
+		return false, false, nil
+	}
+	if ctx.Value(adhesionKey{}) == true {
+		if err := s.deployRepo.LockAdhesion(ctx, api, env); err != nil {
+			return false, false, err
+		}
+	}
+	adhered, err := s.deployRepo.Adhered(ctx, api, env)
+	if err != nil {
+		return false, false, fmt.Errorf("reading the API's adhesion: %w", err)
+	}
+	adhering = !adhered && ctx.Value(adhesionKey{}) == true
+	return adhered || adhering, adhering, nil
+}
+
+// checkPlansMode runs the adhesion check on what the publication wrote.
+func (s *ApiDefinitionService) checkPlansMode(ctx context.Context, api, env uuid.UUID, serviceID string, newAPI bool) error {
+	v, err := s.deployRepo.AdhesionView(ctx, api, env)
+	if err != nil {
+		return err
+	}
+	if blockers := verifyAdhesion(v, serviceID, newAPI); len(blockers) > 0 {
+		return &AdhesionRefusedError{Blockers: blockers}
+	}
+	return nil
+}
