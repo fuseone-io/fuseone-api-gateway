@@ -81,3 +81,30 @@ describe("console: applications of the plans model", () => {
     }
   })
 })
+
+it("review d7c1aae: keeps a newly created application when the initial list arrives late", async () => {
+  const slow = Promise.withResolvers<PlanApplication[]>()
+  vi.mocked(api.listPlanApplications).mockReturnValueOnce(slow.promise)
+  vi.mocked(api.createPlanApplication).mockResolvedValueOnce(app({ id: "app3", slug: "mobile", name: "Mobile" }))
+  render(<PlanApplicationsPage />)
+  await click(await screen.findByRole("button", { name: "new" }))
+  const dialog = await screen.findByRole("dialog")
+  await act(async () => {
+    fireEvent.change(within(dialog).getByLabelText("slug"), { target: { value: "mobile" } })
+    fireEvent.change(within(dialog).getByLabelText("name"), { target: { value: "Mobile" } })
+  })
+  await click(within(dialog).getByRole("button", { name: "create" }))
+  expect(await screen.findByText("Mobile")).toBeTruthy()
+  await act(async () => { slow.resolve([app()]) })
+  expect(usePlansStore.getState().applications.map(a => a.id).sort()).toEqual(["app1", "app3"])
+})
+
+it("review d7c1aae: clears the displayed applications on a new session in another tab", async () => {
+  vi.mocked(api.listPlanApplications).mockResolvedValueOnce([app()]).mockResolvedValue([])
+  render(<PlanApplicationsPage />)
+  expect(await screen.findByText("Web shop")).toBeTruthy()
+  await act(async () => {
+    window.dispatchEvent(new StorageEvent("storage", { key: "session_id", oldValue: "A", newValue: "B" }))
+  })
+  expect(screen.queryByText("Web shop")).toBeNull()
+})

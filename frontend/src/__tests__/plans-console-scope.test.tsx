@@ -588,3 +588,41 @@ describe("plans console: a promotion to an environment without the API", () => {
     }
   })
 })
+
+describe("review d7c1aae: panel refreshes in the same scope", () => {
+  it("does not resurrect an accepted subscription when a key refresh finishes after close", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const slow = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce([sub({ status: "closed", version: 3 })])
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 2 }))
+    const refresh = usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    await usePlansStore.getState().planAction("p1", "close", 1)
+    expect(usePlansStore.getState().subscriptions[0].status).toBe("closed")
+    slow.resolve([sub({ status: "accepted", version: 2 })])
+    await refresh
+    expect(usePlansStore.getState().subscriptions[0]).toMatchObject({ status: "closed", version: 3 })
+  })
+
+  it("keeps a plan closed when a slower post-adhesion refresh finishes", async () => {
+    const stable = plan({ version: 2, deployments: [{ environment_id: "env-a", revision: 1 }] })
+    const active = adhesion({ state: "active", target_revision: 1, environment: {
+      adhered_apis: 1, offline_window_accepted: true, offline_window_seconds: 900, not_ready: [],
+    } })
+    serve({ plans: [stable], adhesion: active })
+    await usePlansStore.getState().load("a1")
+    const slow = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.adhereApi).mockResolvedValueOnce({ ...active, state: "transition", target_revision: 2 })
+    vi.mocked(api.listPlans).mockReturnValueOnce(slow.promise)
+    const earlier = usePlansStore.getState().adhere({})
+    await waitFor(() => expect(api.listPlans).toHaveBeenCalledTimes(2))
+    // Redeploying the same pair kept this plan’s version.
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 3 }))
+    await usePlansStore.getState().planAction("p1", "close", 2)
+    expect(usePlansStore.getState().plans[0].status).toBe("closed")
+    slow.resolve([stable])
+    await earlier
+    expect(usePlansStore.getState().plans[0]).toMatchObject({ status: "closed", version: 3 })
+  })
+})

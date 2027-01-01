@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest"
 import { acknowledgeIssuedPlanKey, discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
 import { api } from "@/lib/api-client"
 import { useEnvironmentStore } from "@/stores/environment-store"
+import { usePlansStore } from "@/stores/plans-store"
 
 type Call = { url: string; init: RequestInit; answer: (status: number, body: unknown) => void }
 
@@ -210,5 +211,52 @@ describe("plan keys follow the session", () => {
     expect(localStorage.getItem("session_id")).not.toBe(before)
     api.logout()
     expect(localStorage.getItem("session_id")).toBeNull()
+  })
+})
+
+describe("review d7c1aae: account boundaries", () => {
+  const login = async (calls: Call[], id: string) => {
+    const next = api.login(id, "fixture")
+    calls.at(-1)!.answer(200, { data: { access_token: id, refresh_token: "refresh-" + id } })
+    await next
+  }
+
+  beforeEach(() => {
+    usePlansStore.getState().reset()
+    discardIssuedPlanKeys()
+  })
+
+  it("does not let a delayed 401 from the previous session sign out the current user or discard a new key", async () => {
+    const calls = heldFetch()
+    await login(calls, "session-a")
+    const pending = api.listPlans("a1")
+    const stale = calls.at(-1)!
+    await login(calls, "session-b")
+    const current = issuePlanKey("s1", 1, false)
+    calls.at(-1)!.answer(201, { data: { ...issued, token: "fixture" } })
+    await current
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+    stale.answer(401, { error: { code: "UNAUTHORIZED", message: "expired" } })
+    await expect(pending).rejects.toThrow()
+    expect.soft(localStorage.getItem("access_token")).toBe("session-b")
+    expect.soft(issuedPlanKey()?.subscriptionId).toBe("s1")
+    discardIssuedPlanKeys()
+  })
+
+  it("drops the previous session's applications and a pending read on a new login", async () => {
+    const calls = heldFetch()
+    await login(calls, "session-a")
+    const first = usePlansStore.getState().loadApplications()
+    calls.at(-1)!.answer(200, { data: [{ id: "old", name: "First" }] })
+    await first
+    expect(usePlansStore.getState().applications.map(a => a.id)).toEqual(["old"])
+    const pending = usePlansStore.getState().loadApplications()
+    const prior = calls.at(-1)!
+    await login(calls, "session-b")
+    expect.soft(usePlansStore.getState().applications.map(a => a.id)).toEqual([])
+    prior.answer(200, { data: [{ id: "late", name: "Second" }] })
+    await pending
+    expect.soft(usePlansStore.getState().applications.map(a => a.id)).toEqual([])
+    usePlansStore.getState().reset()
   })
 })
