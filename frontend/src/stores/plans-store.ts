@@ -48,8 +48,10 @@ interface PlansState {
   errors: Partial<Record<PlansPanel, PanelFailure>>
   /** The plans shown may no longer be what the environment serves: a read after a change failed. */
   plansStale: boolean
-  /** Advances when another sign-in session replaces this one: the pages read again. */
+  /** Advances at each end of the sign-in session: the pages mount again. */
   session: number
+  /** The session ended with none after it (a sign-out elsewhere): the pages read nothing. */
+  ended: boolean
 
   reset: () => void
   load: (apiId: string) => Promise<void>
@@ -85,7 +87,7 @@ const empty = {
   plansStale: false,
 }
 
-const initial = { apiId: null, environmentId: null, ...empty, session: 0 }
+const initial = { apiId: null, environmentId: null, ...empty, session: 0, ended: false }
 
 // scope changes at every reset, API change and environment switch: an
 // answer started in an earlier scope is not used. reads orders the loads
@@ -114,8 +116,12 @@ const settle = <T extends Versioned>(panel: PlansPanel, before: number, current:
 const failure = (err: unknown): PanelFailure =>
   err instanceof ApiError && err.status === 403 ? "forbidden" : "failed"
 
-const replace = <T extends { id: string }>(list: T[], item: T) =>
-  list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item]
+// A write's reply takes its item's place unless a newer version of it was
+// read meanwhile; a new item is added.
+const replace = <T extends Versioned>(list: T[], item: T) =>
+  list.some((x) => x.id === item.id)
+    ? list.map((x) => (x.id === item.id && x.version <= item.version ? item : x))
+    : [...list, item]
 
 export const usePlansStore = create<PlansState>()((set, get) => {
   // Runs fn's answer through commit only if the scope it started in is current.
@@ -162,8 +168,9 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       results.forEach((r, i) => {
         const panel = panels[i][0]
         const moved = changes[panel] !== before[panel]
-        // Changed meanwhile: a failure or the adhesion read says nothing newer.
-        if (moved && (r.status === "rejected" || panel === "adhesion")) {
+        // Changed meanwhile: a failure, the adhesion read, or a read over a
+        // refusal recorded since (only a newer read clears it) says nothing newer.
+        if (moved && (kept[panel] || r.status === "rejected" || panel === "adhesion")) {
           if (kept[panel]) errors[panel] = kept[panel]
           return
         }
@@ -178,6 +185,10 @@ export const usePlansStore = create<PlansState>()((set, get) => {
         }
       })
       const plansStale = changes.plans !== before.plans ? get().plansStale : false
+      // What this read committed is now the latest: a read started before it reconciles with it.
+      for (const [panel] of panels) {
+        if (panel in next) changed(panel)
+      }
       set({ ...next, errors, failed: Object.keys(errors).length > 0, loading: false, ready: true, plansStale })
     },
 
@@ -343,11 +354,12 @@ export const usePlansStore = create<PlansState>()((set, get) => {
 })
 
 // The end of the sign-in session drops what it read and every answer still
-// to come; a session that follows reads again (session advances).
+// to come, and the pages mount again (session advances): as the session
+// that follows, or, with none (ended), reading nothing until one starts.
 onSessionEnd((next) => {
   scope++
   reads++
-  usePlansStore.setState((s) => ({ ...initial, session: next === "replaced" ? s.session + 1 : s.session }))
+  usePlansStore.setState((s) => ({ ...initial, session: s.session + 1, ended: next === "ended" }))
 })
 
 // A switch leaves the scope at once: nothing of the environment left stays

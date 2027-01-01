@@ -34,13 +34,22 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Textarea } from "@/components/ui/textarea"
 import { PageHeader } from "@/components/page-header"
 import { usePlansStore } from "@/stores/plans-store"
+import { SessionEnded } from "@/components/session-ended"
 import type { PlanApplication } from "@/types/plans"
 
 const SLUG = /^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$/
 
 // The applications of the plans model: what subscribes to an API's plans.
 // The legacy model, consumers, has its own pages.
+//
+// The page lives as long as the sign-in session (see the API plans page).
 export default function PlanApplicationsPage() {
+  const session = usePlansStore((s) => s.session)
+  const ended = usePlansStore((s) => s.ended)
+  return ended ? <SessionEnded /> : <SessionPage key={session} />
+}
+
+function SessionPage() {
   const t = useTranslations("planApplications")
   const applications = usePlansStore((s) => s.applications)
   const loading = usePlansStore((s) => s.loading)
@@ -51,11 +60,9 @@ export default function PlanApplicationsPage() {
   const [draft, setDraft] = useState({ slug: "", name: "", description: "" })
   const [archiving, setArchiving] = useState<PlanApplication | null>(null)
 
-  // session: another sign-in replaced this one; read again as it.
-  const session = usePlansStore((s) => s.session)
   useEffect(() => {
     void loadApplications()
-  }, [loadApplications, session])
+  }, [loadApplications])
 
   const create = async () => {
     try {

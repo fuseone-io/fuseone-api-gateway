@@ -67,7 +67,9 @@
     "failedToDelete": "Falha ao excluir {resource}",
     "saveChanges": "Salvar Alterações",
     "noData": "Nenhum dado disponível",
-    "untitled": "Sem título"
+    "untitled": "Sem título",
+    "sessionEnded": "Sua sessão foi encerrada em outra aba. Entre novamente para continuar.",
+    "signInAgain": "Entrar novamente"
   },
   "sidebar": {
     "apiGateway": "API Gateway",
