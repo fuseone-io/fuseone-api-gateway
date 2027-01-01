@@ -96,13 +96,13 @@ func TestRoutesInPlansModeCarryTheBindingOfTheirDeployment(t *testing.T) {
 	f := newBindingFixture(t)
 	api := f.api(`[]`)
 	d := f.adhere(api)
-	routes := f.storedRoutes(*d.ServiceID)
+	routes := f.boundRoutes(api.ID)
 	if len(routes) != 1 {
 		t.Fatalf("%d routes", len(routes))
 	}
 	check := func(want float64) {
 		t.Helper()
-		for id, r := range f.storedRoutes(*d.ServiceID) {
+		for id, r := range f.boundRoutes(api.ID) {
 			b := binding(t, r)
 			if b["api_id"] != api.ID.String() || b["deployment_id"] != d.ID.String() || b["deployment_revision"] != want {
 				t.Fatalf("route %s: binding %v, want deployment %s revision %v", id, b, d.ID, want)
@@ -143,7 +143,7 @@ func TestGenericWritesCannotCreateRemoveForgeOrTransferABinding(t *testing.T) {
 	d := f.adhere(api)
 	var id string
 	var bound json.RawMessage
-	for k, v := range f.storedRoutes(*d.ServiceID) {
+	for k, v := range f.boundRoutes(api.ID) {
 		id, bound = k, v
 	}
 	owned := func(err error) bool { return isConstraint(err, "plan_binding_owned") }
@@ -182,13 +182,18 @@ func TestGenericWritesCannotCreateRemoveForgeOrTransferABinding(t *testing.T) {
 		WHERE environment_id = $1 AND kind = 'routes' AND resource_id = $2`, f.env, id); !owned(err) {
 		t.Fatalf("direct update: %v", err)
 	}
-	if got := f.storedRoutes(*d.ServiceID); !slices.Equal([]string{id}, keysOf(got)) || binding(t, got[id]) == nil {
+	if got := f.boundRoutes(api.ID); !slices.Equal([]string{id}, keysOf(got)) || binding(t, got[id]) == nil {
 		t.Fatalf("routes after the refusals: %v", got)
 	}
-	// What leaves the binding as it is and passes the check is written.
-	if _, err := f.store.Put(f.ctx, f.env, "routes", id, withValue(t, bound, "desc", "edited")); err != nil {
+	// Even what leaves the binding as it is: the stored route stands in
+	// for the API's own, which only its publication writes.
+	if _, err := f.store.Put(f.ctx, f.env, "routes", id, withValue(t, bound, "desc", "edited")); !owned(err) {
 		t.Fatalf("description: %v", err)
 	}
+	if got := f.storedRoutes("")[id]; string(got) != string(bound) && !equalJSON(fields(t, got), fields(t, bound)) {
+		t.Fatalf("route after the refusals: %s", got)
+	}
+	_ = d
 }
 
 func keysOf(m map[string]json.RawMessage) []string {
@@ -206,7 +211,7 @@ func TestLaterChangesAreCheckedAgainstTheAdheredAPIs(t *testing.T) {
 	d := f.adhere(api)
 	var id string
 	var bound json.RawMessage
-	for k, v := range f.storedRoutes(*d.ServiceID) {
+	for k, v := range f.boundRoutes(api.ID) {
 		id, bound = k, v
 	}
 	refused := func(what string, err error, code string) {
@@ -227,15 +232,21 @@ func TestLaterChangesAreCheckedAgainstTheAdheredAPIs(t *testing.T) {
 	}
 	_, err = f.store.Put(f.ctx, f.env, "services", *d.ServiceID, withValue(t, svc, "plugins", map[string]any{"mocking": map[string]any{}}))
 	refused("service", err, BlockLocalReply)
+	// The API's own route is written by its publication alone.
+	owned := func(what string, err error) {
+		t.Helper()
+		if !isConstraint(err, "plan_binding_owned") {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
 	_, err = f.store.Put(f.ctx, f.env, "plugin_configs", "pc", json.RawMessage(`{"id":"pc","plugins":{"jwt-auth":{}}}`))
 	f.must(err)
 	_, err = f.store.Put(f.ctx, f.env, "routes", id, withValue(t, bound, "plugin_config_id", "pc"))
-	refused("plugin config", err, BlockCompetingAuth)
-	// Moving the route away from its service keeps it the API's.
-	moved := withValue(t, withValue(t, bound, "service_id", nil), "labels", map[string]string{})
+	owned("plugin config", err)
+	moved := withValue(t, withValue(t, bound, "plan_binding", binding(t, bound)), "labels", map[string]string{})
 	_, err = f.store.Put(f.ctx, f.env, "routes", id, withValue(t, moved, "plugins", map[string]any{
 		"proxy-rewrite": map[string]any{"headers": map[string]any{"set": map[string]string{"X-Consumer-Username": "x"}}}}))
-	refused("relabelled route", err, BlockIdentityWrite)
+	owned("relabelled route", err)
 
 	// Controls are written, and other environments are not concerned.
 	_, err = f.store.Put(f.ctx, f.env, "global_rules", "limits", json.RawMessage(`{"id":"limits","plugins":{"limit-count":{"count":9,"time_window":60}}}`))
@@ -262,7 +273,7 @@ func TestRemovingAnAdheredAPIsDeploymentTakesItsRoutes(t *testing.T) {
 	if err := f.svc.Delete(f.ctx, api.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.storedRoutes(*d.ServiceID); len(got) != 0 {
-		t.Fatalf("routes left: %v", got)
+	if got, real := f.boundRoutes(api.ID), f.realRoutes(); len(got) != 0 || len(real) != 0 || len(f.storedRoutes(*d.ServiceID)) != 0 {
+		t.Fatalf("routes left: %v, %v", got, real)
 	}
 }
