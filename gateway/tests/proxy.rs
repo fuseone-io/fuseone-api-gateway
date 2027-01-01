@@ -6788,3 +6788,51 @@ fn a_bound_consumer_is_served_on_its_service_alone() {
         );
     }
 }
+
+/// A route bound to an API deployment is decided by the plans of its API:
+/// without a plan set and a lease, every call answers 503, and a CORS
+/// preflight is answered by the gateway (by the route's cors plugin, or
+/// bare), never proxied.
+#[test]
+fn a_plan_bound_route_never_proxies_an_undecided_call_or_a_preflight() {
+    let mut config = base_config(start_echo_upstream());
+    let binding = json!({"api_id": "00000000-0000-4000-8000-0000000000a1",
+        "deployment_id": "00000000-0000-4000-8000-0000000000f1", "deployment_revision": 1});
+    config["routes"] = json!([
+        {"id": "bound", "uri": "/orders/*", "upstream_id": "u1", "plan_binding": binding},
+        {"id": "bound-cors", "uri": "/cors/*", "upstream_id": "u1", "plan_binding": binding,
+         "plugins": {"cors": {"allow_origins": "https://app.example"}}}
+    ]);
+    let gw = start_gateway(config);
+    let c = client();
+    let get = c
+        .get(format!("{}/orders/1", gw.base))
+        .header("apikey", "k")
+        .send()
+        .unwrap();
+    assert_eq!(get.status(), 503);
+    let preflight = |path: &str, with_method: bool| {
+        let mut r = c
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", gw.base))
+            .header("origin", "https://app.example");
+        if with_method {
+            r = r.header("access-control-request-method", "POST");
+        }
+        r.send().unwrap()
+    };
+    let bare = preflight("/orders/1", true);
+    assert_eq!(bare.status(), 204, "a preflight reaches no upstream");
+    assert!(bare.text().unwrap().is_empty());
+    let cors = preflight("/cors/1", true);
+    assert_eq!(cors.status(), 200);
+    assert_eq!(
+        cors.headers().get("access-control-allow-origin").unwrap(),
+        "https://app.example"
+    );
+    assert!(cors.text().unwrap().is_empty());
+    assert_eq!(
+        preflight("/orders/1", false).status(),
+        503,
+        "not a preflight"
+    );
+}
