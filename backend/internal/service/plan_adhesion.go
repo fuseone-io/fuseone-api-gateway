@@ -9,12 +9,14 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/fuseone/api-gateway/internal/jsonvalue"
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -41,6 +43,13 @@ const (
 	// A route of another API, or of none, already serving a path of a new
 	// API.
 	BlockBroaderRoute = "broader_route"
+	// A route that reaches the API's service without the binding its
+	// publication writes: it would serve the API without plans.
+	BlockUnboundRoute = "unbound_route"
+	// Once the API adhered, a change that leaves the stored form of one of
+	// its routes (PlanStub) matching other than the route, such as new
+	// hosts on its service: they change with the API's publication.
+	BlockRouteMatch = "route_match"
 )
 
 // ErrAdhesionRefused: the API cannot adhere, or be deployed in plans mode,
@@ -221,6 +230,49 @@ type pluginHolder struct {
 // the environment v reads: for its adhesion (newAPI: it had no deployment
 // there) and for each of its deployments in plans mode.
 func verifyAdhesion(v repository.AdhesionView, serviceID string, newAPI bool) []AdhesionBlocker {
+	return verifyAPI(v, serviceID, newAPI, false)
+}
+
+// verifyAdhered is verifyAdhesion for an API that adhered, after a write
+// outside its publication: every route of the API is bound, and each
+// stored stub still matches as its route does.
+func verifyAdhered(v repository.AdhesionView, serviceID string) []AdhesionBlocker {
+	out := verifyAPI(v, serviceID, false, true)
+	for _, id := range slices.Sorted(maps.Keys(v.Stubs)) {
+		real := v.Resources["routes"][id]
+		var r struct {
+			ServiceID   string `json:"service_id"`
+			PlanBinding *struct {
+				APIID uuid.UUID `json:"api_id"`
+			} `json:"plan_binding"`
+		}
+		if json.Unmarshal(real, &r) != nil || r.PlanBinding == nil || r.PlanBinding.APIID != v.API {
+			continue
+		}
+		var svc json.RawMessage
+		if r.ServiceID != "" {
+			svc = v.Resources["services"][r.ServiceID]
+		}
+		want, err := repository.PlanStub(real, svc)
+		if err != nil || !sameJSONValue(want, v.Stubs[id]) {
+			b := AdhesionBlocker{Code: BlockRouteMatch, Resource: "routes/" + id}
+			if !slices.Contains(out, b) {
+				out = append(out, b)
+			}
+		}
+	}
+	return out
+}
+
+func sameJSONValue(a, b json.RawMessage) bool {
+	var x, y any
+	if jsonvalue.Decode(a, &x) != nil || jsonvalue.Decode(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
+}
+
+func verifyAPI(v repository.AdhesionView, serviceID string, newAPI, settled bool) []AdhesionBlocker {
 	var out []AdhesionBlocker
 	add := func(code, resource string) {
 		b := AdhesionBlocker{Code: code, Resource: resource}
@@ -284,6 +336,12 @@ func verifyAdhesion(v repository.AdhesionView, serviceID string, newAPI bool) []
 		}
 	}
 	for _, r := range own {
+		// The deployment's own routes are labelled: its publication binds
+		// them. Once adhered, every route of the API is bound.
+		bound := r.PlanBinding != nil && r.PlanBinding.APIID == v.API
+		if !bound && (settled || r.Labels["_fuseone_api"] != serviceID) {
+			add(BlockUnboundRoute, "routes/"+r.ID)
+		}
 		check("routes/"+r.ID, r.Plugins)
 		if r.PluginConfigID != "" {
 			pc, ok := holder("plugin_configs", r.PluginConfigID)
@@ -375,7 +433,7 @@ func (s *ApiDefinitionService) CheckAdheredAPIs(ctx context.Context, tx pgx.Tx, 
 		if err != nil {
 			return err
 		}
-		for _, b := range verifyAdhesion(v, a.ServiceID, false) {
+		for _, b := range verifyAdhered(v, a.ServiceID) {
 			if !slices.Contains(blockers, b) {
 				blockers = append(blockers, b)
 			}

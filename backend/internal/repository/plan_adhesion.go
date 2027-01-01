@@ -6,6 +6,7 @@ package repository
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 
 	"github.com/google/uuid"
@@ -25,6 +26,9 @@ type AdhesionView struct {
 	API uuid.UUID
 	// The environment's offline window was accepted by an operator.
 	WindowAccepted bool
+	// What gateway_resources holds of each bound route (its stub), by id;
+	// Resources holds the route.
+	Stubs map[string]json.RawMessage
 	// Legacy portal plans of the API, and its open legacy subscriptions.
 	LegacyPortalPlans int
 	OpenSubscriptions int
@@ -107,6 +111,31 @@ func AdhesionViewIn(ctx context.Context, q AdhesionQuerier, api, env uuid.UUID) 
 		}
 		v.Resources[kind][id] = value
 	}
+	if err := rows.Err(); err != nil {
+		return AdhesionView{}, err
+	}
+	rows.Close()
+	// A bound route is checked as its calls go: the route, not its stub.
+	rows, err = q.Query(ctx, `SELECT resource_id, value FROM plan_bound_routes WHERE environment_id = $1
+		ORDER BY resource_id`, env)
+	if err != nil {
+		return AdhesionView{}, fmt.Errorf("reading the environment's bound routes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var value json.RawMessage
+		if err := rows.Scan(&id, &value); err != nil {
+			return AdhesionView{}, err
+		}
+		if stub, ok := v.Resources["routes"][id]; ok {
+			if v.Stubs == nil {
+				v.Stubs = map[string]json.RawMessage{}
+			}
+			v.Stubs[id] = stub
+			v.Resources["routes"][id] = value
+		}
+	}
 	return v, rows.Err()
 }
 
@@ -161,23 +190,83 @@ func AdheredAPIsIn(ctx context.Context, q AdhesionQuerier, env uuid.UUID) ([]Adh
 	})
 }
 
-// BindRoutes writes, in the publication in env, the binding of the API's
-// deployment there (its id and revision, as recorded) on routes.
+// BindRoutes binds routes, in the publication in env, to the API's
+// deployment there (its id and revision, as recorded): the route, with its
+// binding, goes to plan_bound_routes, for the streams that enforce plans;
+// gateway_resources keeps its stub (PlanStub), for every other reader.
 func (r *ApiDeploymentRepository) BindRoutes(ctx context.Context, api, env uuid.UUID, routes []string) error {
 	p := currentPublication(ctx, r.pool, env)
 	if p == nil {
 		return fmt.Errorf("routes are bound in a publication")
 	}
-	tag, err := p.tx.Exec(ctx, `UPDATE gateway_resources r SET value = jsonb_set(r.value, '{plan_binding}', b.binding),
-			revision = $4, updated_at = NOW()
-		FROM (SELECT jsonb_build_object('api_id', id_api, 'deployment_id', d.id, 'deployment_revision', d.revision) AS binding
-			FROM (SELECT api_definition_id AS id_api, id, revision FROM api_deployments
-				WHERE api_definition_id = $1 AND environment_id = $2) d) b
-		WHERE r.environment_id = $2 AND r.kind = 'routes' AND r.resource_id = ANY($3)
-			AND r.value->'plan_binding' IS DISTINCT FROM b.binding`, api, env, routes, p.next)
-	if err != nil {
-		return fmt.Errorf("binding the routes to the deployment: %w", err)
+	var binding json.RawMessage
+	if err := p.tx.QueryRow(ctx, `SELECT jsonb_build_object('api_id', api_definition_id, 'deployment_id', id,
+			'deployment_revision', revision) FROM api_deployments WHERE api_definition_id = $1 AND environment_id = $2`,
+		api, env).Scan(&binding); err != nil {
+		return fmt.Errorf("reading the deployment to bind its routes: %w", err)
 	}
-	p.changed = p.changed || tag.RowsAffected() > 0
+	rows, err := p.tx.Query(ctx, `SELECT g.resource_id, g.value, b.value, s.value FROM gateway_resources g
+		LEFT JOIN plan_bound_routes b ON b.environment_id = g.environment_id AND b.kind = g.kind AND b.resource_id = g.resource_id
+		LEFT JOIN gateway_resources s ON s.environment_id = g.environment_id AND s.kind = 'services'
+			AND s.resource_id = g.value->>'service_id'
+		WHERE g.environment_id = $1 AND g.kind = 'routes' AND g.resource_id = ANY($2)
+		ORDER BY g.resource_id FOR UPDATE OF g`, env, routes)
+	if err != nil {
+		return fmt.Errorf("reading the routes to bind: %w", err)
+	}
+	type bound struct {
+		id               string
+		stored, previous json.RawMessage
+		service          json.RawMessage
+	}
+	var list []bound
+	for rows.Next() {
+		var b bound
+		if err := rows.Scan(&b.id, &b.stored, &b.previous, &b.service); err != nil {
+			rows.Close()
+			return err
+		}
+		list = append(list, b)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, b := range list {
+		// A route this publication did not write again is still its stub:
+		// the route is the one stored apart, with the service it names.
+		source, service := b.stored, b.service
+		if b.previous != nil && isPlanStub(b.stored) {
+			source, service = b.previous, nil
+			err := p.tx.QueryRow(ctx, `SELECT value FROM gateway_resources WHERE environment_id = $1
+				AND kind = 'services' AND resource_id = $2::jsonb->>'service_id'`, env, string(source)).Scan(&service)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return err
+			}
+		}
+		real, err := withBinding(source, binding)
+		if err != nil {
+			return fmt.Errorf("route %s: %w", b.id, err)
+		}
+		stub, err := PlanStub(real, service)
+		if err != nil {
+			return fmt.Errorf("route %s: %w", b.id, err)
+		}
+		tag, err := p.tx.Exec(ctx, `INSERT INTO plan_bound_routes (environment_id, resource_id, value, revision)
+			VALUES ($1, $2, $3, $4) ON CONFLICT (environment_id, kind, resource_id) DO UPDATE
+			SET value = EXCLUDED.value, revision = EXCLUDED.revision WHERE plan_bound_routes.value IS DISTINCT FROM EXCLUDED.value`,
+			env, b.id, real, p.next)
+		if err != nil {
+			return fmt.Errorf("storing bound route %s: %w", b.id, err)
+		}
+		p.changed = p.changed || tag.RowsAffected() > 0
+		tag, err = p.tx.Exec(ctx, `UPDATE gateway_resources SET value = $3, revision = $4, updated_at = NOW()
+			WHERE environment_id = $1 AND kind = 'routes' AND resource_id = $2 AND value IS DISTINCT FROM $3::jsonb`,
+			env, b.id, stub, p.next)
+		if err != nil {
+			return fmt.Errorf("storing the stub of route %s: %w", b.id, err)
+		}
+		p.changed = p.changed || tag.RowsAffected() > 0
+	}
 	return nil
 }

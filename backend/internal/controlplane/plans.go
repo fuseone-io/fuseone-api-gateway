@@ -18,7 +18,7 @@ import (
 // CapabilityAPIPlans: the data plane enforces plans. Its stream gets the
 // plans variant (the derived plan kinds with the generic ones), the access
 // generation, and leases. Without it a stream is served as before.
-const CapabilityAPIPlans = "api-plans"
+const CapabilityAPIPlans = repository.CapabilityAPIPlans
 
 // DefaultMaxVariantBytes bounds a plans snapshot as it is sent, before any
 // compression.

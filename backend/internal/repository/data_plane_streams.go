@@ -221,6 +221,10 @@ type StreamReport struct {
 	Addr                                     string
 	WithID                                   bool
 	Applied                                  Applied
+	// Lease is the configuration revision of the lease this report
+	// confirms serving (a plans stream's clean report of what it was
+	// sent with one); 0: none.
+	Lease int64
 }
 
 // Report records a report on its stream, and on the data plane's record
@@ -239,7 +243,7 @@ func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, 
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	args := pgx.NamedArgs{"stream": rep.Stream, "dp": rep.DataPlane, "env": rep.Environment,
 		"instance": rep.Instance, "addr": rep.Addr, "ttl": r.ttl(), "with_id": rep.WithID,
-		"serving": rep.Applied.Serving, "refused": rep.Applied.Refused}
+		"serving": rep.Applied.Serving, "refused": rep.Applied.Refused, "lease": rep.Lease}
 	var sent, applied *int64
 	var refused int64
 	var current bool
@@ -281,6 +285,7 @@ func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, 
 	}
 	if _, err := tx.Exec(ctx, `UPDATE data_plane_streams s SET applied_revision = @serving::bigint,
 			refused_revision = @refused::bigint, reported_at = NOW(), reported_with_id = @with_id::boolean,
+			confirmed_lease_revision = NULLIF(@lease::bigint, 0),
 			progress_at = CASE WHEN @with_id::boolean AND s.sent_revision > 0 AND s.sent_revision = @serving::bigint
 				AND (@refused::bigint = 0 OR @refused::bigint < @serving::bigint)
 				THEN NOW() ELSE s.progress_at END

@@ -26,10 +26,22 @@ import (
 // triggers take in environment id order.
 type PlanRepository struct {
 	pool *pgxpool.Pool
+	// lockWait bounds how long a projection waits for its environment's
+	// locks (DefaultProjectionLockWait unless set).
+	lockWait time.Duration
 }
 
+// DefaultProjectionLockWait is how long a projection waits for the locks
+// of its environment before giving up with ErrProjectionBusy: the
+// projector then goes on to the next environment.
+const DefaultProjectionLockWait = 2 * time.Second
+
+// SetProjectionLockWait sets how long a projection waits for its
+// environment's locks.
+func (r *PlanRepository) SetProjectionLockWait(d time.Duration) { r.lockWait = d }
+
 func NewPlanRepository(pool *pgxpool.Pool) *PlanRepository {
-	return &PlanRepository{pool: pool}
+	return &PlanRepository{pool: pool, lockWait: DefaultProjectionLockWait}
 }
 
 var (
