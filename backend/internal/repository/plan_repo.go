@@ -93,6 +93,19 @@ func PlanError(err error) error {
 	return err
 }
 
+// LockSubscriptionEnvironment takes the environment a subscription is
+// requested for (FOR KEY SHARE, as the subscription's reference would),
+// before the plan: an environment's removal takes the environment first,
+// then the plans it serves. One removed is refused as the reference is.
+func (r *PlanRepository) LockSubscriptionEnvironment(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
+	var found bool
+	err := tx.QueryRow(ctx, `SELECT true FROM environments WHERE id = $1 FOR KEY SHARE`, env).Scan(&found)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return &PlanStateError{Constraint: "plan_subscriptions_environment_id_fkey", Message: "the environment does not exist"}
+	}
+	return err
+}
+
 // PlanQuerier runs a statement in a pool or in a transaction.
 type PlanQuerier interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
