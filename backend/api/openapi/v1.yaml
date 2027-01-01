@@ -911,6 +911,95 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
+  /apis/{id}/adhesion:
+    parameters:
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getApiAdhesion
+      summary: Read an API's adhesion to its plans in an environment
+      description: |
+        The API's state in the environment X-Environment-ID names: `none`
+        before it adhered, `transition` while a gateway serving the
+        environment does not serve its routes under plans yet (that gateway
+        answers 503 on them), `active` once every gateway serving it
+        confirmed their protection. `waiting` lists what holds the API in
+        transition. `environment` tells whether an adhesion there would be
+        the environment's first, and what that one needs.
+      tags: [APIs]
+      x-fuseone-permission: apis:read
+      responses:
+        "200":
+          description: The adhesion state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiAdhesionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: adhereApi
+      summary: Deploy an API under its plans in an environment
+      description: |
+        Deploys the API's definition to the environment in plans mode and
+        records its adhesion there, in one publication. From then on every
+        call to its routes is decided by its plans, and every deployment of
+        it there is checked against them. Adhering again redeploys.
+
+        The deployment serves the latest revision of each plan published or
+        deprecated when it is made. A plan published or revised later is
+        served from the next deployment; a closed plan stops at once.
+
+        The environment's first adhesion activates plans there. It needs
+        `plan_activation:write` as well, and `unlisted_nodes_retired`: the
+        operator's statement that traffic nodes out of the gateways' view
+        were taken out of traffic. It is refused with 409 and code
+        `GATEWAYS_NOT_READY` while a connected gateway serves the
+        environment without enforcing plans, or through a control plane
+        that records no streams; `details` lists them. Setting
+        `offline_window_seconds` also needs `plan_activation:write`, and
+        is recorded only with the adhesion.
+
+        An API whose configuration would bypass its plans, or that still
+        has legacy access there, is refused with 409 and code
+        `ADHESION_REFUSED`; `details` lists each blocker.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdhereApiRequest"
+      responses:
+        "200":
+          description: The API, adhered, and its state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiAdhesionResultResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /apis/{id}/plans:
     parameters:
       - $ref: "#/components/parameters/EnvironmentHeader"
@@ -4331,6 +4420,75 @@ components:
       type: object
       properties:
         reason: {type: string, maxLength: 255}
+    AdhesionWait:
+      type: object
+      required: [data_plane, reason]
+      properties:
+        data_plane:
+          type: string
+          description: The gateway, by name; empty when no gateway serves the environment.
+        reason:
+          type: string
+          enum: [no_serving_node, legacy_gateway, behind_target, no_lease, undeclared_control_plane]
+    PlansEnvironment:
+      type: object
+      required: [adhered_apis, offline_window_accepted, offline_window_seconds, not_ready]
+      properties:
+        adhered_apis:
+          type: integer
+          description: The APIs that adhered there. With none, the next adhesion activates plans.
+        offline_window_accepted: {type: boolean}
+        offline_window_seconds:
+          type: [integer, "null"]
+        not_ready:
+          type: array
+          description: The connected gateways that would hold an activation.
+          items: {$ref: "#/components/schemas/AdhesionWait"}
+    ApiAdhesion:
+      type: object
+      required: [state, target_revision, waiting, environment]
+      properties:
+        state:
+          type: string
+          enum: [none, transition, active]
+        target_revision:
+          type: integer
+          description: The configuration revision of the API's routes.
+        waiting:
+          type: array
+          items: {$ref: "#/components/schemas/AdhesionWait"}
+        environment: {$ref: "#/components/schemas/PlansEnvironment"}
+    ApiAdhesionResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ApiAdhesion"}
+    ApiAdhesionResult:
+      allOf:
+        - $ref: "#/components/schemas/ApiAdhesion"
+        - type: object
+          required: [activated]
+          properties:
+            activated:
+              type: boolean
+              description: Whether this adhesion activated plans in the environment.
+    ApiAdhesionResultResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ApiAdhesionResult"}
+    AdhereApiRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        unlisted_nodes_retired:
+          type: boolean
+          description: For an activation, the operator's statement that traffic nodes out of the gateways' view were taken out of traffic.
+        offline_window_seconds:
+          type: integer
+          minimum: 300
+          maximum: 86400
+          description: How long a gateway may serve the API's plans without the control plane, from 5 minutes to 24 hours.
     GatewayResourceBody:
       type: object
       description: |
