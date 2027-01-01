@@ -50,6 +50,10 @@ pub struct Record {
     /// What the request's http-callout calls did, as JSON: `[{"event":
     /// "rejected", "url": "...", "status": 200, ...}]`.
     pub callouts: Option<String>,
+    /// The plans decision on a call to an API under plans, as JSON:
+    /// `{"decision": "allow", "reason": "key", "plan_id": ...}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
 }
 
 impl Record {
@@ -104,6 +108,11 @@ impl Record {
         if let Some(c) = &self.callouts {
             h.bytes(&[2]);
             h.str(c);
+        }
+        // likewise for a record without a plans decision
+        if let Some(p) = &self.plan {
+            h.bytes(&[3]);
+            h.str(p);
         }
         h.0
     }

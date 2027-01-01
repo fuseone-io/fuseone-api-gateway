@@ -317,6 +317,8 @@ pub struct Ctx {
     waf: Option<crate::waf::Inspection>,
     /// What the WAF found, for the log store, once the request is done.
     waf_outcome: Option<WafOutcome>,
+    /// The plans decision on the call, for the access log.
+    plan_decision: Option<crate::plans::call::Decision>,
 }
 
 impl Ctx {
@@ -730,7 +732,17 @@ fn access_record(
         callouts: (!ctx.plugin.callouts.is_empty())
             .then(|| serde_json::to_string(&ctx.plugin.callouts).ok())
             .flatten(),
+        plan: ctx.plan_decision.as_ref().map(|d| d.json()),
     }
+}
+
+/// The consumer label of the HTTP families. A call admitted under a plan
+/// has its subscription as consumer, which is unbounded: no label.
+fn http_consumer_label(p: &crate::plugins::PluginCtx) -> &str {
+    if p.plan.is_some() {
+        return "";
+    }
+    crate::metrics::consumer_label(p.consumer_name())
 }
 
 /// Answers with a reply produced by a plugin or the gateway. The response
@@ -916,6 +928,7 @@ impl ProxyHttp for Gateway {
             injected: None,
             waf: None,
             waf_outcome: None,
+            plan_decision: None,
             body: None,
             gzip: None,
             mirror: None,
@@ -1064,6 +1077,9 @@ impl ProxyHttp for Gateway {
         let route = &cfg.routes[index];
         if route.invalid_binding {
             crate::plans::call::strip_defaults(session.req_header_mut());
+            let d = crate::plans::call::Decision::unavailable(&cfg.access, None, "invalid_binding");
+            d.count();
+            ctx.plan_decision = Some(d);
             send_reply(session, Reply::status_page(503), ctx).await?;
             return Ok(true);
         }
@@ -1081,6 +1097,13 @@ impl ProxyHttp for Gateway {
                 &ctx.path,
                 now,
             );
+            let recorded = if route.error.is_some() {
+                crate::plans::call::Decision::unavailable(&cfg.access, Some(binding), "route_error")
+            } else {
+                crate::plans::call::Decision::of(&cfg.access, binding, &decision)
+            };
+            recorded.count();
+            ctx.plan_decision = Some(recorded);
             if route.error.is_some() {
                 send_reply(session, Reply::status_page(503), ctx).await?;
                 return Ok(true);
@@ -1090,8 +1113,8 @@ impl ProxyHttp for Gateway {
                     crate::plans::call::admit(&mut ctx.plugin, s)
                 }
                 crate::plans::call::Gate::Preflight => plan_preflight = true,
-                crate::plans::call::Gate::Refused(status) => {
-                    send_reply(session, crate::plans::call::reply(status), ctx).await?;
+                crate::plans::call::Gate::Refused(r) => {
+                    send_reply(session, crate::plans::call::reply(r.status), ctx).await?;
                     return Ok(true);
                 }
             }
@@ -1843,9 +1866,7 @@ impl ProxyHttp for Gateway {
             .route
             .and_then(|i| ctx.cfg.routes[i].service_id.as_deref())
             .unwrap_or("");
-        let consumer = crate::metrics::consumer_label(
-            ctx.plugin.consumer.as_ref().map(|c| c.username.as_str()),
-        );
+        let consumer = http_consumer_label(&ctx.plugin);
         let node = node_label(ctx);
         let who = [route, service, consumer, node.as_str()];
         fn with<'a>(first: &'a str, who: [&'a str; 4]) -> [&'a str; 5] {
@@ -1930,7 +1951,11 @@ mod tests {
                 application: None,
             },
         );
-        assert_eq!(planned.consumer_name(), Some(sub), "the subscription scopes counters");
+        assert_eq!(
+            planned.consumer_name(),
+            Some(sub),
+            "the subscription scopes counters"
+        );
         assert_eq!(super::http_consumer_label(&planned), "");
 
         let mut legacy = PluginCtx::default();

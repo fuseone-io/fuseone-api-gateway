@@ -24,7 +24,7 @@ use parquet::schema::types::ColumnPath;
 use std::sync::{Arc, OnceLock};
 
 /// Version of the schema below.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Rows per row group: the unit a reader skips by statistics and blooms.
 const ROW_GROUP_ROWS: usize = 65_536;
@@ -67,6 +67,7 @@ pub fn schema() -> SchemaRef {
                 utf8("waf_verdict", true),
                 utf8("waf_rules", true),
                 utf8("callouts", true),
+                utf8("plan", true),
             ];
             let metadata = [
                 ("fuseone.signal".to_string(), "access_logs".to_string()),
@@ -189,6 +190,7 @@ pub fn sorted_batch(rows: &[&Record]) -> Result<RecordBatch, String> {
         strings(&|r| r.waf_verdict.as_deref()),
         strings(&|r| r.waf_rules.as_deref()),
         strings(&|r| r.callouts.as_deref()),
+        strings(&|r| r.plan.as_deref()),
     ];
     RecordBatch::try_new(schema(), columns).map_err(|e| e.to_string())
 }
@@ -269,6 +271,8 @@ pub struct Rows<'a> {
     waf_rules: Option<&'a arrow_array::StringArray>,
     /// Added in version 3.
     callouts: Option<&'a arrow_array::StringArray>,
+    /// Added in version 4.
+    plan: Option<&'a arrow_array::StringArray>,
 }
 
 /// The text columns of a row, by name.
@@ -288,6 +292,7 @@ pub enum Text {
     WafVerdict,
     WafRules,
     Callouts,
+    Plan,
 }
 
 impl<'a> Rows<'a> {
@@ -328,6 +333,7 @@ impl<'a> Rows<'a> {
                 .map(|c| c.as_string::<i32>()),
             waf_rules: b.column_by_name("waf_rules").map(|c| c.as_string::<i32>()),
             callouts: b.column_by_name("callouts").map(|c| c.as_string::<i32>()),
+            plan: b.column_by_name("plan").map(|c| c.as_string::<i32>()),
         })
     }
 
@@ -367,12 +373,13 @@ impl<'a> Rows<'a> {
             Text::ClientIp => self.client_ip,
             Text::UpstreamAddr => self.upstream_addr,
             Text::UserAgent => self.user_agent,
-            Text::WafProfile | Text::WafVerdict | Text::WafRules | Text::Callouts => {
+            Text::WafProfile | Text::WafVerdict | Text::WafRules | Text::Callouts | Text::Plan => {
                 let a = match c {
                     Text::WafProfile => self.waf_profile,
                     Text::WafVerdict => self.waf_verdict,
                     Text::WafRules => self.waf_rules,
-                    _ => self.callouts,
+                    Text::Callouts => self.callouts,
+                    _ => self.plan,
                 };
                 return a.and_then(|a| a.is_valid(i).then(|| a.value(i)));
             }
@@ -425,6 +432,7 @@ impl<'a> Rows<'a> {
             waf_verdict: self.text(Text::WafVerdict, i).map(str::to_string),
             waf_rules: self.text(Text::WafRules, i).map(str::to_string),
             callouts: self.text(Text::Callouts, i).map(str::to_string),
+            plan: self.text(Text::Plan, i).map(str::to_string),
         }
     }
 }
@@ -526,7 +534,6 @@ pub(crate) mod tests {
         let old = records(&b.project(&before).unwrap()).unwrap();
         assert!(old.iter().all(|r| r.plan.is_none()));
         assert_eq!(old[0], recs[0]);
-        assert!(SCHEMA_VERSION >= 4);
     }
 
     #[test]
@@ -543,7 +550,7 @@ pub(crate) mod tests {
         let kv = meta.key_value_metadata().unwrap();
         assert!(kv.iter().any(|k| k.key == "fuseone.writer"));
         let version = kv.iter().find(|k| k.key == "fuseone.schema_version");
-        assert_eq!(version.and_then(|k| k.value.as_deref()), Some("3"));
+        assert_eq!(version.and_then(|k| k.value.as_deref()), Some("4"));
         assert!(kv
             .iter()
             .any(|k| k.key == "fuseone.signal" && k.value.as_deref() == Some("access_logs")));

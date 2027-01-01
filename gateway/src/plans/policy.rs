@@ -635,7 +635,7 @@ mod tests {
             }
             match gate(&c.access, b, &mut head, path, wall_ms()) {
                 Gate::Selected(s) => crate::plans::call::admit(&mut ctx, s),
-                Gate::Refused(status) => return (status, ctx),
+                Gate::Refused(r) => return (r.status, ctx),
                 Gate::Preflight => {}
             }
         }

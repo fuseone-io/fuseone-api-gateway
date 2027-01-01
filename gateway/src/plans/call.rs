@@ -9,7 +9,7 @@
 use crate::plans::{Access, PlanState, Security, UpstreamAuthorization};
 use crate::plugins::{Consumer, PluginCtx, Reply};
 use pingora::http::RequestHeader;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -49,13 +49,34 @@ impl Binding {
     }
 }
 
-/// The plan a call was admitted under, and its subscription (none on a
-/// keyless plan).
+/// The plan a call was admitted under, at its revision, and its
+/// subscription and application (none on a keyless plan).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub api: Uuid,
     pub plan: Uuid,
+    pub plan_revision: i64,
     pub subscription: Option<Uuid>,
+    pub application: Option<Uuid>,
+}
+
+/// A refused call: what it answers, and why as an internal code (never
+/// told to the client), with the plan selected before the refusal, if any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refusal {
+    pub status: u16,
+    pub reason: &'static str,
+    pub plan: Option<Uuid>,
+}
+
+impl Refusal {
+    fn of(status: u16, reason: &'static str) -> Gate {
+        Gate::Refused(Refusal {
+            status,
+            reason,
+            plan: None,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -64,7 +85,113 @@ pub enum Gate {
     /// proxied.
     Preflight,
     Selected(Selection),
-    Refused(u16),
+    Refused(Refusal),
+}
+
+/// What the gateway records of a decision (proposal, section 6): its kind
+/// and reason, the opaque IDs and the revisions it was taken on. It holds
+/// no credential. The environment labels the metric only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Decision {
+    /// `allow`, `deny_auth`, `deny_filter`, `deny_closed`, `unavailable`
+    /// or `preflight`.
+    pub decision: &'static str,
+    pub reason: &'static str,
+    pub api_id: Option<Uuid>,
+    pub plan_id: Option<Uuid>,
+    pub plan_revision: Option<i64>,
+    pub subscription_id: Option<Uuid>,
+    pub application_id: Option<Uuid>,
+    /// The access generation of the snapshot that decided.
+    pub access_revision: Option<u64>,
+    #[serde(skip)]
+    pub environment: String,
+}
+
+impl Decision {
+    fn base(
+        access: &Access,
+        api: Option<Uuid>,
+        decision: &'static str,
+        reason: &'static str,
+    ) -> Self {
+        Decision {
+            decision,
+            reason,
+            api_id: api,
+            plan_id: None,
+            plan_revision: None,
+            subscription_id: None,
+            application_id: None,
+            access_revision: access.pair().map(|p| p.generation),
+            environment: access.environment().to_string(),
+        }
+    }
+
+    /// The decision `g` on a call to a route bound by `b`.
+    pub fn of(access: &Access, b: &Binding, g: &Gate) -> Decision {
+        match g {
+            Gate::Preflight => Self::base(access, Some(b.api_id), "preflight", "cors"),
+            Gate::Selected(s) => Decision {
+                plan_id: Some(s.plan),
+                plan_revision: Some(s.plan_revision),
+                subscription_id: s.subscription,
+                application_id: s.application,
+                ..Self::base(
+                    access,
+                    Some(s.api),
+                    "allow",
+                    if s.subscription.is_some() {
+                        "key"
+                    } else {
+                        "keyless"
+                    },
+                )
+            },
+            Gate::Refused(r) => {
+                let decision = match (r.status, r.reason) {
+                    (400 | 401, _) => "deny_auth",
+                    (403, "no_plans") => "deny_closed",
+                    (403, _) => "deny_filter",
+                    _ => "unavailable",
+                };
+                let revision = r.plan.and_then(|p| match access.state() {
+                    PlanState::Ready(set) => set.plan(&p).map(|p| p.revision),
+                    _ => None,
+                });
+                Decision {
+                    plan_id: r.plan,
+                    plan_revision: revision,
+                    ..Self::base(access, Some(b.api_id), decision, r.reason)
+                }
+            }
+        }
+    }
+
+    /// A call to a bound route that no decision could be taken on.
+    pub fn unavailable(access: &Access, b: Option<&Binding>, reason: &'static str) -> Decision {
+        Self::base(access, b.map(|b| b.api_id), "unavailable", reason)
+    }
+
+    /// As the access log keeps it.
+    pub fn json(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Counts it, by environment, API, plan and decision: never by
+    /// application or subscription, which are unbounded.
+    pub fn count(&self) {
+        let id = |u: Option<Uuid>| u.map(|u| u.to_string()).unwrap_or_default();
+        crate::metrics::metrics()
+            .plan_decisions
+            .with_label_values(&[
+                self.environment.as_str(),
+                &id(self.api_id),
+                &id(self.plan_id),
+                self.decision,
+            ])
+            .inc();
+    }
 }
 
 /// What a refusal answers: generic, never naming the credential.
@@ -219,18 +346,21 @@ pub fn gate(
         return Gate::Preflight;
     }
     // 1: nothing protected is served without a whole set and a lease.
-    let (Some(set), Some(m)) = (set, manifest) else {
-        return Gate::Refused(503);
+    let Some(set) = set else {
+        return Refusal::of(503, "no_plan_set");
     };
-    if !access.admits_at(now_ms)
-        || m.deployment_id != b.deployment_id
-        || m.deployment_revision != b.deployment_revision
-    {
-        return Gate::Refused(503);
+    let Some(m) = manifest else {
+        return Refusal::of(503, "no_manifest");
+    };
+    if !access.admits_at(now_ms) {
+        return Refusal::of(503, "no_lease");
+    }
+    if m.deployment_id != b.deployment_id || m.deployment_revision != b.deployment_revision {
+        return Refusal::of(503, "other_deployment");
     }
     // 2: a deliberate closure.
     if m.plans.is_empty() {
-        return Gate::Refused(403);
+        return Refusal::of(403, "no_plans");
     }
     // 3: an ambiguous or forbidden source never selects keyless.
     let query_taken = key_query.is_some() && query_keys.len() == 1 && header_keys.is_empty();
@@ -239,7 +369,7 @@ pub fn gate(
         || came_previous
         || (reserved && bearer)
     {
-        return Gate::Refused(400);
+        return Refusal::of(400, "ambiguous_source");
     }
     let presented = if query_taken {
         Some(Some(query_keys[0].clone()))
@@ -262,10 +392,12 @@ pub fn gate(
                     Selection {
                         api: b.api_id,
                         plan: e.plan,
+                        plan_revision: set.plan(&e.plan).map_or(0, |p| p.revision),
                         subscription: Some(e.subscription),
+                        application: Some(e.application),
                     }
                 }
-                _ => return Gate::Refused(401),
+                _ => return Refusal::of(401, "invalid_key"),
             }
         }
         None => {
@@ -277,23 +409,36 @@ pub fn gate(
                 Some(r) => Selection {
                     api: b.api_id,
                     plan: r.plan_id,
+                    plan_revision: set.plan(&r.plan_id).map_or(r.revision, |p| p.revision),
                     subscription: None,
+                    application: None,
                 },
-                None => return Gate::Refused(401),
+                None => return Refusal::of(401, "missing_key"),
             }
         }
     };
     // 5: the mandatory filters, of the API and of the plan.
     let method = req.method.as_str();
-    if set
+    let refused = if set
         .api_filter(&b.api_id)
         .is_some_and(|f| f.refuses(method, path))
-        || set
-            .compiled(&selection.plan)
-            .and_then(|p| p.filter.as_ref())
-            .is_some_and(|f| f.refuses(method, path))
     {
-        return Gate::Refused(403);
+        Some("api_filter")
+    } else if set
+        .compiled(&selection.plan)
+        .and_then(|p| p.filter.as_ref())
+        .is_some_and(|f| f.refuses(method, path))
+    {
+        Some("plan_filter")
+    } else {
+        None
+    };
+    if let Some(reason) = refused {
+        return Gate::Refused(Refusal {
+            status: 403,
+            reason,
+            plan: Some(selection.plan),
+        });
     }
     Gate::Selected(selection)
 }
@@ -489,7 +634,7 @@ pub(crate) mod tests {
 
     fn status(g: &Gate) -> u16 {
         match g {
-            Gate::Refused(s) => *s,
+            Gate::Refused(r) => r.status,
             Gate::Selected(_) => 200,
             Gate::Preflight => 0,
         }
@@ -809,9 +954,21 @@ pub(crate) mod tests {
                 request("GET", "/orders/1", &[("apikey", KEY), ("apikey", KEY2)]),
                 ("deny_auth", "ambiguous_source"),
             ),
-            ("unknown key", with_key("fo_nobody"), ("deny_auth", "invalid_key")),
-            ("key of another API", with_key(OTHER_KEY), ("deny_auth", "invalid_key")),
-            ("no key, keyless", request("GET", "/orders/1", &[]), ("allow", "keyless")),
+            (
+                "unknown key",
+                with_key("fo_nobody"),
+                ("deny_auth", "invalid_key"),
+            ),
+            (
+                "key of another API",
+                with_key(OTHER_KEY),
+                ("deny_auth", "invalid_key"),
+            ),
+            (
+                "no key, keyless",
+                request("GET", "/orders/1", &[]),
+                ("allow", "keyless"),
+            ),
             ("key", with_key(KEY), ("allow", "key")),
         ] {
             assert_eq!(kind(&decision(&a, &mut r)), want, "{name}");
@@ -851,7 +1008,11 @@ pub(crate) mod tests {
         leased(&plan_filtered);
         let d = decision(&plan_filtered, &mut with_key(KEY));
         assert_eq!(kind(&d), ("deny_filter", "plan_filter"));
-        assert_eq!(d.plan_id, Some(uuid(GOLD)), "the plan the filter belongs to");
+        assert_eq!(
+            d.plan_id,
+            Some(uuid(GOLD)),
+            "the plan the filter belongs to"
+        );
 
         let mut pre = request(
             "OPTIONS",
@@ -949,7 +1110,10 @@ pub(crate) mod tests {
             names.sort();
             assert_eq!(names, ["api", "decision", "environment", "plan"], "{line}");
             for id in [SUB, SUB2, "00000000-0000-4000-8000-0000000000d1"] {
-                assert!(!line.contains(id), "a subscription or application as label: {line}");
+                assert!(
+                    !line.contains(id),
+                    "a subscription or application as label: {line}"
+                );
             }
         }
     }

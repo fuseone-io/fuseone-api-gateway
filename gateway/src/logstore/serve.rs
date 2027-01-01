@@ -363,6 +363,8 @@ pub fn to_json(r: &Record) -> Value {
         })),
         "callouts": r.callouts.as_deref()
             .and_then(|j| serde_json::from_str::<Value>(j).ok()),
+        "plan": r.plan.as_deref()
+            .and_then(|j| serde_json::from_str::<Value>(j).ok()),
     })
 }
 

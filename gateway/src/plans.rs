@@ -655,6 +655,8 @@ pub struct Access {
     pair: Option<Pair>,
     state: PlanState,
     lease: ArcSwapOption<Lease>,
+    /// The environment the snapshot is of (empty when not known).
+    environment: String,
 }
 
 impl Default for Access {
@@ -663,6 +665,7 @@ impl Default for Access {
             pair: None,
             state: PlanState::Absent,
             lease: ArcSwapOption::empty(),
+            environment: String::new(),
         }
     }
 }
@@ -694,11 +697,16 @@ impl Access {
             pair: s.access_pair,
             state,
             lease: ArcSwapOption::empty(),
+            environment: s.access_environment.clone(),
         }
     }
 
     pub fn pair(&self) -> Option<Pair> {
         self.pair
+    }
+
+    pub fn environment(&self) -> &str {
+        &self.environment
     }
 
     pub fn state(&self) -> &PlanState {
