@@ -168,3 +168,17 @@ it("review 8f61bfe: an already adhered target may have no current deployment", a
   const dialog = screen.getByRole("dialog")
   expect(within(dialog).getByRole("button", { name: /^approve$/ })).toBeTruthy()
 })
+
+it("recognizes a promotion back to legacy stored before plans_refusal existed", async () => {
+  const prior: PromotionRequest = {
+    ...deployed, id: "old2", status: "pending", deployed_at: undefined, target_previous: undefined,
+    diff_summary: { plans: { mode: { from: "plans", to: "legacy" }, revisions: [] } },
+  }
+  vi.mocked(api.listEnvironments).mockResolvedValue([])
+  vi.mocked(api.listPromotions).mockResolvedValue([prior])
+  render(<PromotionsPage />)
+  fireEvent.click(await screen.findByText("statusPending"))
+  const dialog = screen.getByRole("dialog")
+  expect(dialog.textContent).toContain("plansRefusal.legacy_target")
+  expect(within(dialog).queryByRole("button", { name: /^approve$/ })).toBeNull()
+})

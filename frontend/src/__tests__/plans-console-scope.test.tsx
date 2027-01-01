@@ -763,3 +763,40 @@ it("review 8f61bfe: a delayed publish reply must not remove the newer deployment
   await action
   expect(usePlansStore.getState().plans[0]).toEqual(deployed)
 })
+
+describe("plans console: a session ended elsewhere", () => {
+  const otherTab = (key: string, oldValue: string | null, newValue: string | null) =>
+    act(async () => { window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue })) })
+
+  it("says the session ended, links to the sign-in, and reads nothing until a new one", async () => {
+    serve()
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("gold")).toBeTruthy()
+    const reads = vi.mocked(api.listPlans).mock.calls.length
+    await otherTab("session_id", "A", null)
+    expect(screen.getByText("sessionEnded")).toBeTruthy()
+    expect(screen.getByRole("link", { name: "signInAgain" }).getAttribute("href")).toBe("/login")
+    expect(vi.mocked(api.listPlans).mock.calls.length).toBe(reads)
+    // Another tab signs in again: the page is back, read as that session.
+    vi.mocked(api.listPlans).mockResolvedValue([plan({ id: "p9", slug: "platinum", name: "Platinum" })])
+    await otherTab("session_id", null, "C")
+    expect(screen.queryByText("sessionEnded")).toBeNull()
+    expect(await screen.findByText("platinum")).toBeTruthy()
+  })
+
+  it("still takes a newer reply to a write over the one shown", async () => {
+    serve({ plans: [plan({ status: "staging", latest_revision: null })] })
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.publishPlan).mockResolvedValueOnce(plan({ version: 2 }))
+    await usePlansStore.getState().planAction("p1", "publish", 1)
+    expect(usePlansStore.getState().plans[0]).toMatchObject({ status: "published", version: 2 })
+  })
+
+  it("has the texts in both languages", () => {
+    for (const messages of [en, ptBR]) {
+      const common = (messages as Record<string, Record<string, unknown>>).common
+      expect(typeof common.sessionEnded).toBe("string")
+      expect(typeof common.signInAgain).toBe("string")
+    }
+  })
+})

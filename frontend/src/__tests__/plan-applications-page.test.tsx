@@ -138,3 +138,16 @@ describe("review 8f61bfe: application dialogs across sessions", () => {
     expect(screen.queryByDisplayValue("First draft")).toBeNull()
   })
 })
+
+it("says the session ended on a sign-out elsewhere, and reads nothing until a new one", async () => {
+  vi.mocked(api.listPlanApplications).mockResolvedValue([app()])
+  render(<PlanApplicationsPage />)
+  expect(await screen.findByText("Shop")).toBeTruthy()
+  const reads = vi.mocked(api.listPlanApplications).mock.calls.length
+  await act(async () => {
+    window.dispatchEvent(new StorageEvent("storage", { key: "access_token", oldValue: "A", newValue: null }))
+  })
+  expect(screen.queryByText("Shop")).toBeNull()
+  expect(screen.getByText("sessionEnded")).toBeTruthy()
+  expect(vi.mocked(api.listPlanApplications).mock.calls.length).toBe(reads)
+})
