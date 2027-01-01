@@ -196,6 +196,11 @@ func (s *PlanService) ListPlans(ctx context.Context, api uuid.UUID) ([]model.Pla
 	return s.repo.ListPlans(ctx, api)
 }
 
+// PlanDeployments gives where each plan of the API is served, and at which revision.
+func (s *PlanService) PlanDeployments(ctx context.Context, api uuid.UUID) (map[uuid.UUID][]model.PlanDeployment, error) {
+	return s.repo.PlanDeployments(ctx, api)
+}
+
 // UpdateOffer changes what the portal shows: no rule, no revision, no access.
 func (s *PlanService) UpdateOffer(ctx context.Context, id uuid.UUID, ifMatch int64, o repository.PlanOffer) (*model.Plan, error) {
 	if o.Characteristics == nil {
