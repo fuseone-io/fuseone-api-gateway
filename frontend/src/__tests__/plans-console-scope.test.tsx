@@ -968,3 +968,161 @@ describe("plans console: a refusal orders the reads of its panel alone", () => {
     expect(state.applications.map((a) => a.id)).toEqual(["app1"])
   })
 })
+
+describe("review 54cb4af: the revision after adhesion", () => {
+  for (const first of ["full", "reload"]) {
+    it("keeps the stale warning when an earlier page read overlaps a failed post-adhesion read: " + first + " finishes first", async () => {
+      serve()
+      await usePlansStore.getState().load("a1")
+      const full = Promise.withResolvers<Plan[]>()
+      const reload = Promise.withResolvers<Plan[]>()
+      vi.mocked(api.listPlans).mockReturnValueOnce(full.promise).mockReturnValueOnce(reload.promise)
+      vi.mocked(api.adhereApi).mockResolvedValueOnce(adhesion({ state: "transition", activated: true, target_revision: 1 }))
+      render(<ApiPlansPage />)
+      await waitFor(() => expect(api.listPlans).toHaveBeenCalledTimes(2))
+      await click(screen.getByRole("button", { name: "adhesion.activate" }))
+      await click(await screen.findByRole("checkbox", { name: "adhesion.retired" }))
+      await click(screen.getByRole("button", { name: "adhesion.confirm" }))
+      await waitFor(() => expect(api.listPlans).toHaveBeenCalledTimes(3))
+      const finishFull = () => act(async () => { full.resolve([plan()]) })
+      const failReload = () => act(async () => { reload.reject(new ApiError("unavailable", 503)) })
+      if (first === "reload") {
+        await failReload()
+        expect(screen.queryByText("plans.stale")).toBeTruthy()
+        await finishFull()
+      } else {
+        await finishFull()
+        await failReload()
+      }
+      expect(shown.success).toHaveBeenCalledWith("adhesion.activated")
+      expect(usePlansStore.getState().adhesion?.state).toBe("transition")
+      expect(screen.getByTestId("deployed-revision").textContent).toBe("plans.notDeployed")
+      expect.soft(usePlansStore.getState().plansStale).toBe(true)
+      expect.soft(screen.queryByText("plans.stale")).toBeTruthy()
+      const current = plan({ version: 2, deployments: [{ environment_id: "env-a", revision: 1 }] })
+      vi.mocked(api.listPlans).mockResolvedValueOnce([current])
+      await act(async () => { await usePlansStore.getState().reloadPlans() })
+      expect(screen.getByTestId("deployed-revision").textContent).toBe("1")
+      expect(screen.queryByText("plans.stale")).toBeNull()
+    })
+  }
+
+  it("does not mark a newer successful list stale when the earlier reload fails", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    const old = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(old.promise).mockResolvedValueOnce([plan({ version: 2 })])
+    const earlier = usePlansStore.getState().reloadPlans()
+    await usePlansStore.getState().load("a1")
+    old.reject(new ApiError("unavailable", 503))
+    await earlier
+    expect(usePlansStore.getState().plans[0].version).toBe(2)
+    expect(usePlansStore.getState().plansStale).toBe(false)
+  })
+})
+
+describe("review 54cb4af: permission errors on partial reads", () => {
+  it("keeps an issued key available once but empties the subscriptions when their refresh returns 403", async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.issuePlanKey).mockResolvedValueOnce({ key: key(), token: TOKEN })
+    render(<ApiPlansPage />)
+    const button = await screen.findByRole("button", { name: "keys.issue" })
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await click(button)
+    expect(api.issuePlanKey).toHaveBeenCalledOnce()
+    expect(api.listPlanSubscriptions).toHaveBeenCalledTimes(2)
+    expect(!!issuedPlanKey()).toBe(true)
+    await click(await screen.findByRole("button", { name: "keys.done" }))
+    expect(issuedPlanKey()).toBeNull()
+    expect.soft(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    expect.soft(usePlansStore.getState().subscriptions).toEqual([])
+    expect.soft(screen.queryByText("subscriptions.forbidden")).toBeTruthy()
+    expect.soft(screen.queryByRole("button", { name: "keys.issue" })).toBeNull()
+    expect(screen.getByText("gold")).toBeTruthy()
+  })
+
+  it("does not ask to close the same outdated plan when the 412 refresh returns 403", async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.closePlan).mockRejectedValueOnce(new ApiError("changed", 412))
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "actions.close" }))
+    vi.mocked(api.listPlans).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await click(await screen.findByRole("button", { name: "plans.confirmClose" }))
+    expect(api.closePlan).toHaveBeenCalledWith("a1", "p1", 1)
+    expect(api.listPlans).toHaveBeenCalledTimes(2)
+    expect.soft(usePlansStore.getState().errors.plans).toBe("forbidden")
+    expect.soft(usePlansStore.getState().plans).toEqual([])
+    expect.soft(screen.queryByText("plans.forbidden")).toBeTruthy()
+    expect.soft(screen.queryByRole("button", { name: "plans.confirmClose" })).toBeNull()
+    expect(usePlansStore.getState().subscriptions.map(s => s.id)).toEqual(["s1"])
+  })
+
+  it("lets a fresh key refresh restore a previously refused panel", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await usePlansStore.getState().load("a1")
+    expect(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 2 })])
+    await usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    expect(usePlansStore.getState().subscriptions[0].version).toBe(2)
+    expect.soft(usePlansStore.getState().errors.subscriptions).toBeUndefined()
+    expect.soft(usePlansStore.getState().failed).toBe(false)
+  })
+
+  it("keeps a newer successful subscriptions read against an older 403 after key issuance", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const old = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(old.promise).mockResolvedValueOnce([sub({ version: 3 })])
+    const refresh = usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    await usePlansStore.getState().load("a1")
+    old.reject(new ApiError("forbidden", 403))
+    await refresh
+    expect(usePlansStore.getState().subscriptions[0].version).toBe(3)
+    expect(usePlansStore.getState().errors.subscriptions).toBeUndefined()
+  })
+})
+
+describe("review 54cb4af: one panel, one full read, one partial read and one 403", () => {
+  for (const panel of ["subscriptions", "plans"] as const) {
+    for (const first of ["full", "partial"] as const) {
+      for (const denied of ["full", "partial"] as const) {
+        for (const early of ["full", "partial"] as const) {
+          it(`${panel}: start ${first} first, deny ${denied}, finish ${early} first`, async () => {
+            serve({ subs: [sub()] })
+            const state = usePlansStore.getState
+            await state().load("a1")
+            const responses = { full: Promise.withResolvers<void>(), partial: Promise.withResolvers<void>() }
+            const begin = (kind: "full" | "partial") => {
+              const ready = responses[kind].promise
+              if (panel === "plans") vi.mocked(api.listPlans).mockReturnValueOnce(ready.then(() => [plan({ version: 2 })]))
+              else vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(ready.then(() => [sub({ version: 2 })]))
+              if (kind === "full") return state().load("a1")
+              return panel === "plans" ? state().reloadPlans() : state().subscriptionChanged("s1", "env-a")
+            }
+            const other = (kind: "full" | "partial") => kind === "full" ? "partial" : "full"
+            const requests = { [first]: begin(first), [other(first)]: begin(other(first)) }
+            for (const kind of [early, other(early)] as const) {
+              if (kind === denied) responses[kind].reject(new ApiError("forbidden", 403))
+              else responses[kind].resolve()
+              try {
+                await requests[kind]
+              } catch (err) {
+                if (kind !== denied || !(err instanceof ApiError) || err.status !== 403) throw err
+              }
+            }
+
+            // Both requests were pending. Only an already committed success
+            // of the later request can supersede the earlier refusal.
+            const superseded = denied === first && denied !== early
+            expect(state().errors[panel]).toBe(superseded ? undefined : "forbidden")
+            expect(state()[panel].map(x => x.version)).toEqual(superseded ? [2] : [])
+            expect(state().applications.map(x => x.id)).toEqual(["app1"])
+            expect(state().failed).toBe(!superseded)
+          })
+        }
+      }
+    }
+  }
+})
