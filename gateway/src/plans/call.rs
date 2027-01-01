@@ -51,7 +51,7 @@ impl Binding {
 
 /// The plan a call was admitted under, at its revision, and its
 /// subscription and application (none on a keyless plan).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     pub api: Uuid,
     pub plan: Uuid,
@@ -61,12 +61,13 @@ pub struct Selection {
 }
 
 /// A refused call: what it answers, and why as an internal code (never
-/// told to the client), with the plan selected before the refusal, if any.
+/// told to the client), with the selection made before the refusal, if
+/// any: its plan, subscription and application go to the decision log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Refusal {
     pub status: u16,
     pub reason: &'static str,
-    pub plan: Option<Uuid>,
+    pub selected: Option<Selection>,
 }
 
 impl Refusal {
@@ -74,7 +75,7 @@ impl Refusal {
         Gate::Refused(Refusal {
             status,
             reason,
-            plan: None,
+            selected: None,
         })
     }
 }
@@ -155,13 +156,12 @@ impl Decision {
                     (403, _) => "deny_filter",
                     _ => "unavailable",
                 };
-                let revision = r.plan.and_then(|p| match access.state() {
-                    PlanState::Ready(set) => set.plan(&p).map(|p| p.revision),
-                    _ => None,
-                });
+                let s = r.selected;
                 Decision {
-                    plan_id: r.plan,
-                    plan_revision: revision,
+                    plan_id: s.map(|s| s.plan),
+                    plan_revision: s.map(|s| s.plan_revision),
+                    subscription_id: s.and_then(|s| s.subscription),
+                    application_id: s.and_then(|s| s.application),
                     ..Self::base(access, Some(b.api_id), decision, r.reason)
                 }
             }
@@ -437,7 +437,7 @@ pub fn gate(
         return Gate::Refused(Refusal {
             status: 403,
             reason,
-            plan: Some(selection.plan),
+            selected: Some(selection),
         });
     }
     Gate::Selected(selection)
