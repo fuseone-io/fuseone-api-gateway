@@ -29,6 +29,7 @@ type Deps struct {
 	Tokens   *handler.APITokenHandler
 	Accounts *handler.ServiceAccountHandler
 	APIs     *handler.ApiDefinitionHandler
+	Plans    *handler.PlanHandler
 	Envs     repository.EnvironmentQuerier
 	Registry *service.APISIXClientRegistry
 	Audit    handler.Auditor
