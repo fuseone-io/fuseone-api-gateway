@@ -86,17 +86,23 @@ func (r *ApiDeploymentRepository) RecordFrozenDeploymentPlans(ctx context.Contex
 	}
 	const kept = `SELECT f.plan_id, f.revision FROM jsonb_to_recordset($3::jsonb) AS f(plan_id UUID, revision INT)
 		JOIN plans pl ON pl.id = f.plan_id AND pl.api_definition_id = $1 AND pl.status <> 'closed'`
-	if _, err := p.tx.Exec(ctx, `DELETE FROM api_deployment_plans dp USING api_deployments d
+	removed, err := changedPlans(ctx, p.tx, `DELETE FROM api_deployment_plans dp USING api_deployments d
 		WHERE d.id = dp.api_deployment_id AND d.api_definition_id = $1 AND d.environment_id = $2
-			AND (dp.plan_id, dp.revision) NOT IN (`+kept+`)`, api, env, raw); err != nil {
+			AND (dp.plan_id, dp.revision) NOT IN (`+kept+`)
+		RETURNING dp.plan_id`, api, env, raw)
+	if err != nil {
 		return err
 	}
-	_, err = p.tx.Exec(ctx, `INSERT INTO api_deployment_plans (api_deployment_id, plan_id, revision)
+	added, err := changedPlans(ctx, p.tx, `INSERT INTO api_deployment_plans (api_deployment_id, plan_id, revision)
 		SELECT d.id, k.plan_id, k.revision FROM api_deployments d, (`+kept+`) k
 		WHERE d.api_definition_id = $1 AND d.environment_id = $2
 		ORDER BY k.plan_id
-		ON CONFLICT (api_deployment_id, plan_id) DO NOTHING`, api, env, raw)
-	return err
+		ON CONFLICT (api_deployment_id, plan_id) DO NOTHING
+		RETURNING plan_id`, api, env, raw)
+	if err != nil {
+		return err
+	}
+	return advancePlanVersions(ctx, p.tx, append(removed, added...))
 }
 
 // recordSlot writes a promotion's slot: its mode, settings and plan revisions.

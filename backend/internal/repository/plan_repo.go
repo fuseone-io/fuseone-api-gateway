@@ -259,26 +259,56 @@ func (r *PlanRepository) ListPlans(ctx context.Context, api uuid.UUID) ([]model.
 	return out, rows.Err()
 }
 
-// PlanDeployments gives, for each plan of the API that a deployment in plans
-// mode serves, the environments and revisions it is served at.
-func (r *PlanRepository) PlanDeployments(ctx context.Context, api uuid.UUID) (map[uuid.UUID][]model.PlanDeployment, error) {
-	rows, err := r.pool.Query(ctx, `SELECT dp.plan_id, d.environment_id, dp.revision
-		FROM api_deployment_plans dp
-		JOIN api_deployments d ON d.id = dp.api_deployment_id
-		WHERE d.api_definition_id = $1 AND d.auth_mode = 'plans'
-		ORDER BY dp.plan_id, d.environment_id`, api)
+// servedColumn is, for a plan read from plans, the environments whose
+// deployment in plans mode serves it, with the revision each serves; none
+// once it is closed. Read in the statement that reads the plan, it goes
+// with the plan's version: a change of it advances the version (see
+// advancePlanVersions).
+const servedColumn = `(SELECT COALESCE(jsonb_agg(jsonb_build_object('environment_id', d.environment_id,
+		'revision', dp.revision) ORDER BY d.environment_id), '[]'::jsonb)
+	FROM api_deployment_plans dp JOIN api_deployments d ON d.id = dp.api_deployment_id
+	WHERE dp.plan_id = plans.id AND d.auth_mode = 'plans' AND plans.status <> 'closed')`
+
+func scanServedPlan(row pgx.Row) (*model.Plan, error) {
+	var p model.Plan
+	var characteristics, served []byte
+	err := row.Scan(&p.ID, &p.APIDefinitionID, &p.Slug, &p.Security, &p.Status, &p.Validation, &p.Name,
+		&p.Description, &characteristics, &p.Position, &p.Draft, &p.LatestRevision, &p.Version,
+		&p.OfferVersion, &p.CreatedAt, &p.UpdatedAt, &p.ClosedAt, &served)
+	if err != nil {
+		return nil, noRows(err)
+	}
+	if err := json.Unmarshal(characteristics, &p.Characteristics); err != nil {
+		return nil, err
+	}
+	deployments := []model.PlanDeployment{}
+	if err := json.Unmarshal(served, &deployments); err != nil {
+		return nil, err
+	}
+	p.Deployments = &deployments
+	return &p, nil
+}
+
+// GetServedPlan reads a plan with where it is served, in one statement.
+func (r *PlanRepository) GetServedPlan(ctx context.Context, id uuid.UUID) (*model.Plan, error) {
+	return scanServedPlan(r.pool.QueryRow(ctx, `SELECT `+planColumns+`, `+servedColumn+` FROM plans WHERE id = $1`, id))
+}
+
+// ListServedPlans reads an API's plans with where each is served, in one statement.
+func (r *PlanRepository) ListServedPlans(ctx context.Context, api uuid.UUID) ([]model.Plan, error) {
+	rows, err := r.pool.Query(ctx, `SELECT `+planColumns+`, `+servedColumn+` FROM plans
+		WHERE api_definition_id = $1 ORDER BY position, slug`, api)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[uuid.UUID][]model.PlanDeployment{}
+	out := []model.Plan{}
 	for rows.Next() {
-		var plan uuid.UUID
-		var d model.PlanDeployment
-		if err := rows.Scan(&plan, &d.EnvironmentID, &d.Revision); err != nil {
+		p, err := scanServedPlan(rows)
+		if err != nil {
 			return nil, err
 		}
-		out[plan] = append(out[plan], d)
+		out = append(out, *p)
 	}
 	return out, rows.Err()
 }
