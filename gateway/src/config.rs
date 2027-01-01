@@ -41,6 +41,16 @@ pub struct Snapshot {
     /// Named lists (IPs, countries, strings) plugin settings reference as
     /// `$list://<id>` (see `lists`).
     pub lists: Vec<NamedList>,
+    /// The plan kinds a control plane projects for streams that announce
+    /// `api-plans` (see `plans`). Absent from other snapshots; present,
+    /// even empty, they are checked as one set.
+    pub plan_manifests: Option<Vec<Value>>,
+    pub plans: Option<Vec<Value>>,
+    pub plan_access: Option<Vec<Value>>,
+    /// The control plane revision and access generation the plan kinds are
+    /// of: set by the control plane follower, never read from the JSON.
+    #[serde(skip)]
+    pub access_pair: Option<crate::plans::Pair>,
 }
 
 /// A named list: values plugin settings reference as `$list://<id>`, so a

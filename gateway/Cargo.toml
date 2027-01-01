@@ -19,6 +19,7 @@ prometheus = "0.14"
 async-trait = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "net", "io-util"] }
 libc = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 bytes = "1"
 http = "1"
 log = "0.4"

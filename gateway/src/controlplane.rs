@@ -25,6 +25,7 @@
 use crate::config::Snapshot;
 use crate::engine::compile;
 use crate::metrics::metrics;
+use crate::plans::{Grant, Lease, Pair};
 use crate::provider::{publish, Compose, Store};
 use arc_swap::ArcSwap;
 use hyper_util::rt::TokioIo;
@@ -74,6 +75,9 @@ pub struct ControlPlane {
     pub geoip: bool,
     /// What a start does with the cache when no snapshot came in time.
     pub cache_start: CacheStart,
+    /// Announce `api-plans`: take the plan kinds, their access leases, and
+    /// confirm the access generation applied.
+    pub plans: bool,
 }
 
 /// The image label naming what a start supports beyond the control plane's
@@ -199,6 +203,87 @@ struct Cached {
     unavailable_managers: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bound_consumers: Vec<BoundConsumer>,
+    /// The access generation of the plan kinds in `config`, and the lease
+    /// of this revision and generation: written with the configuration
+    /// they are of, never apart from it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    access_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lease: Option<CachedLease>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+/// A lease as the cache keeps it: the grant, and when it was received.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct CachedLease {
+    #[serde(flatten)]
+    grant: Grant,
+    received_at_unix_ms: i64,
+    #[serde(default)]
+    boot_id: String,
+    #[serde(default)]
+    boot_ms: Option<i64>,
+    #[serde(default)]
+    binding: Option<[u8; 32]>,
+}
+
+fn boot_id() -> Option<String> {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    let id = uuid::Uuid::parse_str(raw.trim()).ok()?;
+    (!id.is_nil()).then(|| id.to_string())
+}
+
+// Local consistency check over the node's public TLS identity, the stored
+// snapshot after redaction, and the original receipt. This is not a MAC:
+// the cache directory must remain private and trusted.
+fn cache_node(cp: &ControlPlane) -> Option<[u8; 32]> {
+    if !cp.plans || cp.cache.is_none() {
+        return None;
+    }
+    let cert = openssl::sha::sha256(&std::fs::read(&cp.cert).ok()?);
+    let ca = openssl::sha::sha256(&std::fs::read(&cp.ca).ok()?);
+    Some(openssl::sha::sha256(&[cert, ca].concat()))
+}
+
+impl Cached {
+    fn binding(&self, l: &CachedLease, node: &[u8; 32]) -> Option<[u8; 32]> {
+        let data = serde_json::to_vec(&(
+            node,
+            self.revision,
+            &self.environment,
+            &self.config,
+            &self.unavailable_managers,
+            &self.bound_consumers,
+            self.access_generation,
+            &l.grant,
+            l.received_at_unix_ms,
+            &l.boot_id,
+            l.boot_ms,
+        ))
+        .ok()?;
+        Some(openssl::sha::sha256(&data))
+    }
+
+    fn bind(&self, l: &Lease, node: &[u8; 32]) -> Option<CachedLease> {
+        let mut saved = CachedLease {
+            grant: l.grant().clone(),
+            received_at_unix_ms: l.received_at_ms(),
+            boot_id: boot_id()?,
+            boot_ms: Some(l.boot_ms?),
+            binding: None,
+        };
+        saved.binding = Some(self.binding(&saved, node)?);
+        Some(saved)
+    }
+
+    fn matches_binding(&self, l: &CachedLease, node: &[u8; 32]) -> bool {
+        l.binding.is_some()
+            && l.binding == self.binding(l, node)
+            && boot_id().as_ref() == Some(&l.boot_id)
+    }
 }
 
 /// A consumer carrying a service binding, which the cache keeps out of
@@ -321,6 +406,9 @@ struct Follower {
     known: u64,
     environment: String,
     received: Option<Snapshot>,
+    // On a plans Watch, a rejected delivery can have exactly the same
+    // counters as the snapshot retained for local certificate refreshes.
+    received_is_latest: bool,
     served: Option<Snapshot>,
     /// The gateway's own revision, counting what it served.
     revision: u64,
@@ -334,11 +422,28 @@ struct Follower {
     skipped: Vec<String>,
     /// Whether a GeoIP database was installed when the served one was built.
     geoip_built: bool,
+    /// Whether `api-plans` is announced.
+    plans: bool,
+    /// The access generation received last, and the lease taken for it
+    /// and `known`.
+    generation: u64,
+    lease: Option<Arc<Lease>>,
+    /// The environment a lease was last taken for: (name, id).
+    lease_environment: Option<(String, String)>,
+    cache_node: Option<[u8; 32]>,
+    // Only the last successful write by this follower can be renewed.
+    cache_binding: Option<[u8; 32]>,
+    /// The access generation of what is served, applied whole with its
+    /// plan protection (0: none).
+    served_generation: u64,
 }
 
 /// What a data plane tells the control plane it serves.
 #[derive(Debug, Clone, PartialEq)]
 struct Report {
+    // Each full plans snapshot clears the CP's ACK, even for the same
+    // pair. Only deduplicate refreshes within one delivery. Local only.
+    delivery: u64,
     /// The stream of the Watch call whose snapshot it answers.
     stream: String,
     serving: u64,
@@ -346,6 +451,8 @@ struct Report {
     errors: Vec<String>,
     /// The GeoIP database in use.
     geoip: Option<crate::geoip::InUse>,
+    /// The access generation served, applied whole with its plan protection.
+    generation: u64,
 }
 
 /// The errors a report carries, and the length of each: enough to say which
@@ -366,13 +473,156 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 impl Follower {
-    fn report(&self, stream: &str) -> Report {
+    fn report(&self, stream: &str, delivery: u64) -> Report {
         Report {
+            delivery,
             stream: stream.to_string(),
             serving: self.serving,
             refused: self.refused.clone(),
             errors: self.errors.clone(),
             geoip: crate::geoip::in_use(),
+            generation: if self.refused.is_none() {
+                self.served_generation
+            } else {
+                0
+            },
+        }
+    }
+
+    /// The pair of what was received last, on a plans stream.
+    fn received_pair(&self) -> Option<Pair> {
+        self.plans.then_some(Pair {
+            revision: self.known,
+            generation: self.generation,
+        })
+    }
+
+    // Trust the first usable grant on the authenticated channel. A slug
+    // change alone cannot authorize a different UUID.
+    fn environment_fits(&self, name: &str, id: &str) -> bool {
+        !name.trim().is_empty()
+            && self
+                .lease_environment
+                .as_ref()
+                .is_none_or(|(n, i)| n == name && i == id)
+    }
+
+    /// The first lease a snapshot carries, when it can be taken: of the
+    /// snapshot's pair, its environment, and a clock close enough.
+    fn first_lease(&self, snap: &pb::ConfigSnapshot) -> Option<Arc<Lease>> {
+        let l = snap
+            .lease
+            .as_ref()
+            .filter(|_| self.plans && !snap.stream.trim().is_empty())?;
+        let grant = grant_of(l);
+        let pair = Pair {
+            revision: snap.revision,
+            generation: snap.access_generation,
+        };
+        if grant.pair() != pair {
+            warn!(
+                "a lease of revision {} generation {} came with revision {} generation {}: not taken",
+                grant.config_revision, grant.access_generation, pair.revision, pair.generation
+            );
+            return None;
+        }
+        if !self.environment_fits(&snap.environment, &grant.environment_id) {
+            warn!(
+                "a lease of another environment came with revision {}: not taken",
+                snap.revision
+            );
+            return None;
+        }
+        match Lease::live(grant, crate::plans::wall_ms(), std::time::Instant::now()) {
+            Ok(l) => Some(Arc::new(l)),
+            Err(e) => {
+                error!("the lease of revision {} is not taken: {e}", snap.revision);
+                None
+            }
+        }
+    }
+
+    /// Takes a renewal sent alone: of the pair served and received, on
+    /// this stream. Anything else is ignored.
+    async fn renew(&mut self, snap: &pb::ConfigSnapshot, stream: &str) {
+        let Some(l) = snap.lease_renewal.as_ref().filter(|_| self.plans) else {
+            return;
+        };
+        if !snap.config.is_empty()
+            || snap.revision != 0
+            || snap.lease.is_some()
+            || snap.access_generation != 0
+        {
+            warn!("a lease renewal came with a configuration: ignored");
+            return;
+        }
+        if stream.is_empty() || snap.stream != stream || snap.environment != self.environment {
+            warn!("a lease renewal of another stream: ignored");
+            return;
+        }
+        let grant = grant_of(l);
+        if self.lease.is_none()
+            || self.refused.is_some()
+            || !self.errors.is_empty()
+            || !self.store.load().access.ready()
+        {
+            return;
+        }
+        let served = self.store.load().access.pair();
+        if Some(grant.pair()) != self.received_pair() || Some(grant.pair()) != served {
+            warn!(
+                "a lease renewal of revision {} generation {} is not of what is served: ignored",
+                grant.config_revision, grant.access_generation
+            );
+            return;
+        }
+        if !self.environment_fits(&self.environment, &grant.environment_id) {
+            warn!("a lease renewal of another environment: ignored");
+            return;
+        }
+        if self.lease.as_ref().is_some_and(|c| {
+            c.grant() == &grant || c.grant().issued_at_unix_ms > grant.issued_at_unix_ms
+        }) {
+            warn!("a repeated or stale renewal: ignored");
+            return;
+        }
+        let lease = match Lease::live(grant, crate::plans::wall_ms(), std::time::Instant::now()) {
+            Ok(l) => Arc::new(l),
+            Err(e) => {
+                error!("the lease renewal is not taken: {e}");
+                return;
+            }
+        };
+        if let (Some(path), Some(node), Some(expected)) =
+            (&self.cache, &self.cache_node, self.cache_binding)
+        {
+            match renew_cache(path, &self.environment, &lease, node, expected).await {
+                Ok(next) => self.cache_binding = Some(next),
+                Err(e) => warn!(
+                    "writing the lease renewal to the config cache {}: {e}; the cache keeps the earlier lease",
+                    path.display()
+                ),
+            }
+        }
+        self.lease = Some(lease);
+        self.install_lease();
+    }
+
+    /// Puts the lease held in what is served, when that is of the pair
+    /// received; what is served of an earlier pair keeps its own.
+    fn install_lease(&mut self) {
+        let built = self.store.load();
+        let pair = self.received_pair();
+        if pair.is_some() && built.access.pair() == pair && built.access.ready() {
+            built.access.install(self.lease.clone());
+            self.served_generation = self.generation;
+            if let Some(l) = &self.lease {
+                self.lease_environment =
+                    Some((self.environment.clone(), l.grant().environment_id.clone()));
+            }
+        } else {
+            self.served_generation = 0;
+            self.lease = None;
         }
     }
 
@@ -383,10 +633,31 @@ impl Follower {
         environment: &str,
         config: &[u8],
         cached_omissions: Option<&BTreeSet<String>>,
+        generation: u64,
+        lease: Option<Arc<Lease>>,
     ) -> Result<(), String> {
+        if self.plans
+            && self
+                .lease_environment
+                .as_ref()
+                .is_some_and(|(name, _)| name != environment)
+        {
+            return Err("environment changed; re-provision this data plane".into());
+        }
         let text =
             std::str::from_utf8(config).map_err(|e| format!("snapshot is not UTF-8: {e}"))?;
         let mut snapshot = Snapshot::from_json(text)?;
+        let (generation, lease) = if self.plans {
+            (generation, lease)
+        } else {
+            (0, None)
+        };
+        if self.plans && snapshot.plan_manifests.is_some() {
+            snapshot.access_pair = Some(Pair {
+                revision,
+                generation,
+            });
+        }
         // An earlier control plane can still send a subscription without
         // a usable service. Apply the cache rule to the live revision too.
         let count = snapshot.consumers.len();
@@ -427,26 +698,9 @@ impl Follower {
         }
         if let Some(omitted) = cached_omissions {
             snapshot.secrets.retain(|m| !omitted.contains(&m.id));
-        } else if let Some(path) = &self.cache {
-            if let Err(e) = write_cache(path, revision, environment, text).await {
-                // The cache in place holds an earlier revision: a start
-                // without the control plane must not serve it (a key since
-                // removed, or bound consumers an earlier version reads).
-                // What was received is served all the same.
-                match tokio::fs::remove_file(path).await {
-                    Ok(()) => warn!(
-                        "writing the config cache {}: {e}; the previous cache was removed",
-                        path.display()
-                    ),
-                    Err(r) if r.kind() == std::io::ErrorKind::NotFound => {
-                        warn!("writing the config cache {}: {e}", path.display())
-                    }
-                    Err(r) => error!(
-                        "writing the config cache {}: {e}, and the previous cache could not be removed ({r}): a start without the control plane would serve an earlier revision; remove it",
-                        path.display()
-                    ),
-                }
-            }
+        } else if !self.plans {
+            self.save_snapshot(revision, environment, text, generation)
+                .await;
         }
         info!("control plane revision {revision} of environment {environment}");
         self.skipped = skipped
@@ -456,7 +710,64 @@ impl Follower {
         self.known = revision;
         self.environment = environment.to_string();
         self.received = Some(snapshot);
-        self.refresh().await
+        self.received_is_latest = true;
+        self.generation = generation;
+        self.lease = lease;
+        let result = self.refresh().await;
+        if result.is_err() {
+            self.lease = None;
+            self.served_generation = 0;
+        }
+        if self.plans && cached_omissions.is_none() {
+            // Preserve the existing cache migration/invalidation policy.
+            // A failed composition or broken set cannot leave a grant.
+            self.save_snapshot(revision, environment, text, generation)
+                .await;
+        }
+        result
+    }
+
+    async fn save_snapshot(
+        &mut self,
+        revision: u64,
+        environment: &str,
+        text: &str,
+        generation: u64,
+    ) {
+        self.cache_binding = None;
+        if let Some(path) = &self.cache {
+            match write_cache(
+                path,
+                revision,
+                environment,
+                text,
+                generation,
+                self.lease.as_deref().zip(self.cache_node.as_ref()),
+            )
+            .await
+            {
+                Ok(binding) => self.cache_binding = binding,
+                Err(e) => {
+                    // The cache in place holds an earlier revision: a start
+                    // without the control plane must not serve it (a key since
+                    // removed, or bound consumers an earlier version reads).
+                    // What was received is served all the same.
+                    match tokio::fs::remove_file(path).await {
+                        Ok(()) => warn!(
+                            "writing the config cache {}: {e}; the previous cache was removed",
+                            path.display()
+                        ),
+                        Err(r) if r.kind() == std::io::ErrorKind::NotFound => {
+                            warn!("writing the config cache {}: {e}", path.display())
+                        }
+                        Err(r) => error!(
+                            "writing the config cache {}: {e}, and the previous cache could not be removed ({r}): a start without the control plane would serve an earlier revision; remove it",
+                            path.display()
+                        ),
+                    }
+                }
+            }
+        }
     }
 
     /// Serves what was received, with the certificate directory read again.
@@ -467,7 +778,15 @@ impl Follower {
         let snapshot = self.compose.apply(received.clone()).await?;
         self.serving = self.known;
         metrics().control_plane_revision.set(self.known as i64);
-        if self.refused.as_ref().is_some_and(|(r, _)| *r <= self.known) {
+        // Only this delivery can withdraw its refusal, including a
+        // successful retry after compose failed. A new Watch after a
+        // restore can also legitimately deliver a lower revision.
+        let current = if self.plans {
+            self.received_is_latest
+        } else {
+            self.refused.as_ref().is_some_and(|(r, _)| *r <= self.known)
+        };
+        if current {
             self.refused = None;
         }
         // geoip-restriction is built only with a database: the first one
@@ -480,6 +799,7 @@ impl Follower {
             self.served = Some(snapshot);
             self.geoip_built = geoip;
         }
+        self.install_lease();
         // The certificates left out change on their own, without a new
         // build: what is reported is made again each time
         let built = self.store.load();
@@ -589,11 +909,37 @@ impl Follower {
             );
         }
         let config = cached.joined()?;
+        let lease = cached.lease.clone().filter(|_| self.plans).and_then(|l| {
+            if l.grant.pair()
+                != (Pair {
+                    revision: cached.revision,
+                    generation: cached.access_generation,
+                })
+            {
+                warn!(
+                    "the config cache holds a lease of another revision or generation: not taken"
+                );
+                return None;
+            }
+            if !cached.matches_binding(&l, self.cache_node.as_ref()?) {
+                warn!("the cached lease does not match this boot, node or configuration");
+                return None;
+            }
+            match Lease::resume(l.grant, l.received_at_unix_ms, l.boot_ms?) {
+                Ok(l) => Some(Arc::new(l)),
+                Err(e) => {
+                    error!("the cached lease is not taken: {e}");
+                    None
+                }
+            }
+        });
         self.accept(
             cached.revision,
             &cached.environment,
             config.as_bytes(),
             Some(&cached.unavailable_managers),
+            cached.access_generation,
+            lease,
         )
         .await?;
         Ok(true)
@@ -665,17 +1011,62 @@ async fn write_cache(
     revision: u64,
     environment: &str,
     config: &str,
-) -> Result<(), String> {
+    access_generation: u64,
+    lease: Option<(&Lease, &[u8; 32])>,
+) -> Result<Option<[u8; 32]>, String> {
     let mut cached = Cached {
         revision,
         environment: environment.to_string(),
         config: RawValue::from_string(config.to_owned()).map_err(|e| e.to_string())?,
         unavailable_managers: BTreeSet::new(),
         bound_consumers: Vec::new(),
+        access_generation,
+        lease: None,
     };
     cached.separate_bound()?;
     cached.strip_credentials()?;
-    persist_cache(path, &cached, TmpFile::Replace).await
+    cached.lease = lease.and_then(|(l, node)| cached.bind(l, node));
+    persist_cache(path, &cached, TmpFile::Replace).await?;
+    Ok(cached.lease.and_then(|l| l.binding))
+}
+
+fn grant_of(l: &pb::AccessLease) -> Grant {
+    Grant {
+        environment_id: l.environment_id.clone(),
+        config_revision: l.config_revision,
+        access_generation: l.access_generation,
+        issued_at_unix_ms: l.issued_at_unix_ms,
+        not_after_unix_ms: l.not_after_unix_ms,
+    }
+}
+
+/// Writes a renewal in the cache, only when the cache holds the
+/// configuration it is of: never a lease apart from its configuration.
+async fn renew_cache(
+    path: &std::path::Path,
+    environment: &str,
+    lease: &Lease,
+    node: &[u8; 32],
+    expected: [u8; 32],
+) -> Result<[u8; 32], String> {
+    let text = read_regular(path)?.ok_or("cache unavailable")?;
+    let mut cached: Cached = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let pair = Pair {
+        revision: cached.revision,
+        generation: cached.access_generation,
+    };
+    if pair != lease.grant().pair() || cached.environment != environment {
+        return Err("the cache holds another revision, generation or environment".into());
+    }
+    let previous = cached.lease.as_ref().ok_or("missing initial lease")?;
+    if previous.binding != Some(expected) || !cached.matches_binding(previous, node) {
+        return Err("cache contents changed".into());
+    }
+    let next = cached.bind(lease, node).ok_or("cannot bind renewal")?;
+    let binding = next.binding.ok_or("missing cache binding")?;
+    cached.lease = Some(next);
+    persist_cache(path, &cached, TmpFile::Replace).await?;
+    Ok(binding)
 }
 
 /// What a write does with a temporary file already there.
@@ -783,6 +1174,8 @@ async fn watch(
         stream_ports: crate::stream::allowed().to_string(),
         capabilities: crate::plugins::CAPABILITIES
             .iter()
+            .copied()
+            .chain(f.plans.then_some(crate::plans::CAPABILITY))
             .map(|c| c.to_string())
             .collect(),
     };
@@ -805,14 +1198,46 @@ async fn watch(
     // This call's stream, as its snapshots name it: the reports of this
     // call give it back, and it ends with the call.
     let mut stream_id = String::new();
+    let mut delivery = 0u64;
+    let mut renewable = false;
     loop {
         tokio::select! {
             msg = stream.message() => match msg {
+                Ok(Some(snap)) if snap.lease_renewal.is_some() => {
+                    // Never a configuration: nothing is built or reported,
+                    // and it does not count as a snapshot.
+                    if renewable {
+                        f.renew(&snap, &stream_id).await;
+                    } else if f.plans && got && !stream_id.is_empty() && snap.stream == stream_id
+                        && snap.lease_renewal.as_ref().is_some_and(|l| Some(grant_of(l).pair()) == f.received_pair())
+                    {
+                        // A grant missed due to clock skew or a failed build
+                        // requires a fresh full snapshot on a new Watch.
+                        return (got, "renewal without an initial grant".into());
+                    }
+                }
                 Ok(Some(snap)) => {
+                    if f.plans {
+                        if got && stream_id != snap.stream {
+                            return (got, "stream identity changed".into());
+                        }
+                        f.received_is_latest = false;
+                        delivery = delivery.wrapping_add(1);
+                        renewable = false;
+                    }
                     got = true;
                     stream_id.clone_from(&snap.stream);
-                    match f.accept(snap.revision, &snap.environment, &snap.config, None).await {
+                    let result = if f.plans && f.lease_environment.is_some() && snap.lease.as_ref()
+                        .is_some_and(|l| !f.environment_fits(&snap.environment, &l.environment_id))
+                    {
+                        Err("lease environment changed".into())
+                    } else {
+                        let lease = f.first_lease(&snap);
+                        f.accept(snap.revision, &snap.environment, &snap.config, None, snap.access_generation, lease).await
+                    };
+                    match result {
                         Ok(()) => {
+                            renewable = f.lease.is_some();
                             if let Some(s) = startup.take() {
                                 let _ = s.ready.send(Ok(()));
                             }
@@ -823,7 +1248,7 @@ async fn watch(
                             f.refused = Some((snap.revision, e));
                         }
                     }
-                    reports.send_replace(Some(f.report(&stream_id)));
+                    reports.send_replace(Some(f.report(&stream_id, delivery)));
                 }
                 Ok(None) => return (got, "the control plane ended the stream".into()),
                 Err(e) => return (got, describe(&e)),
@@ -835,7 +1260,7 @@ async fn watch(
                 }
                 if got {
                     reports.send_if_modified(|r| {
-                        let now = Some(f.report(&stream_id));
+                        let now = Some(f.report(&stream_id, delivery));
                         let changed = *r != now;
                         *r = now;
                         changed
@@ -890,8 +1315,7 @@ async fn report_loop(
                 sha256: g.sha256.clone(),
             }),
             stream: now.stream.clone(),
-            // Not announced yet: no access generation to confirm.
-            confirmed_access_generation: 0,
+            confirmed_access_generation: now.generation,
         };
         match tokio::time::timeout(timeout, client.report(req)).await {
             Ok(Ok(_)) => {
@@ -1270,6 +1694,7 @@ pub(crate) fn start(
         known: 0,
         environment: String::new(),
         received: None,
+        received_is_latest: false,
         served: None,
         revision: 0,
         serving: 0,
@@ -1277,6 +1702,13 @@ pub(crate) fn start(
         errors: Vec::new(),
         skipped: Vec::new(),
         geoip_built: false,
+        plans: cp.plans,
+        generation: 0,
+        lease: None,
+        cache_node: cache_node(&cp),
+        cache_binding: None,
+        lease_environment: None,
+        served_generation: 0,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1347,7 +1779,9 @@ mod tests {
             ]
         })
         .to_string();
-        write_cache(&path, 3, "default", &snapshot).await.unwrap();
+        write_cache(&path, 3, "default", &snapshot, 0, None)
+            .await
+            .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         for secret in ["hvs.PLAIN", "SK.PLAIN", "ST.PLAIN", "PK.PLAIN"] {
             assert!(
@@ -1378,13 +1812,15 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fogw-cache-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.json");
-        write_cache(&path, 3, "default", r#"{"ssls":[]}"#)
+        write_cache(&path, 3, "default", r#"{"ssls":[]}"#, 0, None)
             .await
             .unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         // and it is rewritten so on the next snapshot
-        write_cache(&path, 4, "default", "{}").await.unwrap();
+        write_cache(&path, 4, "default", "{}", 0, None)
+            .await
+            .unwrap();
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -1541,6 +1977,7 @@ mod tests {
                 report_timeout: REPORT_TIMEOUT,
                 geoip: false,
                 cache_start: CacheStart::Serve,
+                plans: false,
             }
         }
     }
@@ -2174,6 +2611,7 @@ mod tests {
             known: 0,
             environment: String::new(),
             received: None,
+            received_is_latest: false,
             served: None,
             revision: 0,
             serving: 0,
@@ -2181,6 +2619,13 @@ mod tests {
             errors: Vec::new(),
             skipped: Vec::new(),
             geoip_built: false,
+            plans: false,
+            generation: 0,
+            lease: None,
+            cache_node: None,
+            cache_binding: None,
+            lease_environment: None,
+            served_generation: 0,
         };
         let config = serde_json::json!({"routes": [{"id": "r", "uri": "/",
             "plugins": {"geoip-restriction": {"allow": [{"country": "BR"}]}},
@@ -2191,6 +2636,8 @@ mod tests {
             "prod",
             config.to_string().as_bytes(),
             Some(&BTreeSet::new()),
+            0,
+            None,
         ))
         .unwrap();
         assert!(
@@ -2476,9 +2923,16 @@ mod tests {
             let pki = Pki::new(None);
             let path = pki.path("cache.json");
             let snap = bound_snapshot(3, secrets);
-            write_cache(&path, 3, "prod", std::str::from_utf8(&snap.config).unwrap())
-                .await
-                .unwrap();
+            write_cache(
+                &path,
+                3,
+                "prod",
+                std::str::from_utf8(&snap.config).unwrap(),
+                0,
+                None,
+            )
+            .await
+            .unwrap();
             let text = std::fs::read_to_string(&path).unwrap();
             assert_split(&text);
             assert!(!text.contains("hvs.PLAIN"), "a manager's token cached");
@@ -2524,6 +2978,8 @@ mod tests {
                     {"username": "partner", "labels": {"_fuseone_service": "svc-b"}})),
                 },
             ],
+            access_generation: 0,
+            lease: None,
         };
         assert_eq!(
             consumer_names(&cached.joined().unwrap()),
@@ -2549,6 +3005,8 @@ mod tests {
             .unwrap(),
             unavailable_managers: BTreeSet::new(),
             bound_consumers: Vec::new(),
+            access_generation: 0,
+            lease: None,
         };
         let expected = ["app", "first", "second", "last"];
         assert!(cached.separate_bound().unwrap());
@@ -2838,6 +3296,8 @@ mod tests {
                 9,
                 "prod",
                 &config.to_string(),
+                0,
+                None,
             ))
             .unwrap();
         let down = pki.data_plane(&closed_port(), Duration::from_millis(500));
@@ -2889,7 +3349,7 @@ mod tests {
         snap.config = serde_json::to_vec(&config).unwrap();
         let path = pki.path("cache.json");
         cp.rt
-            .block_on(write_cache(&path, 19, "prod", &config.to_string()))
+            .block_on(write_cache(&path, 19, "prod", &config.to_string(), 0, None))
             .unwrap();
 
         // No snapshot arrives on the first stream. Only the reference works offline.
@@ -3030,6 +3490,7 @@ mod tests {
     fn refusing(pki: &Pki, endpoint: &str, timeout: Duration) -> ControlPlane {
         ControlPlane {
             cache_start: CacheStart::Refuse,
+            plans: false,
             ..pki.data_plane(endpoint, timeout)
         }
     }
@@ -3052,7 +3513,14 @@ mod tests {
         let config = std::str::from_utf8(&snap.config).unwrap();
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(write_cache(path, snap.revision, &snap.environment, config))
+            .block_on(write_cache(
+                path,
+                snap.revision,
+                &snap.environment,
+                config,
+                0,
+                None,
+            ))
             .unwrap();
         std::fs::read(path).unwrap()
     }
@@ -3270,5 +3738,653 @@ mod tests {
         let mut want = crate::plugins::CAPABILITIES.to_vec();
         want.push(CACHE_START_REFUSE_CAPABILITY);
         assert_eq!(tokens, want);
+    }
+
+    // Plan protection, on streams that announce api-plans.
+    mod plans_stream {
+        use super::*;
+        use crate::plans::Grant;
+
+        const ENV_ID: &str = "00000000-0000-4000-8000-00000000e001";
+        const API: &str = "00000000-0000-4000-8000-0000000000a1";
+        const GOLD: &str = "00000000-0000-4000-8000-0000000000b1";
+        const MIN: i64 = 60_000;
+
+        fn now_ms() -> i64 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as i64
+        }
+
+        fn announcing(pki: &Pki, endpoint: &str, timeout: Duration) -> ControlPlane {
+            let mut cp = pki.data_plane(endpoint, timeout);
+            cp.plans = true;
+            cp
+        }
+
+        fn lease(revision: u64, generation: u64, issued: i64, not_after: i64) -> pb::AccessLease {
+            pb::AccessLease {
+                environment_id: ENV_ID.into(),
+                config_revision: revision,
+                access_generation: generation,
+                issued_at_unix_ms: issued,
+                not_after_unix_ms: not_after,
+            }
+        }
+
+        /// Route `a` and a manifest closing the API: a whole plan set.
+        /// `broken` names a plan the set does not hold.
+        fn variant(revision: u64, generation: u64, broken: bool) -> ConfigSnapshot {
+            let mut snap = routes(revision, &["a"]);
+            let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+            let pairs = if broken {
+                serde_json::json!([{"plan_id": GOLD, "revision": 1}])
+            } else {
+                serde_json::json!([])
+            };
+            config["plan_manifests"] = serde_json::json!([{"id": API,
+                "deployment_id": "00000000-0000-4000-8000-0000000000f1", "deployment_revision": 1,
+                "key_header": "apikey", "key_query": null, "upstream_authorization": "reserved",
+                "previous_key_headers": [], "filter": null, "plans": pairs}]);
+            config["plans"] = serde_json::json!([]);
+            config["plan_access"] = serde_json::json!([]);
+            snap.config = serde_json::to_vec(&config).unwrap();
+            snap.access_generation = generation;
+            snap
+        }
+
+        fn leased(revision: u64, generation: u64) -> ConfigSnapshot {
+            let mut snap = variant(revision, generation, false);
+            let now = now_ms();
+            snap.lease = Some(lease(revision, generation, now, now + 5 * MIN));
+            snap
+        }
+
+        fn renewal(revision: u64, generation: u64, not_after: i64) -> ConfigSnapshot {
+            ConfigSnapshot {
+                environment: "prod".into(),
+                lease_renewal: Some(lease(revision, generation, now_ms(), not_after)),
+                ..Default::default()
+            }
+        }
+
+        /// Sends `snap` on `call`'s stream as it is, without making it
+        /// what a new call gets.
+        fn send(cp: &Server, call: &Call, mut snap: ConfigSnapshot) {
+            snap.stream = call.stream.clone();
+            cp.rt.block_on(call.tx.send(Ok(snap))).unwrap();
+        }
+
+        fn grant(store: &Store) -> Option<Grant> {
+            store.load().access.lease().map(|l| l.grant().clone())
+        }
+
+        fn wait_for(what: &str, mut ok: impl FnMut() -> bool) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !ok() {
+                assert!(Instant::now() < deadline, "waiting for {what}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn quiet(cp: &mut Server, d: Duration) -> Option<ApplyReport> {
+            cp.rt
+                .block_on(async { tokio::time::timeout(d, cp.reports.recv()).await })
+                .ok()
+                .flatten()
+        }
+
+        #[test]
+        fn the_watch_request_announces_api_plans_when_it_enforces_them() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
+            let _store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            assert_eq!(
+                call.req.capabilities,
+                ["consumer-service-binding", "api-plans"]
+            );
+        }
+
+        #[test]
+        fn takes_the_first_lease_with_the_snapshot_it_applied_and_confirms_its_generation() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!(
+                (r.serving, r.confirmed_access_generation, r.refused),
+                (7, 3, 0)
+            );
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            let g = grant(&store).expect("no lease");
+            assert_eq!(
+                (
+                    g.environment_id.as_str(),
+                    g.config_revision,
+                    g.access_generation
+                ),
+                (ENV_ID, 7, 3)
+            );
+            assert!(store.load().access.admits_now());
+        }
+
+        #[test]
+        fn plans_are_left_alone_unless_announced() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(pki.data_plane(&cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 0));
+            assert!(grant(&store).is_none());
+        }
+
+        #[test]
+        fn a_lease_for_another_pair_or_from_a_clock_far_off_is_not_taken() {
+            let now = now_ms();
+            for (name, l) in [
+                ("other generation", lease(7, 2, now, now + 5 * MIN)),
+                ("other revision", lease(6, 3, now, now + 5 * MIN)),
+                (
+                    "issued long ago",
+                    lease(7, 3, now - 10 * MIN, now + 10 * MIN),
+                ),
+                ("issued ahead", lease(7, 3, now + 10 * MIN, now + 20 * MIN)),
+            ] {
+                let pki = Pki::new(None);
+                let mut snap = variant(7, 3, false);
+                snap.lease = Some(l);
+                let mut cp = Server::start(&pki, Some(snap));
+                let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+                let r = cp.next_report();
+                assert_eq!((r.serving, r.confirmed_access_generation), (7, 3), "{name}");
+                assert!(grant(&store).is_none(), "{name}");
+                assert!(!store.load().access.admits_now(), "{name}");
+            }
+        }
+
+        #[test]
+        fn a_renewal_replaces_the_lease_without_a_new_build_or_report() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let built = store.load().revision;
+            let until = now_ms() + 10 * MIN;
+            send(&cp, &call, renewal(7, 3, until));
+            wait_for("the renewal", || {
+                grant(&store).is_some_and(|g| g.not_after_unix_ms == until)
+            });
+            assert_eq!(store.load().revision, built);
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            // The cache holds it, with the configuration it is of.
+            let cached: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(pki.path("cache.json")).unwrap())
+                    .unwrap();
+            assert_eq!(cached["revision"], 7);
+            assert_eq!(cached["access_generation"], 3);
+            assert_eq!(cached["lease"]["not_after_unix_ms"], until);
+        }
+
+        #[test]
+        fn a_renewal_that_does_not_fit_is_ignored() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let first = grant(&store).unwrap();
+            let until = now_ms() + 10 * MIN;
+            let mut with_config = renewal(7, 3, until);
+            with_config.config = routes(8, &["b"]).config;
+            with_config.revision = 8;
+            let mut other_stream = renewal(7, 3, until);
+            other_stream.stream = "stream-0".into();
+            for (name, snap) in [
+                ("with a configuration", with_config),
+                ("other generation", renewal(7, 2, until)),
+                ("other revision", renewal(8, 3, until)),
+                ("from long ago", {
+                    let mut r = renewal(7, 3, until);
+                    r.lease_renewal.as_mut().unwrap().issued_at_unix_ms = now_ms() - 10 * MIN;
+                    r
+                }),
+            ] {
+                send(&cp, &call, snap);
+                assert!(
+                    quiet(&mut cp, Duration::from_millis(300)).is_none(),
+                    "{name}"
+                );
+                assert_eq!(grant(&store).as_ref(), Some(&first), "{name}");
+                assert_eq!(served(&store), ["a"], "{name}");
+            }
+            // Sent as it is: a renewal naming another stream.
+            cp.rt.block_on(call.tx.send(Ok(other_stream))).unwrap();
+            assert!(quiet(&mut cp, Duration::from_millis(300)).is_none());
+            assert_eq!(grant(&store).as_ref(), Some(&first));
+        }
+
+        #[test]
+        fn a_new_generation_at_the_same_revision_is_applied_and_confirmed() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            cp.push(&call, variant(7, 4, false));
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 4));
+            // The lease was of generation 3.
+            assert!(grant(&store).is_none());
+            cp.push(&call, leased(7, 4));
+            wait_for("the lease of generation 4", || {
+                grant(&store).is_some_and(|g| g.access_generation == 4)
+            });
+        }
+
+        #[test]
+        fn a_plan_set_that_does_not_hold_together_confirms_no_generation() {
+            let pki = Pki::new(None);
+            let mut snap = variant(7, 3, true);
+            let now = now_ms();
+            snap.lease = Some(lease(7, 3, now, now + 5 * MIN));
+            let mut cp = Server::start(&pki, Some(snap));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 0));
+            assert!(
+                r.errors.iter().any(|e| e.starts_with("plan_manifests ")),
+                "{:?}",
+                r.errors
+            );
+            assert!(!store.load().access.admits_now());
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn a_restart_offline_takes_the_cached_lease_with_its_configuration() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            cp.next_report();
+            let live = grant(&store).unwrap();
+
+            let down = announcing(&pki, &closed_port(), Duration::from_millis(500));
+            let store = start_dp(down).unwrap();
+            assert_eq!(served(&store), ["a"]);
+            assert_eq!(grant(&store).as_ref(), Some(&live));
+            assert!(store.load().access.admits_now());
+        }
+
+        #[test]
+        fn a_restart_offline_with_an_expired_lease_admits_nothing() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&variant(7, 3, false).config).unwrap();
+            let now = now_ms();
+            let cached = serde_json::json!({"revision": 7, "environment": "prod", "config": config,
+                "access_generation": 3,
+                "lease": {"environment_id": ENV_ID, "config_revision": 7, "access_generation": 3,
+                    "issued_at_unix_ms": now - 10 * MIN, "not_after_unix_ms": now - 5 * MIN,
+                    "received_at_unix_ms": now - 10 * MIN}});
+            std::fs::write(&path, cached.to_string()).unwrap();
+            let store =
+                start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(served(&store), ["a"]);
+            assert!(!store.load().access.admits_now());
+        }
+
+        #[test]
+        fn a_cached_lease_of_another_pair_is_not_taken() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&variant(7, 3, false).config).unwrap();
+            let now = now_ms();
+            let cached = serde_json::json!({"revision": 7, "environment": "prod", "config": config,
+                "access_generation": 3,
+                "lease": {"environment_id": ENV_ID, "config_revision": 7, "access_generation": 2,
+                    "issued_at_unix_ms": now, "not_after_unix_ms": now + 5 * MIN,
+                    "received_at_unix_ms": now}});
+            std::fs::write(&path, cached.to_string()).unwrap();
+            let store =
+                start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(served(&store), ["a"]);
+            assert!(grant(&store).is_none());
+        }
+
+        fn review_cache(pki: &Pki) -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(pki.path("cache.json")).unwrap()).unwrap()
+        }
+
+        #[test]
+        fn review_recovery_gets_a_new_ack_for_the_same_pair() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(variant(7, 3, false)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            assert!(grant(&store).is_none());
+            cp.push(&call, leased(7, 3));
+            wait_for("fresh lease", || grant(&store).is_some());
+            let r = quiet(&mut cp, Duration::from_secs(2))
+                .expect("no fresh ACK for the recovered snapshot");
+            assert_eq!(
+                (r.stream, r.serving, r.confirmed_access_generation),
+                (call.stream, 7, 3)
+            );
+        }
+
+        #[test]
+        fn review_renewal_needs_an_initial_grant() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(variant(7, 3, false)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            send(&cp, &call, renewal(7, 3, now_ms() + 10 * MIN));
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            assert!(grant(&store).is_none());
+        }
+
+        #[test]
+        fn review_refused_snapshot_on_reconnect_cannot_renew_previous_stream() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let first = cp.next_call();
+            cp.next_report();
+            let original = grant(&store);
+            let mut bad = leased(8, 4);
+            bad.config = b"{".to_vec();
+            *cp.current.lock().unwrap() = Some(bad);
+            drop(first);
+            let second = cp.next_call();
+            assert_eq!(cp.next_report().refused, 8);
+            send(&cp, &second, renewal(7, 3, now_ms() + 10 * MIN));
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            assert_eq!(grant(&store), original);
+        }
+
+        #[test]
+        fn review_wrong_environment_name_cannot_renew() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let original = grant(&store);
+            let mut r = renewal(7, 3, now_ms() + 10 * MIN);
+            r.environment = "other".into();
+            send(&cp, &call, r);
+            assert!(quiet(&mut cp, Duration::from_millis(400)).is_none());
+            assert_eq!(grant(&store), original);
+        }
+
+        #[test]
+        fn review_environment_uuid_cannot_change_with_a_slug() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let mut moved = leased(8, 4);
+            moved.environment = "other".into();
+            moved.lease.as_mut().unwrap().environment_id =
+                "00000000-0000-4000-8000-00000000e002".into();
+            cp.push(&call, moved);
+            let report = cp.next_report();
+            assert_ne!(report.confirmed_access_generation, 4);
+            assert!(!grant(&store).is_some_and(|g| g.access_generation == 4));
+        }
+
+        #[test]
+        fn review_bad_plan_set_leaves_no_live_or_cached_grant() {
+            let pki = Pki::new(None);
+            let mut bad = variant(7, 3, true);
+            bad.lease = leased(7, 3).lease;
+            let mut cp = Server::start(&pki, Some(bad));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            assert_eq!(cp.next_report().confirmed_access_generation, 0);
+            assert!(review_cache(&pki).get("lease").is_none());
+            assert!(grant(&store).is_none());
+        }
+
+        #[test]
+        fn review_renewal_cannot_extend_different_cached_bytes() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            let mut other = review_cache(&pki);
+            other["config"]["routes"][0]["id"] = serde_json::json!("different");
+            std::fs::write(pki.path("cache.json"), other.to_string()).unwrap();
+            let until = now_ms() + 10 * MIN;
+            send(&cp, &call, renewal(7, 3, until));
+            wait_for("the live renewal", || {
+                grant(&store).is_some_and(|g| g.not_after_unix_ms == until)
+            });
+            assert_ne!(review_cache(&pki)["lease"]["not_after_unix_ms"], until);
+        }
+
+        #[test]
+        fn review_a_failed_composition_never_persists_a_grant() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let mut cfg = announcing(&pki, &cp.addr, Duration::from_millis(900));
+            cfg.cache_start = CacheStart::Refuse;
+            let result = provider::start(
+                Source::ControlPlane(cfg),
+                Some(pki.path("absent-dir")),
+                vec![],
+                Duration::from_millis(100),
+            );
+            assert!(result.is_err());
+            assert_eq!(cp.next_report().refused, 7);
+            if pki.path("cache.json").exists() {
+                assert!(review_cache(&pki).get("lease").is_none());
+            }
+        }
+
+        #[test]
+        fn review_offline_cache_must_match_the_node_and_original_bytes() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let _store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let _call = cp.next_call();
+            cp.next_report();
+            let other = Pki::new(None);
+            std::fs::copy(pki.path("cache.json"), other.path("cache.json")).unwrap();
+            let mut cache = review_cache(&pki);
+            cache["config"]["routes"][0]["id"] = serde_json::json!("new");
+            std::fs::write(pki.path("cache.json"), cache.to_string()).unwrap();
+            for node in [&other, &pki] {
+                let offline =
+                    start_dp(announcing(node, &closed_port(), Duration::from_millis(500))).unwrap();
+                assert!(!offline.load().access.admits_now());
+            }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_valid_binding_of_another_boot_cannot_authorize_offline() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let running = announcing(&pki, &cp.addr, Duration::from_secs(10));
+            let node = cache_node(&running).unwrap();
+            let store = start_dp(running).unwrap();
+            cp.next_report();
+            assert!(store.load().access.admits_now());
+            let mut cached: Cached =
+                serde_json::from_slice(&std::fs::read(pki.path("cache.json")).unwrap()).unwrap();
+            let mut saved = cached.lease.take().unwrap();
+            saved.boot_id = "00000000-0000-4000-8000-000000000099".into();
+            saved.binding = cached.binding(&saved, &node);
+            assert!(saved.binding.is_some());
+            cached.lease = Some(saved);
+            std::fs::write(pki.path("cache.json"), serde_json::to_vec(&cached).unwrap()).unwrap();
+            let down = announcing(&pki, &closed_port(), Duration::from_millis(500));
+            let offline = start_dp(down).unwrap();
+            assert_eq!(served(&offline), ["a"]);
+            assert!(grant(&offline).is_none());
+        }
+
+        #[test]
+        fn review_a_lease_needs_a_valid_uuid_and_a_named_stream() {
+            for id in [
+                "",
+                "invalid",
+                "00000000-0000-0000-0000-000000000000",
+                ENV_ID,
+            ] {
+                let pki = Pki::new(None);
+                let mut s = leased(7, 3);
+                s.lease.as_mut().unwrap().environment_id = id.into();
+                let mut cp = Server::start(&pki, Some(s));
+                if id == ENV_ID {
+                    cp.stamp_streams(false);
+                }
+                let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+                cp.next_report();
+                assert!(grant(&store).is_none());
+            }
+        }
+
+        // A restored CP can reuse the same counters with a new stream.
+        // Do not confirm an earlier snapshot on a refresh of local inputs.
+        fn replace_watch(cp: &mut Server, old: Call, next: ConfigSnapshot) -> Call {
+            *cp.current.lock().unwrap() = Some(next);
+            cp.rt
+                .block_on(
+                    old.tx
+                        .send(Err(Status::unavailable("configuration identity changed"))),
+                )
+                .unwrap();
+            let new = cp.next_call();
+            assert_ne!(new.stream, old.stream);
+            new
+        }
+
+        fn check_refusal_survives_refresh(rejected: ConfigSnapshot) {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let first = cp.next_call();
+            assert_eq!(cp.next_report().confirmed_access_generation, 3);
+            let original = grant(&store);
+            let second = replace_watch(&mut cp, first, rejected);
+            let report = cp.next_report();
+            assert_eq!(report.stream, second.stream);
+            assert_eq!(
+                (
+                    report.serving,
+                    report.refused,
+                    report.confirmed_access_generation
+                ),
+                (7, 7, 0)
+            );
+            assert!(!report.error.is_empty());
+            // The follower refreshes every 100 ms. It can still recompose
+            // the old snapshot, which is not a delivery on the second Watch.
+            if let Some(r) = quiet(&mut cp, Duration::from_millis(550)) {
+                assert_eq!(r.stream, second.stream);
+                assert_eq!(
+                    (r.serving, r.refused, r.confirmed_access_generation),
+                    (7, 7, 0),
+                    "refresh replaced the refusal on {}: error={:?}, errors={:?}",
+                    r.stream,
+                    r.error,
+                    r.errors
+                );
+            }
+            assert_eq!(grant(&store), original);
+            assert_eq!(served(&store), ["a"]);
+
+            // A real application can clear the refusal.
+            let third = replace_watch(&mut cp, second, leased(7, 3));
+            let ok = cp.next_report();
+            assert_eq!(ok.stream, third.stream);
+            assert_eq!(
+                (ok.serving, ok.refused, ok.confirmed_access_generation),
+                (7, 0, 3)
+            );
+            assert!(ok.error.is_empty());
+        }
+
+        #[test]
+        fn review_watch_refused_uuid_cannot_be_confirmed_by_a_refresh() {
+            let mut rejected = leased(7, 3);
+            rejected.lease.as_mut().unwrap().environment_id =
+                "00000000-0000-4000-8000-00000000e002".into();
+            check_refusal_survives_refresh(rejected);
+        }
+
+        #[test]
+        fn review_watch_refused_config_cannot_be_confirmed_by_a_refresh() {
+            let mut rejected = leased(7, 3);
+            let mut config: serde_json::Value = serde_json::from_slice(&rejected.config).unwrap();
+            config["routes"][0]["plugins"] = serde_json::json!(123);
+            rejected.config = serde_json::to_vec(&config).unwrap();
+            check_refusal_survives_refresh(rejected);
+        }
+
+        #[test]
+        fn review_watch_recovery_can_apply_a_lower_revision_after_a_refusal() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let first = cp.next_call();
+            assert_eq!(cp.next_report().confirmed_access_generation, 3);
+            let mut bad = leased(8, 4);
+            bad.config = b"{".to_vec();
+            cp.push(&first, bad);
+            assert_eq!(cp.next_report().refused, 8);
+
+            let second = replace_watch(&mut cp, first, leased(6, 2));
+            let r = cp.next_report();
+            assert_eq!(r.stream, second.stream);
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (6, 0, 2)
+            );
+            assert!(r.error.is_empty() && r.errors.is_empty());
+            let until = now_ms() + 10 * MIN;
+            send(&cp, &second, renewal(6, 2, until));
+            wait_for("renewal on the recovered stream", || {
+                grant(&store).is_some_and(|g| g.not_after_unix_ms == until)
+            });
+        }
+
+        #[test]
+        fn review_watch_a_failed_composition_can_be_retried_on_refresh() {
+            let pki = Pki::new(None);
+            let dir = pki.path("certs");
+            std::fs::create_dir(&dir).unwrap();
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = provider::start(
+                Source::ControlPlane(announcing(&pki, &cp.addr, Duration::from_secs(10))),
+                Some(dir.clone()),
+                vec![],
+                Duration::from_millis(100),
+            )
+            .unwrap();
+            let first = cp.next_call();
+            cp.next_report();
+            std::fs::remove_dir(&dir).unwrap();
+            cp.push(&first, leased(8, 4));
+            assert_eq!(cp.next_report().refused, 8);
+            std::fs::create_dir(&dir).unwrap();
+            let r = cp.next_report();
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (8, 0, 4)
+            );
+            assert!(r.error.is_empty() && r.errors.is_empty());
+            assert!(grant(&store).is_none());
+        }
     }
 }

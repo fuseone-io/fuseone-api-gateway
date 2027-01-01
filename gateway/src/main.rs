@@ -619,6 +619,8 @@ fn main() {
             // a file of its own wins over the control plane's database
             geoip: args.geoip_database.is_none(),
             cache_start: args.control_plane_cache_start,
+            // Not announced until calls to adhered APIs are decided here.
+            plans: false,
         }),
         _ => {
             eprintln!(

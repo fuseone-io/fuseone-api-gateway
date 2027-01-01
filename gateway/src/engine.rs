@@ -360,6 +360,9 @@ pub struct Compiled {
     pub stream: crate::stream::Routes,
     /// Whether a route or flow binds a WAF profile.
     pub has_waf: bool,
+    /// The plan kinds of the snapshot and the lease of its pair (see
+    /// `plans`).
+    pub access: crate::plans::Access,
 }
 
 use crate::waf::Profiles;
@@ -753,8 +756,10 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
         &lists,
         &mut warnings,
     );
+    let access = crate::plans::Access::compile(s, &mut warnings);
 
     Compiled {
+        access,
         has_waf: routes.iter().any(|r| r.waf.is_some()) || flows.iter().any(|f| f.waf.is_some()),
         protos,
         stream,
