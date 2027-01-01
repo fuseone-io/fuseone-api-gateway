@@ -28,6 +28,7 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
       listPlanSubscriptions: vi.fn(),
       listPlanKeys: vi.fn(),
       issuePlanKey: vi.fn(),
+      revokePlanKey: vi.fn(),
       getApiAdhesion: vi.fn(),
       adhereApi: vi.fn(),
       listPlanApplications: vi.fn(),
@@ -1155,5 +1156,167 @@ describe("plans console: a refusal on a partial read is the panel's, an outage i
     await expect(usePlansStore.getState().subscriptionChanged("s1", "env-a")).rejects.toThrow()
     expect(usePlansStore.getState().errors.subscriptions).toBeUndefined()
     expect(usePlansStore.getState().subscriptions[0].version).toBe(2)
+  })
+})
+
+describe("review 8a3ecdc: the open key manager belongs to the current readable subscription", () => {
+  const openManager = async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.listPlanKeys).mockResolvedValueOnce([key({ hint: "old1" })])
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "keys.manage" }))
+    expect(await screen.findByText("…old1")).toBeTruthy()
+  }
+
+  it("dismisses management after revoke succeeds and the subscription refresh is forbidden", async () => {
+    await openManager()
+    vi.mocked(api.revokePlanKey).mockResolvedValueOnce(key({ hint: "old1", revoked_at: "2026-12-02T00:00:00Z" }))
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await click(screen.getByRole("button", { name: "keys.revoke" }))
+    expect(api.revokePlanKey).toHaveBeenCalledWith("k1")
+    expect(shown.success).toHaveBeenCalledWith("keys.revoked")
+    expect(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    expect(usePlansStore.getState().subscriptions).toEqual([])
+    expect.soft(screen.queryByText("…old1")).toBeNull()
+    expect.soft(screen.queryByRole("button", { name: "keys.rotate" })).toBeNull()
+    expect.soft(screen.queryByText("keys.manageTitle")).toBeNull()
+    expect(screen.getByText("subscriptions.forbidden")).toBeTruthy()
+    // A new read may recover the panel, never reopen an old dialog.
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 2 })])
+    await act(async () => { await usePlansStore.getState().load("a1") })
+    expect.soft(screen.queryByText("keys.manageTitle")).toBeNull()
+    expect.soft(screen.queryByRole("button", { name: "keys.manage" })).toBeTruthy()
+  })
+
+  it("does not retain old key rows or actions on reopening the same subscription and receiving 403", async () => {
+    await openManager()
+    await click(screen.getByRole("button", { name: "keys.done" }))
+    vi.mocked(api.listPlanKeys).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await click(screen.getByRole("button", { name: "keys.manage" }))
+    expect(api.listPlanKeys).toHaveBeenCalledTimes(2)
+    expect.soft(screen.queryByText("…old1")).toBeNull()
+    expect.soft(screen.queryByRole("button", { name: "keys.revoke" })).toBeNull()
+    expect.soft(screen.queryByRole("button", { name: "keys.rotate" })).toBeNull()
+    expect(api.issuePlanKey).not.toHaveBeenCalled()
+    expect(api.revokePlanKey).not.toHaveBeenCalled()
+  })
+
+  it("does not allow a cached key row to be revoked while the next list is pending", async () => {
+    await openManager()
+    await click(screen.getByRole("button", { name: "keys.done" }))
+    const next = Promise.withResolvers<PlanKey[]>()
+    vi.mocked(api.listPlanKeys).mockReturnValueOnce(next.promise)
+    await click(screen.getByRole("button", { name: "keys.manage" }))
+    expect.soft(screen.queryByText("…old1")).toBeNull()
+    expect.soft(screen.queryByRole("button", { name: "keys.revoke" })).toBeNull()
+    await act(async () => { next.resolve([key({ id: "k2", hint: "new2" })]) })
+    expect(screen.getByText("…new2")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "keys.revoke" })).toBeTruthy()
+  })
+
+  it("stops offering rotation if a successful refresh now says the subscription is closed", async () => {
+    await openManager()
+    vi.mocked(api.revokePlanKey).mockResolvedValueOnce(key({ hint: "old1", revoked_at: "2026-12-02T00:00:00Z" }))
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ status: "closed", version: 3 })])
+    await click(screen.getByRole("button", { name: "keys.revoke" }))
+    expect(usePlansStore.getState().subscriptions[0].status).toBe("closed")
+    expect(screen.queryByRole("button", { name: "keys.rotate" })).toBeNull()
+  })
+
+  it("delivers a rotated key once even when the next subscription list is forbidden", async () => {
+    await openManager()
+    vi.mocked(api.issuePlanKey).mockResolvedValueOnce({ key: key({ id: "k2" }), token: TOKEN })
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await click(screen.getByRole("button", { name: "keys.rotate" }))
+    expect(api.issuePlanKey).toHaveBeenCalledWith("s1", 1, { rotate: true })
+    expect(issuedPlanKey()?.token === TOKEN).toBe(true)
+    await click(await screen.findByRole("button", { name: "keys.done" }))
+    expect(issuedPlanKey()).toBeNull()
+    expect(screen.queryByText("keys.manageTitle")).toBeNull()
+    expect(screen.getByText("subscriptions.forbidden")).toBeTruthy()
+    expect(api.issuePlanKey).toHaveBeenCalledOnce()
+  })
+
+  it("keeps working with an accepted subscription after a successful revocation", async () => {
+    await openManager()
+    vi.mocked(api.revokePlanKey).mockResolvedValueOnce(key({ hint: "old1", revoked_at: "2026-12-02T00:00:00Z" }))
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 2 })])
+    await click(screen.getByRole("button", { name: "keys.revoke" }))
+    expect(screen.getByText("keys.revokedState")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "keys.revoke" })).toBeNull()
+    vi.mocked(api.issuePlanKey).mockResolvedValueOnce({ key: key({ id: "k2" }), token: TOKEN })
+    await click(screen.getByRole("button", { name: "keys.rotate" }))
+    expect(api.issuePlanKey).toHaveBeenCalledWith("s1", 2, { rotate: true })
+    expect(issuedPlanKey()?.token === TOKEN).toBe(true)
+    await click(screen.getByRole("button", { name: "keys.done" }))
+  })
+})
+
+describe("review 8a3ecdc: independent refusals, stale revision and recovery", () => {
+  it("recovers from two partial denials one panel at a time", async () => {
+    serve({ subs: [sub()] })
+    const state = usePlansStore.getState
+    await state().load("a1")
+    vi.mocked(api.listPlans).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await Promise.all([state().reloadPlans(), state().subscriptionChanged("s1", "env-a")])
+    expect(state().errors).toEqual({ plans: "forbidden", subscriptions: "forbidden" })
+    expect(state().plans).toEqual([])
+    expect(state().subscriptions).toEqual([])
+    await state().subscriptionChanged("s1", "env-a")
+    expect(state().errors).toEqual({ plans: "forbidden" })
+    expect(state().failed).toBe(true)
+    expect(state().plans).toEqual([])
+    expect(state().subscriptions.map(s => s.id)).toEqual(["s1"])
+    await state().reloadPlans()
+    expect(state().failed).toBe(false)
+    expect(state().errors).toEqual({})
+    expect(state().plans.map(p => p.id)).toEqual(["p1"])
+  })
+
+  it("keeps the most recent stale warning across two outages and a delayed intermediate success", async () => {
+    serve()
+    const state = usePlansStore.getState
+    await state().load("a1")
+    const old = Promise.withResolvers<Plan[]>()
+    const middle = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(old.promise).mockReturnValueOnce(middle.promise)
+      .mockRejectedValueOnce(new ApiError("unavailable", 503))
+    const one = state().reloadPlans()
+    const two = state().reloadPlans()
+    await state().reloadPlans()
+    expect(state().plansStale).toBe(true)
+    old.reject(new ApiError("unavailable", 503))
+    await one
+    middle.resolve([plan({ version: 2 })])
+    await two
+    expect(state().plansStale).toBe(true)
+    vi.mocked(api.listPlans).mockResolvedValueOnce([plan({ version: 3 })])
+    await state().load("a1")
+    expect(state().plansStale).toBe(false)
+    expect(state().plans[0].version).toBe(3)
+  })
+
+  it("drops both partial replies across a session boundary", async () => {
+    serve({ subs: [sub()] })
+    const state = usePlansStore.getState
+    await state().load("a1")
+    const plans = Promise.withResolvers<Plan[]>()
+    const subs = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(plans.promise)
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(subs.promise)
+    const pending = Promise.all([state().reloadPlans(), state().subscriptionChanged("s1", "env-a")])
+    const session = state().session
+    window.dispatchEvent(new StorageEvent("storage", { key: "session_id", oldValue: "A", newValue: "B" }))
+    expect(state().session).toBeGreaterThan(session)
+    serve({ plans: [plan({ id: "p2" })], subs: [sub({ id: "s2", plan_id: "p2" })] })
+    await state().load("a1")
+    plans.reject(new ApiError("unavailable", 503))
+    subs.reject(new ApiError("forbidden", 403))
+    await pending
+    expect(state().plansStale).toBe(false)
+    expect(state().errors).toEqual({})
+    expect(state().plans.map(p => p.id)).toEqual(["p2"])
+    expect(state().subscriptions.map(s => s.id)).toEqual(["s2"])
   })
 })
