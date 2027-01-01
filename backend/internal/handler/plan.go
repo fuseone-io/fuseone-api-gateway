@@ -98,8 +98,9 @@ func planOptionalIfMatch(c *gin.Context) (version int64, present, ok bool) {
 		planVersionMismatch(c)
 		return 0, true, false
 	}
+	// A strong comparison: "01" is not the ETag "1".
 	n, err := strconv.ParseInt(m[1], 10, 64)
-	if err != nil {
+	if err != nil || strconv.FormatInt(n, 10) != m[1] {
 		planVersionMismatch(c)
 		return 0, true, false
 	}
