@@ -83,6 +83,7 @@ func Mount(r *gin.Engine, auth gin.HandlerFunc, d Deps) {
 	apis.PUT("/by-slug/:slug", middleware.RequirePermission("apis:write"), definitions.UpsertBySlug)
 	// An API's plans, and the applications that subscribe to them.
 	handler.RegisterPlanRoutes(v1, d.Plans)
+	handler.RegisterPlanSubscriptionRoutes(v1, d.Plans)
 
 	for _, res := range gatewayResources {
 		h := handler.NewAPISIXResourceHandler(d.Registry, d.Audit, res.kind).Versioned(logger)

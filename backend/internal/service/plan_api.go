@@ -401,3 +401,14 @@ func (s *PlanService) UpsertPlan(ctx context.Context, actor, api uuid.UUID, in P
 func (s *PlanService) PlanBySlug(ctx context.Context, api uuid.UUID, slug string) (*model.Plan, error) {
 	return s.repo.GetPlanBySlug(ctx, s.repo.Pool(), api, slug, "")
 }
+
+// ---- subscriptions
+
+func (s *PlanService) ListSubscriptions(ctx context.Context, f repository.SubscriptionFilter) ([]model.PlanSubscription, error) {
+	return s.repo.ListSubscriptions(ctx, f)
+}
+
+// GetKey reads what can be read of a key: no verifier.
+func (s *PlanService) GetKey(ctx context.Context, id uuid.UUID) (*model.PlanKey, error) {
+	return s.repo.GetKey(ctx, s.repo.Pool(), id)
+}

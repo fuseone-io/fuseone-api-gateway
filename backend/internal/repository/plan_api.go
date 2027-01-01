@@ -54,7 +54,7 @@ const (
 // of a plan or an application, and their keys not revoked.
 func (r *PlanRepository) OpenAccess(ctx context.Context, q PlanQuerier, of AccessOwner, id uuid.UUID) (subscriptions, keys int, err error) {
 	col := string(of)
-	if of != AccessOfPlan && of != AccessOfApplication {
+	if of != AccessOfPlan && of != AccessOfApplication && of != AccessOfSubscription {
 		col = string(AccessOfPlan)
 	}
 	err = q.QueryRow(ctx, `SELECT
@@ -62,4 +62,38 @@ func (r *PlanRepository) OpenAccess(ctx context.Context, q PlanQuerier, of Acces
 		(SELECT COUNT(*) FROM plan_keys k JOIN plan_subscriptions s ON s.id = k.subscription_id
 			WHERE s.`+col+` = $1 AND k.revoked_at IS NULL)`, id).Scan(&subscriptions, &keys)
 	return subscriptions, keys, err
+}
+
+// AccessOfSubscription counts the access of one subscription.
+const AccessOfSubscription AccessOwner = "id"
+
+// SubscriptionFilter narrows a listing of one environment's subscriptions.
+type SubscriptionFilter struct {
+	Environment            uuid.UUID
+	API, Plan, Application *uuid.UUID
+	Status                 string
+}
+
+// ListSubscriptions reads an environment's subscriptions, newest first.
+func (r *PlanRepository) ListSubscriptions(ctx context.Context, f SubscriptionFilter) ([]model.PlanSubscription, error) {
+	rows, err := r.pool.Query(ctx, `SELECT `+planSubscriptionColumns+` FROM plan_subscriptions
+		WHERE environment_id = $1
+			AND ($2::uuid IS NULL OR api_definition_id = $2)
+			AND ($3::uuid IS NULL OR plan_id = $3)
+			AND ($4::uuid IS NULL OR application_id = $4)
+			AND ($5 = '' OR status = $5)
+		ORDER BY created_at DESC, id`, f.Environment, f.API, f.Plan, f.Application, f.Status)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.PlanSubscription{}
+	for rows.Next() {
+		s, err := scanPlanSubscription(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *s)
+	}
+	return out, rows.Err()
 }
