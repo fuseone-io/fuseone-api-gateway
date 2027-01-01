@@ -182,3 +182,21 @@ func TestAPlanListsTheEnvironmentsThatServeIt(t *testing.T) {
 		t.Fatalf("list: %s", r.body)
 	}
 }
+
+// A plan's ETag moves only when what it is read as moves: a redeployment
+// that serves the same revisions keeps it, and a close on it passes.
+func TestARedeploymentServingTheSameRevisionsKeepsThePlanETag(t *testing.T) {
+	x := newExchange(t)
+	_, admin := x.user("admin", "*")
+	env := x.env.String()
+	api, plan, _ := published(t, x, admin, "stable-etag")
+	path := "/apis/" + api + "/plans/" + plan
+	x.call("POST", "/apis/"+api+"/adhesion", admin, env, map[string]any{"offline_window_seconds": 900, "unlisted_nodes_retired": true}, 200)
+	before := x.call("GET", path, admin, "", nil, 200).header.Get("ETag")
+	x.call("POST", "/apis/"+api+"/deploy", admin, env, nil, 200)
+	after := x.call("GET", path, admin, "", nil, 200).header.Get("ETag")
+	if before != after {
+		t.Fatalf("ETag %s -> %s after a redeployment serving the same revisions", before, after)
+	}
+	x.callWith("POST", path+"/close", admin, "", match(after), nil, 200)
+}

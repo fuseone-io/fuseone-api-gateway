@@ -505,6 +505,12 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 	if err != nil {
 		return err
 	}
+	if plansMode && s.deployRepo != nil && envID != uuid.Nil {
+		// Before anything here advances an access generation (see LockPlansOf).
+		if err := s.deployRepo.LockPlansOf(ctx, id, envID); err != nil {
+			return err
+		}
+	}
 	promotion, _ := ctx.Value(promotionKey{}).(*promotionPublication)
 	if promotion != nil {
 		if err := promotionFits(promotion, plansMode); err != nil {
