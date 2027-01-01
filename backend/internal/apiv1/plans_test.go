@@ -307,3 +307,33 @@ func TestEndingAccessIsAuditedWithoutSecrets(t *testing.T) {
 		t.Fatalf("%d archive entries", n)
 	}
 }
+
+// If-Match is compared as a strong entity tag: character by character.
+// "01" is not the ETag "1", though it names the same number.
+func TestIfMatchIsComparedCharacterByCharacter(t *testing.T) {
+	x := newExchange(t)
+	_, admin := x.user("admin", "*")
+	api := newAPI(t, x, admin, "strong-etag")
+	p := x.call("POST", "/apis/"+api+"/plans", admin, "", map[string]any{"slug": "gold", "name": "Gold",
+		"security": "api_key"}, 201)
+	a := x.call("POST", "/applications", admin, "", map[string]any{"slug": "strong-etag-app", "name": "App"}, 201)
+	if etagOf(t, p) != `"1"` || etagOf(t, a) != `"1"` {
+		t.Fatalf("want version 1: %s %s", p.header.Get("ETag"), a.header.Get("ETag"))
+	}
+	for _, tag := range []string{`"01"`, `"001"`, `"+1"`, `W/"1"`} {
+		x.callWith("PATCH", "/apis/"+api+"/plans/"+p.data(t)["id"].(string), admin, "", match(tag),
+			map[string]any{"name": "Gold 2"}, 412)
+		x.callWith("PUT", "/apis/by-slug/strong-etag/plans/gold", admin, "", match(tag),
+			map[string]any{"name": "Gold 3", "security": "api_key"}, 412)
+		x.callWith("PATCH", "/applications/"+a.data(t)["id"].(string), admin, "", match(tag),
+			map[string]any{"name": "App 2"}, 412)
+		x.callWith("PUT", "/applications/by-slug/strong-etag-app", admin, "", match(tag),
+			map[string]any{"name": "App 3"}, 412)
+	}
+	if got := x.call("GET", "/apis/"+api+"/plans/"+p.data(t)["id"].(string), admin, "", nil, 200); etagOf(t, got) != `"1"` {
+		t.Fatalf("the plan changed: %s", got.body)
+	}
+	if got := x.call("GET", "/applications/"+a.data(t)["id"].(string), admin, "", nil, 200); etagOf(t, got) != `"1"` {
+		t.Fatalf("the application changed: %s", got.body)
+	}
+}
