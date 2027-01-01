@@ -197,7 +197,7 @@ fn waf_done(inspection: crate::waf::Inspection, route: &str) -> WafOutcome {
     }
 }
 
-const CONSUMER_HEADERS: [&str; 3] = [
+pub(crate) const CONSUMER_HEADERS: [&str; 3] = [
     "x-consumer-username",
     "x-credential-identifier",
     "x-consumer-custom-id",
@@ -618,10 +618,18 @@ fn request_line_len(req: &RequestHeader) -> usize {
 }
 
 /// Access records and error summaries keep the client's original path.
-fn logged_target(req: &RequestHeader, ctx: &PluginCtx) -> String {
+fn logged_target(req: &RequestHeader, ctx: &Ctx) -> String {
+    let mut cleaned;
+    let req = if ctx.route.is_none() && ctx.cfg.has_plan_routes && req.uri.query().is_some() {
+        cleaned = req.clone();
+        crate::plans::call::strip_defaults(&mut cleaned);
+        &cleaned
+    } else {
+        req
+    };
     match req.uri.path_and_query() {
-        Some(pq) => without_query_args(pq.as_str(), &ctx.remove_query_args),
-        None => without_query_args(&req.uri.to_string(), &ctx.remove_query_args),
+        Some(pq) => without_query_args(pq.as_str(), &ctx.plugin.remove_query_args),
+        None => without_query_args(&req.uri.to_string(), &ctx.plugin.remove_query_args),
     }
 }
 
@@ -703,7 +711,7 @@ fn access_record(
         method: Some(req.method.to_string()),
         host: (!ctx.norm_host.is_empty() && !observability::hidden_header(&ctx.plugin, "host"))
             .then(|| ctx.norm_host.clone()),
-        uri: Some(logged_target(req, &ctx.plugin)),
+        uri: Some(logged_target(req, ctx)),
         status: served.status,
         client_ip: ctx.client_ip.clone(),
         protocol: served.protocol.clone(),
@@ -1054,13 +1062,10 @@ impl ProxyHttp for Gateway {
         ctx.plugin.uri_params = found.params;
         ctx.plugin.route_uri = Some(found.uri);
         let route = &cfg.routes[index];
-        let routing = RequestInfo {
-            route_id: &route.id,
-            service_id: route.service_id.as_deref(),
-            ..routing
-        };
-        if graphql && ctx.plugin.request_body.is_none() && cfg.flows_match_graphql(&routing) {
-            read_graphql_body(session, ctx).await?;
+        if route.invalid_binding {
+            crate::plans::call::strip_defaults(session.req_header_mut());
+            send_reply(session, Reply::status_page(503), ctx).await?;
+            return Ok(true);
         }
         // A route of an adhered API: the plans decide the call before the
         // WAF, the platform flows and the plugins, and its credential is
@@ -1069,13 +1074,18 @@ impl ProxyHttp for Gateway {
         let mut plan_preflight = false;
         if let Some(binding) = &route.plan {
             let now = crate::plans::wall_ms();
-            match crate::plans::call::gate(
+            let decision = crate::plans::call::gate(
                 &cfg.access,
                 binding,
                 session.req_header_mut(),
                 &ctx.path,
                 now,
-            ) {
+            );
+            if route.error.is_some() {
+                send_reply(session, Reply::status_page(503), ctx).await?;
+                return Ok(true);
+            }
+            match decision {
                 crate::plans::call::Gate::Selected(s) => {
                     crate::plans::call::admit(&mut ctx.plugin, s)
                 }
@@ -1084,6 +1094,20 @@ impl ProxyHttp for Gateway {
                     send_reply(session, crate::plans::call::reply(status), ctx).await?;
                     return Ok(true);
                 }
+            }
+        }
+        if graphql && ctx.plugin.request_body.is_none() {
+            let routing = request_info(
+                session.req_header(),
+                &cfg,
+                Some(index),
+                &ctx.path,
+                &host,
+                &ctx.client_ip,
+                ctx.https,
+            );
+            if cfg.flows_match_graphql(&routing) {
+                read_graphql_body(session, ctx).await?;
             }
         }
         // The platform flows of this request, chosen once: they decide, with
@@ -1571,17 +1595,16 @@ impl ProxyHttp for Gateway {
 
     fn request_summary(&self, session: &Session, ctx: &Ctx) -> String {
         let hide_host = observability::hidden_header(&ctx.plugin, "host");
+        if ctx.route.is_none() && ctx.cfg.has_plan_routes {
+            // The request may have failed before the header was read.
+            return "request before route selection".to_string();
+        }
         if ctx.plugin.remove_query_args.is_empty() && !hide_host {
             return session.as_ref().request_summary();
         }
         let req = session.req_header();
         let host = if hide_host { "-" } else { &ctx.norm_host };
-        format!(
-            "{} {}, Host: {}",
-            req.method,
-            logged_target(req, &ctx.plugin),
-            host
-        )
+        format!("{} {}, Host: {}", req.method, logged_target(req, ctx), host)
     }
 
     /// A client that hung up is logged at info, as nginx logs "client

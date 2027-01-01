@@ -9,11 +9,10 @@
 //! 4. once a consumer is identified: one bound to a service is refused on
 //!    the routes of any other; its group's and its own plugins are merged
 //!    over the route's, and the rewrite phase of the plugins it adds runs
-//! 5. on a call admitted under a plan: the request policies of the plan's
-//!    flows that apply, rewrite phase
-//! 6. `post` platform flows that apply, rewrite phase
-//! 7. global rules, `pre` flows, merged plugins, plan policies, `post`
-//!    flows: access phase
+//! 5. `post` platform flows that apply, rewrite phase
+//! 6. global rules, `pre` flows, merged plugins, access phase
+//! 7. the plan's independent request lists in published order
+//! 8. `post` platform flows, access phase
 //!
 //! and then, on the response, the header, body and log phases of the same
 //! plugins in the same order. Platform flows are not APISIX: they are the
@@ -134,6 +133,15 @@ pub async fn run(
         );
         return Err(unavailable());
     }
+    if route.plan.is_some()
+        && (cfg.global.iter().any(|p| p.is_auth()) || flows.iter().any(|f| f.auth))
+    {
+        warn!(
+            "route {} refused: competing platform authentication",
+            route.id
+        );
+        return Err(unavailable());
+    }
     let consumers = &cfg.consumers;
     ctx.plugin_metadata = cfg.plugin_metadata.clone();
     ctx.route_meta = Some(route.meta.clone());
@@ -178,10 +186,13 @@ pub async fn run(
             .flat_map(|f| f.request.iter())
             .map(|p| p.as_ref())
     };
+    // Keep each response list in order while unwinding the matching
+    // flows. Save their plugins on this call, across snapshot changes.
     let plan_all = || {
         plan_flows
             .iter()
-            .flat_map(|f| f.request.iter().chain(f.response.iter()))
+            .flat_map(|f| &f.request)
+            .chain(plan_flows.iter().rev().flat_map(|f| &f.response))
     };
     ctx.responders = respond(cfg, flows, route.plugins.iter().chain(plan_all()));
 
@@ -213,7 +224,6 @@ pub async fn run(
         }
         _ => None,
     };
-    step(plan_request(), Phase::Rewrite, req, ctx, consumers).await?;
     step(post(), Phase::Rewrite, req, ctx, consumers).await?;
     bound(ctx.consumer.as_deref(), route)?;
 
@@ -232,7 +242,11 @@ pub async fn run(
         }
         None => step(own(), Phase::Access, req, ctx, consumers).await?,
     }
-    step(plan_request(), Phase::Access, req, ctx, consumers).await?;
+    // A native plugin's phase must not move it ahead of a preceding
+    // plan policy (including a refusal).
+    for p in plan_request() {
+        step(std::iter::once(p), p.phase(), req, ctx, consumers).await?;
+    }
     step(post(), Phase::Access, req, ctx, consumers).await?;
     bound(ctx.consumer.as_deref(), route)
 }

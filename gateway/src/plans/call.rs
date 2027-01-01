@@ -133,6 +133,44 @@ fn take_query(req: &mut RequestHeader, names: &[&str]) -> Vec<String> {
     taken
 }
 
+/// A malformed binding has no authoritative source. Strip the P1
+/// defaults before rejecting, including percent-encoded query names.
+pub(crate) fn strip_defaults(req: &mut RequestHeader) {
+    take_query(req, &["apikey"]);
+    req.remove_header("apikey");
+    req.remove_header(&http::header::AUTHORIZATION);
+}
+
+fn preflight(req: &RequestHeader) -> bool {
+    if req.method != http::Method::OPTIONS {
+        return false;
+    }
+    let single = |name| {
+        let mut fields = req.headers.get_all(name).iter();
+        let value = fields.next()?.to_str().ok()?.trim();
+        (!value.is_empty() && fields.next().is_none()).then_some(value)
+    };
+    let Some(method) = single(http::header::ACCESS_CONTROL_REQUEST_METHOD) else {
+        return false;
+    };
+    if http::Method::from_bytes(method.as_bytes()).is_err() {
+        return false;
+    }
+    let Some(origin) = single(http::header::ORIGIN) else {
+        return false;
+    };
+    // A serialized origin is "null" or a scheme and authority only.
+    if origin == "null" {
+        return true;
+    }
+    let Some((_, authority)) = origin.split_once("://") else {
+        return false;
+    };
+    !authority.contains(['/', '?', '#', '@', '\\'])
+        && !authority.ends_with(':')
+        && url::Url::parse(origin).is_ok_and(|u| u.has_host())
+}
+
 /// Decides a call to a route bound by `b` (contract, section 6). The
 /// credential is removed from `req` first, whatever the decision: the WAF,
 /// the plugins, the logs and the upstream never see it.
@@ -177,12 +215,7 @@ pub fn gate(
         req.remove_header(&http::header::AUTHORIZATION);
     }
 
-    let preflight = req.method == http::Method::OPTIONS
-        && req.headers.contains_key(http::header::ORIGIN)
-        && req
-            .headers
-            .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD);
-    if preflight {
+    if preflight(req) {
         return Gate::Preflight;
     }
     // 1: nothing protected is served without a whole set and a lease.

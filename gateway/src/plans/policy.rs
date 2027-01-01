@@ -135,6 +135,14 @@ pub struct Filter {
 impl Filter {
     /// Reads a filter; `null` is none. Errors name `field`, never a value.
     pub fn parse(v: &Value, field: &str) -> Result<Option<Filter>, String> {
+        Self::parse_with_ids(v, field, &mut HashSet::new())
+    }
+
+    fn parse_with_ids(
+        v: &Value,
+        field: &str,
+        ids: &mut HashSet<String>,
+    ) -> Result<Option<Filter>, String> {
         if v.is_null() {
             return Ok(None);
         }
@@ -147,7 +155,6 @@ impl Filter {
         if doc.rules.is_empty() || doc.rules.len() > MAX_FILTER_RULES {
             return Err(format!("{field}: between 1 and {MAX_FILTER_RULES} rules"));
         }
-        let mut ids = HashSet::new();
         let mut rules = Vec::with_capacity(doc.rules.len());
         for (i, r) in doc.rules.into_iter().enumerate() {
             if !valid_id(&r.id) || !ids.insert(r.id.clone()) {
@@ -208,7 +215,6 @@ impl Plugin for ResourceFilter {
 struct FlowDoc {
     id: String,
     #[serde(default)]
-    #[allow(dead_code)]
     name: Option<String>,
     #[serde(default)]
     methods: Vec<String>,
@@ -270,18 +276,25 @@ impl CompiledPlan {
 
     /// Builds `plan`'s filter and flows. `environment` scopes the counters.
     pub fn build(plan: &Plan, environment: &str) -> Result<CompiledPlan, String> {
-        let filter = Filter::parse(&plan.filter, "filter")?;
+        // ParsePlanRules uses a single namespace for every id in the plan.
+        let mut ids = HashSet::new();
+        let filter = Filter::parse_with_ids(&plan.filter, "filter", &mut ids)?;
         let docs = Vec::<FlowDoc>::deserialize(&plan.flows)
             .map_err(|_| "flows: not a list of flows".to_string())?;
         if docs.len() > MAX_FLOWS {
             return Err(format!("flows: at most {MAX_FLOWS}"));
         }
-        let mut ids = HashSet::new();
         let mut flows = Vec::with_capacity(docs.len());
         for (i, d) in docs.into_iter().enumerate() {
             let field = format!("flows[{i}]");
             if !valid_id(&d.id) || !ids.insert(d.id.clone()) {
                 return Err(format!("{field}: invalid or repeated id"));
+            }
+            if d.name
+                .as_ref()
+                .is_some_and(|name| name.chars().count() > 255)
+            {
+                return Err(format!("{field}: name is too long"));
             }
             if !valid_methods(&d.methods) {
                 return Err(format!("{field}: invalid methods"));
@@ -311,7 +324,8 @@ impl CompiledPlan {
                         if !valid_id(&p.id) || !ids.insert(p.id.clone()) {
                             return Err(format!("{field}: invalid or repeated id"));
                         }
-                        policy(plan, environment, list, p).map_err(|e| format!("{field}: {e}"))
+                        policy(plan, environment, list, p, &mut ids)
+                            .map_err(|e| format!("{field}: {e}"))
                     })
                     .collect()
             };
@@ -328,8 +342,103 @@ impl CompiledPlan {
     }
 }
 
+/// Native plugin readers allow extension fields for compatibility. Plan
+/// policies must be understood in full. Use the plugins' own field names.
+fn check_settings(name: &str, conf: &Map<String, Value>) -> Result<(), String> {
+    use std::sync::OnceLock;
+    static COUNT: OnceLock<Value> = OnceLock::new();
+    static REQ: OnceLock<Value> = OnceLock::new();
+    static IP: OnceLock<Value> = OnceLock::new();
+    let schema = match name {
+        "limit-count" => COUNT.get_or_init(plugins::limit_count::schema),
+        "limit-req" => REQ.get_or_init(plugins::limit_req::schema),
+        "ip-restriction" => IP.get_or_init(plugins::restrictions::IpRestriction::schema),
+        _ => return Ok(()),
+    };
+    if conf.keys().any(|k| schema["properties"].get(k).is_none()) {
+        return Err("unknown policy setting".into());
+    }
+    if let Some(nodes) = conf.get("redis_sentinels").and_then(Value::as_array) {
+        for node in nodes.iter().filter_map(Value::as_object) {
+            if node.keys().any(|k| !matches!(k.as_str(), "host" | "port")) {
+                return Err("unknown sentinel setting".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Keep the native shapes for header changes, but never silently drop a
+/// flat entry alongside structured changes, or write a different identity.
+fn check_headers(h: &Map<String, Value>, list: List) -> Result<(), String> {
+    let check = |name: &str| -> Result<(), String> {
+        if http::HeaderName::from_bytes(name.as_bytes()).is_err() {
+            return Err("invalid header name".into());
+        }
+        if list == List::Request
+            && (name.eq_ignore_ascii_case("apikey")
+                || crate::proxy::CONSUMER_HEADERS
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n)))
+        {
+            return Err("reserved identity header".into());
+        }
+        Ok(())
+    };
+    let pairs = |map: &Map<String, Value>| -> Result<(), String> {
+        for (name, value) in map {
+            check(name)?;
+            if value
+                .as_str()
+                .is_some_and(|v| http::HeaderValue::from_str(v).is_err())
+            {
+                return Err("invalid header value".into());
+            }
+        }
+        Ok(())
+    };
+    if h.is_empty() {
+        return Err("empty headers".into());
+    }
+    let structured = h.iter().any(|(k, v)| {
+        matches!(k.as_str(), "set" | "add" | "remove")
+            && (list == List::Request || v.is_object() || v.is_array())
+    });
+    if !structured {
+        return pairs(h);
+    }
+    for (op, v) in h {
+        match (op.as_str(), v) {
+            ("set" | "add", Value::Object(m)) if !m.is_empty() => pairs(m)?,
+            ("remove", Value::Array(names)) if !names.is_empty() => {
+                for name in names {
+                    check(name.as_str().ok_or("invalid header name")?)?;
+                }
+            }
+            ("add", Value::Array(lines)) if list == List::Response => {
+                for line in lines {
+                    let (name, value) = line
+                        .as_str()
+                        .and_then(|s| s.split_once(':'))
+                        .ok_or("invalid header")?;
+                    check(name.trim_end())?;
+                    http::HeaderValue::from_str(value).map_err(|_| "invalid header value")?;
+                }
+            }
+            _ => return Err("invalid or mixed header changes".into()),
+        }
+    }
+    Ok(())
+}
+
 /// One policy, built by the gateway's compiler with the scope it owes.
-fn policy(plan: &Plan, environment: &str, list: List, p: PolicyDoc) -> Result<PluginRef, String> {
+fn policy(
+    plan: &Plan,
+    environment: &str,
+    list: List,
+    p: PolicyDoc,
+    ids: &mut HashSet<String>,
+) -> Result<PluginRef, String> {
     let Some((_, want)) = POLICIES.iter().find(|(n, _)| *n == p.name) else {
         return Err("not a policy of plans".into());
     };
@@ -340,6 +449,10 @@ fn policy(plan: &Plan, environment: &str, list: List, p: PolicyDoc) -> Result<Pl
     if conf.keys().any(|k| k.starts_with('_')) {
         return Err("plugin meta settings are not taken".into());
     }
+    if conf.values().any(crate::secrets::has_ref) {
+        return Err("unresolved reference in plan policy".into());
+    }
+    check_settings(&p.name, &conf)?;
     match p.name.as_str() {
         "limit-count" | "limit-req" => {
             if ["key", "key_type", "group", "rules"]
@@ -350,12 +463,28 @@ fn policy(plan: &Plan, environment: &str, list: List, p: PolicyDoc) -> Result<Pl
             }
             // As the backend writes them: fixed amounts, never a template
             // resolved per request.
-            if p.name == "limit-count"
-                && ["count", "time_window"]
-                    .iter()
-                    .any(|k| !conf.get(*k).and_then(Value::as_u64).is_some_and(|n| n > 0))
-            {
-                return Err("count and time_window must be positive integers".into());
+            if p.name == "limit-count" {
+                let amount = |field: &str| {
+                    conf.get(field)
+                        .and_then(Value::as_u64)
+                        .filter(|n| *n > 0)
+                        .ok_or("count and time_window must be positive integers")
+                };
+                amount("count")?;
+                let window = amount("time_window")?;
+                // The native sliding window keeps two intervals. Check
+                // both its multiplication and the native timer addition.
+                let factor = if conf.get("window_type").and_then(Value::as_str) == Some("sliding") {
+                    2
+                } else {
+                    1
+                };
+                window
+                    .checked_mul(factor)
+                    .and_then(|n| {
+                        std::time::Instant::now().checked_add(std::time::Duration::from_secs(n))
+                    })
+                    .ok_or("time_window exceeds the timer range")?;
             }
             let key = match plan.security {
                 Security::ApiKey => "consumer_name",
@@ -365,12 +494,18 @@ fn policy(plan: &Plan, environment: &str, list: List, p: PolicyDoc) -> Result<Pl
             conf.insert("key".into(), Value::from(key));
         }
         "proxy-rewrite" | "response-rewrite" => {
-            if conf.len() != 1 || !conf.get("headers").is_some_and(Value::is_object) {
+            let Some(headers) = conf
+                .get("headers")
+                .and_then(Value::as_object)
+                .filter(|_| conf.len() == 1)
+            else {
                 return Err(format!("a plan's {} changes headers only", p.name));
-            }
+            };
+            check_headers(headers, list)?;
         }
         "resource-filtering" => {
-            let f = Filter::parse(&Value::Object(conf), "config")?.ok_or("config: not a filter")?;
+            let f = Filter::parse_with_ids(&Value::Object(conf), "config", ids)?
+                .ok_or("config: not a filter")?;
             return Ok(Arc::new(ResourceFilter(f)));
         }
         _ => {}

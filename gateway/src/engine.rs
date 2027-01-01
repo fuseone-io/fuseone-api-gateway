@@ -78,6 +78,8 @@ pub struct CompiledRoute {
     /// The API deployment the route belongs to: its calls are decided by
     /// the plans of that API before any plugin runs.
     pub plan: Option<crate::plans::call::Binding>,
+    /// A malformed binding still requires a protected refusal.
+    pub invalid_binding: bool,
 }
 
 impl CompiledRoute {
@@ -337,6 +339,8 @@ pub struct Compiled {
     pub revision: u64,
     pub router: Router,
     pub routes: Vec<CompiledRoute>,
+    /// Redact the P1 query source on failures before a route is known.
+    pub has_plan_routes: bool,
     /// Plugins of all global rules, rule by rule, each rule by priority.
     pub global: Vec<PluginRef>,
     /// Set when a global rule cannot be built: every request answers 503.
@@ -649,11 +653,11 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             }
         }
 
-        let plan = match crate::plans::call::Binding::of(r.raw.as_deref()) {
-            Ok(b) => b,
+        let (plan, invalid_binding) = match crate::plans::call::Binding::of(r.raw.as_deref()) {
+            Ok(b) => (b, false),
             Err(e) => {
                 errors.push(e);
-                None
+                (None, true)
             }
         };
         if plan.is_some() && chain.iter().any(|p| p.is_auth()) {
@@ -698,6 +702,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 .unwrap_or(false),
             error,
             plan,
+            invalid_binding,
         });
     }
 
@@ -784,6 +789,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             || flows.iter().any(|f| f.graphql_body),
         revision,
         router: Router::new(&specs),
+        has_plan_routes: routes.iter().any(|r| r.plan.is_some() || r.invalid_binding),
         routes,
         global,
         global_error,
