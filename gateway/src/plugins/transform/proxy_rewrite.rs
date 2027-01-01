@@ -183,10 +183,21 @@ impl Plugin for ProxyRewrite {
         if let Some(m) = &self.method {
             ctx.upstream_method = Some(m.clone());
         }
-        ctx.set_headers.extend(self.set_headers.iter().cloned());
+        if ctx.plan.is_some() {
+            // Header removals and replacements in a later plan policy
+            // also cancel edits queued by earlier policies.
+            for name in &self.remove_headers {
+                ctx.set_request_header(name, &[]);
+            }
+            for (name, value) in &self.set_headers {
+                ctx.set_request_header(name, std::slice::from_ref(value));
+            }
+        } else {
+            ctx.set_headers.extend(self.set_headers.iter().cloned());
+            ctx.remove_headers
+                .extend(self.remove_headers.iter().cloned());
+        }
         ctx.add_headers.extend(self.add_headers.iter().cloned());
-        ctx.remove_headers
-            .extend(self.remove_headers.iter().cloned());
         Outcome::Continue
     }
 }

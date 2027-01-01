@@ -657,6 +657,7 @@ impl Follower {
                 revision,
                 generation,
             });
+            snapshot.access_environment = environment.to_string();
         }
         // An earlier control plane can still send a subscription without
         // a usable service. Apply the cache rule to the live revision too.

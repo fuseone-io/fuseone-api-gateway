@@ -14,6 +14,59 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
+use policy::{CompiledPlan, Filter};
+
+/// Headers a key can never come in (the backend keeps the same list).
+const RESERVED_HEADERS: &[&str] = &[
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "set-cookie",
+    "host",
+    "content-length",
+    "content-type",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "forwarded",
+    "via",
+    "origin",
+    "referer",
+    "user-agent",
+    "accept",
+    "x-real-ip",
+    "x-request-id",
+    "traceparent",
+    "tracestate",
+];
+const RESERVED_PREFIXES: &[&str] = &[
+    "x-forwarded-",
+    "x-fuseone-",
+    "cf-",
+    "sec-",
+    "access-control-",
+];
+
+/// A header name a key may come in: lowercase, not one the gateway or the
+/// browser owns.
+fn valid_key_header(h: &str) -> bool {
+    let b = h.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && !RESERVED_HEADERS.contains(&h)
+        && !RESERVED_PREFIXES.iter().any(|p| h.starts_with(p))
+}
+
+pub mod call;
+pub mod policy;
+
 /// What a data plane announces when it enforces plans.
 pub const CAPABILITY: &str = "api-plans";
 
@@ -130,6 +183,8 @@ pub struct PlanSet {
     manifests: HashMap<Uuid, Manifest>,
     plans: HashMap<Uuid, Plan>,
     keys: HashMap<[u8; 32], KeyEntry>,
+    compiled: HashMap<Uuid, CompiledPlan>,
+    filters: HashMap<Uuid, Filter>,
 }
 
 /// The verifier the backend keeps of a key.
@@ -203,6 +258,17 @@ impl PlanSet {
         plans: &[Value],
         access: &[Value],
     ) -> Result<PlanSet, Vec<String>> {
+        Self::build_in(manifests, plans, access, "")
+    }
+
+    /// As `build`, with the plans' policies built for `environment`, which
+    /// scopes their counters.
+    pub fn build_in(
+        manifests: &[Value],
+        plans: &[Value],
+        access: &[Value],
+        environment: &str,
+    ) -> Result<PlanSet, Vec<String>> {
         let mut errors = Vec::new();
         let mut set = PlanSet::default();
         let mut keyless = HashSet::new();
@@ -215,6 +281,12 @@ impl PlanSet {
                 && (p.status != Status::Published || !keyless.insert(p.api_id))
             {
                 errors.push(format!("plans {id}: invalid or duplicate keyless plan"));
+            }
+            match CompiledPlan::build(&p, environment) {
+                Ok(c) => {
+                    set.compiled.insert(id, c);
+                }
+                Err(e) => errors.push(format!("plans {id}: {e}")),
             }
             if set.plans.insert(id, p).is_some() {
                 errors.push(format!("plans {id}: listed twice"));
@@ -238,6 +310,21 @@ impl PlanSet {
                 errors.push(format!(
                     "plan_manifests {id}: unsupported credential source"
                 ));
+            }
+            let mut previous = HashSet::new();
+            if m.previous_key_headers.len() > 8
+                || !m.previous_key_headers.iter().all(|h| {
+                    valid_key_header(h) && *h != m.key_header && previous.insert(h.as_str())
+                })
+            {
+                errors.push(format!("plan_manifests {id}: invalid previous key header"));
+            }
+            match Filter::parse(&m.filter, "filter") {
+                Ok(Some(f)) => {
+                    set.filters.insert(id, f);
+                }
+                Ok(None) => {}
+                Err(e) => errors.push(format!("plan_manifests {id}: {e}")),
             }
             for r in &m.plans {
                 match set.plans.get(&r.plan_id) {
@@ -365,6 +452,16 @@ impl PlanSet {
 
     pub fn plan(&self, id: &Uuid) -> Option<&Plan> {
         self.plans.get(id)
+    }
+
+    /// The plan's filter and flows, as built.
+    pub fn compiled(&self, plan: &Uuid) -> Option<&CompiledPlan> {
+        self.compiled.get(plan)
+    }
+
+    /// The mandatory filter of an API, if it has one.
+    pub fn api_filter(&self, api: &Uuid) -> Option<&Filter> {
+        self.filters.get(api)
     }
 
     /// The effective key a caller presented, by its digest.
@@ -523,7 +620,12 @@ impl Lease {
     }
 
     pub fn admits_now(&self) -> bool {
-        self.admits(wall_ms(), Instant::now())
+        self.admits_at(wall_ms())
+    }
+
+    /// As `admits_now`, with the wall clock read as `now_ms`.
+    pub fn admits_at(&self, now_ms: i64) -> bool {
+        self.admits(now_ms, Instant::now())
             && self.boot_ms.is_none_or(|start| {
                 boot_ms().is_some_and(|current| {
                     current >= start
@@ -541,7 +643,7 @@ impl Lease {
 pub enum PlanState {
     /// The snapshot carries no plan kinds.
     Absent,
-    Ready(PlanSet),
+    Ready(Box<PlanSet>),
     /// The plan kinds do not hold together: nothing they protect is served.
     Broken,
 }
@@ -569,13 +671,20 @@ impl Access {
     pub fn compile(s: &crate::config::Snapshot, warnings: &mut Vec<String>) -> Access {
         let state = match (&s.plan_manifests, &s.plans, &s.plan_access) {
             (None, None, None) => PlanState::Absent,
-            (Some(m), Some(p), Some(a)) => match PlanSet::build(m, p, a) {
-                Ok(set) => PlanState::Ready(set),
-                Err(errors) => {
-                    warnings.extend(errors);
-                    PlanState::Broken
+            (Some(m), Some(p), Some(a)) => {
+                match PlanSet::build_in(m, p, a, &s.access_environment) {
+                    Ok(set) if s.plan_errors.is_empty() => PlanState::Ready(Box::new(set)),
+                    Ok(_) => {
+                        warnings.extend(s.plan_errors.iter().cloned());
+                        PlanState::Broken
+                    }
+                    Err(mut errors) => {
+                        errors.extend(s.plan_errors.iter().cloned());
+                        warnings.extend(errors);
+                        PlanState::Broken
+                    }
                 }
-            },
+            }
             _ => {
                 warnings.push("plan kinds: the snapshot holds only some of them".into());
                 PlanState::Broken
@@ -621,6 +730,24 @@ impl Access {
     /// set and a lease of its pair still in force.
     pub fn admits_now(&self) -> bool {
         self.ready() && self.lease.load().as_ref().is_some_and(|l| l.admits_now())
+    }
+
+    /// A plan of the set, as built.
+    pub fn compiled(&self, plan: &Uuid) -> Option<&CompiledPlan> {
+        match &self.state {
+            PlanState::Ready(set) => set.compiled(plan),
+            _ => None,
+        }
+    }
+
+    /// As `admits_now`, with the wall clock read as `now_ms`.
+    pub fn admits_at(&self, now_ms: i64) -> bool {
+        self.ready()
+            && self
+                .lease
+                .load()
+                .as_ref()
+                .is_some_and(|l| l.admits_at(now_ms))
     }
 }
 

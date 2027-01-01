@@ -567,7 +567,7 @@ pub(crate) fn contains_reference(s: &str) -> bool {
     is_ref(s) || embedded_ref(s).is_some()
 }
 
-fn has_ref(v: &Value) -> bool {
+pub(crate) fn has_ref(v: &Value) -> bool {
     match v {
         Value::String(s) => contains_reference(s),
         Value::Array(l) => l.iter().any(has_ref),
@@ -744,6 +744,7 @@ fn for_each_conf(s: &mut Snapshot, mut f: impl FnMut(&mut Value)) {
     for map in maps {
         map.values_mut().for_each(&mut f);
     }
+    crate::plans::policy::for_each_conf(s.plans.as_mut(), &mut f);
     for ssl in &mut s.ssls {
         let fields = ssl
             .cert

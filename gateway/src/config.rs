@@ -51,6 +51,14 @@ pub struct Snapshot {
     /// of: set by the control plane follower, never read from the JSON.
     #[serde(skip)]
     pub access_pair: Option<crate::plans::Pair>,
+    /// The environment the plan kinds are of, which scopes plan counters:
+    /// set by the control plane follower.
+    #[serde(skip)]
+    pub access_environment: String,
+    /// What the JSON holds of the plans that can only be refused before
+    /// secret references are resolved (a password written in clear).
+    #[serde(skip)]
+    pub plan_errors: Vec<String>,
 }
 
 /// A named list: values plugin settings reference as `$list://<id>`, so a
@@ -396,7 +404,10 @@ impl Consumer {
 impl Snapshot {
     /// Parses a snapshot file: `{"routes": [...], "services": [...], ...}`.
     pub fn from_json(text: &str) -> Result<Self, String> {
-        serde_json::from_str(text).map_err(|e| format!("invalid snapshot: {e}"))
+        let mut s: Snapshot =
+            serde_json::from_str(text).map_err(|e| format!("invalid snapshot: {e}"))?;
+        s.plan_errors = crate::plans::policy::plain_secrets(s.plans.as_ref());
+        Ok(s)
     }
 
     /// Removes the named plugins from every plugin map, as if they had never

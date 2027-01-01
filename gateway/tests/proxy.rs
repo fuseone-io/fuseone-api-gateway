@@ -4459,8 +4459,8 @@ fn log_store_records(dir: &Path) -> Vec<fuseone_gw::logstore::Record> {
     all.sort_by_key(|r| (r.time_ns, r.id));
     // A batch sent again (its answer lost) is read once, as queries do.
     all.dedup_by_key(|r| r.id);
-    // Leave out start_gateway's probes.
-    all.retain(|r| r.route_id.is_some() || r.status != 404);
+    // Exclude the startup probe, but keep real unmatched requests.
+    all.retain(|r| r.uri.as_deref() != Some("/__ready"));
     all
 }
 
@@ -6787,4 +6787,99 @@ fn a_bound_consumer_is_served_on_its_service_alone() {
             "{path}: an unbound consumer"
         );
     }
+}
+
+/// A route bound to an API deployment is decided by the plans of its API:
+/// without a plan set and a lease, every call answers 503, and a CORS
+/// preflight is answered by the gateway (by the route's cors plugin, or
+/// bare), never proxied.
+#[test]
+fn a_plan_bound_route_never_proxies_an_undecided_call_or_a_preflight() {
+    let mut config = base_config(start_echo_upstream());
+    let binding = json!({"api_id": "00000000-0000-4000-8000-0000000000a1",
+        "deployment_id": "00000000-0000-4000-8000-0000000000f1", "deployment_revision": 1});
+    config["routes"] = json!([
+        {"id": "bound", "uri": "/orders/*", "upstream_id": "u1", "plan_binding": binding},
+        {"id": "bound-cors", "uri": "/cors/*", "upstream_id": "u1", "plan_binding": binding,
+         "plugins": {"cors": {"allow_origins": "https://app.example"}}}
+    ]);
+    let gw = start_gateway(config);
+    let c = client();
+    let get = c
+        .get(format!("{}/orders/1", gw.base))
+        .header("apikey", "k")
+        .send()
+        .unwrap();
+    assert_eq!(get.status(), 503);
+    let preflight = |path: &str, with_method: bool| {
+        let mut r = c
+            .request(reqwest::Method::OPTIONS, format!("{}{path}", gw.base))
+            .header("origin", "https://app.example");
+        if with_method {
+            r = r.header("access-control-request-method", "POST");
+        }
+        r.send().unwrap()
+    };
+    let bare = preflight("/orders/1", true);
+    assert_eq!(bare.status(), 204, "a preflight reaches no upstream");
+    assert!(bare.text().unwrap().is_empty());
+    let cors = preflight("/cors/1", true);
+    assert_eq!(cors.status(), 200);
+    assert_eq!(
+        cors.headers().get("access-control-allow-origin").unwrap(),
+        "https://app.example"
+    );
+    assert!(cors.text().unwrap().is_empty());
+    assert_eq!(
+        preflight("/orders/1", false).status(),
+        503,
+        "not a preflight"
+    );
+}
+
+#[test]
+fn plan_refusals_keep_the_key_out_of_the_log_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = start_log_store(dir.path(), free_port(), &["--flush-secs", "1"]);
+    let flags = sending_to(&store.url, &["--log-store-environment", "prod"]);
+    let up = json!({"nodes": {format!("127.0.0.1:{}", start_echo_upstream()): 1}});
+    let gw = start_gateway_with(
+        json!({"routes":[
+            {"id":"broken","uri":"/broken","upstream":up,"plan_binding":{"deployment_revision":1}},
+            {"id":"idle","uri":"/idle","upstream":up,"plan_binding":{
+                "api_id":"00000000-0000-4000-8000-0000000000a1",
+                "deployment_id":"00000000-0000-4000-8000-0000000000f1","deployment_revision":7}},
+            {"id":"legacy","uri":"/legacy","upstream":up}
+        ]}),
+        &strs(&flags),
+    );
+    for (path, expected) in [
+        ("broken", 503),
+        ("idle", 503),
+        ("absent", 404),
+        ("legacy", 200),
+    ] {
+        let response = client()
+            .get(format!("{}/{path}?q=blue&api%6Bey=fixture&n=2", gw.base))
+            .send()
+            .unwrap();
+        assert_eq!(response.status(), expected, "{path}");
+    }
+    eventually("four records", || {
+        log_store_records(&store.bucket).len() == 4
+    });
+    let mut uris: Vec<_> = log_store_records(&store.bucket)
+        .into_iter()
+        .map(|r| r.uri.unwrap())
+        .collect();
+    uris.sort();
+    assert_eq!(
+        uris,
+        [
+            "/absent?q=blue&n=2",
+            "/broken?q=blue&n=2",
+            "/idle?q=blue&n=2",
+            "/legacy?q=blue&api%6Bey=fixture&n=2"
+        ]
+    );
 }
