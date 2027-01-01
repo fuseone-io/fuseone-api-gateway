@@ -14,6 +14,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // PlanKinds are the gateway resources derived from plans, written by the
@@ -30,6 +31,9 @@ var (
 	// ErrProjectionStale: the access generation moved since the projection
 	// was read. It is discarded; read again.
 	ErrProjectionStale = errors.New("plan projection: the access generation moved since it was read")
+	// ErrProjectionBusy: the environment's locks were held past the
+	// projection's wait (SetProjectionLockWait); nothing is written.
+	ErrProjectionBusy = errors.New("plan projection: the environment is locked by another writer")
 	// ErrProjectionTooLarge: the projection is over budget. Nothing is
 	// stored and the previous projection gets no new generation.
 	ErrProjectionTooLarge = errors.New("plan projection: too large to serve")
@@ -419,11 +423,26 @@ func readProjectionIn(ctx context.Context, tx pgx.Tx, env uuid.UUID) (PlanProjec
 // stored anything: false when that generation is materialized already.
 // A generation that moved is ErrProjectionStale: nothing is written.
 func (r *PlanRepository) StoreProjection(ctx context.Context, p PlanProjection) (bool, error) {
+	stored, err := r.storeProjection(ctx, p)
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "55P03" { // lock_not_available
+		return false, fmt.Errorf("%w: %s", ErrProjectionBusy, p.Environment)
+	}
+	return stored, err
+}
+
+func (r *PlanRepository) storeProjection(ctx context.Context, p PlanProjection) (bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	if r.lockWait > 0 {
+		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`,
+			fmt.Sprintf("%dms", max(r.lockWait.Milliseconds(), 1))); err != nil {
+			return false, err
+		}
+	}
 
 	created, err := tx.Exec(ctx, `INSERT INTO gateway_config_revisions (environment_id)
 		SELECT id FROM environments WHERE id = $1 FOR KEY SHARE

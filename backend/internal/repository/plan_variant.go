@@ -58,19 +58,29 @@ func (r *PlanRepository) PlanVariant(ctx context.Context, env uuid.UUID) (PlanVa
 
 	// The resource order is part of the variant: the gateway uses the
 	// route index to break ties. Match SnapshotSince even on legacy routes.
-	rows, err := tx.Query(ctx, `SELECT kind, resource_id, value FROM gateway_resources
-        WHERE environment_id = $1 AND kind = ANY($2)
-        UNION ALL SELECT kind, resource_id, value FROM plan_projection_resources WHERE environment_id = $1
-        ORDER BY kind, resource_id`, env, allKinds())
+	// A bound route is stored as its stub: this stream gets the route,
+	// when both forms carry the same binding. Otherwise the stub goes and
+	// nothing is granted.
+	rows, err := tx.Query(ctx, `SELECT g.kind, g.resource_id, g.value, b.value FROM gateway_resources g
+        LEFT JOIN plan_bound_routes b ON b.environment_id = g.environment_id AND b.kind = g.kind AND b.resource_id = g.resource_id
+        WHERE g.environment_id = $1 AND g.kind = ANY($2)
+        UNION ALL SELECT kind, resource_id, value, NULL FROM plan_projection_resources WHERE environment_id = $1
+        ORDER BY 1, 2`, env, allKinds())
 	if err != nil {
 		return PlanVariant{}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var kind, id string
-		var value json.RawMessage
-		if err := rows.Scan(&kind, &id, &value); err != nil {
+		var value, real json.RawMessage
+		if err := rows.Scan(&kind, &id, &value, &real); err != nil {
 			return PlanVariant{}, err
+		}
+		if kind == "routes" {
+			var use bool
+			if value, use = boundRoute(value, real); !use {
+				v.Complete = false
+			}
 		}
 		out[kind] = append(out[kind], value)
 		if byID, derived := expected.Kinds[kind]; derived && v.Complete {
@@ -89,6 +99,25 @@ func (r *PlanRepository) PlanVariant(ctx context.Context, env uuid.UUID) (PlanVa
 	}
 	v.JSON, err = json.Marshal(out)
 	return v, err
+}
+
+// boundRoute is what a plans stream gets of a stored route and its bound
+// form (nil when none): the bound form when both carry one binding, the
+// stored one otherwise; false when they disagree.
+func boundRoute(stored, real json.RawMessage) (json.RawMessage, bool) {
+	var s, r struct {
+		PlanBinding json.RawMessage `json:"plan_binding"`
+	}
+	if json.Unmarshal(stored, &s) != nil {
+		return stored, false
+	}
+	if real == nil {
+		return stored, s.PlanBinding == nil
+	}
+	if json.Unmarshal(real, &r) != nil || s.PlanBinding == nil || !sameResource(s.PlanBinding, r.PlanBinding) {
+		return stored, false
+	}
+	return real, true
 }
 
 // Postgres jsonb can reorder object members and change whitespace. Keep

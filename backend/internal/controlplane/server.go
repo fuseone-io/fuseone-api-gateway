@@ -628,8 +628,15 @@ func (s *Server) Report(ctx context.Context, req *pb.ApplyReport) (*pb.ApplyAck,
 		a.Geoip = repository.GeoipInUse{Type: clipped(g.DatabaseType, 128), BuildEpoch: int64(min(g.BuildEpoch, 1<<62)),
 			SHA256: clipped(g.Sha256, 64)}
 	}
+	// What an adhered API's activation reads: the lease this stream
+	// confirms serving, if any.
+	var lease int64
+	if live.plan.accepts(req) {
+		lease = int64(req.Serving)
+	}
 	current, err := s.streams.Report(ctx, repository.StreamReport{Stream: live.id, DataPlane: dp.ID,
-		Environment: dp.EnvironmentID, Instance: live.instance, Addr: addr, WithID: req.Stream != "", Applied: a})
+		Environment: dp.EnvironmentID, Instance: live.instance, Addr: addr, WithID: req.Stream != "", Applied: a,
+		Lease: lease})
 	if errors.Is(err, repository.ErrUnsentRevision) {
 		return nil, status.Error(codes.FailedPrecondition, "revision not sent on this stream")
 	}
