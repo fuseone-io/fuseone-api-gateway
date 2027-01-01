@@ -406,6 +406,9 @@ struct Follower {
     known: u64,
     environment: String,
     received: Option<Snapshot>,
+    // On a plans Watch, a rejected delivery can have exactly the same
+    // counters as the snapshot retained for local certificate refreshes.
+    received_is_latest: bool,
     served: Option<Snapshot>,
     /// The gateway's own revision, counting what it served.
     revision: u64,
@@ -707,6 +710,7 @@ impl Follower {
         self.known = revision;
         self.environment = environment.to_string();
         self.received = Some(snapshot);
+        self.received_is_latest = true;
         self.generation = generation;
         self.lease = lease;
         let result = self.refresh().await;
@@ -774,7 +778,15 @@ impl Follower {
         let snapshot = self.compose.apply(received.clone()).await?;
         self.serving = self.known;
         metrics().control_plane_revision.set(self.known as i64);
-        if self.refused.as_ref().is_some_and(|(r, _)| *r <= self.known) {
+        // Only this delivery can withdraw its refusal, including a
+        // successful retry after compose failed. A new Watch after a
+        // restore can also legitimately deliver a lower revision.
+        let current = if self.plans {
+            self.received_is_latest
+        } else {
+            self.refused.as_ref().is_some_and(|(r, _)| *r <= self.known)
+        };
+        if current {
             self.refused = None;
         }
         // geoip-restriction is built only with a database: the first one
@@ -1209,6 +1221,7 @@ async fn watch(
                         if got && stream_id != snap.stream {
                             return (got, "stream identity changed".into());
                         }
+                        f.received_is_latest = false;
                         delivery = delivery.wrapping_add(1);
                         renewable = false;
                     }
@@ -1681,6 +1694,7 @@ pub(crate) fn start(
         known: 0,
         environment: String::new(),
         received: None,
+        received_is_latest: false,
         served: None,
         revision: 0,
         serving: 0,
@@ -2597,6 +2611,7 @@ mod tests {
             known: 0,
             environment: String::new(),
             received: None,
+            received_is_latest: false,
             served: None,
             revision: 0,
             serving: 0,
