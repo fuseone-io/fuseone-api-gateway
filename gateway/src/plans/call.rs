@@ -1058,6 +1058,41 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn review_p1_api_filter_logs_the_selected_ids() {
+        review_filter_log("api");
+    }
+
+    #[test]
+    fn review_p1_plan_filter_logs_the_selected_ids() {
+        review_filter_log("plan");
+    }
+
+    fn review_filter_log(layer: &str) {
+        let mut k = kinds();
+        let deny =
+            json!({"mode":"deny","rules":[{"id":"r1","methods":["GET"],"paths":["/orders/*"]}]});
+        if layer == "api" {
+            k.manifests[0]["filter"] = deny;
+        } else {
+            k.plans[0]["filter"] = deny;
+        }
+        let a = access_of(&k);
+        leased(&a);
+        let d = decision(&a, &mut with_key(KEY));
+        assert_eq!(d.decision, "deny_filter");
+        assert_eq!(d.reason, format!("{layer}_filter"));
+        assert!(!d.json().contains(KEY));
+        let log: Value = serde_json::from_str(&d.json()).unwrap();
+        assert_eq!(log["plan_id"], json!(GOLD));
+        assert_eq!(log["plan_revision"], json!(1));
+        assert_eq!(
+            (&log["subscription_id"], &log["application_id"]),
+            (&json!(SUB), &json!("00000000-0000-4000-8000-0000000000d1")),
+            "{layer} filter"
+        );
+    }
+
+    #[test]
     fn a_decision_never_carries_the_credential() {
         let a = access_of(&kinds());
         leased(&a);
