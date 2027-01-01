@@ -1847,7 +1847,23 @@
     "rollbackNotRecorded": "A publicação anterior do destino não foi registrada para esta promoção, então ela não pode ser revertida.",
     "rolledBackAt": "Revertida em {date}",
     "eventApi": "Event API",
-    "eventApiNamed": "Event API: {name}"
+    "eventApiNamed": "Event API: {name}",
+    "noDifferences": "Nenhuma diferença encontrada",
+    "plans": {
+      "title": "Planos",
+      "mode": "Modo de implantação",
+      "settings": "Configurações técnicas",
+      "revisions": "Revisões servidas",
+      "absent": "(não definido)",
+      "added": "servido a partir da revisão {revision}",
+      "removed": "deixa de ser servido (era a revisão {revision})",
+      "changed": "revisão {from} → {to}",
+      "modes": {
+        "plans": "Planos",
+        "legacy": "Legado",
+        "unknown": "Não registrado"
+      }
+    }
   },
   "secrets": {
     "title": "Segredos",
@@ -3388,7 +3404,9 @@
       "closeNowhere": "Nenhum ambiente o serve agora.",
       "confirmClose": "Encerrar o plano",
       "forbidden": "Seu papel não pode ler os planos desta API.",
-      "failed": "Não foi possível ler os planos."
+      "failed": "Não foi possível ler os planos.",
+      "closeChanged": "O plano mudou desde a sua confirmação. Confira onde ele é servido agora e confirme de novo.",
+      "stale": "Não foi possível ler de novo as revisões servidas: o que aparece pode estar desatualizado."
     },
     "actions": {
       "publish": "Publicar",

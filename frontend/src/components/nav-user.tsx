@@ -31,8 +31,10 @@ export function NavUser({ user }: { user: UserType | null }) {
   const t = useTranslations("navUser")
 
   const handleLogout = async () => {
+    // Before and after: a reply still on its way is dropped either way.
     discardIssuedPlanKeys()
     await api.logout()
+    discardIssuedPlanKeys()
     router.push("/login")
   }
 

@@ -1847,7 +1847,23 @@
     "rollbackNotRecorded": "The target's previous deployment was not recorded for this promotion, so it cannot be rolled back.",
     "rolledBackAt": "Rolled back {date}",
     "eventApi": "Event API",
-    "eventApiNamed": "Event API: {name}"
+    "eventApiNamed": "Event API: {name}",
+    "noDifferences": "No differences found",
+    "plans": {
+      "title": "Plans",
+      "mode": "Deployment mode",
+      "settings": "Technical settings",
+      "revisions": "Revisions served",
+      "absent": "(not set)",
+      "added": "served from revision {revision}",
+      "removed": "no longer served (was revision {revision})",
+      "changed": "revision {from} → {to}",
+      "modes": {
+        "plans": "Plans",
+        "legacy": "Legacy",
+        "unknown": "Not recorded"
+      }
+    }
   },
   "secrets": {
     "title": "Secrets",
@@ -3388,7 +3404,9 @@
       "closeNowhere": "No environment serves it now.",
       "confirmClose": "Close the plan",
       "forbidden": "Your role cannot read this API's plans.",
-      "failed": "The plans could not be read."
+      "failed": "The plans could not be read.",
+      "closeChanged": "The plan changed since you confirmed. Check where it is served now and confirm again.",
+      "stale": "The revisions served could not be read again: what is shown may be out of date."
     },
     "actions": {
       "publish": "Publish",
