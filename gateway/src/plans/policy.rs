@@ -811,4 +811,267 @@ mod tests {
         assert!(f.refuses("POST", "/a"));
         assert!(Filter::parse(&Value::Null, "filter").unwrap().is_none());
     }
+
+    #[test]
+    fn responses_reverse_the_flows_but_not_their_lists() {
+        let rewrite = |id: &str| json!({"id":id,"name":"response-rewrite","config":{"headers":{"set":{"x-winner":id}}}});
+        let k = with_flows(
+            json!([
+                flow(
+                    "outer",
+                    json!([]),
+                    json!([]),
+                    json!([]),
+                    json!([rewrite("first"), rewrite("last")])
+                ),
+                flow(
+                    "inner",
+                    json!([]),
+                    json!([]),
+                    json!([]),
+                    json!([rewrite("middle")])
+                )
+            ]),
+            json!([]),
+        );
+        let (status, mut ctx) = call(
+            &compiled(&k, json!({})),
+            "GET",
+            "/orders/1",
+            Some(KEY),
+            "10.0.0.1",
+        );
+        assert_eq!(status, 0);
+        let mut resp = crate::plugins::ResponseHeader::build(200, None).unwrap();
+        testutil::block_on(crate::pipeline::header_filters(
+            &testutil::Req::get("/orders/1").info(),
+            &mut resp,
+            &mut ctx,
+        ));
+        assert_eq!(resp.headers["x-winner"], "last");
+    }
+
+    #[test]
+    fn a_refusal_stops_the_request_list_before_later_rewrites() {
+        let k = with_flows(
+            json!([flow(
+                "f",
+                json!([]),
+                json!([]),
+                json!([
+                    {"id":"deny","name":"ip-restriction","config":{"blacklist":["10.0.0.1"]}},
+                    {"id":"later","name":"proxy-rewrite","config":{"headers":{"x-later":"yes"}}}
+                ]),
+                json!([])
+            )]),
+            json!([]),
+        );
+        let (status, ctx) = call(
+            &compiled(&k, json!({})),
+            "GET",
+            "/orders/1",
+            Some(KEY),
+            "10.0.0.1",
+        );
+        assert_eq!(status, 403);
+        assert!(ctx.set_headers.is_empty(), "{:?}", ctx.set_headers);
+    }
+
+    #[test]
+    fn plan_header_changes_observe_the_published_order() {
+        let k = with_flows(
+            json!([flow(
+                "f",
+                json!([]),
+                json!([]),
+                json!([
+                    {"id":"set","name":"proxy-rewrite","config":{"headers":{"set":{"X-Test":"first"},"add":{"X-Test":"second"}}}},
+                    {"id":"clear","name":"proxy-rewrite","config":{"headers":{"remove":["x-test"]}}}
+                ]),
+                json!([])
+            )]),
+            json!([]),
+        );
+        let (status, ctx) = call(
+            &compiled(&k, json!({})),
+            "GET",
+            "/orders/1",
+            Some(KEY),
+            "10.0.0.1",
+        );
+        assert_eq!(status, 0);
+        assert!(ctx.remove_headers.iter().any(|k| k == "x-test"));
+        assert!(ctx.set_headers.is_empty() && ctx.add_headers.is_empty());
+    }
+
+    #[test]
+    fn plan_headers_cannot_discard_an_instruction_or_replace_the_consumer() {
+        for headers in [
+            json!({"set":{"x-test":"ok"},"x-ignored":"lost"}),
+            json!({"remove":["bad name"]}),
+            json!({"set":{"X-Consumer-Username":"other"}}),
+            json!({"add":{"apikey":"other"}}),
+        ] {
+            let k = with_flows(
+                json!([flow(
+                    "f",
+                    json!([]),
+                    json!([]),
+                    json!([
+                        {"id":"p","name":"proxy-rewrite","config":{"headers":headers}}
+                    ]),
+                    json!([])
+                )]),
+                json!([]),
+            );
+            assert!(!compiled(&k, json!({})).access.ready(), "{headers}");
+        }
+    }
+
+    #[test]
+    fn plan_ids_include_filters_and_nested_rules() {
+        for id in ["mandatory", "nested"] {
+            let mut k = with_flows(
+                json!([flow(
+                    id,
+                    json!([]),
+                    json!([]),
+                    json!([
+                        {"id":"p","name":"resource-filtering","config":{"mode":"allow","rules":[{"id":"nested","paths":["/*"]}]}}
+                    ]),
+                    json!([])
+                )]),
+                json!([]),
+            );
+            k.plans[0]["filter"] =
+                json!({"mode":"allow","rules":[{"id":"mandatory","paths":["/*"]}]});
+            assert!(!compiled(&k, json!({})).access.ready(), "{id}");
+        }
+    }
+
+    #[test]
+    fn an_applicable_authentication_must_not_replace_a_plan_decision() {
+        for global in [true, false] {
+            let mut snapshot = snapshot_of(&kinds(), route(json!({})));
+            let auth = json!([{"id":"competing","plugins":{"key-auth":{}}}]);
+            if global {
+                snapshot.global_rules = serde_json::from_value(auth).unwrap();
+            } else {
+                snapshot.platform_flows = serde_json::from_value(auth).unwrap();
+            }
+            let c = crate::engine::compile(&snapshot, 1);
+            leased(&c.access);
+            assert_eq!(call(&c, "GET", "/orders/1", Some(KEY), "10.0.0.1").0, 503);
+        }
+    }
+
+    #[test]
+    fn an_unknown_setting_never_silently_changes_a_plan_policy() {
+        let mut p = limit("quota", 1);
+        p["config"]["window_typ"] = json!("sliding");
+        let k = with_flows(
+            json!([flow("f", json!([]), json!([]), json!([p]), json!([]))]),
+            json!([]),
+        );
+        assert!(!compiled(&k, json!({})).access.ready());
+    }
+
+    fn check_counter_scope(policy: Value) {
+        let flows = json!([
+            flow("main", json!([]), json!([]), json!([policy]), json!([])),
+            flow("other", json!(["HEAD"]), json!([]), json!([]), json!([]))
+        ]);
+        let mut k = with_flows(flows.clone(), flows);
+        let c = compiled(&k, json!({}));
+        let get = |c: &crate::engine::Compiled, key: Option<&str>, ip: &str| {
+            call(c, "GET", "/orders/1", key, ip).0
+        };
+        let a = "10.0.0.1";
+        let b = "10.0.0.2";
+        assert_eq!(get(&c, Some(KEY), a), 0);
+        assert_eq!(get(&c, None, a), 0);
+        let rotated = "fixture-rotated";
+        k.access[0]["keys"][0]["verifier"] = json!(crate::plans::verifier_of(rotated));
+        for plan in &mut k.plans[..2] {
+            plan["flows"].as_array_mut().unwrap().reverse();
+        }
+        let next = compiled(&k, json!({}));
+        assert_eq!(get(&next, Some(rotated), b), 429, "same subscription");
+        assert_eq!(get(&next, Some(KEY2), a), 0, "second application");
+        assert_eq!(get(&next, None, a), 429, "same address");
+        assert_eq!(get(&next, None, b), 0, "different address");
+        let mut snapshot = snapshot_of(&k, route(json!({})));
+        snapshot.access_environment = "other-environment".into();
+        let other = crate::engine::compile(&snapshot, 1);
+        leased(&other.access);
+        assert_eq!(get(&other, Some(rotated), a), 0, "different environment");
+        assert_eq!(get(&other, None, a), 0);
+    }
+
+    #[test]
+    fn both_local_limiters_keep_their_scope_across_rotation_and_reordering() {
+        check_counter_scope(limit("quota", 1));
+        check_counter_scope(
+            json!({"id":"rate","name":"limit-req","config":{"rate":0.01,"burst":0,"rejected_code":429}}),
+        );
+    }
+
+    #[test]
+    fn redis_receives_the_same_scope_across_rotation_and_reordering() {
+        let counts = std::sync::Mutex::new(std::collections::HashMap::<String, u64>::new());
+        let (host, port, seen) = crate::redis::fake::server(move |cmd| match cmd[0].as_str() {
+            "EVALSHA" => "-NOSCRIPT No matching script.\r\n".into(),
+            "EVAL" => {
+                let mut locked = counts.lock().unwrap();
+                let n = locked.entry(cmd[3].clone()).or_default();
+                *n += 1;
+                format!("*2\r\n:{n}\r\n:59000\r\n")
+            }
+            _ => "-ERR unexpected command\r\n".into(),
+        });
+        check_counter_scope(
+            json!({"id":"quota","name":"limit-count","config":{"count":1,"time_window":60,
+            "rejected_code":429,"policy":"redis","redis_host":host,"redis_port":port}}),
+        );
+        let sent = seen.lock().unwrap();
+        let keys: Vec<_> = sent
+            .iter()
+            .filter(|v| v[0] == "EVAL")
+            .map(|v| &v[3])
+            .collect();
+        assert_eq!(keys.len(), 8);
+        assert!(keys[0].contains(&format!("plan:{ENV}:{API}:{GOLD}:quota:")));
+        assert!(keys[0].ends_with(SUB));
+        assert!(keys[1].contains(&format!("plan:{ENV}:{API}:{FREE}:quota:")));
+        assert!(keys[1].ends_with("10.0.0.1"));
+    }
+
+    #[test]
+    fn an_unresolved_plan_password_does_not_confirm_the_set() {
+        let mut p = limit("quota", 1);
+        p["config"]["policy"] = json!("redis");
+        p["config"]["redis_host"] = json!("127.0.0.1");
+        p["config"]["redis_password"] = json!("$secret://vault/test/missing");
+        let k = with_flows(
+            json!([flow("f", json!([]), json!([]), json!([p]), json!([]))]),
+            json!([]),
+        );
+        let c = compiled(&k, json!({}));
+        assert!(!c.access.ready());
+        assert!(c.warnings.iter().all(|w| !w.contains("missing")));
+    }
+
+    #[test]
+    fn a_plan_window_must_fit_the_native_timer() {
+        for kind in ["fixed", "sliding"] {
+            let mut p = limit("quota", 1);
+            p["config"]["window_type"] = json!(kind);
+            p["config"]["time_window"] = json!(u64::MAX);
+            let k = with_flows(
+                json!([flow("f", json!([]), json!([]), json!([p]), json!([]))]),
+                json!([]),
+            );
+            assert!(!compiled(&k, json!({})).access.ready(), "{kind}");
+        }
+    }
 }

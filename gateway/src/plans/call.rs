@@ -803,4 +803,86 @@ pub(crate) mod tests {
             assert!(Binding::of(Some(&bad)).is_err(), "{bad}");
         }
     }
+
+    #[test]
+    fn only_one_origin_and_one_requested_method_make_a_preflight() {
+        let idle = access_of(&kinds());
+        for (origin, method) in [
+            ("", "GET"),
+            ("https://app", ""),
+            ("https://app", "GET, POST"),
+            ("bad origin", "GET"),
+            ("https://app/path", "GET"),
+        ] {
+            let mut r = request(
+                "OPTIONS",
+                "/orders/1",
+                &[
+                    ("origin", origin),
+                    ("access-control-request-method", method),
+                ],
+            );
+            assert_eq!(status(&decide(&idle, &mut r)), 503, "{origin:?} {method:?}");
+        }
+        for extra in [
+            ("origin", "https://app"),
+            ("access-control-request-method", "POST"),
+        ] {
+            let mut r = request(
+                "OPTIONS",
+                "/orders/1",
+                &[
+                    ("origin", "https://app"),
+                    ("access-control-request-method", "GET"),
+                    extra,
+                ],
+            );
+            assert_eq!(status(&decide(&idle, &mut r)), 503);
+        }
+        for origin in ["null", "https://app:443", "http://[::1]:8000"] {
+            let mut r = request(
+                "OPTIONS",
+                "/orders/1",
+                &[
+                    ("origin", origin),
+                    ("access-control-request-method", "PATCH"),
+                ],
+            );
+            assert!(matches!(decide(&idle, &mut r), Gate::Preflight));
+        }
+    }
+
+    #[test]
+    fn authorization_values_are_all_checked_or_all_passed_through() {
+        for mode in ["reserved", "passthrough"] {
+            let mut k = kinds();
+            k.manifests[0]["upstream_authorization"] = json!(mode);
+            let a = access_of(&k);
+            leased(&a);
+            for (values, bearer) in [
+                (vec![""], false),
+                (vec!["Basic test", ""], false),
+                (vec!["Basic test", "bEaReR token"], true),
+                (vec!["Bearer", "Basic test"], true),
+            ] {
+                let headers: Vec<_> = values.iter().map(|v| ("authorization", *v)).collect();
+                let mut r = request("GET", "/orders/1", &headers);
+                assert_eq!(
+                    status(&decide(&a, &mut r)),
+                    if mode == "reserved" && bearer {
+                        400
+                    } else {
+                        200
+                    }
+                );
+                let left: Vec<_> = r
+                    .headers
+                    .get_all("authorization")
+                    .iter()
+                    .map(|v| v.to_str().unwrap())
+                    .collect();
+                assert_eq!(left, if mode == "reserved" { vec![] } else { values });
+            }
+        }
+    }
 }
