@@ -203,6 +203,10 @@ struct Cached {
     unavailable_managers: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bound_consumers: Vec<BoundConsumer>,
+    /// The routes bound to plans and the plan kinds, which the cache keeps
+    /// out of `config`: there, each bound route is a stub that answers 503.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_state: Option<Box<RawValue>>,
     /// The access generation of the plan kinds in `config`, and the lease
     /// of this revision and generation: written with the configuration
     /// they are of, never apart from it.
@@ -257,6 +261,7 @@ impl Cached {
             &self.config,
             &self.unavailable_managers,
             &self.bound_consumers,
+            &self.plan_state,
             self.access_generation,
             &l.grant,
             l.received_at_unix_ms,
@@ -317,8 +322,16 @@ fn names_a_service(c: &serde_json::Value) -> bool {
 impl Cached {
     /// The configuration with the bound consumers in their places. Those
     /// whose binding names no service are left out.
+    #[cfg(test)]
     fn joined(&self) -> Result<String, String> {
-        if self.bound_consumers.is_empty() {
+        self.joined_with(true)
+    }
+
+    /// The configuration, with the bound routes and plan kinds in it when
+    /// `plans`: without them, the stubs are served.
+    fn joined_with(&self, plans: bool) -> Result<String, String> {
+        let with_plans = plans && self.plan_state.is_some();
+        if self.bound_consumers.is_empty() && !with_plans {
             return Ok(self.config.get().to_string());
         }
         let mut v: serde_json::Value =
@@ -326,6 +339,12 @@ impl Cached {
         let config = v
             .as_object_mut()
             .ok_or("the cached configuration is not an object")?;
+        if with_plans {
+            Self::merge_plans(config, self.plan_state()?)?;
+        }
+        if self.bound_consumers.is_empty() {
+            return Ok(v.to_string());
+        }
         let list = config
             .entry("consumers")
             .or_insert_with(|| serde_json::Value::Array(Vec::new()));
@@ -393,6 +412,197 @@ impl Cached {
         }
         self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
         self.bound_consumers = bound;
+        Ok(true)
+    }
+}
+
+/// What a stub keeps of a route bound to plans, as the control plane
+/// writes stubs: what selects the route's traffic, its identity, labels
+/// and binding.
+const STUB_MATCH: &[&str] = &[
+    "id",
+    "name",
+    "desc",
+    "uri",
+    "uris",
+    "host",
+    "hosts",
+    "methods",
+    "vars",
+    "remote_addr",
+    "remote_addrs",
+    "priority",
+    "status",
+    "filter_func",
+    "labels",
+    "plan_binding",
+];
+
+/// What makes a route reach something other than its own plugins.
+const STUB_REACH: &[&str] = &[
+    "service_id",
+    "upstream",
+    "upstream_id",
+    "plugin_config_id",
+    "script",
+];
+
+/// The kinds a data plane of an earlier version must not read.
+const PLAN_KINDS: &[&str] = &["plan_manifests", "plans", "plan_access"];
+
+/// The plugins of a stub: every call is answered with 503, so a gateway
+/// that does not enforce plans never reaches the API's backend, and the
+/// route's traffic never falls through to a broader route.
+fn stub_plugins() -> serde_json::Value {
+    serde_json::json!({"fault-injection": {"abort": {"http_status": 503,
+        "body": "{\"error_msg\":\"this API needs a gateway that enforces plans\"}"}}})
+}
+
+fn is_stub(route: &serde_json::Value) -> bool {
+    route.as_object().is_some_and(|r| {
+        STUB_REACH.iter().all(|k| !r.contains_key(*k)) && r.get("plugins") == Some(&stub_plugins())
+    })
+}
+
+/// The stub of a bound route: it matches what the route matches, with
+/// its service's hosts when it names none, and reaches nothing.
+fn plan_stub(
+    route: &serde_json::Map<String, serde_json::Value>,
+    services: &[serde_json::Value],
+) -> serde_json::Value {
+    let mut stub: serde_json::Map<String, serde_json::Value> = STUB_MATCH
+        .iter()
+        .filter_map(|k| route.get(*k).map(|v| (k.to_string(), v.clone())))
+        .collect();
+    if !route.contains_key("host") && !route.contains_key("hosts") {
+        let service = route.get("service_id").and_then(|id| {
+            services
+                .iter()
+                .find(|s| s.get("id").is_some_and(|sid| same_id(sid, id)))
+        });
+        for k in ["host", "hosts"] {
+            if let Some(v) = service.and_then(|s| s.get(k)) {
+                stub.insert(k.into(), v.clone());
+            }
+        }
+    }
+    stub.insert("plugins".into(), stub_plugins());
+    serde_json::Value::Object(stub)
+}
+
+/// Ids are written as strings or numbers.
+fn same_id(a: &serde_json::Value, b: &serde_json::Value) -> bool {
+    let text = |v: &serde_json::Value| match v {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    text(a).is_some_and(|a| Some(a) == text(b))
+}
+
+/// The part of a configuration that bound routes and plans are: kept in
+/// the cache apart from `config`.
+#[derive(Serialize, Deserialize, Default)]
+struct PlanState {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    routes: Vec<BoundRoute>,
+    #[serde(default, skip_serializing_if = "serde_json::Map::is_empty")]
+    kinds: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A route bound to plans and its place in the routes list, where
+/// `config` holds its stub.
+#[derive(Serialize, Deserialize)]
+struct BoundRoute {
+    index: usize,
+    route: serde_json::Value,
+}
+
+impl Cached {
+    fn plan_state(&self) -> Result<PlanState, String> {
+        match &self.plan_state {
+            Some(raw) => serde_json::from_str(raw.get()).map_err(|e| e.to_string()),
+            None => Ok(PlanState::default()),
+        }
+    }
+
+    /// Puts the bound routes in their places and the plan kinds back.
+    fn merge_plans(
+        config: &mut serde_json::Map<String, serde_json::Value>,
+        state: PlanState,
+    ) -> Result<(), String> {
+        const MISMATCH: &str = "the cached bound routes do not match the cached configuration";
+        if !state.routes.is_empty() {
+            let list = config
+                .get_mut("routes")
+                .and_then(|l| l.as_array_mut())
+                .ok_or(MISMATCH)?;
+            for b in state.routes {
+                let place = list.get_mut(b.index).ok_or(MISMATCH)?;
+                let same = is_stub(place)
+                    && matches!((place.get("id"), b.route.get("id")), (Some(a), Some(r)) if same_id(a, r));
+                if !same {
+                    return Err(MISMATCH.into());
+                }
+                *place = b.route;
+            }
+        }
+        for (k, v) in state.kinds {
+            config.entry(k).or_insert(v);
+        }
+        Ok(())
+    }
+
+    /// Moves the routes bound to plans written in `config` to
+    /// `plan_state`, leaving their stubs in their places, and the plan
+    /// kinds with them. Returns whether there were any.
+    fn separate_plans(&mut self) -> Result<bool, String> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(self.config.get()).map_err(|e| e.to_string())?;
+        let Some(config) = v.as_object_mut() else {
+            return Ok(false);
+        };
+        let bound = |r: &serde_json::Value| r.get("plan_binding").is_some() && !is_stub(r);
+        let routes = config
+            .get("routes")
+            .and_then(|l| l.as_array())
+            .is_some_and(|l| l.iter().any(bound));
+        let kinds = PLAN_KINDS.iter().any(|k| config.contains_key(*k));
+        if !routes && !kinds {
+            return Ok(false);
+        }
+        // What was split before goes back first: nothing is lost.
+        Self::merge_plans(config, self.plan_state()?)?;
+        let services = match config.get("services") {
+            Some(serde_json::Value::Array(s)) => s.clone(),
+            _ => Vec::new(),
+        };
+        let mut state = PlanState::default();
+        if let Some(list) = config.get_mut("routes").and_then(|l| l.as_array_mut()) {
+            for (index, r) in list.iter_mut().enumerate() {
+                if !bound(r) {
+                    continue;
+                }
+                let Some(route) = r.as_object() else {
+                    continue;
+                };
+                let stub = plan_stub(route, &services);
+                let route = std::mem::replace(r, stub);
+                state.routes.push(BoundRoute { index, route });
+            }
+        }
+        for k in PLAN_KINDS {
+            if let Some(kind) = config.remove(*k) {
+                state.kinds.insert(k.to_string(), kind);
+            }
+        }
+        self.plan_state = if state.routes.is_empty() && state.kinds.is_empty() {
+            None
+        } else {
+            let text = serde_json::to_string(&state).map_err(|e| e.to_string())?;
+            Some(RawValue::from_string(text).map_err(|e| e.to_string())?)
+        };
+        self.config = RawValue::from_string(v.to_string()).map_err(|e| e.to_string())?;
         Ok(true)
     }
 }
@@ -839,7 +1049,7 @@ impl Follower {
 
     /// Moves the cache of an earlier version to this version's form
     /// without serving it, as a start that serves it would: bound
-    /// consumers apart, credentials out. Follows no link, opens no special
+    /// consumers and routes bound to plans apart, credentials out. Follows no link, opens no special
     /// file, and removes nothing: a file it cannot rewrite stays as it was.
     /// Returns whether it rewrote the file.
     async fn migrate_cache(&self) -> Result<bool, String> {
@@ -851,7 +1061,8 @@ impl Follower {
         };
         const UNREADABLE: &str = "it is not a cache this version reads";
         let mut cached: Cached = serde_json::from_str(&text).map_err(|_| UNREADABLE)?;
-        let moved = cached.separate_bound().map_err(|_| UNREADABLE)?;
+        let moved = cached.separate_bound().map_err(|_| UNREADABLE)?
+            | cached.separate_plans().map_err(|_| UNREADABLE)?;
         let stripped = cached.strip_credentials().map_err(|_| UNREADABLE)?;
         if !(moved || stripped) {
             return Ok(false);
@@ -881,7 +1092,7 @@ impl Follower {
         // Older data planes wrote inline credentials, and bound consumers in
         // the configuration an earlier version reads. Migrate the file even
         // when the control plane is unavailable on the first start after upgrade.
-        let moved = cached.separate_bound()?;
+        let moved = cached.separate_bound()? | cached.separate_plans()?;
         let stripped = cached.strip_credentials()?;
         if moved || stripped {
             if let Err(e) = persist_cache(&path, &cached, TmpFile::Replace).await {
@@ -893,7 +1104,7 @@ impl Follower {
                         Err(r) => format!("it could not be removed ({r}): remove it before starting an earlier version"),
                     };
                     return Err(format!(
-                        "{}: a cache of an earlier version holds bound consumers and could not be rewritten ({e}); {removed}",
+                        "{}: a cache of an earlier version holds bound consumers or routes bound to plans and could not be rewritten ({e}); {removed}",
                         path.display()
                     ));
                 }
@@ -909,7 +1120,7 @@ impl Follower {
                 cached.revision, cached.unavailable_managers.len()
             );
         }
-        let config = cached.joined()?;
+        let config = cached.joined_with(self.plans)?;
         let lease = cached.lease.clone().filter(|_| self.plans).and_then(|l| {
             if l.grant.pair()
                 != (Pair {
@@ -1005,8 +1216,9 @@ impl Cached {
 /// credentials of secret managers are left out: a data plane restarted
 /// while the control plane is away serves the cache, but its managers
 /// fetch nothing until the control plane sends them again. The bound
-/// consumers are kept apart from `config`, out of an earlier version's
-/// reach.
+/// consumers, the routes bound to plans and the plan kinds are kept apart
+/// from `config`, out of an earlier version's reach: there, each bound
+/// route is a stub that answers 503.
 async fn write_cache(
     path: &std::path::Path,
     revision: u64,
@@ -1021,10 +1233,12 @@ async fn write_cache(
         config: RawValue::from_string(config.to_owned()).map_err(|e| e.to_string())?,
         unavailable_managers: BTreeSet::new(),
         bound_consumers: Vec::new(),
+        plan_state: None,
         access_generation,
         lease: None,
     };
     cached.separate_bound()?;
+    cached.separate_plans()?;
     cached.strip_credentials()?;
     cached.lease = lease.and_then(|(l, node)| cached.bind(l, node));
     persist_cache(path, &cached, TmpFile::Replace).await?;
@@ -2953,6 +3167,7 @@ mod tests {
                 {"username": "app"}, {"username": "app2"}
             ]})),
             unavailable_managers: BTreeSet::new(),
+            plan_state: None,
             bound_consumers: vec![
                 BoundConsumer {
                     index: 1,
@@ -3006,6 +3221,7 @@ mod tests {
             .unwrap(),
             unavailable_managers: BTreeSet::new(),
             bound_consumers: Vec::new(),
+            plan_state: None,
             access_generation: 0,
             lease: None,
         };
@@ -4055,6 +4271,149 @@ mod tests {
                 start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
             assert_eq!(served(&store), ["a"]);
             assert!(grant(&store).is_none());
+        }
+
+        const DEPLOYMENT: &str = "00000000-0000-4000-8000-0000000000f1";
+
+        /// `leased`, with route `a` bound to the API (and on a service
+        /// that gives it its hosts), next to an unbound route `b`.
+        fn bound_leased(revision: u64, generation: u64) -> ConfigSnapshot {
+            let mut snap = leased(revision, generation);
+            let mut config: serde_json::Value = serde_json::from_slice(&snap.config).unwrap();
+            config["services"] = serde_json::json!([{"id": "svc", "hosts": ["orders.test"],
+                "upstream": {"type": "roundrobin", "nodes": {"127.0.0.1:2": 1}}}]);
+            config["routes"] = serde_json::json!([
+                {"id": "a", "uri": "/orders", "methods": ["GET"], "service_id": "svc",
+                    "plugins": {"proxy-rewrite": {"uri": "/internal"}},
+                    "plan_binding": {"api_id": API, "deployment_id": DEPLOYMENT,
+                        "deployment_revision": 1}},
+                {"id": "b", "uri": "/b",
+                    "upstream": {"type": "roundrobin", "nodes": {"127.0.0.1:1": 1}}}
+            ]);
+            snap.config = serde_json::to_vec(&config).unwrap();
+            snap
+        }
+
+        /// The service, whether it reaches a backend, and the plugins of a
+        /// served route.
+        fn served_route(store: &Store, id: &str) -> (Option<String>, bool, Vec<&'static str>) {
+            let snap = store.load();
+            let r = snap
+                .routes
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("route {id} is not served"));
+            let plugins = r.plugins.iter().map(|p| p.name()).collect();
+            (r.service_id.clone(), r.balancer.is_some(), plugins)
+        }
+
+        /// What an earlier version reads in the cache: stubs only.
+        fn assert_earlier_reads_stubs(text: &str) {
+            let earlier: EarlierCache = serde_json::from_str(text).unwrap();
+            let config: serde_json::Value = serde_json::from_str(earlier.config.get()).unwrap();
+            for kind in ["plan_manifests", "plans", "plan_access"] {
+                assert!(config.get(kind).is_none(), "{kind} in config: {config}");
+            }
+            let routes = config["routes"].as_array().unwrap();
+            assert_eq!(routes.len(), 2);
+            let a = &routes[0];
+            assert_eq!(a["id"], "a");
+            assert_eq!(a["uri"], "/orders");
+            assert_eq!(a["methods"], serde_json::json!(["GET"]));
+            assert_eq!(a["hosts"], serde_json::json!(["orders.test"]));
+            for reach in ["service_id", "upstream", "upstream_id", "plugin_config_id"] {
+                assert!(a.get(reach).is_none(), "the stub keeps {reach}: {a}");
+            }
+            let plugins = a["plugins"].as_object().unwrap();
+            assert_eq!(plugins.len(), 1, "{a}");
+            assert_eq!(plugins["fault-injection"]["abort"]["http_status"], 503);
+            assert!(
+                routes[1].get("upstream").is_some(),
+                "route b is kept as it is"
+            );
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn the_cache_keeps_bound_routes_and_plan_kinds_out_of_an_earlier_versions_reach() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(bound_leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            cp.next_report();
+            assert!(served_route(&store, "a").0.is_some());
+            let text = std::fs::read_to_string(pki.path("cache.json")).unwrap();
+            assert_earlier_reads_stubs(&text);
+
+            // This version, restarted offline, serves the real route and
+            // takes the lease of the configuration as it received it.
+            let live = grant(&store).unwrap();
+            let store =
+                start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
+            let (service, reaches, plugins) = served_route(&store, "a");
+            assert_eq!(service.as_deref(), Some("svc"));
+            assert!(reaches && plugins.contains(&"proxy-rewrite"), "{plugins:?}");
+            assert_eq!(grant(&store).as_ref(), Some(&live));
+            assert!(store.load().access.admits_now());
+        }
+
+        #[test]
+        #[cfg(target_os = "linux")]
+        fn a_gateway_that_does_not_enforce_plans_serves_the_stubs_of_the_cache() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(bound_leased(7, 3)));
+            let _store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            cp.next_report();
+
+            let store =
+                start_dp(pki.data_plane(&closed_port(), Duration::from_millis(500))).unwrap();
+            let (service, reaches, plugins) = served_route(&store, "a");
+            assert!(service.is_none() && !reaches, "{plugins:?}");
+            assert_eq!(plugins, ["fault-injection"]);
+            assert!(served_route(&store, "b").1);
+        }
+
+        #[test]
+        fn a_plans_cache_with_bound_routes_in_config_is_split_before_it_is_served() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let config: serde_json::Value =
+                serde_json::from_slice(&bound_leased(7, 3).config).unwrap();
+            let cached = serde_json::json!({"revision": 7, "environment": "prod",
+                "config": config, "access_generation": 3});
+            std::fs::write(&path, cached.to_string()).unwrap();
+            let store =
+                start_dp(announcing(&pki, &closed_port(), Duration::from_millis(500))).unwrap();
+            assert_eq!(served_route(&store, "a").0.as_deref(), Some("svc"));
+            assert_earlier_reads_stubs(&std::fs::read_to_string(&path).unwrap());
+        }
+
+        #[test]
+        fn a_stub_sent_as_is_stays_a_stub_and_a_mismatched_saved_route_is_refused() {
+            let config = serde_json::json!({"services": [{"id": "svc", "hosts": ["h"]}],
+                "routes": [{"id": "a", "uri": "/orders", "service_id": "svc",
+                    "plan_binding": {"api_id": API}}]});
+            let cache_of = |config: &str| Cached {
+                revision: 1,
+                environment: "prod".into(),
+                config: RawValue::from_string(config.to_owned()).unwrap(),
+                unavailable_managers: BTreeSet::new(),
+                bound_consumers: Vec::new(),
+                plan_state: None,
+                access_generation: 0,
+                lease: None,
+            };
+            let mut cached = cache_of(&config.to_string());
+            assert!(cached.separate_plans().unwrap());
+            let stubbed = cached.config.get().to_string();
+            // A stub is not moved again.
+            let mut again = cache_of(&stubbed);
+            assert!(!again.separate_plans().unwrap());
+            assert!(again.plan_state.is_none());
+            // A saved route whose place holds another route is not served.
+            let mut v: serde_json::Value = serde_json::from_str(&stubbed).unwrap();
+            v["routes"][0]["id"] = serde_json::json!("other");
+            cached.config = RawValue::from_string(v.to_string()).unwrap();
+            assert!(cached.joined().is_err());
         }
 
         fn review_cache(pki: &Pki) -> serde_json::Value {
