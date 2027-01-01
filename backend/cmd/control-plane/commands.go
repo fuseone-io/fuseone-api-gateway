@@ -304,8 +304,11 @@ func serve(ctx context.Context, args []string, out io.Writer) error {
 	// the projector keeps each environment's projection up, on every
 	// replica (a stale projection is never stored).
 	plans := repository.NewPlanRepository(pool)
-	server.Plans = controlplane.OpenedPlans(plans, sealer,
-		func(m string) { logger.Warn("certificate key not streamed", zap.String("why", m)) })
+	// An environment's streams share its variant reads: one full read
+	// for the streams notified of a change, and for renewals close to it.
+	server.Plans = controlplane.SharedPlans(controlplane.OpenedPlans(plans, sealer,
+		func(m string) { logger.Warn("certificate key not streamed", zap.String("why", m)) }),
+		controlplane.DefaultVariantFreshness)
 	projector := controlplane.NewPlanProjector(plans, time.Second, logger)
 	// The GeoIP database: downloaded from MaxMind as the console set it up,
 	// kept in Postgres, streamed to every data plane.
