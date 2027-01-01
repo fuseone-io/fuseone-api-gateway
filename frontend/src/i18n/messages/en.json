@@ -584,7 +584,8 @@
         }
       },
       "partlyHealthy": "Partly healthy",
-      "partlyHealthyCount": "{count} partly healthy"
+      "partlyHealthyCount": "{count} partly healthy",
+      "plansMenu": "Plans"
     }
   },
   "monitoring": {
@@ -3304,5 +3305,177 @@
     "deleteFailed": "Could not delete the list",
     "deleteTitle": "Delete this list?",
     "deleteConfirm": "Lists a policy still names cannot be deleted: remove the reference first."
+  },
+  "apiPlans": {
+    "title": "Plans",
+    "titleOf": "Plans of {name}",
+    "description": "Who may call this API and how, and how its plans show in the developer portal.",
+    "back": "Back to the API",
+    "failed": "Failed to load the plans",
+    "loading": "Loading...",
+    "cancel": "Cancel",
+    "tabs": {
+      "security": "Security and access",
+      "offer": "Portal offer"
+    },
+    "adhesion": {
+      "title": "Plans protection",
+      "states": {
+        "none": "Not adhered",
+        "transition": "In transition",
+        "active": "Active"
+      },
+      "describe": {
+        "none": "Calls to this API are not decided by its plans in this environment.",
+        "transition": "Its plans decide every call. Gateways that have not confirmed the protection answer 503 on its routes.",
+        "active": "Every gateway serving this environment enforces its plans."
+      },
+      "activate": "Activate plans",
+      "adhere": "Adhere",
+      "confirm": "Deploy under plans",
+      "activateTitle": "Activate plans in this environment",
+      "adhereTitle": "Deploy this API under its plans",
+      "activateDescription": "This is the environment's first API under plans. Deploying it activates plans here.",
+      "adhereDescription": "Deploys this API's definition in plans mode. From then on its plans decide every call to its routes.",
+      "retired": "Traffic nodes out of the gateways' view were taken out of traffic",
+      "retiredHelp": "The list of connected gateways cannot prove what serves the environment. A node out of view keeps the routes as it last received them.",
+      "window": "Offline window (seconds)",
+      "windowHelp": "How long a gateway keeps enforcing plans without the control plane, from 300 to 86400 seconds.",
+      "notReady": "These gateways serve the environment without enforcing plans. Retire or update them first:",
+      "waiting": "Waiting for",
+      "noGateway": "Environment",
+      "reasons": {
+        "no_serving_node": "no gateway serves the environment",
+        "legacy_gateway": "does not enforce plans",
+        "behind_target": "serves an earlier revision",
+        "no_lease": "has not confirmed the protection",
+        "undeclared_control_plane": "served by a control plane that records no streams"
+      },
+      "activated": "Plans activated in this environment",
+      "adhered": "API deployed under its plans"
+    },
+    "plans": {
+      "title": "Plans",
+      "new": "New plan",
+      "empty": "No plans yet",
+      "slug": "Slug",
+      "name": "Name",
+      "security": "Security",
+      "validation": "Subscriptions",
+      "status": "Status",
+      "revision": "Revision",
+      "create": "Create plan",
+      "securityOptions": {
+        "api_key": "API key",
+        "keyless": "Keyless"
+      },
+      "validationOptions": {
+        "manual": "Approved by hand",
+        "auto": "Approved automatically"
+      },
+      "statuses": {
+        "staging": "Staging",
+        "published": "Published",
+        "deprecated": "Deprecated",
+        "closed": "Closed"
+      },
+      "openAccessHelp": "Automatic approval and publishing a keyless plan need the open access permission."
+    },
+    "actions": {
+      "publish": "Publish",
+      "deprecate": "Deprecate",
+      "close": "Close"
+    },
+    "toasts": {
+      "created": "Plan created",
+      "publish": "Plan published",
+      "deprecate": "Plan deprecated",
+      "close": "Plan closed"
+    },
+    "subscriptions": {
+      "title": "Subscriptions in this environment",
+      "empty": "No subscriptions in this environment",
+      "application": "Application",
+      "plan": "Plan",
+      "status": "Status",
+      "request": "Subscribe",
+      "selectPlan": "Plan",
+      "selectApplication": "Application",
+      "approve": "Approve",
+      "reject": "Reject",
+      "pause": "Pause",
+      "resume": "Resume",
+      "close": "Close",
+      "statuses": {
+        "pending": "Pending",
+        "accepted": "Accepted",
+        "paused": "Paused",
+        "rejected": "Rejected",
+        "closed": "Closed"
+      },
+      "toasts": {
+        "requested": "Subscription requested",
+        "approve": "Subscription approved",
+        "reject": "Subscription rejected",
+        "pause": "Subscription paused",
+        "resume": "Subscription resumed",
+        "close": "Subscription closed"
+      }
+    },
+    "keys": {
+      "issue": "Issue key",
+      "manage": "Keys",
+      "rotate": "Rotate key",
+      "done": "Done",
+      "title": "API key",
+      "once": "Copy this key now. It is shown only once and cannot be read again.",
+      "copy": "Copy",
+      "copied": "Key copied",
+      "exists": "This subscription already has a key. Rotate it from Keys.",
+      "manageTitle": "Keys",
+      "manageDescription": "Only the last characters of each key are shown.",
+      "none": "No keys",
+      "hint": "Key",
+      "created": "Created",
+      "state": "State",
+      "revoke": "Revoke",
+      "revoked": "Key revoked",
+      "activeState": "Active",
+      "graceState": "In grace",
+      "revokedState": "Revoked"
+    },
+    "offer": {
+      "description": "How this plan shows in the developer portal.",
+      "name": "Name",
+      "text": "Description",
+      "characteristics": "Characteristics",
+      "characteristicsHelp": "One per line.",
+      "save": "Save offer",
+      "saved": "Offer saved",
+      "empty": "No plans to offer"
+    }
+  },
+  "planApplications": {
+    "title": "Applications",
+    "description": "What subscribes to an API's plans. Consumers, the earlier model, have their own pages.",
+    "new": "New application",
+    "newDescription": "An application belongs to whoever creates it.",
+    "empty": "No applications yet",
+    "slug": "Slug",
+    "name": "Name",
+    "descriptionLabel": "Description",
+    "status": "Status",
+    "create": "Create application",
+    "cancel": "Cancel",
+    "archive": "Archive",
+    "archiveConfirm": "Archive",
+    "archiveTitle": "Archive application",
+    "archiveDescription": "Archive {name}? Its subscriptions are closed and its keys revoked.",
+    "created": "Application created",
+    "archived": "Application archived",
+    "statuses": {
+      "active": "Active",
+      "archived": "Archived"
+    }
   }
 }

@@ -80,7 +80,11 @@ export function isConflict(err: unknown): boolean {
  * answers stay valid across an environment switch (API tokens: losing the
  * answer to a creation would lose the token, shown that once).
  */
-type RequestScope = "environment" | "account"
+// environment: sent with the active environment, and dropped at a switch.
+// account: sent without one. environment-kept: sent with the active
+// environment, and kept across a switch: its answer holds what is shown
+// once (an issued key).
+type RequestScope = "environment" | "account" | "environment-kept"
 
 async function request<T>(
   path: string,
@@ -99,7 +103,7 @@ async function request<T>(
   }
 
   const scoped = scope === "environment"
-  const envId = scoped ? activeEnvironmentId() : null
+  const envId = scope !== "account" ? activeEnvironmentId() : null
   const generation = environmentGeneration()
   const switched = scoped ? environmentSignal() : undefined
   if (envId) {
@@ -175,6 +179,17 @@ function subscriptionTransition(path: string, body?: string): Promise<import("@/
     planSyncFailed: r.plan_sync_failed ?? 0,
     planLeftManual: r.plan_left_manual ?? 0,
   }))
+}
+
+// A strong ETag is the version, quoted.
+function ifMatch(version: number): Record<string, string> {
+  return { "If-Match": `"${version}"` }
+}
+
+function planAction(apiId: string, planId: string, action: "publish" | "deprecate" | "close", version: number) {
+  return request<{ data: import("@/types/plans").Plan }>(
+    `/api/v1/apis/${encodeURIComponent(apiId)}/plans/${encodeURIComponent(planId)}/${action}`,
+    { method: "POST", headers: ifMatch(version) }, undefined, "account").then((r) => r.data)
 }
 
 export const api = {
@@ -845,6 +860,64 @@ export const api = {
       undefined,
       "account",
     ).then((r) => r.data),
+
+  // ---- plans (/api/v1): an API's plans, applications, subscriptions, keys.
+  // A change sends the version it was made on as If-Match.
+  listPlans: (apiId: string) =>
+    request<{ data: import("@/types/plans").Plan[] }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/plans`, {}, undefined, "account").then((r) => r.data),
+  createPlan: (apiId: string, body: Record<string, unknown>) =>
+    request<{ data: import("@/types/plans").Plan }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/plans`, { method: "POST", body: JSON.stringify(body) },
+      undefined, "account").then((r) => r.data),
+  patchPlan: (apiId: string, planId: string, version: number, body: Record<string, unknown>) =>
+    request<{ data: import("@/types/plans").Plan }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/plans/${encodeURIComponent(planId)}`,
+      { method: "PATCH", body: JSON.stringify(body), headers: ifMatch(version) }, undefined, "account").then((r) => r.data),
+  publishPlan: (apiId: string, planId: string, version: number) => planAction(apiId, planId, "publish", version),
+  deprecatePlan: (apiId: string, planId: string, version: number) => planAction(apiId, planId, "deprecate", version),
+  closePlan: (apiId: string, planId: string, version: number) => planAction(apiId, planId, "close", version),
+  listPlanApplications: () =>
+    request<{ data: import("@/types/plans").PlanApplication[] }>("/api/v1/applications", {}, undefined, "account")
+      .then((r) => r.data),
+  createPlanApplication: (body: { slug: string; name: string; description: string }) =>
+    request<{ data: import("@/types/plans").PlanApplication }>("/api/v1/applications",
+      { method: "POST", body: JSON.stringify(body) }, undefined, "account").then((r) => r.data),
+  archivePlanApplication: (id: string, version: number) =>
+    request<{ data: import("@/types/plans").PlanApplication }>(
+      `/api/v1/applications/${encodeURIComponent(id)}/archive`,
+      { method: "POST", headers: ifMatch(version) }, undefined, "account").then((r) => r.data),
+  listPlanSubscriptions: (filter: { api_id?: string; plan_id?: string; application_id?: string; status?: string }) => {
+    const qs = new URLSearchParams(Object.entries(filter).filter((e): e is [string, string] => !!e[1])).toString()
+    return request<{ data: import("@/types/plans").PlanSubscription[] }>(
+      `/api/v1/plan-subscriptions${qs ? `?${qs}` : ""}`).then((r) => r.data)
+  },
+  requestPlanSubscription: (body: { plan_id: string; application_id: string }) =>
+    request<{ data: import("@/types/plans").PlanSubscription }>("/api/v1/plan-subscriptions",
+      { method: "POST", body: JSON.stringify(body) }).then((r) => r.data),
+  decidePlanSubscription: (id: string, action: import("@/types/plans").SubscriptionAction, version: number) =>
+    request<{ data: import("@/types/plans").PlanSubscription }>(
+      `/api/v1/plan-subscriptions/${encodeURIComponent(id)}/${action}`,
+      { method: "POST", headers: ifMatch(version) }).then((r) => r.data),
+  listPlanKeys: (subscriptionId: string) =>
+    request<{ data: import("@/types/plans").PlanKey[] }>(
+      `/api/v1/plan-subscriptions/${encodeURIComponent(subscriptionId)}/keys`).then((r) => r.data),
+  issuePlanKey: (subscriptionId: string, version: number, body: { rotate: boolean }) =>
+    request<{ data: import("@/types/plans").IssuedPlanKey }>(
+      `/api/v1/plan-subscriptions/${encodeURIComponent(subscriptionId)}/keys`,
+      { method: "POST", body: JSON.stringify(body), headers: ifMatch(version) }, undefined, "environment-kept")
+      .then((r) => r.data),
+  revokePlanKey: (keyId: string, reason = "") =>
+    request<{ data: import("@/types/plans").PlanKey }>(
+      `/api/v1/plan-keys/${encodeURIComponent(keyId)}/revoke`,
+      { method: "POST", body: JSON.stringify({ reason }) }).then((r) => r.data),
+  getApiAdhesion: (apiId: string) =>
+    request<{ data: import("@/types/plans").ApiAdhesion }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/adhesion`).then((r) => r.data),
+  adhereApi: (apiId: string, body: import("@/types/plans").AdhereRequest) =>
+    request<{ data: import("@/types/plans").ApiAdhesion }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/adhesion`,
+      { method: "POST", body: JSON.stringify(body) }, undefined, "environment-kept").then((r) => r.data),
 
   revokeApiToken: (id: string) =>
     request<{ data: import("@/types/api-token").ApiToken }>(

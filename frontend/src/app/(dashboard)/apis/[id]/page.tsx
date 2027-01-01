@@ -7,7 +7,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { useRouter, useParams } from "next/navigation"
 import { toast } from "sonner"
 import { useTranslations } from "next-intl"
-import { Activity, ArrowRightLeft, BarChart3, Bug, Eye, Heart, Save, Rocket, Clock, Download, Copy, AlertTriangle, Ban, Globe, Route, X, PenLine, Users, Store, MoreHorizontal } from "lucide-react"
+import { Activity, ArrowRightLeft, BarChart3, Bug, Eye, Heart, Save, Rocket, Clock, Download, Copy, AlertTriangle, Ban, Globe, Route, X, PenLine, Users, Store, MoreHorizontal, CreditCard } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { Switch } from "@/components/ui/switch"
@@ -544,6 +544,10 @@ export default function ApiDetailPage() {
                   Debug Logs
                 </DropdownMenuItem>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => router.push(`/apis/${id}/plans`)}>
+                  <CreditCard className="mr-2 h-4 w-4" />
+                  {t("detail.plansMenu")}
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={() => router.push(`/apis/${id}/subscriptions`)}>
                   <Users className="mr-2 h-4 w-4" />
                   Subscribers
@@ -674,6 +678,10 @@ export default function ApiDetailPage() {
               <DropdownMenuItem onClick={() => router.push(`/apis/${id}/debug`)}>
                 <Bug className="mr-2 h-4 w-4" />
                 Debug Logs
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => router.push(`/apis/${id}/plans`)}>
+                <CreditCard className="mr-2 h-4 w-4" />
+                {t("detail.plansMenu")}
               </DropdownMenuItem>
               <DropdownMenuItem onClick={() => router.push(`/apis/${id}/subscriptions`)}>
                 <Users className="mr-2 h-4 w-4" />

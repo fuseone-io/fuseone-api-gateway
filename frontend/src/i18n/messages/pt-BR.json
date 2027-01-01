@@ -584,7 +584,8 @@
         }
       },
       "partlyHealthy": "Parcialmente saudável",
-      "partlyHealthyCount": "{count} parcialmente saudáveis"
+      "partlyHealthyCount": "{count} parcialmente saudáveis",
+      "plansMenu": "Planos"
     }
   },
   "monitoring": {
@@ -3304,5 +3305,177 @@
     "deleteFailed": "Não foi possível excluir a lista",
     "deleteTitle": "Excluir esta lista?",
     "deleteConfirm": "Listas que uma política ainda cita não podem ser excluídas: remova a referência antes."
+  },
+  "apiPlans": {
+    "title": "Planos",
+    "titleOf": "Planos de {name}",
+    "description": "Quem pode chamar esta API e como, e como os planos aparecem no portal do desenvolvedor.",
+    "back": "Voltar para a API",
+    "failed": "Falha ao carregar os planos",
+    "loading": "Carregando...",
+    "cancel": "Cancelar",
+    "tabs": {
+      "security": "Segurança e acesso",
+      "offer": "Oferta no portal"
+    },
+    "adhesion": {
+      "title": "Proteção por planos",
+      "states": {
+        "none": "Sem adesão",
+        "transition": "Em transição",
+        "active": "Ativa"
+      },
+      "describe": {
+        "none": "As chamadas a esta API não são decididas pelos planos neste ambiente.",
+        "transition": "Os planos decidem cada chamada. Os gateways que ainda não confirmaram a proteção respondem 503 nas rotas.",
+        "active": "Todos os gateways que atendem este ambiente aplicam os planos."
+      },
+      "activate": "Ativar planos",
+      "adhere": "Aderir",
+      "confirm": "Implantar sob os planos",
+      "activateTitle": "Ativar planos neste ambiente",
+      "adhereTitle": "Implantar esta API sob os planos",
+      "activateDescription": "Esta é a primeira API sob planos do ambiente. Implantá-la ativa os planos aqui.",
+      "adhereDescription": "Implanta a definição desta API em modo planos. Daí em diante, os planos decidem cada chamada às rotas.",
+      "retired": "Os nós de tráfego fora da visão dos gateways foram retirados do tráfego",
+      "retiredHelp": "A lista de gateways conectados não prova o que atende o ambiente. Um nó fora da visão mantém as rotas como as recebeu por último.",
+      "window": "Janela offline (segundos)",
+      "windowHelp": "Por quanto tempo um gateway continua aplicando os planos sem o control plane, de 300 a 86400 segundos.",
+      "notReady": "Estes gateways atendem o ambiente sem aplicar planos. Retire-os ou atualize-os antes:",
+      "waiting": "Aguardando",
+      "noGateway": "Ambiente",
+      "reasons": {
+        "no_serving_node": "nenhum gateway atende o ambiente",
+        "legacy_gateway": "não aplica planos",
+        "behind_target": "atende uma revisão anterior",
+        "no_lease": "ainda não confirmou a proteção",
+        "undeclared_control_plane": "atendido por um control plane que não registra streams"
+      },
+      "activated": "Planos ativados neste ambiente",
+      "adhered": "API implantada sob os planos"
+    },
+    "plans": {
+      "title": "Planos",
+      "new": "Novo plano",
+      "empty": "Nenhum plano ainda",
+      "slug": "Slug",
+      "name": "Nome",
+      "security": "Segurança",
+      "validation": "Assinaturas",
+      "status": "Status",
+      "revision": "Revisão",
+      "create": "Criar plano",
+      "securityOptions": {
+        "api_key": "Chave de API",
+        "keyless": "Sem chave"
+      },
+      "validationOptions": {
+        "manual": "Aprovadas manualmente",
+        "auto": "Aprovadas automaticamente"
+      },
+      "statuses": {
+        "staging": "Em preparação",
+        "published": "Publicado",
+        "deprecated": "Depreciado",
+        "closed": "Encerrado"
+      },
+      "openAccessHelp": "A aprovação automática e a publicação de um plano sem chave exigem a permissão de acesso aberto."
+    },
+    "actions": {
+      "publish": "Publicar",
+      "deprecate": "Depreciar",
+      "close": "Encerrar"
+    },
+    "toasts": {
+      "created": "Plano criado",
+      "publish": "Plano publicado",
+      "deprecate": "Plano depreciado",
+      "close": "Plano encerrado"
+    },
+    "subscriptions": {
+      "title": "Assinaturas neste ambiente",
+      "empty": "Nenhuma assinatura neste ambiente",
+      "application": "Aplicação",
+      "plan": "Plano",
+      "status": "Status",
+      "request": "Assinar",
+      "selectPlan": "Plano",
+      "selectApplication": "Aplicação",
+      "approve": "Aprovar",
+      "reject": "Recusar",
+      "pause": "Pausar",
+      "resume": "Retomar",
+      "close": "Encerrar",
+      "statuses": {
+        "pending": "Pendente",
+        "accepted": "Aceita",
+        "paused": "Pausada",
+        "rejected": "Recusada",
+        "closed": "Encerrada"
+      },
+      "toasts": {
+        "requested": "Assinatura solicitada",
+        "approve": "Assinatura aprovada",
+        "reject": "Assinatura recusada",
+        "pause": "Assinatura pausada",
+        "resume": "Assinatura retomada",
+        "close": "Assinatura encerrada"
+      }
+    },
+    "keys": {
+      "issue": "Emitir chave",
+      "manage": "Chaves",
+      "rotate": "Girar chave",
+      "done": "Concluir",
+      "title": "Chave de API",
+      "once": "Copie esta chave agora. Ela é mostrada uma única vez e não pode ser lida de novo.",
+      "copy": "Copiar",
+      "copied": "Chave copiada",
+      "exists": "Esta assinatura já tem uma chave. Gire-a em Chaves.",
+      "manageTitle": "Chaves",
+      "manageDescription": "Só os últimos caracteres de cada chave são mostrados.",
+      "none": "Nenhuma chave",
+      "hint": "Chave",
+      "created": "Criada",
+      "state": "Estado",
+      "revoke": "Revogar",
+      "revoked": "Chave revogada",
+      "activeState": "Ativa",
+      "graceState": "Em carência",
+      "revokedState": "Revogada"
+    },
+    "offer": {
+      "description": "Como este plano aparece no portal do desenvolvedor.",
+      "name": "Nome",
+      "text": "Descrição",
+      "characteristics": "Características",
+      "characteristicsHelp": "Uma por linha.",
+      "save": "Salvar oferta",
+      "saved": "Oferta salva",
+      "empty": "Nenhum plano para oferecer"
+    }
+  },
+  "planApplications": {
+    "title": "Aplicações",
+    "description": "O que assina os planos de uma API. Os consumers, o modelo anterior, têm páginas próprias.",
+    "new": "Nova aplicação",
+    "newDescription": "Uma aplicação pertence a quem a cria.",
+    "empty": "Nenhuma aplicação ainda",
+    "slug": "Slug",
+    "name": "Nome",
+    "descriptionLabel": "Descrição",
+    "status": "Status",
+    "create": "Criar aplicação",
+    "cancel": "Cancelar",
+    "archive": "Arquivar",
+    "archiveConfirm": "Arquivar",
+    "archiveTitle": "Arquivar aplicação",
+    "archiveDescription": "Arquivar {name}? As assinaturas dela são encerradas e as chaves, revogadas.",
+    "created": "Aplicação criada",
+    "archived": "Aplicação arquivada",
+    "statuses": {
+      "active": "Ativa",
+      "archived": "Arquivada"
+    }
   }
 }
