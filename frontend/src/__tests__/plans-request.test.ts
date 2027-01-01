@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { acknowledgeIssuedPlanKey, discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
 import { api } from "@/lib/api-client"
 import { useEnvironmentStore } from "@/stores/environment-store"
 
@@ -94,5 +95,40 @@ describe("plans requests", () => {
     useEnvironmentStore.getState().setActiveEnvironment("env-b")
     calls[0].answer(200, { data: [] })
     await expect(listing).resolves.toEqual([])
+  })
+})
+
+describe("review db8a6c4: authentication changes", () => {
+  it("discards shown, queued and pending keys when a new login replaces the session", async () => {
+    const calls = heldFetch()
+    const login = async (who: string) => {
+      const signingIn = api.login(who, "fixture")
+      calls.at(-1)!.answer(200, { data: { access_token: who, refresh_token: "refresh-" + who } })
+      await signingIn
+    }
+    discardIssuedPlanKeys()
+    try {
+      await login("session-a")
+      for (const id of ["s1", "s2"]) {
+        const current = issuePlanKey(id, 1, false)
+        calls.at(-1)!.answer(201, { data: { key: { ...issued.key, subscription_id: id }, token: "fixture-" + id } })
+        await current
+      }
+      expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+      const pending = issuePlanKey("s3", 1, true)
+      const late = calls.at(-1)!
+      await login("session-b")
+      expect(localStorage.getItem("access_token")).toBe("session-b")
+      expect.soft(issuedPlanKey()?.subscriptionId).toBeUndefined()
+      // Check the pending rotation in isolation, even if older keys survived.
+      acknowledgeIssuedPlanKey()
+      acknowledgeIssuedPlanKey()
+      expect(issuedPlanKey()).toBeNull()
+      late.answer(201, { data: { key: { ...issued.key, subscription_id: "s3" }, token: "fixture-s3" } })
+      await pending
+      expect(issuedPlanKey()?.subscriptionId).toBeUndefined()
+    } finally {
+      discardIssuedPlanKeys()
+    }
   })
 })

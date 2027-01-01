@@ -425,3 +425,58 @@ describe("plans console: keys issued one after another", () => {
     }
   })
 })
+
+describe("review db8a6c4: close, issued keys and overlapping reads", () => {
+  it("reports a successful close even if this role cannot list subscriptions", async () => {
+    serve()
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValue(new ApiError("forbidden", 403))
+    vi.mocked(api.closePlan).mockResolvedValue(plan({ status: "closed", version: 2 }))
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "actions.close" }))
+    await click(await screen.findByRole("button", { name: "plans.confirmClose" }))
+    expect(api.closePlan).toHaveBeenCalledOnce()
+    expect(usePlansStore.getState().plans[0].status).toBe("closed")
+    expect.soft(shown.success).toHaveBeenCalledWith("toasts.close")
+    expect.soft(shown.error).not.toHaveBeenCalledWith("forbidden")
+    expect(screen.queryByRole("button", { name: "plans.confirmClose" }) === null).toBe(true)
+  })
+
+  it("identifies the recipient of each queued key when replies arrive in reverse order", async () => {
+    serve({ subs: [sub(), sub({ id: "s2", application_id: "app2" })] })
+    vi.mocked(api.listPlanApplications).mockResolvedValue([app, { ...app, id: "app2", name: "Billing", slug: "billing" }])
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    const actions = await screen.findAllByRole("button", { name: "keys.issue" })
+    await click(actions[0])
+    await click(actions[1])
+    await act(async () => { second.resolve({ key: key({ subscription_id: "s2" }), token: "fixture-b" }) })
+    await act(async () => { first.resolve({ key: key(), token: "fixture-a" }) })
+    let dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByDisplayValue("fixture-b")).toBeTruthy()
+    expect.soft(dialog.textContent).toMatch(/Billing|app2|s2/)
+    await click(within(dialog).getByRole("button", { name: "keys.done" }))
+    dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByDisplayValue("fixture-a")).toBeTruthy()
+    expect(dialog.textContent).toMatch(/Shop|app1|s1/)
+  })
+
+  it("keeps the adhesion and revision when an older read finishes in the same environment", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    // A remount starts a load while the already-read panels remain interactive.
+    const slow = Promise.withResolvers<PlanApplication[]>()
+    vi.mocked(api.listPlanApplications).mockReturnValueOnce(slow.promise)
+    const earlier = usePlansStore.getState().load("a1")
+    vi.mocked(api.adhereApi).mockResolvedValueOnce(adhesion({ state: "transition", activated: true }))
+    vi.mocked(api.listPlans).mockResolvedValueOnce([plan({ version: 2, deployments: [{ environment_id: "env-a", revision: 1 }] })])
+    await usePlansStore.getState().adhere({ unlisted_nodes_retired: true, offline_window_seconds: 900 })
+    expect(usePlansStore.getState().plans[0].version).toBe(2)
+    slow.resolve([app])
+    await earlier
+    const state = usePlansStore.getState()
+    expect({ version: state.plans[0].version, state: state.adhesion?.state, loading: state.loading })
+      .toEqual({ version: 2, state: "transition", loading: false })
+  })
+})
