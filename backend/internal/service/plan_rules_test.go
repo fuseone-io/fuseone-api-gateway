@@ -4,6 +4,7 @@
 package service
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -76,6 +77,52 @@ func TestPlanRulesHaveOneCanonicalForm(t *testing.T) {
 	empty, _, err := ParsePlanRules(nil)
 	if err != nil || string(empty) != `{"flows":[]}` {
 		t.Fatalf("empty draft: %s %v", empty, err)
+	}
+}
+
+// A plan's quota answers 429 when it is exceeded, unless the policy says
+// otherwise: the default is written into the canonical form, so the frozen
+// revision carries it. 503 stays the gateway's answer for unavailability
+// and the default of limit-count outside plans.
+func TestAPlanQuotaAnswers429UnlessItSaysOtherwise(t *testing.T) {
+	rules := func(config string) string {
+		return `{"flows":[{"id":"f","request":[{"id":"p","name":"limit-count","config":` + config + `}]}]}`
+	}
+	code := func(raw string) any {
+		t.Helper()
+		canonical, _, err := ParsePlanRules([]byte(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var r struct {
+			Flows []struct {
+				Request []struct{ Config map[string]any }
+			}
+		}
+		if err := json.Unmarshal(canonical, &r); err != nil {
+			t.Fatal(err)
+		}
+		again, _, err := ParsePlanRules(canonical)
+		if err != nil || string(again) != string(canonical) {
+			t.Fatalf("canonical form not stable: %s / %s %v", canonical, again, err)
+		}
+		return r.Flows[0].Request[0].Config["rejected_code"]
+	}
+	if got := code(rules(`{"count":5,"time_window":60}`)); got != float64(429) {
+		t.Errorf("omitted: rejected_code %v, want 429", got)
+	}
+	if got := code(rules(`{"count":5,"time_window":60,"rejected_code":503}`)); got != float64(503) {
+		t.Errorf("explicit: rejected_code %v, want 503", got)
+	}
+	req := `{"flows":[{"id":"f","request":[{"id":"p","name":"limit-req","config":{"rate":1,"burst":0}}]}]}`
+	canonical, _, err := ParsePlanRules([]byte(req))
+	if err != nil || strings.Contains(string(canonical), "rejected_code") {
+		t.Errorf("limit-req changed: %s %v", canonical, err)
+	}
+	for _, bad := range []string{`"429"`, `199`, `600`, `42.9`} {
+		if _, _, err := ParsePlanRules([]byte(rules(`{"count":5,"time_window":60,"rejected_code":` + bad + `}`))); err == nil {
+			t.Errorf("rejected_code %s accepted", bad)
+		}
 	}
 }
 
