@@ -752,6 +752,10 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		}
 	}
 	if plansMode {
+		// The plans it serves: those published or deprecated now.
+		if err := s.deployRepo.RecordDeploymentPlans(ctx, id, envID); err != nil {
+			return fmt.Errorf("recording the deployment's plans: %w", err)
+		}
 		// The deployment in plans mode first, then the mark.
 		if err := s.deployRepo.SetPlansMode(ctx, id, envID, adhering, deployedBy, s.beforeAdhesionMark); err != nil {
 			return err

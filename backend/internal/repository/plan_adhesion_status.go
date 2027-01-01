@@ -83,7 +83,53 @@ func (r *ApiDeploymentRepository) AdhesionStatus(ctx context.Context, api, env u
 		return st, nil
 	}
 	st.State = AdhesionTransition
-	rows, err := tx.Query(ctx, `SELECT d.name, TRUE, s.capabilities, s.applied_revision, s.confirmed_lease_revision
+	gateways, err := servingGateways(ctx, tx, env)
+	if err != nil {
+		return AdhesionStatus{}, err
+	}
+	for _, g := range gateways {
+		why := ""
+		switch {
+		case !g.recorded:
+			why = WaitUndeclaredControlPlane
+		case !slices.Contains(g.caps, CapabilityAPIPlans):
+			why = WaitLegacyGateway
+		case g.applied == nil || *g.applied < st.TargetRevision:
+			why = WaitBehindTarget
+		case g.lease == nil || *g.lease < st.TargetRevision:
+			why = WaitNoLease
+		}
+		if why != "" {
+			st.Waiting = append(st.Waiting, AdhesionWait{DataPlane: g.name, Reason: why})
+		}
+	}
+	serving := len(gateways)
+	if serving == 0 {
+		st.Waiting = append(st.Waiting, AdhesionWait{Reason: WaitNoServingNode})
+	}
+	if len(st.Waiting) == 0 {
+		st.State = AdhesionActive
+	}
+	return st, nil
+}
+
+// servingGateway is a gateway serving an environment: through a stream a
+// live control plane records, or one an earlier control plane serves.
+type servingGateway struct {
+	name     string
+	recorded bool
+	caps     []string
+	applied  *int64
+	lease    *int64
+}
+
+// servingGateways reads the gateways serving env through q: the live
+// streams of live control plane instances (past StreamTTL they count no
+// more) and the data planes an unrecorded stream serves; revoked ones do
+// not count.
+func servingGateways(ctx context.Context, q AdhesionQuerier, env uuid.UUID) ([]servingGateway, error) {
+	args := pgx.NamedArgs{"env": env, "ttl": StreamTTL.Seconds()}
+	rows, err := q.Query(ctx, `SELECT d.name, TRUE, s.capabilities, s.applied_revision, s.confirmed_lease_revision
 		FROM data_plane_streams s JOIN data_planes d ON d.id = s.data_plane_id
 		WHERE s.environment_id = @env AND d.revoked_at IS NULL AND `+openStream+`
 		UNION ALL SELECT d.name, FALSE, '{}'::text[], NULL, NULL FROM data_planes d
@@ -92,42 +138,16 @@ func (r *ApiDeploymentRepository) AdhesionStatus(ctx context.Context, api, env u
 			AND NOT EXISTS (SELECT 1 FROM data_plane_streams s WHERE s.data_plane_id = d.id AND s.stream_id::text = d.stream_id)
 		ORDER BY 1`, args)
 	if err != nil {
-		return AdhesionStatus{}, fmt.Errorf("reading the gateways serving the environment: %w", err)
+		return nil, fmt.Errorf("reading the gateways serving the environment: %w", err)
 	}
 	defer rows.Close()
-	serving := 0
+	var out []servingGateway
 	for rows.Next() {
-		var name string
-		var recorded bool
-		var caps []string
-		var applied, lease *int64
-		if err := rows.Scan(&name, &recorded, &caps, &applied, &lease); err != nil {
-			return AdhesionStatus{}, err
+		var g servingGateway
+		if err := rows.Scan(&g.name, &g.recorded, &g.caps, &g.applied, &g.lease); err != nil {
+			return nil, err
 		}
-		serving++
-		why := ""
-		switch {
-		case !recorded:
-			why = WaitUndeclaredControlPlane
-		case !slices.Contains(caps, CapabilityAPIPlans):
-			why = WaitLegacyGateway
-		case applied == nil || *applied < st.TargetRevision:
-			why = WaitBehindTarget
-		case lease == nil || *lease < st.TargetRevision:
-			why = WaitNoLease
-		}
-		if why != "" {
-			st.Waiting = append(st.Waiting, AdhesionWait{DataPlane: name, Reason: why})
-		}
+		out = append(out, g)
 	}
-	if err := rows.Err(); err != nil {
-		return AdhesionStatus{}, err
-	}
-	if serving == 0 {
-		st.Waiting = append(st.Waiting, AdhesionWait{Reason: WaitNoServingNode})
-	}
-	if len(st.Waiting) == 0 {
-		st.State = AdhesionActive
-	}
-	return st, nil
+	return out, rows.Err()
 }

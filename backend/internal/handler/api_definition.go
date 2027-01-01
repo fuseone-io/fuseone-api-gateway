@@ -258,21 +258,33 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 
 	userID, _ := middleware.GetUserID(c)
 	def, err := h.svc.Deploy(c.Request.Context(), id, middleware.GetEnvironmentID(c), &userID)
+	if err != nil {
+		h.deployFailure(c, err)
+		return
+	}
+
+	idStr := id.String()
+	h.audit.LogSuccess(c, "DEPLOY", "api_definition", &idStr, auditDetails(""))
+	c.JSON(http.StatusOK, model.NewDataResponse(def))
+}
+
+// deployFailure answers a deployment that failed, and says why.
+func (h *ApiDefinitionHandler) deployFailure(c *gin.Context, err error) string {
 	if errors.Is(err, service.ErrApiNotFound) {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "API definition not found"))
-		return
+		return "not found"
 	}
 	if h.versioned && errors.Is(err, service.ErrDefinitionShape) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("INVALID_DEFINITION", "The API definition contains a field of the wrong type"))
-		return
+		return "invalid definition"
 	}
 	if errors.Is(err, service.ErrUnsupportedPlugin) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("UNSUPPORTED_PLUGIN", err.Error()))
-		return
+		return err.Error()
 	}
 	if errors.Is(err, service.ErrGraphQLMatchInvalid) {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
-		return
+		return err.Error()
 	}
 	// Where the API adhered to its plans, a definition that would bypass
 	// them is refused: each blocker is a code and where it was found.
@@ -281,23 +293,17 @@ func (h *ApiDefinitionHandler) Deploy(c *gin.Context) {
 		resp := model.NewErrorResponse("ADHESION_REFUSED", service.ErrAdhesionRefused.Error())
 		resp.Error.Details = adhesion.Blockers
 		c.JSON(http.StatusConflict, resp)
-		return
+		return err.Error()
 	}
 	// The gateway refused what the API makes of the definition: the
 	// definition is to be fixed, and the refusal says why.
 	var refused *service.GatewayError
 	if errors.As(err, &refused) && refused.Status >= 400 && refused.Status < 500 {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GATEWAY_REFUSED", refused.Message))
-		return
+		return refused.Message
 	}
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DEPLOY_ERROR", err.Error()))
-		return
-	}
-
-	idStr := id.String()
-	h.audit.LogSuccess(c, "DEPLOY", "api_definition", &idStr, auditDetails(""))
-	c.JSON(http.StatusOK, model.NewDataResponse(def))
+	c.JSON(http.StatusInternalServerError, model.NewErrorResponse("DEPLOY_ERROR", err.Error()))
+	return "deployment failed"
 }
 
 func (h *ApiDefinitionHandler) Delete(c *gin.Context) {

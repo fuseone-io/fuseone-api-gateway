@@ -404,6 +404,9 @@ func (s *ApiDefinitionService) plansMode(ctx context.Context, api, env uuid.UUID
 		return false, false, fmt.Errorf("reading the API's adhesion: %w", err)
 	}
 	adhering = !adhered && ctx.Value(adhesionKey{}) == true
+	if err := s.activate(ctx, env, adhering); err != nil {
+		return false, false, err
+	}
 	return adhered || adhering, adhering, nil
 }
 
