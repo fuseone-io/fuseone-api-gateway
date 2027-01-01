@@ -135,3 +135,50 @@ describe("promotions page: a promotion that cannot run as the target is", () => 
     }
   })
 })
+
+it("review 8f61bfe: recognizes a legacy target in a plans preview stored before plans_refusal existed", async () => {
+  // d7c1aae wrote a legacy to plans mode change, but no refusal field.
+  const prior: PromotionRequest = {
+    ...deployed, id: "old", status: "pending", deployed_at: undefined, target_previous: undefined,
+    diff_summary: { plans: {
+      mode: { from: "legacy", to: "plans" }, revisions: [{ plan_id: "00000000-0000-4000-8000-000000000041", from: null, to: 1 }],
+    } },
+  }
+  vi.mocked(api.listEnvironments).mockResolvedValue([])
+  vi.mocked(api.listPromotions).mockResolvedValue([prior])
+  render(<PromotionsPage />)
+  fireEvent.click(await screen.findByText("statusPending"))
+  const dialog = screen.getByRole("dialog")
+  expect(dialog.textContent).toContain("plans.modes.legacy")
+  expect.soft(within(dialog).queryByRole("button", { name: /^approve$/ })).toBeNull()
+  expect.soft(dialog.textContent).toContain("plansRefusal.adhere_target")
+})
+
+it("review 8f61bfe: an already adhered target may have no current deployment", async () => {
+  const known: PromotionRequest = {
+    ...deployed, id: "adhered", status: "pending", deployed_at: undefined, target_previous: undefined,
+    diff_summary: { target_absent: true, plans: {
+      mode: { from: "none", to: "plans" }, revisions: [{ plan_id: "00000000-0000-4000-8000-000000000041", from: null, to: 1 }],
+    } },
+  }
+  vi.mocked(api.listEnvironments).mockResolvedValue([])
+  vi.mocked(api.listPromotions).mockResolvedValue([known])
+  render(<PromotionsPage />)
+  fireEvent.click(await screen.findByText("statusPending"))
+  const dialog = screen.getByRole("dialog")
+  expect(within(dialog).getByRole("button", { name: /^approve$/ })).toBeTruthy()
+})
+
+it("recognizes a promotion back to legacy stored before plans_refusal existed", async () => {
+  const prior: PromotionRequest = {
+    ...deployed, id: "old2", status: "pending", deployed_at: undefined, target_previous: undefined,
+    diff_summary: { plans: { mode: { from: "plans", to: "legacy" }, revisions: [] } },
+  }
+  vi.mocked(api.listEnvironments).mockResolvedValue([])
+  vi.mocked(api.listPromotions).mockResolvedValue([prior])
+  render(<PromotionsPage />)
+  fireEvent.click(await screen.findByText("statusPending"))
+  const dialog = screen.getByRole("dialog")
+  expect(dialog.textContent).toContain("plansRefusal.legacy_target")
+  expect(within(dialog).queryByRole("button", { name: /^approve$/ })).toBeNull()
+})

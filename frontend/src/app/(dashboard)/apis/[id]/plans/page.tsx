@@ -19,10 +19,21 @@ import { OfferEditor } from "@/components/plans/offer-editor"
 import { api } from "@/lib/api-client"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import { usePlansStore } from "@/stores/plans-store"
+import { SessionEnded } from "@/components/session-ended"
 
 // An API's plans: who may call it and how ("Security and access"), and
 // how its plans show in the developer portal ("Portal offer").
+//
+// The page lives as long as the sign-in session: a new one mounts it
+// afresh (title, dialogs and drafts of the last one gone, read again as
+// the new identity); one ended elsewhere leaves only a way to sign in.
 export default function ApiPlansPage() {
+  const session = usePlansStore((s) => s.session)
+  const ended = usePlansStore((s) => s.ended)
+  return ended ? <SessionEnded /> : <SessionPage key={session} />
+}
+
+function SessionPage() {
   const t = useTranslations("apiPlans")
   const params = useParams()
   const id = params.id as string
@@ -33,17 +44,15 @@ export default function ApiPlansPage() {
   const loaded = usePlansStore((s) => s.ready && s.apiId === id && s.environmentId === environment)
   const [name, setName] = useState<string | null>(null)
 
-  // session: another sign-in replaced this one; read again as it.
-  const session = usePlansStore((s) => s.session)
   useEffect(() => {
     void load(id)
-  }, [id, environment, load, session])
+  }, [id, environment, load])
 
   useEffect(() => {
     let current = true
     api.getApi(id).then((rec) => { if (current) setName(rec?.name ?? null) }, () => {})
     return () => { current = false }
-  }, [id, session])
+  }, [id])
 
   return (
     <div className="space-y-6">

@@ -683,3 +683,120 @@ describe("plans console: the page across sessions", () => {
     expect(state.errors.subscriptions).toBeUndefined()
   })
 })
+
+describe("review 8f61bfe: session and overlapping panels", () => {
+  it("does not show the last session's API name when the next lookup is forbidden", async () => {
+    serve()
+    render(<ApiPlansPage />)
+    expect(await screen.findByText(/titleOf.*Orders/)).toBeTruthy()
+    vi.mocked(api.getApi).mockRejectedValue(new ApiError("forbidden", 403))
+    vi.mocked(api.listPlans).mockRejectedValue(new ApiError("forbidden", 403))
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "session_id", oldValue: "A", newValue: "B" }))
+    })
+    expect(await screen.findByText("plans.forbidden")).toBeTruthy()
+    expect(screen.queryByText(/titleOf.*Orders/)).toBeNull()
+  })
+
+  it("does not fill the page title from a lookup that finished after sign-out", async () => {
+    serve()
+    const lookup = Promise.withResolvers<Awaited<ReturnType<typeof api.getApi>>>()
+    vi.mocked(api.getApi).mockReturnValueOnce(lookup.promise)
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("gold")).toBeTruthy()
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "access_token", oldValue: "A", newValue: null }))
+    })
+    expect(screen.queryByText("gold")).toBeNull()
+    await act(async () => { lookup.resolve({ id: "a1", name: "Orders" } as never) })
+    expect(screen.queryByText(/titleOf.*Orders/)).toBeNull()
+  })
+
+  it("keeps a post-close refusal visible when a warm page's earlier read succeeds late", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    // Reopening the same API shows the loaded page during its next full read.
+    const slow = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(slow.promise)
+      .mockRejectedValueOnce(new ApiError("forbidden", 403))
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 2 }))
+    render(<ApiPlansPage />)
+    await waitFor(() => expect(api.listPlanSubscriptions).toHaveBeenCalledTimes(2))
+    await click(await screen.findByRole("button", { name: "actions.close" }))
+    await click(await screen.findByRole("button", { name: "plans.confirmClose" }))
+    expect(await screen.findByText("subscriptions.forbidden")).toBeTruthy()
+    expect(usePlansStore.getState().subscriptions).toEqual([])
+    await act(async () => { slow.resolve([sub()]) })
+    expect(usePlansStore.getState().plans[0].status).toBe("closed")
+    expect.soft(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    expect.soft(usePlansStore.getState().subscriptions).toEqual([])
+    expect.soft(screen.queryByRole("button", { name: "keys.issue" })).toBeNull()
+  })
+
+  it("does not replace a newer full read with a late partial read of the same API", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const slow = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(slow.promise)
+      .mockResolvedValueOnce([sub({ status: "closed", version: 3 })])
+    const old = usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    await usePlansStore.getState().load("a1")
+    expect(usePlansStore.getState().subscriptions[0]).toMatchObject({ status: "closed", version: 3 })
+    slow.resolve([sub({ status: "accepted", version: 2 })])
+    await old
+    expect(usePlansStore.getState().subscriptions[0]).toMatchObject({ status: "closed", version: 3 })
+  })
+})
+
+it("review 8f61bfe: a delayed publish reply must not remove the newer deployment already read", async () => {
+  serve({ plans: [plan({ status: "staging", latest_revision: null })] })
+  await usePlansStore.getState().load("a1")
+  const published = Promise.withResolvers<Plan>()
+  vi.mocked(api.publishPlan).mockReturnValueOnce(published.promise)
+  const action = usePlansStore.getState().planAction("p1", "publish", 1)
+  // The publication committed and a deployment followed before the reply arrived.
+  const deployed = plan({ version: 3, deployments: [{ environment_id: "env-a", revision: 1 }] })
+  vi.mocked(api.listPlans).mockResolvedValueOnce([deployed])
+  await usePlansStore.getState().reloadPlans()
+  expect(usePlansStore.getState().plans[0]).toEqual(deployed)
+  published.resolve(plan({ version: 2 }))
+  await action
+  expect(usePlansStore.getState().plans[0]).toEqual(deployed)
+})
+
+describe("plans console: a session ended elsewhere", () => {
+  const otherTab = (key: string, oldValue: string | null, newValue: string | null) =>
+    act(async () => { window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue })) })
+
+  it("says the session ended, links to the sign-in, and reads nothing until a new one", async () => {
+    serve()
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("gold")).toBeTruthy()
+    const reads = vi.mocked(api.listPlans).mock.calls.length
+    await otherTab("session_id", "A", null)
+    expect(screen.getByText("sessionEnded")).toBeTruthy()
+    expect(screen.getByRole("link", { name: "signInAgain" }).getAttribute("href")).toBe("/login")
+    expect(vi.mocked(api.listPlans).mock.calls.length).toBe(reads)
+    // Another tab signs in again: the page is back, read as that session.
+    vi.mocked(api.listPlans).mockResolvedValue([plan({ id: "p9", slug: "platinum", name: "Platinum" })])
+    await otherTab("session_id", null, "C")
+    expect(screen.queryByText("sessionEnded")).toBeNull()
+    expect(await screen.findByText("platinum")).toBeTruthy()
+  })
+
+  it("still takes a newer reply to a write over the one shown", async () => {
+    serve({ plans: [plan({ status: "staging", latest_revision: null })] })
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.publishPlan).mockResolvedValueOnce(plan({ version: 2 }))
+    await usePlansStore.getState().planAction("p1", "publish", 1)
+    expect(usePlansStore.getState().plans[0]).toMatchObject({ status: "published", version: 2 })
+  })
+
+  it("has the texts in both languages", () => {
+    for (const messages of [en, ptBR]) {
+      const common = (messages as Record<string, Record<string, unknown>>).common
+      expect(typeof common.sessionEnded).toBe("string")
+      expect(typeof common.signInAgain).toBe("string")
+    }
+  })
+})

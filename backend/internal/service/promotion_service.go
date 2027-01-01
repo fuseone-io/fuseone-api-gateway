@@ -92,26 +92,26 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 	// What the promotion would do there: a plan closed serves nowhere,
 	// before or after, and is left out. Whether it can run as it is: the
 	// publication refuses one that does not fit the target's mode.
-	closed, err := s.deployRepo.ClosedPlans(ctx, req.ApiDefinitionID, req.TargetEnvID)
-	if err != nil {
-		return nil, err
-	}
 	adhered, err := s.deployRepo.Adhered(ctx, req.ApiDefinitionID, req.TargetEnvID)
 	if err != nil {
 		return nil, fmt.Errorf("reading the target's adhesion: %w", err)
 	}
 	refusal := promotionRefusal(sourcePlans, adhered)
+	plans := diffPlans(targetPlans, targetSnapshot != nil, sourcePlans)
+	closed, err := s.closedAmong(ctx, req.ApiDefinitionID, req.TargetEnvID, plans)
+	if err != nil {
+		return nil, err
+	}
+	plans = withoutPlans(plans, closed)
 	if targetSnapshot != nil {
 		diff, err := ComputeDiff(targetSnapshot, snapshot)
 		if err != nil {
 			s.logger.Warn("failed to compute diff", zap.Error(err))
 		} else {
-			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff,
-				Plans: withoutPlans(diffPlans(targetPlans, true, sourcePlans), closed), PlansRefusal: refusal})
+			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff, Plans: plans, PlansRefusal: refusal})
 		}
-	} else if plans := diffPlans(nil, false, sourcePlans); plans != nil {
-		diffSummary, _ = json.Marshal(promotionDiff{TargetAbsent: true, Plans: withoutPlans(plans, closed),
-			PlansRefusal: refusal})
+	} else if plans != nil {
+		diffSummary, _ = json.Marshal(promotionDiff{TargetAbsent: true, Plans: plans, PlansRefusal: refusal})
 	}
 
 	promo := &model.PromotionRequest{
@@ -194,11 +194,19 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 			// The target's plans as the publication found them must give
 			// the plan changes the approver reviewed, but for plans closed
 			// since, which stay closed.
-			closed, err := s.deployRepo.ClosedPlans(ctx, promo.ApiDefinitionID, promo.TargetEnvID)
+			// A request whose review was a preview (it recorded why it
+			// could not run) runs never: the target changed for it to
+			// fit, and a new request is reviewed as it is now.
+			stored, refusal, ok := storedReview(promo.DiffSummary)
+			if !ok || refusal != "" {
+				return ErrPromotionReviewStale
+			}
+			now := diffPlans(previousPlans, previous != nil, promoted)
+			closed, err := s.closedAmong(ctx, promo.ApiDefinitionID, promo.TargetEnvID, stored, now)
 			if err != nil {
 				return err
 			}
-			if reviewStale(promo.DiffSummary, diffPlans(previousPlans, previous != nil, promoted), closed) {
+			if reviewStale(stored, now, closed) {
 				return ErrPromotionReviewStale
 			}
 			marked, err := s.promoRepo.MarkDeployed(ctx, tx, id, previous)
@@ -312,19 +320,48 @@ type promotionDiff struct {
 // approver saw. A new promotion is reviewed instead.
 var ErrPromotionReviewStale = errors.New("the target's plans changed since the promotion was reviewed")
 
-// reviewStale reports whether the plan changes now differ from those
-// reviewed, stored in the promotion's diff, leaving out on both sides the
-// plans closed (closed): one closed after the review stays closed.
-func reviewStale(reviewed json.RawMessage, now *planDiff, closed map[uuid.UUID]bool) bool {
+// storedReview reads, from a promotion's stored diff, the plan changes
+// reviewed and why it could not run when it was requested ("" if it
+// could); ok is false when the diff cannot be read.
+func storedReview(reviewed json.RawMessage) (plans *planDiff, refusal string, ok bool) {
 	var stored struct {
-		Plans *planDiff `json:"plans"`
+		Plans   *planDiff `json:"plans"`
+		Refusal string    `json:"plans_refusal"`
 	}
 	if len(reviewed) > 0 {
 		if err := json.Unmarshal(reviewed, &stored); err != nil {
-			return true
+			return nil, "", false
 		}
 	}
-	was, is := withoutPlans(stored.Plans, closed), withoutPlans(now, closed)
+	return stored.Plans, stored.Refusal, true
+}
+
+// closedAmong reads which of the plans the diffs list are closed.
+func (s *PromotionService) closedAmong(ctx context.Context, api, env uuid.UUID, diffs ...*planDiff) (map[uuid.UUID]bool, error) {
+	seen := map[uuid.UUID]bool{}
+	var ids []uuid.UUID
+	for _, d := range diffs {
+		if d == nil {
+			continue
+		}
+		for _, c := range d.Revisions {
+			if !seen[c.PlanID] {
+				seen[c.PlanID] = true
+				ids = append(ids, c.PlanID)
+			}
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	return s.deployRepo.ClosedPlans(ctx, api, env, ids...)
+}
+
+// reviewStale reports whether the plan changes now differ from those
+// reviewed (stored), leaving out on both sides the plans closed (closed):
+// one closed after the review stays closed.
+func reviewStale(stored, now *planDiff, closed map[uuid.UUID]bool) bool {
+	was, is := withoutPlans(stored, closed), withoutPlans(now, closed)
 	if was == nil || is == nil {
 		return (was == nil) != (is == nil)
 	}

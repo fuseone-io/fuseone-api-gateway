@@ -166,9 +166,22 @@ export function DiffViewer({ diff }: { diff: DiffResult }) {
   )
 }
 
+// Why a promotion cannot run as the target was when it was asked: the
+// refusal it recorded, or, for one recorded before refusals were, a mode
+// change no publication allows (a deployment's mode tells the target's
+// adhesion). A target without a deployment may have adhered: nothing is
+// inferred from it.
+function previewReason(diff?: DiffResult | null): string | undefined {
+  if (diff?.plans_refusal) return diff.plans_refusal
+  const mode = diff?.plans?.mode
+  if (mode?.from === "legacy" && mode.to === "plans") return "adhere_target"
+  if (mode?.from === "plans" && mode.to === "legacy") return "legacy_target"
+  return undefined
+}
+
 /** Whether a promotion can run as the target was when it was asked (see plans_refusal). */
 export function promotionRunnable(diff?: DiffResult | null): boolean {
-  return !diff?.plans_refusal
+  return !previewReason(diff)
 }
 
 /**
@@ -183,7 +196,7 @@ export function PromotionChanges({ diff }: { diff?: DiffResult | null }) {
   if (!diff) {
     return <div className="text-center py-4 text-sm text-muted-foreground">{t("noPreviousDeployment")}</div>
   }
-  const refusal = diff.plans_refusal
+  const refusal = previewReason(diff)
   const known = ["adhere_target", "legacy_target", "unrecorded"]
   return (
     <div className="space-y-2">

@@ -67,7 +67,9 @@
     "failedToDelete": "Failed to delete {resource}",
     "saveChanges": "Save Changes",
     "noData": "No data available",
-    "untitled": "Untitled"
+    "untitled": "Untitled",
+    "sessionEnded": "Your session ended in another tab. Sign in again to continue.",
+    "signInAgain": "Sign in again"
   },
   "sidebar": {
     "apiGateway": "API Gateway",
