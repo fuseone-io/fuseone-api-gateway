@@ -504,6 +504,19 @@ mod tests {
     }
 
     #[test]
+    fn records_show_their_plan_decision() {
+        let r = Record {
+            plan: Some(r#"{"decision":"deny_auth","reason":"invalid_key","api_id":"a"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_json(&r)["plan"],
+            json!({"decision": "deny_auth", "reason": "invalid_key", "api_id": "a"})
+        );
+        assert_eq!(to_json(&Record::default())["plan"], Value::Null);
+    }
+
+    #[test]
     fn records_show_their_callouts() {
         let r = Record {
             callouts: Some(r#"[{"event":"rejected","status":200,"rejected_with":403}]"#.into()),

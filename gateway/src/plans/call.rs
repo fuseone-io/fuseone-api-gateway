@@ -759,6 +759,201 @@ pub(crate) mod tests {
         }
     }
 
+    fn decision(a: &Access, r: &mut RequestHeader) -> Decision {
+        let path = r.uri.path().to_string();
+        let g = gate(a, &binding(), r, &path, wall_ms());
+        Decision::of(a, &binding(), &g)
+    }
+
+    fn kind(d: &Decision) -> (&'static str, &'static str) {
+        (d.decision, d.reason)
+    }
+
+    #[test]
+    fn each_decision_names_its_kind_and_its_reason() {
+        let a = access_of(&kinds());
+        assert_eq!(
+            kind(&decision(&a, &mut with_key(KEY))),
+            ("unavailable", "no_lease")
+        );
+        let mut broken = kinds();
+        broken.plans.remove(0);
+        let mut warnings = Vec::new();
+        let b = Access::compile(&snapshot_of(&broken, json!([])), &mut warnings);
+        assert_eq!(
+            kind(&decision(&b, &mut with_key(KEY))),
+            ("unavailable", "no_plan_set")
+        );
+
+        leased(&a);
+        let mut other = binding();
+        other.api_id = uuid("00000000-0000-4000-8000-0000000000a9");
+        let mut r = with_key(KEY);
+        let g = gate(&a, &other, &mut r, "/orders/1", wall_ms());
+        assert_eq!(
+            kind(&Decision::of(&a, &other, &g)),
+            ("unavailable", "no_manifest")
+        );
+        let mut other = binding();
+        other.deployment_revision = 6;
+        let mut r = with_key(KEY);
+        let g = gate(&a, &other, &mut r, "/orders/1", wall_ms());
+        assert_eq!(
+            kind(&Decision::of(&a, &other, &g)),
+            ("unavailable", "other_deployment")
+        );
+
+        for (name, mut r, want) in [
+            (
+                "two key headers",
+                request("GET", "/orders/1", &[("apikey", KEY), ("apikey", KEY2)]),
+                ("deny_auth", "ambiguous_source"),
+            ),
+            ("unknown key", with_key("fo_nobody"), ("deny_auth", "invalid_key")),
+            ("key of another API", with_key(OTHER_KEY), ("deny_auth", "invalid_key")),
+            ("no key, keyless", request("GET", "/orders/1", &[]), ("allow", "keyless")),
+            ("key", with_key(KEY), ("allow", "key")),
+        ] {
+            assert_eq!(kind(&decision(&a, &mut r)), want, "{name}");
+        }
+
+        let mut k = kinds();
+        k.manifests[0]["plans"] = json!([{"plan_id": GOLD, "revision": 1}]);
+        k.plans.retain(|p| p["id"] != FREE);
+        let only_gold = access_of(&k);
+        leased(&only_gold);
+        assert_eq!(
+            kind(&decision(&only_gold, &mut request("GET", "/orders/1", &[]))),
+            ("deny_auth", "missing_key")
+        );
+
+        let mut k = kinds();
+        k.manifests[0]["plans"] = json!([]);
+        k.plans.retain(|p| p["api_id"] != API);
+        k.access.retain(|a| a["api_id"] != API);
+        let closed = access_of(&k);
+        leased(&closed);
+        assert_eq!(
+            kind(&decision(&closed, &mut with_key(KEY))),
+            ("deny_closed", "no_plans")
+        );
+
+        let deny = json!({"mode": "deny", "rules": [{"id": "r1", "methods": ["GET"], "paths": ["/orders/*"]}]});
+        let mut k = kinds();
+        k.manifests[0]["filter"] = deny.clone();
+        let api_filtered = access_of(&k);
+        leased(&api_filtered);
+        let d = decision(&api_filtered, &mut with_key(KEY));
+        assert_eq!(kind(&d), ("deny_filter", "api_filter"));
+        let mut k = kinds();
+        k.plans[0]["filter"] = deny;
+        let plan_filtered = access_of(&k);
+        leased(&plan_filtered);
+        let d = decision(&plan_filtered, &mut with_key(KEY));
+        assert_eq!(kind(&d), ("deny_filter", "plan_filter"));
+        assert_eq!(d.plan_id, Some(uuid(GOLD)), "the plan the filter belongs to");
+
+        let mut pre = request(
+            "OPTIONS",
+            "/orders/1",
+            &[
+                ("origin", "https://app.example"),
+                ("access-control-request-method", "GET"),
+            ],
+        );
+        assert_eq!(kind(&decision(&a, &mut pre)), ("preflight", "cors"));
+
+        let d = Decision::unavailable(&a, None, "invalid_binding");
+        assert_eq!(kind(&d), ("unavailable", "invalid_binding"));
+        assert_eq!((d.api_id, d.plan_id), (None, None));
+    }
+
+    #[test]
+    fn an_admitted_call_is_logged_by_ids_and_revisions() {
+        let a = access_of(&kinds());
+        leased(&a);
+        let d = decision(&a, &mut with_key(KEY));
+        assert_eq!(d.environment, ENV);
+        let logged: Value = serde_json::from_str(&d.json()).unwrap();
+        assert_eq!(
+            logged,
+            json!({
+                "decision": "allow",
+                "reason": "key",
+                "api_id": API,
+                "plan_id": GOLD,
+                "plan_revision": 1,
+                "subscription_id": SUB,
+                "application_id": "00000000-0000-4000-8000-0000000000d1",
+                "access_revision": 3,
+            })
+        );
+        let keyless: Value =
+            serde_json::from_str(&decision(&a, &mut request("GET", "/orders/1", &[])).json())
+                .unwrap();
+        assert_eq!(keyless["plan_id"], json!(FREE));
+        assert_eq!(keyless["subscription_id"], Value::Null);
+        assert_eq!(keyless["application_id"], Value::Null);
+    }
+
+    #[test]
+    fn a_decision_never_carries_the_credential() {
+        let a = access_of(&kinds());
+        leased(&a);
+        for key in [KEY, "fo_nobody", OTHER_KEY, LATE_KEY] {
+            let d = decision(&a, &mut with_key(key));
+            assert!(!d.json().contains(key), "{key}: {}", d.json());
+            assert!(!format!("{d:?}").contains(key), "{key}: {d:?}");
+        }
+        let mut r = request("GET", "/orders/1", &[("apikey", KEY), ("apikey", KEY2)]);
+        let d = decision(&a, &mut r);
+        assert!(!d.json().contains(KEY) && !d.json().contains(KEY2));
+    }
+
+    #[test]
+    fn decisions_are_counted_by_environment_api_plan_and_decision_only() {
+        let a = access_of(&kinds());
+        leased(&a);
+        let series = || {
+            crate::metrics::metrics()
+                .plan_decisions
+                .with_label_values(&[ENV, API, GOLD, "allow"])
+                .get()
+        };
+        let before = series();
+        // two subscriptions of one plan: one series
+        decision(&a, &mut with_key(KEY)).count();
+        decision(&a, &mut with_key(KEY2)).count();
+        assert_eq!(series(), before + 2);
+        decision(&a, &mut with_key("fo_nobody")).count();
+        let refused = crate::metrics::metrics()
+            .plan_decisions
+            .with_label_values(&[ENV, API, "", "deny_auth"])
+            .get();
+        assert!(refused >= 1);
+
+        let text = prometheus::TextEncoder::new()
+            .encode_to_string(&prometheus::gather())
+            .unwrap();
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("fuseone_gw_plan_decisions_total{"))
+            .collect();
+        assert!(!lines.is_empty());
+        for line in lines {
+            let labels = &line[line.find('{').unwrap() + 1..line.rfind('}').unwrap()];
+            let mut names: Vec<&str> = labels
+                .split("\",")
+                .map(|kv| kv.split('=').next().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["api", "decision", "environment", "plan"], "{line}");
+            for id in [SUB, SUB2, "00000000-0000-4000-8000-0000000000d1"] {
+                assert!(!line.contains(id), "a subscription or application as label: {line}");
+            }
+        }
+    }
+
     #[test]
     fn a_mandatory_filter_refusing_a_selected_call_is_forbidden() {
         let filter = |mode: &str, paths: Value| json!({"mode": mode, "rules": [{"id": "r1", "methods": ["GET"], "paths": paths}]});

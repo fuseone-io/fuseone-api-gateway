@@ -514,6 +514,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn plan_decisions_round_trip_and_older_files_have_none() {
+        let mut recs: Vec<Record> = (0..3).map(sample).collect();
+        recs[2].plan = Some(r#"{"decision":"allow","reason":"key"}"#.into());
+        let back = decode(encode(&recs, vec![]).unwrap().into()).unwrap();
+        assert_eq!(back, recs);
+        let b = batch(&recs).unwrap();
+        let before: Vec<usize> = (0..b.num_columns())
+            .filter(|&i| b.schema().field(i).name() != "plan")
+            .collect();
+        let old = records(&b.project(&before).unwrap()).unwrap();
+        assert!(old.iter().all(|r| r.plan.is_none()));
+        assert_eq!(old[0], recs[0]);
+        assert!(SCHEMA_VERSION >= 4);
+    }
+
+    #[test]
     fn files_are_compressed_with_blooms_and_metadata() {
         let records: Vec<Record> = (0..1000).map(sample).collect();
         let bytes = encode(&records, vec![("fuseone.writer".into(), "logs-0".into())]).unwrap();

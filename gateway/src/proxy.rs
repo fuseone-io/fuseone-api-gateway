@@ -1914,6 +1914,33 @@ fn client_went_away(e: &pingora::Error) -> bool {
 #[cfg(test)]
 mod tests {
 
+    #[test]
+    fn a_call_admitted_under_a_plan_has_no_consumer_label() {
+        use crate::plugins::{Consumer, PluginCtx};
+        use std::sync::Arc;
+        let sub = "00000000-0000-4000-8000-0000000000c1";
+        let mut planned = PluginCtx::default();
+        crate::plans::call::admit(
+            &mut planned,
+            crate::plans::call::Selection {
+                api: uuid::Uuid::nil(),
+                plan: uuid::Uuid::nil(),
+                plan_revision: 1,
+                subscription: Some(sub.parse().unwrap()),
+                application: None,
+            },
+        );
+        assert_eq!(planned.consumer_name(), Some(sub), "the subscription scopes counters");
+        assert_eq!(super::http_consumer_label(&planned), "");
+
+        let mut legacy = PluginCtx::default();
+        legacy.identify_consumer(Arc::new(Consumer::new("alice")));
+        assert_eq!(
+            super::http_consumer_label(&legacy),
+            crate::metrics::consumer_label(Some("alice"))
+        );
+    }
+
     fn vary_after(upstream: &[&str], names: &[&str]) -> Vec<String> {
         let mut h = super::ResponseHeader::build(200, None).unwrap();
         for v in upstream {

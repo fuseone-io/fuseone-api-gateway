@@ -256,6 +256,10 @@ mod tests {
                 callouts: Some("[]".into()),
                 ..r.clone()
             },
+            Record {
+                plan: Some("{}".into()),
+                ..r.clone()
+            },
         ] {
             assert_ne!(other.digest(), r.digest(), "{other:?}");
         }
