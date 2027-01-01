@@ -918,3 +918,53 @@ describe("review 457dec7: full and partial reads share the order of refusals", (
     expect(usePlansStore.getState().subscriptions[0]).toMatchObject({ status: "closed", version: 3 })
   })
 })
+
+describe("plans console: a refusal orders the reads of its panel alone", () => {
+  it("commits a refusal of the plans even when a write changed them while they were read", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    const refused = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(refused.promise)
+    const loading = usePlansStore.getState().load("a1")
+    vi.mocked(api.publishPlan).mockResolvedValueOnce(plan({ version: 2 }))
+    await usePlansStore.getState().planAction("p1", "publish", 1)
+    refused.reject(new ApiError("forbidden", 403))
+    await loading
+    expect(usePlansStore.getState().errors.plans).toBe("forbidden")
+    expect(usePlansStore.getState().plans).toEqual([])
+  })
+
+  it("drops a key refresh started before a post-close refusal", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const old = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(old.promise)
+      .mockRejectedValueOnce(new ApiError("forbidden", 403))
+    const refresh = usePlansStore.getState().subscriptionChanged("s1", "env-a")
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 2 }))
+    await usePlansStore.getState().planAction("p1", "close", 1)
+    expect(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    old.resolve([sub({ version: 2 })])
+    await refresh
+    expect(usePlansStore.getState().errors.subscriptions).toBe("forbidden")
+    expect(usePlansStore.getState().subscriptions).toEqual([])
+    expect(usePlansStore.getState().plans[0]).toMatchObject({ status: "closed", version: 2 })
+  })
+
+  it("keeps the plans an older reload reads when the subscriptions are refused", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const old = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(old.promise)
+    const reloading = usePlansStore.getState().reloadPlans()
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await usePlansStore.getState().load("a1")
+    old.resolve([plan({ version: 3 })])
+    await reloading
+    const state = usePlansStore.getState()
+    expect(state.errors.subscriptions).toBe("forbidden")
+    expect(state.errors.plans).toBeUndefined()
+    expect(state.plans[0]).toMatchObject({ version: 3 })
+    expect(state.applications.map((a) => a.id)).toEqual(["app1"])
+  })
+})
