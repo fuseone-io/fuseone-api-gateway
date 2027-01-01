@@ -108,6 +108,16 @@ let clock = 0
 const latest: Record<PlansPanel, number> = { ...changes }
 const refused: Record<PlansPanel, number> = { ...changes }
 const start = () => ++clock
+// A plans read that failed for an outage keeps the plans shown, marked
+// stale (staleAt: its start), unless a plans write (wrote) or a read
+// started after it committed first; only a read started after it clears
+// the mark. A refusal is no outage: it empties the panel.
+let wrote = 0
+let staleAt = 0
+const wrotePlans = () => {
+  changed("plans")
+  wrote = start()
+}
 const mayFail = (panel: PlansPanel, at: number) => latest[panel] < at
 const maySucceed = (panel: PlansPanel, at: number) => refused[panel] < at
 const succeeded = (panel: PlansPanel, at: number) => {
@@ -207,7 +217,9 @@ export const usePlansStore = create<PlansState>()((set, get) => {
           Object.assign(next, { [panel]: panel === "adhesion" ? null : [] })
         }
       })
-      const plansStale = changes.plans !== before.plans ? get().plansStale : false
+      // Plans read here clear the stale mark if it came from an older read;
+      // plans refused here have nothing to mark.
+      const plansStale = "plans" in next ? !errors.plans && now.plansStale && at < staleAt : now.plansStale
       for (const [panel] of panels) {
         if (!(panel in next)) continue
         if (errors[panel]) failed(panel, at)
@@ -251,7 +263,7 @@ export const usePlansStore = create<PlansState>()((set, get) => {
     createPlan: async (body) => {
       const apiId = get().apiId as string
       return inScope(() => api.createPlan(apiId, body), (plan) => {
-        changed("plans")
+        wrotePlans()
         set((s) => ({ plans: replace(s.plans, plan) }))
       })
     },
@@ -264,7 +276,7 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       const mine = scope
       const plan = await call(apiId, planId, version ?? cur.version)
       if (mine !== scope) return plan
-      changed("plans")
+      wrotePlans()
       set((s) => ({ plans: replace(s.plans, plan) }))
       if (action === "close") {
         // Closing ends its subscriptions and keys. The close is done even
@@ -306,14 +318,18 @@ export const usePlansStore = create<PlansState>()((set, get) => {
           const errors = { ...s.errors }
           delete errors.plans
           return { plans: settle("plans", before, s.plans, read), errors, failed: Object.keys(errors).length > 0,
-            plansStale: false }
+            plansStale: s.plansStale && at < staleAt }
         })
         succeeded("plans", at)
       } catch (err) {
-        // The plans shown stay, marked stale, unless they changed since
-        // (a newer read or a write committed).
-        if (mine !== scope || isEnvironmentChange(err) || changes.plans !== before) return
-        set({ plansStale: true })
+        if (mine !== scope || isEnvironmentChange(err) || !mayFail("plans", at)) return
+        if (failure(err) === "forbidden") {
+          failed("plans", at)
+          set((s) => ({ plans: [], errors: { ...s.errors, plans: "forbidden" }, failed: true, plansStale: false }))
+        } else if (wrote < at) {
+          staleAt = Math.max(staleAt, at)
+          set({ plansStale: true })
+        }
       }
     },
 
@@ -322,7 +338,7 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       const cur = plans.find((p) => p.id === planId)
       if (!apiId || !cur) throw new Error("plan not found")
       return inScope(() => api.patchPlan(apiId, planId, cur.version, offer), (plan) => {
-        changed("plans")
+        wrotePlans()
         set((s) => ({ plans: replace(s.plans, plan) }))
       })
     },
@@ -349,12 +365,23 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       try {
         await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (read) => {
           if (!maySucceed("subscriptions", at) || !read.some((x) => x.id === subscriptionId)) return
-          set((s) => ({ subscriptions: settle("subscriptions", before, s.subscriptions, read) }))
+          set((s) => {
+            const errors = { ...s.errors }
+            delete errors.subscriptions
+            return { subscriptions: settle("subscriptions", before, s.subscriptions, read), errors,
+              failed: Object.keys(errors).length > 0 }
+          })
           succeeded("subscriptions", at)
         })
       } catch (err) {
         // A read started since that committed says more than this failure.
-        if (mine === scope && !isEnvironmentChange(err) && mayFail("subscriptions", at)) throw err
+        if (mine !== scope || isEnvironmentChange(err) || !mayFail("subscriptions", at)) return
+        // An outage is the caller's to report. A refusal is the panel's: it
+        // empties it, and the key change that led here stands (an issued
+        // key is still shown once).
+        if (failure(err) !== "forbidden") throw err
+        failed("subscriptions", at)
+        set((s) => ({ subscriptions: [], errors: { ...s.errors, subscriptions: "forbidden" }, failed: true }))
       }
     },
 
