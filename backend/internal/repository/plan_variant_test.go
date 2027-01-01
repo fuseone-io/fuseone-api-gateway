@@ -7,12 +7,14 @@ package repository_test
 // generic kinds and the derived ones, with the lease state, from one read.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/fuseone/api-gateway/internal/repository"
 )
@@ -32,6 +34,8 @@ func TestPlanVariantIsOneRead(t *testing.T) {
 	f.acceptWindow(f.hml)
 	f.deployPlans(f.api, f.hml, gold)
 	g := repository.NewGatewayConfigRepository(f.pool)
+	// A store that checks (here, nothing): the environment has an adhered API.
+	g.SetChangeGuard(func(context.Context, pgx.Tx, uuid.UUID) error { return nil })
 	if _, err := g.Put(f.ctx, f.hml, "routes", "r1", json.RawMessage(`{"id":"r1","uri":"/orders/*"}`)); err != nil {
 		t.Fatal(err)
 	}

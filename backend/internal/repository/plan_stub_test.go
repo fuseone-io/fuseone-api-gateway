@@ -144,10 +144,40 @@ func TestMeasureThePlanVariantCost(t *testing.T) {
 	f.exec(`INSERT INTO plan_keys (subscription_id, verifier, hint)
 		SELECT id, 'sha256:v1:' || encode(sha256(convert_to(id::text, 'UTF8')), 'hex'), 'abcd' FROM plan_subscriptions WHERE plan_id = $1`, gold)
 	f.exec(`INSERT INTO gateway_config_revisions (environment_id) VALUES ($1) ON CONFLICT DO NOTHING`, f.hml)
+	// Half the routes are the API's, bound: a stub stored and the route
+	// apart, as a publication writes them.
 	routes := n / 10
-	f.exec(`INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
-		SELECT $1, 'routes', 'r' || i, jsonb_build_object('id', 'r' || i, 'uri', '/r' || i, 'upstream',
-			jsonb_build_object('nodes', jsonb_build_object('backend:80', 1))), 1 FROM generate_series(1, $2) i`, f.hml, routes)
+	tx, err := f.pool.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(f.ctx) //nolint:errcheck
+	for _, w := range []struct {
+		q    string
+		args []any
+	}{
+		{`SELECT set_config('fuseone.plan_binding_writer', 'publication', true)`, nil},
+		{
+			`INSERT INTO gateway_resources (environment_id, kind, resource_id, value, revision)
+		SELECT $1, 'routes', 'r' || i, CASE WHEN i % 2 = 0 THEN jsonb_build_object('id', 'r' || i, 'uri', '/r' || i,
+			'plan_binding', b.binding, 'plugins', '{"fault-injection":{"abort":{"http_status":503}}}'::jsonb)
+			ELSE jsonb_build_object('id', 'r' || i, 'uri', '/r' || i, 'upstream',
+			jsonb_build_object('nodes', jsonb_build_object('backend:80', 1))) END, 1
+		FROM generate_series(1, $2) i, (SELECT jsonb_build_object('api_id', api_definition_id, 'deployment_id', id,
+			'deployment_revision', revision) AS binding FROM api_deployments WHERE environment_id = $1) b`, []any{f.hml, routes}},
+		{`INSERT INTO plan_bound_routes (environment_id, resource_id, value, revision)
+		SELECT $1, resource_id, (value - 'plugins') || jsonb_build_object('service_id', 'svc', 'plugins', '{}'::jsonb), 1
+		FROM gateway_resources WHERE environment_id = $1 AND kind = 'routes' AND value ? 'plan_binding'`, []any{f.hml}},
+	} {
+		if _, err := tx.Exec(f.ctx, w.q, w.args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	streams, _ := strconv.Atoi(os.Getenv("FUSEONE_VARIANT_STREAMS"))
+	streams = max(streams, 1)
 	r := f.repo()
 	start := time.Now()
 	if _, err := r.Project(f.ctx, f.hml); err != nil {
@@ -170,21 +200,33 @@ func TestMeasureThePlanVariantCost(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	hit0, read0 := blocks()
 	for range rounds {
+		// Every stream of the environment reads its own variant at once,
+		// as on a notice: the round lasts as long as the slowest.
 		start := time.Now()
-		v, err := r.PlanVariant(f.ctx, f.hml)
-		if err != nil {
-			t.Fatal(err)
+		errs := make(chan error, streams)
+		sizes := make(chan int, streams)
+		for range streams {
+			go func() {
+				v, err := r.PlanVariant(f.ctx, f.hml)
+				if err == nil && !v.Complete {
+					err = errors.New("variant not complete")
+				}
+				sizes <- len(v.JSON)
+				errs <- err
+			}()
+		}
+		for range streams {
+			if err := <-errs; err != nil {
+				t.Fatal(err)
+			}
+			size = <-sizes
 		}
 		total += time.Since(start)
-		if !v.Complete {
-			t.Fatal("variant not complete")
-		}
-		size = len(v.JSON)
 	}
 	runtime.ReadMemStats(&after)
 	time.Sleep(600 * time.Millisecond) // statistics are flushed at most every 500 ms
 	hit1, read1 := blocks()
-	fmt.Printf("variant cost: subscriptions=%d routes=%d projection=%s variant=%s/read bytes=%d allocated=%dKiB/read blocks_hit=%d/read blocks_read=%d/read\n",
-		n, routes, projected.Round(time.Millisecond), (total / rounds).Round(time.Millisecond), size,
+	fmt.Printf("variant cost: subscriptions=%d routes=%d (half bound) streams=%d projection=%s round=%s bytes=%d allocated=%dKiB/round blocks_hit=%d/round blocks_read=%d/round\n",
+		n, routes, streams, projected.Round(time.Millisecond), (total / rounds).Round(time.Millisecond), size,
 		(after.TotalAlloc-before.TotalAlloc)/rounds/1024, (hit1-hit0)/rounds, (read1-read0)/rounds)
 }
