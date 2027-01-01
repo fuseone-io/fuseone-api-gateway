@@ -90,6 +90,12 @@ func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
 	if r.guard != nil {
+		// The writer that checks the adhered APIs, for this transaction
+		// (000074): an earlier binary, which does not, is fenced off where
+		// an API adhered.
+		if _, err := tx.Exec(ctx, `SELECT set_config('fuseone.gateway_writer', 'checked', true)`); err != nil {
+			return 0, err
+		}
 		inner := fn
 		fn = func(tx pgx.Tx, next int64) (bool, error) {
 			changed, err := inner(tx, next)
