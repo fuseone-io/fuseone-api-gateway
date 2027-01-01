@@ -21,6 +21,8 @@ var AdhesionKinds = []string{"routes", "services", "plugin_configs", "global_rul
 // AdhesionView is what the adhesion check reads of an API in an
 // environment, inside the publication that deploys it.
 type AdhesionView struct {
+	// The API: a route bound to it is one of its routes.
+	API uuid.UUID
 	// The environment's offline window was accepted by an operator.
 	WindowAccepted bool
 	// Legacy portal plans of the API, and its open legacy subscriptions.
@@ -33,13 +35,14 @@ type AdhesionView struct {
 	Resources map[string]map[string]json.RawMessage
 }
 
-type adhesionQuerier interface {
+// AdhesionQuerier is a transaction or the pool.
+type AdhesionQuerier interface {
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-func (r *ApiDeploymentRepository) publicationQuerier(ctx context.Context, env uuid.UUID) adhesionQuerier {
+func (r *ApiDeploymentRepository) publicationQuerier(ctx context.Context, env uuid.UUID) AdhesionQuerier {
 	if p := currentPublication(ctx, r.pool, env); p != nil {
 		return p.tx
 	}
@@ -70,8 +73,13 @@ func (r *ApiDeploymentRepository) Adhered(ctx context.Context, api, env uuid.UUI
 // AdhesionView reads what the adhesion check needs, in the publication in
 // env when ctx runs in one.
 func (r *ApiDeploymentRepository) AdhesionView(ctx context.Context, api, env uuid.UUID) (AdhesionView, error) {
-	q := r.publicationQuerier(ctx, env)
-	v := AdhesionView{Resources: map[string]map[string]json.RawMessage{}}
+	return AdhesionViewIn(ctx, r.publicationQuerier(ctx, env), api, env)
+}
+
+// AdhesionViewIn reads what the adhesion check needs through q, a
+// transaction or the pool.
+func AdhesionViewIn(ctx context.Context, q AdhesionQuerier, api, env uuid.UUID) (AdhesionView, error) {
+	v := AdhesionView{API: api, Resources: map[string]map[string]json.RawMessage{}}
 	err := q.QueryRow(ctx, `SELECT
 		COALESCE((SELECT plans_offline_window_seconds IS NOT NULL AND plans_window_accepted_at IS NOT NULL
 			FROM environments WHERE id = $2), FALSE),
@@ -127,6 +135,48 @@ func (r *ApiDeploymentRepository) SetPlansMode(ctx context.Context, api, env uui
 		VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`, api, env, by)
 	if err != nil {
 		return fmt.Errorf("recording the adhesion: %w", err)
+	}
+	p.changed = p.changed || tag.RowsAffected() > 0
+	return nil
+}
+
+// AdheredAPI is an API that adhered in an environment, with the service of
+// its deployment there.
+type AdheredAPI struct {
+	API       uuid.UUID
+	ServiceID string
+}
+
+// AdheredAPIsIn lists the APIs that adhered in env, through q.
+func AdheredAPIsIn(ctx context.Context, q AdhesionQuerier, env uuid.UUID) ([]AdheredAPI, error) {
+	rows, err := q.Query(ctx, `SELECT a.api_definition_id, COALESCE(d.service_id, '') FROM api_plan_adhesions a
+		LEFT JOIN api_deployments d ON d.api_definition_id = a.api_definition_id AND d.environment_id = a.environment_id
+		WHERE a.environment_id = $1 ORDER BY a.api_definition_id`, env)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (AdheredAPI, error) {
+		var a AdheredAPI
+		return a, row.Scan(&a.API, &a.ServiceID)
+	})
+}
+
+// BindRoutes writes, in the publication in env, the binding of the API's
+// deployment there (its id and revision, as recorded) on routes.
+func (r *ApiDeploymentRepository) BindRoutes(ctx context.Context, api, env uuid.UUID, routes []string) error {
+	p := currentPublication(ctx, r.pool, env)
+	if p == nil {
+		return fmt.Errorf("routes are bound in a publication")
+	}
+	tag, err := p.tx.Exec(ctx, `UPDATE gateway_resources r SET value = jsonb_set(r.value, '{plan_binding}', b.binding),
+			revision = $4, updated_at = NOW()
+		FROM (SELECT jsonb_build_object('api_id', id_api, 'deployment_id', d.id, 'deployment_revision', d.revision) AS binding
+			FROM (SELECT api_definition_id AS id_api, id, revision FROM api_deployments
+				WHERE api_definition_id = $1 AND environment_id = $2) d) b
+		WHERE r.environment_id = $2 AND r.kind = 'routes' AND r.resource_id = ANY($3)
+			AND r.value->'plan_binding' IS DISTINCT FROM b.binding`, api, env, routes, p.next)
+	if err != nil {
+		return fmt.Errorf("binding the routes to the deployment: %w", err)
 	}
 	p.changed = p.changed || tag.RowsAffected() > 0
 	return nil

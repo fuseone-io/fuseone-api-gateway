@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/fuseone/api-gateway/internal/model"
 	"github.com/fuseone/api-gateway/internal/repository"
@@ -142,16 +143,19 @@ func rewrittenHeaders(raw json.RawMessage) []string {
 }
 
 type adhesionRoute struct {
-	ID             string                     `json:"id"`
-	URI            string                     `json:"uri"`
-	URIs           []string                   `json:"uris"`
-	Host           string                     `json:"host"`
-	Hosts          []string                   `json:"hosts"`
-	Methods        []string                   `json:"methods"`
-	ServiceID      string                     `json:"service_id"`
-	PluginConfigID string                     `json:"plugin_config_id"`
-	Labels         map[string]string          `json:"labels"`
-	Plugins        map[string]json.RawMessage `json:"plugins"`
+	ID             string            `json:"id"`
+	URI            string            `json:"uri"`
+	URIs           []string          `json:"uris"`
+	Host           string            `json:"host"`
+	Hosts          []string          `json:"hosts"`
+	Methods        []string          `json:"methods"`
+	ServiceID      string            `json:"service_id"`
+	PluginConfigID string            `json:"plugin_config_id"`
+	Labels         map[string]string `json:"labels"`
+	PlanBinding    *struct {
+		APIID uuid.UUID `json:"api_id"`
+	} `json:"plan_binding"`
+	Plugins map[string]json.RawMessage `json:"plugins"`
 }
 
 func (r adhesionRoute) uris() []string {
@@ -272,7 +276,8 @@ func verifyAdhesion(v repository.AdhesionView, serviceID string, newAPI bool) []
 			continue
 		}
 		r.ID = id
-		if serviceID != "" && (r.Labels["_fuseone_api"] == serviceID || r.ServiceID == serviceID) {
+		boundHere := r.PlanBinding != nil && v.API != uuid.Nil && r.PlanBinding.APIID == v.API
+		if boundHere || (serviceID != "" && (r.Labels["_fuseone_api"] == serviceID || r.ServiceID == serviceID)) {
 			own = append(own, r)
 		} else {
 			others = append(others, r)
@@ -351,6 +356,32 @@ func (s *ApiDefinitionService) checkPlansMode(ctx context.Context, api, env uuid
 		return err
 	}
 	if blockers := verifyAdhesion(v, serviceID, newAPI); len(blockers) > 0 {
+		return &AdhesionRefusedError{Blockers: blockers}
+	}
+	return nil
+}
+
+// CheckAdheredAPIs is the gateway store's change guard: a change made
+// outside a publication, in the environment as it would commit, passes
+// the check of every API that adhered there.
+func (s *ApiDefinitionService) CheckAdheredAPIs(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
+	adhered, err := repository.AdheredAPIsIn(ctx, tx, env)
+	if err != nil || len(adhered) == 0 {
+		return err
+	}
+	var blockers []AdhesionBlocker
+	for _, a := range adhered {
+		v, err := repository.AdhesionViewIn(ctx, tx, a.API, env)
+		if err != nil {
+			return err
+		}
+		for _, b := range verifyAdhesion(v, a.ServiceID, false) {
+			if !slices.Contains(blockers, b) {
+				blockers = append(blockers, b)
+			}
+		}
+	}
+	if len(blockers) > 0 {
 		return &AdhesionRefusedError{Blockers: blockers}
 	}
 	return nil

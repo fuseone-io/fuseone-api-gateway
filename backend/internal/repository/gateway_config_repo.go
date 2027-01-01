@@ -45,8 +45,16 @@ type ConfigSnapshot struct {
 // GatewayConfigRepository keeps the gateway configuration of each
 // environment, versioned by a per-environment revision.
 type GatewayConfigRepository struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	guard ChangeGuard
 }
+
+// ChangeGuard checks, in the transaction of a change made outside a
+// publication, the environment as it would commit; an error cancels it.
+type ChangeGuard func(ctx context.Context, tx pgx.Tx, env uuid.UUID) error
+
+// SetChangeGuard has every change outside a publication checked by g.
+func (r *GatewayConfigRepository) SetChangeGuard(g ChangeGuard) { r.guard = g }
 
 func NewGatewayConfigRepository(pool *pgxpool.Pool) *GatewayConfigRepository {
 	return &GatewayConfigRepository{pool: pool}
@@ -81,6 +89,16 @@ func (r *GatewayConfigRepository) change(ctx context.Context, env uuid.UUID,
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 
+	if r.guard != nil {
+		inner := fn
+		fn = func(tx pgx.Tx, next int64) (bool, error) {
+			changed, err := inner(tx, next)
+			if err != nil || !changed {
+				return changed, err
+			}
+			return true, r.guard(ctx, tx, env)
+		}
+	}
 	return changeAndCommit(ctx, tx, env, fn)
 }
 

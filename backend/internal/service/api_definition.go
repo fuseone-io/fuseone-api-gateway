@@ -756,6 +756,10 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		if err := s.deployRepo.SetPlansMode(ctx, id, envID, adhering, deployedBy, s.beforeAdhesionMark); err != nil {
 			return err
 		}
+		// Bound last, to the deployment and revision now recorded.
+		if err := s.deployRepo.BindRoutes(ctx, id, envID, allNewRouteIDs); err != nil {
+			return err
+		}
 	}
 	if !syncEditor {
 		return nil

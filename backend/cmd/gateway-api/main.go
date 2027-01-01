@@ -114,6 +114,9 @@ func main() {
 	// Initialize services (domain)
 	secretResolver := service.NewSecretResolver(secretRepo, cryptoService)
 	apiDefService := service.NewApiDefinitionService(apiDefRepo, deployRepo, registry, secretResolver, logger)
+	// Changes outside a publication keep the APIs protected by plans as
+	// their adhesion check requires.
+	gatewayConfigRepo.SetChangeGuard(apiDefService.CheckAdheredAPIs)
 
 	// Initialize middleware
 	auditLogger := middleware.NewAuditLogger(auditRepo, logger)
