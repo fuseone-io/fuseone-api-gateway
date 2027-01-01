@@ -9,6 +9,7 @@ import {
   EnvironmentChangedError,
 } from "@/lib/active-environment"
 import { quietEnvironmentChanges } from "@/lib/environment-toasts"
+import { clearSession, startSession } from "@/lib/auth-session"
 
 quietEnvironmentChanges(toast)
 
@@ -32,9 +33,17 @@ function getRefreshToken(): string | null {
   return localStorage.getItem("refresh_token")
 }
 
+// A new sign-in: the session before it ends (see lib/auth-session).
+function startTokens(access: string, refresh: string) {
+  startSession()
+  setToken(access)
+  setRefreshToken(refresh)
+}
+
 function clearTokens() {
   localStorage.removeItem("access_token")
   localStorage.removeItem("refresh_token")
+  clearSession()
 }
 
 
@@ -198,8 +207,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ username, password, ...(totp_code ? { totp_code } : {}) }),
     }, "login").then((r) => {
-      setToken(r.data.access_token)
-      setRefreshToken(r.data.refresh_token)
+      startTokens(r.data.access_token, r.data.refresh_token)
       return r.data
     }),
 
@@ -1126,8 +1134,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ code, state, binding, redirect_uri: redirectUri }),
     }, "callback").then((r) => {
-      setToken(r.data.access_token)
-      setRefreshToken(r.data.refresh_token)
+      startTokens(r.data.access_token, r.data.refresh_token)
       return r.data
     }),
 

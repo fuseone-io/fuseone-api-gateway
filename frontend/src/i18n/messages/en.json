@@ -1861,9 +1861,12 @@
       "modes": {
         "plans": "Plans",
         "legacy": "Legacy",
-        "unknown": "Not recorded"
+        "unknown": "Not recorded",
+        "none": "No deployment"
       }
-    }
+    },
+    "targetAbsent": "The target environment has no deployment of this API: the promotion creates it, with every plan below.",
+    "reviewStale": "The target environment changed since this promotion was reviewed. It was not deployed: ask for a new promotion."
   },
   "secrets": {
     "title": "Secrets",
@@ -3478,7 +3481,9 @@
       "copyFailed": "The key could not be copied. Select it and copy it by hand.",
       "expiredState": "Expired",
       "replacedState": "Replaced",
-      "activeUntil": "Active until {until}"
+      "activeUntil": "Active until {until}",
+      "issuedFor": "For the application {application}, subscription {subscription}.",
+      "unknownApplication": "(not read)"
     },
     "offer": {
       "description": "How this plan shows in the developer portal.",

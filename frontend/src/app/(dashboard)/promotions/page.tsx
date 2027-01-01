@@ -45,8 +45,8 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
-import { DiffViewer } from "@/components/diff-viewer"
-import { api } from "@/lib/api-client"
+import { PromotionChanges } from "@/components/diff-viewer"
+import { api, ApiError } from "@/lib/api-client"
 import { rollbackAvailability } from "@/lib/promotions"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import { useEventApiStore } from "@/stores/event-api-store"
@@ -148,7 +148,9 @@ export default function PromotionsPage() {
       setSelectedPromo(result)
       toast.success(t("promotionDeployed"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : t("failedToExecute"))
+      // The target moved since the review: this promotion is not run; ask a new one.
+      if (err instanceof ApiError && err.code === "PROMOTION_REVIEW_STALE") toast.error(t("reviewStale"))
+      else toast.error(err instanceof Error ? err.message : t("failedToExecute"))
     } finally {
       setExecuting(false)
     }
@@ -366,18 +368,7 @@ export default function PromotionsPage() {
                 )}
 
                 {/* Diff */}
-                {selectedPromo.diff_summary && (
-                  <div>
-                    <h4 className="text-sm font-medium mb-2">{t("changes")}</h4>
-                    <DiffViewer diff={selectedPromo.diff_summary} />
-                  </div>
-                )}
-
-                {!selectedPromo.diff_summary && (
-                  <div className="text-center py-4 text-sm text-muted-foreground">
-                    {t("noPreviousDeployment")}
-                  </div>
-                )}
+                <PromotionChanges diff={selectedPromo.diff_summary} />
 
                 {/* Review actions */}
                 {selectedPromo.status === "pending" && (

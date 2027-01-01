@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { beforeEach, describe, expect, it, vi } from "vitest"
+import { acknowledgeIssuedPlanKey, discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
 import { api } from "@/lib/api-client"
 import { useEnvironmentStore } from "@/stores/environment-store"
 
@@ -94,5 +95,120 @@ describe("plans requests", () => {
     useEnvironmentStore.getState().setActiveEnvironment("env-b")
     calls[0].answer(200, { data: [] })
     await expect(listing).resolves.toEqual([])
+  })
+})
+
+describe("review db8a6c4: authentication changes", () => {
+  it("discards shown, queued and pending keys when a new login replaces the session", async () => {
+    const calls = heldFetch()
+    const login = async (who: string) => {
+      const signingIn = api.login(who, "fixture")
+      calls.at(-1)!.answer(200, { data: { access_token: who, refresh_token: "refresh-" + who } })
+      await signingIn
+    }
+    discardIssuedPlanKeys()
+    try {
+      await login("session-a")
+      for (const id of ["s1", "s2"]) {
+        const current = issuePlanKey(id, 1, false)
+        calls.at(-1)!.answer(201, { data: { key: { ...issued.key, subscription_id: id }, token: "fixture-" + id } })
+        await current
+      }
+      expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+      const pending = issuePlanKey("s3", 1, true)
+      const late = calls.at(-1)!
+      await login("session-b")
+      expect(localStorage.getItem("access_token")).toBe("session-b")
+      expect.soft(issuedPlanKey()?.subscriptionId).toBeUndefined()
+      // Check the pending rotation in isolation, even if older keys survived.
+      acknowledgeIssuedPlanKey()
+      acknowledgeIssuedPlanKey()
+      expect(issuedPlanKey()).toBeNull()
+      late.answer(201, { data: { key: { ...issued.key, subscription_id: "s3" }, token: "fixture-s3" } })
+      await pending
+      expect(issuedPlanKey()?.subscriptionId).toBeUndefined()
+    } finally {
+      discardIssuedPlanKeys()
+    }
+  })
+})
+
+describe("plan keys follow the session", () => {
+  const answerKey = (calls: Call[], id: string) =>
+    calls.at(-1)!.answer(201, { data: { key: { ...issued.key, subscription_id: id }, token: "fixture-" + id } })
+  const issueOne = async (calls: Call[], id: string) => {
+    const issuing = issuePlanKey(id, 1, false)
+    answerKey(calls, id)
+    await issuing
+  }
+  const otherTab = (key: string, oldValue: string | null, newValue: string | null) =>
+    window.dispatchEvent(new StorageEvent("storage", { key, oldValue, newValue }))
+  const tokens = { data: { access_token: "access-2", refresh_token: "refresh-2" } }
+
+  beforeEach(() => discardIssuedPlanKeys())
+
+  it("forgets every key, and a reply still to come, when another tab signs out", async () => {
+    const calls = heldFetch()
+    await issueOne(calls, "s1")
+    const pending = issuePlanKey("s2", 1, false)
+    otherTab("access_token", "access-1", null)
+    expect(issuedPlanKey()).toBeNull()
+    answerKey(calls, "s2")
+    await pending
+    expect(issuedPlanKey()).toBeNull()
+  })
+
+  it("forgets them when another tab starts a new session, not when it only renews the token", async () => {
+    const calls = heldFetch()
+    await issueOne(calls, "s1")
+    otherTab("access_token", "access-1", "access-2")
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+    otherTab("session_id", "one", "two")
+    expect(issuedPlanKey()).toBeNull()
+  })
+
+  it("forgets them when every key of the storage is cleared elsewhere", async () => {
+    const calls = heldFetch()
+    await issueOne(calls, "s1")
+    otherTab(null as unknown as string, null, null)
+    expect(issuedPlanKey()).toBeNull()
+  })
+
+  it("forgets them when the session expires", async () => {
+    const calls = heldFetch()
+    await issueOne(calls, "s1")
+    const listing = api.listPlans("a1")
+    calls.at(-1)!.answer(401, { error: { code: "UNAUTHORIZED", message: "expired" } })
+    await expect(listing).rejects.toThrow()
+    expect(issuedPlanKey()).toBeNull()
+  })
+
+  it("forgets them when a sign-in through an identity provider replaces the session", async () => {
+    const calls = heldFetch()
+    await issueOne(calls, "s1")
+    const signing = api.oauthCallback("google", "code", "state", "binding", "http://localhost/cb")
+    calls.at(-1)!.answer(200, tokens)
+    await signing
+    expect(localStorage.getItem("access_token")).toBe("access-2")
+    expect(issuedPlanKey()).toBeNull()
+  })
+
+  it("keeps them when this tab renews its token, and a sign-in elsewhere ends them in this tab too", async () => {
+    const calls = heldFetch()
+    localStorage.setItem("refresh_token", "refresh-1")
+    await issueOne(calls, "s1")
+    const renewing = api.refresh()
+    calls.at(-1)!.answer(200, tokens)
+    await renewing
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+    // A sign-in marks a new session for the other tabs to see.
+    const before = localStorage.getItem("session_id")
+    const signing = api.login("someone", "fixture")
+    calls.at(-1)!.answer(200, tokens)
+    await signing
+    expect(localStorage.getItem("session_id")).toBeTruthy()
+    expect(localStorage.getItem("session_id")).not.toBe(before)
+    api.logout()
+    expect(localStorage.getItem("session_id")).toBeNull()
   })
 })

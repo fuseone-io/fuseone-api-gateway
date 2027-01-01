@@ -4,7 +4,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import ApiPlansPage from "@/app/(dashboard)/apis/[id]/plans/page"
-import { DiffViewer } from "@/components/diff-viewer"
+import { DiffViewer, PromotionChanges } from "@/components/diff-viewer"
+import { IssuedPlanKeyDialog } from "@/components/plans/issued-key-dialog"
 import { EnvironmentScope } from "@/components/environment-scope"
 import { api, ApiError } from "@/lib/api-client"
 import { acknowledgeIssuedPlanKey, discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
@@ -422,6 +423,168 @@ describe("plans console: keys issued one after another", () => {
       const apiPlans = root.apiPlans as Record<string, Record<string, string>>
       expect(typeof apiPlans.plans.closeChanged).toBe("string")
       expect(typeof apiPlans.plans.stale).toBe("string")
+    }
+  })
+})
+
+describe("review db8a6c4: close, issued keys and overlapping reads", () => {
+  it("reports a successful close even if this role cannot list subscriptions", async () => {
+    serve()
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValue(new ApiError("forbidden", 403))
+    vi.mocked(api.closePlan).mockResolvedValue(plan({ status: "closed", version: 2 }))
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "actions.close" }))
+    await click(await screen.findByRole("button", { name: "plans.confirmClose" }))
+    expect(api.closePlan).toHaveBeenCalledOnce()
+    expect(usePlansStore.getState().plans[0].status).toBe("closed")
+    expect.soft(shown.success).toHaveBeenCalledWith("toasts.close")
+    expect.soft(shown.error).not.toHaveBeenCalledWith("forbidden")
+    expect(screen.queryByRole("button", { name: "plans.confirmClose" }) === null).toBe(true)
+  })
+
+  it("identifies the recipient of each queued key when replies arrive in reverse order", async () => {
+    serve({ subs: [sub(), sub({ id: "s2", application_id: "app2" })] })
+    vi.mocked(api.listPlanApplications).mockResolvedValue([app, { ...app, id: "app2", name: "Billing", slug: "billing" }])
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    const actions = await screen.findAllByRole("button", { name: "keys.issue" })
+    await click(actions[0])
+    await click(actions[1])
+    await act(async () => { second.resolve({ key: key({ subscription_id: "s2" }), token: "fixture-b" }) })
+    await act(async () => { first.resolve({ key: key(), token: "fixture-a" }) })
+    let dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByDisplayValue("fixture-b")).toBeTruthy()
+    expect.soft(dialog.textContent).toMatch(/Billing|app2|s2/)
+    await click(within(dialog).getByRole("button", { name: "keys.done" }))
+    dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByDisplayValue("fixture-a")).toBeTruthy()
+    expect(dialog.textContent).toMatch(/Shop|app1|s1/)
+  })
+
+  it("keeps the adhesion and revision when an older read finishes in the same environment", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    // A remount starts a load while the already-read panels remain interactive.
+    const slow = Promise.withResolvers<PlanApplication[]>()
+    vi.mocked(api.listPlanApplications).mockReturnValueOnce(slow.promise)
+    const earlier = usePlansStore.getState().load("a1")
+    vi.mocked(api.adhereApi).mockResolvedValueOnce(adhesion({ state: "transition", activated: true }))
+    vi.mocked(api.listPlans).mockResolvedValueOnce([plan({ version: 2, deployments: [{ environment_id: "env-a", revision: 1 }] })])
+    await usePlansStore.getState().adhere({ unlisted_nodes_retired: true, offline_window_seconds: 900 })
+    expect(usePlansStore.getState().plans[0].version).toBe(2)
+    slow.resolve([app])
+    await earlier
+    const state = usePlansStore.getState()
+    expect({ version: state.plans[0].version, state: state.adhesion?.state, loading: state.loading })
+      .toEqual({ version: 2, state: "transition", loading: false })
+  })
+})
+
+describe("plans console: who a key is for, closes and reads that overlap", () => {
+  it("keeps the recipient read when the key was asked, even if the page left the API", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(pending.promise)
+    const issuing = issuePlanKey("s1", 1, false)
+    usePlansStore.getState().reset()
+    pending.resolve({ key: key(), token: "fixture" })
+    await issuing
+    expect(issuedPlanKey()).toMatchObject({ subscriptionId: "s1", applicationId: "app1", applicationName: "Shop" })
+    const text = render(<IssuedPlanKeyDialog />).baseElement.textContent ?? ""
+    expect(text).toContain("Shop")
+    expect(text).toContain("s1")
+  })
+
+  it("names the subscription and application by ID when their names were not read", async () => {
+    vi.mocked(api.issuePlanKey).mockResolvedValueOnce({ key: key({ subscription_id: "s9" }), token: "fixture" })
+    await issuePlanKey("s9", 1, false)
+    expect(issuedPlanKey()).toMatchObject({ subscriptionId: "s9", applicationId: null, applicationName: null })
+    const text = render(<IssuedPlanKeyDialog />).baseElement.textContent ?? ""
+    expect(text).toContain("s9")
+  })
+
+  it("counts a close as done when the subscriptions cannot be read again, and marks that panel", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.closePlan).mockResolvedValue(plan({ status: "closed", version: 2 }))
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("boom", 500))
+    await expect(usePlansStore.getState().planAction("p1", "close", 1)).resolves.toMatchObject({ status: "closed" })
+    const state = usePlansStore.getState()
+    expect(state.plans[0].status).toBe("closed")
+    expect(state.errors.subscriptions).toBe("failed")
+    expect(state.subscriptions).toEqual([])
+    expect(state.failed).toBe(true)
+  })
+
+  it("still asks again when the plan moved before the close", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    vi.mocked(api.closePlan).mockRejectedValue(new ApiError("moved", 412))
+    await expect(usePlansStore.getState().planAction("p1", "close", 1)).rejects.toMatchObject({ status: 412 })
+  })
+
+  it("keeps a plan changed meanwhile when an older read finishes", async () => {
+    serve()
+    await usePlansStore.getState().load("a1")
+    const slow = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(slow.promise)
+    const earlier = usePlansStore.getState().load("a1")
+    vi.mocked(api.publishPlan).mockResolvedValueOnce(plan({ version: 3 }))
+    await usePlansStore.getState().planAction("p1", "publish", 1)
+    slow.resolve([sub()])
+    await earlier
+    const state = usePlansStore.getState()
+    expect(state.plans[0].version).toBe(3)
+    expect(state.subscriptions.map((x) => x.id)).toEqual(["s1"])
+    expect(state.loading).toBe(false)
+  })
+
+  it("lets the latest of two reads win, as before", async () => {
+    serve()
+    const slow = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(slow.promise)
+    const earlier = usePlansStore.getState().load("a1")
+    vi.mocked(api.listPlans).mockResolvedValueOnce([plan({ version: 5 })])
+    await usePlansStore.getState().load("a1")
+    slow.resolve([plan({ version: 4 })])
+    await earlier
+    expect(usePlansStore.getState().plans[0].version).toBe(5)
+    expect(usePlansStore.getState().loading).toBe(false)
+  })
+})
+
+describe("plans console: a promotion to an environment without the API", () => {
+  const id1 = "00000000-0000-4000-8000-000000000031"
+  const text = (diff: Parameters<typeof PromotionChanges>[0]["diff"]) =>
+    render(<PromotionChanges diff={diff} />).container.textContent ?? ""
+
+  it("says the target has no deployment and lists every plan it will serve", () => {
+    const shownText = text({ target_absent: true, plans: {
+      mode: { from: "none", to: "plans" }, revisions: [{ plan_id: id1, from: null, to: 2 }] } })
+    expect(shownText).toContain("targetAbsent")
+    expect(shownText).toContain("plans.modes.none")
+    expect(shownText).toContain(id1)
+    expect(shownText).toContain(`plans.added ${JSON.stringify({ revision: 2 })}`)
+    expect(shownText).not.toContain("noPreviousDeployment")
+  })
+
+  it("keeps the older notice for a promotion that recorded no changes", () => {
+    expect(text(undefined)).toContain("noPreviousDeployment")
+    expect(text({ changed: [{ path: "name", old_value: "a", new_value: "b" }] })).toContain("name")
+  })
+
+  it("has the new texts in both languages", () => {
+    for (const messages of [en, ptBR]) {
+      const root = messages as Record<string, Record<string, unknown>>
+      const promotions = root.promotions as Record<string, unknown>
+      expect(typeof promotions.targetAbsent).toBe("string")
+      expect(typeof promotions.reviewStale).toBe("string")
+      expect(typeof ((promotions.plans as Record<string, unknown>).modes as Record<string, unknown>).none).toBe("string")
+      const apiPlans = root.apiPlans as Record<string, Record<string, string>>
+      expect(typeof apiPlans.keys.issuedFor).toBe("string")
     }
   })
 })

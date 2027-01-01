@@ -77,7 +77,7 @@ function planChangeCount(plans: PlanDiff | undefined): number {
 // its technical settings, and the revision served of each plan.
 function PlanChanges({ plans }: { plans: PlanDiff }) {
   const t = useTranslations("promotions")
-  const mode = (m: string) => t(`plans.modes.${["plans", "legacy", "unknown"].includes(m) ? m : "unknown"}`)
+  const mode = (m: string) => t(`plans.modes.${["plans", "legacy", "unknown", "none"].includes(m) ? m : "unknown"}`)
   const value = (v: unknown) => (v === undefined ? t("plans.absent") : formatValue(v))
   const settings = settingChanges(plans.settings)
   return (
@@ -162,6 +162,26 @@ export function DiffViewer({ diff }: { diff: DiffResult }) {
         <DiffEntryRow key={`c-${i}`} entry={e} type="changed" />
       ))}
       {diff.plans && planChanges > 0 && <PlanChanges plans={diff.plans} />}
+    </div>
+  )
+}
+
+/**
+ * What a promotion changes, as recorded when it was asked. A target
+ * without a deployment of the API (target_absent) shows that, and the
+ * plans the promotion starts serving there; an older promotion that
+ * recorded nothing keeps the older notice.
+ */
+export function PromotionChanges({ diff }: { diff?: DiffResult | null }) {
+  const t = useTranslations("promotions")
+  if (!diff) {
+    return <div className="text-center py-4 text-sm text-muted-foreground">{t("noPreviousDeployment")}</div>
+  }
+  return (
+    <div className="space-y-2">
+      {diff.target_absent && <p className="text-sm text-muted-foreground">{t("targetAbsent")}</p>}
+      <h4 className="text-sm font-medium mb-2">{t("changes")}</h4>
+      <DiffViewer diff={diff} />
     </div>
   )
 }

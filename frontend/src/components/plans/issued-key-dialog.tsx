@@ -29,7 +29,7 @@ import { useEnvironmentStore } from "@/stores/environment-store"
 
 /**
  * Shows the plan keys just issued, one at a time, once each, with the environment it was issued
- * in. primary marks the host that outlives an environment switch (the
+ * in and whom for (the application and subscription). primary marks the host that outlives an environment switch (the
  * dashboard's environment scope); without one mounted, the first other host
  * shows it.
  */
@@ -67,6 +67,12 @@ function IssuedKey({ issued }: { issued: IssuedPlanKey }) {
           <DialogDescription>{t("keys.once")}</DialogDescription>
         </DialogHeader>
         <p className="text-sm text-muted-foreground">{t("keys.issuedIn", { environment })}</p>
+        <p className="text-sm text-muted-foreground" data-testid="issued-key-recipient">
+          {t("keys.issuedFor", {
+            application: issued.applicationName ?? issued.applicationId ?? t("keys.unknownApplication"),
+            subscription: issued.subscriptionId,
+          })}
+        </p>
         <div className="flex gap-2">
           <Input readOnly value={issued.token} className="font-mono text-xs" aria-label={t("keys.title")} />
           <Button

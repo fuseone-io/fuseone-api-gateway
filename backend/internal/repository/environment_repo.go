@@ -169,6 +169,19 @@ func (r *EnvironmentRepository) Delete(ctx context.Context, id uuid.UUID) error 
 		WHERE d.environment_id = $1 ORDER BY a.id FOR NO KEY UPDATE OF a`, id); err != nil {
 		return err
 	}
+	// The plans the environment serves are read with where they are
+	// served: they get a new version, taken as every writer of a plan's
+	// access takes it, rows first and in one order, before the cascade
+	// advances any access generation. A closed plan is served nowhere.
+	if _, err := tx.Exec(ctx, `UPDATE plans SET version = version + 1 WHERE id IN (
+		SELECT pl.id FROM plans pl
+		WHERE pl.status <> 'closed' AND EXISTS (SELECT 1 FROM api_deployment_plans dp
+			JOIN api_deployments d ON d.id = dp.api_deployment_id
+			WHERE dp.plan_id = pl.id AND d.api_definition_id = pl.api_definition_id
+				AND d.environment_id = $1 AND d.auth_mode = 'plans')
+		ORDER BY pl.id FOR NO KEY UPDATE)`, id); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM environments WHERE id = $1`, id); err != nil {
 		return err
 	}
