@@ -4,9 +4,10 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import ApiPlansPage from "@/app/(dashboard)/apis/[id]/plans/page"
+import { DiffViewer } from "@/components/diff-viewer"
 import { EnvironmentScope } from "@/components/environment-scope"
 import { api, ApiError } from "@/lib/api-client"
-import { discardIssuedPlanKeys } from "@/lib/issued-plan-keys"
+import { discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import { usePlansStore } from "@/stores/plans-store"
 import en from "@/i18n/messages/en.json"
@@ -27,6 +28,7 @@ vi.mock("@/lib/api-client", async (importOriginal) => {
       listPlanKeys: vi.fn(),
       issuePlanKey: vi.fn(),
       getApiAdhesion: vi.fn(),
+      adhereApi: vi.fn(),
       listPlanApplications: vi.fn(),
     },
   }
@@ -241,5 +243,62 @@ describe("plans console: each read belongs to its API and environment", () => {
         expect(typeof ns[group]?.[leaf], k).toBe("string")
       }
     }
+  })
+})
+
+describe("review d8df971: plan changes in the console", () => {
+  it("renders a promotion where only the plan revision changed", () => {
+    const id = "00000000-0000-4000-8000-000000000011"
+    const diff = {
+      added: [], removed: [], changed: [],
+      plans: { mode: { from: "plans", to: "plans" }, revisions: [{ plan_id: id, from: 1, to: 2 }] },
+    }
+    const view = render(<DiffViewer diff={diff} />)
+    const text = view.container.textContent ?? ""
+    expect(text).toContain(id)
+    expect(text).not.toContain("No differences found")
+  })
+
+  it("refreshes the revision served after a successful adhesion", async () => {
+    serve()
+    vi.mocked(api.adhereApi).mockResolvedValueOnce(adhesion({ state: "transition", activated: true }))
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    expect((await screen.findByTestId("deployed-revision")).textContent).toBe("plans.notDeployed")
+    vi.mocked(api.listPlans).mockResolvedValue([plan({ deployments: [{ environment_id: "env-a", revision: 1 }] })])
+    await click(screen.getByRole("button", { name: "adhesion.activate" }))
+    await click(await screen.findByRole("checkbox", { name: "adhesion.retired" }))
+    await click(screen.getByRole("button", { name: "adhesion.confirm" }))
+    expect(api.adhereApi).toHaveBeenCalledOnce()
+    expect(usePlansStore.getState().adhesion?.state).toBe("transition")
+    expect(screen.getByTestId("deployed-revision").textContent).toBe("1")
+  })
+
+  it("keeps the current key visible until it is acknowledged if two replies arrive", async () => {
+    serve({ subs: [sub(), sub({ id: "s2", application_id: "app2" })] })
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    const actions = await screen.findAllByRole("button", { name: "keys.issue" })
+    await click(actions[0])
+    await click(actions[1])
+    await act(async () => { first.resolve({ key: key(), token: "fixture-1" }) })
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+    await act(async () => { second.resolve({ key: key({ subscription_id: "s2" }), token: "fixture-2" }) })
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+    await click(screen.getByRole("button", { name: "keys.done" }))
+    if (vi.mocked(api.issuePlanKey).mock.calls.length === 2) {
+      expect(issuedPlanKey()?.subscriptionId).toBe("s2")
+    }
+  })
+
+  it("ignores a reply to an issuance started before session cleanup", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(pending.promise)
+    const issuing = issuePlanKey("s1", 1, false)
+    discardIssuedPlanKeys()
+    pending.resolve({ key: key(), token: "fixture" })
+    await issuing.catch(() => undefined)
+    expect(issuedPlanKey()?.subscriptionId).toBeUndefined()
   })
 })
