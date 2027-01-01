@@ -409,6 +409,7 @@ func TestEveryOperationAnswersAsTheContractSays(t *testing.T) {
 	})
 
 	t.Run("plans and applications", func(t *testing.T) { exercisePlans(t, x, admin) })
+	t.Run("plan subscriptions and keys", func(t *testing.T) { exerciseSubscriptions(t, x, admin) })
 
 	if len(x.seen) == 0 {
 		t.Fatal("nothing was exercised")
