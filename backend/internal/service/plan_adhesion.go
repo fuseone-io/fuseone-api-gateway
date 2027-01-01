@@ -404,9 +404,9 @@ func (s *ApiDefinitionService) plansMode(ctx context.Context, api, env uuid.UUID
 		return false, false, fmt.Errorf("reading the API's adhesion: %w", err)
 	}
 	adhering = !adhered && ctx.Value(adhesionKey{}) == true
-	if err := s.activate(ctx, env, adhering); err != nil {
-		return false, false, err
-	}
+	// The activation (the offline window, the environment's first
+	// adhesion) is written by the publication after it took the plans'
+	// rows: see publish.
 	return adhered || adhering, adhering, nil
 }
 

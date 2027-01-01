@@ -80,11 +80,13 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 	}
 
 	// Compute diff against target environment (if it has a deployment),
-	// with the changes of what governs access there.
+	// with the changes of what governs access there. What governs access
+	// is shown even to a first deployment there: the approver sees each
+	// plan it brings. A failed read of the target is not an absent one.
 	var diffSummary json.RawMessage
 	targetSnapshot, targetPlans, err := s.deployRepo.DeploymentState(ctx, req.ApiDefinitionID, req.TargetEnvID)
 	if err != nil {
-		s.logger.Warn("failed to get target deployment for diff", zap.Error(err))
+		return nil, fmt.Errorf("getting target deployment: %w", err)
 	}
 
 	if targetSnapshot != nil {
@@ -92,8 +94,10 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 		if err != nil {
 			s.logger.Warn("failed to compute diff", zap.Error(err))
 		} else {
-			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff, Plans: diffPlans(targetPlans, sourcePlans)})
+			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff, Plans: diffPlans(targetPlans, true, sourcePlans)})
 		}
+	} else if plans := diffPlans(nil, false, sourcePlans); plans != nil {
+		diffSummary, _ = json.Marshal(promotionDiff{TargetAbsent: true, Plans: plans})
 	}
 
 	promo := &model.PromotionRequest{
@@ -173,6 +177,11 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	var published *model.PromotionRequest
 	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot,
 		promotionPublication{plans: promoted, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error {
+			// The target's plans as the publication found them must give
+			// the plan changes the approver reviewed.
+			if reviewStale(promo.DiffSummary, diffPlans(previousPlans, previous != nil, promoted)) {
+				return ErrPromotionReviewStale
+			}
 			marked, err := s.promoRepo.MarkDeployed(ctx, tx, id, previous)
 			if err != nil {
 				return err
@@ -192,7 +201,8 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	if err != nil {
 		// A promotion that does not fit the target's plans can run once
 		// the target does (an adhesion there).
-		if !errors.Is(err, ErrPromotionNotApproved) && !errors.Is(err, ErrPromotionPlans) {
+		if !errors.Is(err, ErrPromotionNotApproved) && !errors.Is(err, ErrPromotionPlans) &&
+			!errors.Is(err, ErrPromotionReviewStale) {
 			if setErr := s.promoRepo.SetFailed(ctx, id); setErr != nil {
 				s.logger.Warn("failed to mark promotion as failed", zap.Error(setErr))
 			}
@@ -269,7 +279,36 @@ func (s *PromotionService) Rollback(ctx context.Context, id uuid.UUID, by uuid.U
 // those of what governs access.
 type promotionDiff struct {
 	model.DiffResult
-	Plans *planDiff `json:"plans,omitempty"`
+	// TargetAbsent: the target has no deployment of the API; the
+	// definition's changes are then not listed, its plans are.
+	TargetAbsent bool      `json:"target_absent,omitempty"`
+	Plans        *planDiff `json:"plans,omitempty"`
+}
+
+// ErrPromotionReviewStale refuses a promotion whose target's plans moved
+// since it was reviewed: it would change other plans than those the
+// approver saw. A new promotion is reviewed instead.
+var ErrPromotionReviewStale = errors.New("the target's plans changed since the promotion was reviewed")
+
+// reviewStale reports whether the plan changes now differ from those
+// reviewed, stored in the promotion's diff.
+func reviewStale(reviewed json.RawMessage, now *planDiff) bool {
+	var stored struct {
+		Plans json.RawMessage `json:"plans"`
+	}
+	if len(reviewed) > 0 {
+		if err := json.Unmarshal(reviewed, &stored); err != nil {
+			return true
+		}
+	}
+	if now == nil {
+		return len(stored.Plans) > 0 && string(stored.Plans) != "null"
+	}
+	current, err := json.Marshal(now)
+	if err != nil {
+		return true
+	}
+	return !samePlanSettings(stored.Plans, current)
 }
 
 // planDiff compares what governs access in the target and in what is
@@ -293,7 +332,10 @@ type planRevisionChange struct {
 	To     *int      `json:"to"`
 }
 
-func diffPlans(target, promoted *repository.DeploymentPlans) *planDiff {
+// diffPlans compares the target's plans with those promoted; deployed
+// tells a target without a deployment (mode none) from one whose
+// deployment recorded no mode (unknown).
+func diffPlans(target *repository.DeploymentPlans, deployed bool, promoted *repository.DeploymentPlans) *planDiff {
 	if !target.Plans() && !promoted.Plans() {
 		return nil
 	}
@@ -305,6 +347,9 @@ func diffPlans(target, promoted *repository.DeploymentPlans) *planDiff {
 	}
 	d := &planDiff{Revisions: []planRevisionChange{}}
 	d.Mode.From, d.Mode.To = mode(target), mode(promoted)
+	if !deployed {
+		d.Mode.From = "none"
+	}
 	from, to := map[uuid.UUID]int{}, map[uuid.UUID]int{}
 	var fromSettings, toSettings json.RawMessage
 	if target != nil {

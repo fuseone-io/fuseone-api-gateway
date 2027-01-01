@@ -263,11 +263,13 @@ func (r *PlanRepository) ListPlans(ctx context.Context, api uuid.UUID) ([]model.
 // deployment in plans mode serves it, with the revision each serves; none
 // once it is closed. Read in the statement that reads the plan, it goes
 // with the plan's version: a change of it advances the version (see
-// advancePlanVersions).
+// advancePlanVersions). It starts from the plan's API, so that it reads that
+// API's deployments and their pairs by index, not the pairs of every API.
 const servedColumn = `(SELECT COALESCE(jsonb_agg(jsonb_build_object('environment_id', d.environment_id,
 		'revision', dp.revision) ORDER BY d.environment_id), '[]'::jsonb)
 	FROM api_deployment_plans dp JOIN api_deployments d ON d.id = dp.api_deployment_id
-	WHERE dp.plan_id = plans.id AND d.auth_mode = 'plans' AND plans.status <> 'closed')`
+	WHERE dp.plan_id = plans.id AND d.api_definition_id = plans.api_definition_id
+		AND d.auth_mode = 'plans' AND plans.status <> 'closed')`
 
 func scanServedPlan(row pgx.Row) (*model.Plan, error) {
 	var p model.Plan

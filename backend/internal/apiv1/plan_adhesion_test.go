@@ -13,6 +13,7 @@ import (
 
 	"github.com/fuseone/api-gateway/internal/repository"
 	"github.com/fuseone/api-gateway/internal/service"
+	"github.com/fuseone/api-gateway/internal/testdb"
 )
 
 // apiAt creates an API definition whose one flow serves uri.
@@ -199,4 +200,33 @@ func TestARedeploymentServingTheSameRevisionsKeepsThePlanETag(t *testing.T) {
 		t.Fatalf("ETag %s -> %s after a redeployment serving the same revisions", before, after)
 	}
 	x.callWith("POST", path+"/close", admin, "", match(after), nil, 200)
+}
+
+// Deleting an environment moves only the plans it served: those of other
+// APIs keep their ETag.
+func TestDeletingAnEnvironmentKeepsTheETagOfPlansItDidNotServe(t *testing.T) {
+	x := newExchange(t)
+	_, admin := x.user("admin", "*")
+	adhesion := map[string]any{"offline_window_seconds": 900, "unlisted_nodes_retired": true}
+	second := testdb.Env(t, x.pool, "leaving")
+	served, servedPlan, _ := published(t, x, admin, "served-there")
+	other, otherPlan, _ := published(t, x, admin, "not-there")
+	for _, env := range []string{x.env.String(), second.String()} {
+		x.call("POST", "/apis/"+served+"/adhesion", admin, env, adhesion, 200)
+	}
+	// Same routes as the first API: in an environment of its own.
+	x.call("POST", "/apis/"+other+"/adhesion", admin, testdb.Env(t, x.pool, "staying").String(), adhesion, 200)
+	etag := func(api, plan string) string {
+		return x.call("GET", "/apis/"+api+"/plans/"+plan, admin, "", nil, 200).header.Get("ETag")
+	}
+	moved, kept := etag(served, servedPlan), etag(other, otherPlan)
+	if err := repository.NewEnvironmentRepository(x.pool).Delete(context.Background(), second); err != nil {
+		t.Fatal(err)
+	}
+	if etag(served, servedPlan) == moved {
+		t.Error("the plan served in the deleted environment kept its ETag")
+	}
+	if got := etag(other, otherPlan); got != kept {
+		t.Errorf("a plan the environment did not serve moved: %s -> %s", kept, got)
+	}
 }
