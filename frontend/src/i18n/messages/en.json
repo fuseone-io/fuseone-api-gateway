@@ -3327,7 +3327,7 @@
       },
       "describe": {
         "none": "Calls to this API are not decided by its plans in this environment.",
-        "transition": "Its plans decide every call. Gateways that have not confirmed the protection answer 503 on its routes.",
+        "transition": "Its plans decide each call on the gateways that confirmed this revision. A gateway still on an earlier revision may serve the routes as before the adhesion. Keep the affected gateways out of traffic until each one serves this revision; check by hand the nodes out of the gateways' view.",
         "active": "Every gateway serving this environment enforces its plans."
       },
       "activate": "Activate plans",
@@ -3363,7 +3363,6 @@
       "security": "Security",
       "validation": "Subscriptions",
       "status": "Status",
-      "revision": "Revision",
       "create": "Create plan",
       "securityOptions": {
         "api_key": "API key",
@@ -3379,7 +3378,17 @@
         "deprecated": "Deprecated",
         "closed": "Closed"
       },
-      "openAccessHelp": "Automatic approval and publishing a keyless plan need the open access permission."
+      "openAccessHelp": "Automatic approval and publishing a keyless plan need the open access permission.",
+      "available": "Latest revision",
+      "deployed": "Served here",
+      "notDeployed": "Not deployed",
+      "publishHelp": "Publishing opens a plan in the developer portal and freezes its rules as a revision. An environment serves a new revision only once the API is deployed there again.",
+      "closeTitle": "Close {name}",
+      "closeDescription": "Closing a plan ends its subscriptions and keys in every environment, and it cannot be reopened. These environments serve it now:",
+      "closeNowhere": "No environment serves it now.",
+      "confirmClose": "Close the plan",
+      "forbidden": "Your role cannot read this API's plans.",
+      "failed": "The plans could not be read."
     },
     "actions": {
       "publish": "Publish",
@@ -3420,7 +3429,11 @@
         "pause": "Subscription paused",
         "resume": "Subscription resumed",
         "close": "Subscription closed"
-      }
+      },
+      "applicationsForbidden": "Your role cannot read applications: their names and new subscriptions are unavailable.",
+      "applicationsFailed": "The applications could not be read.",
+      "forbidden": "Your role cannot read this API's subscriptions.",
+      "failed": "The subscriptions could not be read."
     },
     "keys": {
       "issue": "Issue key",
@@ -3441,8 +3454,13 @@
       "revoke": "Revoke",
       "revoked": "Key revoked",
       "activeState": "Active",
-      "graceState": "In grace",
-      "revokedState": "Revoked"
+      "graceState": "In grace until {until}",
+      "revokedState": "Revoked",
+      "issuedIn": "Issued in the {environment} environment.",
+      "copyFailed": "The key could not be copied. Select it and copy it by hand.",
+      "expiredState": "Expired",
+      "replacedState": "Replaced",
+      "activeUntil": "Active until {until}"
     },
     "offer": {
       "description": "How this plan shows in the developer portal.",

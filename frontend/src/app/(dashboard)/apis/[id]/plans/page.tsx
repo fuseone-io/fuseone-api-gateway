@@ -28,9 +28,9 @@ export default function ApiPlansPage() {
   const id = params.id as string
   const environment = useEnvironmentStore((s) => s.activeEnvironmentId)
   const load = usePlansStore((s) => s.load)
-  const loading = usePlansStore((s) => s.loading)
   const failed = usePlansStore((s) => s.failed)
-  const loaded = usePlansStore((s) => s.apiId === id && s.adhesion !== null)
+  // Only what was read for this API in this environment is shown.
+  const loaded = usePlansStore((s) => s.ready && s.apiId === id && s.environmentId === environment)
   const [name, setName] = useState<string | null>(null)
 
   useEffect(() => {
@@ -65,7 +65,7 @@ export default function ApiPlansPage() {
           <TabsTrigger value="offer">{t("tabs.offer")}</TabsTrigger>
         </TabsList>
         <TabsContent value="security" className="space-y-4">
-          {loading && !loaded ? (
+          {!loaded ? (
             <Skeleton className="h-40 w-full" />
           ) : (
             <>
@@ -76,7 +76,7 @@ export default function ApiPlansPage() {
           )}
         </TabsContent>
         <TabsContent value="offer" className="space-y-4">
-          {loading && !loaded ? <Skeleton className="h-40 w-full" /> : <OfferEditor />}
+          {!loaded ? <Skeleton className="h-40 w-full" /> : <OfferEditor />}
         </TabsContent>
       </Tabs>
     </div>

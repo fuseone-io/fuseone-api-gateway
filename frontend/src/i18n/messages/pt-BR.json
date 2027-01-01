@@ -3327,7 +3327,7 @@
       },
       "describe": {
         "none": "As chamadas a esta API não são decididas pelos planos neste ambiente.",
-        "transition": "Os planos decidem cada chamada. Os gateways que ainda não confirmaram a proteção respondem 503 nas rotas.",
+        "transition": "Os planos decidem cada chamada nos gateways que confirmaram esta revisão. Um gateway ainda numa revisão anterior pode atender as rotas como antes da adesão. Mantenha os gateways afetados fora do tráfego até que cada um sirva esta revisão; verifique manualmente os nós fora da visão dos gateways.",
         "active": "Todos os gateways que atendem este ambiente aplicam os planos."
       },
       "activate": "Ativar planos",
@@ -3363,7 +3363,6 @@
       "security": "Segurança",
       "validation": "Assinaturas",
       "status": "Status",
-      "revision": "Revisão",
       "create": "Criar plano",
       "securityOptions": {
         "api_key": "Chave de API",
@@ -3379,7 +3378,17 @@
         "deprecated": "Depreciado",
         "closed": "Encerrado"
       },
-      "openAccessHelp": "A aprovação automática e a publicação de um plano sem chave exigem a permissão de acesso aberto."
+      "openAccessHelp": "A aprovação automática e a publicação de um plano sem chave exigem a permissão de acesso aberto.",
+      "available": "Última revisão",
+      "deployed": "Servida aqui",
+      "notDeployed": "Não implantado",
+      "publishHelp": "Publicar abre o plano no portal do desenvolvedor e congela as regras como uma revisão. Um ambiente só serve uma nova revisão depois de a API ser implantada de novo nele.",
+      "closeTitle": "Encerrar {name}",
+      "closeDescription": "Encerrar um plano termina as assinaturas e chaves dele em todos os ambientes, e ele não pode ser reaberto. Estes ambientes o servem agora:",
+      "closeNowhere": "Nenhum ambiente o serve agora.",
+      "confirmClose": "Encerrar o plano",
+      "forbidden": "Seu papel não pode ler os planos desta API.",
+      "failed": "Não foi possível ler os planos."
     },
     "actions": {
       "publish": "Publicar",
@@ -3420,7 +3429,11 @@
         "pause": "Assinatura pausada",
         "resume": "Assinatura retomada",
         "close": "Assinatura encerrada"
-      }
+      },
+      "applicationsForbidden": "Seu papel não pode ler aplicações: os nomes delas e novas assinaturas ficam indisponíveis.",
+      "applicationsFailed": "Não foi possível ler as aplicações.",
+      "forbidden": "Seu papel não pode ler as assinaturas desta API.",
+      "failed": "Não foi possível ler as assinaturas."
     },
     "keys": {
       "issue": "Emitir chave",
@@ -3441,8 +3454,13 @@
       "revoke": "Revogar",
       "revoked": "Chave revogada",
       "activeState": "Ativa",
-      "graceState": "Em carência",
-      "revokedState": "Revogada"
+      "graceState": "Em carência até {until}",
+      "revokedState": "Revogada",
+      "issuedIn": "Emitida no ambiente {environment}.",
+      "copyFailed": "Não foi possível copiar a chave. Selecione-a e copie manualmente.",
+      "expiredState": "Expirada",
+      "replacedState": "Substituída",
+      "activeUntil": "Ativa até {until}"
     },
     "offer": {
       "description": "Como este plano aparece no portal do desenvolvedor.",

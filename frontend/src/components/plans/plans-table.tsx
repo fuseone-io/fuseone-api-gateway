@@ -13,6 +13,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import {
   Dialog,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -21,6 +22,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
+import { useEnvironmentStore } from "@/stores/environment-store"
 import { usePlansStore } from "@/stores/plans-store"
 import type { Plan, PlanStatus } from "@/types/plans"
 
@@ -51,13 +53,26 @@ const SLUG = /^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$/
 export function PlansTable() {
   const t = useTranslations("apiPlans")
   const plans = usePlansStore((s) => s.plans)
+  const failure = usePlansStore((s) => s.errors.plans)
+  const environmentId = usePlansStore((s) => s.environmentId)
+  const environments = useEnvironmentStore((s) => s.environments)
+  const [closing, setClosing] = useState<Plan | null>(null)
   const planAction = usePlansStore((s) => s.planAction)
   const createPlan = usePlansStore((s) => s.createPlan)
   const [busy, setBusy] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   const [draft, setDraft] = useState({ slug: "", name: "", security: "api_key", validation: "manual" })
 
+  const envName = (id: string) => environments.find((e) => e.id === id)?.name ?? id
+  const deployedHere = (p: Plan) => p.deployments?.find((d) => d.environment_id === environmentId)?.revision
+
   const run = async (p: Plan, action: Action) => {
+    // Closing ends the plan's subscriptions and keys in every environment.
+    if (action === "close" && closing?.id !== p.id) {
+      setClosing(p)
+      return
+    }
+    setClosing(null)
     setBusy(p.id)
     try {
       await planAction(p.id, action)
@@ -91,8 +106,11 @@ export function PlansTable() {
           {t("plans.new")}
         </Button>
       </CardHeader>
-      <CardContent>
-        {sorted.length === 0 ? (
+      <CardContent className="space-y-3">
+        <p className="text-xs text-muted-foreground">{t("plans.publishHelp")}</p>
+        {failure ? (
+          <p className="text-sm text-muted-foreground">{t(failure === "forbidden" ? "plans.forbidden" : "plans.failed")}</p>
+        ) : sorted.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t("plans.empty")}</p>
         ) : (
           <Table>
@@ -103,7 +121,8 @@ export function PlansTable() {
                 <TableHead>{t("plans.security")}</TableHead>
                 <TableHead>{t("plans.validation")}</TableHead>
                 <TableHead>{t("plans.status")}</TableHead>
-                <TableHead>{t("plans.revision")}</TableHead>
+                <TableHead>{t("plans.available")}</TableHead>
+                <TableHead>{t("plans.deployed")}</TableHead>
                 <TableHead />
               </TableRow>
             </TableHeader>
@@ -119,7 +138,8 @@ export function PlansTable() {
                       {t(`plans.statuses.${p.status}`)}
                     </Badge>
                   </TableCell>
-                  <TableCell>{p.latest_revision ?? "—"}</TableCell>
+                  <TableCell data-testid="available-revision">{p.latest_revision ?? "—"}</TableCell>
+                  <TableCell data-testid="deployed-revision">{deployedHere(p) ?? t("plans.notDeployed")}</TableCell>
                   <TableCell className="space-x-1 text-right">
                     {actionsOf(p).map((a) => (
                       <Button key={a} size="sm" variant="ghost" disabled={busy === p.id} onClick={() => run(p, a)}>
@@ -133,6 +153,34 @@ export function PlansTable() {
           </Table>
         )}
       </CardContent>
+
+      <Dialog open={closing !== null} onOpenChange={(open) => { if (!open) setClosing(null) }}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("plans.closeTitle", { name: closing?.name ?? "" })}</DialogTitle>
+            <DialogDescription>{t("plans.closeDescription")}</DialogDescription>
+          </DialogHeader>
+          {closing?.deployments?.length ? (
+            <ul className="list-disc space-y-1 pl-5 text-sm">
+              {closing.deployments.map((d) => (
+                <li key={d.environment_id}>
+                  <span>{envName(d.environment_id)}</span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <p className="text-sm text-muted-foreground">{t("plans.closeNowhere")}</p>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setClosing(null)}>
+              {t("cancel")}
+            </Button>
+            <Button variant="destructive" onClick={() => { if (closing) void run(closing, "close") }}>
+              {t("plans.confirmClose")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       <Dialog open={creating} onOpenChange={setCreating}>
         <DialogContent>

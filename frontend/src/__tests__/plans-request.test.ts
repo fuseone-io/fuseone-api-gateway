@@ -96,4 +96,3 @@ describe("plans requests", () => {
     await expect(listing).resolves.toEqual([])
   })
 })
-

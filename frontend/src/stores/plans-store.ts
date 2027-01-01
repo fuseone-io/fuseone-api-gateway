@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { create } from "zustand"
-import { api } from "@/lib/api-client"
+import { api, ApiError } from "@/lib/api-client"
+import { activeEnvironmentId, isEnvironmentChange, onEnvironmentChange } from "@/lib/active-environment"
 import type {
   AdhereRequest,
   ApiAdhesion,
@@ -14,15 +15,29 @@ import type {
 
 // An API's plans, its subscriptions and adhesion in the active
 // environment, and the applications of the plans model. An issued key is
-// never kept here: it is shown once, by the dialog that received it.
+// never kept here: see lib/issued-plan-keys.
+//
+// What is kept belongs to one scope: an API in one environment. Moving to
+// another API or environment clears it at once, and any answer started in
+// the scope left (reads and writes alike) is dropped, even after A → B → A.
+// Each panel is read on its own: a role that cannot read one still sees
+// the others.
+export type PlansPanel = "plans" | "subscriptions" | "adhesion" | "applications"
+export type PanelFailure = "forbidden" | "failed"
+
 interface PlansState {
   apiId: string | null
+  environmentId: string | null
   plans: Plan[]
   subscriptions: PlanSubscription[]
   adhesion: ApiAdhesion | null
   applications: PlanApplication[]
   loading: boolean
+  /** Whether the scope was read once: until then the page shows a placeholder. */
+  ready: boolean
+  /** Some panel could not be read. */
   failed: boolean
+  errors: Partial<Record<PlansPanel, PanelFailure>>
 
   reset: () => void
   load: (apiId: string) => Promise<void>
@@ -34,7 +49,8 @@ interface PlansState {
 
   requestSubscription: (planId: string, applicationId: string) => Promise<PlanSubscription>
   decide: (subscriptionId: string, action: SubscriptionAction) => Promise<PlanSubscription>
-  subscriptionChanged: (subscriptionId: string) => Promise<void>
+  /** Reads the subscriptions again, if the tab is still in the environment given (by default, the active one). */
+  subscriptionChanged: (subscriptionId: string, environmentId?: string | null) => Promise<void>
 
   adhere: (body: AdhereRequest) => Promise<ApiAdhesion>
 
@@ -42,132 +58,177 @@ interface PlansState {
   archiveApplication: (id: string) => Promise<PlanApplication>
 }
 
-const initial = {
-  apiId: null,
+const empty = {
   plans: [],
   subscriptions: [],
   adhesion: null,
   applications: [],
   loading: false,
+  ready: false,
   failed: false,
+  errors: {},
 }
 
-// Only the latest load commits.
-let loading = 0
+const initial = { apiId: null, environmentId: null, ...empty }
+
+// scope changes at every reset, API change and environment switch: an
+// answer started in an earlier scope is not used. reads orders the loads
+// of one scope: only the latest commits.
+let scope = 0
+let reads = 0
+
+const failure = (err: unknown): PanelFailure =>
+  err instanceof ApiError && err.status === 403 ? "forbidden" : "failed"
 
 const replace = <T extends { id: string }>(list: T[], item: T) =>
   list.some((x) => x.id === item.id) ? list.map((x) => (x.id === item.id ? item : x)) : [...list, item]
 
-export const usePlansStore = create<PlansState>()((set, get) => ({
-  ...initial,
+export const usePlansStore = create<PlansState>()((set, get) => {
+  // Runs fn's answer through commit only if the scope it started in is current.
+  const inScope = async <T>(fn: () => Promise<T>, commit: (v: T) => void): Promise<T> => {
+    const mine = scope
+    const v = await fn()
+    if (mine === scope) commit(v)
+    return v
+  }
 
-  reset: () => {
-    loading++
-    set({ ...initial })
-  },
+  return {
+    ...initial,
 
-  load: async (apiId) => {
-    const mine = ++loading
-    set({ apiId, loading: true, failed: false })
-    try {
-      const [plans, subscriptions, adhesion, applications] = await Promise.all([
-        api.listPlans(apiId),
-        api.listPlanSubscriptions({ api_id: apiId }),
-        api.getApiAdhesion(apiId),
-        api.listPlanApplications(),
-      ])
-      if (mine !== loading) return
-      set({ plans, subscriptions, adhesion, applications, loading: false })
-    } catch {
-      if (mine !== loading) return
-      set({ loading: false, failed: true })
-    }
-  },
+    reset: () => {
+      scope++
+      reads++
+      set({ ...initial })
+    },
 
-  loadApplications: async () => {
-    const mine = ++loading
-    set({ loading: true, failed: false })
-    try {
-      const applications = await api.listPlanApplications()
-      if (mine !== loading) return
-      set({ applications, loading: false })
-    } catch {
-      if (mine !== loading) return
-      set({ loading: false, failed: true })
-    }
-  },
+    load: async (apiId) => {
+      const environmentId = activeEnvironmentId()
+      const cur = get()
+      if (cur.apiId !== apiId || cur.environmentId !== environmentId) {
+        scope++
+        set({ ...empty, apiId, environmentId })
+      }
+      const mine = ++reads
+      const myScope = scope
+      set({ loading: true })
+      const current = () => mine === reads && myScope === scope
+      const panels: [PlansPanel, () => Promise<unknown>][] = [
+        ["plans", () => api.listPlans(apiId)],
+        ["subscriptions", () => api.listPlanSubscriptions({ api_id: apiId })],
+        ["adhesion", () => api.getApiAdhesion(apiId)],
+        ["applications", () => api.listPlanApplications()],
+      ]
+      const results = await Promise.allSettled(panels.map(([, read]) => read()))
+      if (!current()) return
+      const next: Partial<PlansState> = {}
+      const errors: Partial<Record<PlansPanel, PanelFailure>> = {}
+      results.forEach((r, i) => {
+        const panel = panels[i][0]
+        if (r.status === "fulfilled") Object.assign(next, { [panel]: r.value })
+        else if (!isEnvironmentChange(r.reason)) errors[panel] = failure(r.reason)
+      })
+      // A panel that failed shows nothing of an earlier read.
+      for (const panel of Object.keys(errors) as PlansPanel[]) {
+        Object.assign(next, { [panel]: panel === "adhesion" ? null : [] })
+      }
+      set({ ...next, errors, failed: Object.keys(errors).length > 0, loading: false, ready: true })
+    },
 
-  createPlan: async (body) => {
-    const apiId = get().apiId as string
-    const plan = await api.createPlan(apiId, body)
-    set((s) => ({ plans: replace(s.plans, plan) }))
-    return plan
-  },
+    loadApplications: async () => {
+      const mine = ++reads
+      const myScope = scope
+      set({ loading: true })
+      try {
+        const applications = await api.listPlanApplications()
+        if (mine !== reads || myScope !== scope) return
+        set((s) => {
+          const errors = { ...s.errors }
+          delete errors.applications
+          return { applications, errors, failed: Object.keys(errors).length > 0, loading: false, ready: true }
+        })
+      } catch (err) {
+        if (mine !== reads || myScope !== scope || isEnvironmentChange(err)) return
+        set((s) => ({ applications: [], errors: { ...s.errors, applications: failure(err) }, failed: true,
+          loading: false, ready: true }))
+      }
+    },
 
-  planAction: async (planId, action) => {
-    const { apiId, plans } = get()
-    const cur = plans.find((p) => p.id === planId)
-    if (!apiId || !cur) throw new Error("plan not found")
-    const call = { publish: api.publishPlan, deprecate: api.deprecatePlan, close: api.closePlan }[action]
-    const plan = await call(apiId, planId, cur.version)
-    set((s) => ({ plans: replace(s.plans, plan) }))
-    if (action === "close") {
-      // Closing ends its subscriptions and keys.
-      const subscriptions = await api.listPlanSubscriptions({ api_id: apiId })
-      set({ subscriptions })
-    }
-    return plan
-  },
+    createPlan: async (body) => {
+      const apiId = get().apiId as string
+      return inScope(() => api.createPlan(apiId, body), (plan) => set((s) => ({ plans: replace(s.plans, plan) })))
+    },
 
-  saveOffer: async (planId, offer) => {
-    const { apiId, plans } = get()
-    const cur = plans.find((p) => p.id === planId)
-    if (!apiId || !cur) throw new Error("plan not found")
-    const plan = await api.patchPlan(apiId, planId, cur.version, offer)
-    set((s) => ({ plans: replace(s.plans, plan) }))
-    return plan
-  },
+    planAction: async (planId, action) => {
+      const { apiId, plans } = get()
+      const cur = plans.find((p) => p.id === planId)
+      if (!apiId || !cur) throw new Error("plan not found")
+      const call = { publish: api.publishPlan, deprecate: api.deprecatePlan, close: api.closePlan }[action]
+      const mine = scope
+      const plan = await call(apiId, planId, cur.version)
+      if (mine !== scope) return plan
+      set((s) => ({ plans: replace(s.plans, plan) }))
+      if (action === "close") {
+        // Closing ends its subscriptions and keys.
+        await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (subscriptions) => set({ subscriptions }))
+      }
+      return plan
+    },
 
-  requestSubscription: async (planId, applicationId) => {
-    const sub = await api.requestPlanSubscription({ plan_id: planId, application_id: applicationId })
-    set((s) => ({ subscriptions: replace(s.subscriptions, sub) }))
-    return sub
-  },
+    saveOffer: async (planId, offer) => {
+      const { apiId, plans } = get()
+      const cur = plans.find((p) => p.id === planId)
+      if (!apiId || !cur) throw new Error("plan not found")
+      return inScope(() => api.patchPlan(apiId, planId, cur.version, offer),
+        (plan) => set((s) => ({ plans: replace(s.plans, plan) })))
+    },
 
-  decide: async (subscriptionId, action) => {
-    const cur = get().subscriptions.find((x) => x.id === subscriptionId)
-    if (!cur) throw new Error("subscription not found")
-    const sub = await api.decidePlanSubscription(subscriptionId, action, cur.version)
-    set((s) => ({ subscriptions: replace(s.subscriptions, sub) }))
-    return sub
-  },
+    requestSubscription: async (planId, applicationId) =>
+      inScope(() => api.requestPlanSubscription({ plan_id: planId, application_id: applicationId }),
+        (sub) => set((s) => ({ subscriptions: replace(s.subscriptions, sub) }))),
 
-  // A key issued or revoked changes its subscription's version.
-  subscriptionChanged: async (subscriptionId) => {
-    const apiId = get().apiId
-    if (!apiId) return
-    const subscriptions = await api.listPlanSubscriptions({ api_id: apiId })
-    if (get().apiId === apiId && subscriptions.some((x) => x.id === subscriptionId)) set({ subscriptions })
-  },
+    decide: async (subscriptionId, action) => {
+      const cur = get().subscriptions.find((x) => x.id === subscriptionId)
+      if (!cur) throw new Error("subscription not found")
+      return inScope(() => api.decidePlanSubscription(subscriptionId, action, cur.version),
+        (sub) => set((s) => ({ subscriptions: replace(s.subscriptions, sub) })))
+    },
 
-  adhere: async (body) => {
-    const apiId = get().apiId as string
-    const adhesion = await api.adhereApi(apiId, body)
-    set({ adhesion })
-    return adhesion
-  },
+    // A key issued or revoked changes its subscription's version.
+    subscriptionChanged: async (subscriptionId, environmentId) => {
+      const { apiId, environmentId: here } = get()
+      if (!apiId) return
+      if (environmentId !== undefined && environmentId !== here) return
+      try {
+        await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (subscriptions) => {
+          if (subscriptions.some((x) => x.id === subscriptionId)) set({ subscriptions })
+        })
+      } catch (err) {
+        if (!isEnvironmentChange(err)) throw err
+      }
+    },
 
-  createApplication: async (body) => {
-    const app = await api.createPlanApplication(body)
-    set((s) => ({ applications: replace(s.applications, app) }))
-    return app
-  },
+    adhere: async (body) => {
+      const apiId = get().apiId as string
+      return inScope(() => api.adhereApi(apiId, body), (adhesion) => set({ adhesion }))
+    },
 
-  archiveApplication: async (id) => {
-    const cur = get().applications.find((a) => a.id === id)
-    if (!cur) throw new Error("application not found")
-    const app = await api.archivePlanApplication(id, cur.version)
-    set((s) => ({ applications: replace(s.applications, app) }))
-    return app
-  },
-}))
+    createApplication: async (body) =>
+      inScope(() => api.createPlanApplication(body), (app) => set((s) => ({ applications: replace(s.applications, app) }))),
+
+    archiveApplication: async (id) => {
+      const cur = get().applications.find((a) => a.id === id)
+      if (!cur) throw new Error("application not found")
+      return inScope(() => api.archivePlanApplication(id, cur.version),
+        (app) => set((s) => ({ applications: replace(s.applications, app) })))
+    },
+  }
+})
+
+// A switch leaves the scope at once: nothing of the environment left stays
+// on screen while the next one is read.
+onEnvironmentChange(() => {
+  const { apiId } = usePlansStore.getState()
+  scope++
+  reads++
+  usePlansStore.setState({ ...empty, apiId, environmentId: activeEnvironmentId() })
+})

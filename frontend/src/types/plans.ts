@@ -19,9 +19,17 @@ export interface Plan {
   description: string
   characteristics: string[]
   position: number
+  /** The latest frozen revision of its rules: what the next deployment serves. */
   latest_revision: number | null
   /** The strong ETag is this version, quoted. */
   version: number
+  /** The environments whose deployment serves the plan, and at which revision. */
+  deployments?: PlanDeployment[]
+}
+
+export interface PlanDeployment {
+  environment_id: string
+  revision: number
 }
 
 export interface PlanApplication {
