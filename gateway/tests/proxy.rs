@@ -6882,4 +6882,53 @@ fn plan_refusals_keep_the_key_out_of_the_log_store() {
             "/legacy?q=blue&api%6Bey=fixture&n=2"
         ]
     );
+    let mut decisions: Vec<(String, Option<Value>)> = log_store_records(&store.bucket)
+        .into_iter()
+        .map(|r| {
+            let plan = r.plan.as_deref().map(|p| {
+                assert!(!p.contains("fixture"), "the key in the decision: {p}");
+                serde_json::from_str::<Value>(p).unwrap()
+            });
+            (r.route_id.unwrap_or_default(), plan)
+        })
+        .collect();
+    decisions.sort_by(|a, b| a.0.cmp(&b.0));
+    let kind = |v: &Option<Value>| {
+        v.as_ref().map(|v| {
+            (
+                v["decision"].clone(),
+                v["reason"].clone(),
+                v["api_id"].clone(),
+            )
+        })
+    };
+    assert_eq!(
+        decisions
+            .iter()
+            .map(|(r, p)| (r.as_str(), kind(p)))
+            .collect::<Vec<_>>(),
+        [
+            ("", None),
+            (
+                "broken",
+                Some((json!("unavailable"), json!("invalid_binding"), Value::Null))
+            ),
+            (
+                "idle",
+                Some((
+                    json!("unavailable"),
+                    json!("no_plan_set"),
+                    json!("00000000-0000-4000-8000-0000000000a1")
+                ))
+            ),
+            ("legacy", None),
+        ]
+    );
+    let metrics = client().get(&gw.metrics).send().unwrap().text().unwrap();
+    for line in [
+        r#"fuseone_gw_plan_decisions_total{api="",decision="unavailable",environment="",plan=""} 1"#,
+        r#"fuseone_gw_plan_decisions_total{api="00000000-0000-4000-8000-0000000000a1",decision="unavailable",environment="",plan=""} 1"#,
+    ] {
+        assert!(metrics.lines().any(|l| l == line), "{line}");
+    }
 }
