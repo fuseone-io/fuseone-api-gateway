@@ -723,7 +723,13 @@ it), `client_ip`, `protocol`, `upstream_addr`, `upstream_status`, `latency_ms`,
 route a WAF profile covers, `waf_profile`, `waf_verdict` (`pass`, `detected` or `blocked`)
 and `waf_rules` (the matched rules as JSON, `[{"id":942100,"msg":"..."}]`; schema version
 2, files of version 1 read with these empty), and `callouts` (what the request's
-http-callout calls did, as JSON; schema version 3, older files read with it empty).
+http-callout calls did, as JSON; schema version 3, older files read with it empty), and, on a
+route of an API under plans, `plan` (the decision as JSON: `decision`, the internal `reason`,
+`api_id`, `plan_id`, `plan_revision`, `subscription_id`, `application_id` and
+`access_revision`, never the key; schema version 4, older files read with it empty). The
+decisions are counted in `fuseone_gw_plan_decisions_total{environment,api,plan,decision}`,
+with no application or subscription label; a call admitted under a plan has no consumer
+label in the HTTP families.
 Bodies are not kept, but for the first 256 characters of an answer that made http-callout
 refuse the request.
 
