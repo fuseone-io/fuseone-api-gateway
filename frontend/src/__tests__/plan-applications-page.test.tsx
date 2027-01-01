@@ -108,3 +108,33 @@ it("review d7c1aae: clears the displayed applications on a new session in anothe
   })
   expect(screen.queryByText("Web shop")).toBeNull()
 })
+
+describe("review 8f61bfe: application dialogs across sessions", () => {
+  it("drops an archive confirmation when another session takes over", async () => {
+    vi.mocked(api.listPlanApplications).mockResolvedValueOnce([app()]).mockResolvedValue([])
+    render(<PlanApplicationsPage />)
+    const row = (await screen.findByText("Shop")).closest("tr") as HTMLElement
+    await click(within(row).getByRole("button", { name: "archive" }))
+    expect((await screen.findByRole("alertdialog")).textContent).toContain("Shop")
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "session_id", oldValue: "A", newValue: "B" }))
+    })
+    expect(usePlansStore.getState().applications).toEqual([])
+    expect(screen.queryByRole("alertdialog")?.textContent ?? "").not.toContain("Shop")
+  })
+
+  it("forgets the open application draft on sign-out in another tab", async () => {
+    vi.mocked(api.listPlanApplications).mockResolvedValue([])
+    render(<PlanApplicationsPage />)
+    await click(await screen.findByRole("button", { name: "new" }))
+    const dialog = await screen.findByRole("dialog")
+    await act(async () => {
+      fireEvent.change(within(dialog).getByLabelText("name"), { target: { value: "First draft" } })
+    })
+    expect(screen.getByDisplayValue("First draft")).toBeTruthy()
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "access_token", oldValue: "A", newValue: null }))
+    })
+    expect(screen.queryByDisplayValue("First draft")).toBeNull()
+  })
+})
