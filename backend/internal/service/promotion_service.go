@@ -188,19 +188,17 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	if err != nil {
 		return nil, err
 	}
+	// A request whose review was a preview (it recorded why it could not
+	// run) runs never: the target changed for it to fit, and a new
+	// request is reviewed as it is now. The publication refuses it before
+	// checking the target for anything else.
+	stored, refusal, ok := storedReview(promo.DiffSummary)
 	var published *model.PromotionRequest
 	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot,
-		promotionPublication{plans: promoted, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error {
+		promotionPublication{plans: promoted, stale: !ok || refusal != "", after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error {
 			// The target's plans as the publication found them must give
 			// the plan changes the approver reviewed, but for plans closed
 			// since, which stay closed.
-			// A request whose review was a preview (it recorded why it
-			// could not run) runs never: the target changed for it to
-			// fit, and a new request is reviewed as it is now.
-			stored, refusal, ok := storedReview(promo.DiffSummary)
-			if !ok || refusal != "" {
-				return ErrPromotionReviewStale
-			}
 			now := diffPlans(previousPlans, previous != nil, promoted)
 			closed, err := s.closedAmong(ctx, promo.ApiDefinitionID, promo.TargetEnvID, stored, now)
 			if err != nil {
@@ -226,8 +224,9 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 			return err
 		}})
 	if err != nil {
-		// A promotion that does not fit the target's plans can run once
-		// the target does (an adhesion there).
+		// Refused as it stands, the request stays approved: one that does
+		// not fit the target's mode says what to change first, and one
+		// reviewed as a preview is requested again (it never runs).
 		if !errors.Is(err, ErrPromotionNotApproved) && !errors.Is(err, ErrPromotionPlans) &&
 			!errors.Is(err, ErrPromotionReviewStale) {
 			if setErr := s.promoRepo.SetFailed(ctx, id); setErr != nil {

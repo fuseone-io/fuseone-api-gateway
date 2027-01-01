@@ -350,8 +350,14 @@ func (s *ApiDefinitionService) DeploySnapshot(ctx context.Context, id uuid.UUID,
 // mode, so one that does not fit it is refused (ErrPromotionPlans).
 // previousPlans, given to after, is what governed access in the target
 // before, nil when the API was not deployed there.
+//
+// stale: the request's review cannot run as it is (it recorded why it
+// could not, or cannot be read). Once the mode fits, such a publication is
+// refused (ErrPromotionReviewStale) before the target is checked for
+// anything else: a new request is reviewed, and checked, as it is now.
 type promotionPublication struct {
 	rollback bool
+	stale    bool
 	plans    *repository.DeploymentPlans
 	after    func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error
 }
@@ -359,7 +365,7 @@ type promotionPublication struct {
 type promotionKey struct{}
 
 // promotionFits is why a promotion's publication does not fit a target in
-// plans mode or not, or nil.
+// plans mode or not, or nil: checked before anything else in the target.
 func promotionFits(p *promotionPublication, plansMode bool) error {
 	switch promotionRefusal(p.plans, plansMode) {
 	case refusalUnrecorded:
@@ -368,6 +374,9 @@ func promotionFits(p *promotionPublication, plansMode bool) error {
 		return fmt.Errorf("%w: the API did not adhere to plans in the target; adhere it there first", ErrPromotionPlans)
 	case refusalLegacyTarget:
 		return fmt.Errorf("%w: the API adhered to plans in the target, and this would take it back to legacy", ErrPromotionPlans)
+	}
+	if p.stale {
+		return fmt.Errorf("%w: it was reviewed while it could not run; request the promotion again", ErrPromotionReviewStale)
 	}
 	return nil
 }
