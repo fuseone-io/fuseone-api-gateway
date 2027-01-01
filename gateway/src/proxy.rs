@@ -1064,7 +1064,9 @@ impl ProxyHttp for Gateway {
         }
         // A route of an adhered API: the plans decide the call before the
         // WAF, the platform flows and the plugins, and its credential is
-        // removed whatever they decide.
+        // removed whatever they decide. A preflight is answered here, by
+        // the route's cors plugin or bare: it never reaches the upstream.
+        let mut plan_preflight = false;
         if let Some(binding) = &route.plan {
             let now = crate::plans::wall_ms();
             match crate::plans::call::gate(
@@ -1077,7 +1079,7 @@ impl ProxyHttp for Gateway {
                 crate::plans::call::Gate::Selected(s) => {
                     crate::plans::call::admit(&mut ctx.plugin, s)
                 }
-                crate::plans::call::Gate::Preflight => {}
+                crate::plans::call::Gate::Preflight => plan_preflight = true,
                 crate::plans::call::Gate::Refused(status) => {
                     send_reply(session, crate::plans::call::reply(status), ctx).await?;
                     return Ok(true);
@@ -1174,6 +1176,10 @@ impl ProxyHttp for Gateway {
         }
         if let Err(reply) = outcome {
             send_reply(session, reply, ctx).await?;
+            return Ok(true);
+        }
+        if plan_preflight {
+            send_reply(session, Reply::status_page(204), ctx).await?;
             return Ok(true);
         }
         if let Some(origin) = ctx.plugin.origin.take() {
