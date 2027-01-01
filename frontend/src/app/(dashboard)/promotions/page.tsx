@@ -45,7 +45,7 @@ import {
 import { Textarea } from "@/components/ui/textarea"
 import { Skeleton } from "@/components/ui/skeleton"
 import { PageHeader } from "@/components/page-header"
-import { PromotionChanges } from "@/components/diff-viewer"
+import { PromotionChanges, promotionRunnable } from "@/components/diff-viewer"
 import { api, ApiError } from "@/lib/api-client"
 import { rollbackAvailability } from "@/lib/promotions"
 import { useEnvironmentStore } from "@/stores/environment-store"
@@ -276,7 +276,17 @@ export default function PromotionsPage() {
                           </Button>
                         </div>
                       )}
-                      {promo.status === "approved" && (
+                      {promo.status === "approved" && !promotionRunnable(promo.diff_summary) && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 text-xs"
+                          onClick={(e) => { e.stopPropagation(); setSelectedPromo(promo) }}
+                        >
+                          {t("review")}
+                        </Button>
+                      )}
+                      {promo.status === "approved" && promotionRunnable(promo.diff_summary) && (
                         <Button
                           size="sm"
                           className="h-7 text-xs"
@@ -388,17 +398,20 @@ export default function PromotionsPage() {
                         <X className="mr-1.5 h-4 w-4" />
                         {t("reject")}
                       </Button>
-                      <Button className="flex-1" onClick={() => handleReview("approve")}>
-                        <Check className="mr-1.5 h-4 w-4" />
-                        {t("approve")}
-                      </Button>
+                      {/* One that cannot run is only rejected: a new one is asked once the target allows it. */}
+                      {promotionRunnable(selectedPromo.diff_summary) && (
+                        <Button className="flex-1" onClick={() => handleReview("approve")}>
+                          <Check className="mr-1.5 h-4 w-4" />
+                          {t("approve")}
+                        </Button>
+                      )}
                     </div>
                   </div>
                 )}
               </div>
 
               <DialogFooter>
-                {selectedPromo.status === "approved" && (
+                {selectedPromo.status === "approved" && promotionRunnable(selectedPromo.diff_summary) && (
                   <Button onClick={handleExecute} disabled={executing}>
                     <Rocket className="mr-1.5 h-4 w-4" />
                     {executing ? tc("deploying") : t("deployToTarget")}

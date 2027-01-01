@@ -48,10 +48,19 @@ export interface DiffResult {
   plans?: PlanDiff
   /** The target had no deployment of the API when the promotion was asked: everything is added. */
   target_absent?: boolean
+  /**
+   * Why the promotion cannot run as the target was when it was asked: its
+   * plans are then a preview. adhere_target: the API did not adhere to
+   * plans there; legacy_target: it did, and this would take it back to
+   * legacy; unrecorded: the source records no plans, and the target adhered.
+   */
+  plans_refusal?: PlansRefusal | string
 }
 
 /** unknown: a deployment recorded before modes were; none: no deployment (a target without the API). */
 export type DeploymentAuthMode = "plans" | "legacy" | "unknown" | "none" | string
+
+export type PlansRefusal = "adhere_target" | "legacy_target" | "unrecorded"
 
 export interface PlanDiff {
   mode: { from: DeploymentAuthMode; to: DeploymentAuthMode }
