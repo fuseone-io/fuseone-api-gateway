@@ -35,7 +35,10 @@ CREATE TABLE IF NOT EXISTS data_plane_streams (
     refused_revision BIGINT NOT NULL DEFAULT 0,
     reported_at      TIMESTAMPTZ,
     reported_with_id BOOLEAN NOT NULL DEFAULT false,
-    closed_at        TIMESTAMPTZ
+    closed_at        TIMESTAMPTZ,
+    -- 000073 adds it to a table made before it; this keeps it when this
+    -- migration arrives after 000073.
+    confirmed_lease_revision BIGINT
 ) WITH (fillfactor = 70);
 
 CREATE INDEX IF NOT EXISTS data_plane_streams_open_environment

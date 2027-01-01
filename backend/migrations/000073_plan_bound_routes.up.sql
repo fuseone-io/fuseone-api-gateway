@@ -86,7 +86,7 @@ $$;
 -- The lease revision a stream last confirmed serving (NULL: none): an
 -- adhered API is active once every gateway serving its environment
 -- confirmed one at or past the revision of its routes.
--- 000067 is of an earlier release; a synthetic install may lack it.
+-- 000067 is of an earlier release; when it arrives later it makes the column itself.
 ALTER TABLE IF EXISTS data_plane_streams ADD COLUMN IF NOT EXISTS confirmed_lease_revision BIGINT;
 
 -- Projections stored before this release are made again, at a new access
