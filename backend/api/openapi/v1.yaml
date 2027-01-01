@@ -8,7 +8,7 @@
 openapi: 3.1.0
 info:
   title: FuseOne API Gateway admin API
-  version: 1.1.0
+  version: 1.2.0
   license:
     name: Apache-2.0
     identifier: Apache-2.0
@@ -56,6 +56,11 @@ info:
     a revision it refuses. Global policies are platform flows on the
     FuseOne Gateway; they are not part of version 1.0.
 
+    **Versions.** Plans and applications carry a strong `ETag`, their
+    version. A change to one needs `If-Match` with its current `ETag`:
+    without it the request is refused with 428, and with another one with
+    412, so a client never overwrites a change it has not seen.
+
     **Stability.** Within version 1, operations and fields are only added:
     none is removed or changes meaning. A client must ignore fields it does
     not know. The console's own `/api` paths are not part of this contract.
@@ -88,6 +93,10 @@ tags:
     description: The environments requests name in X-Environment-ID.
   - name: APIs
     description: API definitions, and their deployment to environments.
+  - name: Plans
+    description: An API's plans, which decide who may call it, and how.
+  - name: Applications
+    description: The applications that subscribe to plans.
   - name: Gateway
     description: The gateway's resources in an environment, as its configuration holds them.
   - name: Contract
@@ -890,6 +899,631 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/plans:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+    get:
+      operationId: listApiPlans
+      summary: List an API's plans
+      tags: [Plans]
+      x-fuseone-permission: plans:read
+      responses:
+        "200":
+          description: The API's plans, by position and slug.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createApiPlan
+      summary: Create a plan of an API
+      description: |
+        A plan starts in `staging`: no one subscribes to it and no gateway
+        serves it. `validation: auto` accepts subscriptions without a decision,
+        and needs `plan_open_access:write` on top of `plans:write`. A slug
+        already used by a plan of the API returns 409.
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreatePlanRequest"
+      responses:
+        "201":
+          description: The plan, in staging.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/plans/{plan_id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/PlanId"
+    get:
+      operationId: getApiPlan
+      summary: Read a plan
+      tags: [Plans]
+      x-fuseone-permission: plans:read
+      responses:
+        "200":
+          description: The plan.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: updateApiPlan
+      summary: Change a plan's offer or draft
+      description: |
+        Changes the fields sent, at once: the offer the portal shows, the
+        validation, and the draft of the rules. A draft is served by no gateway
+        until a revision of it is made and deployed. Changing the validation to
+        `auto` needs `plan_open_access:write`. A closed plan is not changed
+        (409). A body that matches the plan changes nothing.
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdatePlanRequest"
+      responses:
+        "200":
+          description: The plan.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteApiPlan
+      summary: Delete a plan in staging
+      description: |
+        Only a plan still in `staging` is deleted; a plan once published ends
+        with `close` instead (409).
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The plan was deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MessageResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/plans/{plan_id}/publish:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/PlanId"
+    post:
+      operationId: publishApiPlan
+      summary: Publish a plan
+      description: |
+        Opens the plan to subscriptions. Its draft is made a revision first,
+        if it differs from the latest one. Publishing a keyless plan, which
+        admits calls without a subscription, needs `plan_open_access:write`. An
+        API has one published keyless plan at most (409).
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The plan.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/plans/{plan_id}/deprecate:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/PlanId"
+    post:
+      operationId: deprecateApiPlan
+      summary: Deprecate a plan
+      description: |
+        Keeps the subscriptions it has, and takes no new one. A keyless plan is
+        not deprecated: close it (409).
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The plan.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/plans/{plan_id}/close:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/PlanId"
+    post:
+      operationId: closeApiPlan
+      summary: Close a plan
+      description: |
+        For good: its subscriptions end and their keys are revoked at once, in
+        every environment, without a deployment. The audit log records how many.
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The plan.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/{id}/plans/{plan_id}/revisions:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/PlanId"
+    post:
+      operationId: createApiPlanRevision
+      summary: Make a revision of a plan's draft
+      description: |
+        Freezes the draft as the plan's next revision, which the next
+        deployment of the API serves. A draft equal to the latest revision makes
+        none (200). The response's plan version is in `ETag`.
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The latest revision, already the draft.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanRevisionResponse"
+        "201":
+          description: The revision made.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanRevisionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /apis/by-slug/{slug}/plans/{plan_slug}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApiSlug"
+      - $ref: "#/components/parameters/PlanSlug"
+    put:
+      operationId: upsertApiPlanBySlug
+      summary: Create or converge a plan by its slug
+      description: |
+        Creates the plan of the API with this slug (201), or makes the one
+        that has it match the body (200). The status is not set here: use
+        `publish`, `deprecate` and `close`. When the draft changes on a plan
+        that is not in staging, a revision of it is made. A body that matches
+        the plan changes nothing: no revision, no `updated_at`, no audit entry.
+        The security of a plan never changes (409). `If-Match` is optional; if
+        present, it must be the plan's current `ETag`.
+      tags: [Plans]
+      x-fuseone-permission: plans:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/PlanSlugRequest"
+      responses:
+        "200":
+          description: The plan, changed or already as sent.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "201":
+          description: The plan, created in staging.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PlanResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /applications:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: listApplications
+      summary: List applications
+      tags: [Applications]
+      x-fuseone-permission: applications:read
+      responses:
+        "200":
+          description: The applications, by slug.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: createApplication
+      summary: Create an application
+      description: |
+        An application is what subscribes to plans. It belongs to whoever
+        creates it, a person or a service account, and its owner does not
+        change. A slug already used returns 409.
+      tags: [Applications]
+      x-fuseone-permission: applications:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateApplicationRequest"
+      responses:
+        "201":
+          description: The application.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /applications/by-slug/{slug}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApplicationSlug"
+    put:
+      operationId: upsertApplicationBySlug
+      summary: Create or converge an application by its slug
+      description: |
+        Creates the application with this slug, owned by the caller (201), or
+        makes the one that has it match the body (200). A body that matches
+        changes nothing and leaves no audit entry. An archived application is
+        not changed (409). `If-Match` is optional; if present, it must be the
+        application's current `ETag`.
+      tags: [Applications]
+      x-fuseone-permission: applications:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatchOptional"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ApplicationSlugRequest"
+      responses:
+        "200":
+          description: The application, changed or already as sent.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationResponse"
+        "201":
+          description: The application, created.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /applications/{id}:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApplicationId"
+    get:
+      operationId: getApplication
+      summary: Read an application
+      tags: [Applications]
+      x-fuseone-permission: applications:read
+      responses:
+        "200":
+          description: The application.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    patch:
+      operationId: updateApplication
+      summary: Change an application
+      tags: [Applications]
+      x-fuseone-permission: applications:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/UpdateApplicationRequest"
+      responses:
+        "200":
+          description: The application.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
+        "500":
+          $ref: "#/components/responses/InternalError"
+  /applications/{id}/archive:
+    parameters:
+      - $ref: "#/components/parameters/EnvironmentHeader"
+      - $ref: "#/components/parameters/ApplicationId"
+    post:
+      operationId: archiveApplication
+      summary: Archive an application
+      description: |
+        For good: its subscriptions end and their keys are revoked at once.
+        The audit log records how many.
+      tags: [Applications]
+      x-fuseone-permission: applications:write
+      parameters:
+        - $ref: "#/components/parameters/IfMatch"
+      responses:
+        "200":
+          description: The application, archived.
+          headers:
+            ETag:
+              $ref: "#/components/headers/ETag"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApplicationResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "428":
+          $ref: "#/components/responses/PreconditionRequired"
         "500":
           $ref: "#/components/responses/InternalError"
   /gateway/routes:
@@ -2419,6 +3053,56 @@ components:
         minLength: 1
         maxLength: 100
         pattern: "^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$"
+    PlanId:
+      name: plan_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    PlanSlug:
+      name: plan_slug
+      in: path
+      required: true
+      description: 1 to 100 lower-case letters, digits or hyphens, starting and ending with a letter or digit.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+        pattern: "^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$"
+    ApplicationId:
+      name: id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    ApplicationSlug:
+      name: slug
+      in: path
+      required: true
+      description: 1 to 100 lower-case letters, digits or hyphens, starting and ending with a letter or digit.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 100
+        pattern: "^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$"
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      description: The resource's current `ETag`, as it was read.
+      schema:
+        type: string
+        pattern: '^"[0-9]+"$'
+    IfMatchOptional:
+      name: If-Match
+      in: header
+      required: false
+      description: If present, the resource's current `ETag`.
+      schema:
+        type: string
+        pattern: '^"[0-9]+"$'
     ResourceId:
       name: id
       in: path
@@ -2458,6 +3142,18 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    PreconditionFailed:
+      description: "`If-Match` is not the resource's current `ETag`: read it again."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    PreconditionRequired:
+      description: "`If-Match` is required, with the resource's current `ETag`."
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     Unprocessable:
       description: The draft has an invalid field type or the gateway refused the deployment.
       content:
@@ -2476,6 +3172,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+  headers:
+    ETag:
+      description: The resource's version, a strong entity tag, for `If-Match`.
+      schema:
+        type: string
+        pattern: '^"[0-9]+"$'
   schemas:
     Error:
       type: object
@@ -2867,6 +3569,184 @@ components:
         data:
           type: array
           items: {$ref: "#/components/schemas/ApiDeployment"}
+    Application:
+      type: object
+      required: [id, slug, name, description, owner_id, status, version, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        slug: {type: string}
+        name: {type: string}
+        description: {type: string}
+        owner_id:
+          type: [string, "null"]
+          format: uuid
+          description: Who owns it; null once the owner is gone.
+        owner_kind:
+          type: string
+          enum: [person, service]
+        status:
+          type: string
+          enum: [active, archived]
+        version: {type: integer, minimum: 1}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+        archived_at: {$ref: "#/components/schemas/Timestamp"}
+    ApplicationResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/Application"}
+    ApplicationList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/Application"}
+    CreateApplicationRequest:
+      type: object
+      required: [slug, name]
+      properties:
+        slug: {type: string, minLength: 1, maxLength: 100, pattern: "^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$"}
+        name: {type: string, minLength: 1, maxLength: 255}
+        description: {type: string}
+    UpdateApplicationRequest:
+      type: object
+      minProperties: 1
+      properties:
+        name: {type: string, minLength: 1, maxLength: 255}
+        description: {type: string}
+    ApplicationSlugRequest:
+      type: object
+      required: [name]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 255}
+        description: {type: string}
+    PlanRules:
+      type: object
+      description: |
+        The plan's technical rules: an optional `filter` of methods and
+        paths, and its `flows` of policies. Checked when written.
+      properties:
+        filter: {type: [object, "null"]}
+        flows:
+          type: array
+          items: {type: object}
+    Plan:
+      type: object
+      required: [id, api_definition_id, slug, security, status, validation, name, description,
+        characteristics, position, draft, latest_revision, version, created_at, updated_at]
+      properties:
+        id: {type: string, format: uuid}
+        api_definition_id: {type: string, format: uuid}
+        slug: {type: string}
+        security:
+          type: string
+          enum: [keyless, api_key]
+        status:
+          type: string
+          enum: [staging, published, deprecated, closed]
+        validation:
+          type: string
+          enum: [auto, manual]
+        name: {type: string}
+        description: {type: string}
+        characteristics:
+          type: array
+          items: {type: string}
+        position: {type: integer}
+        draft: {$ref: "#/components/schemas/PlanRules"}
+        latest_revision:
+          type: [integer, "null"]
+          description: The revision a deployment serves; null before the first.
+        version: {type: integer, minimum: 1}
+        offer_version: {type: integer}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+        updated_at: {$ref: "#/components/schemas/Timestamp"}
+        closed_at: {$ref: "#/components/schemas/Timestamp"}
+    PlanResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/Plan"}
+    PlanList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items: {$ref: "#/components/schemas/Plan"}
+    CreatePlanRequest:
+      type: object
+      required: [slug, name, security]
+      properties:
+        slug: {type: string, minLength: 1, maxLength: 100, pattern: "^[a-z0-9]([a-z0-9-]{0,98}[a-z0-9])?$"}
+        name: {type: string, minLength: 1, maxLength: 255}
+        description: {type: string, maxLength: 4000}
+        security:
+          type: string
+          enum: [keyless, api_key]
+        validation:
+          type: string
+          enum: [auto, manual]
+          default: manual
+        characteristics:
+          type: array
+          maxItems: 20
+          items: {type: string, minLength: 1, maxLength: 120}
+        position: {type: integer}
+        draft: {$ref: "#/components/schemas/PlanRules"}
+    UpdatePlanRequest:
+      type: object
+      minProperties: 1
+      properties:
+        name: {type: string, minLength: 1, maxLength: 255}
+        description: {type: string, maxLength: 4000}
+        validation:
+          type: string
+          enum: [auto, manual]
+        characteristics:
+          type: array
+          maxItems: 20
+          items: {type: string, minLength: 1, maxLength: 120}
+        position: {type: integer}
+        draft: {$ref: "#/components/schemas/PlanRules"}
+    PlanSlugRequest:
+      type: object
+      required: [name, security]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 255}
+        description: {type: string, maxLength: 4000}
+        security:
+          type: string
+          enum: [keyless, api_key]
+        validation:
+          type: string
+          enum: [auto, manual]
+          default: manual
+        characteristics:
+          type: array
+          maxItems: 20
+          items: {type: string, minLength: 1, maxLength: 120}
+        position: {type: integer, default: 0}
+        draft: {$ref: "#/components/schemas/PlanRules"}
+    PlanRevision:
+      type: object
+      required: [plan_id, revision, security, body, body_hash, created_at]
+      properties:
+        plan_id: {type: string, format: uuid}
+        revision: {type: integer, minimum: 1}
+        security:
+          type: string
+          enum: [keyless, api_key]
+        body: {$ref: "#/components/schemas/PlanRules"}
+        body_hash: {type: string}
+        created_at: {$ref: "#/components/schemas/Timestamp"}
+    PlanRevisionResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/PlanRevision"}
     GatewayResourceBody:
       type: object
       description: |

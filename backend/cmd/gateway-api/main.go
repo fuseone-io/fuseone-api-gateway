@@ -416,6 +416,8 @@ func main() {
 		Tokens:   apiTokenHandler,
 		Accounts: serviceAccountHandler,
 		APIs:     apiDefHandler,
+		Plans: handler.NewPlanHandler(service.NewPlanService(repository.NewPlanRepository(pool)), apiDefRepo,
+			auditLogger, logger),
 		Envs:     envRepo,
 		Registry: registry,
 		Audit:    auditLogger,

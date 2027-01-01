@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -67,6 +68,8 @@ func newExchange(t *testing.T) *exchange {
 		Tokens:   handler.NewAPITokenHandler(tokens, audit, nop),
 		Accounts: handler.NewServiceAccountHandler(repository.NewServiceAccountRepository(pool), tokens, audit, nop),
 		APIs:     handler.NewApiDefinitionHandler(apis, audit),
+		Plans: handler.NewPlanHandler(service.NewPlanService(repository.NewPlanRepository(pool)),
+			repository.NewApiDefinitionRepository(pool), audit, nop),
 		Envs:     envs,
 		Registry: registry,
 		Audit:    audit,
@@ -100,6 +103,7 @@ func (x *exchange) user(name string, perms ...string) (uuid.UUID, string) {
 type reply struct {
 	status int
 	body   []byte
+	header http.Header
 }
 
 func (r reply) data(t *testing.T) map[string]any {
@@ -114,6 +118,12 @@ func (r reply) data(t *testing.T) map[string]any {
 // call sends a request as a client would, checks the exchange against the
 // contract and the status against want.
 func (x *exchange) call(method, path, bearer, env string, body any, want int) reply {
+	x.t.Helper()
+	return x.callWith(method, path, bearer, env, nil, body, want)
+}
+
+// callWith is call, with more request headers.
+func (x *exchange) callWith(method, path, bearer, env string, headers map[string]string, body any, want int) reply {
 	x.t.Helper()
 	var raw []byte
 	if body != nil {
@@ -133,6 +143,9 @@ func (x *exchange) call(method, path, bearer, env string, body any, want int) re
 	if env != "" {
 		req.Header.Set("X-Environment-ID", env)
 	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	w := httptest.NewRecorder()
 	x.r.ServeHTTP(w, req)
 	if w.Code != want {
@@ -148,7 +161,7 @@ func (x *exchange) call(method, path, bearer, env string, body any, want int) re
 	if key := x.s.checkExchange(x.t, method, base+path, sent, w.Code, w.Header(), w.Body.Bytes()); key != "" {
 		x.seen[key] = true
 	}
-	return reply{status: w.Code, body: w.Body.Bytes()}
+	return reply{status: w.Code, body: w.Body.Bytes(), header: w.Header()}
 }
 
 // certificate is a throwaway self-signed certificate and its key, in PEM.
@@ -394,6 +407,8 @@ func TestEveryOperationAnswersAsTheContractSays(t *testing.T) {
 		x.call("DELETE", "/apis/"+slugged["id"].(string), admin, "", nil, 200)
 		x.call("GET", "/apis/by-slug/contract-orders", admin, "", nil, 404)
 	})
+
+	t.Run("plans and applications", func(t *testing.T) { exercisePlans(t, x, admin) })
 
 	if len(x.seen) == 0 {
 		t.Fatal("nothing was exercised")
