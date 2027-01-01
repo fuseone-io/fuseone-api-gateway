@@ -506,10 +506,15 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		return err
 	}
 	if plansMode && s.deployRepo != nil && envID != uuid.Nil {
-		// Before anything here advances an access generation (see LockPlansOf).
+		// Before anything here advances an access generation (see
+		// LockPlansOf): the activation too, whose offline window advances
+		// the environment's.
 		if err := s.deployRepo.LockPlansOf(ctx, id, envID); err != nil {
 			return err
 		}
+	}
+	if err := s.activate(ctx, envID, adhering); err != nil {
+		return err
 	}
 	promotion, _ := ctx.Value(promotionKey{}).(*promotionPublication)
 	if promotion != nil {

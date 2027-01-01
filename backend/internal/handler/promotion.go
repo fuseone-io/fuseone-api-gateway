@@ -183,6 +183,10 @@ func (h *PromotionHandler) Execute(c *gin.Context) {
 		c.JSON(http.StatusConflict, model.NewErrorResponse("PROMOTION_PLANS", err.Error()))
 		return
 	}
+	if errors.Is(err, service.ErrPromotionReviewStale) {
+		c.JSON(http.StatusConflict, model.NewErrorResponse("PROMOTION_REVIEW_STALE", err.Error()))
+		return
+	}
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error()}})
 		return
