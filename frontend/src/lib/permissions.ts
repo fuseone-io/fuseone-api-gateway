@@ -34,7 +34,52 @@ export const PERMISSION_GROUPS: PermissionGroup[] = [
       "apis:write": ["routes:write", "services:write", "upstreams:write"],
     },
   },
-  { group: "Applications & Plans", permissions: ["consumers:read", "consumers:write"] },
+  // Consumers and consumer groups: the model before plans.
+  { group: "Consumers", label: "consumersLegacy", permissions: ["consumers:read", "consumers:write"] },
+  // An API's plans, the applications that subscribe to them, the
+  // subscriptions and their keys (handler/plan.go, plan_subscription.go).
+  {
+    group: "Plans",
+    label: "plans",
+    permissions: ["plans:read", "plans:write"],
+    requires: { "plans:write": ["plans:read"] },
+  },
+  {
+    group: "Applications",
+    label: "planApplications",
+    permissions: ["applications:read", "applications:write"],
+    requires: { "applications:write": ["applications:read"] },
+  },
+  {
+    group: "Plan subscriptions",
+    label: "planSubscriptions",
+    permissions: ["plan_subscriptions:read", "plan_subscriptions:write"],
+    requires: { "plan_subscriptions:write": ["plan_subscriptions:read"] },
+  },
+  {
+    group: "Plan keys",
+    label: "planKeys",
+    permissions: ["plan_keys:write"],
+    requires: { "plan_keys:write": ["plan_subscriptions:read"] },
+  },
+  {
+    // Admin-only by default: automatic approval and keyless plans admit
+    // calls without anyone deciding each subscription.
+    group: "Open access",
+    label: "planOpenAccess",
+    permissions: ["plan_open_access:write"],
+    requires: { "plan_open_access:write": ["plans:write"] },
+    note: "planOpenAccessNote",
+  },
+  {
+    // Admin-only by default: an environment's first adhesion, and its
+    // offline window (handler/plan_adhesion.go).
+    group: "Plans activation",
+    label: "planActivation",
+    permissions: ["plan_activation:write"],
+    requires: { "plan_activation:write": ["apis:write"] },
+    note: "planActivationNote",
+  },
   {
     // The portal's own pages need portal:read; subscribing and issuing a
     // key need portal:subscribe as well (handler/portal_routes.go).

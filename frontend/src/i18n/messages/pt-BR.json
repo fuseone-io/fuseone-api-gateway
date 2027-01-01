@@ -76,8 +76,8 @@
     "designStudio": "Design Studio",
     "apis": "APIs",
     "promotions": "Promoções",
-    "applications": "Aplicações",
-    "plans": "Planos",
+    "applications": "Consumers (legado)",
+    "plans": "Planos (legado)",
     "configuration": "Configuração",
     "policyCatalog": "Catálogo de Políticas",
     "policyTemplates": "Templates de Políticas",
@@ -104,12 +104,13 @@
     "grpcProtos": "gRPC Protos",
     "logs": "Logs",
     "waf": "WAF",
-    "lists": "Listas"
+    "lists": "Listas",
+    "planApplications": "Aplicações"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
     "apis": "APIs",
-    "applications": "Aplicações",
+    "applications": "Consumers",
     "plans": "Planos",
     "plugins": "Catálogo de Políticas",
     "pluginConfigs": "Templates de Políticas",
@@ -138,7 +139,8 @@
     "protos": "gRPC Protos",
     "logs": "Logs",
     "waf": "WAF",
-    "lists": "Listas"
+    "lists": "Listas",
+    "apps": "Aplicações"
   },
   "navUser": {
     "profile": "Perfil",
@@ -336,7 +338,7 @@
       "upstreamHealth": "Status de saúde do upstream e monitoramento de nós",
       "requestTracing": "Rastreamento de requisições e análise de spans",
       "subscribers": "Assinantes",
-      "subscribersDescription": "Aplicações inscritas nesta API",
+      "subscribersDescription": "Consumers inscritos nesta API",
       "deployFirst": "Publicar Primeiro",
       "deployToCollect": "Publique esta API para começar a coletar métricas",
       "deployToCollectDescription": "Os dados de análise aparecerão aqui quando a API estiver publicada e recebendo tráfego.",
@@ -436,10 +438,10 @@
         "filterStatus": "Filtrar status",
         "addSubscriber": "Adicionar Assinante",
         "noSubscribers": "Nenhum assinante",
-        "noSubscribersDescription": "Adicione uma aplicação para inscrevê-la nesta API.",
+        "noSubscribersDescription": "Adicione um consumer para inscrevê-lo nesta API.",
         "addDialogTitle": "Adicionar Assinante",
-        "applicationLabel": "Aplicação",
-        "selectApplication": "Selecione uma aplicação...",
+        "applicationLabel": "Consumer",
+        "selectApplication": "Selecione um consumer...",
         "planLabel": "Plano (opcional)",
         "noPlan": "Sem plano",
         "fromPortal": "Portal do desenvolvedor",
@@ -459,7 +461,7 @@
         "revoke": "Revogar",
         "reactivate": "Reativar",
         "tableHeaders": {
-          "application": "Aplicação",
+          "application": "Consumer",
           "plan": "Plano",
           "status": "Status",
           "requested": "Solicitado",
@@ -478,10 +480,10 @@
           "failedReject": "Falha ao rejeitar",
           "failedSuspend": "Falha ao suspender",
           "failedReactivate": "Falha ao reativar",
-          "planLeftManual": "Inscrição ativa, mas o plano não foi aplicado em {count} ambiente(s): a aplicação tem ali um grupo atribuído manualmente, que foi mantido",
+          "planLeftManual": "Inscrição ativa, mas o plano não foi aplicado em {count} ambiente(s): o consumer tem ali um grupo atribuído manualmente, que foi mantido",
           "planSyncFailed": "Não foi possível atualizar o plano em {count} ambiente(s); remoções são tentadas de novo",
           "failedRevoke": "Falha ao revogar",
-          "failedLoadConsumers": "Falha ao carregar aplicações ou planos"
+          "failedLoadConsumers": "Falha ao carregar consumers ou planos"
         }
       },
       "editor": {
@@ -1294,7 +1296,16 @@
       "fullAccessNote": "Acesso Total concede todas as permissões, mesmo com todas as opções abaixo desmarcadas. Para limitar este papel, desmarque Acesso Total e selecione as permissões que deseja manter.",
       "otherPermissions": "Outras permissões",
       "otherPermissionsNote": "Este papel tem estas permissões, que este console não lista. Salvar as mantém como estão.",
-      "createRole": "Criar Papel"
+      "createRole": "Criar Papel",
+      "consumersLegacy": "Consumers (legado)",
+      "plans": "Planos",
+      "planApplications": "Aplicações",
+      "planSubscriptions": "Assinaturas de planos",
+      "planKeys": "Chaves de planos",
+      "planOpenAccess": "Acesso aberto",
+      "planOpenAccessNote": "Permite que um plano aprove as assinaturas automaticamente e publicar planos keyless, que admitem chamadas sem assinatura. Marcar esta permissão marca Planos escrita.",
+      "planActivation": "Ativação de planos",
+      "planActivationNote": "Ativa os planos num ambiente com a primeira adesão de uma API, depois de o operador confirmar que os gateways fora da visão foram retirados, e define a janela offline do ambiente. Marcar esta permissão marca APIs escrita."
     },
     "notifications": {
       "title": "Notificações",
@@ -2584,47 +2595,47 @@
     }
   },
   "applications": {
-    "title": "Aplicações",
+    "title": "Consumers",
     "description": "Gerencie consumidores de API, credenciais e assinaturas",
-    "newApplication": "Nova Aplicação",
-    "searchPlaceholder": "Buscar aplicações...",
+    "newApplication": "Novo consumer",
+    "searchPlaceholder": "Buscar consumers...",
     "tableHeaders": {
       "name": "Nome",
       "description": "Descrição",
       "plan": "Plano",
       "authMethod": "Método de Autenticação"
     },
-    "noMatchSearch": "Nenhuma aplicação corresponde à sua busca",
-    "noConfigured": "Nenhuma aplicação configurada",
-    "createFirst": "Crie sua primeira aplicação",
+    "noMatchSearch": "Nenhum consumer corresponde à sua busca",
+    "noConfigured": "Nenhum consumer configurado",
+    "createFirst": "Crie seu primeiro consumer",
     "deleteDialog": {
-      "title": "Excluir Aplicação",
+      "title": "Excluir consumer",
       "description": "Tem certeza que deseja excluir \"{name}\"? Isso revogará todas as credenciais e assinaturas de API. Esta ação não pode ser desfeita."
     },
     "toasts": {
-      "deleted": "Aplicação excluída",
-      "failedDelete": "Falha ao excluir aplicação",
-      "created": "Aplicação criada",
-      "failedCreate": "Falha ao criar aplicação",
-      "saved": "Aplicação salva",
-      "failedSave": "Falha ao salvar aplicação",
+      "deleted": "Consumer excluído",
+      "failedDelete": "Falha ao excluir consumer",
+      "created": "Consumer criado",
+      "failedCreate": "Falha ao criar consumer",
+      "saved": "Consumer salvo",
+      "failedSave": "Falha ao salvar consumer",
       "apiKeyCopied": "Chave API copiada para a área de transferência",
       "subscribed": "Inscrito na API com sucesso",
       "failedSubscribe": "Falha ao se inscrever"
     },
-    "createTitle": "Nova Aplicação",
+    "createTitle": "Novo consumer",
     "createDescription": "Registre um novo consumidor de API com credenciais",
-    "createButton": "Criar Aplicação",
+    "createButton": "Criar consumer",
     "creating": "Criando...",
     "identity": "Identidade",
     "identityDescription": "Identificação básica para este consumidor de API",
     "nameHint": "Apenas alfanuméricos, hifens e underscores",
     "plan": "Plano",
-    "planDescription": "Atribua um grupo de consumidores cujas políticas, como limites de taxa, valem para esta aplicação",
+    "planDescription": "Atribua um grupo de consumidores cujas políticas, como limites de taxa, valem para este consumer",
     "planSelectPlaceholder": "Selecione um plano (opcional)",
     "noPlan": "Sem plano",
     "authentication": "Autenticação",
-    "authenticationDescription": "Configure como esta aplicação se autentica nas APIs",
+    "authenticationDescription": "Configure como este consumer se autentica nas APIs",
     "authMethod": "Método",
     "authMethodSelectPlaceholder": "Selecione o método",
     "apiKeyLabel": "Chave API",
@@ -2632,19 +2643,19 @@
     "apiKeyPlaceholder": "Será gerada automaticamente",
     "apiKeyHint": "Deixe vazio para gerar uma chave segura automaticamente",
     "validation": {
-      "nameRequired": "Nome da aplicação é obrigatório",
+      "nameRequired": "Nome do consumer é obrigatório",
       "nameFormat": "O nome deve conter apenas letras, números, hifens e underscores"
     },
-    "detailTitle": "Aplicação",
+    "detailTitle": "Consumer",
     "detailDescription": "Gerencie credenciais, assinaturas e substituições de políticas",
     "fromPortal": "Portal do desenvolvedor",
-    "portalReadOnly": "Aplicação somente leitura",
-    "portalManaged": "Esta aplicação pertence a uma assinatura do portal do desenvolvedor. O plano, a chave e o acesso seguem a assinatura: suspenda, reative ou revogue a assinatura para alterá-los.",
+    "portalReadOnly": "Consumer somente leitura",
+    "portalManaged": "Este consumer pertence a uma assinatura do portal do desenvolvedor. O plano, a chave e o acesso seguem a assinatura: suspenda, reative ou revogue a assinatura para alterá-los.",
     "portalManagedLink": "Abrir as assinaturas da API",
-    "notFound": "Aplicação não encontrada",
-    "backToList": "Voltar para Aplicações",
+    "notFound": "Consumer não encontrado",
+    "backToList": "Voltar para Consumers",
     "analytics": "Análise",
-    "descriptionPlaceholder": "Descrição da aplicação...",
+    "descriptionPlaceholder": "Descrição do consumer...",
     "planDetailDescription": "Grupo de consumidores atribuído para limites de taxa e políticas compartilhadas",
     "viewPlanDetails": "Ver Detalhes do Plano",
     "credentials": "Credenciais",
@@ -2688,16 +2699,16 @@
       "notesPlaceholder": "Notas opcionais sobre esta assinatura"
     },
     "analyticsPage": {
-      "application": "Aplicação",
-      "applicationBadge": "Aplicação",
-      "subtitle": "Análise de tráfego para esta aplicação",
+      "application": "Consumer",
+      "applicationBadge": "Consumer",
+      "subtitle": "Análise de tráfego para este consumer",
       "refresh": "Atualizar",
       "totalRequests": "Total de Requisições",
       "avgLatency": "Latência Média",
       "errorRate": "Taxa de Erros",
       "bandwidth": "Largura de Banda",
-      "noTrafficYet": "Ainda não há dados de tráfego para esta aplicação",
-      "noTrafficDescription": "Os dados de tráfego aparecerão aqui quando esta aplicação começar a fazer requisições de API.",
+      "noTrafficYet": "Ainda não há dados de tráfego para este consumer",
+      "noTrafficDescription": "Os dados de tráfego aparecerão aqui quando este consumer começar a fazer requisições de API.",
       "failedToFetch": "Falha ao buscar dados de análise",
       "dragToZoom": "Arraste para ampliar",
       "requestsOverTime": "Requisições ao Longo do Tempo",
@@ -2706,11 +2717,11 @@
       "statusCodeDistribution": "Distribuição de Códigos de Status",
       "statusCodesOverTime": "Códigos de status ao longo do tempo",
       "trafficByRoute": "Tráfego por Rota",
-      "routesUsed": "Rotas utilizadas por esta aplicação",
+      "routesUsed": "Rotas utilizadas por este consumer",
       "statusDistribution": "Distribuição de Status",
       "statusBreakdown": "Detalhamento de status de resposta",
       "routesUsedTable": "Rotas Utilizadas",
-      "routesAccessed": "Rotas acessadas por esta aplicação",
+      "routesAccessed": "Rotas acessadas por este consumer",
       "route": "Rota",
       "requests": "Requisições"
     }
@@ -2730,8 +2741,8 @@
     "createFirst": "Crie seu primeiro plano",
     "deleteDialog": {
       "title": "Excluir Plano",
-      "description": "Excluir o plano {name}? Esta ação não pode ser desfeita. Um plano não pode ser excluído enquanto houver aplicações nele: mova para outro plano as aplicações que você atribuiu manualmente e altere as assinaturas que gerenciam as demais.",
-      "hasMembers": "{count, plural, one {# aplicação pertence} other {# aplicações pertencem}} a este plano."
+      "description": "Excluir o plano {name}? Esta ação não pode ser desfeita. Um plano não pode ser excluído enquanto houver consumers nele: mova para outro plano os consumers que você atribuiu manualmente e altere as assinaturas que gerenciam os demais.",
+      "hasMembers": "{count, plural, one {# consumer pertence} other {# consumers pertencem}} a este plano."
     },
     "toasts": {
       "deleted": "Plano excluído",
@@ -2752,7 +2763,7 @@
       "nameFormat": "O nome deve conter apenas letras, números, hifens e underscores"
     },
     "policies": "Políticas",
-    "policiesDescription": "Políticas aplicadas a cada membro deste plano. Um limite conta pela chave definida no plugin: remote_addr conta por endereço IP do cliente, consumer_name por aplicação.",
+    "policiesDescription": "Políticas aplicadas a cada membro deste plano. Um limite conta pela chave definida no plugin: remote_addr conta por endereço IP do cliente, consumer_name por consumer.",
     "noPolicies": "Nenhuma política configurada",
     "noPoliciesConfigured": "Nenhuma política configurada. Adicione políticas a este plano.",
     "addPolicy": "Adicionar Política",
@@ -2764,8 +2775,8 @@
     "backToList": "Voltar para Planos",
     "descriptionPlaceholder": "Descrição do plano",
     "members": "Membros",
-    "membersDescription": "{count} aplicações atribuídas a este plano",
-    "noMembers": "Nenhuma aplicação atribuída a este plano"
+    "membersDescription": "{count} consumers atribuídos a este plano",
+    "noMembers": "Nenhum consumer atribuído a este plano"
   },
   "ssl": {
     "title": "SSL / Certificados",
