@@ -744,6 +744,7 @@ fn for_each_conf(s: &mut Snapshot, mut f: impl FnMut(&mut Value)) {
     for map in maps {
         map.values_mut().for_each(&mut f);
     }
+    crate::plans::policy::for_each_conf(s.plans.as_mut(), &mut f);
     for ssl in &mut s.ssls {
         let fields = ssl
             .cert

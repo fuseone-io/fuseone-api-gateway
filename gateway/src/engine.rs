@@ -75,6 +75,9 @@ pub struct CompiledRoute {
     /// router and answers 503, so its traffic never falls through to a
     /// broader route that lacks its plugins.
     pub error: Option<String>,
+    /// The API deployment the route belongs to: its calls are decided by
+    /// the plans of that API before any plugin runs.
+    pub plan: Option<crate::plans::call::Binding>,
 }
 
 impl CompiledRoute {
@@ -646,6 +649,16 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
             }
         }
 
+        let plan = match crate::plans::call::Binding::of(r.raw.as_deref()) {
+            Ok(b) => b,
+            Err(e) => {
+                errors.push(e);
+                None
+            }
+        };
+        if plan.is_some() && chain.iter().any(|p| p.is_auth()) {
+            errors.push("plan_binding: authentication belongs to the plan's security".into());
+        }
         let error = (!errors.is_empty()).then(|| errors.join("; "));
         if let Some(e) = &error {
             warnings.push(format!("route {}: {e}", r.id));
@@ -684,6 +697,7 @@ pub fn compile(s: &Snapshot, revision: u64) -> Compiled {
                 .or(service.and_then(|s| s.enable_websocket))
                 .unwrap_or(false),
             error,
+            plan,
         });
     }
 

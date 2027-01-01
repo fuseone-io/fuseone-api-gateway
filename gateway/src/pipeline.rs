@@ -9,8 +9,11 @@
 //! 4. once a consumer is identified: one bound to a service is refused on
 //!    the routes of any other; its group's and its own plugins are merged
 //!    over the route's, and the rewrite phase of the plugins it adds runs
-//! 5. `post` platform flows that apply, rewrite phase
-//! 6. global rules, `pre` flows, merged plugins, `post` flows: access phase
+//! 5. on a call admitted under a plan: the request policies of the plan's
+//!    flows that apply, rewrite phase
+//! 6. `post` platform flows that apply, rewrite phase
+//! 7. global rules, `pre` flows, merged plugins, plan policies, `post`
+//!    flows: access phase
 //!
 //! and then, on the response, the header, body and log phases of the same
 //! plugins in the same order. Platform flows are not APISIX: they are the
@@ -153,7 +156,34 @@ pub async fn run(
     let post = || staged(true).map(|p| p.as_ref());
     let global = || cfg.global.iter().map(|p| p.as_ref());
     let own = || route.plugins.iter().map(|p| p.as_ref());
-    ctx.responders = respond(cfg, flows, route.plugins.iter());
+    // The plan the call was admitted under (set only on bound routes).
+    let plan = match ctx.plan.as_ref() {
+        Some(s) => match cfg.access.compiled(&s.plan) {
+            Some(p) => Some(p),
+            None => {
+                warn!(
+                    "route {} refused: plan {} is not in the set",
+                    route.id, s.plan
+                );
+                return Err(unavailable());
+            }
+        },
+        None => None,
+    };
+    let plan_flows: Vec<_> =
+        plan.map_or_else(Vec::new, |p| p.flows_for(req.method, req.path).collect());
+    let plan_request = || {
+        plan_flows
+            .iter()
+            .flat_map(|f| f.request.iter())
+            .map(|p| p.as_ref())
+    };
+    let plan_all = || {
+        plan_flows
+            .iter()
+            .flat_map(|f| f.request.iter().chain(f.response.iter()))
+    };
+    ctx.responders = respond(cfg, flows, route.plugins.iter().chain(plan_all()));
 
     step(global(), Phase::Rewrite, req, ctx, consumers).await?;
     step(pre(), Phase::Rewrite, req, ctx, consumers).await?;
@@ -177,12 +207,13 @@ pub async fn run(
                     !p.is_auth() && !route.plugins.iter().any(|r| r.name() == p.name())
                 });
             let merged = merge(&route.plugins, &c.plugins);
-            ctx.responders = respond(cfg, flows, merged.iter().copied());
+            ctx.responders = respond(cfg, flows, merged.iter().copied().chain(plan_all()));
             step(added, Phase::Rewrite, req, ctx, consumers).await?;
             Some(merged)
         }
         _ => None,
     };
+    step(plan_request(), Phase::Rewrite, req, ctx, consumers).await?;
     step(post(), Phase::Rewrite, req, ctx, consumers).await?;
     bound(ctx.consumer.as_deref(), route)?;
 
@@ -201,6 +232,7 @@ pub async fn run(
         }
         None => step(own(), Phase::Access, req, ctx, consumers).await?,
     }
+    step(plan_request(), Phase::Access, req, ctx, consumers).await?;
     step(post(), Phase::Access, req, ctx, consumers).await?;
     bound(ctx.consumer.as_deref(), route)
 }

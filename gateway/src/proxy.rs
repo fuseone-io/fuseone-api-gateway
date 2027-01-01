@@ -1062,6 +1062,28 @@ impl ProxyHttp for Gateway {
         if graphql && ctx.plugin.request_body.is_none() && cfg.flows_match_graphql(&routing) {
             read_graphql_body(session, ctx).await?;
         }
+        // A route of an adhered API: the plans decide the call before the
+        // WAF, the platform flows and the plugins, and its credential is
+        // removed whatever they decide.
+        if let Some(binding) = &route.plan {
+            let now = crate::plans::wall_ms();
+            match crate::plans::call::gate(
+                &cfg.access,
+                binding,
+                session.req_header_mut(),
+                &ctx.path,
+                now,
+            ) {
+                crate::plans::call::Gate::Selected(s) => {
+                    crate::plans::call::admit(&mut ctx.plugin, s)
+                }
+                crate::plans::call::Gate::Preflight => {}
+                crate::plans::call::Gate::Refused(status) => {
+                    send_reply(session, crate::plans::call::reply(status), ctx).await?;
+                    return Ok(true);
+                }
+            }
+        }
         // The platform flows of this request, chosen once: they decide, with
         // the route, whether the body is read, then run.
         let routing = request_info(

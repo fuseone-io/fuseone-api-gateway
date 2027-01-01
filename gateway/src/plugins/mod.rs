@@ -214,6 +214,9 @@ pub struct PluginCtx {
     pub consumer: Option<Arc<Consumer>>,
     /// Only a verified identity takes precedence over a later fallback.
     pub consumer_is_anonymous: bool,
+    /// The plan a call to an adhered API was admitted under: its flows run
+    /// after the route's own plugins.
+    pub plan: Option<crate::plans::call::Selection>,
     /// Path and query sent upstream, when a plugin rewrites it.
     pub upstream_uri: Option<String>,
     pub upstream_host: Option<String>,

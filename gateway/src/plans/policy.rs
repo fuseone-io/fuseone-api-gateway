@@ -6,6 +6,448 @@
 //! gateway (environment, API, plan, policy and subscription, or the
 //! effective client address on a keyless plan).
 
+use crate::plans::{Plan, Security};
+use crate::plugins::{self, Consumers, Outcome, Plugin, PluginCtx, PluginRef, Reply, RequestInfo};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::fmt;
+use std::sync::Arc;
+
+const METHODS: &[&str] = &["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"];
+const MAX_FILTER_RULES: usize = 128;
+const MAX_PATHS: usize = 64;
+const MAX_FLOWS: usize = 64;
+const MAX_POLICIES: usize = 32;
+
+/// The policies a plan's flows take in P1, and the list each goes in.
+const POLICIES: &[(&str, List)] = &[
+    ("limit-count", List::Request),
+    ("limit-req", List::Request),
+    ("ip-restriction", List::Request),
+    ("proxy-rewrite", List::Request),
+    ("resource-filtering", List::Request),
+    ("response-rewrite", List::Response),
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum List {
+    Request,
+    Response,
+}
+
+fn valid_id(id: &str) -> bool {
+    let b = id.as_bytes();
+    !b.is_empty()
+        && b.len() <= 63
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-' || *c == b'_')
+}
+
+fn valid_methods(methods: &[String]) -> bool {
+    let mut seen = HashSet::new();
+    methods
+        .iter()
+        .all(|m| METHODS.contains(&m.as_str()) && seen.insert(m.as_str()))
+}
+
+/// A path as the router matches it: exact, or a prefix written `/a/*`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PathPattern {
+    Exact(String),
+    /// Everything under the prefix, which ends in `/`.
+    Prefix(String),
+}
+
+impl PathPattern {
+    fn parse(p: &str) -> Option<PathPattern> {
+        if !p.starts_with('/') || p.chars().count() > 512 || p.contains("//") {
+            return None;
+        }
+        if p.chars()
+            .any(|c| c <= ' ' || c == '\u{7f}' || matches!(c, '?' | '#' | '\\' | '%'))
+        {
+            return None;
+        }
+        let (body, prefix) = match p.strip_suffix('*') {
+            Some(b) if b.ends_with('/') => (b, true),
+            Some(_) => return None,
+            None => (p, false),
+        };
+        if body.contains('*') {
+            return None;
+        }
+        if body != "/"
+            && body
+                .trim_matches('/')
+                .split('/')
+                .any(|s| s.is_empty() || s == "." || s == "..")
+        {
+            return None;
+        }
+        Some(if prefix {
+            PathPattern::Prefix(body.to_string())
+        } else {
+            PathPattern::Exact(body.to_string())
+        })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        match self {
+            PathPattern::Exact(p) => path == p,
+            PathPattern::Prefix(p) => path.starts_with(p.as_str()),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilterDoc {
+    mode: String,
+    rules: Vec<RuleDoc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleDoc {
+    id: String,
+    #[serde(default)]
+    methods: Vec<String>,
+    paths: Vec<String>,
+}
+
+#[derive(Debug)]
+struct Rule {
+    methods: Vec<String>,
+    paths: Vec<PathPattern>,
+}
+
+/// A mandatory filter: `allow` refuses what no rule matches, `deny` what
+/// a rule matches, by the method and the normalized path that selected
+/// the route.
+#[derive(Debug)]
+pub struct Filter {
+    allow: bool,
+    rules: Vec<Rule>,
+}
+
+impl Filter {
+    /// Reads a filter; `null` is none. Errors name `field`, never a value.
+    pub fn parse(v: &Value, field: &str) -> Result<Option<Filter>, String> {
+        if v.is_null() {
+            return Ok(None);
+        }
+        let doc = FilterDoc::deserialize(v).map_err(|_| format!("{field}: not a filter"))?;
+        let allow = match doc.mode.as_str() {
+            "allow" => true,
+            "deny" => false,
+            _ => return Err(format!("{field}: mode is allow or deny")),
+        };
+        if doc.rules.is_empty() || doc.rules.len() > MAX_FILTER_RULES {
+            return Err(format!("{field}: between 1 and {MAX_FILTER_RULES} rules"));
+        }
+        let mut ids = HashSet::new();
+        let mut rules = Vec::with_capacity(doc.rules.len());
+        for (i, r) in doc.rules.into_iter().enumerate() {
+            if !valid_id(&r.id) || !ids.insert(r.id.clone()) {
+                return Err(format!("{field}: rules[{i}]: invalid or repeated id"));
+            }
+            if !valid_methods(&r.methods) {
+                return Err(format!("{field}: rules[{i}]: invalid methods"));
+            }
+            if r.paths.is_empty() || r.paths.len() > MAX_PATHS {
+                return Err(format!(
+                    "{field}: rules[{i}]: between 1 and {MAX_PATHS} paths"
+                ));
+            }
+            let paths = r
+                .paths
+                .iter()
+                .map(|p| PathPattern::parse(p))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("{field}: rules[{i}]: invalid path"))?;
+            rules.push(Rule {
+                methods: r.methods,
+                paths,
+            });
+        }
+        Ok(Some(Filter { allow, rules }))
+    }
+
+    pub fn refuses(&self, method: &str, path: &str) -> bool {
+        let hit = self.rules.iter().any(|r| {
+            (r.methods.is_empty() || r.methods.iter().any(|m| m == method))
+                && r.paths.iter().any(|p| p.matches(path))
+        });
+        hit != self.allow
+    }
+}
+
+/// `resource-filtering`: a filter in a flow's request list.
+struct ResourceFilter(Filter);
+
+impl Plugin for ResourceFilter {
+    fn name(&self) -> &'static str {
+        "resource-filtering"
+    }
+    fn priority(&self) -> i32 {
+        0
+    }
+    fn access(&self, req: &RequestInfo, _ctx: &mut PluginCtx, _c: &Consumers) -> Outcome {
+        if self.0.refuses(req.method, req.path) {
+            Outcome::Reply(Reply::message(403, "Forbidden"))
+        } else {
+            Outcome::Continue
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FlowDoc {
+    id: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    name: Option<String>,
+    #[serde(default)]
+    methods: Vec<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    request: Vec<PolicyDoc>,
+    response: Vec<PolicyDoc>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyDoc {
+    id: String,
+    name: String,
+    config: Map<String, Value>,
+}
+
+/// A flow of a plan: its policies run on the calls it matches (no methods
+/// or no paths: all).
+pub struct PlanFlow {
+    methods: Vec<String>,
+    paths: Vec<PathPattern>,
+    pub request: Vec<PluginRef>,
+    pub response: Vec<PluginRef>,
+}
+
+impl PlanFlow {
+    pub fn applies(&self, method: &str, path: &str) -> bool {
+        (self.methods.is_empty() || self.methods.iter().any(|m| m == method))
+            && (self.paths.is_empty() || self.paths.iter().any(|p| p.matches(path)))
+    }
+}
+
+/// A plan as the gateway enforces it: its mandatory filter and its flows.
+#[derive(Default)]
+pub struct CompiledPlan {
+    pub filter: Option<Filter>,
+    pub flows: Vec<PlanFlow>,
+}
+
+impl fmt::Debug for CompiledPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledPlan")
+            .field("filter", &self.filter)
+            .field("flows", &self.flows.len())
+            .finish()
+    }
+}
+
+impl CompiledPlan {
+    /// The flows of a call, in the published order.
+    pub fn flows_for<'a>(
+        &'a self,
+        method: &'a str,
+        path: &'a str,
+    ) -> impl Iterator<Item = &'a PlanFlow> + 'a {
+        self.flows.iter().filter(move |f| f.applies(method, path))
+    }
+
+    /// Builds `plan`'s filter and flows. `environment` scopes the counters.
+    pub fn build(plan: &Plan, environment: &str) -> Result<CompiledPlan, String> {
+        let filter = Filter::parse(&plan.filter, "filter")?;
+        let docs = Vec::<FlowDoc>::deserialize(&plan.flows)
+            .map_err(|_| "flows: not a list of flows".to_string())?;
+        if docs.len() > MAX_FLOWS {
+            return Err(format!("flows: at most {MAX_FLOWS}"));
+        }
+        let mut ids = HashSet::new();
+        let mut flows = Vec::with_capacity(docs.len());
+        for (i, d) in docs.into_iter().enumerate() {
+            let field = format!("flows[{i}]");
+            if !valid_id(&d.id) || !ids.insert(d.id.clone()) {
+                return Err(format!("{field}: invalid or repeated id"));
+            }
+            if !valid_methods(&d.methods) {
+                return Err(format!("{field}: invalid methods"));
+            }
+            if d.paths.len() > MAX_PATHS {
+                return Err(format!("{field}: at most {MAX_PATHS} paths"));
+            }
+            let paths = d
+                .paths
+                .iter()
+                .map(|p| PathPattern::parse(p))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("{field}: invalid path"))?;
+            if d.request.len() + d.response.len() > MAX_POLICIES {
+                return Err(format!("{field}: at most {MAX_POLICIES} policies"));
+            }
+            let mut build = |list: List, docs: Vec<PolicyDoc>| -> Result<Vec<PluginRef>, String> {
+                let name = if list == List::Request {
+                    "request"
+                } else {
+                    "response"
+                };
+                docs.into_iter()
+                    .enumerate()
+                    .map(|(j, p)| {
+                        let field = format!("{field}.{name}[{j}]");
+                        if !valid_id(&p.id) || !ids.insert(p.id.clone()) {
+                            return Err(format!("{field}: invalid or repeated id"));
+                        }
+                        policy(plan, environment, list, p).map_err(|e| format!("{field}: {e}"))
+                    })
+                    .collect()
+            };
+            let request = build(List::Request, d.request)?;
+            let response = build(List::Response, d.response)?;
+            flows.push(PlanFlow {
+                methods: d.methods,
+                paths,
+                request,
+                response,
+            });
+        }
+        Ok(CompiledPlan { filter, flows })
+    }
+}
+
+/// One policy, built by the gateway's compiler with the scope it owes.
+fn policy(plan: &Plan, environment: &str, list: List, p: PolicyDoc) -> Result<PluginRef, String> {
+    let Some((_, want)) = POLICIES.iter().find(|(n, _)| *n == p.name) else {
+        return Err("not a policy of plans".into());
+    };
+    if *want != list {
+        return Err(format!("{} goes in the other list", p.name));
+    }
+    let mut conf = p.config;
+    if conf.keys().any(|k| k.starts_with('_')) {
+        return Err("plugin meta settings are not taken".into());
+    }
+    match p.name.as_str() {
+        "limit-count" | "limit-req" => {
+            if ["key", "key_type", "group", "rules"]
+                .iter()
+                .any(|k| conf.contains_key(*k))
+            {
+                return Err("a plan's counters are scoped by the gateway".into());
+            }
+            // As the backend writes them: fixed amounts, never a template
+            // resolved per request.
+            if p.name == "limit-count"
+                && ["count", "time_window"]
+                    .iter()
+                    .any(|k| !conf.get(*k).and_then(Value::as_u64).is_some_and(|n| n > 0))
+            {
+                return Err("count and time_window must be positive integers".into());
+            }
+            let key = match plan.security {
+                Security::ApiKey => "consumer_name",
+                Security::Keyless => "remote_addr",
+            };
+            conf.insert("key_type".into(), Value::from("var"));
+            conf.insert("key".into(), Value::from(key));
+        }
+        "proxy-rewrite" | "response-rewrite" => {
+            if conf.len() != 1 || !conf.get("headers").is_some_and(Value::is_object) {
+                return Err(format!("a plan's {} changes headers only", p.name));
+            }
+        }
+        "resource-filtering" => {
+            let f = Filter::parse(&Value::Object(conf), "config")?.ok_or("config: not a filter")?;
+            return Ok(Arc::new(ResourceFilter(f)));
+        }
+        _ => {}
+    }
+    let owner = format!("plan:{environment}:{}:{}:{}", plan.api_id, plan.id, p.id);
+    match plugins::build(&p.name, &Value::Object(conf), &owner, &Default::default()) {
+        Ok(Some(built)) => Ok(Arc::from(built)),
+        Ok(None) => Err("not built by this gateway".into()),
+        Err(plugins::BuildError::Unsupported(_)) => Err("not supported by this gateway".into()),
+        // The builder's message can quote a setting: keep only the reason.
+        Err(plugins::BuildError::Invalid(_)) => Err("invalid settings".into()),
+    }
+}
+
+/// Redis passwords of plan policies written other than as a secret
+/// reference: read before references are resolved.
+pub fn plain_secrets(plans: Option<&Vec<Value>>) -> Vec<String> {
+    let mut errors = Vec::new();
+    for (i, plan) in plans.into_iter().flatten().enumerate() {
+        let name = plan
+            .get("id")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("#{i}"), str::to_string);
+        let flows = plan
+            .get("flows")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten();
+        for (f, flow) in flows.enumerate() {
+            for list in ["request", "response"] {
+                let policies = flow
+                    .get(list)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten();
+                for (j, p) in policies.enumerate() {
+                    for k in ["redis_password", "sentinel_password"] {
+                        let Some(v) = p.get("config").and_then(|c| c.get(k)) else {
+                            continue;
+                        };
+                        let reference = v.as_str().is_some_and(|s| {
+                            s.len() > "$secret://".len() && s.starts_with("$secret://")
+                        });
+                        if !reference {
+                            errors.push(format!(
+                                "plans {name}: flows[{f}].{list}[{j}]: {k} must be a secret reference"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    errors
+}
+
+/// Every policy setting of the plans, for the secret resolver.
+pub fn for_each_conf(plans: Option<&mut Vec<Value>>, f: &mut impl FnMut(&mut Value)) {
+    for plan in plans.into_iter().flatten() {
+        let Some(flows) = plan.get_mut("flows").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for flow in flows {
+            for list in ["request", "response"] {
+                let Some(policies) = flow.get_mut(list).and_then(Value::as_array_mut) else {
+                    continue;
+                };
+                for p in policies {
+                    if let Some(c) = p.get_mut("config") {
+                        f(c);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

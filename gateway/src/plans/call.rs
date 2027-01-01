@@ -6,6 +6,265 @@
 //! any plugin or any log: the credential is removed from the request
 //! first, whatever the decision.
 
+use crate::plans::{Access, PlanState, Security, UpstreamAuthorization};
+use crate::plugins::{Consumer, PluginCtx, Reply};
+use pingora::http::RequestHeader;
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Arc;
+use uuid::Uuid;
+
+/// The API deployment a published route belongs to (`plan_binding`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub api_id: Uuid,
+    pub deployment_id: Uuid,
+    pub deployment_revision: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BindingDoc {
+    api_id: Uuid,
+    deployment_id: Uuid,
+    deployment_revision: i64,
+}
+
+impl Binding {
+    /// The binding of a route as written, if it has one.
+    pub fn of(route: Option<&Value>) -> Result<Option<Binding>, String> {
+        let Some(v) = route.and_then(|r| r.get("plan_binding")) else {
+            return Ok(None);
+        };
+        let bad = || "plan_binding: not a binding of an API deployment".to_string();
+        let d = BindingDoc::deserialize(v).map_err(|_| bad())?;
+        if d.api_id.is_nil() || d.deployment_id.is_nil() || d.deployment_revision <= 0 {
+            return Err(bad());
+        }
+        Ok(Some(Binding {
+            api_id: d.api_id,
+            deployment_id: d.deployment_id,
+            deployment_revision: d.deployment_revision,
+        }))
+    }
+}
+
+/// The plan a call was admitted under, and its subscription (none on a
+/// keyless plan).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub api: Uuid,
+    pub plan: Uuid,
+    pub subscription: Option<Uuid>,
+}
+
+#[derive(Debug)]
+pub enum Gate {
+    /// A valid CORS preflight: answered by the route's CORS policy, never
+    /// proxied.
+    Preflight,
+    Selected(Selection),
+    Refused(u16),
+}
+
+/// What a refusal answers: generic, never naming the credential.
+pub fn reply(status: u16) -> Reply {
+    match status {
+        400 => Reply::message(400, "Invalid credential source"),
+        401 => Reply::message(401, "Unauthorized"),
+        403 => Reply::message(403, "Forbidden"),
+        s => Reply::status_page(s),
+    }
+}
+
+/// Takes the selection into the request: the subscription is the consumer
+/// (no personal data), which scopes the plan's counters.
+pub fn admit(ctx: &mut PluginCtx, s: Selection) {
+    if let Some(sub) = s.subscription {
+        ctx.identify_consumer(Arc::new(Consumer::new(&sub.to_string())));
+    }
+    ctx.plan = Some(s);
+}
+
+fn is_bearer(v: &str) -> bool {
+    let v = v.trim_start().as_bytes();
+    v.len() >= 6
+        && v[..6].eq_ignore_ascii_case(b"bearer")
+        && (v.len() == 6 || v[6] == b' ' || v[6] == b'\t')
+}
+
+/// Removes the query arguments named `names`; returns how many there were,
+/// with their decoded values.
+fn take_query(req: &mut RequestHeader, names: &[&str]) -> Vec<String> {
+    let Some(query) = req.uri.query() else {
+        return Vec::new();
+    };
+    let mut taken = Vec::new();
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let decoded = url::form_urlencoded::parse(pair.as_bytes()).next();
+            match decoded {
+                Some((k, v)) if names.contains(&k.as_ref()) => {
+                    taken.push(v.into_owned());
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect();
+    if taken.is_empty() {
+        return taken;
+    }
+    let mut pq = req.uri.path().to_string();
+    let rest = kept.join("&");
+    if !rest.is_empty() {
+        pq.push('?');
+        pq.push_str(&rest);
+    }
+    let mut parts = req.uri.clone().into_parts();
+    match pq.parse() {
+        Ok(p) => parts.path_and_query = Some(p),
+        Err(_) => parts.path_and_query = Some(http::uri::PathAndQuery::from_static("/")),
+    }
+    if let Ok(uri) = http::Uri::from_parts(parts) {
+        req.set_uri(uri);
+    }
+    taken
+}
+
+/// Decides a call to a route bound by `b` (contract, section 6). The
+/// credential is removed from `req` first, whatever the decision: the WAF,
+/// the plugins, the logs and the upstream never see it.
+pub fn gate(
+    access: &Access,
+    b: &Binding,
+    req: &mut RequestHeader,
+    path: &str,
+    now_ms: i64,
+) -> Gate {
+    let set = match access.state() {
+        PlanState::Ready(set) => Some(set),
+        _ => None,
+    };
+    let manifest = set.and_then(|s| s.manifest(&b.api_id));
+    // Without a manifest the source is not known: remove the defaults.
+    let key_header = manifest.map_or("apikey", |m| m.key_header.as_str());
+    let reserved =
+        manifest.is_none_or(|m| m.upstream_authorization == UpstreamAuthorization::Reserved);
+    let header_keys: Vec<Option<String>> = req
+        .headers
+        .get_all(key_header)
+        .iter()
+        .map(|v| v.to_str().ok().map(str::to_string))
+        .collect();
+    let previous: Vec<String> = manifest.map_or_else(Vec::new, |m| m.previous_key_headers.clone());
+    let came_previous = previous
+        .iter()
+        .any(|h| req.headers.contains_key(h.as_str()));
+    let bearer = req
+        .headers
+        .get_all(http::header::AUTHORIZATION)
+        .iter()
+        .any(|v| is_bearer(&String::from_utf8_lossy(v.as_bytes())));
+    let key_query = manifest.and_then(|m| m.key_query.as_deref());
+    let query_keys = take_query(req, &[key_query.unwrap_or(key_header)]);
+    req.remove_header(key_header);
+    for h in &previous {
+        req.remove_header(h.as_str());
+    }
+    if reserved {
+        req.remove_header(&http::header::AUTHORIZATION);
+    }
+
+    let preflight = req.method == http::Method::OPTIONS
+        && req.headers.contains_key(http::header::ORIGIN)
+        && req
+            .headers
+            .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD);
+    if preflight {
+        return Gate::Preflight;
+    }
+    // 1: nothing protected is served without a whole set and a lease.
+    let (Some(set), Some(m)) = (set, manifest) else {
+        return Gate::Refused(503);
+    };
+    if !access.admits_at(now_ms)
+        || m.deployment_id != b.deployment_id
+        || m.deployment_revision != b.deployment_revision
+    {
+        return Gate::Refused(503);
+    }
+    // 2: a deliberate closure.
+    if m.plans.is_empty() {
+        return Gate::Refused(403);
+    }
+    // 3: an ambiguous or forbidden source never selects keyless.
+    let query_taken = key_query.is_some() && query_keys.len() == 1 && header_keys.is_empty();
+    if header_keys.len() > 1
+        || (!query_keys.is_empty() && !query_taken)
+        || came_previous
+        || (reserved && bearer)
+    {
+        return Gate::Refused(400);
+    }
+    let presented = if query_taken {
+        Some(Some(query_keys[0].clone()))
+    } else {
+        header_keys.into_iter().next()
+    };
+    // 4: the key, or the keyless plan.
+    let selection = match presented {
+        Some(token) => {
+            let entry = token
+                .filter(|t| !t.is_empty())
+                .and_then(|t| set.key(&t).cloned());
+            match entry {
+                Some(e)
+                    if e.api == b.api_id
+                        && m.plans.iter().any(|r| r.plan_id == e.plan)
+                        && now_ms >= e.not_before_ms
+                        && e.not_after_ms.is_none_or(|end| now_ms < end) =>
+                {
+                    Selection {
+                        api: b.api_id,
+                        plan: e.plan,
+                        subscription: Some(e.subscription),
+                    }
+                }
+                _ => return Gate::Refused(401),
+            }
+        }
+        None => {
+            let keyless = m.plans.iter().find(|r| {
+                set.plan(&r.plan_id)
+                    .is_some_and(|p| p.security == Security::Keyless)
+            });
+            match keyless {
+                Some(r) => Selection {
+                    api: b.api_id,
+                    plan: r.plan_id,
+                    subscription: None,
+                },
+                None => return Gate::Refused(401),
+            }
+        }
+    };
+    // 5: the mandatory filters, of the API and of the plan.
+    let method = req.method.as_str();
+    if set
+        .api_filter(&b.api_id)
+        .is_some_and(|f| f.refuses(method, path))
+        || set
+            .compiled(&selection.plan)
+            .and_then(|p| p.filter.as_ref())
+            .is_some_and(|f| f.refuses(method, path))
+    {
+        return Gate::Refused(403);
+    }
+    Gate::Selected(selection)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
