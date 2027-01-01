@@ -195,6 +195,14 @@ func ParsePlanRules(raw []byte) (canonical []byte, hash string, err error) {
 		if r.Flows[i].Request == nil {
 			r.Flows[i].Request = []PlanPolicy{}
 		}
+		// A plan's quota answers 429 when exceeded, unless it says
+		// otherwise; written here so the frozen revision carries it.
+		for j := range r.Flows[i].Request {
+			p := &r.Flows[i].Request[j]
+			if _, ok := p.Config["rejected_code"]; p.Name == "limit-count" && !ok {
+				p.Config["rejected_code"] = json.Number("429")
+			}
+		}
 		if r.Flows[i].Response == nil {
 			r.Flows[i].Response = []PlanPolicy{}
 		}
@@ -390,6 +398,13 @@ func (p *PlanPolicy) validate(field, phase string, ids planIDs) error {
 				v, err := strconv.ParseUint(n.String(), 10, 64)
 				if err != nil || v == 0 {
 					return invalid(field+".config."+k, "a positive integer")
+				}
+			}
+			if value, ok := p.Config["rejected_code"]; ok {
+				n, _ := value.(json.Number)
+				code, err := strconv.ParseUint(n.String(), 10, 16)
+				if err != nil || code < 200 || code > 599 {
+					return invalid(field+".config.rejected_code", "an HTTP status from 200 to 599")
 				}
 			}
 			for _, k := range []string{"redis_password", "sentinel_password"} {
