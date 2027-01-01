@@ -46,6 +46,15 @@ type Plan struct {
 	CreatedAt       time.Time       `json:"created_at"`
 	UpdatedAt       time.Time       `json:"updated_at"`
 	ClosedAt        *time.Time      `json:"closed_at,omitempty"`
+	// Deployments are the environments whose deployment serves the plan,
+	// with the revision each serves. Filled by the plan endpoints only.
+	Deployments *[]PlanDeployment `json:"deployments,omitempty"`
+}
+
+// PlanDeployment is the revision of a plan one environment serves.
+type PlanDeployment struct {
+	EnvironmentID uuid.UUID `json:"environment_id"`
+	Revision      int       `json:"revision"`
 }
 
 // PlanRevision is a frozen, immutable copy of a plan's technical rules.

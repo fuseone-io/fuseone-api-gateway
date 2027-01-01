@@ -259,6 +259,30 @@ func (r *PlanRepository) ListPlans(ctx context.Context, api uuid.UUID) ([]model.
 	return out, rows.Err()
 }
 
+// PlanDeployments gives, for each plan of the API that a deployment in plans
+// mode serves, the environments and revisions it is served at.
+func (r *PlanRepository) PlanDeployments(ctx context.Context, api uuid.UUID) (map[uuid.UUID][]model.PlanDeployment, error) {
+	rows, err := r.pool.Query(ctx, `SELECT dp.plan_id, d.environment_id, dp.revision
+		FROM api_deployment_plans dp
+		JOIN api_deployments d ON d.id = dp.api_deployment_id
+		WHERE d.api_definition_id = $1 AND d.auth_mode = 'plans'
+		ORDER BY dp.plan_id, d.environment_id`, api)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[uuid.UUID][]model.PlanDeployment{}
+	for rows.Next() {
+		var plan uuid.UUID
+		var d model.PlanDeployment
+		if err := rows.Scan(&plan, &d.EnvironmentID, &d.Revision); err != nil {
+			return nil, err
+		}
+		out[plan] = append(out[plan], d)
+	}
+	return out, rows.Err()
+}
+
 // PlanInsert is a new plan, staging.
 type PlanInsert struct {
 	API             uuid.UUID

@@ -920,12 +920,27 @@ paths:
       summary: Read an API's adhesion to its plans in an environment
       description: |
         The API's state in the environment X-Environment-ID names: `none`
-        before it adhered, `transition` while a gateway serving the
-        environment does not serve its routes under plans yet (that gateway
-        answers 503 on them), `active` once every gateway serving it
-        confirmed their protection. `waiting` lists what holds the API in
+        before it adhered, `transition` until every gateway stream serving
+        the environment confirmed the adhered deployment, `active` once the
+        streams observed confirmed it. `waiting` lists what holds the API in
         transition. `environment` tells whether an adhesion there would be
         the environment's first, and what that one needs.
+
+        `transition` does not mean that those gateways answer 503. A
+        gateway that received the blocking stub, or that holds the bound
+        routes without a lease, answers 503 on them; one still at an
+        earlier revision (`behind_target`) may serve the routes as they
+        were before the adhesion. So, for each API that adheres, the first
+        one in the environment and every later one: take the gateways the
+        API's traffic reaches out of traffic, adhere, check on each gateway
+        that will serve it that it applied the target revision under plans,
+        and only then give it traffic back. A traffic node out of the
+        streams' view needs that check by the operator.
+
+        `active` says that the streams observed confirmed the deployment's
+        revision. It does not say that each of them applied a later change
+        of access: for a revocation, check the access generation the
+        gateways confirmed.
       tags: [APIs]
       x-fuseone-permission: apis:read
       responses:
@@ -950,9 +965,11 @@ paths:
       summary: Deploy an API under its plans in an environment
       description: |
         Deploys the API's definition to the environment in plans mode and
-        records its adhesion there, in one publication. From then on every
-        call to its routes is decided by its plans, and every deployment of
-        it there is checked against them. Adhering again redeploys.
+        records its adhesion there, in one publication. Every gateway that
+        applies this deployment decides the calls to its routes by its
+        plans; until a gateway does, see the adhesion state for what it
+        serves. Every deployment of the API there is checked against its
+        plans. Adhering again redeploys.
 
         The deployment serves the latest revision of each plan published or
         deprecated when it is made. A plan published or revised later is
@@ -4234,12 +4251,28 @@ components:
         draft: {$ref: "#/components/schemas/PlanRules"}
         latest_revision:
           type: [integer, "null"]
-          description: The revision a deployment serves; null before the first.
+          description: >-
+            The latest frozen revision of the plan's rules, which a next
+            deployment serves; null before the first. An environment serves
+            the revision its deployment froze, given in deployments.
         version: {type: integer, minimum: 1}
         offer_version: {type: integer}
         created_at: {$ref: "#/components/schemas/Timestamp"}
         updated_at: {$ref: "#/components/schemas/Timestamp"}
         closed_at: {$ref: "#/components/schemas/Timestamp"}
+        deployments:
+          type: array
+          description: >-
+            The environments whose deployment of the API, in plans mode,
+            serves the plan, with the revision each serves. Publishing a
+            revision changes none of them until the API is deployed again.
+          items:
+            type: object
+            additionalProperties: false
+            required: [environment_id, revision]
+            properties:
+              environment_id: {type: string, format: uuid}
+              revision: {type: integer, minimum: 1}
     PlanResponse:
       type: object
       required: [data]

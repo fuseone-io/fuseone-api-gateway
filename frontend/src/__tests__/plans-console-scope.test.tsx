@@ -1,0 +1,245 @@
+// Copyright 2026 FuseOne
+// SPDX-License-Identifier: Apache-2.0
+
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import ApiPlansPage from "@/app/(dashboard)/apis/[id]/plans/page"
+import { EnvironmentScope } from "@/components/environment-scope"
+import { api, ApiError } from "@/lib/api-client"
+import { discardIssuedPlanKeys } from "@/lib/issued-plan-keys"
+import { useEnvironmentStore } from "@/stores/environment-store"
+import { usePlansStore } from "@/stores/plans-store"
+import en from "@/i18n/messages/en.json"
+import ptBR from "@/i18n/messages/pt-BR.json"
+import type { Environment } from "@/types/environment"
+import type { ApiAdhesion, Plan, PlanApplication, PlanKey, PlanSubscription } from "@/types/plans"
+
+vi.mock("@/lib/api-client", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/api-client")>()
+  return {
+    ...actual,
+    api: {
+      getApi: vi.fn(),
+      listPlans: vi.fn(),
+      closePlan: vi.fn(),
+      publishPlan: vi.fn(),
+      listPlanSubscriptions: vi.fn(),
+      listPlanKeys: vi.fn(),
+      issuePlanKey: vi.fn(),
+      getApiAdhesion: vi.fn(),
+      listPlanApplications: vi.fn(),
+    },
+  }
+})
+vi.mock("next-intl", () => ({
+  useTranslations: () => (key: string, values?: Record<string, unknown>) =>
+    values ? `${key} ${JSON.stringify(values)}` : key,
+}))
+const shown = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
+vi.mock("sonner", () => ({ toast: { success: shown.success, error: shown.error } }))
+vi.mock("next/navigation", () => ({
+  useParams: () => ({ id: "a1" }),
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
+  usePathname: () => "/apis/a1/plans",
+  useSearchParams: () => new URLSearchParams(),
+}))
+
+const TOKEN = "fo_pk_" + "q".repeat(43)
+
+const plan = (over: Partial<Plan> = {}): Plan => ({
+  id: "p1", api_definition_id: "a1", slug: "gold", security: "api_key", status: "published", validation: "manual",
+  name: "Gold", description: "", characteristics: [], position: 0, latest_revision: 1, version: 1,
+  deployments: [], ...over,
+})
+const app: PlanApplication = { id: "app1", slug: "shop", name: "Shop", description: "", status: "active",
+  owner_id: "u1", version: 1 }
+const sub = (over: Partial<PlanSubscription> = {}): PlanSubscription => ({
+  id: "s1", api_definition_id: "a1", plan_id: "p1", application_id: "app1", environment_id: "env-a",
+  status: "accepted", version: 1, ...over,
+})
+const adhesion = (over: Partial<ApiAdhesion> = {}): ApiAdhesion => ({
+  state: "none", target_revision: 0, waiting: [],
+  environment: { adhered_apis: 0, offline_window_accepted: false, offline_window_seconds: null, not_ready: [] },
+  ...over,
+})
+const key = (over: Partial<PlanKey> = {}): PlanKey => ({
+  id: "k1", subscription_id: "s1", hint: "qqqq", created_at: "2026-12-01T00:00:00Z", expires_at: null,
+  grace_until: null, replaced_by: null, revoked_at: null, ...over,
+})
+const env = (id: string, name: string): Environment => ({
+  id, name, slug: id, description: "", color: "", sort_order: 0, is_default: false, metrics_url: "",
+  created_at: "", updated_at: "",
+})
+
+function serve(o: { plans?: Plan[]; subs?: PlanSubscription[]; adhesion?: ApiAdhesion } = {}) {
+  vi.mocked(api.getApi).mockResolvedValue({ id: "a1", name: "Orders" } as never)
+  vi.mocked(api.listPlans).mockResolvedValue(o.plans ?? [plan()])
+  vi.mocked(api.listPlanSubscriptions).mockResolvedValue(o.subs ?? [])
+  vi.mocked(api.getApiAdhesion).mockResolvedValue(o.adhesion ?? adhesion())
+  vi.mocked(api.listPlanApplications).mockResolvedValue([app])
+  vi.mocked(api.listPlanKeys).mockResolvedValue([])
+}
+
+const click = async (el: HTMLElement) => {
+  await act(async () => { fireEvent.click(el) })
+}
+
+beforeEach(() => {
+  useEnvironmentStore.setState({ environments: [env("env-a", "Staging"), env("env-b", "Production")] })
+  useEnvironmentStore.getState().setActiveEnvironment("env-a")
+  usePlansStore.getState().reset()
+  discardIssuedPlanKeys()
+})
+afterEach(() => {
+  cleanup()
+  vi.resetAllMocks()
+})
+
+describe("plans console: what an environment serves", () => {
+  it("shows the revision available and the one this environment serves, apart", async () => {
+    serve({ plans: [
+      plan({ latest_revision: 3, deployments: [{ environment_id: "env-a", revision: 2 }, { environment_id: "env-b", revision: 3 }] }),
+      plan({ id: "p2", slug: "silver", name: "Silver", latest_revision: 1, deployments: [{ environment_id: "env-b", revision: 1 }] }),
+    ] })
+    render(<ApiPlansPage />)
+    const gold = (await screen.findByText("gold")).closest("tr") as HTMLElement
+    expect(within(gold).getByTestId("available-revision").textContent).toBe("3")
+    expect(within(gold).getByTestId("deployed-revision").textContent).toBe("2")
+    const silver = screen.getByText("silver").closest("tr") as HTMLElement
+    expect(within(silver).getByTestId("deployed-revision").textContent).toBe("plans.notDeployed")
+    expect(screen.getByText("plans.publishHelp")).toBeTruthy()
+  })
+
+  it("closes a plan only once the operator confirms, naming the environments that serve it", async () => {
+    serve({ plans: [plan({ deployments: [{ environment_id: "env-a", revision: 1 }, { environment_id: "env-b", revision: 1 }] })] })
+    vi.mocked(api.closePlan).mockResolvedValue(plan({ status: "closed", version: 2 }))
+    render(<ApiPlansPage />)
+    const gold = (await screen.findByText("gold")).closest("tr") as HTMLElement
+    await click(within(gold).getByRole("button", { name: "actions.close" }))
+    expect(api.closePlan).not.toHaveBeenCalled()
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("Staging")).toBeTruthy()
+    expect(within(dialog).getByText("Production")).toBeTruthy()
+    await click(within(dialog).getByRole("button", { name: "plans.confirmClose" }))
+    expect(api.closePlan).toHaveBeenCalledWith("a1", "p1", 1)
+  })
+})
+
+describe("plans console: keys", () => {
+  const issue = async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.issuePlanKey).mockResolvedValue({ key: key(), token: TOKEN })
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    await click(await screen.findByRole("button", { name: "keys.issue" }))
+    return screen.findByRole("dialog")
+  }
+
+  it("tells where a key was issued", async () => {
+    const dialog = await issue()
+    expect(within(dialog).getByDisplayValue(TOKEN)).toBeTruthy()
+    expect(within(dialog).getByText(`keys.issuedIn ${JSON.stringify({ environment: "Staging" })}`)).toBeTruthy()
+  })
+
+  it("says the key was copied only once the clipboard took it", async () => {
+    const writeText = vi.fn().mockRejectedValueOnce(new Error("denied")).mockResolvedValueOnce(undefined)
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true })
+    const dialog = await issue()
+    await click(within(dialog).getByRole("button", { name: "keys.copy" }))
+    await waitFor(() => expect(shown.error).toHaveBeenCalledWith("keys.copyFailed"))
+    expect(shown.success).not.toHaveBeenCalledWith("keys.copied")
+    await click(within(dialog).getByRole("button", { name: "keys.copy" }))
+    await waitFor(() => expect(shown.success).toHaveBeenCalledWith("keys.copied"))
+    expect(writeText).toHaveBeenCalledWith(TOKEN)
+  })
+
+  it("forgets the key at the sign-out", async () => {
+    await issue()
+    await act(async () => { discardIssuedPlanKeys() })
+    await waitFor(() => expect(screen.queryByDisplayValue(TOKEN)).toBeNull())
+  })
+
+  it("tells a key's state from its validity and its grace", async () => {
+    const past = "2020-01-01T00:00:00Z"
+    const future = "2999-01-01T00:00:00Z"
+    serve({ subs: [sub()] })
+    vi.mocked(api.listPlanKeys).mockResolvedValue([
+      key({ id: "k1", hint: "k001" }),
+      key({ id: "k2", hint: "k002", expires_at: past }),
+      key({ id: "k3", hint: "k003", grace_until: future, replaced_by: "k1" }),
+      key({ id: "k4", hint: "k004", grace_until: past, replaced_by: "k1" }),
+      key({ id: "k5", hint: "k005", revoked_at: past }),
+      key({ id: "k6", hint: "k006", expires_at: future }),
+    ])
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "keys.manage" }))
+    const dialog = await screen.findByRole("dialog")
+    const state = async (hint: string) =>
+      ((await within(dialog).findByText(`…${hint}`)).closest("tr") as HTMLElement).children[2].textContent
+    expect(await state("k001")).toBe("keys.activeState")
+    expect(await state("k002")).toBe("keys.expiredState")
+    expect(await state("k003")).toContain("keys.graceState")
+    expect(await state("k004")).toBe("keys.replacedState")
+    expect(await state("k005")).toBe("keys.revokedState")
+    expect(await state("k006")).toContain("keys.activeUntil")
+  })
+})
+
+describe("plans console: each read belongs to its API and environment", () => {
+  it("drops a read of A that answers after A → B → A", async () => {
+    serve()
+    const old = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(old.promise)
+    const first = usePlansStore.getState().load("a1")
+    useEnvironmentStore.getState().setActiveEnvironment("env-b")
+    useEnvironmentStore.getState().setActiveEnvironment("env-a")
+    vi.mocked(api.listPlans).mockResolvedValueOnce([plan({ name: "Fresh" })])
+    await usePlansStore.getState().load("a1")
+    old.resolve([plan({ name: "Stale" })])
+    await first
+    expect(usePlansStore.getState().plans.map((p) => p.name)).toEqual(["Fresh"])
+  })
+
+  it("clears the previous API's data at once, and drops its late answers", async () => {
+    serve({ subs: [sub()] })
+    await usePlansStore.getState().load("a1")
+    expect(usePlansStore.getState().subscriptions).toHaveLength(1)
+    const late = Promise.withResolvers<PlanSubscription[]>()
+    vi.mocked(api.listPlanSubscriptions).mockReturnValueOnce(late.promise)
+    const slow = usePlansStore.getState().subscriptionChanged("s1")
+    const other = Promise.withResolvers<Plan[]>()
+    vi.mocked(api.listPlans).mockReturnValueOnce(other.promise)
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([])
+    const next = usePlansStore.getState().load("a2")
+    expect(usePlansStore.getState().plans).toEqual([])
+    expect(usePlansStore.getState().subscriptions).toEqual([])
+    late.resolve([sub()])
+    await slow
+    other.resolve([plan({ id: "p9", api_definition_id: "a2" })])
+    await next
+    expect(usePlansStore.getState().subscriptions).toEqual([])
+    expect(usePlansStore.getState().plans.map((p) => p.id)).toEqual(["p9"])
+  })
+
+  it("says which panel the role cannot read, and keeps the others", async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.listPlanApplications).mockRejectedValue(new ApiError("forbidden", 403))
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("gold")).toBeTruthy()
+    expect(screen.getByText("subscriptions.applicationsForbidden")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "subscriptions.request" }).hasAttribute("disabled")).toBe(true)
+    expect(screen.getByRole("button", { name: "keys.issue" })).toBeTruthy()
+  })
+
+  it("has the new texts in both languages", () => {
+    for (const messages of [en, ptBR]) {
+      const ns = (messages as Record<string, unknown>).apiPlans as Record<string, Record<string, string>>
+      for (const k of ["plans.available", "plans.deployed", "plans.notDeployed", "plans.publishHelp",
+        "plans.closeTitle", "plans.closeDescription", "plans.closeNowhere", "plans.confirmClose",
+        "keys.issuedIn", "keys.copyFailed", "keys.expiredState", "keys.replacedState", "keys.activeUntil",
+        "subscriptions.applicationsForbidden", "subscriptions.forbidden", "plans.forbidden"]) {
+        const [group, leaf] = k.split(".")
+        expect(typeof ns[group]?.[leaf], k).toBe("string")
+      }
+    }
+  })
+})

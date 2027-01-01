@@ -22,6 +22,7 @@ import {
   useSidebar,
 } from "@/components/ui/sidebar"
 import { api } from "@/lib/api-client"
+import { discardIssuedPlanKeys } from "@/lib/issued-plan-keys"
 import type { User as UserType } from "@/types/auth"
 
 export function NavUser({ user }: { user: UserType | null }) {
@@ -30,6 +31,7 @@ export function NavUser({ user }: { user: UserType | null }) {
   const t = useTranslations("navUser")
 
   const handleLogout = async () => {
+    discardIssuedPlanKeys()
     await api.logout()
     router.push("/login")
   }

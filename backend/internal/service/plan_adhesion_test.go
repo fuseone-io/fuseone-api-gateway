@@ -419,7 +419,9 @@ func TestAnAdheredAPIIsDeployedOnlyInPlansModeAndChecked(t *testing.T) {
 		t.Fatalf("snapshot: %v", got)
 	}
 	err = f.svc.deployPromotion(f.ctx, api.ID, f.env, &f.admin, withAuth, promotionPublication{rollback: true,
-		after: func(context.Context, pgx.Tx, *model.ApiDeployment) error { return nil }})
+		plans: &repository.DeploymentPlans{Mode: model.AuthModePlans,
+			Settings: json.RawMessage(`{"key_header":"apikey","upstream_authorization":"reserved","filter":null}`)},
+		after: func(context.Context, pgx.Tx, *model.ApiDeployment, *repository.DeploymentPlans) error { return nil }})
 	if got := refusedCodes(t, err); !slices.Equal(got, []string{BlockCompetingAuth}) {
 		t.Fatalf("rollback: %v", got)
 	}

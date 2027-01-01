@@ -6,7 +6,7 @@
 import { useEffect, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { Copy, KeyRound } from "lucide-react"
+import { KeyRound } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
@@ -18,10 +18,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog"
-import { Input } from "@/components/ui/input"
+import { IssuedPlanKeyDialog } from "@/components/plans/issued-key-dialog"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { api, ApiError } from "@/lib/api-client"
+import { issuePlanKey } from "@/lib/issued-plan-keys"
 import { usePlansStore } from "@/stores/plans-store"
 import type { PlanKey, PlanSubscription, PlanSubscriptionStatus, SubscriptionAction } from "@/types/plans"
 
@@ -41,44 +42,22 @@ const STATUS_CLASS: Record<PlanSubscriptionStatus, string> = {
   closed: "bg-red-500/15 text-red-600 border-red-500/30",
 }
 
-// The key a subscription was just issued: shown once, here, and forgotten
-// when the dialog closes. It never reaches a store.
-function IssuedKeyDialog({ token, onDone }: { token: string | null; onDone: () => void }) {
-  const t = useTranslations("apiPlans")
-  return (
-    <Dialog open={token !== null} onOpenChange={(open) => { if (!open) onDone() }}>
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{t("keys.title")}</DialogTitle>
-          <DialogDescription>{t("keys.once")}</DialogDescription>
-        </DialogHeader>
-        <div className="flex gap-2">
-          <Input readOnly value={token ?? ""} className="font-mono text-xs" aria-label={t("keys.title")} />
-          <Button
-            variant="outline"
-            size="icon"
-            aria-label={t("keys.copy")}
-            onClick={() => {
-              if (token) void navigator.clipboard?.writeText(token)
-              toast.success(t("keys.copied"))
-            }}
-          >
-            <Copy className="h-4 w-4" />
-          </Button>
-        </div>
-        <DialogFooter>
-          <Button onClick={onDone}>{t("keys.done")}</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
-  )
+// What a key's state reads as now: revoked, past its validity, in the
+// grace a rotation left it, past that grace, or active.
+function keyState(k: PlanKey, t: ReturnType<typeof useTranslations>, now = Date.now()): string {
+  const at = (v: string) => new Date(v).toLocaleString()
+  if (k.revoked_at) return t("keys.revokedState")
+  if (k.expires_at && Date.parse(k.expires_at) <= now) return t("keys.expiredState")
+  if (k.grace_until) {
+    return Date.parse(k.grace_until) > now ? t("keys.graceState", { until: at(k.grace_until) }) : t("keys.replacedState")
+  }
+  return k.expires_at ? t("keys.activeUntil", { until: at(k.expires_at) }) : t("keys.activeState")
 }
 
 // A subscription's keys: their hint and dates, never the key.
-function KeysDialog({ sub, onClose, onIssued }: {
+function KeysDialog({ sub, onClose }: {
   sub: PlanSubscription | null
   onClose: () => void
-  onIssued: (token: string) => void
 }) {
   const t = useTranslations("apiPlans")
   const subscriptionChanged = usePlansStore((s) => s.subscriptionChanged)
@@ -114,10 +93,8 @@ function KeysDialog({ sub, onClose, onIssued }: {
     if (!sub) return
     try {
       const cur = usePlansStore.getState().subscriptions.find((x) => x.id === sub.id) ?? sub
-      const issued = await api.issuePlanKey(sub.id, cur.version, { rotate: true })
       onClose()
-      onIssued(issued.token)
-      await subscriptionChanged(sub.id)
+      await issuePlanKey(sub.id, cur.version, true)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
@@ -150,7 +127,7 @@ function KeysDialog({ sub, onClose, onIssued }: {
                   <TableCell className="font-mono text-xs">…{k.hint}</TableCell>
                   <TableCell className="text-xs">{new Date(k.created_at).toLocaleString()}</TableCell>
                   <TableCell className="text-xs">
-                    {k.revoked_at ? t("keys.revokedState") : k.grace_until ? t("keys.graceState") : t("keys.activeState")}
+                    {keyState(k, t)}
                   </TableCell>
                   <TableCell className="text-right">
                     {!k.revoked_at && (
@@ -184,9 +161,8 @@ export function SubscriptionsTable() {
   const applications = usePlansStore((s) => s.applications)
   const decide = usePlansStore((s) => s.decide)
   const requestSubscription = usePlansStore((s) => s.requestSubscription)
-  const subscriptionChanged = usePlansStore((s) => s.subscriptionChanged)
+  const errors = usePlansStore((s) => s.errors)
   const [busy, setBusy] = useState<string | null>(null)
-  const [token, setToken] = useState<string | null>(null)
   const [managing, setManaging] = useState<PlanSubscription | null>(null)
   const [choice, setChoice] = useState({ plan: "", application: "" })
 
@@ -210,9 +186,7 @@ export function SubscriptionsTable() {
   const issue = async (sub: PlanSubscription) => {
     setBusy(sub.id)
     try {
-      const issued = await api.issuePlanKey(sub.id, sub.version, { rotate: false })
-      setToken(issued.token)
-      await subscriptionChanged(sub.id)
+      await issuePlanKey(sub.id, sub.version, false)
     } catch (err) {
       const exists = err instanceof ApiError && err.code === "KEY_EXISTS"
       toast.error(exists ? t("keys.exists") : err instanceof Error ? err.message : String(err))
@@ -260,9 +234,18 @@ export function SubscriptionsTable() {
             {t("subscriptions.request")}
           </Button>
         </div>
+        {errors.applications && (
+          <p className="text-xs text-muted-foreground">
+            {t(errors.applications === "forbidden" ? "subscriptions.applicationsForbidden" : "subscriptions.applicationsFailed")}
+          </p>
+        )}
       </CardHeader>
       <CardContent>
-        {subscriptions.length === 0 ? (
+        {errors.subscriptions ? (
+          <p className="text-sm text-muted-foreground">
+            {t(errors.subscriptions === "forbidden" ? "subscriptions.forbidden" : "subscriptions.failed")}
+          </p>
+        ) : subscriptions.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t("subscriptions.empty")}</p>
         ) : (
           <Table>
@@ -308,8 +291,8 @@ export function SubscriptionsTable() {
           </Table>
         )}
       </CardContent>
-      <IssuedKeyDialog token={token} onDone={() => setToken(null)} />
-      <KeysDialog sub={managing} onClose={() => setManaging(null)} onIssued={setToken} />
+      <IssuedPlanKeyDialog />
+      <KeysDialog sub={managing} onClose={() => setManaging(null)} />
     </Card>
   )
 }

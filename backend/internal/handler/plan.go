@@ -221,8 +221,22 @@ func (h *PlanHandler) plan(c *gin.Context) (*model.Plan, bool) {
 }
 
 func (h *PlanHandler) answerPlan(c *gin.Context, status int, p *model.Plan) {
+	deployed, err := h.plans.PlanDeployments(c.Request.Context(), p.APIDefinitionID)
+	if err != nil {
+		h.planFailure(c, err)
+		return
+	}
+	withDeployments(p, deployed)
 	setPlanETag(c, p.Version)
 	c.JSON(status, gin.H{"data": p})
+}
+
+func withDeployments(p *model.Plan, deployed map[uuid.UUID][]model.PlanDeployment) {
+	d := deployed[p.ID]
+	if d == nil {
+		d = []model.PlanDeployment{}
+	}
+	p.Deployments = &d
 }
 
 func (h *PlanHandler) listPlans(c *gin.Context) {
@@ -237,6 +251,14 @@ func (h *PlanHandler) listPlans(c *gin.Context) {
 	}
 	if list == nil {
 		list = []model.Plan{}
+	}
+	deployed, err := h.plans.PlanDeployments(c.Request.Context(), api)
+	if err != nil {
+		h.planFailure(c, err)
+		return
+	}
+	for i := range list {
+		withDeployments(&list[i], deployed)
 	}
 	c.JSON(http.StatusOK, gin.H{"data": list})
 }

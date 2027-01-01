@@ -4,6 +4,8 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react"
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import ApiPlansPage from "@/app/(dashboard)/apis/[id]/plans/page"
+import { EnvironmentScope } from "@/components/environment-scope"
+import { useEnvironmentStore } from "@/stores/environment-store"
 import { api } from "@/lib/api-client"
 import { usePlansStore } from "@/stores/plans-store"
 import en from "@/i18n/messages/en.json"
@@ -44,6 +46,7 @@ vi.mock("next/navigation", () => ({
   useParams: () => ({ id: "a1" }),
   useRouter: () => ({ push: vi.fn(), replace: vi.fn() }),
   usePathname: () => "/apis/a1/plans",
+  useSearchParams: () => new URLSearchParams(),
 }))
 
 const TOKEN = "fo_pk_" + "k".repeat(43)
@@ -193,5 +196,63 @@ describe("console: an API's plans", () => {
         expect(typeof ns[group]?.[leaf], key).toBe("string")
       }
     }
+  })
+})
+
+describe("P1 review: plans in the dashboard environment scope", () => {
+  beforeEach(() => {
+    useEnvironmentStore.getState().setActiveEnvironment("env-a")
+    serve({ plans: [plan({ status: "published", latest_revision: 1 })], subs: [sub({ status: "accepted" })] })
+  })
+
+  it("keeps a successful one-time issuance visible when the environment switches before the reply", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(pending.promise)
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    await click(await screen.findByRole("button", { name: "keys.issue" }))
+    expect(api.issuePlanKey).toHaveBeenCalledOnce()
+    serve({ subs: [] })
+    await act(async () => { useEnvironmentStore.getState().setActiveEnvironment("env-b") })
+    await screen.findByText("subscriptions.empty")
+    await act(async () => {
+      pending.resolve({
+        key: { id: "k1", subscription_id: "s1", hint: "kkkk", created_at: "2027-01-01T00:00:00Z",
+          expires_at: null, grace_until: null, replaced_by: null, revoked_at: null },
+        token: TOKEN,
+      })
+    })
+    expect(screen.queryByDisplayValue(TOKEN)).not.toBeNull()
+    expect(JSON.stringify(usePlansStore.getState())).not.toContain(TOKEN)
+  })
+
+  it("does not let the late adhesion of A change the status of B", async () => {
+    await usePlansStore.getState().load("a1")
+    const pending = Promise.withResolvers<ApiAdhesion>()
+    vi.mocked(api.adhereApi).mockReturnValueOnce(pending.promise)
+    const sending = usePlansStore.getState().adhere({ unlisted_nodes_retired: true, offline_window_seconds: 900 })
+    useEnvironmentStore.getState().setActiveEnvironment("env-b")
+    serve({ subs: [] })
+    await usePlansStore.getState().load("a1")
+    expect(usePlansStore.getState().adhesion?.state).toBe("none")
+    pending.resolve(adhesion({ state: "active", activated: true }, { adhered_apis: 1 }))
+    await sending.catch(() => undefined)
+    expect(usePlansStore.getState().adhesion?.state).toBe("none")
+  })
+
+  it("discards the previous environment's subscriptions even if the next load fails", async () => {
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    await screen.findByText("Shop")
+    vi.mocked(api.getApiAdhesion).mockRejectedValueOnce(new Error("unavailable"))
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValue([])
+    await act(async () => { useEnvironmentStore.getState().setActiveEnvironment("env-b") })
+    await screen.findByText("failed")
+    expect(screen.queryByText("Shop") !== null).toBe(false)
+  })
+
+  it("renders the readable plans even when applications cannot be read", async () => {
+    vi.mocked(api.listPlanApplications).mockRejectedValue(new Error("403"))
+    render(<EnvironmentScope><ApiPlansPage /></EnvironmentScope>)
+    await waitFor(() => expect(usePlansStore.getState().loading).toBe(false))
+    expect(screen.queryByText("gold") !== null).toBe(true)
   })
 })
