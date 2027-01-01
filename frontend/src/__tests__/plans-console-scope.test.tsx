@@ -7,7 +7,7 @@ import ApiPlansPage from "@/app/(dashboard)/apis/[id]/plans/page"
 import { DiffViewer } from "@/components/diff-viewer"
 import { EnvironmentScope } from "@/components/environment-scope"
 import { api, ApiError } from "@/lib/api-client"
-import { discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
+import { acknowledgeIssuedPlanKey, discardIssuedPlanKeys, issuedPlanKey, issuePlanKey } from "@/lib/issued-plan-keys"
 import { useEnvironmentStore } from "@/stores/environment-store"
 import { usePlansStore } from "@/stores/plans-store"
 import en from "@/i18n/messages/en.json"
@@ -300,5 +300,128 @@ describe("review d8df971: plan changes in the console", () => {
     pending.resolve({ key: key(), token: "fixture" })
     await issuing.catch(() => undefined)
     expect(issuedPlanKey()?.subscriptionId).toBeUndefined()
+  })
+})
+
+describe("plans console: what the operator confirms", () => {
+  it("closes with the version the operator confirmed, and asks again when the plan moved", async () => {
+    serve({ plans: [plan({ version: 1, deployments: [{ environment_id: "env-a", revision: 1 }] })] })
+    render(<ApiPlansPage />)
+    const gold = (await screen.findByText("gold")).closest("tr") as HTMLElement
+    await click(within(gold).getByRole("button", { name: "actions.close" }))
+    // The list moves while the dialog is open: the dialog keeps what it showed.
+    await act(async () => {
+      usePlansStore.setState({ plans: [plan({ version: 2, deployments: [
+        { environment_id: "env-a", revision: 1 }, { environment_id: "env-b", revision: 1 }] })] })
+    })
+    let dialog = await screen.findByRole("dialog")
+    expect(within(dialog).queryByText("Production")).toBeNull()
+    vi.mocked(api.closePlan).mockRejectedValueOnce(new ApiError("precondition failed", 412))
+    vi.mocked(api.listPlans).mockResolvedValue([plan({ version: 3, deployments: [
+      { environment_id: "env-a", revision: 1 }, { environment_id: "env-b", revision: 1 }] })])
+    await click(within(dialog).getByRole("button", { name: "plans.confirmClose" }))
+    expect(api.closePlan).toHaveBeenLastCalledWith("a1", "p1", 1)
+    await waitFor(() => expect(shown.error).toHaveBeenCalledWith("plans.closeChanged"))
+    dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByText("Production")).toBeTruthy()
+    vi.mocked(api.closePlan).mockResolvedValueOnce(plan({ status: "closed", version: 4, deployments: [] }))
+    await click(within(dialog).getByRole("button", { name: "plans.confirmClose" }))
+    expect(api.closePlan).toHaveBeenLastCalledWith("a1", "p1", 3)
+  })
+
+  it("says the revision served could not be read again after an adhesion", async () => {
+    serve()
+    vi.mocked(api.adhereApi).mockResolvedValueOnce(adhesion({ state: "transition", activated: true }))
+    render(<ApiPlansPage />)
+    await screen.findByText("gold")
+    vi.mocked(api.listPlans).mockRejectedValueOnce(new Error("unavailable"))
+    await act(async () => {
+      await usePlansStore.getState().adhere({ unlisted_nodes_retired: true, offline_window_seconds: 900 })
+    })
+    expect(usePlansStore.getState().adhesion?.state).toBe("transition")
+    expect(await screen.findByText("plans.stale")).toBeTruthy()
+  })
+})
+
+describe("plans console: a promotion's plan changes", () => {
+  const id1 = "00000000-0000-4000-8000-000000000021"
+  const id2 = "00000000-0000-4000-8000-000000000022"
+  const text = (diff: Parameters<typeof DiffViewer>[0]["diff"]) =>
+    render(<DiffViewer diff={diff} />).container.textContent ?? ""
+
+  it("shows the definition and the plans together", () => {
+    const shownText = text({
+      changed: [{ path: "flows[0].name", old_value: "a", new_value: "b" }],
+      plans: {
+        mode: { from: "legacy", to: "plans" },
+        settings: { from: { key_header: "apikey", filter: null }, to: { key_header: "x-key" } },
+        revisions: [{ plan_id: id1, from: null, to: 1 }, { plan_id: id2, from: 2, to: null }],
+      },
+    })
+    expect(shownText).toContain("flows[0].name")
+    expect(shownText).toContain("plans.modes.legacy")
+    expect(shownText).toContain("plans.modes.plans")
+    expect(shownText).toContain("key_header")
+    expect(shownText).toContain("x-key")
+    expect(shownText).toContain("filter")
+    expect(shownText).toContain("plans.absent")
+    expect(shownText).toContain(`plans.added ${JSON.stringify({ revision: 1 })}`)
+    expect(shownText).toContain(`plans.removed ${JSON.stringify({ revision: 2 })}`)
+    expect(shownText).not.toContain("noDifferences")
+  })
+
+  it("keeps an older promotion without plans as it was, and says when nothing changes", () => {
+    expect(text({ changed: [{ path: "name", old_value: "a", new_value: "b" }] })).not.toContain("plans.title")
+    expect(text({ plans: { mode: { from: "plans", to: "plans" }, revisions: [] } })).toContain("noDifferences")
+  })
+})
+
+describe("plans console: keys issued one after another", () => {
+  it("shows each reply once, in the order it arrived", async () => {
+    const first = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    const second = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+    const a = issuePlanKey("s1", 1, false)
+    const b = issuePlanKey("s2", 1, false)
+    second.resolve({ key: key({ subscription_id: "s2" }), token: "fixture-2" })
+    await b
+    first.resolve({ key: key(), token: "fixture-1" })
+    await a
+    expect(issuedPlanKey()?.subscriptionId).toBe("s2")
+    acknowledgeIssuedPlanKey()
+    expect(issuedPlanKey()?.subscriptionId).toBe("s1")
+    acknowledgeIssuedPlanKey()
+    expect(issuedPlanKey()).toBeNull()
+  })
+
+  it("ends every issuance of the session at the sign-out, even with none shown", async () => {
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof api.issuePlanKey>>>()
+    vi.mocked(api.issuePlanKey).mockReturnValueOnce(pending.promise)
+    const issuing = issuePlanKey("s1", 1, false)
+    discardIssuedPlanKeys()
+    pending.resolve({ key: key(), token: "fixture" })
+    await issuing
+    expect(issuedPlanKey()).toBeNull()
+    vi.mocked(api.issuePlanKey).mockResolvedValueOnce({ key: key({ subscription_id: "s3" }), token: "fixture-3" })
+    await issuePlanKey("s3", 1, false)
+    expect(issuedPlanKey()?.subscriptionId).toBe("s3")
+  })
+
+  it("has the texts in both languages", () => {
+    for (const messages of [en, ptBR]) {
+      const root = messages as Record<string, Record<string, unknown>>
+      const promotions = root.promotions as Record<string, unknown>
+      expect(typeof promotions.noDifferences).toBe("string")
+      const plans = promotions.plans as Record<string, unknown>
+      for (const k of ["title", "mode", "settings", "revisions", "absent", "added", "removed", "changed"]) {
+        expect(typeof plans[k], k).toBe("string")
+      }
+      for (const m of ["plans", "legacy", "unknown"]) {
+        expect(typeof (plans.modes as Record<string, unknown>)[m], m).toBe("string")
+      }
+      const apiPlans = root.apiPlans as Record<string, Record<string, string>>
+      expect(typeof apiPlans.plans.closeChanged).toBe("string")
+      expect(typeof apiPlans.plans.stale).toBe("string")
+    }
   })
 })
