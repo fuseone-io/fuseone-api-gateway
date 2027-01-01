@@ -30,6 +30,9 @@ type ApiDefinitionService struct {
 	logger         *zap.Logger
 	// deployed runs after a deployment is recorded
 	deployed func(ctx context.Context, api uuid.UUID)
+	// beforeAdhesionMark, in tests, runs between the switch to plans mode
+	// and the adhesion's mark.
+	beforeAdhesionMark func(ctx context.Context) error
 }
 
 // OnDeployed hands f each API once a deployment of it is recorded (its
@@ -462,16 +465,25 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		return fmt.Errorf("%w: %w", ErrDefinitionShape, err)
 	}
 
+	// An API adhered to plans here, or adhering, is deployed in plans mode:
+	// what is written is checked before it is recorded.
+	plansMode, adhering, err := s.plansMode(ctx, id, envID)
+	if err != nil {
+		return err
+	}
+
 	// The routes this environment holds from its last deployment, read
 	// before anything is written to the gateway.
 	var localRoutes map[string]map[string]string
 	var envRouteIDs []string
 	var envServiceID string
+	newAPI := true
 	if s.deployRepo != nil && envID != uuid.Nil {
 		prev, err := s.deployRepo.GetByAPIAndEnv(ctx, id, envID)
 		if err != nil {
 			return fmt.Errorf("reading the environment's deployment: %w", err)
 		}
+		newAPI = prev == nil
 		if prev != nil && prev.ServiceID != nil {
 			envServiceID = *prev.ServiceID
 		}
@@ -724,10 +736,25 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		}
 	}
 
+	if plansMode {
+		if err := s.checkPlansMode(ctx, id, envID, serviceID, newAPI); err != nil {
+			return err
+		}
+	}
 	updatedDef := updateDefinitionWithRouteIDs(definition, serviceID, flowMappings)
 	if s.deployRepo != nil && envID != uuid.Nil {
-		if _, err := s.deployRepo.Upsert(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy); err != nil {
+		mode := model.AuthModeLegacy
+		if plansMode {
+			mode = model.AuthModePlans
+		}
+		if _, err := s.deployRepo.UpsertInMode(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy, mode); err != nil {
 			return fmt.Errorf("recording deployment: %w", err)
+		}
+	}
+	if plansMode {
+		// The deployment in plans mode first, then the mark.
+		if err := s.deployRepo.SetPlansMode(ctx, id, envID, adhering, deployedBy, s.beforeAdhesionMark); err != nil {
+			return err
 		}
 	}
 	if !syncEditor {

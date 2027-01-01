@@ -129,11 +129,17 @@ func (r *ApiDeploymentRepository) SetPromotion(ctx context.Context, tx pgx.Tx, a
 
 // Upsert creates or updates a deployment record for an API in an environment.
 func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uuid.UUID, serviceID string, routeIDs []string, snapshot json.RawMessage, deployedBy *uuid.UUID) (*model.ApiDeployment, error) {
+	return r.UpsertInMode(ctx, apiDefID, envID, serviceID, routeIDs, snapshot, deployedBy, model.AuthModeLegacy)
+}
+
+// UpsertInMode is Upsert of a deployment created in mode. An existing
+// deployment keeps its mode: SetPlansMode switches it.
+func (r *ApiDeploymentRepository) UpsertInMode(ctx context.Context, apiDefID, envID uuid.UUID, serviceID string, routeIDs []string, snapshot json.RawMessage, deployedBy *uuid.UUID, mode string) (*model.ApiDeployment, error) {
 	routeIDsJSON, _ := json.Marshal(routeIDs)
 
 	d, err := scanApiDeployment(deploymentQuery(ctx, r.pool, envID).QueryRow(ctx,
-		`INSERT INTO api_deployments (api_definition_id, environment_id, service_id, route_ids, sync_status, deployed_at, deployed_by, definition_snapshot)
-		 VALUES ($1, $2, $3, $4, 'synced', NOW(), $5, $6)
+		`INSERT INTO api_deployments (api_definition_id, environment_id, service_id, route_ids, sync_status, deployed_at, deployed_by, definition_snapshot, auth_mode)
+		 VALUES ($1, $2, $3, $4, 'synced', NOW(), $5, $6, $7)
 		 ON CONFLICT (api_definition_id, environment_id) DO UPDATE SET
 			service_id = EXCLUDED.service_id,
 			route_ids = EXCLUDED.route_ids,
@@ -144,7 +150,7 @@ func (r *ApiDeploymentRepository) Upsert(ctx context.Context, apiDefID, envID uu
 			promotion_request_id = NULL, -- also the trigger's, from 000055
 			updated_at = NOW()
 		 RETURNING `+apiDeployColumns,
-		apiDefID, envID, serviceID, routeIDsJSON, deployedBy, snapshot))
+		apiDefID, envID, serviceID, routeIDsJSON, deployedBy, snapshot, mode))
 	if err != nil {
 		return nil, fmt.Errorf("upserting api deployment: %w", err)
 	}

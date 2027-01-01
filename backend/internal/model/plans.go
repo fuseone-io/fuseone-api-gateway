@@ -121,3 +121,10 @@ const (
 	PlanSubscriptionRejected = "rejected"
 	PlanSubscriptionClosed   = "closed"
 )
+
+// How a deployment authenticates its calls: with consumers and consumer
+// groups (legacy) or with the plans of its API.
+const (
+	AuthModeLegacy = "legacy"
+	AuthModePlans  = "plans"
+)
