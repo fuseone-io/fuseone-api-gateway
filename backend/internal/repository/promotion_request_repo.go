@@ -62,6 +62,10 @@ func scanPromotionRequests(rows pgx.Rows) ([]model.PromotionRequest, error) {
 
 // Create inserts a new promotion request.
 func (r *PromotionRequestRepository) Create(ctx context.Context, p *model.PromotionRequest) error {
+	return r.create(ctx, r.pool, p)
+}
+
+func (r *PromotionRequestRepository) create(ctx context.Context, q rowQuerier, p *model.PromotionRequest) error {
 	snapshotJSON, _ := json.Marshal(json.RawMessage(p.DefinitionSnapshot))
 	var diffJSON []byte
 	if p.DiffSummary != nil {
@@ -72,7 +76,7 @@ func (r *PromotionRequestRepository) Create(ctx context.Context, p *model.Promot
 		apiDefinition = &p.ApiDefinitionID
 	}
 
-	err := r.pool.QueryRow(ctx,
+	err := q.QueryRow(ctx,
 		`INSERT INTO promotion_requests (api_definition_id, event_api_id, source_env_id, target_env_id, status, definition_snapshot, diff_summary, requested_by)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		 RETURNING `+promotionRequestColumns,

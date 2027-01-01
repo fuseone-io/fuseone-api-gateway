@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
+	"strings"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -56,17 +59,15 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 	case req.EventApiID != nil:
 		return s.createEventApiPromotion(ctx, req, requestedBy)
 	}
-	// Get the source deployment snapshot
-	sourceDeploy, err := s.deployRepo.GetByAPIAndEnv(ctx, req.ApiDefinitionID, req.SourceEnvID)
+	// The source's deployment, read in one statement: its definition and
+	// what governs its access (mode, settings and plan revisions).
+	snapshot, sourcePlans, err := s.deployRepo.DeploymentState(ctx, req.ApiDefinitionID, req.SourceEnvID)
 	if err != nil {
 		return nil, fmt.Errorf("getting source deployment: %w", err)
 	}
-
-	// Determine the definition snapshot to promote
-	var snapshot json.RawMessage
-	if sourceDeploy != nil && sourceDeploy.DefinitionSnapshot != nil {
-		snapshot = sourceDeploy.DefinitionSnapshot
-	} else {
+	if snapshot == nil {
+		// Not deployed there: the editable definition, and no plans known.
+		sourcePlans = nil
 		// Fall back to the current API definition
 		apiDef, err := s.apiDefRepo.GetByID(ctx, req.ApiDefinitionID)
 		if err != nil {
@@ -78,19 +79,20 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 		snapshot = apiDef.Definition
 	}
 
-	// Compute diff against target environment (if it has a deployment)
+	// Compute diff against target environment (if it has a deployment),
+	// with the changes of what governs access there.
 	var diffSummary json.RawMessage
-	targetDeploy, err := s.deployRepo.GetByAPIAndEnv(ctx, req.ApiDefinitionID, req.TargetEnvID)
+	targetSnapshot, targetPlans, err := s.deployRepo.DeploymentState(ctx, req.ApiDefinitionID, req.TargetEnvID)
 	if err != nil {
 		s.logger.Warn("failed to get target deployment for diff", zap.Error(err))
 	}
 
-	if targetDeploy != nil && targetDeploy.DefinitionSnapshot != nil {
-		diff, err := ComputeDiff(targetDeploy.DefinitionSnapshot, snapshot)
+	if targetSnapshot != nil {
+		diff, err := ComputeDiff(targetSnapshot, snapshot)
 		if err != nil {
 			s.logger.Warn("failed to compute diff", zap.Error(err))
 		} else {
-			diffSummary, _ = json.Marshal(diff)
+			diffSummary, _ = json.Marshal(promotionDiff{DiffResult: *diff, Plans: diffPlans(targetPlans, sourcePlans)})
 		}
 	}
 
@@ -104,7 +106,7 @@ func (s *PromotionService) Create(ctx context.Context, req *model.CreatePromotio
 		RequestedBy:        requestedBy,
 	}
 
-	if err := s.promoRepo.Create(ctx, promo); err != nil {
+	if err := s.promoRepo.CreateWithPlans(ctx, promo, sourcePlans); err != nil {
 		return nil, fmt.Errorf("creating promotion request: %w", err)
 	}
 
@@ -162,15 +164,24 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 	// now (it may have been edited since the approval). The promotion is
 	// marked deployed in the deployment's transaction: of executions that
 	// race, one deploys it.
+	// With the plans it carried when it was requested, not those
+	// published since.
+	promoted, err := s.promoRepo.SlotPlans(ctx, id, "promoted")
+	if err != nil {
+		return nil, err
+	}
 	var published *model.PromotionRequest
 	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &executedBy, promo.DefinitionSnapshot,
-		promotionPublication{after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error {
+		promotionPublication{plans: promoted, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error {
 			marked, err := s.promoRepo.MarkDeployed(ctx, tx, id, previous)
 			if err != nil {
 				return err
 			}
 			if !marked {
 				return fmt.Errorf("%w: it was executed meanwhile", ErrPromotionNotApproved)
+			}
+			if err := s.promoRepo.RecordTargetPrevious(ctx, tx, id, previousPlans); err != nil {
+				return err
 			}
 			if err := s.deployRepo.SetPromotion(ctx, tx, promo.ApiDefinitionID, promo.TargetEnvID, &id); err != nil {
 				return err
@@ -179,7 +190,9 @@ func (s *PromotionService) Execute(ctx context.Context, id uuid.UUID, executedBy
 			return err
 		}})
 	if err != nil {
-		if !errors.Is(err, ErrPromotionNotApproved) {
+		// A promotion that does not fit the target's plans can run once
+		// the target does (an adhesion there).
+		if !errors.Is(err, ErrPromotionNotApproved) && !errors.Is(err, ErrPromotionPlans) {
 			if setErr := s.promoRepo.SetFailed(ctx, id); setErr != nil {
 				s.logger.Warn("failed to mark promotion as failed", zap.Error(setErr))
 			}
@@ -220,9 +233,14 @@ func (s *PromotionService) Rollback(ctx context.Context, id uuid.UUID, by uuid.U
 		return nil, fmt.Errorf("%w: %s", ErrRollbackUnavailable, reason)
 	}
 
+	// With the plans the target held, as they were kept.
+	previousPlans, err := s.promoRepo.SlotPlans(ctx, id, "target_previous")
+	if err != nil {
+		return nil, err
+	}
 	var published *model.PromotionRequest
 	err = s.apiDefSvc.deployPromotion(ctx, promo.ApiDefinitionID, promo.TargetEnvID, &by, promo.TargetPreviousSnapshot,
-		promotionPublication{rollback: true, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error {
+		promotionPublication{rollback: true, plans: previousPlans, after: func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, _ *repository.DeploymentPlans) error {
 			if reason := targetMovedOn(promo, previous); reason != "" {
 				return fmt.Errorf("%w: %s", ErrRollbackUnavailable, reason)
 			}
@@ -245,6 +263,109 @@ func (s *PromotionService) Rollback(ctx context.Context, id uuid.UUID, by uuid.U
 		return nil, fmt.Errorf("rolling back the promotion: %w", err)
 	}
 	return published, nil
+}
+
+// promotionDiff is what the approver reviews: the definition's changes and
+// those of what governs access.
+type promotionDiff struct {
+	model.DiffResult
+	Plans *planDiff `json:"plans,omitempty"`
+}
+
+// planDiff compares what governs access in the target and in what is
+// promoted. A mode is legacy, plans, none (not deployed) or unknown (not
+// recorded).
+type planDiff struct {
+	Mode struct {
+		From string `json:"from"`
+		To   string `json:"to"`
+	} `json:"mode"`
+	Settings *struct {
+		From json.RawMessage `json:"from"`
+		To   json.RawMessage `json:"to"`
+	} `json:"settings,omitempty"`
+	Revisions []planRevisionChange `json:"revisions"`
+}
+
+type planRevisionChange struct {
+	PlanID uuid.UUID `json:"plan_id"`
+	From   *int      `json:"from"`
+	To     *int      `json:"to"`
+}
+
+func diffPlans(target, promoted *repository.DeploymentPlans) *planDiff {
+	if !target.Plans() && !promoted.Plans() {
+		return nil
+	}
+	mode := func(d *repository.DeploymentPlans) string {
+		if d == nil {
+			return "unknown"
+		}
+		return d.Mode
+	}
+	d := &planDiff{Revisions: []planRevisionChange{}}
+	d.Mode.From, d.Mode.To = mode(target), mode(promoted)
+	from, to := map[uuid.UUID]int{}, map[uuid.UUID]int{}
+	var fromSettings, toSettings json.RawMessage
+	if target != nil {
+		fromSettings = target.Settings
+		for _, p := range target.Pairs {
+			from[p.Plan] = p.Revision
+		}
+	}
+	if promoted != nil {
+		toSettings = promoted.Settings
+		for _, p := range promoted.Pairs {
+			to[p.Plan] = p.Revision
+		}
+	}
+	if !samePlanSettings(fromSettings, toSettings) {
+		d.Settings = &struct {
+			From json.RawMessage `json:"from"`
+			To   json.RawMessage `json:"to"`
+		}{fromSettings, toSettings}
+	}
+	ids := map[uuid.UUID]bool{}
+	for id := range from {
+		ids[id] = true
+	}
+	for id := range to {
+		ids[id] = true
+	}
+	sorted := make([]uuid.UUID, 0, len(ids))
+	for id := range ids {
+		sorted = append(sorted, id)
+	}
+	slices.SortFunc(sorted, func(a, b uuid.UUID) int { return strings.Compare(a.String(), b.String()) })
+	for _, id := range sorted {
+		f, inFrom := from[id]
+		t, inTo := to[id]
+		if inFrom && inTo && f == t {
+			continue
+		}
+		c := planRevisionChange{PlanID: id}
+		if inFrom {
+			c.From = &f
+		}
+		if inTo {
+			c.To = &t
+		}
+		d.Revisions = append(d.Revisions, c)
+	}
+	return d
+}
+
+// samePlanSettings compares two JSON documents by value; an absent one equals
+// only another absent one.
+func samePlanSettings(a, b json.RawMessage) bool {
+	var x, y any
+	if len(a) == 0 || len(b) == 0 {
+		return len(a) == len(b)
+	}
+	if json.Unmarshal(a, &x) != nil || json.Unmarshal(b, &y) != nil {
+		return false
+	}
+	return reflect.DeepEqual(x, y)
 }
 
 // rollbackRefusal is why promo, as it was read, cannot be rolled back, or "".

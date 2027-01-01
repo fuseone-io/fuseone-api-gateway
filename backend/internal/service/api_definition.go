@@ -343,10 +343,38 @@ func (s *ApiDefinitionService) DeploySnapshot(ctx context.Context, id uuid.UUID,
 // A rollback changes the target alone: the editable definition is left as
 // it is even when it is the snapshot rolled back to, which is not deployed
 // from it.
+//
+// plans is what governs access in what is deployed, frozen when the
+// promotion was requested or deployed: its mode, settings and plan
+// revisions (nil: not recorded). A publication never changes the target's
+// mode, so one that does not fit it is refused (ErrPromotionPlans).
+// previousPlans, given to after, is what governed access in the target
+// before, nil when the API was not deployed there.
 type promotionPublication struct {
 	rollback bool
-	after    func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment) error
+	plans    *repository.DeploymentPlans
+	after    func(ctx context.Context, tx pgx.Tx, previous *model.ApiDeployment, previousPlans *repository.DeploymentPlans) error
 }
+
+type promotionKey struct{}
+
+// promotionFits is why a promotion's publication does not fit a target in
+// plans mode or not, or nil.
+func promotionFits(p *promotionPublication, plansMode bool) error {
+	switch {
+	case p.plans == nil && plansMode:
+		return fmt.Errorf("%w: it did not record the plans it carries, and the API adhered to plans in the target; request the promotion again", ErrPromotionPlans)
+	case p.plans.Plans() && !plansMode:
+		return fmt.Errorf("%w: the API did not adhere to plans in the target; adhere it there first", ErrPromotionPlans)
+	case p.plans != nil && !p.plans.Plans() && plansMode:
+		return fmt.Errorf("%w: the API adhered to plans in the target, and this would take it back to legacy", ErrPromotionPlans)
+	}
+	return nil
+}
+
+// ErrPromotionPlans: a promotion or a rollback that would change the
+// target's mode, or that does not know the plans it deploys there.
+var ErrPromotionPlans = errors.New("the promotion does not fit the target's plans")
 
 // deployPromotion deploys definition, a snapshot of the API, to envID as
 // publication says.
@@ -410,10 +438,16 @@ func (s *ApiDefinitionService) deploy(ctx context.Context, id uuid.UUID, envID u
 		if err != nil {
 			return err
 		}
+		// Read before the publication replaces it, in its transaction.
+		_, previousPlans, err := s.deployRepo.DeploymentState(ctx, id, envID)
+		if err != nil {
+			return err
+		}
+		ctx = context.WithValue(ctx, promotionKey{}, hook)
 		if err := s.publish(ctx, existing, definition, client, envID, deployedBy, !hook.rollback); err != nil {
 			return err
 		}
-		return hook.after(ctx, s.deployRepo.PublicationTx(ctx, envID), previous)
+		return hook.after(ctx, s.deployRepo.PublicationTx(ctx, envID), previous, previousPlans)
 	}
 	if s.deployRepo != nil && envID != uuid.Nil {
 		err = s.deployRepo.Publish(ctx, envID, publish)
@@ -470,6 +504,12 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 	plansMode, adhering, err := s.plansMode(ctx, id, envID)
 	if err != nil {
 		return err
+	}
+	promotion, _ := ctx.Value(promotionKey{}).(*promotionPublication)
+	if promotion != nil {
+		if err := promotionFits(promotion, plansMode); err != nil {
+			return err
+		}
 	}
 
 	// The routes this environment holds from its last deployment, read
@@ -747,13 +787,29 @@ func (s *ApiDefinitionService) publish(ctx context.Context, existing *model.ApiD
 		if plansMode {
 			mode = model.AuthModePlans
 		}
+		frozen := plansMode && promotion != nil
+		if frozen {
+			if err := s.deployRepo.FreezePlanSettings(ctx, envID, promotion.plans.Settings); err != nil {
+				return err
+			}
+		}
 		if _, err := s.deployRepo.UpsertInMode(ctx, id, envID, serviceID, allNewRouteIDs, updatedDef, deployedBy, mode); err != nil {
 			return fmt.Errorf("recording deployment: %w", err)
 		}
+		if frozen {
+			if err := s.deployRepo.FreezePlanSettings(ctx, envID, nil); err != nil {
+				return err
+			}
+		}
 	}
 	if plansMode {
-		// The plans it serves: those published or deprecated now.
-		if err := s.deployRepo.RecordDeploymentPlans(ctx, id, envID); err != nil {
+		// The plans it serves: a promotion's or a rollback's as they were
+		// frozen, or else those published or deprecated now.
+		record := func() error { return s.deployRepo.RecordDeploymentPlans(ctx, id, envID) }
+		if promotion != nil {
+			record = func() error { return s.deployRepo.RecordFrozenDeploymentPlans(ctx, id, envID, promotion.plans.Pairs) }
+		}
+		if err := record(); err != nil {
 			return fmt.Errorf("recording the deployment's plans: %w", err)
 		}
 		// The deployment in plans mode first, then the mark.
