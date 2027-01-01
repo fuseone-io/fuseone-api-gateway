@@ -225,6 +225,9 @@ func newAdhesionFixture(t *testing.T, accepted bool) *adhesionFixture {
 	f.deps = repository.NewApiDeploymentRepository(pool)
 	f.plans = NewPlanService(repository.NewPlanRepository(pool))
 	f.svc = NewApiDefinitionService(f.defs, f.deps, reg, nil, zap.NewNop())
+	// As in the gateway API: where an API adhered, an unchecked store is
+	// an earlier writer (000074).
+	f.store.SetChangeGuard(f.svc.CheckAdheredAPIs)
 	if accepted {
 		f.must(f.plans.AcceptOfflineWindow(f.ctx, f.admin, f.env, 15*time.Minute))
 	}
@@ -378,14 +381,15 @@ func TestAnAdheredAPIIsDeployedOnlyInPlansModeAndChecked(t *testing.T) {
 	if after.Revision != snapshot.Revision || f.mode(api.ID) != model.AuthModePlans {
 		t.Fatalf("revision %d → %d, mode %s", snapshot.Revision, after.Revision, f.mode(api.ID))
 	}
-	// A global rule with authentication added later blocks the next deploy.
+	// A global rule with authentication added later is refused as it is
+	// written; the deployment goes on as it was.
 	_, err = f.store.Put(f.ctx, f.env, "global_rules", "g", json.RawMessage(`{"id":"g","plugins":{"key-auth":{}}}`))
-	f.must(err)
-	_, err = f.svc.DeploySnapshot(f.ctx, api.ID, f.env, &f.admin, json.RawMessage(`{"name":"orders","context_path":"/orders",`+
-		`"endpoint":{"nodes":{"backend:80":1}},"flows":[{"id":"f1","name":"list","entrypoint":{"uri":"/list"},"policies":[]}]}`))
 	if got := refusedCodes(t, err); !slices.Equal(got, []string{BlockCompetingAuth}) {
 		t.Fatalf("global rule: %v", got)
 	}
+	_, err = f.svc.DeploySnapshot(f.ctx, api.ID, f.env, &f.admin, json.RawMessage(`{"name":"orders","context_path":"/orders",`+
+		`"endpoint":{"nodes":{"backend:80":1}},"flows":[{"id":"f1","name":"list","entrypoint":{"uri":"/list"},"policies":[]}]}`))
+	f.must(err)
 }
 
 func TestLegacyDependenciesBlockAdhesionAndCannotReturnAfterIt(t *testing.T) {

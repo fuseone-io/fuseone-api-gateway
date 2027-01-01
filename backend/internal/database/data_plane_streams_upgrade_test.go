@@ -66,6 +66,17 @@ func tables(t *testing.T, pool *pgxpool.Pool, names ...string) bool {
 	return true
 }
 
+// leaseColumn: 000073 adds it to data_plane_streams, in either order.
+func leaseColumn(t *testing.T, pool *pgxpool.Pool) bool {
+	t.Helper()
+	var ok bool
+	if err := pool.QueryRow(context.Background(), `SELECT EXISTS (SELECT 1 FROM information_schema.columns
+		WHERE table_name = 'data_plane_streams' AND column_name = 'confirmed_lease_revision')`).Scan(&ok); err != nil {
+		t.Fatal(err)
+	}
+	return ok
+}
+
 func TestTheStreamsMigrationArrivesInEitherOrderWith66(t *testing.T) {
 	ctx := context.Background()
 	// 000067 first, the 000066 later.
@@ -79,7 +90,7 @@ func TestTheStreamsMigrationArrivesInEitherOrderWith66(t *testing.T) {
 	if err := database.MigrateFS(ctx, pool, migrationsWith(t, true)); err != nil {
 		t.Fatal(err)
 	}
-	if !tables(t, pool, "data_plane_streams", "synthetic_66") {
+	if !tables(t, pool, "data_plane_streams", "synthetic_66") || !leaseColumn(t, pool) {
 		t.Fatal("000066 after 000067")
 	}
 	// 000066 first, 000067 later.
@@ -93,8 +104,8 @@ func TestTheStreamsMigrationArrivesInEitherOrderWith66(t *testing.T) {
 	if err := database.MigrateFS(ctx, other, migrationsWith(t, true)); err != nil {
 		t.Fatal(err)
 	}
-	if !tables(t, other, "data_plane_streams", "control_plane_instances", "synthetic_66") {
-		t.Fatal("000067 after 000066")
+	if !tables(t, other, "data_plane_streams", "control_plane_instances", "synthetic_66") || !leaseColumn(t, other) {
+		t.Fatal("000067 after 000066 (and after 000073)")
 	}
 }
 
