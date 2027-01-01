@@ -361,15 +361,36 @@ type promotionKey struct{}
 // promotionFits is why a promotion's publication does not fit a target in
 // plans mode or not, or nil.
 func promotionFits(p *promotionPublication, plansMode bool) error {
-	switch {
-	case p.plans == nil && plansMode:
+	switch promotionRefusal(p.plans, plansMode) {
+	case refusalUnrecorded:
 		return fmt.Errorf("%w: it did not record the plans it carries, and the API adhered to plans in the target; request the promotion again", ErrPromotionPlans)
-	case p.plans.Plans() && !plansMode:
+	case refusalAdhereTarget:
 		return fmt.Errorf("%w: the API did not adhere to plans in the target; adhere it there first", ErrPromotionPlans)
-	case p.plans != nil && !p.plans.Plans() && plansMode:
+	case refusalLegacyTarget:
 		return fmt.Errorf("%w: the API adhered to plans in the target, and this would take it back to legacy", ErrPromotionPlans)
 	}
 	return nil
+}
+
+// Why promoting plans (nil: not recorded) into a target in plans mode or
+// not is refused; "" when it fits. A request tells its approver, the
+// publication refuses it.
+const (
+	refusalUnrecorded   = "unrecorded"
+	refusalAdhereTarget = "adhere_target"
+	refusalLegacyTarget = "legacy_target"
+)
+
+func promotionRefusal(plans *repository.DeploymentPlans, plansMode bool) string {
+	switch {
+	case plans == nil && plansMode:
+		return refusalUnrecorded
+	case plans.Plans() && !plansMode:
+		return refusalAdhereTarget
+	case plans != nil && !plans.Plans() && plansMode:
+		return refusalLegacyTarget
+	}
+	return ""
 }
 
 // ErrPromotionPlans: a promotion or a rollback that would change the

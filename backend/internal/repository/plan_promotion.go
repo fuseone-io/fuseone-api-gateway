@@ -59,6 +59,25 @@ func (r *ApiDeploymentRepository) DeploymentState(ctx context.Context, api, env 
 	return definition, d, nil
 }
 
+// ClosedPlans reads api's closed plans, in the publication in env when ctx
+// runs in one. A closed plan serves nowhere and never opens again.
+func (r *ApiDeploymentRepository) ClosedPlans(ctx context.Context, api, env uuid.UUID) (map[uuid.UUID]bool, error) {
+	var raw []byte
+	if err := deploymentQuery(ctx, r.pool, env).QueryRow(ctx, `SELECT COALESCE(jsonb_agg(id), '[]'::jsonb)
+		FROM plans WHERE api_definition_id = $1 AND status = 'closed'`, api).Scan(&raw); err != nil {
+		return nil, fmt.Errorf("reading the closed plans: %w", err)
+	}
+	var ids []uuid.UUID
+	if err := json.Unmarshal(raw, &ids); err != nil {
+		return nil, err
+	}
+	closed := make(map[uuid.UUID]bool, len(ids))
+	for _, id := range ids {
+		closed[id] = true
+	}
+	return closed, nil
+}
+
 // FreezePlanSettings makes the rest of the publication in env deploy
 // settings (a promotion's or a rollback's) instead of the API's settings
 // as they are; nil goes back to those.
