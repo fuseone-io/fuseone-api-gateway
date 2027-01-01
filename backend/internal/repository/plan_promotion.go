@@ -59,12 +59,25 @@ func (r *ApiDeploymentRepository) DeploymentState(ctx context.Context, api, env 
 	return definition, d, nil
 }
 
-// ClosedPlans reads api's closed plans, in the publication in env when ctx
-// runs in one. A closed plan serves nowhere and never opens again.
-func (r *ApiDeploymentRepository) ClosedPlans(ctx context.Context, api, env uuid.UUID) (map[uuid.UUID]bool, error) {
+// ClosedPlans reads api's closed plans among those asked about (all of
+// them when none is given), in the publication in env when ctx runs in
+// one. A closed plan serves nowhere and never opens again.
+func (r *ApiDeploymentRepository) ClosedPlans(ctx context.Context, api, env uuid.UUID, among ...uuid.UUID) (map[uuid.UUID]bool, error) {
 	var raw []byte
-	if err := deploymentQuery(ctx, r.pool, env).QueryRow(ctx, `SELECT COALESCE(jsonb_agg(id), '[]'::jsonb)
-		FROM plans WHERE api_definition_id = $1 AND status = 'closed'`, api).Scan(&raw); err != nil {
+	var err error
+	q := deploymentQuery(ctx, r.pool, env)
+	if len(among) == 0 {
+		err = q.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(id), '[]'::jsonb)
+			FROM plans WHERE api_definition_id = $1 AND status = 'closed'`, api).Scan(&raw)
+	} else {
+		ids := make([]string, len(among))
+		for i, id := range among {
+			ids[i] = id.String()
+		}
+		err = q.QueryRow(ctx, `SELECT COALESCE(jsonb_agg(id), '[]'::jsonb)
+			FROM plans WHERE id = ANY($2::uuid[]) AND api_definition_id = $1 AND status = 'closed'`, api, ids).Scan(&raw)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("reading the closed plans: %w", err)
 	}
 	var ids []uuid.UUID
