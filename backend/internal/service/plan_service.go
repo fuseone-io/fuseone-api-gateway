@@ -196,9 +196,15 @@ func (s *PlanService) ListPlans(ctx context.Context, api uuid.UUID) ([]model.Pla
 	return s.repo.ListPlans(ctx, api)
 }
 
-// PlanDeployments gives where each plan of the API is served, and at which revision.
-func (s *PlanService) PlanDeployments(ctx context.Context, api uuid.UUID) (map[uuid.UUID][]model.PlanDeployment, error) {
-	return s.repo.PlanDeployments(ctx, api)
+// GetServedPlan reads a plan with where it is served and at which
+// revision, in one consistent read.
+func (s *PlanService) GetServedPlan(ctx context.Context, id uuid.UUID) (*model.Plan, error) {
+	return s.repo.GetServedPlan(ctx, id)
+}
+
+// ListServedPlans reads an API's plans with where each is served.
+func (s *PlanService) ListServedPlans(ctx context.Context, api uuid.UUID) ([]model.Plan, error) {
+	return s.repo.ListServedPlans(ctx, api)
 }
 
 // UpdateOffer changes what the portal shows: no rule, no revision, no access.

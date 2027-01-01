@@ -38,13 +38,18 @@ interface PlansState {
   /** Some panel could not be read. */
   failed: boolean
   errors: Partial<Record<PlansPanel, PanelFailure>>
+  /** The plans shown may no longer be what the environment serves: a read after a change failed. */
+  plansStale: boolean
 
   reset: () => void
   load: (apiId: string) => Promise<void>
   loadApplications: () => Promise<void>
 
   createPlan: (body: { slug: string; name: string; security: string; validation: string }) => Promise<Plan>
-  planAction: (planId: string, action: "publish" | "deprecate" | "close") => Promise<Plan>
+  /** version: the plan's version the operator confirmed; by default, the one shown now. */
+  planAction: (planId: string, action: "publish" | "deprecate" | "close", version?: number) => Promise<Plan>
+  /** Reads the plans again, as the environment serves them now. */
+  reloadPlans: () => Promise<void>
   saveOffer: (planId: string, offer: { name: string; description: string; characteristics: string[] }) => Promise<Plan>
 
   requestSubscription: (planId: string, applicationId: string) => Promise<PlanSubscription>
@@ -67,6 +72,7 @@ const empty = {
   ready: false,
   failed: false,
   errors: {},
+  plansStale: false,
 }
 
 const initial = { apiId: null, environmentId: null, ...empty }
@@ -131,7 +137,8 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       for (const panel of Object.keys(errors) as PlansPanel[]) {
         Object.assign(next, { [panel]: panel === "adhesion" ? null : [] })
       }
-      set({ ...next, errors, failed: Object.keys(errors).length > 0, loading: false, ready: true })
+      set({ ...next, errors, failed: Object.keys(errors).length > 0, loading: false, ready: true,
+        plansStale: false })
     },
 
     loadApplications: async () => {
@@ -158,13 +165,13 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       return inScope(() => api.createPlan(apiId, body), (plan) => set((s) => ({ plans: replace(s.plans, plan) })))
     },
 
-    planAction: async (planId, action) => {
+    planAction: async (planId, action, version) => {
       const { apiId, plans } = get()
       const cur = plans.find((p) => p.id === planId)
       if (!apiId || !cur) throw new Error("plan not found")
       const call = { publish: api.publishPlan, deprecate: api.deprecatePlan, close: api.closePlan }[action]
       const mine = scope
-      const plan = await call(apiId, planId, cur.version)
+      const plan = await call(apiId, planId, version ?? cur.version)
       if (mine !== scope) return plan
       set((s) => ({ plans: replace(s.plans, plan) }))
       if (action === "close") {
@@ -172,6 +179,24 @@ export const usePlansStore = create<PlansState>()((set, get) => {
         await inScope(() => api.listPlanSubscriptions({ api_id: apiId }), (subscriptions) => set({ subscriptions }))
       }
       return plan
+    },
+
+    reloadPlans: async () => {
+      const apiId = get().apiId
+      if (!apiId) return
+      const mine = scope
+      try {
+        const plans = await api.listPlans(apiId)
+        if (mine !== scope) return
+        set((s) => {
+          const errors = { ...s.errors }
+          delete errors.plans
+          return { plans, errors, failed: Object.keys(errors).length > 0, plansStale: false }
+        })
+      } catch (err) {
+        if (mine !== scope || isEnvironmentChange(err)) return
+        set({ plansStale: true })
+      }
     },
 
     saveOffer: async (planId, offer) => {
@@ -207,9 +232,15 @@ export const usePlansStore = create<PlansState>()((set, get) => {
       }
     },
 
+    // A deployment under plans changes the revisions served: read them again.
     adhere: async (body) => {
       const apiId = get().apiId as string
-      return inScope(() => api.adhereApi(apiId, body), (adhesion) => set({ adhesion }))
+      const mine = scope
+      const adhesion = await api.adhereApi(apiId, body)
+      if (mine !== scope) return adhesion
+      set({ adhesion })
+      await get().reloadPlans()
+      return adhesion
     },
 
     createApplication: async (body) =>

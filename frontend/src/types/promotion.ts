@@ -44,6 +44,19 @@ export interface DiffResult {
   added?: DiffEntry[]
   removed?: DiffEntry[]
   changed?: DiffEntry[]
+  /** What a promotion changes of the target's plans; absent in promotions that recorded none. */
+  plans?: PlanDiff
+}
+
+/** unknown: a deployment recorded before modes were. */
+export type DeploymentAuthMode = "plans" | "legacy" | "unknown" | string
+
+export interface PlanDiff {
+  mode: { from: DeploymentAuthMode; to: DeploymentAuthMode }
+  /** Present only when the technical settings change. */
+  settings?: { from: Record<string, unknown> | null; to: Record<string, unknown> | null }
+  /** Plans whose served revision changes; null where a side does not serve it. */
+  revisions: { plan_id: string; from: number | null; to: number | null }[]
 }
 
 export interface DiffEntry {

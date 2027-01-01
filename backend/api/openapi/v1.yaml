@@ -4264,8 +4264,12 @@ components:
           type: array
           description: >-
             The environments whose deployment of the API, in plans mode,
-            serves the plan, with the revision each serves. Publishing a
-            revision changes none of them until the API is deployed again.
+            serves the plan, with the revision each serves; empty once the
+            plan is closed. Publishing a revision changes none of them until
+            the API is deployed again. They are read with the plan: a
+            deployment, promotion or rollback that changes them gives the
+            plan a new version, so a condition on an earlier read, such as
+            the If-Match of a close, fails with 412.
           items:
             type: object
             additionalProperties: false

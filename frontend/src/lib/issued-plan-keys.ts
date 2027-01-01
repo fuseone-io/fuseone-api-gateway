@@ -5,14 +5,16 @@ import { api } from "@/lib/api-client"
 import { activeEnvironmentId } from "@/lib/active-environment"
 import { usePlansStore } from "@/stores/plans-store"
 
-// A plan key just issued, shown once. It lives here, in the tab's memory,
-// and nowhere else: not in a store, the URL or any persistence. It
-// outlives an environment switch, which remounts the page that asked for
-// it, and is forgotten when its dialog closes or the session ends.
+// Plan keys just issued, each shown once. They live here, in the tab's
+// memory, and nowhere else: not in a store, the URL or any persistence.
+// They outlive an environment switch, which remounts the page that asked
+// for them. Replies are shown one at a time, in the order they arrived:
+// the next one only once the current one is acknowledged. The end of the
+// session forgets them all, and drops any reply still on its way.
 //
-// The dialog that shows it may be rendered in several places (the
+// The dialog that shows them may be rendered in several places (the
 // dashboard's environment scope, and the subscriptions table): the host
-// marked primary shows it when mounted, else the first fallback.
+// marked primary shows them when mounted, else the first fallback.
 
 export interface IssuedPlanKey {
   token: string
@@ -20,7 +22,9 @@ export interface IssuedPlanKey {
   environmentId: string | null
 }
 
-let issued: IssuedPlanKey | null = null
+let queue: IssuedPlanKey[] = []
+// Advances at each end of session: a reply to an issuance started before it is dropped.
+let session = 0
 const listeners = new Set<() => void>()
 const notify = () => { for (const l of listeners) l() }
 
@@ -29,26 +33,37 @@ export function subscribeIssuedPlanKey(listener: () => void): () => void {
   return () => { listeners.delete(listener) }
 }
 
+/** The key to show now, if any. */
 export function issuedPlanKey(): IssuedPlanKey | null {
-  return issued
+  return queue[0] ?? null
 }
 
-/** Forgets the key shown: its dialog closed, or the session ended. */
+/** The key shown was read: show the next one, if any. */
+export function acknowledgeIssuedPlanKey() {
+  if (queue.length === 0) return
+  queue = queue.slice(1)
+  notify()
+}
+
+/** The session ended: forget every key, shown or waiting, and any reply still to come. */
 export function discardIssuedPlanKeys() {
-  if (issued === null) return
-  issued = null
+  session++
+  if (queue.length === 0) return
+  queue = []
   notify()
 }
 
 /**
  * Issues (or rotates) a subscription's key. The answer is kept even if the
  * tab switched environment meanwhile: the server already made the key, and
- * this is the only time it can be read.
+ * this is the only time it can be read. Not if the session ended meanwhile.
  */
 export async function issuePlanKey(subscriptionId: string, version: number, rotate: boolean): Promise<void> {
+  const mine = session
   const environmentId = activeEnvironmentId()
   const answer = await api.issuePlanKey(subscriptionId, version, { rotate })
-  issued = { token: answer.token, subscriptionId, environmentId }
+  if (mine !== session) return
+  queue = [...queue, { token: answer.token, subscriptionId, environmentId }]
   notify()
   await usePlansStore.getState().subscriptionChanged(subscriptionId, environmentId)
 }

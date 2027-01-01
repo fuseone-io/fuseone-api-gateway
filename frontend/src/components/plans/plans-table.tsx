@@ -23,6 +23,7 @@ import { Label } from "@/components/ui/label"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { useEnvironmentStore } from "@/stores/environment-store"
+import { ApiError } from "@/lib/api-client"
 import { usePlansStore } from "@/stores/plans-store"
 import type { Plan, PlanStatus } from "@/types/plans"
 
@@ -54,6 +55,8 @@ export function PlansTable() {
   const t = useTranslations("apiPlans")
   const plans = usePlansStore((s) => s.plans)
   const failure = usePlansStore((s) => s.errors.plans)
+  const stale = usePlansStore((s) => s.plansStale)
+  const reloadPlans = usePlansStore((s) => s.reloadPlans)
   const environmentId = usePlansStore((s) => s.environmentId)
   const environments = useEnvironmentStore((s) => s.environments)
   const [closing, setClosing] = useState<Plan | null>(null)
@@ -67,18 +70,41 @@ export function PlansTable() {
   const deployedHere = (p: Plan) => p.deployments?.find((d) => d.environment_id === environmentId)?.revision
 
   const run = async (p: Plan, action: Action) => {
-    // Closing ends the plan's subscriptions and keys in every environment.
-    if (action === "close" && closing?.id !== p.id) {
+    // Closing ends the plan's subscriptions and keys in every environment:
+    // it asks first, showing where the plan is served.
+    if (action === "close") {
       setClosing(p)
       return
     }
-    setClosing(null)
     setBusy(p.id)
     try {
       await planAction(p.id, action)
       toast.success(t(`toasts.${action}`))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  // Closes the plan as the dialog shows it: its version is the condition,
+  // so a plan that moved since (a deployment, a promotion) is not closed
+  // on a stale confirmation, and the dialog shows it again as it is now.
+  const confirmClose = async (shown: Plan) => {
+    setBusy(shown.id)
+    try {
+      await planAction(shown.id, "close", shown.version)
+      setClosing(null)
+      toast.success(t("toasts.close"))
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 412) {
+        await reloadPlans()
+        const now = usePlansStore.getState().plans.find((x) => x.id === shown.id)
+        setClosing(now && now.status !== "closed" ? now : null)
+        toast.error(t("plans.closeChanged"))
+      } else {
+        toast.error(err instanceof Error ? err.message : String(err))
+      }
     } finally {
       setBusy(null)
     }
@@ -108,6 +134,7 @@ export function PlansTable() {
       </CardHeader>
       <CardContent className="space-y-3">
         <p className="text-xs text-muted-foreground">{t("plans.publishHelp")}</p>
+        {stale && <p className="text-xs text-destructive">{t("plans.stale")}</p>}
         {failure ? (
           <p className="text-sm text-muted-foreground">{t(failure === "forbidden" ? "plans.forbidden" : "plans.failed")}</p>
         ) : sorted.length === 0 ? (
@@ -175,7 +202,8 @@ export function PlansTable() {
             <Button variant="outline" onClick={() => setClosing(null)}>
               {t("cancel")}
             </Button>
-            <Button variant="destructive" onClick={() => { if (closing) void run(closing, "close") }}>
+            <Button variant="destructive" disabled={busy === closing?.id}
+              onClick={() => { if (closing) void confirmClose(closing) }}>
               {t("plans.confirmClose")}
             </Button>
           </DialogFooter>

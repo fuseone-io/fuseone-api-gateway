@@ -19,7 +19,7 @@ import {
 import { Input } from "@/components/ui/input"
 import {
   type IssuedPlanKey,
-  discardIssuedPlanKeys,
+  acknowledgeIssuedPlanKey,
   issuedPlanKey,
   registerIssuedPlanKeyHost,
   showsIssuedPlanKey,
@@ -28,7 +28,7 @@ import {
 import { useEnvironmentStore } from "@/stores/environment-store"
 
 /**
- * Shows the plan key just issued, once, with the environment it was issued
+ * Shows the plan keys just issued, one at a time, once each, with the environment it was issued
  * in. primary marks the host that outlives an environment switch (the
  * dashboard's environment scope); without one mounted, the first other host
  * shows it.
@@ -60,7 +60,7 @@ function IssuedKey({ issued }: { issued: IssuedPlanKey }) {
   }
 
   return (
-    <Dialog open onOpenChange={(open) => { if (!open) discardIssuedPlanKeys() }}>
+    <Dialog open onOpenChange={(open) => { if (!open) acknowledgeIssuedPlanKey() }}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>{t("keys.title")}</DialogTitle>
@@ -79,7 +79,7 @@ function IssuedKey({ issued }: { issued: IssuedPlanKey }) {
           </Button>
         </div>
         <DialogFooter>
-          <Button onClick={discardIssuedPlanKeys}>{t("keys.done")}</Button>
+          <Button onClick={acknowledgeIssuedPlanKey}>{t("keys.done")}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
