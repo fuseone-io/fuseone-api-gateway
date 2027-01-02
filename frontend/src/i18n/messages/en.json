@@ -3491,7 +3491,9 @@
       "replacedState": "Replaced",
       "activeUntil": "Active until {until}",
       "issuedFor": "For the application {application}, subscription {subscription}.",
-      "unknownApplication": "(not read)"
+      "unknownApplication": "(not read)",
+      "forbidden": "Your role cannot read this subscription's keys.",
+      "failed": "The keys could not be read."
     },
     "offer": {
       "description": "How this plan shows in the developer portal.",

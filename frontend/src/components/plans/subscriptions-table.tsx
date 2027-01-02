@@ -54,26 +54,25 @@ function keyState(k: PlanKey, t: ReturnType<typeof useTranslations>, now = Date.
   return k.expires_at ? t("keys.activeUntil", { until: at(k.expires_at) }) : t("keys.activeState")
 }
 
-// A subscription's keys: their hint and dates, never the key.
+// A subscription's keys: their hint and dates, never the key. Mounted per
+// opening: what an earlier one read is not shown, nor acted on, again.
+// sub is the subscription as the panel holds it now.
 function KeysDialog({ sub, onClose }: {
-  sub: PlanSubscription | null
+  sub: PlanSubscription
   onClose: () => void
 }) {
   const t = useTranslations("apiPlans")
   const subscriptionChanged = usePlansStore((s) => s.subscriptionChanged)
-  // The keys read, with the subscription they were read for.
-  const [read, setRead] = useState<{ id: string; keys: PlanKey[] } | null>(null)
-  const id = sub?.id
-  const keys = read && read.id === id ? read.keys : null
-  const setKeys = (update: (list: PlanKey[]) => PlanKey[]) =>
-    setRead((r) => (r && r.id === id ? { id: r.id, keys: update(r.keys) } : r))
+  // The keys read for this opening, or why they could not be.
+  const [keys, setKeys] = useState<PlanKey[] | null>(null)
+  const [failure, setFailure] = useState<"forbidden" | "failed" | null>(null)
+  const id = sub.id
 
   useEffect(() => {
-    if (!id) return
     let current = true
     api.listPlanKeys(id).then(
-      (list) => { if (current) setRead({ id, keys: list }) },
-      (err) => { if (current) toast.error(err instanceof Error ? err.message : String(err)) },
+      (list) => { if (current) setKeys(list) },
+      (err) => { if (current) setFailure(err instanceof ApiError && err.status === 403 ? "forbidden" : "failed") },
     )
     return () => { current = false }
   }, [id])
@@ -81,8 +80,8 @@ function KeysDialog({ sub, onClose }: {
   const revoke = async (k: PlanKey) => {
     try {
       const revoked = await api.revokePlanKey(k.id)
-      setKeys((list) => list.map((x) => (x.id === k.id ? revoked : x)))
-      if (sub) await subscriptionChanged(sub.id)
+      setKeys((list) => list && list.map((x) => (x.id === k.id ? revoked : x)))
+      await subscriptionChanged(id)
       toast.success(t("keys.revoked"))
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
@@ -90,24 +89,28 @@ function KeysDialog({ sub, onClose }: {
   }
 
   const rotate = async () => {
-    if (!sub) return
+    // As the panel holds it when asked: only an accepted subscription.
+    const { subscriptions, errors } = usePlansStore.getState()
+    const cur = errors.subscriptions ? undefined : subscriptions.find((x) => x.id === id)
+    if (!cur || cur.status !== "accepted") return
     try {
-      const cur = usePlansStore.getState().subscriptions.find((x) => x.id === sub.id) ?? sub
       onClose()
-      await issuePlanKey(sub.id, cur.version, true)
+      await issuePlanKey(id, cur.version, true)
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err))
     }
   }
 
   return (
-    <Dialog open={sub !== null} onOpenChange={(open) => { if (!open) onClose() }}>
+    <Dialog open onOpenChange={(open) => { if (!open) onClose() }}>
       <DialogContent className="max-w-2xl">
         <DialogHeader>
           <DialogTitle>{t("keys.manageTitle")}</DialogTitle>
           <DialogDescription>{t("keys.manageDescription")}</DialogDescription>
         </DialogHeader>
-        {keys === null ? (
+        {failure ? (
+          <p className="text-sm text-muted-foreground">{t(failure === "forbidden" ? "keys.forbidden" : "keys.failed")}</p>
+        ) : keys === null ? (
           <p className="text-sm text-muted-foreground">{t("loading")}</p>
         ) : keys.length === 0 ? (
           <p className="text-sm text-muted-foreground">{t("keys.none")}</p>
@@ -142,7 +145,7 @@ function KeysDialog({ sub, onClose }: {
           </Table>
         )}
         <DialogFooter>
-          {sub?.status === "accepted" && (
+          {keys !== null && sub.status === "accepted" && (
             <Button variant="outline" onClick={rotate}>
               {t("keys.rotate")}
             </Button>
@@ -163,7 +166,17 @@ export function SubscriptionsTable() {
   const requestSubscription = usePlansStore((s) => s.requestSubscription)
   const errors = usePlansStore((s) => s.errors)
   const [busy, setBusy] = useState<string | null>(null)
-  const [managing, setManaging] = useState<PlanSubscription | null>(null)
+  // The subscription whose keys are managed, by ID, and its opening: the
+  // dialog shows it as the panel holds it now. Management ends when the
+  // panel no longer shows it (refused, or not listed); a later read that
+  // lists it again does not reopen it.
+  const [managing, setManaging] = useState<{ id: string; opening: number } | null>(null)
+  const managed = managing && !errors.subscriptions
+    ? subscriptions.find((x) => x.id === managing.id) ?? null
+    : null
+  useEffect(() => {
+    if (managing && !managed) setManaging(null)
+  }, [managing, managed])
   const [choice, setChoice] = useState({ plan: "", application: "" })
 
   const planName = (id: string) => plans.find((p) => p.id === id)?.name ?? id
@@ -280,7 +293,7 @@ export function SubscriptionsTable() {
                       </Button>
                     )}
                     {s.status !== "pending" && (
-                      <Button size="sm" variant="ghost" onClick={() => setManaging(s)}>
+                      <Button size="sm" variant="ghost" onClick={() => setManaging((m) => ({ id: s.id, opening: (m?.opening ?? 0) + 1 }))}>
                         {t("keys.manage")}
                       </Button>
                     )}
@@ -292,7 +305,9 @@ export function SubscriptionsTable() {
         )}
       </CardContent>
       <IssuedPlanKeyDialog />
-      <KeysDialog sub={managing} onClose={() => setManaging(null)} />
+      {managing && managed && (
+        <KeysDialog key={managing.opening} sub={managed} onClose={() => setManaging(null)} />
+      )}
     </Card>
   )
 }
