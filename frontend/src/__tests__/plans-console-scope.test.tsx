@@ -1320,3 +1320,44 @@ describe("review 8a3ecdc: independent refusals, stale revision and recovery", ()
     expect(state().subscriptions.map(s => s.id)).toEqual(["s2"])
   })
 })
+
+describe("plans console: key management reads its subscription from the panel", () => {
+  const open = async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.listPlanKeys).mockResolvedValueOnce([key({ hint: "old1" })])
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "keys.manage" }))
+    expect(await screen.findByText("…old1")).toBeTruthy()
+  }
+
+  it("says in the dialog that its keys were refused, and offers no action on them", async () => {
+    serve({ subs: [sub()] })
+    vi.mocked(api.listPlanKeys).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    render(<ApiPlansPage />)
+    await click(await screen.findByRole("button", { name: "keys.manage" }))
+    expect(await screen.findByText("keys.forbidden")).toBeTruthy()
+    expect(screen.queryByText("loading")).toBeNull()
+    expect(screen.queryByRole("button", { name: "keys.rotate" })).toBeNull()
+    expect(screen.getByRole("button", { name: "keys.done" })).toBeTruthy()
+  })
+
+  it("ends management when a newer read no longer lists its subscription", async () => {
+    await open()
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([])
+    await act(async () => { await usePlansStore.getState().load("a1") })
+    expect(screen.queryByText("keys.manageTitle")).toBeNull()
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 2 })])
+    await act(async () => { await usePlansStore.getState().load("a1") })
+    expect(screen.queryByText("keys.manageTitle")).toBeNull()
+  })
+
+  it("rotates at the version the panel holds now", async () => {
+    await open()
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 4 })])
+    await act(async () => { await usePlansStore.getState().load("a1") })
+    vi.mocked(api.issuePlanKey).mockResolvedValueOnce({ key: key({ id: "k2" }), token: TOKEN })
+    await click(screen.getByRole("button", { name: "keys.rotate" }))
+    expect(api.issuePlanKey).toHaveBeenCalledWith("s1", 4, { rotate: true })
+    await click(await screen.findByRole("button", { name: "keys.done" }))
+  })
+})
