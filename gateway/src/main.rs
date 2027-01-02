@@ -83,7 +83,9 @@ struct Args {
 
     /// What a start does with the cache when no snapshot from the control
     /// plane could be applied before the startup timeout: `serve` it, or
-    /// `refuse` to start (the cache is migrated, never served).
+    /// `refuse` to start (the cache is migrated, never served). Only a
+    /// gateway that refuses takes the traffic of APIs adhered to their
+    /// plans: its streams tell the control plane so.
     #[arg(
         long,
         env = "FUSEONE_GW_CONTROL_PLANE_CACHE_START",
