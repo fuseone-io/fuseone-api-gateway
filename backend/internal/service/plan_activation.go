@@ -128,6 +128,10 @@ func (s *ApiDefinitionService) activate(ctx context.Context, env uuid.UUID, adhe
 type AdhesionState struct {
 	repository.AdhesionStatus
 	Environment repository.PlansEnvironmentState `json:"environment"`
+	// What keeps the API, once adhered, from being protected as committed
+	// there now, such as a route overlapping one of its routes; empty
+	// when nothing does.
+	Blockers []AdhesionBlocker `json:"blockers"`
 }
 
 // AdhesionState reads the API's adhesion state in env.
