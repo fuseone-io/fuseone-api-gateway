@@ -77,7 +77,14 @@ export type AdhesionState = "none" | "transition" | "active"
 
 export interface AdhesionWait {
   data_plane: string
-  reason: "no_serving_node" | "legacy_gateway" | "behind_target" | "no_lease" | "undeclared_control_plane"
+  reason:
+    | "no_serving_node"
+    | "legacy_gateway"
+    | "offline_start_allowed"
+    | "cache_unsafe"
+    | "behind_target"
+    | "no_lease"
+    | "undeclared_control_plane"
 }
 
 export interface PlansEnvironment {

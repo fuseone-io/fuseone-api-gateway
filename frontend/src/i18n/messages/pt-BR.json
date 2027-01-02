@@ -3368,7 +3368,7 @@
       "retiredHelp": "A lista de gateways conectados não prova o que atende o ambiente. Um nó fora da visão mantém as rotas como as recebeu por último.",
       "window": "Janela offline (segundos)",
       "windowHelp": "Por quanto tempo um gateway continua aplicando os planos sem o control plane, de 300 a 86400 segundos.",
-      "notReady": "Estes gateways atendem o ambiente sem aplicar planos. Retire-os ou atualize-os antes:",
+      "notReady": "Estes gateways ainda não podem receber o tráfego de APIs com planos. Retire-os ou atualize-os antes:",
       "waiting": "Aguardando",
       "noGateway": "Ambiente",
       "reasons": {
@@ -3376,6 +3376,8 @@
         "legacy_gateway": "não aplica planos",
         "behind_target": "atende uma revisão anterior",
         "no_lease": "ainda não confirmou a proteção",
+        "offline_start_allowed": "pode iniciar pelo cache sem o control plane (use --control-plane-cache-start=refuse)",
+        "cache_unsafe": "não conseguiu substituir nem remover uma configuração anterior do cache",
         "undeclared_control_plane": "atendido por um control plane que não registra streams"
       },
       "activated": "Planos ativados neste ambiente",

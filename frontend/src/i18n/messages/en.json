@@ -3368,7 +3368,7 @@
       "retiredHelp": "The list of connected gateways cannot prove what serves the environment. A node out of view keeps the routes as it last received them.",
       "window": "Offline window (seconds)",
       "windowHelp": "How long a gateway keeps enforcing plans without the control plane, from 300 to 86400 seconds.",
-      "notReady": "These gateways serve the environment without enforcing plans. Retire or update them first:",
+      "notReady": "These gateways cannot take the traffic of APIs under plans yet. Retire or update them first:",
       "waiting": "Waiting for",
       "noGateway": "Environment",
       "reasons": {
@@ -3376,6 +3376,8 @@
         "legacy_gateway": "does not enforce plans",
         "behind_target": "serves an earlier revision",
         "no_lease": "has not confirmed the protection",
+        "offline_start_allowed": "may start from its cache without the control plane (set --control-plane-cache-start=refuse)",
+        "cache_unsafe": "could not replace or remove an earlier configuration in its cache",
         "undeclared_control_plane": "served by a control plane that records no streams"
       },
       "activated": "Plans activated in this environment",
