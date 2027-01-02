@@ -911,6 +911,112 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
+  /apis/{id}/adhesion:
+    parameters:
+      - $ref: "#/components/parameters/ApiId"
+      - $ref: "#/components/parameters/EnvironmentHeader"
+    get:
+      operationId: getApiAdhesion
+      summary: Read an API's adhesion to its plans in an environment
+      description: |
+        The API's state in the environment X-Environment-ID names: `none`
+        before it adhered, `transition` until every gateway stream serving
+        the environment confirmed the adhered deployment, `active` once the
+        streams observed confirmed it. `waiting` lists what holds the API in
+        transition. `environment` tells whether an adhesion there would be
+        the environment's first, and what that one needs.
+
+        `transition` does not mean that those gateways answer 503. A
+        gateway that received the blocking stub, or that holds the bound
+        routes without a lease, answers 503 on them; one still at an
+        earlier revision (`behind_target`) may serve the routes as they
+        were before the adhesion. So, for each API that adheres, the first
+        one in the environment and every later one: take the gateways the
+        API's traffic reaches out of traffic, adhere, check on each gateway
+        that will serve it that it applied the target revision under plans,
+        and only then give it traffic back. A traffic node out of the
+        streams' view needs that check by the operator.
+
+        `active` says that the streams observed confirmed the deployment's
+        revision. It does not say that each of them applied a later change
+        of access: for a revocation, check the access generation the
+        gateways confirmed.
+      tags: [APIs]
+      x-fuseone-permission: apis:read
+      responses:
+        "200":
+          description: The adhesion state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiAdhesionResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    post:
+      operationId: adhereApi
+      summary: Deploy an API under its plans in an environment
+      description: |
+        Deploys the API's definition to the environment in plans mode and
+        records its adhesion there, in one publication. Every gateway that
+        applies this deployment decides the calls to its routes by its
+        plans; until a gateway does, see the adhesion state for what it
+        serves. Every deployment of the API there is checked against its
+        plans. Adhering again redeploys.
+
+        The deployment serves the latest revision of each plan published or
+        deprecated when it is made. A plan published or revised later is
+        served from the next deployment; a closed plan stops at once.
+
+        The environment's first adhesion activates plans there. It needs
+        `plan_activation:write` as well, and `unlisted_nodes_retired`: the
+        operator's statement that traffic nodes out of the gateways' view
+        were taken out of traffic. It is refused with 409 and code
+        `GATEWAYS_NOT_READY` while a connected gateway serves the
+        environment without enforcing plans, or through a control plane
+        that records no streams; `details` lists them. Setting
+        `offline_window_seconds` also needs `plan_activation:write`, and
+        is recorded only with the adhesion.
+
+        An API whose configuration would bypass its plans, or that still
+        has legacy access there, is refused with 409 and code
+        `ADHESION_REFUSED`; `details` lists each blocker.
+      tags: [APIs]
+      x-fuseone-permission: apis:write
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AdhereApiRequest"
+      responses:
+        "200":
+          description: The API, adhered, and its state.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ApiAdhesionResultResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "422":
+          $ref: "#/components/responses/Unprocessable"
+        "500":
+          $ref: "#/components/responses/InternalError"
   /apis/{id}/plans:
     parameters:
       - $ref: "#/components/parameters/EnvironmentHeader"
@@ -4145,12 +4251,32 @@ components:
         draft: {$ref: "#/components/schemas/PlanRules"}
         latest_revision:
           type: [integer, "null"]
-          description: The revision a deployment serves; null before the first.
+          description: >-
+            The latest frozen revision of the plan's rules, which a next
+            deployment serves; null before the first. An environment serves
+            the revision its deployment froze, given in deployments.
         version: {type: integer, minimum: 1}
         offer_version: {type: integer}
         created_at: {$ref: "#/components/schemas/Timestamp"}
         updated_at: {$ref: "#/components/schemas/Timestamp"}
         closed_at: {$ref: "#/components/schemas/Timestamp"}
+        deployments:
+          type: array
+          description: >-
+            The environments whose deployment of the API, in plans mode,
+            serves the plan, with the revision each serves; empty once the
+            plan is closed. Publishing a revision changes none of them until
+            the API is deployed again. They are read with the plan: a
+            deployment, promotion or rollback that changes them gives the
+            plan a new version, so a condition on an earlier read, such as
+            the If-Match of a close, fails with 412.
+          items:
+            type: object
+            additionalProperties: false
+            required: [environment_id, revision]
+            properties:
+              environment_id: {type: string, format: uuid}
+              revision: {type: integer, minimum: 1}
     PlanResponse:
       type: object
       required: [data]
@@ -4331,6 +4457,75 @@ components:
       type: object
       properties:
         reason: {type: string, maxLength: 255}
+    AdhesionWait:
+      type: object
+      required: [data_plane, reason]
+      properties:
+        data_plane:
+          type: string
+          description: The gateway, by name; empty when no gateway serves the environment.
+        reason:
+          type: string
+          enum: [no_serving_node, legacy_gateway, behind_target, no_lease, undeclared_control_plane]
+    PlansEnvironment:
+      type: object
+      required: [adhered_apis, offline_window_accepted, offline_window_seconds, not_ready]
+      properties:
+        adhered_apis:
+          type: integer
+          description: The APIs that adhered there. With none, the next adhesion activates plans.
+        offline_window_accepted: {type: boolean}
+        offline_window_seconds:
+          type: [integer, "null"]
+        not_ready:
+          type: array
+          description: The connected gateways that would hold an activation.
+          items: {$ref: "#/components/schemas/AdhesionWait"}
+    ApiAdhesion:
+      type: object
+      required: [state, target_revision, waiting, environment]
+      properties:
+        state:
+          type: string
+          enum: [none, transition, active]
+        target_revision:
+          type: integer
+          description: The configuration revision of the API's routes.
+        waiting:
+          type: array
+          items: {$ref: "#/components/schemas/AdhesionWait"}
+        environment: {$ref: "#/components/schemas/PlansEnvironment"}
+    ApiAdhesionResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ApiAdhesion"}
+    ApiAdhesionResult:
+      allOf:
+        - $ref: "#/components/schemas/ApiAdhesion"
+        - type: object
+          required: [activated]
+          properties:
+            activated:
+              type: boolean
+              description: Whether this adhesion activated plans in the environment.
+    ApiAdhesionResultResponse:
+      type: object
+      required: [data]
+      properties:
+        data: {$ref: "#/components/schemas/ApiAdhesionResult"}
+    AdhereApiRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        unlisted_nodes_retired:
+          type: boolean
+          description: For an activation, the operator's statement that traffic nodes out of the gateways' view were taken out of traffic.
+        offline_window_seconds:
+          type: integer
+          minimum: 300
+          maximum: 86400
+          description: How long a gateway may serve the API's plans without the control plane, from 5 minutes to 24 hours.
     GatewayResourceBody:
       type: object
       description: |

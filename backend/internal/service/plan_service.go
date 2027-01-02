@@ -196,6 +196,17 @@ func (s *PlanService) ListPlans(ctx context.Context, api uuid.UUID) ([]model.Pla
 	return s.repo.ListPlans(ctx, api)
 }
 
+// GetServedPlan reads a plan with where it is served and at which
+// revision, in one consistent read.
+func (s *PlanService) GetServedPlan(ctx context.Context, id uuid.UUID) (*model.Plan, error) {
+	return s.repo.GetServedPlan(ctx, id)
+}
+
+// ListServedPlans reads an API's plans with where each is served.
+func (s *PlanService) ListServedPlans(ctx context.Context, api uuid.UUID) ([]model.Plan, error) {
+	return s.repo.ListServedPlans(ctx, api)
+}
+
 // UpdateOffer changes what the portal shows: no rule, no revision, no access.
 func (s *PlanService) UpdateOffer(ctx context.Context, id uuid.UUID, ifMatch int64, o repository.PlanOffer) (*model.Plan, error) {
 	if o.Characteristics == nil {
@@ -376,6 +387,11 @@ func (s *PlanService) RequestSubscription(ctx context.Context, actor uuid.UUID, 
 	}
 	var id uuid.UUID
 	err := s.repo.Tx(ctx, func(tx pgx.Tx) error {
+		// The environment before the plan, as its removal takes them: a
+		// removal in flight is waited for, and then refuses the request.
+		if err := s.repo.LockSubscriptionEnvironment(ctx, tx, in.Environment); err != nil {
+			return err
+		}
 		p, err := s.repo.GetPlan(ctx, tx, in.Plan, "FOR SHARE")
 		if err != nil {
 			return err

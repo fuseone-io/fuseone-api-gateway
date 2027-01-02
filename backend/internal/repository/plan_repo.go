@@ -93,6 +93,19 @@ func PlanError(err error) error {
 	return err
 }
 
+// LockSubscriptionEnvironment takes the environment a subscription is
+// requested for (FOR KEY SHARE, as the subscription's reference would),
+// before the plan: an environment's removal takes the environment first,
+// then the plans it serves. One removed is refused as the reference is.
+func (r *PlanRepository) LockSubscriptionEnvironment(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
+	var found bool
+	err := tx.QueryRow(ctx, `SELECT true FROM environments WHERE id = $1 FOR KEY SHARE`, env).Scan(&found)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return &PlanStateError{Constraint: "plan_subscriptions_environment_id_fkey", Message: "the environment does not exist"}
+	}
+	return err
+}
+
 // PlanQuerier runs a statement in a pool or in a transaction.
 type PlanQuerier interface {
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
@@ -251,6 +264,62 @@ func (r *PlanRepository) ListPlans(ctx context.Context, api uuid.UUID) ([]model.
 	var out []model.Plan
 	for rows.Next() {
 		p, err := scanPlan(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *p)
+	}
+	return out, rows.Err()
+}
+
+// servedColumn is, for a plan read from plans, the environments whose
+// deployment in plans mode serves it, with the revision each serves; none
+// once it is closed. Read in the statement that reads the plan, it goes
+// with the plan's version: a change of it advances the version (see
+// advancePlanVersions). It starts from the plan's API, so that it reads that
+// API's deployments and their pairs by index, not the pairs of every API.
+const servedColumn = `(SELECT COALESCE(jsonb_agg(jsonb_build_object('environment_id', d.environment_id,
+		'revision', dp.revision) ORDER BY d.environment_id), '[]'::jsonb)
+	FROM api_deployment_plans dp JOIN api_deployments d ON d.id = dp.api_deployment_id
+	WHERE dp.plan_id = plans.id AND d.api_definition_id = plans.api_definition_id
+		AND d.auth_mode = 'plans' AND plans.status <> 'closed')`
+
+func scanServedPlan(row pgx.Row) (*model.Plan, error) {
+	var p model.Plan
+	var characteristics, served []byte
+	err := row.Scan(&p.ID, &p.APIDefinitionID, &p.Slug, &p.Security, &p.Status, &p.Validation, &p.Name,
+		&p.Description, &characteristics, &p.Position, &p.Draft, &p.LatestRevision, &p.Version,
+		&p.OfferVersion, &p.CreatedAt, &p.UpdatedAt, &p.ClosedAt, &served)
+	if err != nil {
+		return nil, noRows(err)
+	}
+	if err := json.Unmarshal(characteristics, &p.Characteristics); err != nil {
+		return nil, err
+	}
+	deployments := []model.PlanDeployment{}
+	if err := json.Unmarshal(served, &deployments); err != nil {
+		return nil, err
+	}
+	p.Deployments = &deployments
+	return &p, nil
+}
+
+// GetServedPlan reads a plan with where it is served, in one statement.
+func (r *PlanRepository) GetServedPlan(ctx context.Context, id uuid.UUID) (*model.Plan, error) {
+	return scanServedPlan(r.pool.QueryRow(ctx, `SELECT `+planColumns+`, `+servedColumn+` FROM plans WHERE id = $1`, id))
+}
+
+// ListServedPlans reads an API's plans with where each is served, in one statement.
+func (r *PlanRepository) ListServedPlans(ctx context.Context, api uuid.UUID) ([]model.Plan, error) {
+	rows, err := r.pool.Query(ctx, `SELECT `+planColumns+`, `+servedColumn+` FROM plans
+		WHERE api_definition_id = $1 ORDER BY position, slug`, api)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []model.Plan{}
+	for rows.Next() {
+		p, err := scanServedPlan(rows)
 		if err != nil {
 			return nil, err
 		}
