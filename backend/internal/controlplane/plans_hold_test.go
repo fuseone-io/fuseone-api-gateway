@@ -149,3 +149,90 @@ func TestAStreamWithoutAConfirmedLeaseIsNotHeld(t *testing.T) {
 		t.Fatalf("got %v", m)
 	}
 }
+
+func TestAHeldRevisionGetsItsLeaseWhenTheProjectionLandsLate(t *testing.T) {
+	e, fp := startPlans(t, func(s *Server) { s.MaxHold = 300 * time.Millisecond })
+	msgs, _ := confirmedStream(t, e, fp)
+
+	fp.set(pendingAt(8, 3))
+	_ = e.hub.Changed(context.Background(), e.envID)
+	drain(t, msgs)
+	if m := nextMsg(t, msgs, "the revision after the longest wait"); m.Revision != 8 || m.Lease != nil {
+		t.Fatalf("got %v", m)
+	}
+	fp.set(variantAt(8, 4))
+	_ = e.hub.Changed(context.Background(), e.envID)
+	m := nextMsg(t, msgs, "the pair once projected")
+	if m.Revision != 8 || m.AccessGeneration != 4 {
+		t.Fatalf("got %v", m)
+	}
+	wantLease(t, m.Lease, e.envID, 8, 4, leaseNow)
+}
+
+func TestARevocationWrittenWhileHeldGoesOutWithItsProjection(t *testing.T) {
+	e, fp := startPlans(t, nil)
+	msgs, _ := confirmedStream(t, e, fp)
+
+	fp.set(pendingAt(8, 3))
+	_ = e.hub.Changed(context.Background(), e.envID)
+	drain(t, msgs)
+	// A key revoked meanwhile: one more generation to project, the
+	// same served one.
+	v := pendingAt(8, 3)
+	v.State.Desired = 5
+	fp.set(v)
+	_ = e.hub.Changed(context.Background(), e.envID)
+	noMsg(t, msgs, 200*time.Millisecond, "a held revision")
+
+	fp.set(variantAt(8, 5))
+	landed := time.Now()
+	_ = e.hub.Changed(context.Background(), e.envID)
+	m := nextMsg(t, msgs, "the projected revocation")
+	if took := time.Since(landed); took > time.Second {
+		t.Fatalf("the revocation took %v once projected", took)
+	}
+	if m.Revision != 8 || m.AccessGeneration != 5 {
+		t.Fatalf("got %v", m)
+	}
+	wantLease(t, m.Lease, e.envID, 8, 5, leaseNow)
+}
+
+func TestANewStreamInheritsNoHold(t *testing.T) {
+	e, fp := startPlans(t, nil)
+	msgs, _ := confirmedStream(t, e, fp)
+	fp.set(pendingAt(8, 3))
+	_ = e.hub.Changed(context.Background(), e.envID)
+	drain(t, msgs)
+
+	// Another stream of the same gateway confirmed nothing of its own.
+	c, _ := e.dataPlane(t, "edge-1", true)
+	stream, _ := watchPlans(t, c)
+	if m := nextMsg(t, messages(t, stream), "first"); m.Revision != 8 || m.Lease != nil {
+		t.Fatalf("got %v", m)
+	}
+	noMsg(t, msgs, 200*time.Millisecond, "the held revision on the first stream")
+}
+
+func TestAHeldRevisionWhoseLeaseTheLastReadWithdrawsStaysHeld(t *testing.T) {
+	e, fp := startPlans(t, nil)
+	msgs, _ := confirmedStream(t, e, fp)
+	fp.set(pendingAt(8, 3))
+	_ = e.hub.Changed(context.Background(), e.envID)
+	drain(t, msgs)
+
+	// Projected, but the read right before sending finds a later write.
+	fp.set(variantAt(8, 4))
+	moved := grantable(9, 4)
+	moved.Desired = 5
+	fp.setState(moved)
+	_ = e.hub.Changed(context.Background(), e.envID)
+	noMsg(t, msgs, 300*time.Millisecond, "a revision without its lease, or a renewal of the pair left")
+
+	fp.set(variantAt(9, 5))
+	_ = e.hub.Changed(context.Background(), e.envID)
+	m := nextMsg(t, msgs, "the newest pair")
+	if m.Revision != 9 || m.AccessGeneration != 5 {
+		t.Fatalf("got %v", m)
+	}
+	wantLease(t, m.Lease, e.envID, 9, 5, leaseNow)
+}

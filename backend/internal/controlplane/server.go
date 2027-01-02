@@ -478,15 +478,18 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		}
 		// Initial send, a new pair, or recovery after a withheld grant.
 		// In the last case retry only when a first lease can go with it.
-		if grant {
-			release("converged")
-		} else {
-			release("sent without a lease")
-		}
+		// A held revision whose lease the last read withdraws (a later
+		// write moved the state) stays held: nothing is sent, recorded or
+		// renewed, and the notice of that write decides again.
+		kept := false
 		err = transmit(msg, true, func() bool {
 			if msg.Lease != nil {
 				if st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID); err != nil || !sameGrant(v.State, st) {
 					msg.Lease = nil
+					if !heldSince.IsZero() && time.Since(heldSince) < s.maxHold() && live.plan.leased && live.plan.confirmed {
+						kept = true
+						return false
+					}
 				}
 			}
 			if same && msg.Lease == nil {
@@ -497,6 +500,14 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		})
 		if err != nil {
 			return err
+		}
+		if kept {
+			return nil
+		}
+		if msg.Lease != nil {
+			release("converged")
+		} else {
+			release("sent without a lease")
 		}
 		if !same || msg.Lease != nil {
 			sentPlan, sentHash, sentAny, leased = v.State, digest, true, msg.Lease != nil
