@@ -1361,3 +1361,121 @@ describe("plans console: key management reads its subscription from the panel", 
     await click(await screen.findByRole("button", { name: "keys.done" }))
   })
 })
+
+describe("review 91d2e84: each key list belongs to one opening", () => {
+  const manage = async () => click(await screen.findByRole("button", { name: "keys.manage" }))
+  const done = async () => click(screen.getByRole("button", { name: "keys.done" }))
+  const refresh = async () => act(async () => { await usePlansStore.getState().load("a1") })
+  const noKeyActions = () => {
+    expect(screen.queryByRole("button", { name: "keys.revoke" })).toBeNull()
+    expect(screen.queryByRole("button", { name: "keys.rotate" })).toBeNull()
+  }
+  const startPending = async () => {
+    serve({ subs: [sub()] })
+    const first = Promise.withResolvers<PlanKey[]>()
+    vi.mocked(api.listPlanKeys).mockReturnValueOnce(first.promise)
+    render(<ApiPlansPage />)
+    await manage()
+    expect(screen.getByText("keys.manageTitle")).toBeTruthy()
+    noKeyActions()
+    return first
+  }
+
+  for (const [status, message] of [[403, "keys.forbidden"], [503, "keys.failed"]] as const) {
+    it(`recovers from a ${status} on keys by reopening without reloading subscriptions`, async () => {
+      serve({ subs: [sub()] })
+      vi.mocked(api.listPlanKeys).mockRejectedValueOnce(new ApiError("request failed", status))
+        .mockResolvedValueOnce([key({ hint: "new2" })])
+      render(<ApiPlansPage />)
+      await manage()
+      expect(await screen.findByText(message)).toBeTruthy()
+      noKeyActions()
+      expect(usePlansStore.getState().errors.subscriptions).toBeUndefined()
+      expect(usePlansStore.getState().subscriptions).toEqual([sub()])
+      await done()
+      await manage()
+      expect(await screen.findByText("…new2")).toBeTruthy()
+      expect(screen.queryByText(message)).toBeNull()
+      expect(screen.getByRole("button", { name: "keys.rotate" })).toBeTruthy()
+      expect(screen.getByRole("button", { name: "keys.revoke" })).toBeTruthy()
+      expect(api.listPlanKeys).toHaveBeenCalledTimes(2)
+      expect(api.listPlanSubscriptions).toHaveBeenCalledTimes(1)
+    })
+  }
+
+  it("keeps a denial after the previous opening succeeds late for the same ID", async () => {
+    const first = await startPending()
+    await done()
+    vi.mocked(api.listPlanKeys).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await manage()
+    expect(await screen.findByText("keys.forbidden")).toBeTruthy()
+    await act(async () => { first.resolve([key({ hint: "old1" })]) })
+    expect(screen.queryByText("…old1")).toBeNull()
+    expect(screen.getByText("keys.forbidden")).toBeTruthy()
+    noKeyActions()
+  })
+
+  it("keeps the new key list after the previous opening is denied late", async () => {
+    const first = await startPending()
+    await done()
+    vi.mocked(api.listPlanKeys).mockResolvedValueOnce([key({ hint: "new2" })])
+    await manage()
+    expect(await screen.findByText("…new2")).toBeTruthy()
+    await act(async () => { first.reject(new ApiError("forbidden", 403)) })
+    expect(screen.queryByText("keys.forbidden")).toBeNull()
+    expect(screen.getByText("…new2")).toBeTruthy()
+    expect(screen.getByRole("button", { name: "keys.rotate" })).toBeTruthy()
+  })
+
+  it("drops pending keys when subscriptions are denied, even if the panel recovers first", async () => {
+    const first = await startPending()
+    vi.mocked(api.listPlanSubscriptions).mockRejectedValueOnce(new ApiError("forbidden", 403))
+    await refresh()
+    expect(screen.getByText("subscriptions.forbidden")).toBeTruthy()
+    expect(screen.queryByText("keys.manageTitle")).toBeNull()
+    await refresh()
+    expect(screen.getByRole("button", { name: "keys.manage" })).toBeTruthy()
+    await act(async () => { first.resolve([key({ hint: "old1" })]) })
+    expect(screen.queryByText("keys.manageTitle")).toBeNull()
+    expect(screen.queryByText("…old1")).toBeNull()
+    expect(api.listPlanKeys).toHaveBeenCalledTimes(1)
+  })
+
+  it("drops a pending key list across sessions even when the new session manages the same ID", async () => {
+    const first = await startPending()
+    await act(async () => {
+      window.dispatchEvent(new StorageEvent("storage", { key: "session_id", oldValue: "A", newValue: "B" }))
+    })
+    expect(screen.queryByText("keys.manageTitle")).toBeNull()
+    vi.mocked(api.listPlanKeys).mockResolvedValueOnce([key({ hint: "new2" })])
+    await manage()
+    expect(await screen.findByText("…new2")).toBeTruthy()
+    await act(async () => { first.resolve([key({ hint: "old1" })]) })
+    expect(screen.queryByText("…old1")).toBeNull()
+    expect(screen.getByText("…new2")).toBeTruthy()
+    expect(api.listPlanKeys).toHaveBeenCalledTimes(2)
+  })
+
+  it("honors a pause while keys load and does not refetch keys on each panel refresh", async () => {
+    const first = await startPending()
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ status: "paused", version: 2 })])
+    await refresh()
+    await act(async () => { first.resolve([key({ hint: "new2" })]) })
+    expect(screen.getByText("…new2")).toBeTruthy()
+    expect(screen.queryByRole("button", { name: "keys.rotate" })).toBeNull()
+    vi.mocked(api.listPlanSubscriptions).mockResolvedValueOnce([sub({ version: 3 })])
+    await refresh()
+    expect(screen.getByRole("button", { name: "keys.rotate" })).toBeTruthy()
+    expect(api.listPlanKeys).toHaveBeenCalledTimes(1)
+    expect(api.issuePlanKey).not.toHaveBeenCalled()
+  })
+
+  it("distinguishes both key read failures in each language", () => {
+    for (const messages of [en, ptBR]) {
+      const { forbidden, failed } = messages.apiPlans.keys
+      expect(forbidden.trim()).not.toBe("")
+      expect(failed.trim()).not.toBe("")
+      expect(forbidden).not.toBe(failed)
+    }
+  })
+})
