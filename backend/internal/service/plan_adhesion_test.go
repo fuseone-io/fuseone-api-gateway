@@ -173,12 +173,13 @@ func TestANewAPIMustNotSitUnderABroaderRoute(t *testing.T) {
 	}
 	for _, r := range broader {
 		v := view(map[string]map[string]string{"routes": {"x": r}})
-		if got := codes(verifyAdhesion(v, "svc", true)); !slices.Equal(got, []string{BlockBroaderRoute}) {
+		if got := codes(verifyAdhesion(v, "svc", true)); !slices.Equal(got, []string{BlockOverlappingRoute}) {
 			t.Errorf("%s: %v", r, got)
 		}
-		// An API already deployed there keeps the routing it had.
-		if bs := verifyAdhesion(v, "svc", false); len(bs) != 0 {
-			t.Errorf("%s on a deployed API: %v", r, bs)
+		// An API already deployed there is refused as well: the route
+		// would serve its calls without its plans.
+		if got := codes(verifyAdhesion(v, "svc", false)); !slices.Equal(got, []string{BlockOverlappingRoute}) {
+			t.Errorf("%s on a deployed API: %v", r, got)
 		}
 	}
 	apart := []string{
@@ -507,7 +508,7 @@ func TestAdheringANewAPIUnderABroaderRouteIsRefused(t *testing.T) {
 	f.must(err)
 	api := f.api(`[]`)
 	_, err = f.svc.Adhere(f.ctx, api.ID, f.env, &f.admin)
-	if got := refusedCodes(t, err); !slices.Equal(got, []string{BlockBroaderRoute}) {
+	if got := refusedCodes(t, err); !slices.Equal(got, []string{BlockOverlappingRoute}) {
 		t.Fatalf("codes %v", got)
 	}
 	if f.routes() != 1 {

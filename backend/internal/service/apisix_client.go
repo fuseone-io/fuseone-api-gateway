@@ -112,6 +112,11 @@ func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Read
 type GatewayError struct {
 	Status  int
 	Message string
+	// Code names a refusal of the gateway store the caller can act on,
+	// such as OVERLAPPING_ROUTE; "" for any other.
+	Code string
+	// Details of a refusal by Code, when it has any.
+	Details any
 }
 
 func (e *GatewayError) Error() string {

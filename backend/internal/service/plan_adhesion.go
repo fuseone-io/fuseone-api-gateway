@@ -40,9 +40,10 @@ const (
 	BlockIdentityWrite = "identity_write"
 	BlockSharedCache   = "shared_cache"
 	BlockLocalReply    = "local_reply"
-	// A route of another API, or of none, already serving a path of a new
-	// API.
-	BlockBroaderRoute = "broader_route"
+	// A route of another API, or of none, that the gateway's router could
+	// select for a call of the API: a path equal, broader or narrower, with
+	// hosts and methods in common, whatever its priority.
+	BlockOverlappingRoute = "overlapping_route"
 	// A route that reaches the API's service without the binding its
 	// publication writes: it would serve the API without plans.
 	BlockUnboundRoute = "unbound_route"
@@ -77,6 +78,26 @@ func (e *AdhesionRefusedError) Error() string {
 }
 
 func (e *AdhesionRefusedError) Unwrap() error { return ErrAdhesionRefused }
+
+// ErrRouteOverlap: a change would leave a route that the gateway could
+// select for a call of an API protected by plans, in place of the API's
+// own. The error is a *RouteOverlapError.
+var ErrRouteOverlap = errors.New("a route overlaps a route of an API protected by plans")
+
+// RouteOverlapError names each overlapping route.
+type RouteOverlapError struct {
+	Blockers []AdhesionBlocker
+}
+
+func (e *RouteOverlapError) Error() string {
+	parts := make([]string, 0, len(e.Blockers))
+	for _, b := range e.Blockers {
+		parts = append(parts, b.Resource)
+	}
+	return ErrRouteOverlap.Error() + ": " + strings.Join(parts, ", ")
+}
+
+func (e *RouteOverlapError) Unwrap() error { return ErrRouteOverlap }
 
 // The key header of P1 and the identity headers the gateway sets from the
 // selected subscription.
@@ -366,7 +387,7 @@ func verifyAPI(v repository.AdhesionView, serviceID string, newAPI, settled bool
 		for _, r := range own {
 			for _, o := range others {
 				if covers(o, r) {
-					add(BlockBroaderRoute, "routes/"+o.ID)
+					add(BlockOverlappingRoute, "routes/"+o.ID)
 				}
 			}
 		}
