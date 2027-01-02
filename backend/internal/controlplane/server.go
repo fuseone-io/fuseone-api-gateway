@@ -97,6 +97,16 @@ type Server struct {
 	RenewEvery time.Duration
 	// MaxVariantBytes bounds a plans snapshot as sent; 0: the default.
 	MaxVariantBytes int
+	// MaxHold bounds how long a revision waits for its projection; 0:
+	// the default.
+	MaxHold time.Duration
+}
+
+func (s *Server) maxHold() time.Duration {
+	if s.MaxHold > 0 {
+		return s.MaxHold
+	}
+	return DefaultMaxHold
 }
 
 func (s *Server) maxVariant() int {
@@ -339,10 +349,42 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 	// Only Watch reads these. The matching report state lives under turn.
 	var sentPlan repository.LeaseState
 	var sentHash [sha256.Size]byte
+	var sentProtection [32]byte
 	sentAny, leased := false, false
 	renew := time.NewTimer(time.Hour)
 	renew.Stop()
 	defer renew.Stop()
+	// A revision held for its projection (see holds): since when, and the
+	// timer that ends the longest wait.
+	var heldSince time.Time
+	hold := time.NewTimer(time.Hour)
+	hold.Stop()
+	defer hold.Stop()
+	release := func(why string) {
+		if heldSince.IsZero() {
+			return
+		}
+		s.logger.Info("plans revision released", zap.String("name", dp.Name),
+			zap.String("environment", dp.EnvironmentSlug), zap.String("why", why),
+			zap.Duration("held", time.Since(heldSince)))
+		heldSince = time.Time{}
+		hold.Stop()
+	}
+	// confirmed tells, under the stream's turn, whether this stream
+	// confirmed the lease it was sent.
+	confirmed := func() (bool, error) {
+		select {
+		case live.turn <- struct{}{}:
+		case <-sub.Kicked():
+			return false, status.Errorf(codes.PermissionDenied, "certificate of %s revoked", dp.Name)
+		case <-live.gone:
+			return false, status.Error(codes.Unavailable, "stream no longer recorded: open a new one")
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+		defer func() { <-live.turn }()
+		return live.plan.leased && live.plan.confirmed, nil
+	}
 
 	// A tick also checks the full variant: a missing row, changed bytes or
 	// an over-budget snapshot must not extend a previous lease. A notice
@@ -369,6 +411,35 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		grant := v.Complete && v.Revision == v.State.ConfigRevision && v.State.Grantable() == nil
 		if same && (!grant || leased && !tick) {
 			return nil
+		}
+		// A revision published while the projection is pending would go
+		// without a lease, and the stream would serve nothing under plans
+		// until the next one. When this stream confirmed the lease of the
+		// pair it serves, the plan kinds are those of that pair and
+		// nothing that protects a call changed, that pair still stands
+		// for the revision: hold it until configuration, generation and
+		// lease can go together, for at most maxHold. Nothing is renewed,
+		// sent or recorded meanwhile; the served lease keeps its deadline.
+		if !same && !grant && holds(v, sentPlan, sentProtection, sentAny && leased) {
+			ok, err := confirmed()
+			if err != nil {
+				return err
+			}
+			if ok {
+				if heldSince.IsZero() {
+					heldSince = time.Now()
+					hold.Reset(s.maxHold())
+					s.logger.Info("plans revision held until its projection", zap.String("name", dp.Name),
+						zap.String("environment", dp.EnvironmentSlug), zap.Int64("revision", v.Revision),
+						zap.Int64("serving", sentPlan.ConfigRevision), zap.Int64("generation", sentPlan.Materialized))
+				}
+				if time.Since(heldSince) < s.maxHold() {
+					return nil
+				}
+				s.logger.Warn("plans revision held past the longest wait: sent without a lease",
+					zap.String("name", dp.Name), zap.String("environment", dp.EnvironmentSlug),
+					zap.Int64("revision", v.Revision), zap.Duration("held", time.Since(heldSince)))
+			}
 		}
 		config, err := prepare(newSnapshot(repository.ConfigSnapshot{Revision: v.Revision, JSON: v.JSON}))
 		if err != nil {
@@ -407,10 +478,18 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		}
 		// Initial send, a new pair, or recovery after a withheld grant.
 		// In the last case retry only when a first lease can go with it.
+		// A held revision whose lease the last read withdraws (a later
+		// write moved the state) stays held: nothing is sent, recorded or
+		// renewed, and the notice of that write decides again.
+		kept := false
 		err = transmit(msg, true, func() bool {
 			if msg.Lease != nil {
 				if st, err := s.Plans.LeaseState(ctx, dp.EnvironmentID); err != nil || !sameGrant(v.State, st) {
 					msg.Lease = nil
+					if !heldSince.IsZero() && time.Since(heldSince) < s.maxHold() && live.plan.leased && live.plan.confirmed {
+						kept = true
+						return false
+					}
 				}
 			}
 			if same && msg.Lease == nil {
@@ -422,8 +501,17 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 		if err != nil {
 			return err
 		}
+		if kept {
+			return nil
+		}
+		if msg.Lease != nil {
+			release("converged")
+		} else {
+			release("sent without a lease")
+		}
 		if !same || msg.Lease != nil {
 			sentPlan, sentHash, sentAny, leased = v.State, digest, true, msg.Lease != nil
+			sentProtection = v.Protection
 			if !tick {
 				renew.Reset(s.renewEvery(sentPlan.WindowSeconds))
 			}
@@ -465,6 +553,10 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 				if err := sendPlans(false); err != nil {
 					return err
 				}
+			}
+		case <-hold.C:
+			if err := sendPlans(false); err != nil {
+				return err
 			}
 		case <-renew.C:
 			if err := sendPlans(true); err != nil {

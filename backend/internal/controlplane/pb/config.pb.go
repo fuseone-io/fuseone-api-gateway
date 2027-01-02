@@ -146,6 +146,11 @@ type ConfigSnapshot struct {
 	// To a stream that announced "api-plans" only: a first lease for exactly
 	// this snapshot (environment, revision and access generation), absent when
 	// none can be granted. Use it only once this snapshot is applied.
+	// A revision published while the access projection is pending, which
+	// changes nothing that protects a call, reaches a stream holding a
+	// confirmed lease only with its lease, once the projection lands (at
+	// most a few seconds; past that, without one). Meanwhile the stream
+	// keeps what it serves, and its lease keeps its deadline.
 	Lease *AccessLease `protobuf:"bytes,6,opt,name=lease,proto3" json:"lease,omitempty"`
 	// To a stream that announced "api-plans" only, alone: a renewal of the
 	// lease of what this stream confirmed. Such a message carries no
