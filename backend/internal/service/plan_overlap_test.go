@@ -52,6 +52,11 @@ func TestARouteThatCanServeACallOfTheAPIIsAnOverlap(t *testing.T) {
 		// hosts in common
 		{ownList, `{"id":"x","uri":"/orders/*","hosts":["*.example"]}`},
 		{ownList, `{"id":"x","uri":"/orders/*","host":"API.example"}`},
+		// any '*' starts a suffix, as the router reads it: '*' alone is
+		// any host
+		{ownList, `{"id":"x","uri":"/orders/*","hosts":["*"]}`},
+		{ownList, `{"id":"x","uri":"/orders/*","hosts":["*example"]}`},
+		{ownList, `{"id":"x","uri":"/orders/*","hosts":["*.EXAMPLE"]}`},
 		// no path at all: nothing tells it apart
 		{ownList, `{"id":"x","hosts":["api.example"]}`},
 	}
@@ -77,6 +82,7 @@ func TestRoutesTheRouterTellsApartAreNoOverlap(t *testing.T) {
 		{ownList, `{"id":"x","uri":"/orders/*","methods":["DELETE"]}`},
 		{ownList, `{"id":"x","uri":"/orders/*","hosts":["other.example"]}`},
 		{ownList, `{"id":"x","uri":"/orders/*","hosts":["*.api.example"]}`},
+		{ownList, `{"id":"x","uri":"/orders/*","hosts":["*api.example"]}`},
 		{ownList, `{"id":"x","uri":"/orders/*","service_id":"elsewhere"}`},
 		{ownPrefix, `{"id":"x","uri":"/order"}`},
 		{ownPrefix, `{"id":"x","uri":"/ordersx/*"}`},
