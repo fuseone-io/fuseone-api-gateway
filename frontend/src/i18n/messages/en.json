@@ -3379,7 +3379,22 @@
         "undeclared_control_plane": "served by a control plane that records no streams"
       },
       "activated": "Plans activated in this environment",
-      "adhered": "API deployed under its plans"
+      "adhered": "API deployed under its plans",
+      "blocked": "This configuration keeps the API from being protected by its plans here. Change or remove what is listed first; nothing is changed for you:",
+      "blockers": {
+        "overlapping_route": "another route can serve calls of this API without its plans",
+        "unbound_route": "a route reaches this API's service outside its deployment",
+        "route_match": "the route no longer matches as the API's deployment wrote it",
+        "competing_authentication": "another authentication runs on this API's calls",
+        "identity_write": "a plugin can rewrite the key or the consumer's identity",
+        "shared_cache": "a shared cache can answer calls of different subscribers",
+        "local_reply": "a plugin answers before the plan decides",
+        "offline_window": "the environment's offline window was not accepted",
+        "legacy_portal_plans": "legacy portal plans are still attached",
+        "legacy_subscriptions": "legacy subscriptions are still open",
+        "bound_consumers": "consumers are still bound to the API's service",
+        "keyless_plans": "more than one keyless plan is published"
+      }
     },
     "plans": {
       "title": "Plans",

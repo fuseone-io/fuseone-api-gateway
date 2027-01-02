@@ -22,7 +22,7 @@ import {
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { usePlansStore } from "@/stores/plans-store"
-import type { AdhereRequest, AdhesionWait } from "@/types/plans"
+import type { AdhereRequest, AdhesionBlocker, AdhesionWait } from "@/types/plans"
 
 const STATE_CLASS: Record<string, string> = {
   none: "bg-slate-500/15 text-slate-600 border-slate-500/30",
@@ -31,6 +31,13 @@ const STATE_CLASS: Record<string, string> = {
 }
 
 const DEFAULT_WINDOW = 900
+
+// The blockers the console names; any other is shown by its code.
+const BLOCKER_CODES = new Set([
+  "overlapping_route", "unbound_route", "route_match", "competing_authentication", "identity_write",
+  "shared_cache", "local_reply", "offline_window", "legacy_portal_plans", "legacy_subscriptions",
+  "bound_consumers", "keyless_plans",
+])
 
 // The API's adhesion to its plans in the active environment. The
 // environment's first adhesion activates plans there: it needs the
@@ -52,7 +59,11 @@ export function AdhesionCard() {
   const seconds = Number(windowSeconds)
   const windowValid = Number.isInteger(seconds) && seconds >= 300 && seconds <= 86400
   const held = activation && env.not_ready.length > 0
-  const ready = !held && (!activation || retired) && (!needsWindow || windowValid)
+  const blockers = adhesion.blockers ?? []
+  const ready = !held && blockers.length === 0 && (!activation || retired) && (!needsWindow || windowValid)
+
+  const blocker = (b: AdhesionBlocker) =>
+    `${b.resource}: ${BLOCKER_CODES.has(b.code) ? t(`adhesion.blockers.${b.code}`) : b.code}`
 
   const reason = (w: AdhesionWait) => `${w.data_plane || t("adhesion.noGateway")}: ${t(`adhesion.reasons.${w.reason}`)}`
 
@@ -95,6 +106,18 @@ export function AdhesionCard() {
           {activation ? t("adhesion.activate") : t("adhesion.adhere")}
         </Button>
       </CardHeader>
+      {blockers.length > 0 && (
+        <CardContent>
+          <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">
+            <p className="font-medium">{t("adhesion.blocked")}</p>
+            <ul className="mt-1 space-y-0.5">
+              {blockers.map((b) => (
+                <li key={`${b.code}-${b.resource}`}>{blocker(b)}</li>
+              ))}
+            </ul>
+          </div>
+        </CardContent>
+      )}
       {adhesion.waiting.length > 0 && (
         <CardContent>
           <p className="text-xs font-medium text-muted-foreground">{t("adhesion.waiting")}</p>
