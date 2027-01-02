@@ -56,6 +56,29 @@ info:
     a revision it refuses. Global policies are platform flows on the
     FuseOne Gateway; they are not part of version 1.0.
 
+    **APIs protected by plans.** Where an API adhered to its plans, no
+    other route may be one the gateway's router could select for a call of
+    that API: a path equal to one of its routes, broader or narrower
+    (prefixes, parameters, a route without a path), with hosts in common
+    (a route's own, or else its service's) and methods in common, whatever
+    its priority. Where it is unsure, routes overlap. Routes the router
+    tells apart (disjoint hosts or methods, paths that cannot meet) and
+    other environments are not concerned, nor are environments where no
+    API adhered. Every write is held to it, whatever writes it: a gateway
+    resource's creation, change, import or restore, another API's
+    deployment, promotion or rollback, an adhesion. A write refused for it
+    is answered with 409 and code `OVERLAPPING_ROUTE`, `details` naming
+    each overlapping route, and leaves the configuration as it was. A
+    write to a route an API's deployment holds is answered with 409 and
+    code `ROUTE_BOUND_TO_PLANS`, and one to the legacy access of such an
+    API with `PLANS_DEPENDENCY`: they change with the API's deployment.
+    An overlap committed before this rule is listed in the API's adhesion
+    state (`blockers`); while it lasts, every change of the environment's
+    configuration is refused but one that removes some overlap and adds
+    none. Nothing is removed or reprioritized automatically. Key
+    revocations, subscription pauses and closures, and plan closures are
+    not held back.
+
     **Versions.** Plans and applications carry a strong `ETag`, their
     version. A change to one needs `If-Match` with its current `ETag`:
     without it the request is refused with 428, and with another one with
@@ -859,9 +882,13 @@ paths:
         A draft with a field of the wrong type for deployment returns
         422 with code `INVALID_DEFINITION`.
         Where the API adhered to its plans, a definition that would bypass
-        them (an authentication of its own, a shared cache, a local reply)
-        is refused with 409 and code `ADHESION_REFUSED`; `details` lists
-        each blocker as a code and the resource it was found in.
+        them (an authentication of its own, a shared cache, a local reply,
+        a route overlapping another's) is refused with 409 and code
+        `ADHESION_REFUSED`; `details` lists each blocker as a code and the
+        resource it was found in. Any API's deployment that would leave a
+        route overlapping one of an API protected by plans there is refused
+        with 409 and code `OVERLAPPING_ROUTE` (see APIs protected by
+        plans).
       tags: [APIs]
       x-fuseone-permission: apis:write
       responses:
@@ -924,7 +951,10 @@ paths:
         the environment confirmed the adhered deployment, `active` once the
         streams observed confirmed it. `waiting` lists what holds the API in
         transition. `environment` tells whether an adhesion there would be
-        the environment's first, and what that one needs.
+        the environment's first, and what that one needs. `blockers` lists
+        what keeps the API from being protected as the environment's
+        configuration is committed now: every blocker once it adhered, the
+        overlapping routes its adhesion would be refused for before.
 
         `transition` does not mean that those gateways answer 503. A
         gateway that received the blocking stub, or that holds the bound
@@ -987,7 +1017,8 @@ paths:
 
         An API whose configuration would bypass its plans, or that still
         has legacy access there, is refused with 409 and code
-        `ADHESION_REFUSED`; `details` lists each blocker.
+        `ADHESION_REFUSED`; `details` lists each blocker. An API deployed
+        there before is refused an overlapping route as a new one is.
       tags: [APIs]
       x-fuseone-permission: apis:write
       requestBody:
@@ -4495,6 +4526,28 @@ components:
           type: array
           items: {$ref: "#/components/schemas/AdhesionWait"}
         environment: {$ref: "#/components/schemas/PlansEnvironment"}
+        blockers:
+          type: array
+          description: What keeps the API from being protected by its plans as committed there now.
+          items: {$ref: "#/components/schemas/AdhesionBlocker"}
+    AdhesionBlocker:
+      type: object
+      required: [code, resource]
+      properties:
+        code:
+          type: string
+          description: |
+            `overlapping_route`: another route the router could select for
+            a call of the API. `unbound_route`, `route_match`: a route of
+            the API outside its deployment's form. `competing_authentication`,
+            `identity_write`, `shared_cache`, `local_reply`: configuration
+            the API's calls run with. `offline_window`,
+            `legacy_portal_plans`, `legacy_subscriptions`,
+            `bound_consumers`, `keyless_plans`: the environment's or the
+            API's state. Other codes may be added.
+        resource:
+          type: string
+          description: Where it was found, such as `routes/catch-all`; never a setting's value.
     ApiAdhesionResponse:
       type: object
       required: [data]
