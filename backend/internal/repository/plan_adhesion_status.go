@@ -17,6 +17,15 @@ import (
 // generation, and leases.
 const CapabilityAPIPlans = "api-plans"
 
+// CapabilityCacheStartRefuse: the stream's gateway refuses to start from
+// its cache without the control plane (--control-plane-cache-start=refuse).
+// Each stream tells it: a restart with another mode announces none.
+const CapabilityCacheStartRefuse = "cache-start-refuse"
+
+// CacheErrorPrefix starts the error a gateway reports when it could
+// neither write its cache nor remove an earlier one.
+const CacheErrorPrefix = "cache:"
+
 // The state of an API's adhesion in an environment.
 const (
 	// AdhesionNone: the API did not adhere there.
@@ -42,6 +51,11 @@ const (
 	WaitNoLease = "no_lease"
 	// A control plane that records no streams serves it.
 	WaitUndeclaredControlPlane = "undeclared_control_plane"
+	// It enforces plans but may start from its cache without the
+	// control plane (--control-plane-cache-start=serve).
+	WaitOfflineStart = "offline_start_allowed"
+	// It reported an earlier configuration left in its cache.
+	WaitCacheUnsafe = "cache_unsafe"
 )
 
 // AdhesionWait is a gateway (a data plane by name; none for
@@ -94,6 +108,10 @@ func (r *ApiDeploymentRepository) AdhesionStatus(ctx context.Context, api, env u
 			why = WaitUndeclaredControlPlane
 		case !slices.Contains(g.caps, CapabilityAPIPlans):
 			why = WaitLegacyGateway
+		case !slices.Contains(g.caps, CapabilityCacheStartRefuse):
+			why = WaitOfflineStart
+		case g.cacheUnsafe:
+			why = WaitCacheUnsafe
 		case g.applied == nil || *g.applied < st.TargetRevision:
 			why = WaitBehindTarget
 		case g.lease == nil || *g.lease < st.TargetRevision:
@@ -121,6 +139,8 @@ type servingGateway struct {
 	caps     []string
 	applied  *int64
 	lease    *int64
+	// It reported an earlier configuration left in its cache.
+	cacheUnsafe bool
 }
 
 // servingGateways reads the gateways serving env through q: the live
@@ -129,10 +149,10 @@ type servingGateway struct {
 // not count.
 func servingGateways(ctx context.Context, q AdhesionQuerier, env uuid.UUID) ([]servingGateway, error) {
 	args := pgx.NamedArgs{"env": env, "ttl": StreamTTL.Seconds()}
-	rows, err := q.Query(ctx, `SELECT d.name, TRUE, s.capabilities, s.applied_revision, s.confirmed_lease_revision
+	rows, err := q.Query(ctx, `SELECT d.name, TRUE, s.capabilities, s.applied_revision, s.confirmed_lease_revision, s.cache_unsafe
 		FROM data_plane_streams s JOIN data_planes d ON d.id = s.data_plane_id
 		WHERE s.environment_id = @env AND d.revoked_at IS NULL AND `+openStream+`
-		UNION ALL SELECT d.name, FALSE, '{}'::text[], NULL, NULL FROM data_planes d
+		UNION ALL SELECT d.name, FALSE, '{}'::text[], NULL, NULL, FALSE FROM data_planes d
 		WHERE d.environment_id = @env AND d.revoked_at IS NULL AND d.stream_id <> ''
 			AND d.last_seen_at >= NOW() - make_interval(secs => @ttl)
 			AND NOT EXISTS (SELECT 1 FROM data_plane_streams s WHERE s.data_plane_id = d.id AND s.stream_id::text = d.stream_id)
@@ -144,7 +164,7 @@ func servingGateways(ctx context.Context, q AdhesionQuerier, env uuid.UUID) ([]s
 	var out []servingGateway
 	for rows.Next() {
 		var g servingGateway
-		if err := rows.Scan(&g.name, &g.recorded, &g.caps, &g.applied, &g.lease); err != nil {
+		if err := rows.Scan(&g.name, &g.recorded, &g.caps, &g.applied, &g.lease, &g.cacheUnsafe); err != nil {
 			return nil, err
 		}
 		out = append(out, g)

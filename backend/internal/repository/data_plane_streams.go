@@ -243,7 +243,8 @@ func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, 
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
 	args := pgx.NamedArgs{"stream": rep.Stream, "dp": rep.DataPlane, "env": rep.Environment,
 		"instance": rep.Instance, "addr": rep.Addr, "ttl": r.ttl(), "with_id": rep.WithID,
-		"serving": rep.Applied.Serving, "refused": rep.Applied.Refused, "lease": rep.Lease}
+		"serving": rep.Applied.Serving, "refused": rep.Applied.Refused, "lease": rep.Lease,
+		"cache_unsafe": cacheUnsafe(rep.Applied.Errors)}
 	var sent, applied *int64
 	var refused int64
 	var current bool
@@ -285,7 +286,7 @@ func (r *StreamRepository) Report(ctx context.Context, rep StreamReport) (bool, 
 	}
 	if _, err := tx.Exec(ctx, `UPDATE data_plane_streams s SET applied_revision = @serving::bigint,
 			refused_revision = @refused::bigint, reported_at = NOW(), reported_with_id = @with_id::boolean,
-			confirmed_lease_revision = NULLIF(@lease::bigint, 0),
+			confirmed_lease_revision = NULLIF(@lease::bigint, 0), cache_unsafe = @cache_unsafe::boolean,
 			progress_at = CASE WHEN @with_id::boolean AND s.sent_revision > 0 AND s.sent_revision = @serving::bigint
 				AND (@refused::bigint = 0 OR @refused::bigint < @serving::bigint)
 				THEN NOW() ELSE s.progress_at END
@@ -381,7 +382,7 @@ func (r *StreamRepository) Capabilities(ctx context.Context, env uuid.UUID) (*Ca
 	}
 	rows, err = tx.Query(ctx, `SELECT s.data_plane_id, s.form, s.capabilities, s.version, s.sent_revision,
 			s.applied_revision, s.refused_revision, s.reported_at, s.reported_with_id, s.opened_at, s.seen_at,
-			s.progress_at, i.seen_at, i.hostname, i.capabilities, `+liveInstance+`
+			s.progress_at, i.seen_at, i.hostname, i.capabilities, `+liveInstance+`, s.cache_unsafe
 		FROM data_plane_streams s JOIN control_plane_instances i ON i.instance_id = s.instance_id
 		WHERE s.environment_id = @env AND s.closed_at IS NULL ORDER BY s.opened_at, s.stream_id`, args)
 	if err != nil {
@@ -391,7 +392,7 @@ func (r *StreamRepository) Capabilities(ctx context.Context, env uuid.UUID) (*Ca
 		var s capStream
 		if err := rows.Scan(&s.DataPlane, &s.Form, &s.Capabilities, &s.Version, &s.SentRevision,
 			&s.AppliedRevision, &s.RefusedRevision, &s.ReportedAt, &s.ReportedWithID, &s.OpenedAt, &s.SeenAt,
-			&s.ProgressAt, &s.InstanceSeenAt, &s.InstanceHost, &s.InstanceCaps, &s.InstanceLive); err != nil {
+			&s.ProgressAt, &s.InstanceSeenAt, &s.InstanceHost, &s.InstanceCaps, &s.InstanceLive, &s.CacheUnsafe); err != nil {
 			rows.Close()
 			return nil, err
 		}

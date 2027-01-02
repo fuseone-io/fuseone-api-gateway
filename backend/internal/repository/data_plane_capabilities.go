@@ -43,6 +43,7 @@ const (
 	ReasonFilteredForm             = "filtered_form"
 	ReasonRefused                  = "refused"
 	ReasonIncompatibleControlPlane = "incompatible_control_plane"
+	ReasonCacheUnsafe              = "cache_unsafe"
 )
 
 // ScopeObservedStreams: ok speaks of the streams the registry sees. A
@@ -133,13 +134,21 @@ type capStream struct {
 	InstanceCaps    []string
 	// The instance's own presence: stopped, or past the TTL, is not live.
 	InstanceLive bool
+	// Its gateway reported an earlier configuration left in its cache.
+	CacheUnsafe bool
+}
+
+// cacheUnsafe tells whether a report's errors say that an earlier
+// configuration remains in the gateway's cache.
+func cacheUnsafe(errors []string) bool {
+	return slices.ContainsFunc(errors, func(e string) bool { return strings.HasPrefix(e, CacheErrorPrefix) })
 }
 
 var stateRank = map[string]int{StateOK: 0, StatePending: 1, StateUnknown: 2, StateDegraded: 3}
 
 func reasonState(reason string) string {
 	switch reason {
-	case ReasonFilteredForm, ReasonRefused, ReasonIncompatibleControlPlane:
+	case ReasonFilteredForm, ReasonRefused, ReasonIncompatibleControlPlane, ReasonCacheUnsafe:
 		return StateDegraded
 	case ReasonAwaitingConfirmation:
 		return StatePending
@@ -158,6 +167,11 @@ func (in capInput) streamState(s capStream) (string, string) {
 	// A refusal is current unless a later revision was served since.
 	if s.RefusedRevision > 0 && (s.AppliedRevision == nil || s.RefusedRevision >= *s.AppliedRevision) {
 		return StateDegraded, ReasonRefused
+	}
+	// What it confirmed does not hold: a start without the control
+	// plane could serve an earlier configuration.
+	if s.CacheUnsafe {
+		return StateDegraded, ReasonCacheUnsafe
 	}
 	for _, c := range in.Required {
 		if !slices.Contains(s.InstanceCaps, c) {

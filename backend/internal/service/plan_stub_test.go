@@ -326,7 +326,7 @@ func TestAnAdheredAPIIsActiveOnlyOnceItsGatewaysConfirmedIt(t *testing.T) {
 	}
 
 	s := newStatusStreams(f)
-	a, as := s.open("edge-a", repository.CapabilityAPIPlans)
+	a, as := s.open("edge-a", repository.CapabilityAPIPlans, repository.CapabilityCacheStartRefuse)
 	s.serve(a, as, target-1, target-1)
 	want(repository.AdhesionTransition, "edge-a:"+repository.WaitBehindTarget)
 	s.serve(a, as, target, 0)

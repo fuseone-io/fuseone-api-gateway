@@ -24,7 +24,9 @@ type PlansEnvironmentState struct {
 
 // PlansEnvironment reads env's plans state, in the publication in env
 // when ctx runs in one. A gateway holds an activation when it does not
-// announce plans or an earlier control plane serves it.
+// announce plans, may start from its cache without the control plane,
+// reported an earlier configuration left in its cache, or an earlier
+// control plane serves it.
 func (r *ApiDeploymentRepository) PlansEnvironment(ctx context.Context, env uuid.UUID) (PlansEnvironmentState, error) {
 	q := r.publicationQuerier(ctx, env)
 	st := PlansEnvironmentState{NotReady: []AdhesionWait{}}
@@ -46,6 +48,10 @@ func (r *ApiDeploymentRepository) PlansEnvironment(ctx context.Context, env uuid
 			st.NotReady = append(st.NotReady, AdhesionWait{DataPlane: g.name, Reason: WaitUndeclaredControlPlane})
 		case !slices.Contains(g.caps, CapabilityAPIPlans):
 			st.NotReady = append(st.NotReady, AdhesionWait{DataPlane: g.name, Reason: WaitLegacyGateway})
+		case !slices.Contains(g.caps, CapabilityCacheStartRefuse):
+			st.NotReady = append(st.NotReady, AdhesionWait{DataPlane: g.name, Reason: WaitOfflineStart})
+		case g.cacheUnsafe:
+			st.NotReady = append(st.NotReady, AdhesionWait{DataPlane: g.name, Reason: WaitCacheUnsafe})
 		}
 	}
 	return st, nil
