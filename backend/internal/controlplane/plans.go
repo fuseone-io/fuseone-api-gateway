@@ -79,6 +79,22 @@ func sameGrant(a, b repository.LeaseState) bool {
 		b.Materialized == a.Materialized && b.Incarnation == a.Incarnation
 }
 
+// DefaultMaxHold bounds how long a revision published while the access
+// projection is pending waits for it on a stream holding a confirmed
+// lease (see holds). A projection normally lands within about a second.
+const DefaultMaxHold = 5 * time.Second
+
+// holds tells whether v, published while its projection is pending, may
+// wait for it on a stream that leased sent: of the same generation row
+// and materialized generation (the plan kinds served are v's), and with
+// nothing that protects or restricts a call changed (v.Protection). An
+// adhesion, a path brought under plans or any access rule goes at once.
+func holds(v repository.PlanVariant, sent repository.LeaseState, protection [32]byte, leased bool) bool {
+	return leased && v.State.HasGeneration && v.State.Incarnation == sent.Incarnation &&
+		v.State.Materialized == sent.Materialized && v.Revision > sent.ConfigRevision &&
+		v.Protection == protection
+}
+
 // planStream is the snapshot that actually received a lease on this
 // stream, and its confirmation. Protected by the liveStream's turn.
 type planStream struct {

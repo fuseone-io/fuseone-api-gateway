@@ -5,6 +5,7 @@ package repository
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"reflect"
 
@@ -24,6 +25,10 @@ type PlanVariant struct {
 	JSON     json.RawMessage
 	State    LeaseState
 	Complete bool
+	// Protection is a digest of what in the variant can protect or
+	// restrict a call: every resource but those that only route
+	// (routingOnly), a route bound to a plan included.
+	Protection [32]byte
 }
 
 // PlanVariant reads env's plans variant in one read-only repeatable-read
@@ -70,16 +75,24 @@ func (r *PlanRepository) PlanVariant(ctx context.Context, env uuid.UUID) (PlanVa
 		return PlanVariant{}, err
 	}
 	defer rows.Close()
+	protection := sha256.New()
 	for rows.Next() {
 		var kind, id string
 		var value, real json.RawMessage
 		if err := rows.Scan(&kind, &id, &value, &real); err != nil {
 			return PlanVariant{}, err
 		}
+		bound := false
 		if kind == "routes" {
 			var use bool
-			if value, use = boundRoute(value, real); !use {
+			if value, use, bound = boundRoute(value, real); !use {
 				v.Complete = false
+			}
+		}
+		if bound || !routingOnly[kind] {
+			for _, part := range [][]byte{[]byte(kind), []byte(id), value} {
+				_, _ = protection.Write([]byte{byte(len(part) >> 24), byte(len(part) >> 16), byte(len(part) >> 8), byte(len(part))})
+				_, _ = protection.Write(part)
 			}
 		}
 		out[kind] = append(out[kind], value)
@@ -97,27 +110,36 @@ func (r *PlanRepository) PlanVariant(ctx context.Context, env uuid.UUID) (PlanVa
 			v.Complete = false
 		}
 	}
+	copy(v.Protection[:], protection.Sum(nil))
 	v.JSON, err = json.Marshal(out)
 	return v, err
 }
 
+// routingOnly are the kinds that only take a call somewhere: a change to
+// them (outside a route bound to a plan) neither protects nor restricts
+// one. Every other kind can: consumers, services, plugin configs, global
+// rules, platform flows, WAF profiles, lists, secrets, plugin metadata,
+// consumer groups and the plan kinds.
+var routingOnly = map[string]bool{"routes": true, "upstreams": true, "ssls": true, "protos": true, "stream_routes": true}
+
 // boundRoute is what a plans stream gets of a stored route and its bound
 // form (nil when none): the bound form when both carry one binding, the
-// stored one otherwise; false when they disagree.
-func boundRoute(stored, real json.RawMessage) (json.RawMessage, bool) {
+// stored one otherwise; false when they disagree. bound: either form
+// names a plan binding.
+func boundRoute(stored, real json.RawMessage) (_ json.RawMessage, use, bound bool) {
 	var s, r struct {
 		PlanBinding json.RawMessage `json:"plan_binding"`
 	}
 	if json.Unmarshal(stored, &s) != nil {
-		return stored, false
+		return stored, false, true
 	}
 	if real == nil {
-		return stored, s.PlanBinding == nil
+		return stored, s.PlanBinding == nil, s.PlanBinding != nil
 	}
 	if json.Unmarshal(real, &r) != nil || s.PlanBinding == nil || !sameResource(s.PlanBinding, r.PlanBinding) {
-		return stored, false
+		return stored, false, true
 	}
-	return real, true
+	return real, true, true
 }
 
 // Postgres jsonb can reorder object members and change whitespace. Keep
