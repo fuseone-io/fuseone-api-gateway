@@ -6,8 +6,11 @@ package repository
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -67,4 +70,101 @@ func (SnapshotRefusalTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, dat
 			flag.Store(true)
 		}
 	}
+}
+
+// Capacity levels of an environment's plans snapshot.
+const (
+	CapacityOK      = "ok"      // under 80% of the budget
+	CapacityWarning = "warning" // 80% or more
+	CapacityFull    = "full"    // at the budget or over it: growth is refused
+)
+
+// SnapshotCapacity is what an environment's plans snapshot measured last:
+// at its last write that could make it larger, or its last projection.
+type SnapshotCapacity struct {
+	StoredBytes  int64     `json:"stored_bytes"`
+	MessageBytes int64     `json:"message_bytes"`
+	BudgetBytes  int64     `json:"budget_bytes"`
+	MeasuredAt   time.Time `json:"measured_at"`
+}
+
+// used is the larger of both sizes, which the budget holds.
+func (c SnapshotCapacity) used() int64 { return max(c.StoredBytes, c.MessageBytes) }
+
+// FreeBytes is what growth may still take (0 at or over the budget).
+func (c SnapshotCapacity) FreeBytes() int64 { return max(c.BudgetBytes-c.used(), 0) }
+
+// Utilization is the fraction of the budget taken, 1 or more when full.
+func (c SnapshotCapacity) Utilization() float64 {
+	if c.BudgetBytes == 0 {
+		return 0
+	}
+	return float64(c.used()) / float64(c.BudgetBytes)
+}
+
+// Level is CapacityOK, CapacityWarning or CapacityFull.
+func (c SnapshotCapacity) Level() string {
+	switch {
+	case c.used() >= c.BudgetBytes:
+		return CapacityFull
+	case c.used()*5 >= c.BudgetBytes*4:
+		return CapacityWarning
+	}
+	return CapacityOK
+}
+
+// Reason names the size closest to the budget: "message" (what a data
+// plane receives) or "stored".
+func (c SnapshotCapacity) Reason() string {
+	if c.MessageBytes >= c.StoredBytes {
+		return "message"
+	}
+	return "stored"
+}
+
+// SnapshotCapacity reads env's capacity. An environment never measured
+// has none: zero sizes, a zero time.
+func (r *PlanRepository) SnapshotCapacity(ctx context.Context, env uuid.UUID) (SnapshotCapacity, error) {
+	c := SnapshotCapacity{BudgetBytes: PlanSnapshotBudget}
+	err := r.pool.QueryRow(ctx, `SELECT stored_bytes, message_bytes, checked_at FROM plan_snapshot_capacity
+		WHERE environment_id = $1`, env).Scan(&c.StoredBytes, &c.MessageBytes, &c.MeasuredAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return c, nil
+	}
+	return c, err
+}
+
+// ProjectionInput is what env's projection is made from: its desired
+// access generation and its configuration revision, each 0 when absent.
+func (r *PlanRepository) ProjectionInput(ctx context.Context, env uuid.UUID) (desired, revision int64, err error) {
+	err = r.pool.QueryRow(ctx, `SELECT COALESCE((SELECT desired FROM plan_access_generations WHERE environment_id = $1), 0),
+		COALESCE((SELECT revision FROM gateway_config_revisions WHERE environment_id = $1), 0)`, env).Scan(&desired, &revision)
+	return
+}
+
+// PlansSnapshotState is an environment's plans snapshot against its
+// budget, as the API shows it.
+type PlansSnapshotState struct {
+	BudgetBytes  int64   `json:"budget_bytes"`
+	StoredBytes  int64   `json:"stored_bytes"`
+	MessageBytes int64   `json:"message_bytes"`
+	FreeBytes    int64   `json:"free_bytes"`
+	Utilization  float64 `json:"utilization"`
+	// Level: ok under 80% of the budget, warning from 80%, full at the
+	// budget (a write that would make it larger is refused).
+	Level string `json:"level"`
+	// Reason names the size closest to the budget: message or stored.
+	Reason     string     `json:"reason"`
+	MeasuredAt *time.Time `json:"measured_at"`
+}
+
+// State is c as the API shows it.
+func (c SnapshotCapacity) State() PlansSnapshotState {
+	st := PlansSnapshotState{BudgetBytes: c.BudgetBytes, StoredBytes: c.StoredBytes, MessageBytes: c.MessageBytes,
+		FreeBytes: c.FreeBytes(), Utilization: math.Round(c.Utilization()*10000) / 10000, Level: c.Level(), Reason: c.Reason()}
+	if !c.MeasuredAt.IsZero() {
+		at := c.MeasuredAt
+		st.MeasuredAt = &at
+	}
+	return st
 }

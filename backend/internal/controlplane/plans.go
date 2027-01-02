@@ -5,6 +5,9 @@ package controlplane
 
 import (
 	"context"
+	"errors"
+	"math/rand/v2"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -117,6 +120,22 @@ func (p planStream) accepts(r *pb.ApplyReport) bool {
 type ProjectionStore interface {
 	PendingProjections(ctx context.Context) ([]uuid.UUID, error)
 	Project(ctx context.Context, env uuid.UUID) (int64, error)
+	// ProjectionInput moves with every write to env's access or
+	// configuration: its desired generation and configuration revision.
+	ProjectionInput(ctx context.Context, env uuid.UUID) (desired, revision int64, err error)
+	SnapshotCapacity(ctx context.Context, env uuid.UUID) (repository.SnapshotCapacity, error)
+}
+
+// MaxProjectionWait bounds the wait between two projections of an
+// environment over its budget.
+const MaxProjectionWait = time.Minute
+
+// overBudget is an environment whose projection was over the budget: what
+// it was made from, how many times in a row, and when to try again.
+type overBudget struct {
+	input    [2]int64
+	attempts int
+	next     time.Time
 }
 
 // PlanProjector keeps each environment's plan projection up with its
@@ -130,10 +149,26 @@ type PlanProjector struct {
 	// listing: the last error listing the pending environments, logged
 	// once until it changes or clears.
 	listing string
+	// over: environments over the budget, each retried on its own wait.
+	over map[uuid.UUID]*overBudget
+	// alerted: the capacity level last logged for an environment (see
+	// CapacityAlert).
+	alerted map[uuid.UUID]string
+	now     func() time.Time
+	// jitter is a wait of d at most and d/2 at least, random per replica.
+	jitter func(d time.Duration) time.Duration
 }
 
 func NewPlanProjector(store ProjectionStore, every time.Duration, logger *zap.Logger) *PlanProjector {
-	return &PlanProjector{store: store, every: every, logger: logger, failed: map[uuid.UUID]string{}}
+	rng := rand.New(rand.NewPCG(rand.Uint64(), rand.Uint64()))
+	var mu sync.Mutex
+	return &PlanProjector{store: store, every: every, logger: logger, failed: map[uuid.UUID]string{},
+		over: map[uuid.UUID]*overBudget{}, alerted: map[uuid.UUID]string{}, now: time.Now,
+		jitter: func(d time.Duration) time.Duration {
+			mu.Lock()
+			defer mu.Unlock()
+			return d/2 + time.Duration(rng.Int64N(int64(d/2)+1))
+		}}
 }
 
 // Run projects the pending environments every interval until ctx ends.
@@ -164,7 +199,28 @@ func (p *PlanProjector) once(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// Over the budget: again once the wait is over, or at once if
+		// what it is made from changed.
+		var input [2]int64
+		o := p.over[env]
+		if o != nil {
+			desired, revision, err := p.store.ProjectionInput(ctx, env)
+			input = [2]int64{desired, revision}
+			if err == nil && input == o.input && p.now().Before(o.next) {
+				continue
+			}
+			if err == nil && input != o.input {
+				o.attempts = 0
+			}
+		} else if desired, revision, err := p.store.ProjectionInput(ctx, env); err == nil {
+			input = [2]int64{desired, revision}
+		}
 		if _, err := p.store.Project(ctx, env); err != nil {
+			if errors.Is(err, repository.ErrProjectionTooLarge) {
+				p.wait(env, input, err)
+				continue
+			}
+			delete(p.over, env)
 			// Each failure once, until it changes or clears.
 			if p.failed[env] != err.Error() {
 				p.logger.Error("plan projection not stored", zap.String("environment", env.String()), zap.Error(err))
@@ -172,6 +228,57 @@ func (p *PlanProjector) once(ctx context.Context) {
 			}
 			continue
 		}
+		if p.over[env] != nil {
+			p.logger.Info("plan projection back within its budget", zap.String("environment", env.String()))
+		}
 		delete(p.failed, env)
+		delete(p.over, env)
+		p.alert(ctx, env)
 	}
+}
+
+// wait schedules the next projection of env, over its budget: the
+// interval, doubled at each attempt up to MaxProjectionWait, less a
+// random part.
+func (p *PlanProjector) wait(env uuid.UUID, input [2]int64, err error) {
+	o := p.over[env]
+	if o == nil {
+		o = &overBudget{}
+		p.over[env] = o
+	}
+	o.input = input
+	o.attempts++
+	d := p.every << min(o.attempts-1, 30)
+	if d <= 0 || d > MaxProjectionWait {
+		d = MaxProjectionWait
+	}
+	d = p.jitter(d)
+	o.next = p.now().Add(d)
+	p.logger.Error("plan projection not stored: over the budget", zap.String("environment", env.String()),
+		zap.Int("attempts", o.attempts), zap.Duration("next_in", d), zap.Error(err))
+	p.failed[env] = err.Error()
+	p.alerted[env] = "over"
+}
+
+// alert logs env's capacity when it reaches another level (see
+// repository.SnapshotCapacity.Level).
+func (p *PlanProjector) alert(ctx context.Context, env uuid.UUID) {
+	c, err := p.store.SnapshotCapacity(ctx, env)
+	if err != nil {
+		return
+	}
+	level := c.Level()
+	if p.alerted[env] == level {
+		return
+	}
+	p.alerted[env] = level
+	fields := []zap.Field{zap.String("environment", env.String()), zap.String("level", level),
+		zap.Int64("stored_bytes", c.StoredBytes), zap.Int64("message_bytes", c.MessageBytes),
+		zap.Int64("budget_bytes", c.BudgetBytes), zap.Int64("free_bytes", c.FreeBytes()),
+		zap.String("reason", c.Reason())}
+	if level == repository.CapacityOK {
+		p.logger.Info("plans snapshot back under 80% of its budget", fields...)
+		return
+	}
+	p.logger.Warn("plans snapshot near its budget", fields...)
 }

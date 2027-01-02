@@ -12,8 +12,11 @@ import (
 	"fmt"
 	"math"
 	"math/rand/v2"
+	"os"
 	"slices"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -292,6 +295,36 @@ func (f *planFixture) budgetEnv(slack int) (sub uuid.UUID) {
 	return sub
 }
 
+// [A20] An owner's reactivation brings back its keys: it is measured, and
+// refused only when they no longer fit.
+func TestAnOwnersReactivationIsMeasured(t *testing.T) {
+	f := newPlanFixture(t)
+	sub := f.budgetEnv(0)
+	var owner uuid.UUID
+	if err := f.pool.QueryRow(f.ctx, `SELECT a.owner_id FROM plan_subscriptions s
+		JOIN applications a ON a.id = s.application_id WHERE s.id = $1`, sub).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE users SET is_active = FALSE WHERE id = $1`, owner)
+	f.exec(`UPDATE users SET is_active = TRUE WHERE id = $1`, owner)
+	f.exec(`UPDATE users SET is_active = FALSE WHERE id = $1`, owner)
+	// Fill what the suspension freed; the message is then at the budget.
+	var n int
+	if err := f.pool.QueryRow(f.ctx, `SELECT length(value -> 'items' ->> 0) FROM gateway_resources
+		WHERE environment_id = $1 AND kind = 'lists' AND resource_id = 'pad'`, f.hml).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	_, m := f.budgetSizes(f.hml)
+	if err := f.pad(f.hml, n+budget-int(m)); err != nil {
+		t.Fatal(err)
+	}
+	if _, m := f.budgetSizes(f.hml); m != budget {
+		t.Fatalf("padded to %d", m)
+	}
+	_, err := f.pool.Exec(f.ctx, `UPDATE users SET is_active = TRUE WHERE id = $1`, owner)
+	overBudget(t, err)
+}
+
 // [A20] The budget is inclusive, to the byte, and counts the message: a
 // stored snapshot within it whose message is not is refused.
 func TestTheSnapshotBudgetIsExactToTheByte(t *testing.T) {
@@ -420,4 +453,99 @@ func TestTwoWritesNeverShareTheSameSlack(t *testing.T) {
 	if _, m := f.budgetSizes(f.hml); m > budget {
 		t.Fatalf("over the budget: %d", m)
 	}
+}
+
+// The cost of the budget's check at n subscriptions with a key each
+// (FUSEONE_BUDGET_COST=n): the measure alone, and a key's issuance and
+// revocation, each committed with its check.
+func TestMeasureTheSnapshotBudgetCost(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("FUSEONE_BUDGET_COST"))
+	if n <= 0 {
+		t.Skip("set FUSEONE_BUDGET_COST to the number of subscriptions")
+	}
+	f := newPlanFixture(t)
+	f.acceptWindow(f.hml)
+	owner := f.person("ana")
+	gold := f.plan(f.api, "gold", "api_key", "published")
+	f.deployPlans(f.api, f.hml, gold)
+	step := func(what, sql string, args ...any) {
+		start := time.Now()
+		f.exec(sql, args...)
+		t.Logf("%s: %v", what, time.Since(start))
+	}
+	step("applications", `INSERT INTO applications (slug, name, owner_id) SELECT 'app-' || i, 'app-' || i, $1 FROM generate_series(1, $2) i`, owner, n)
+	step("subscriptions", `INSERT INTO plan_subscriptions (api_definition_id, plan_id, application_id, environment_id)
+		SELECT $1, $2, a.id, $3 FROM applications a WHERE a.slug LIKE 'app-%'`, f.api, gold, f.hml)
+	step("accepted", `UPDATE plan_subscriptions SET status = 'accepted' WHERE plan_id = $1`, gold)
+	step("keys", `INSERT INTO plan_keys (subscription_id, verifier, hint)
+		SELECT id, 'sha256:v1:' || encode(sha256(convert_to(id::text, 'UTF8')), 'hex'), 'abcd' FROM plan_subscriptions WHERE plan_id = $1`, gold)
+	f.exec(`ANALYZE`)
+	s, m := f.budgetSizes(f.hml)
+	t.Logf("%d subscriptions: stored %d B, message %d B", n, s, m)
+
+	timed := func(what string, rounds int, fn func(i int)) {
+		var all []time.Duration
+		for i := range rounds {
+			start := time.Now()
+			fn(i)
+			all = append(all, time.Since(start))
+		}
+		slices.Sort(all)
+		t.Logf("%s: median %v, max %v (%d rounds)", what, all[len(all)/2], all[len(all)-1], rounds)
+	}
+	timed("measure", 10, func(int) { f.budgetSizes(f.hml) })
+	if os.Getenv("FUSEONE_BUDGET_EXPLAIN") != "" {
+		// The measure's inner plan, in the server's log.
+		conn, err := f.pool.Acquire(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{`LOAD 'auto_explain'`, `SET auto_explain.log_min_duration = 0`,
+			`SET auto_explain.log_analyze = on`, `SET auto_explain.log_nested_statements = on`,
+			`SELECT * FROM plan_snapshot_size('` + f.hml.String() + `')`, `RESET ALL`} {
+			if _, err := conn.Exec(f.ctx, q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		conn.Release()
+	}
+	subs := f.pool
+	var ids []uuid.UUID
+	rows, err := subs.Query(f.ctx, `SELECT id FROM plan_subscriptions WHERE plan_id = $1 LIMIT 20`, gold)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	var keys []uuid.UUID
+	timed("key issued, with its check", len(ids), func(i int) { keys = append(keys, f.key(ids[i])) })
+	timed("key revoked, with its check", len(keys), func(i int) {
+		f.exec(`UPDATE plan_keys SET revoked_at = NOW(), revoked_reason = 'x' WHERE id = $1`, keys[i])
+	})
+	timed("key issued, without the check", 10, func(i int) {
+		tx, err := f.pool.Begin(f.ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(f.ctx) //nolint:errcheck
+		if _, err := tx.Exec(f.ctx, `SET CONSTRAINTS ALL DEFERRED`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(f.ctx, `SELECT set_config('fuseone.plan_projection', 'on', true)`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.Exec(f.ctx, `INSERT INTO plan_keys (subscription_id, verifier, hint)
+			VALUES ($1, 'sha256:v1:' || encode(sha256(convert_to($2, 'UTF8')), 'hex'), 'abcd')`, ids[i], uuid.NewString()); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

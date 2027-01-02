@@ -1,6 +1,16 @@
+DROP TRIGGER IF EXISTS plan_snapshot_owner ON users;
+DROP TRIGGER IF EXISTS plan_snapshot_pairs ON api_deployment_plans;
+DROP TRIGGER IF EXISTS plan_snapshot_deployment ON api_deployments;
+DROP TRIGGER IF EXISTS plan_snapshot_plan ON plans;
+DROP TRIGGER IF EXISTS plan_snapshot_key ON plan_keys;
+DROP TRIGGER IF EXISTS plan_snapshot_key_new ON plan_keys;
+DROP TRIGGER IF EXISTS plan_snapshot_subscription ON plan_subscriptions;
+DROP TRIGGER IF EXISTS plan_snapshot_subscription_new ON plan_subscriptions;
 DROP TRIGGER IF EXISTS plan_snapshot_slug ON environments;
-DROP TRIGGER IF EXISTS plan_snapshot_config ON gateway_config_revisions;
-DROP TRIGGER IF EXISTS plan_snapshot_access ON plan_access_generations;
+DROP TRIGGER IF EXISTS plan_snapshot_bound ON plan_bound_routes;
+DROP TRIGGER IF EXISTS plan_snapshot_bound_new ON plan_bound_routes;
+DROP TRIGGER IF EXISTS plan_snapshot_resource ON gateway_resources;
+DROP TRIGGER IF EXISTS plan_snapshot_resource_new ON gateway_resources;
 DROP FUNCTION IF EXISTS plan_snapshot_check();
 DROP FUNCTION IF EXISTS plan_snapshot_budget();
 DROP TABLE IF EXISTS plan_snapshot_capacity;

@@ -135,20 +135,11 @@ type PlanProjection struct {
 	Kinds       map[string]map[string]json.RawMessage
 }
 
-// Check the exact encoded length of the object of resource arrays in
-// this transaction. Count the framing once. Stream each jsonb value
-// through the same JSON encoder used for gateway snapshots, so escaping,
-// empty arrays and separators are accounted for without a second full copy.
-func checkPlanSnapshotSize(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
-	n, err := planSnapshotBytes(ctx, tx, env, planProjectionBudget)
-	if err == nil && n > planProjectionBudget {
-		err = ErrProjectionTooLarge
-	}
-	return err
-}
-
-// planSnapshotBytes is that length, or any length past limit once the
-// count goes past it.
+// planSnapshotBytes is the exact encoded length of the object of resource
+// arrays in this transaction: the framing counted once, each jsonb value
+// streamed through the JSON encoder used for gateway snapshots, so
+// escaping, empty arrays and separators are accounted for without a second
+// full copy. Any length past limit once the count goes past it.
 func planSnapshotBytes(ctx context.Context, tx pgx.Tx, env uuid.UUID, limit int) (int, error) {
 	kinds := append(allKinds(), PlanKinds...)
 	empty := make(map[string][]json.RawMessage, len(kinds))
@@ -525,10 +516,17 @@ func (r *PlanRepository) storeProjection(ctx context.Context, p PlanProjection) 
 	}
 	// An empty projection must always be removable, even when the
 	// legacy-only snapshot is larger than the plans budget.
-	if len(p.Kinds["plan_manifests"]) != 0 {
-		if err := checkPlanSnapshotSize(ctx, tx, p.Environment); err != nil {
-			return false, err
-		}
+	n, err := planSnapshotBytes(ctx, tx, p.Environment, planProjectionBudget)
+	if err != nil {
+		return false, err
+	}
+	if len(p.Kinds["plan_manifests"]) != 0 && n > planProjectionBudget {
+		return false, ErrProjectionTooLarge
+	}
+	// What the environment holds now, for its capacity (last: the
+	// capacity row comes after the generation, as for every writer).
+	if _, err := tx.Exec(ctx, recordCapacity, p.Environment, n); err != nil {
+		return false, err
 	}
 	if _, err := tx.Exec(ctx, `UPDATE plan_access_generations SET materialized=$2, updated_at=NOW()
         WHERE environment_id=$1`, p.Environment, p.Generation); err != nil {
@@ -547,6 +545,16 @@ func (r *PlanRepository) storeProjection(ctx context.Context, p PlanProjection) 
 	}
 	return true, tx.Commit(ctx)
 }
+
+// recordCapacity records env's stored snapshot ($2 bytes) and its largest
+// message (migration 000077).
+const recordCapacity = `INSERT INTO plan_snapshot_capacity AS c (environment_id, stored_bytes, message_bytes)
+	SELECT e.id, $2, plan_message_len($2 + COALESCE((SELECT sum(GREATEST(b.value_bytes - g.value_bytes, 0))
+		FROM plan_bound_routes b JOIN gateway_resources g USING (environment_id, kind, resource_id)
+		WHERE b.environment_id = e.id), 0)::bigint, octet_length(e.slug))
+	FROM environments e WHERE e.id = $1
+	ON CONFLICT (environment_id) DO UPDATE SET stored_bytes = EXCLUDED.stored_bytes,
+		message_bytes = EXCLUDED.message_bytes, checked_at = NOW()`
 
 // planProjectionAttempts bounds Project's retries on a stale read.
 const planProjectionAttempts = 5

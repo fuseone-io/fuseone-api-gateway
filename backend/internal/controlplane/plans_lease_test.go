@@ -434,6 +434,14 @@ func (f *fakeProjections) PendingProjections(context.Context) ([]uuid.UUID, erro
 	return slices.Clone(f.pending), nil
 }
 
+func (f *fakeProjections) ProjectionInput(context.Context, uuid.UUID) (int64, int64, error) {
+	return 0, 0, nil
+}
+
+func (f *fakeProjections) SnapshotCapacity(context.Context, uuid.UUID) (repository.SnapshotCapacity, error) {
+	return repository.SnapshotCapacity{}, nil
+}
+
 func (f *fakeProjections) Project(_ context.Context, env uuid.UUID) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

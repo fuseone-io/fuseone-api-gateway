@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -20,6 +21,9 @@ type PlansEnvironmentState struct {
 	OfflineWindowAccepted bool           `json:"offline_window_accepted"`
 	OfflineWindowSeconds  *int           `json:"offline_window_seconds"`
 	NotReady              []AdhesionWait `json:"not_ready"`
+	// PlansSnapshot is the environment's plans snapshot against its
+	// budget, as last measured.
+	PlansSnapshot PlansSnapshotState `json:"plans_snapshot"`
 }
 
 // PlansEnvironment reads env's plans state, in the publication in env
@@ -30,14 +34,24 @@ type PlansEnvironmentState struct {
 func (r *ApiDeploymentRepository) PlansEnvironment(ctx context.Context, env uuid.UUID) (PlansEnvironmentState, error) {
 	q := r.publicationQuerier(ctx, env)
 	st := PlansEnvironmentState{NotReady: []AdhesionWait{}}
+	capacity := SnapshotCapacity{BudgetBytes: PlanSnapshotBudget}
+	var measured *time.Time
 	if err := q.QueryRow(ctx, `SELECT
 		(SELECT COUNT(*) FROM api_plan_adhesions WHERE environment_id = $1),
 		COALESCE((SELECT plans_offline_window_seconds IS NOT NULL AND plans_window_accepted_at IS NOT NULL
 			FROM environments WHERE id = $1), FALSE),
-		(SELECT plans_offline_window_seconds FROM environments WHERE id = $1)`, env).
-		Scan(&st.AdheredAPIs, &st.OfflineWindowAccepted, &st.OfflineWindowSeconds); err != nil {
+		(SELECT plans_offline_window_seconds FROM environments WHERE id = $1),
+		COALESCE((SELECT stored_bytes FROM plan_snapshot_capacity WHERE environment_id = $1), 0),
+		COALESCE((SELECT message_bytes FROM plan_snapshot_capacity WHERE environment_id = $1), 0),
+		(SELECT checked_at FROM plan_snapshot_capacity WHERE environment_id = $1)`, env).
+		Scan(&st.AdheredAPIs, &st.OfflineWindowAccepted, &st.OfflineWindowSeconds,
+			&capacity.StoredBytes, &capacity.MessageBytes, &measured); err != nil {
 		return PlansEnvironmentState{}, fmt.Errorf("reading the environment's plans: %w", err)
 	}
+	if measured != nil {
+		capacity.MeasuredAt = *measured
+	}
+	st.PlansSnapshot = capacity.State()
 	gateways, err := servingGateways(ctx, q, env)
 	if err != nil {
 		return PlansEnvironmentState{}, err

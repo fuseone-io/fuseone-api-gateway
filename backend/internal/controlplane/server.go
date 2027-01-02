@@ -11,9 +11,11 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/rand/v2"
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -100,6 +102,78 @@ type Server struct {
 	// MaxHold bounds how long a revision waits for its projection; 0:
 	// the default.
 	MaxHold time.Duration
+
+	// oversized: environments whose plans message was over the size a
+	// data plane takes, each read again only after its wait.
+	oversized sync.Map // uuid.UUID -> *oversize
+}
+
+// oversize is an environment's plans message found over the size a data
+// plane takes, for what state, how many times in a row, and until when
+// the replica does not read it again. Its streams share it.
+type oversize struct {
+	mu       sync.Mutex
+	state    repository.LeaseState
+	attempts int
+	next     time.Time
+}
+
+// oversizeWait is the wait after the attempt-th oversized read: 1 s
+// doubled each time, up to MaxProjectionWait, less a random part of this
+// replica's own.
+func oversizeWait(attempt int) time.Duration {
+	d := time.Second << min(attempt-1, 30)
+	if d <= 0 || d > MaxProjectionWait {
+		d = MaxProjectionWait
+	}
+	return d/2 + time.Duration(rand.Int64N(int64(d/2)+1))
+}
+
+// sameRead tells that b is the state a was read at: same revision,
+// generations and generation row.
+func sameRead(a, b repository.LeaseState) bool {
+	return a.ConfigRevision == b.ConfigRevision && a.Materialized == b.Materialized &&
+		a.Desired == b.Desired && a.Incarnation == b.Incarnation
+}
+
+// waitOversized tells whether env's plans message is to be left unread
+// now: found over the size at this same state, within its wait. A changed
+// state forgets it.
+func (s *Server) waitOversized(ctx context.Context, env uuid.UUID) bool {
+	o, ok := s.oversized.Load(env)
+	if !ok {
+		return false
+	}
+	st, err := s.Plans.LeaseState(ctx, env)
+	if err != nil {
+		return false
+	}
+	o.(*oversize).mu.Lock()
+	defer o.(*oversize).mu.Unlock()
+	if !sameRead(o.(*oversize).state, st) {
+		s.oversized.Delete(env)
+		return false
+	}
+	return time.Now().Before(o.(*oversize).next)
+}
+
+// tooLarge records env's message found over the size at state, and tells
+// the wait before it is read again.
+func (s *Server) tooLarge(env uuid.UUID, state repository.LeaseState) (int, time.Duration) {
+	v, _ := s.oversized.LoadOrStore(env, &oversize{})
+	o := v.(*oversize)
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	if !sameRead(o.state, state) {
+		o.state, o.attempts = state, 0
+	}
+	if time.Now().Before(o.next) {
+		return o.attempts, time.Until(o.next)
+	}
+	o.attempts++
+	d := oversizeWait(o.attempts)
+	o.next = time.Now().Add(d)
+	return o.attempts, d
 }
 
 func (s *Server) maxHold() time.Duration {
@@ -396,6 +470,9 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			}
 			return nil
 		}
+		if s.waitOversized(ctx, dp.EnvironmentID) {
+			return unavailable()
+		}
 		v, err := s.Plans.PlanVariant(ctx, dp.EnvironmentID)
 		if err != nil {
 			s.logger.Warn("reading the plans configuration", zap.String("environment", dp.EnvironmentSlug), zap.Error(err))
@@ -451,9 +528,11 @@ func (s *Server) Watch(req *pb.WatchRequest, stream pb.ConfigDiscovery_WatchServ
 			msg.Lease = leaseOf(v.State, dp.EnvironmentID)
 		}
 		if n := proto.Size(msg); n > s.maxVariant() {
+			attempts, wait := s.tooLarge(dp.EnvironmentID, v.State)
 			s.logger.Error("plans configuration not sent: over the size a data plane takes",
 				zap.String("environment", dp.EnvironmentSlug), zap.Int64("revision", v.Revision),
-				zap.Int("bytes", n), zap.Int("limit", s.maxVariant()))
+				zap.Int64("generation", v.State.Materialized), zap.Int("bytes", n), zap.Int("limit", s.maxVariant()),
+				zap.Int("attempts", attempts), zap.Duration("next_in", wait))
 			return unavailable()
 		}
 		digest := sha256.Sum256(config)

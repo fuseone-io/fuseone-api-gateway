@@ -118,4 +118,12 @@ func TestAWritePastThePlansBudgetIsAConflict(t *testing.T) {
 	}
 	// What shrinks it is never refused.
 	x.call("POST", "/plan-keys/"+first+"/revoke", admin, env, map[string]any{"reason": "budget"}, 200)
+
+	// The adhesion state shows the measure: near the budget, a warning.
+	st := x.call("GET", "/apis/"+api+"/adhesion", admin, env, nil, 200).data(t)
+	snap := st["environment"].(map[string]any)["plans_snapshot"].(map[string]any)
+	if snap["level"] != repository.CapacityWarning || snap["reason"] != "message" ||
+		snap["budget_bytes"] != float64(repository.PlanSnapshotBudget) || snap["free_bytes"].(float64) < 100 {
+		t.Fatalf("plans_snapshot %v", snap)
+	}
 }
