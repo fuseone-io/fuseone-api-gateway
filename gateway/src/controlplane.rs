@@ -26,7 +26,7 @@ use crate::config::Snapshot;
 use crate::engine::compile;
 use crate::metrics::metrics;
 use crate::plans::{Grant, Lease, Pair};
-use crate::provider::{publish, Compose, Store};
+use crate::provider::{publish_with, Compose, Store};
 use arc_swap::ArcSwap;
 use hyper_util::rt::TokioIo;
 use log::{error, info, warn};
@@ -1107,7 +1107,14 @@ impl Follower {
         let geoip = crate::geoip::installed();
         if self.served.as_ref() != Some(&snapshot) || geoip != self.geoip_built {
             self.revision += 1;
-            publish(&self.store, &snapshot, self.revision);
+            // The lease of the pair received goes in before the swap: a
+            // call never finds this plan set without it.
+            let (pair, lease) = (self.received_pair(), self.lease.clone());
+            publish_with(&self.store, &snapshot, self.revision, |built| {
+                if pair.is_some() && built.access.pair() == pair && built.access.ready() {
+                    built.access.install(lease);
+                }
+            });
             metrics().config_reloads.with_label_values(&["ok"]).inc();
             self.served = Some(snapshot);
             self.geoip_built = geoip;
@@ -4445,6 +4452,42 @@ mod tests {
             wait_for("the lease of generation 4", || {
                 grant(&store).is_some_and(|g| g.access_generation == 4)
             });
+        }
+
+        #[test]
+        fn a_new_generation_with_its_lease_is_never_served_without_it() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            // A reader the whole time, as calls in flight are: each
+            // whole plan set it sees already holds the lease of its pair.
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (store, stop) = (store.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut without = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let built = store.load();
+                        if built.access.ready() && built.access.lease().is_none() {
+                            without += 1;
+                        }
+                    }
+                    without
+                })
+            };
+            for generation in 4..40 {
+                cp.push(&call, leased(7, generation));
+                let r = cp.next_report();
+                assert_eq!((r.serving, r.confirmed_access_generation), (7, generation));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                reader.join().unwrap(),
+                0,
+                "a plan set was served without its lease"
+            );
         }
 
         #[test]
