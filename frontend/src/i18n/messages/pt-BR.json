@@ -3491,7 +3491,9 @@
       "replacedState": "Substituída",
       "activeUntil": "Ativa até {until}",
       "issuedFor": "Para a aplicação {application}, assinatura {subscription}.",
-      "unknownApplication": "(não lida)"
+      "unknownApplication": "(não lida)",
+      "forbidden": "Seu papel não pode ler as chaves desta assinatura.",
+      "failed": "Não foi possível ler as chaves."
     },
     "offer": {
       "description": "Como este plano aparece no portal do desenvolvedor.",
