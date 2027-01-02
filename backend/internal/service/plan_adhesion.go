@@ -241,14 +241,24 @@ type pluginHolder struct {
 // adhesion is refused an overlap as a new one is.
 func verifyAdhesion(v repository.AdhesionView, serviceID string, newAPI bool) []AdhesionBlocker {
 	_ = newAPI
-	return verifyAPI(v, serviceID, false)
+	return verifyAPIIn(v, serviceID, false, parseRoutes(v))
 }
 
 // verifyAdhered is verifyAdhesion for an API that adhered, after a write
 // outside its publication: every route of the API is bound, and each
 // stored stub still matches as its route does.
 func verifyAdhered(v repository.AdhesionView, serviceID string) []AdhesionBlocker {
-	out := verifyAPI(v, serviceID, true)
+	return verifyAdheredIn(v, serviceID, parseRoutes(v))
+}
+
+// verifyAdheredIn is verifyAdhered with the environment's routes parsed
+// once for every API checked in the same view.
+func verifyAdheredIn(v repository.AdhesionView, serviceID string, env *envRoutes) []AdhesionBlocker {
+	out := verifyAPIIn(v, serviceID, true, env)
+	seen := map[AdhesionBlocker]bool{}
+	for _, b := range out {
+		seen[b] = true
+	}
 	for _, id := range slices.Sorted(maps.Keys(v.Stubs)) {
 		real := v.Resources["routes"][id]
 		var r struct {
@@ -267,7 +277,8 @@ func verifyAdhered(v repository.AdhesionView, serviceID string) []AdhesionBlocke
 		want, err := repository.PlanStub(real, svc)
 		if err != nil || !sameJSONValue(want, v.Stubs[id]) {
 			b := AdhesionBlocker{Code: BlockRouteMatch, Resource: "routes/" + id}
-			if !slices.Contains(out, b) {
+			if !seen[b] {
+				seen[b] = true
 				out = append(out, b)
 			}
 		}
@@ -283,11 +294,43 @@ func sameJSONValue(a, b json.RawMessage) bool {
 	return reflect.DeepEqual(x, y)
 }
 
+// envRoutes are the routes of a view, parsed and indexed once.
+type envRoutes struct {
+	// by id
+	routes []adhesionRoute
+	index  *overlapIndex
+}
+
+func parseRoutes(v repository.AdhesionView) *envRoutes {
+	ids := slices.Sorted(maps.Keys(v.Resources["routes"]))
+	e := &envRoutes{routes: make([]adhesionRoute, 0, len(ids))}
+	for _, id := range ids {
+		var r adhesionRoute
+		if json.Unmarshal(v.Resources["routes"][id], &r) != nil {
+			continue
+		}
+		r.ID = id
+		e.routes = append(e.routes, r)
+	}
+	shapes := make([]routeShape, len(e.routes))
+	for i, r := range e.routes {
+		shapes[i] = shapeOf(r, v.Resources["services"])
+	}
+	e.index = newOverlapIndex(shapes)
+	return e
+}
+
 func verifyAPI(v repository.AdhesionView, serviceID string, settled bool) []AdhesionBlocker {
+	return verifyAPIIn(v, serviceID, settled, parseRoutes(v))
+}
+
+func verifyAPIIn(v repository.AdhesionView, serviceID string, settled bool, env *envRoutes) []AdhesionBlocker {
 	var out []AdhesionBlocker
+	seen := map[AdhesionBlocker]bool{}
 	add := func(code, resource string) {
 		b := AdhesionBlocker{Code: code, Resource: resource}
-		if !slices.Contains(out, b) {
+		if !seen[b] {
+			seen[b] = true
 			out = append(out, b)
 		}
 	}
@@ -332,21 +375,17 @@ func verifyAPI(v repository.AdhesionView, serviceID string, settled bool) []Adhe
 		raw, ok := v.Resources[kind][id]
 		return h, ok && json.Unmarshal(raw, &h) == nil
 	}
-	var own, others []adhesionRoute
-	for _, id := range sorted("routes") {
-		var r adhesionRoute
-		if json.Unmarshal(v.Resources["routes"][id], &r) != nil {
-			continue
-		}
-		r.ID = id
+	var own []int
+	mine := map[int]bool{}
+	for i, r := range env.routes {
 		boundHere := r.PlanBinding != nil && v.API != uuid.Nil && r.PlanBinding.APIID == v.API
 		if boundHere || (serviceID != "" && (r.Labels["_fuseone_api"] == serviceID || r.ServiceID == serviceID)) {
-			own = append(own, r)
-		} else {
-			others = append(others, r)
+			own = append(own, i)
+			mine[i] = true
 		}
 	}
-	for _, r := range own {
+	for _, i := range own {
+		r := env.routes[i]
 		// The deployment's own routes are labelled: its publication binds
 		// them. Once adhered, every route of the API is bound.
 		bound := r.PlanBinding != nil && r.PlanBinding.APIID == v.API
@@ -375,21 +414,16 @@ func verifyAPI(v repository.AdhesionView, serviceID string, settled bool) []Adhe
 	}
 	// Whether the API is new there or was deployed before, and whoever
 	// wrote the other route: the router could pick it for the API's calls.
-	if len(own) > 0 && len(others) > 0 {
-		shapes := make([]routeShape, len(others))
-		for i, o := range others {
-			shapes[i] = shapeOf(o, v.Resources["services"])
-		}
-		index := newOverlapIndex(shapes)
-		hit := map[int]bool{}
-		for _, r := range own {
-			for _, i := range index.meeting(shapeOf(r, v.Resources["services"])) {
-				hit[i] = true
+	hit := map[int]bool{}
+	for _, i := range own {
+		for _, j := range env.index.meeting(env.index.shapes[i]) {
+			if !mine[j] {
+				hit[j] = true
 			}
 		}
-		for _, i := range slices.Sorted(maps.Keys(hit)) {
-			add(BlockOverlappingRoute, "routes/"+others[i].ID)
-		}
+	}
+	for _, j := range slices.Sorted(maps.Keys(hit)) {
+		add(BlockOverlappingRoute, "routes/"+env.routes[j].ID)
 	}
 	return out
 }
@@ -486,9 +520,11 @@ func (s *ApiDefinitionService) checkAdhered(ctx context.Context, tx pgx.Tx, env 
 		if err != nil {
 			return err
 		}
-		if len(overlaps) < len(before) && !slices.ContainsFunc(overlaps, func(b AdhesionBlocker) bool {
-			return !slices.Contains(before, b)
-		}) {
+		was := map[AdhesionBlocker]bool{}
+		for _, b := range before {
+			was[b] = true
+		}
+		if len(overlaps) < len(before) && !slices.ContainsFunc(overlaps, func(b AdhesionBlocker) bool { return !was[b] }) {
 			return nil
 		}
 	}
@@ -510,10 +546,14 @@ func adheredBlockers(ctx context.Context, q repository.AdhesionQuerier, env uuid
 	if err != nil {
 		return nil, err
 	}
+	// The views share the environment's resources: parsed once.
+	routes := parseRoutes(views[0])
 	var blockers []AdhesionBlocker
+	seen := map[AdhesionBlocker]bool{}
 	for i, a := range adhered {
-		for _, b := range verifyAdhered(views[i], a.ServiceID) {
-			if (!overlapsOnly || b.Code == BlockOverlappingRoute) && !slices.Contains(blockers, b) {
+		for _, b := range verifyAdheredIn(views[i], a.ServiceID, routes) {
+			if (!overlapsOnly || b.Code == BlockOverlappingRoute) && !seen[b] {
+				seen[b] = true
 				blockers = append(blockers, b)
 			}
 		}
