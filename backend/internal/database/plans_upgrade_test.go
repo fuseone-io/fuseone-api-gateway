@@ -30,7 +30,7 @@ func legacyFingerprint(t *testing.T, pool *pgxpool.Pool) string {
 		(SELECT string_agg(to_jsonb(x)::text, ',' ORDER BY x.id) FROM subscriptions x),
 		(SELECT string_agg(to_jsonb(x)::text, ',' ORDER BY x.api_definition_id, x.plan_id) FROM api_plans x),
 		(SELECT string_agg(to_jsonb(x)::text, ',' ORDER BY x.subscription_id) FROM portal_credentials x),
-		(SELECT string_agg(to_jsonb(x)::text, ',' ORDER BY x.environment_id, x.kind, x.resource_id)
+		(SELECT string_agg((to_jsonb(x) - 'value_bytes')::text, ',' ORDER BY x.environment_id, x.kind, x.resource_id)
 			FROM gateway_resources x WHERE kind IN ('consumers', 'consumer_groups')),
 		(SELECT string_agg((to_jsonb(x) - 'auth_mode' - 'revision' - 'plan_settings_snapshot')::text, ',' ORDER BY x.id) FROM api_deployments x),
 		(SELECT string_agg(name || permissions::text, ',' ORDER BY name) FROM roles WHERE name NOT IN ('editor', 'viewer'))))`).Scan(&s)

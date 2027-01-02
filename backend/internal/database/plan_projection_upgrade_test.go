@@ -73,6 +73,11 @@ func TestPlanProjectionUpgradeAndBack(t *testing.T) {
 		t.Fatal("000070 changed the legacy model")
 	}
 
+	// The budget of 000077 measures deployment revisions: it goes first, and
+	// comes back last.
+	if err := runMigration(t, pool, snapshotBudgetMigration+".down.sql"); err != nil {
+		t.Fatalf("down of %s: %v", snapshotBudgetMigration, err)
+	}
 	down, err := migrations.FS.ReadFile(planProjectionMigration + ".down.sql")
 	if err != nil {
 		t.Fatal(err)
@@ -93,6 +98,9 @@ func TestPlanProjectionUpgradeAndBack(t *testing.T) {
 	up, _ := migrations.FS.ReadFile(planProjectionMigration + ".up.sql")
 	if _, err := pool.Exec(ctx, string(up)); err != nil {
 		t.Fatalf("up after down: %v", err)
+	}
+	if err := runMigration(t, pool, snapshotBudgetMigration+".up.sql"); err != nil {
+		t.Fatalf("up of %s: %v", snapshotBudgetMigration, err)
 	}
 }
 
