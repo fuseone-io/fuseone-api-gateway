@@ -52,6 +52,9 @@ type WatchRequest struct {
 	// enforces plans: it gets the plan kinds, their access generation and
 	// leases (ConfigSnapshot), and confirms the generation it applies
 	// (ApplyReport); without it, none of these.
+	// With "cache-start-refuse" its process refuses to start from its cache
+	// without the control plane (--control-plane-cache-start=refuse): only
+	// such a stream takes the traffic of an API adhered to its plans.
 	Capabilities  []string `protobuf:"bytes,5,rep,name=capabilities,proto3" json:"capabilities,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
@@ -323,7 +326,11 @@ type ApplyReport struct {
 	Error   string `protobuf:"bytes,3,opt,name=error,proto3" json:"error,omitempty"`
 	// What of the revision served could not be built, one line each, "route
 	// r1: script: ..." (the first 50): those resources answer 503 or are left
-	// out, the rest is served. Empty when all of it was built.
+	// out, the rest is served. Empty when all of it was built. A line
+	// starting "cache:" says instead that an earlier configuration remains
+	// in the cache, which could be neither replaced nor removed: a start
+	// without the control plane could serve it. A report with any line
+	// confirms no access generation.
 	Errors []string `protobuf:"bytes,4,rep,name=errors,proto3" json:"errors,omitempty"`
 	// The GeoIP database it uses, none if absent: the console tells data
 	// planes with an outdated database by it.

@@ -14,8 +14,12 @@ import (
 var stubMatch = []string{"id", "name", "desc", "uri", "uris", "host", "hosts", "methods", "vars",
 	"remote_addr", "remote_addrs", "priority", "status", "filter_func", "labels", "plan_binding"}
 
-// stubPlugins answer every call of a stub: no gateway reaches the API's
-// backend through it, with or without plans support.
+// stubPlugins are a second layer of a stub. A stub reaches nothing, so
+// fuseone-gw, of any version, compiles it as a route in error ("no
+// upstream") that stays in its router and answers each call with a plain
+// 503 before any plugin runs; this fault-injection abort answers 503 with
+// its body for a reader that would run a route's plugins without an
+// upstream. Either way no gateway reaches the API's backend through it.
 var stubPlugins = json.RawMessage(`{"fault-injection":{"abort":{"http_status":503,` +
 	`"body":"{\"error_msg\":\"this API needs a gateway that enforces plans\"}"}}}`)
 
@@ -23,8 +27,8 @@ var stubPlugins = json.RawMessage(`{"fault-injection":{"abort":{"http_status":50
 // matches what route matches (with its service's hosts when it names none)
 // and has no upstream, service or plugin config. A gateway that does not
 // enforce plans, or a control plane that does not know them, serves it and
-// answers 503 on it, so the route's traffic never falls through to a
-// broader route. Values are kept as written.
+// answers 503 on it (see stubPlugins), so the route's traffic never falls
+// through to a broader route. Values are kept as written.
 func PlanStub(route, service json.RawMessage) (json.RawMessage, error) {
 	var r map[string]json.RawMessage
 	if err := json.Unmarshal(route, &r); err != nil || r == nil {

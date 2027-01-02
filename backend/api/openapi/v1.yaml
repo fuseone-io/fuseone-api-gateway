@@ -79,6 +79,22 @@ info:
     revocations, subscription pauses and closures, and plan closures are
     not held back.
 
+    **Gateways that take the traffic of APIs under plans.** Such a gateway
+    enforces plans (`api-plans`) and refuses to start from its cache
+    without the control plane (`--control-plane-cache-start=refuse`,
+    announced by each stream as `cache-start-refuse`): a start offline has
+    no view of what its cache is worth. A stream without it holds an
+    adhered API in transition (`offline_start_allowed`) and the
+    environment's first adhesion. A gateway that can neither write its
+    cache nor remove an earlier one keeps serving what it received, with
+    its protection, but reports so and confirms nothing: it holds the API
+    (`cache_unsafe`) and its stream is `degraded` in the gateways' view,
+    even if it confirmed before, until it reports the configuration it
+    serves again with its cache written. A running gateway that loses the
+    control plane goes on under its current lease; once it expires, APIs
+    under plans answer 503. Environments where no API adhered are not
+    concerned.
+
     **Versions.** Plans and applications carry a strong `ETag`, their
     version. A change to one needs `If-Match` with its current `ETag`:
     without it the request is refused with 428, and with another one with
@@ -1010,8 +1026,10 @@ paths:
         operator's statement that traffic nodes out of the gateways' view
         were taken out of traffic. It is refused with 409 and code
         `GATEWAYS_NOT_READY` while a connected gateway serves the
-        environment without enforcing plans, or through a control plane
-        that records no streams; `details` lists them. Setting
+        environment without enforcing plans, may start from its cache
+        without the control plane, reported an earlier configuration left
+        in its cache, or serves it through a control plane that records no
+        streams; `details` lists them. Setting
         `offline_window_seconds` also needs `plan_activation:write`, and
         is recorded only with the adhesion.
 
@@ -4497,7 +4515,8 @@ components:
           description: The gateway, by name; empty when no gateway serves the environment.
         reason:
           type: string
-          enum: [no_serving_node, legacy_gateway, behind_target, no_lease, undeclared_control_plane]
+          enum: [no_serving_node, legacy_gateway, offline_start_allowed, cache_unsafe, behind_target, no_lease,
+            undeclared_control_plane]
     PlansEnvironment:
       type: object
       required: [adhered_apis, offline_window_accepted, offline_window_seconds, not_ready]
