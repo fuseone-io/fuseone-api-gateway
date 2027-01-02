@@ -6,6 +6,7 @@
 import { useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
+import { planErrorText } from "@/lib/plan-errors"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -36,7 +37,7 @@ function PlanOffer({ plan }: { plan: Plan }) {
       })
       toast.success(t("offer.saved"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     } finally {
       setSaving(false)
     }

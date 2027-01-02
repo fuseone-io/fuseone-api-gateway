@@ -6,6 +6,7 @@
 import { useEffect, useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
+import { planErrorText } from "@/lib/plan-errors"
 import { KeyRound } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -84,7 +85,7 @@ function KeysDialog({ sub, onClose }: {
       await subscriptionChanged(id)
       toast.success(t("keys.revoked"))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     }
   }
 
@@ -97,7 +98,7 @@ function KeysDialog({ sub, onClose }: {
       onClose()
       await issuePlanKey(id, cur.version, true)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     }
   }
 
@@ -190,7 +191,7 @@ export function SubscriptionsTable() {
       await decide(sub.id, action)
       toast.success(t(`subscriptions.toasts.${action}`))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     } finally {
       setBusy(null)
     }
@@ -202,7 +203,7 @@ export function SubscriptionsTable() {
       await issuePlanKey(sub.id, sub.version, false)
     } catch (err) {
       const exists = err instanceof ApiError && err.code === "KEY_EXISTS"
-      toast.error(exists ? t("keys.exists") : err instanceof Error ? err.message : String(err))
+      toast.error(exists ? t("keys.exists") : planErrorText(err, t))
     } finally {
       setBusy(null)
     }
@@ -214,7 +215,7 @@ export function SubscriptionsTable() {
       toast.success(t("subscriptions.toasts.requested"))
       setChoice({ plan: "", application: "" })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     }
   }
 

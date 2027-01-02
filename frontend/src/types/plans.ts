@@ -87,11 +87,26 @@ export interface AdhesionWait {
     | "undeclared_control_plane"
 }
 
+// The environment's plans configuration against its budget (32 MiB), as
+// last measured. Past it, a write that would make it larger is refused.
+export interface PlansSnapshot {
+  budget_bytes: number
+  stored_bytes: number
+  message_bytes: number
+  free_bytes: number
+  utilization: number
+  level: "ok" | "warning" | "full"
+  reason: "message" | "stored"
+  measured_at: string | null
+}
+
 export interface PlansEnvironment {
   adhered_apis: number
   offline_window_accepted: boolean
   offline_window_seconds: number | null
   not_ready: AdhesionWait[]
+  // Absent from an earlier server.
+  plans_snapshot?: PlansSnapshot
 }
 
 // What keeps an API from being protected by its plans, and where.

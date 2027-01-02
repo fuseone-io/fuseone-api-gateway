@@ -3396,6 +3396,14 @@
         "legacy_subscriptions": "legacy subscriptions are still open",
         "bound_consumers": "consumers are still bound to the API's service",
         "keyless_plans": "more than one keyless plan is published"
+      },
+      "snapshot": {
+        "warning": "The plans configuration of this environment is at {percent}% of its {budget} budget ({free} free).",
+        "full": "The plans configuration of this environment is at its {budget} budget: new subscriptions, keys, publications and configuration that would make it larger are refused.",
+        "reasons": {
+          "message": "Measured as the largest message a gateway receives, which is closest to the budget.",
+          "stored": "Measured as stored, which is closest to the budget."
+        }
       }
     },
     "plans": {
@@ -3521,6 +3529,9 @@
       "save": "Save offer",
       "saved": "Offer saved",
       "empty": "No plans to offer"
+    },
+    "errors": {
+      "snapshotTooLarge": "This change would take the environment's plans configuration past its 32 MiB budget, so nothing was changed. Revoke keys, close subscriptions or remove unused resources to free space, then try again."
     }
   },
   "planApplications": {

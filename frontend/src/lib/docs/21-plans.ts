@@ -158,6 +158,21 @@ Tirar um plano da oferta de uma API impede novos pedidos dele, mas não encerra 
 O portal indica “Limite de taxa não informado”, “Cota diária não informada” ou “Cota mensal não informada” quando falta o respectivo número. Uma taxa abaixo de uma requisição por segundo pode valer sem aparecer no cartão.`,
         },
         {
+          id: "tamanho-configuracao",
+          title: "Tamanho da Configuração de Planos",
+          body: `A configuração de planos de um ambiente (recursos do gateway, planos, assinaturas e chaves de todas as APIs) tem um orçamento de **32 MiB** (33 554 432 bytes, inclusive). O limite vale para a configuração armazenada e para cada mensagem que um gateway recebe, medidas antes da compressão. Não há limite por número de chaves: conta o tamanho.
+
+**Quando o orçamento é checado:** cada escrita que pode aumentar a configuração é medida ao ser confirmada, incluindo o crescimento já confirmado que ainda não chegou aos gateways. Isso vale para emissão e rotação de chaves, aprovação e reativação de assinaturas, publicação de planos, implantação com planos e escritas de configuração do gateway. Duas escritas concorrentes nunca usam a mesma folga.
+
+**Quando a escrita é recusada:** a API responde \`409 Conflict\` com o código \`PLAN_SNAPSHOT_TOO_LARGE\` e nada muda. A revisão válida continua servida, nenhuma chave é entregue e nenhuma versão é consumida.
+
+**Sempre permitidas:** revogar chaves, suspender ou encerrar assinaturas, remover recursos e qualquer recuperação. Essas operações nunca aumentam a configuração, nem mesmo acima do orçamento.
+
+**Alerta:** o cartão de adesão de cada API mostra um aviso a partir de 80% do orçamento, com a utilização, o espaço livre e a medida mais próxima do limite. O mesmo dado está em \`plans_snapshot\` na adesão da API v1, e o backend registra no log cada mudança de nível (\`ok\`, \`warning\`, \`full\`).
+
+**Se o limite for atingido:** libere espaço revogando chaves sem uso, encerrando assinaturas abandonadas ou removendo recursos que não servem mais, e repita a escrita. Se um ambiente ficar acima do orçamento (por exemplo, depois de uma restauração), o backend e o control plane tentam de novo com espera exponencial limitada a 1 minuto, por ambiente. Qualquer mudança relevante reavalia o ambiente na hora.`,
+        },
+        {
           id: "boas-praticas",
           title: "Boas Práticas",
           body: `**Nomenclatura:**

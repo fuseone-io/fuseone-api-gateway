@@ -6,6 +6,7 @@
 import { useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
+import { planErrorText } from "@/lib/plan-errors"
 import { Plus } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
@@ -81,7 +82,7 @@ export function PlansTable() {
       await planAction(p.id, action)
       toast.success(t(`toasts.${action}`))
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     } finally {
       setBusy(null)
     }
@@ -103,7 +104,7 @@ export function PlansTable() {
         setClosing(now && now.status !== "closed" ? now : null)
         toast.error(t("plans.closeChanged"))
       } else {
-        toast.error(err instanceof Error ? err.message : String(err))
+        toast.error(planErrorText(err, t))
       }
     } finally {
       setBusy(null)
@@ -117,7 +118,7 @@ export function PlansTable() {
       setCreating(false)
       setDraft({ slug: "", name: "", security: "api_key", validation: "manual" })
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     }
   }
 
