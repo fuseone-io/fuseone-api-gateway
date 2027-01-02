@@ -6,6 +6,7 @@
 import {
   Activity,
   AppWindow,
+  Boxes,
   ArrowRightLeft,
   BookOpen,
   Bot,
@@ -94,6 +95,7 @@ const navGroups: NavGroup[] = [
       { path: "/design", labelKey: "designStudio", icon: PenTool },
       { path: "/apis", labelKey: "apis", icon: Workflow },
       { path: "/promotions", labelKey: "promotions", icon: ArrowRightLeft },
+      { path: "/apps", labelKey: "planApplications", icon: Boxes },
       { path: "/applications", labelKey: "applications", icon: AppWindow },
       { path: "/plans", labelKey: "plans", icon: CreditCard },
     ],

@@ -9,6 +9,7 @@ import {
   EnvironmentChangedError,
 } from "@/lib/active-environment"
 import { quietEnvironmentChanges } from "@/lib/environment-toasts"
+import { clearSession, currentSessionId, startSession } from "@/lib/auth-session"
 
 quietEnvironmentChanges(toast)
 
@@ -32,9 +33,17 @@ function getRefreshToken(): string | null {
   return localStorage.getItem("refresh_token")
 }
 
+// A new sign-in: the session before it ends (see lib/auth-session).
+function startTokens(access: string, refresh: string) {
+  startSession()
+  setToken(access)
+  setRefreshToken(refresh)
+}
+
 function clearTokens() {
   localStorage.removeItem("access_token")
   localStorage.removeItem("refresh_token")
+  clearSession()
 }
 
 
@@ -80,7 +89,11 @@ export function isConflict(err: unknown): boolean {
  * answers stay valid across an environment switch (API tokens: losing the
  * answer to a creation would lose the token, shown that once).
  */
-type RequestScope = "environment" | "account"
+// environment: sent with the active environment, and dropped at a switch.
+// account: sent without one. environment-kept: sent with the active
+// environment, and kept across a switch: its answer holds what is shown
+// once (an issued key).
+type RequestScope = "environment" | "account" | "environment-kept"
 
 async function request<T>(
   path: string,
@@ -89,6 +102,8 @@ async function request<T>(
   scope: RequestScope = "environment",
 ): Promise<T> {
   const token = getToken()
+  // The session the request is sent in: a 401 ends that one only.
+  const sentSession = currentSessionId()
   const headers: HeadersInit = {
     "Content-Type": "application/json",
     ...options.headers,
@@ -99,7 +114,7 @@ async function request<T>(
   }
 
   const scoped = scope === "environment"
-  const envId = scoped ? activeEnvironmentId() : null
+  const envId = scope !== "account" ? activeEnvironmentId() : null
   const generation = environmentGeneration()
   const switched = scoped ? environmentSignal() : undefined
   if (envId) {
@@ -132,6 +147,11 @@ async function request<T>(
         throw new ApiError(reason, 401, problem?.error?.code)
       }
       if (authStep === "login") throw new ApiError("Unauthorized", 401)
+    }
+    // Refused with a credential this tab no longer holds (a sign-in or a
+    // renewal since it was sent): the current session is not this one.
+    if (getToken() !== token || currentSessionId() !== sentSession) {
+      throw new ApiError("Unauthorized", 401)
     }
     clearTokens()
     if (typeof window !== "undefined") {
@@ -177,14 +197,24 @@ function subscriptionTransition(path: string, body?: string): Promise<import("@/
   }))
 }
 
+// A strong ETag is the version, quoted.
+function ifMatch(version: number): Record<string, string> {
+  return { "If-Match": `"${version}"` }
+}
+
+function planAction(apiId: string, planId: string, action: "publish" | "deprecate" | "close", version: number) {
+  return request<{ data: import("@/types/plans").Plan }>(
+    `/api/v1/apis/${encodeURIComponent(apiId)}/plans/${encodeURIComponent(planId)}/${action}`,
+    { method: "POST", headers: ifMatch(version) }, undefined, "account").then((r) => r.data)
+}
+
 export const api = {
   login: (username: string, password: string, totp_code?: string) =>
     request<{ data: import("@/types/auth").TokenResponse }>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ username, password, ...(totp_code ? { totp_code } : {}) }),
     }, "login").then((r) => {
-      setToken(r.data.access_token)
-      setRefreshToken(r.data.refresh_token)
+      startTokens(r.data.access_token, r.data.refresh_token)
       return r.data
     }),
 
@@ -846,6 +876,64 @@ export const api = {
       "account",
     ).then((r) => r.data),
 
+  // ---- plans (/api/v1): an API's plans, applications, subscriptions, keys.
+  // A change sends the version it was made on as If-Match.
+  listPlans: (apiId: string) =>
+    request<{ data: import("@/types/plans").Plan[] }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/plans`, {}, undefined, "account").then((r) => r.data),
+  createPlan: (apiId: string, body: Record<string, unknown>) =>
+    request<{ data: import("@/types/plans").Plan }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/plans`, { method: "POST", body: JSON.stringify(body) },
+      undefined, "account").then((r) => r.data),
+  patchPlan: (apiId: string, planId: string, version: number, body: Record<string, unknown>) =>
+    request<{ data: import("@/types/plans").Plan }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/plans/${encodeURIComponent(planId)}`,
+      { method: "PATCH", body: JSON.stringify(body), headers: ifMatch(version) }, undefined, "account").then((r) => r.data),
+  publishPlan: (apiId: string, planId: string, version: number) => planAction(apiId, planId, "publish", version),
+  deprecatePlan: (apiId: string, planId: string, version: number) => planAction(apiId, planId, "deprecate", version),
+  closePlan: (apiId: string, planId: string, version: number) => planAction(apiId, planId, "close", version),
+  listPlanApplications: () =>
+    request<{ data: import("@/types/plans").PlanApplication[] }>("/api/v1/applications", {}, undefined, "account")
+      .then((r) => r.data),
+  createPlanApplication: (body: { slug: string; name: string; description: string }) =>
+    request<{ data: import("@/types/plans").PlanApplication }>("/api/v1/applications",
+      { method: "POST", body: JSON.stringify(body) }, undefined, "account").then((r) => r.data),
+  archivePlanApplication: (id: string, version: number) =>
+    request<{ data: import("@/types/plans").PlanApplication }>(
+      `/api/v1/applications/${encodeURIComponent(id)}/archive`,
+      { method: "POST", headers: ifMatch(version) }, undefined, "account").then((r) => r.data),
+  listPlanSubscriptions: (filter: { api_id?: string; plan_id?: string; application_id?: string; status?: string }) => {
+    const qs = new URLSearchParams(Object.entries(filter).filter((e): e is [string, string] => !!e[1])).toString()
+    return request<{ data: import("@/types/plans").PlanSubscription[] }>(
+      `/api/v1/plan-subscriptions${qs ? `?${qs}` : ""}`).then((r) => r.data)
+  },
+  requestPlanSubscription: (body: { plan_id: string; application_id: string }) =>
+    request<{ data: import("@/types/plans").PlanSubscription }>("/api/v1/plan-subscriptions",
+      { method: "POST", body: JSON.stringify(body) }).then((r) => r.data),
+  decidePlanSubscription: (id: string, action: import("@/types/plans").SubscriptionAction, version: number) =>
+    request<{ data: import("@/types/plans").PlanSubscription }>(
+      `/api/v1/plan-subscriptions/${encodeURIComponent(id)}/${action}`,
+      { method: "POST", headers: ifMatch(version) }).then((r) => r.data),
+  listPlanKeys: (subscriptionId: string) =>
+    request<{ data: import("@/types/plans").PlanKey[] }>(
+      `/api/v1/plan-subscriptions/${encodeURIComponent(subscriptionId)}/keys`).then((r) => r.data),
+  issuePlanKey: (subscriptionId: string, version: number, body: { rotate: boolean }) =>
+    request<{ data: import("@/types/plans").IssuedPlanKey }>(
+      `/api/v1/plan-subscriptions/${encodeURIComponent(subscriptionId)}/keys`,
+      { method: "POST", body: JSON.stringify(body), headers: ifMatch(version) }, undefined, "environment-kept")
+      .then((r) => r.data),
+  revokePlanKey: (keyId: string, reason = "") =>
+    request<{ data: import("@/types/plans").PlanKey }>(
+      `/api/v1/plan-keys/${encodeURIComponent(keyId)}/revoke`,
+      { method: "POST", body: JSON.stringify({ reason }) }).then((r) => r.data),
+  getApiAdhesion: (apiId: string) =>
+    request<{ data: import("@/types/plans").ApiAdhesion }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/adhesion`).then((r) => r.data),
+  adhereApi: (apiId: string, body: import("@/types/plans").AdhereRequest) =>
+    request<{ data: import("@/types/plans").ApiAdhesion }>(
+      `/api/v1/apis/${encodeURIComponent(apiId)}/adhesion`,
+      { method: "POST", body: JSON.stringify(body) }, undefined, "environment-kept").then((r) => r.data),
+
   revokeApiToken: (id: string) =>
     request<{ data: import("@/types/api-token").ApiToken }>(
       `/api/api-tokens/${encodeURIComponent(id)}`,
@@ -1053,8 +1141,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ code, state, binding, redirect_uri: redirectUri }),
     }, "callback").then((r) => {
-      setToken(r.data.access_token)
-      setRefreshToken(r.data.refresh_token)
+      startTokens(r.data.access_token, r.data.refresh_token)
       return r.data
     }),
 

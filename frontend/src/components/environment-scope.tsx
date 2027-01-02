@@ -5,12 +5,15 @@
 
 import { Fragment } from "react"
 import { usePathname, useSearchParams } from "next/navigation"
+import { IssuedPlanKeyDialog } from "@/components/plans/issued-key-dialog"
 import { useEnvironmentStore } from "@/stores/environment-store"
 
 /**
  * Starts its pages over when the tab switches environment: lists are read
  * again, open dialogs and half-edited forms of the previous one are gone,
- * so nothing shown from one environment is saved into another.
+ * so nothing shown from one environment is saved into another. A plan key
+ * just issued is what outlives the switch: it can be read only that once,
+ * so its dialog sits outside what starts over.
  */
 export function EnvironmentScope({ children }: { children: React.ReactNode }) {
   const environmentId = useEnvironmentStore((s) => s.activeEnvironmentId)
@@ -20,5 +23,10 @@ export function EnvironmentScope({ children }: { children: React.ReactNode }) {
   const params = useSearchParams()
   const tokens = path === "/settings/api-tokens" ||
     (path === "/settings" && params?.get("tab") === "api-tokens")
-  return <Fragment key={tokens ? "account:tokens" : environmentId ?? "none"}>{children}</Fragment>
+  return (
+    <>
+      <Fragment key={tokens ? "account:tokens" : environmentId ?? "none"}>{children}</Fragment>
+      <IssuedPlanKeyDialog primary />
+    </>
+  )
 }

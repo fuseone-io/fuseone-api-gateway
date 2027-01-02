@@ -67,7 +67,9 @@
     "failedToDelete": "Failed to delete {resource}",
     "saveChanges": "Save Changes",
     "noData": "No data available",
-    "untitled": "Untitled"
+    "untitled": "Untitled",
+    "sessionEnded": "Your session ended in another tab. Sign in again to continue.",
+    "signInAgain": "Sign in again"
   },
   "sidebar": {
     "apiGateway": "API Gateway",
@@ -76,8 +78,8 @@
     "designStudio": "Design Studio",
     "apis": "APIs",
     "promotions": "Promotions",
-    "applications": "Applications",
-    "plans": "Plans",
+    "applications": "Consumers (legacy)",
+    "plans": "Plans (legacy)",
     "configuration": "Configuration",
     "policyCatalog": "Policy Catalog",
     "policyTemplates": "Policy Templates",
@@ -104,12 +106,13 @@
     "grpcProtos": "gRPC Protos",
     "logs": "Logs",
     "waf": "WAF",
-    "lists": "Lists"
+    "lists": "Lists",
+    "planApplications": "Applications"
   },
   "breadcrumb": {
     "dashboard": "Dashboard",
     "apis": "APIs",
-    "applications": "Applications",
+    "applications": "Consumers",
     "plans": "Plans",
     "plugins": "Policy Catalog",
     "pluginConfigs": "Policy Templates",
@@ -138,7 +141,8 @@
     "protos": "gRPC Protos",
     "logs": "Logs",
     "waf": "WAF",
-    "lists": "Lists"
+    "lists": "Lists",
+    "apps": "Applications"
   },
   "navUser": {
     "profile": "Profile",
@@ -336,7 +340,7 @@
       "upstreamHealth": "Upstream health status and node monitoring",
       "requestTracing": "Request tracing and span waterfall analysis",
       "subscribers": "Subscribers",
-      "subscribersDescription": "Applications subscribed to this API",
+      "subscribersDescription": "Consumers subscribed to this API",
       "deployFirst": "Deploy First",
       "deployToCollect": "Deploy this API to start collecting metrics",
       "deployToCollectDescription": "Analytics data will appear here once the API is deployed and receiving traffic.",
@@ -436,10 +440,10 @@
         "filterStatus": "Filter status",
         "addSubscriber": "Add Subscriber",
         "noSubscribers": "No subscribers",
-        "noSubscribersDescription": "Add an application to subscribe it to this API.",
+        "noSubscribersDescription": "Add a consumer to subscribe it to this API.",
         "addDialogTitle": "Add Subscriber",
-        "applicationLabel": "Application",
-        "selectApplication": "Select an application...",
+        "applicationLabel": "Consumer",
+        "selectApplication": "Select a consumer...",
         "planLabel": "Plan (optional)",
         "noPlan": "No plan",
         "fromPortal": "Developer portal",
@@ -459,7 +463,7 @@
         "revoke": "Revoke",
         "reactivate": "Reactivate",
         "tableHeaders": {
-          "application": "Application",
+          "application": "Consumer",
           "plan": "Plan",
           "status": "Status",
           "requested": "Requested",
@@ -582,7 +586,8 @@
         }
       },
       "partlyHealthy": "Partly healthy",
-      "partlyHealthyCount": "{count} partly healthy"
+      "partlyHealthyCount": "{count} partly healthy",
+      "plansMenu": "Plans"
     }
   },
   "monitoring": {
@@ -1294,7 +1299,16 @@
       "fullAccessNote": "Full Access grants every permission, even when all the boxes below are clear. To limit this role, uncheck Full Access and select the permissions to keep.",
       "otherPermissions": "Other permissions",
       "otherPermissionsNote": "This role holds these permissions, which this console does not list. Saving keeps them as they are.",
-      "createRole": "Create Role"
+      "createRole": "Create Role",
+      "consumersLegacy": "Consumers (legacy)",
+      "plans": "Plans",
+      "planApplications": "Applications",
+      "planSubscriptions": "Plan subscriptions",
+      "planKeys": "Plan keys",
+      "planOpenAccess": "Open access",
+      "planOpenAccessNote": "Lets a plan approve its subscriptions automatically and publishes keyless plans, which admit calls with no subscription. Selecting it selects Plans write.",
+      "planActivation": "Plans activation",
+      "planActivationNote": "Activates plans in an environment with its first API adhesion, after the operator confirms that gateways out of view were retired, and sets the environment's offline window. Selecting it selects APIs write."
     },
     "notifications": {
       "title": "Notifications",
@@ -1835,7 +1849,32 @@
     "rollbackNotRecorded": "The target's previous deployment was not recorded for this promotion, so it cannot be rolled back.",
     "rolledBackAt": "Rolled back {date}",
     "eventApi": "Event API",
-    "eventApiNamed": "Event API: {name}"
+    "eventApiNamed": "Event API: {name}",
+    "noDifferences": "No differences found",
+    "plans": {
+      "title": "Plans",
+      "mode": "Deployment mode",
+      "settings": "Technical settings",
+      "revisions": "Revisions served",
+      "absent": "(not set)",
+      "added": "served from revision {revision}",
+      "removed": "no longer served (was revision {revision})",
+      "changed": "revision {from} → {to}",
+      "modes": {
+        "plans": "Plans",
+        "legacy": "Legacy",
+        "unknown": "Not recorded",
+        "none": "No deployment"
+      }
+    },
+    "targetAbsent": "The target environment has no deployment of this API.",
+    "reviewStale": "The target environment changed since this promotion was reviewed. It was not deployed: ask for a new promotion.",
+    "preview": "Preview of the plan changes",
+    "plansRefusal": {
+      "adhere_target": "This promotion cannot be deployed: the API has not adhered to plans in the target environment, and a promotion does not make it adhere. The list below is a preview. Adhere the API to plans in the target environment, then request a new promotion.",
+      "legacy_target": "This promotion cannot be deployed: the API adhered to plans in the target environment, and this promotion would take it back to the legacy model. The list below is a preview.",
+      "unrecorded": "This promotion cannot be deployed: the source does not record the plans it would carry, and the API adhered to plans in the target environment. The list below is a preview. Deploy the API in the source environment, then request a new promotion."
+    }
   },
   "secrets": {
     "title": "Secrets",
@@ -2584,47 +2623,47 @@
     }
   },
   "applications": {
-    "title": "Applications",
+    "title": "Consumers",
     "description": "Manage API consumers, credentials, and subscriptions",
-    "newApplication": "New Application",
-    "searchPlaceholder": "Search applications...",
+    "newApplication": "New Consumer",
+    "searchPlaceholder": "Search consumers...",
     "tableHeaders": {
       "name": "Name",
       "description": "Description",
       "plan": "Plan",
       "authMethod": "Auth Method"
     },
-    "noMatchSearch": "No applications match your search",
-    "noConfigured": "No applications configured",
-    "createFirst": "Create your first application",
+    "noMatchSearch": "No consumers match your search",
+    "noConfigured": "No consumers configured",
+    "createFirst": "Create your first consumer",
     "deleteDialog": {
-      "title": "Delete Application",
+      "title": "Delete Consumer",
       "description": "Are you sure you want to delete \"{name}\"? This will revoke all credentials and API subscriptions. This action cannot be undone."
     },
     "toasts": {
-      "deleted": "Application deleted",
-      "failedDelete": "Failed to delete application",
-      "created": "Application created",
-      "failedCreate": "Failed to create application",
-      "saved": "Application saved",
-      "failedSave": "Failed to save application",
+      "deleted": "Consumer deleted",
+      "failedDelete": "Failed to delete consumer",
+      "created": "Consumer created",
+      "failedCreate": "Failed to create consumer",
+      "saved": "Consumer saved",
+      "failedSave": "Failed to save consumer",
       "apiKeyCopied": "API key copied to clipboard",
       "subscribed": "Subscribed to API successfully",
       "failedSubscribe": "Failed to subscribe"
     },
-    "createTitle": "New Application",
+    "createTitle": "New Consumer",
     "createDescription": "Register a new API consumer with credentials",
-    "createButton": "Create Application",
+    "createButton": "Create Consumer",
     "creating": "Creating...",
     "identity": "Identity",
     "identityDescription": "Basic identification for this API consumer",
     "nameHint": "Alphanumeric, hyphens, and underscores only",
     "plan": "Plan",
-    "planDescription": "Assign a consumer group whose policies, such as rate limits, apply to this application",
+    "planDescription": "Assign a consumer group whose policies, such as rate limits, apply to this consumer",
     "planSelectPlaceholder": "Select a plan (optional)",
     "noPlan": "No plan",
     "authentication": "Authentication",
-    "authenticationDescription": "Configure how this application authenticates with APIs",
+    "authenticationDescription": "Configure how this consumer authenticates with APIs",
     "authMethod": "Method",
     "authMethodSelectPlaceholder": "Select method",
     "apiKeyLabel": "API Key",
@@ -2632,19 +2671,19 @@
     "apiKeyPlaceholder": "Will be auto-generated",
     "apiKeyHint": "Leave empty to auto-generate a secure key",
     "validation": {
-      "nameRequired": "Application name is required",
+      "nameRequired": "Consumer name is required",
       "nameFormat": "Name must contain only letters, numbers, hyphens, and underscores"
     },
-    "detailTitle": "Application",
+    "detailTitle": "Consumer",
     "detailDescription": "Manage credentials, subscriptions, and policy overrides",
     "fromPortal": "Developer portal",
-    "portalReadOnly": "Read-only application",
-    "portalManaged": "This application belongs to a developer portal subscription. Its plan, key and access follow the subscription: suspend, reactivate or revoke the subscription to change them.",
+    "portalReadOnly": "Read-only consumer",
+    "portalManaged": "This consumer belongs to a developer portal subscription. Its plan, key and access follow the subscription: suspend, reactivate or revoke the subscription to change them.",
     "portalManagedLink": "Open the API's subscriptions",
-    "notFound": "Application not found",
-    "backToList": "Back to Applications",
+    "notFound": "Consumer not found",
+    "backToList": "Back to Consumers",
     "analytics": "Analytics",
-    "descriptionPlaceholder": "Application description...",
+    "descriptionPlaceholder": "Consumer description...",
     "planDetailDescription": "Assigned consumer group for shared rate limits and policies",
     "viewPlanDetails": "View Plan Details",
     "credentials": "Credentials",
@@ -2688,16 +2727,16 @@
       "notesPlaceholder": "Optional notes about this subscription"
     },
     "analyticsPage": {
-      "application": "Application",
-      "applicationBadge": "Application",
-      "subtitle": "Traffic analytics for this application",
+      "application": "Consumer",
+      "applicationBadge": "Consumer",
+      "subtitle": "Traffic analytics for this consumer",
       "refresh": "Refresh",
       "totalRequests": "Total Requests",
       "avgLatency": "Avg Latency",
       "errorRate": "Error Rate",
       "bandwidth": "Bandwidth",
-      "noTrafficYet": "No traffic data yet for this application",
-      "noTrafficDescription": "Traffic data will appear here once this application starts making API requests.",
+      "noTrafficYet": "No traffic data yet for this consumer",
+      "noTrafficDescription": "Traffic data will appear here once this consumer starts making API requests.",
       "failedToFetch": "Failed to fetch analytics data",
       "dragToZoom": "Drag to zoom",
       "requestsOverTime": "Requests Over Time",
@@ -2706,11 +2745,11 @@
       "statusCodeDistribution": "Status Code Distribution",
       "statusCodesOverTime": "Status codes over time",
       "trafficByRoute": "Traffic by Route",
-      "routesUsed": "Routes used by this application",
+      "routesUsed": "Routes used by this consumer",
       "statusDistribution": "Status Distribution",
       "statusBreakdown": "Response status breakdown",
       "routesUsedTable": "Routes Used",
-      "routesAccessed": "Routes accessed by this application",
+      "routesAccessed": "Routes accessed by this consumer",
       "route": "Route",
       "requests": "Requests"
     }
@@ -2730,8 +2769,8 @@
     "createFirst": "Create your first plan",
     "deleteDialog": {
       "title": "Delete Plan",
-      "description": "Delete the plan {name}? This cannot be undone. A plan cannot be deleted while an application belongs to it: move applications you assigned by hand to another plan, and change the subscriptions that manage the others.",
-      "hasMembers": "{count, plural, one {# application belongs} other {# applications belong}} to this plan."
+      "description": "Delete the plan {name}? This cannot be undone. A plan cannot be deleted while a consumer belongs to it: move consumers you assigned by hand to another plan, and change the subscriptions that manage the others.",
+      "hasMembers": "{count, plural, one {# consumer belongs} other {# consumers belong}} to this plan."
     },
     "toasts": {
       "deleted": "Plan deleted",
@@ -2752,7 +2791,7 @@
       "nameFormat": "Name must contain only letters, numbers, hyphens, and underscores"
     },
     "policies": "Policies",
-    "policiesDescription": "Policies applied to each member of this plan. A limit counts by the key set in its plugin: remote_addr counts per client IP address, consumer_name per application.",
+    "policiesDescription": "Policies applied to each member of this plan. A limit counts by the key set in its plugin: remote_addr counts per client IP address, consumer_name per consumer.",
     "noPolicies": "No policies configured",
     "noPoliciesConfigured": "No policies configured. Add policies to this plan.",
     "addPolicy": "Add Policy",
@@ -2764,8 +2803,8 @@
     "backToList": "Back to Plans",
     "descriptionPlaceholder": "Plan description",
     "members": "Members",
-    "membersDescription": "{count} applications assigned to this plan",
-    "noMembers": "No applications assigned to this plan"
+    "membersDescription": "{count} consumers assigned to this plan",
+    "noMembers": "No consumers assigned to this plan"
   },
   "ssl": {
     "title": "SSL / Certificates",
@@ -3293,5 +3332,201 @@
     "deleteFailed": "Could not delete the list",
     "deleteTitle": "Delete this list?",
     "deleteConfirm": "Lists a policy still names cannot be deleted: remove the reference first."
+  },
+  "apiPlans": {
+    "title": "Plans",
+    "titleOf": "Plans of {name}",
+    "description": "Who may call this API and how, and how its plans show in the developer portal.",
+    "back": "Back to the API",
+    "failed": "Failed to load the plans",
+    "loading": "Loading...",
+    "cancel": "Cancel",
+    "tabs": {
+      "security": "Security and access",
+      "offer": "Portal offer"
+    },
+    "adhesion": {
+      "title": "Plans protection",
+      "states": {
+        "none": "Not adhered",
+        "transition": "In transition",
+        "active": "Active"
+      },
+      "describe": {
+        "none": "Calls to this API are not decided by its plans in this environment.",
+        "transition": "Its plans decide each call on the gateways that confirmed this revision. A gateway still on an earlier revision may serve the routes as before the adhesion. Keep the affected gateways out of traffic until each one serves this revision; check by hand the nodes out of the gateways' view.",
+        "active": "Every gateway serving this environment enforces its plans."
+      },
+      "activate": "Activate plans",
+      "adhere": "Adhere",
+      "confirm": "Deploy under plans",
+      "activateTitle": "Activate plans in this environment",
+      "adhereTitle": "Deploy this API under its plans",
+      "activateDescription": "This is the environment's first API under plans. Deploying it activates plans here.",
+      "adhereDescription": "Deploys this API's definition in plans mode. From then on its plans decide every call to its routes.",
+      "retired": "Traffic nodes out of the gateways' view were taken out of traffic",
+      "retiredHelp": "The list of connected gateways cannot prove what serves the environment. A node out of view keeps the routes as it last received them.",
+      "window": "Offline window (seconds)",
+      "windowHelp": "How long a gateway keeps enforcing plans without the control plane, from 300 to 86400 seconds.",
+      "notReady": "These gateways serve the environment without enforcing plans. Retire or update them first:",
+      "waiting": "Waiting for",
+      "noGateway": "Environment",
+      "reasons": {
+        "no_serving_node": "no gateway serves the environment",
+        "legacy_gateway": "does not enforce plans",
+        "behind_target": "serves an earlier revision",
+        "no_lease": "has not confirmed the protection",
+        "undeclared_control_plane": "served by a control plane that records no streams"
+      },
+      "activated": "Plans activated in this environment",
+      "adhered": "API deployed under its plans"
+    },
+    "plans": {
+      "title": "Plans",
+      "new": "New plan",
+      "empty": "No plans yet",
+      "slug": "Slug",
+      "name": "Name",
+      "security": "Security",
+      "validation": "Subscriptions",
+      "status": "Status",
+      "create": "Create plan",
+      "securityOptions": {
+        "api_key": "API key",
+        "keyless": "Keyless"
+      },
+      "validationOptions": {
+        "manual": "Approved by hand",
+        "auto": "Approved automatically"
+      },
+      "statuses": {
+        "staging": "Staging",
+        "published": "Published",
+        "deprecated": "Deprecated",
+        "closed": "Closed"
+      },
+      "openAccessHelp": "Automatic approval and publishing a keyless plan need the open access permission.",
+      "available": "Latest revision",
+      "deployed": "Served here",
+      "notDeployed": "Not deployed",
+      "publishHelp": "Publishing opens a plan in the developer portal and freezes its rules as a revision. An environment serves a new revision only once the API is deployed there again.",
+      "closeTitle": "Close {name}",
+      "closeDescription": "Closing a plan ends its subscriptions and keys in every environment, and it cannot be reopened. These environments serve it now:",
+      "closeNowhere": "No environment serves it now.",
+      "confirmClose": "Close the plan",
+      "forbidden": "Your role cannot read this API's plans.",
+      "failed": "The plans could not be read.",
+      "closeChanged": "The plan changed since you confirmed. Check where it is served now and confirm again.",
+      "stale": "The revisions served could not be read again: what is shown may be out of date."
+    },
+    "actions": {
+      "publish": "Publish",
+      "deprecate": "Deprecate",
+      "close": "Close"
+    },
+    "toasts": {
+      "created": "Plan created",
+      "publish": "Plan published",
+      "deprecate": "Plan deprecated",
+      "close": "Plan closed"
+    },
+    "subscriptions": {
+      "title": "Subscriptions in this environment",
+      "empty": "No subscriptions in this environment",
+      "application": "Application",
+      "plan": "Plan",
+      "status": "Status",
+      "request": "Subscribe",
+      "selectPlan": "Plan",
+      "selectApplication": "Application",
+      "approve": "Approve",
+      "reject": "Reject",
+      "pause": "Pause",
+      "resume": "Resume",
+      "close": "Close",
+      "statuses": {
+        "pending": "Pending",
+        "accepted": "Accepted",
+        "paused": "Paused",
+        "rejected": "Rejected",
+        "closed": "Closed"
+      },
+      "toasts": {
+        "requested": "Subscription requested",
+        "approve": "Subscription approved",
+        "reject": "Subscription rejected",
+        "pause": "Subscription paused",
+        "resume": "Subscription resumed",
+        "close": "Subscription closed"
+      },
+      "applicationsForbidden": "Your role cannot read applications: their names and new subscriptions are unavailable.",
+      "applicationsFailed": "The applications could not be read.",
+      "forbidden": "Your role cannot read this API's subscriptions.",
+      "failed": "The subscriptions could not be read."
+    },
+    "keys": {
+      "issue": "Issue key",
+      "manage": "Keys",
+      "rotate": "Rotate key",
+      "done": "Done",
+      "title": "API key",
+      "once": "Copy this key now. It is shown only once and cannot be read again.",
+      "copy": "Copy",
+      "copied": "Key copied",
+      "exists": "This subscription already has a key. Rotate it from Keys.",
+      "manageTitle": "Keys",
+      "manageDescription": "Only the last characters of each key are shown.",
+      "none": "No keys",
+      "hint": "Key",
+      "created": "Created",
+      "state": "State",
+      "revoke": "Revoke",
+      "revoked": "Key revoked",
+      "activeState": "Active",
+      "graceState": "In grace until {until}",
+      "revokedState": "Revoked",
+      "issuedIn": "Issued in the {environment} environment.",
+      "copyFailed": "The key could not be copied. Select it and copy it by hand.",
+      "expiredState": "Expired",
+      "replacedState": "Replaced",
+      "activeUntil": "Active until {until}",
+      "issuedFor": "For the application {application}, subscription {subscription}.",
+      "unknownApplication": "(not read)",
+      "forbidden": "Your role cannot read this subscription's keys.",
+      "failed": "The keys could not be read."
+    },
+    "offer": {
+      "description": "How this plan shows in the developer portal.",
+      "name": "Name",
+      "text": "Description",
+      "characteristics": "Characteristics",
+      "characteristicsHelp": "One per line.",
+      "save": "Save offer",
+      "saved": "Offer saved",
+      "empty": "No plans to offer"
+    }
+  },
+  "planApplications": {
+    "title": "Applications",
+    "description": "What subscribes to an API's plans. Consumers, the earlier model, have their own pages.",
+    "new": "New application",
+    "newDescription": "An application belongs to whoever creates it.",
+    "empty": "No applications yet",
+    "slug": "Slug",
+    "name": "Name",
+    "descriptionLabel": "Description",
+    "status": "Status",
+    "create": "Create application",
+    "cancel": "Cancel",
+    "archive": "Archive",
+    "archiveConfirm": "Archive",
+    "archiveTitle": "Archive application",
+    "archiveDescription": "Archive {name}? Its subscriptions are closed and its keys revoked.",
+    "created": "Application created",
+    "archived": "Application archived",
+    "statuses": {
+      "active": "Active",
+      "archived": "Archived"
+    }
   }
 }
