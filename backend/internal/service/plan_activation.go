@@ -152,5 +152,42 @@ func (s *ApiDefinitionService) AdhesionState(ctx context.Context, id, env uuid.U
 	if err != nil {
 		return AdhesionState{}, err
 	}
-	return AdhesionState{AdhesionStatus: st, Environment: e}, nil
+	blockers, err := s.committedBlockers(ctx, id, env)
+	if err != nil {
+		return AdhesionState{}, err
+	}
+	return AdhesionState{AdhesionStatus: st, Environment: e, Blockers: blockers}, nil
+}
+
+// committedBlockers checks the API as committed in env: in full once it
+// adhered; before, the overlaps of its deployment there, which its
+// adhesion would be refused for. None without a deployment.
+func (s *ApiDefinitionService) committedBlockers(ctx context.Context, id, env uuid.UUID) ([]AdhesionBlocker, error) {
+	q := s.deployRepo.Querier()
+	d, err := s.deployRepo.GetByAPIAndEnv(ctx, id, env)
+	if err != nil || d == nil {
+		return []AdhesionBlocker{}, err
+	}
+	adhered, err := s.deployRepo.Adhered(ctx, id, env)
+	if err != nil {
+		return nil, err
+	}
+	v, err := repository.AdhesionViewIn(ctx, q, id, env)
+	if err != nil {
+		return nil, err
+	}
+	serviceID := ""
+	if d.ServiceID != nil {
+		serviceID = *d.ServiceID
+	}
+	out := []AdhesionBlocker{}
+	if adhered {
+		return append(out, verifyAdhered(v, serviceID)...), nil
+	}
+	for _, b := range verifyAdhesion(v, serviceID, false) {
+		if b.Code == BlockOverlappingRoute {
+			out = append(out, b)
+		}
+	}
+	return out, nil
 }
