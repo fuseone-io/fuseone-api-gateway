@@ -134,6 +134,31 @@ describe("console: an API's plans", () => {
     expect(within(dialog).getByRole("button", { name: "adhesion.confirm" }).hasAttribute("disabled")).toBe(true)
   })
 
+  it("shows what keeps the API from its protection, and does not send the adhesion", async () => {
+    serve({ adhesion: adhesion({ blockers: [{ code: "overlapping_route", resource: "routes/catch-all" }] },
+      { adhered_apis: 2, offline_window_accepted: true, offline_window_seconds: 900 }) })
+    render(<ApiPlansPage />)
+    expect(await screen.findByText("adhesion.blocked")).toBeTruthy()
+    expect(screen.getByText(/routes\/catch-all/).textContent).toContain("adhesion.blockers.overlapping_route")
+    await click(screen.getByRole("button", { name: "adhesion.adhere" }))
+    const dialog = await screen.findByRole("dialog")
+    expect(within(dialog).getByRole("button", { name: "adhesion.confirm" }).hasAttribute("disabled")).toBe(true)
+    expect(api.adhereApi).not.toHaveBeenCalled()
+  })
+
+  it("names every blocker in both languages", () => {
+    const codes = ["overlapping_route", "unbound_route", "route_match", "competing_authentication", "identity_write",
+      "shared_cache", "local_reply", "offline_window", "legacy_portal_plans", "legacy_subscriptions",
+      "bound_consumers", "keyless_plans"]
+    for (const messages of [en, ptBR]) {
+      const a = ((messages as Record<string, unknown>).apiPlans as Record<string, Record<string, unknown>>).adhesion
+      expect(typeof a.blocked).toBe("string")
+      for (const code of codes) {
+        expect(typeof (a.blockers as Record<string, string>)?.[code], code).toBe("string")
+      }
+    }
+  })
+
   it("adheres a later API without the activation's statement", async () => {
     serve({ adhesion: adhesion({}, { adhered_apis: 2, offline_window_accepted: true, offline_window_seconds: 900 }) })
     vi.mocked(api.adhereApi).mockResolvedValue(adhesion({ state: "transition", activated: false }, { adhered_apis: 3 }))
