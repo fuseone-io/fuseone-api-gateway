@@ -83,36 +83,67 @@ func (r *ApiDeploymentRepository) AdhesionView(ctx context.Context, api, env uui
 // AdhesionViewIn reads what the adhesion check needs through q, a
 // transaction or the pool.
 func AdhesionViewIn(ctx context.Context, q AdhesionQuerier, api, env uuid.UUID) (AdhesionView, error) {
-	v := AdhesionView{API: api, Resources: map[string]map[string]json.RawMessage{}}
-	err := q.QueryRow(ctx, `SELECT
-		COALESCE((SELECT plans_offline_window_seconds IS NOT NULL AND plans_window_accepted_at IS NOT NULL
-			FROM environments WHERE id = $2), FALSE),
-		(SELECT COUNT(*) FROM api_plans WHERE api_definition_id = $1),
-		(SELECT COUNT(*) FROM subscriptions WHERE api_definition_id = $1 AND status IN ('pending', 'active', 'suspended')),
-		(SELECT COUNT(*) FROM plans WHERE api_definition_id = $1 AND security = 'keyless' AND status = 'published')`,
-		api, env).Scan(&v.WindowAccepted, &v.LegacyPortalPlans, &v.OpenSubscriptions, &v.PublishedKeyless)
+	views, err := AdhesionViewsIn(ctx, q, env, []uuid.UUID{api})
 	if err != nil {
-		return AdhesionView{}, fmt.Errorf("reading the adhesion state: %w", err)
+		return AdhesionView{}, err
 	}
+	return views[0], nil
+}
+
+// AdhesionViewsIn reads the views of apis in env through q: the
+// environment's resources once, shared by the views, which are not to be
+// changed; the state of each API in one query.
+func AdhesionViewsIn(ctx context.Context, q AdhesionQuerier, env uuid.UUID, apis []uuid.UUID) ([]AdhesionView, error) {
+	resources, stubs, err := adhesionResourcesIn(ctx, q, env)
+	if err != nil {
+		return nil, err
+	}
+	var accepted bool
+	if err := q.QueryRow(ctx, `SELECT COALESCE((SELECT plans_offline_window_seconds IS NOT NULL
+		AND plans_window_accepted_at IS NOT NULL FROM environments WHERE id = $1), FALSE)`, env).Scan(&accepted); err != nil {
+		return nil, fmt.Errorf("reading the adhesion state: %w", err)
+	}
+	rows, err := q.Query(ctx, `SELECT a.id,
+		(SELECT COUNT(*) FROM api_plans WHERE api_definition_id = a.id),
+		(SELECT COUNT(*) FROM subscriptions WHERE api_definition_id = a.id AND status IN ('pending', 'active', 'suspended')),
+		(SELECT COUNT(*) FROM plans WHERE api_definition_id = a.id AND security = 'keyless' AND status = 'published')
+		FROM unnest($1::uuid[]) WITH ORDINALITY AS a(id, n) ORDER BY a.n`, apis)
+	if err != nil {
+		return nil, fmt.Errorf("reading the adhesion state: %w", err)
+	}
+	views, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (AdhesionView, error) {
+		v := AdhesionView{WindowAccepted: accepted, Resources: resources, Stubs: stubs}
+		return v, row.Scan(&v.API, &v.LegacyPortalPlans, &v.OpenSubscriptions, &v.PublishedKeyless)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading the adhesion state: %w", err)
+	}
+	return views, nil
+}
+
+// adhesionResourcesIn reads env's resources of AdhesionKinds, each bound
+// route as its calls go, with the stubs gateway_resources holds for them.
+func adhesionResourcesIn(ctx context.Context, q AdhesionQuerier, env uuid.UUID) (map[string]map[string]json.RawMessage, map[string]json.RawMessage, error) {
+	resources := map[string]map[string]json.RawMessage{}
 	rows, err := q.Query(ctx, `SELECT kind, resource_id, value FROM gateway_resources
 		WHERE environment_id = $1 AND kind = ANY($2) ORDER BY kind, resource_id`, env, AdhesionKinds)
 	if err != nil {
-		return AdhesionView{}, fmt.Errorf("reading the environment's resources: %w", err)
+		return nil, nil, fmt.Errorf("reading the environment's resources: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var kind, id string
 		var value json.RawMessage
 		if err := rows.Scan(&kind, &id, &value); err != nil {
-			return AdhesionView{}, err
+			return nil, nil, err
 		}
-		if v.Resources[kind] == nil {
-			v.Resources[kind] = map[string]json.RawMessage{}
+		if resources[kind] == nil {
+			resources[kind] = map[string]json.RawMessage{}
 		}
-		v.Resources[kind][id] = value
+		resources[kind][id] = value
 	}
 	if err := rows.Err(); err != nil {
-		return AdhesionView{}, err
+		return nil, nil, err
 	}
 	rows.Close()
 	// A bound route is checked as its calls go: the route, not its stub.
@@ -121,24 +152,25 @@ func AdhesionViewIn(ctx context.Context, q AdhesionQuerier, api, env uuid.UUID) 
 	rows, err = q.Query(ctx, `SELECT resource_id, value FROM plan_bound_routes WHERE environment_id = $1
 		ORDER BY resource_id`, env)
 	if err != nil {
-		return AdhesionView{}, fmt.Errorf("reading the environment's bound routes: %w", err)
+		return nil, nil, fmt.Errorf("reading the environment's bound routes: %w", err)
 	}
 	defer rows.Close()
+	var stubs map[string]json.RawMessage
 	for rows.Next() {
 		var id string
 		var value json.RawMessage
 		if err := rows.Scan(&id, &value); err != nil {
-			return AdhesionView{}, err
+			return nil, nil, err
 		}
-		if stub, ok := v.Resources["routes"][id]; ok && isPlanStub(stub) {
-			if v.Stubs == nil {
-				v.Stubs = map[string]json.RawMessage{}
+		if stub, ok := resources["routes"][id]; ok && isPlanStub(stub) {
+			if stubs == nil {
+				stubs = map[string]json.RawMessage{}
 			}
-			v.Stubs[id] = stub
-			v.Resources["routes"][id] = value
+			stubs[id] = stub
+			resources["routes"][id] = value
 		}
 	}
-	return v, rows.Err()
+	return resources, stubs, rows.Err()
 }
 
 // SetPlansMode switches the API's deployment in env to plans mode, then,

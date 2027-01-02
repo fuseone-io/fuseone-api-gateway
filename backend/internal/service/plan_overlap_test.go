@@ -63,7 +63,7 @@ func TestARouteThatCanServeACallOfTheAPIIsAnOverlap(t *testing.T) {
 			}
 		}
 		v := view(overlapView(c.own, map[string]string{"x": c.other}, nil))
-		if got := codes(verifyAPI(v, "svc", false, false)); !slices.Equal(got, []string{BlockOverlappingRoute}) {
+		if got := codes(verifyAPI(v, "svc", false)); !slices.Equal(got, []string{BlockOverlappingRoute}) {
 			t.Errorf("%s beside %s, adhered: %v", c.other, c.own, got)
 		}
 	}

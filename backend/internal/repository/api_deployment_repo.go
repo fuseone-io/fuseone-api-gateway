@@ -20,8 +20,16 @@ const apiDeployColumns = `id, api_definition_id, environment_id, service_id,
 	definition_snapshot, promotion_request_id, created_at, updated_at`
 
 type ApiDeploymentRepository struct {
-	pool *pgxpool.Pool
+	pool  *pgxpool.Pool
+	guard ChangeGuard
 }
+
+// SetPublicationGuard has every publication that changes the environment
+// checked by g, in its transaction, before it commits.
+func (r *ApiDeploymentRepository) SetPublicationGuard(g ChangeGuard) { r.guard = g }
+
+// Querier reads what is committed.
+func (r *ApiDeploymentRepository) Querier() AdhesionQuerier { return r.pool }
 
 func NewApiDeploymentRepository(pool *pgxpool.Pool) *ApiDeploymentRepository {
 	return &ApiDeploymentRepository{pool: pool}
@@ -101,6 +109,11 @@ func (r *ApiDeploymentRepository) Publish(ctx context.Context, env uuid.UUID, fn
 		// A no-op on the gateway can still have recorded the deployment.
 		if !p.changed {
 			return false, tx.Commit(ctx)
+		}
+		if r.guard != nil {
+			if err := r.guard(ctx, tx, env); err != nil {
+				return false, err
+			}
 		}
 		return true, nil
 	})

@@ -208,20 +208,6 @@ func (r adhesionRoute) hosts() []string {
 	return nil
 }
 
-// covers: other serves some call route does, path, host and method.
-func covers(other, route adhesionRoute) bool {
-	path := false
-	for _, o := range other.uris() {
-		for _, u := range route.uris() {
-			if o == u || (strings.HasSuffix(o, "*") && strings.HasPrefix(u, strings.TrimSuffix(o, "*"))) {
-				path = true
-			}
-		}
-	}
-	return path && overlap(other.hosts(), route.hosts(), hostMatches) &&
-		overlap(other.Methods, route.Methods, strings.EqualFold)
-}
-
 // overlap: either side unrestricted, or some pair matches.
 func overlap(a, b []string, match func(x, y string) bool) bool {
 	if len(a) == 0 || len(b) == 0 {
@@ -250,15 +236,19 @@ type pluginHolder struct {
 // verifyAdhesion is the one check of the API whose service is serviceID in
 // the environment v reads: for its adhesion (newAPI: it had no deployment
 // there) and for each of its deployments in plans mode.
+//
+// newAPI no longer changes the check: an API deployed there before its
+// adhesion is refused an overlap as a new one is.
 func verifyAdhesion(v repository.AdhesionView, serviceID string, newAPI bool) []AdhesionBlocker {
-	return verifyAPI(v, serviceID, newAPI, false)
+	_ = newAPI
+	return verifyAPI(v, serviceID, false)
 }
 
 // verifyAdhered is verifyAdhesion for an API that adhered, after a write
 // outside its publication: every route of the API is bound, and each
 // stored stub still matches as its route does.
 func verifyAdhered(v repository.AdhesionView, serviceID string) []AdhesionBlocker {
-	out := verifyAPI(v, serviceID, false, true)
+	out := verifyAPI(v, serviceID, true)
 	for _, id := range slices.Sorted(maps.Keys(v.Stubs)) {
 		real := v.Resources["routes"][id]
 		var r struct {
@@ -293,7 +283,7 @@ func sameJSONValue(a, b json.RawMessage) bool {
 	return reflect.DeepEqual(x, y)
 }
 
-func verifyAPI(v repository.AdhesionView, serviceID string, newAPI, settled bool) []AdhesionBlocker {
+func verifyAPI(v repository.AdhesionView, serviceID string, settled bool) []AdhesionBlocker {
 	var out []AdhesionBlocker
 	add := func(code, resource string) {
 		b := AdhesionBlocker{Code: code, Resource: resource}
@@ -383,13 +373,22 @@ func verifyAPI(v repository.AdhesionView, serviceID string, newAPI, settled bool
 			check(kind+"/"+id, h.Plugins)
 		}
 	}
-	if newAPI {
+	// Whether the API is new there or was deployed before, and whoever
+	// wrote the other route: the router could pick it for the API's calls.
+	if len(own) > 0 && len(others) > 0 {
+		shapes := make([]routeShape, len(others))
+		for i, o := range others {
+			shapes[i] = shapeOf(o, v.Resources["services"])
+		}
+		index := newOverlapIndex(shapes)
+		hit := map[int]bool{}
 		for _, r := range own {
-			for _, o := range others {
-				if covers(o, r) {
-					add(BlockOverlappingRoute, "routes/"+o.ID)
-				}
+			for _, i := range index.meeting(shapeOf(r, v.Resources["services"])) {
+				hit[i] = true
 			}
+		}
+		for _, i := range slices.Sorted(maps.Keys(hit)) {
+			add(BlockOverlappingRoute, "routes/"+others[i].ID)
 		}
 	}
 	return out
@@ -447,24 +446,77 @@ func (s *ApiDefinitionService) checkPlansMode(ctx context.Context, api, env uuid
 // outside a publication, in the environment as it would commit, passes
 // the check of every API that adhered there.
 func (s *ApiDefinitionService) CheckAdheredAPIs(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
-	adhered, err := repository.AdheredAPIsIn(ctx, tx, env)
-	if err != nil || len(adhered) == 0 {
+	return s.checkAdhered(ctx, tx, env, false)
+}
+
+// CheckPublishedOverlaps is the publications' guard: whatever API a
+// publication deploys, removes or rolls back, no route is left that the
+// router could select for a call of an API that adhered there. The API a
+// publication deploys in plans mode was checked in full by checkPlansMode.
+func (s *ApiDefinitionService) CheckPublishedOverlaps(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
+	return s.checkAdhered(ctx, tx, env, true)
+}
+
+// checkAdhered checks, in tx, the APIs that adhered in env: every blocker
+// of verifyAdhered, or only the overlaps. An overlap already there before
+// the change, in what is committed, does not refuse a change that removes
+// some overlap and adds none: that is how it is resolved. Any other change
+// is refused while it lasts.
+func (s *ApiDefinitionService) checkAdhered(ctx context.Context, tx pgx.Tx, env uuid.UUID, overlapsOnly bool) error {
+	blockers, err := adheredBlockers(ctx, tx, env, overlapsOnly)
+	if err != nil || len(blockers) == 0 {
 		return err
 	}
-	var blockers []AdhesionBlocker
-	for _, a := range adhered {
-		v, err := repository.AdhesionViewIn(ctx, tx, a.API, env)
+	var overlaps, rest []AdhesionBlocker
+	for _, b := range blockers {
+		if b.Code == BlockOverlappingRoute {
+			overlaps = append(overlaps, b)
+		} else {
+			rest = append(rest, b)
+		}
+	}
+	if len(rest) > 0 {
+		return &AdhesionRefusedError{Blockers: blockers}
+	}
+	if s.deployRepo != nil {
+		// What is committed is the environment before the change: the
+		// change holds the environment's revision lock, which every
+		// writer of it takes.
+		before, err := adheredBlockers(ctx, s.deployRepo.Querier(), env, true)
 		if err != nil {
 			return err
 		}
-		for _, b := range verifyAdhered(v, a.ServiceID) {
-			if !slices.Contains(blockers, b) {
+		if len(overlaps) < len(before) && !slices.ContainsFunc(overlaps, func(b AdhesionBlocker) bool {
+			return !slices.Contains(before, b)
+		}) {
+			return nil
+		}
+	}
+	return &RouteOverlapError{Blockers: overlaps}
+}
+
+// adheredBlockers are the blockers of the APIs that adhered in env, read
+// through q, in one read of the environment.
+func adheredBlockers(ctx context.Context, q repository.AdhesionQuerier, env uuid.UUID, overlapsOnly bool) ([]AdhesionBlocker, error) {
+	adhered, err := repository.AdheredAPIsIn(ctx, q, env)
+	if err != nil || len(adhered) == 0 {
+		return nil, err
+	}
+	ids := make([]uuid.UUID, len(adhered))
+	for i, a := range adhered {
+		ids[i] = a.API
+	}
+	views, err := repository.AdhesionViewsIn(ctx, q, env, ids)
+	if err != nil {
+		return nil, err
+	}
+	var blockers []AdhesionBlocker
+	for i, a := range adhered {
+		for _, b := range verifyAdhered(views[i], a.ServiceID) {
+			if (!overlapsOnly || b.Code == BlockOverlappingRoute) && !slices.Contains(blockers, b) {
 				blockers = append(blockers, b)
 			}
 		}
 	}
-	if len(blockers) > 0 {
-		return &AdhesionRefusedError{Blockers: blockers}
-	}
-	return nil
+	return blockers, nil
 }

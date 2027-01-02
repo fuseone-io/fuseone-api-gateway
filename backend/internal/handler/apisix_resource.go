@@ -86,6 +86,15 @@ func (h *APISIXResourceHandler) addressable(body []byte) bool {
 // failed answers an error of the environment's client (ENVIRONMENT_ERROR)
 // or of the gateway (APISIX_ERROR).
 func (h *APISIXResourceHandler) failed(c *gin.Context, code string, err error) {
+	// A write refused to keep an API's plans in force: a conflict, with
+	// the store's code, on either API.
+	var conflict *service.GatewayError
+	if errors.As(err, &conflict) && conflict.Status == http.StatusConflict && conflict.Code != "" {
+		resp := model.NewErrorResponse(conflict.Code, conflict.Message)
+		resp.Error.Details = conflict.Details
+		c.JSON(http.StatusConflict, resp)
+		return
+	}
 	if !h.versioned {
 		c.JSON(http.StatusBadGateway, model.NewErrorResponse(code, err.Error()))
 		return
