@@ -223,10 +223,22 @@ func overlap(a, b []string, match func(x, y string) bool) bool {
 	return false
 }
 
+// hostMatches: some host matches both patterns, as the router reads them:
+// a pattern starting with '*' matches a longer host ending with the rest
+// ('*' alone, any host), any other one host, case aside.
 func hostMatches(a, b string) bool {
 	a, b = strings.ToLower(a), strings.ToLower(b)
-	wild := func(w, h string) bool { return strings.HasPrefix(w, "*.") && strings.HasSuffix(h, w[1:]) }
-	return a == b || wild(a, b) || wild(b, a)
+	sa, wa := strings.CutPrefix(a, "*")
+	sb, wb := strings.CutPrefix(b, "*")
+	switch {
+	case wa && wb:
+		return strings.HasSuffix(sa, sb) || strings.HasSuffix(sb, sa)
+	case wa:
+		return len(b) > len(sa) && strings.HasSuffix(b, sa)
+	case wb:
+		return len(a) > len(sb) && strings.HasSuffix(a, sb)
+	}
+	return a == b
 }
 
 type pluginHolder struct {
