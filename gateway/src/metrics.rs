@@ -66,6 +66,7 @@ pub struct Metrics {
     pub logstore_compacted_files: IntCounter,
     pub logstore_deleted_files: IntCounter,
     pub waf_requests: IntCounterVec,
+    pub plan_decisions: IntCounterVec,
     pub callouts: IntCounterVec,
     pub callout_seconds: HistogramVec,
     pub scripts: IntCounterVec,
@@ -259,6 +260,14 @@ pub fn metrics() -> &'static Metrics {
             "Requests the WAF inspected, by profile and verdict: pass, detected \
              (rules matched, let through) or blocked",
             &["profile", "verdict"]
+        )
+        .unwrap(),
+        plan_decisions: register_int_counter_vec!(
+            "fuseone_gw_plan_decisions_total",
+            "Decisions on calls to APIs under plans, by environment, API, plan \
+             (empty before one is selected) and decision: allow, deny_auth, \
+             deny_filter, deny_closed, unavailable or preflight",
+            &["environment", "api", "plan", "decision"]
         )
         .unwrap(),
         callouts: register_int_counter_vec!(

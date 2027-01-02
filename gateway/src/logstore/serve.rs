@@ -363,6 +363,8 @@ pub fn to_json(r: &Record) -> Value {
         })),
         "callouts": r.callouts.as_deref()
             .and_then(|j| serde_json::from_str::<Value>(j).ok()),
+        "plan": r.plan.as_deref()
+            .and_then(|j| serde_json::from_str::<Value>(j).ok()),
     })
 }
 
@@ -501,6 +503,19 @@ mod tests {
             json!([{"id": 942100, "msg": "SQL injection"}])
         );
         assert_eq!(to_json(&Record::default())["waf"], Value::Null);
+    }
+
+    #[test]
+    fn records_show_their_plan_decision() {
+        let r = Record {
+            plan: Some(r#"{"decision":"deny_auth","reason":"invalid_key","api_id":"a"}"#.into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            to_json(&r)["plan"],
+            json!({"decision": "deny_auth", "reason": "invalid_key", "api_id": "a"})
+        );
+        assert_eq!(to_json(&Record::default())["plan"], Value::Null);
     }
 
     #[test]

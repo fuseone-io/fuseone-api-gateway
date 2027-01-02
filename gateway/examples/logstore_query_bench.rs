@@ -81,6 +81,7 @@ fn rec(i: u32, ns: i64) -> Record {
         waf_verdict: None,
         waf_rules: None,
         callouts: None,
+        plan: None,
     }
 }
 
