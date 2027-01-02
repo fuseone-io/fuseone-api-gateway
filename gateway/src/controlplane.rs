@@ -26,7 +26,7 @@ use crate::config::Snapshot;
 use crate::engine::compile;
 use crate::metrics::metrics;
 use crate::plans::{Grant, Lease, Pair};
-use crate::provider::{publish, Compose, Store};
+use crate::provider::{publish_with, Compose, Store};
 use arc_swap::ArcSwap;
 use hyper_util::rt::TokioIo;
 use log::{error, info, warn};
@@ -80,9 +80,20 @@ pub struct ControlPlane {
     pub plans: bool,
 }
 
-/// The image label naming what a start supports beyond the control plane's
-/// capabilities: `--control-plane-cache-start=refuse`.
+/// What a start supports beyond the control plane's capabilities:
+/// `--control-plane-cache-start=refuse`. The image label names it; a stream
+/// announces it when its process runs that way, so the control plane takes
+/// an adhered API's traffic only to gateways that never start from their
+/// cache without it.
 pub const CACHE_START_REFUSE_CAPABILITY: &str = "cache-start-refuse";
+
+/// What a plans stream reports while an earlier configuration remains in
+/// its cache: the cache could be neither replaced nor removed, so a start
+/// without the control plane could serve it.
+/// Identifiable, and never a path or the system's error: those go to the
+/// gateway's own log.
+pub const CACHE_UNSAFE_ERROR: &str =
+    "cache: an earlier configuration remains in the cache, which could be neither replaced nor removed";
 
 /// What a start does with the cache when the control plane sent no
 /// snapshot that could be applied before the startup deadline.
@@ -450,9 +461,14 @@ const STUB_REACH: &[&str] = &[
 /// The kinds a data plane of an earlier version must not read.
 const PLAN_KINDS: &[&str] = &["plan_manifests", "plans", "plan_access"];
 
-/// The plugins of a stub: every call is answered with 503, so a gateway
-/// that does not enforce plans never reaches the API's backend, and the
-/// route's traffic never falls through to a broader route.
+/// The plugins of a stub. A stub reaches nothing (no service, upstream or
+/// plugin config): fuseone-gw, of any version, compiles it as a route in
+/// error ("no upstream") that stays in its router, and answers each call
+/// on it with a plain 503 before any plugin runs; a gateway that does not
+/// enforce plans never reaches the API's backend, and the route's traffic
+/// never falls through to a broader route. This `fault-injection` abort
+/// is a second layer, for a reader that would run a route's plugins
+/// without an upstream: it answers 503 with its body.
 fn stub_plugins() -> serde_json::Value {
     serde_json::json!({"fault-injection": {"abort": {"http_status": 503,
         "body": "{\"error_msg\":\"this API needs a gateway that enforces plans\"}"}}})
@@ -646,6 +662,25 @@ struct Follower {
     /// The access generation of what is served, applied whole with its
     /// plan protection (0: none).
     served_generation: u64,
+    /// `--control-plane-cache-start=refuse`: announced on each stream.
+    refuse_start: bool,
+    /// A lease came with the snapshot received last and was not taken (a
+    /// clock off by more than the bound, a build that failed): asked for
+    /// again on a new Watch, since nothing is confirmed without it.
+    missed_grant: bool,
+    /// On a plans stream, what the cache could take neither in place of an
+    /// earlier configuration nor by removing it: until it is written (or
+    /// the earlier one removed), the access generation is not confirmed.
+    unsafe_cache: Option<PendingCache>,
+}
+
+/// A snapshot the cache is still to take.
+#[derive(Debug, Clone)]
+struct PendingCache {
+    revision: u64,
+    environment: String,
+    text: String,
+    generation: u64,
 }
 
 /// What a data plane tells the control plane it serves.
@@ -689,9 +724,26 @@ impl Follower {
             stream: stream.to_string(),
             serving: self.serving,
             refused: self.refused.clone(),
-            errors: self.errors.clone(),
+            errors: self
+                .errors
+                .iter()
+                .cloned()
+                .chain(
+                    self.unsafe_cache
+                        .is_some()
+                        .then(|| CACHE_UNSAFE_ERROR.to_string()),
+                )
+                .collect(),
             geoip: crate::geoip::in_use(),
-            generation: if self.refused.is_none() {
+            // Confirmed only with the lease taken: a lease this clock
+            // refused leaves the snapshot served but the adhesion waited for.
+            generation: if self.refused.is_none()
+                && self.unsafe_cache.is_none()
+                && self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| Some(l.grant().pair()) == self.received_pair())
+            {
                 self.served_generation
             } else {
                 0
@@ -774,6 +826,7 @@ impl Follower {
         if self.lease.is_none()
             || self.refused.is_some()
             || !self.errors.is_empty()
+            || self.unsafe_cache.is_some()
             || !self.store.load().access.ready()
         {
             return;
@@ -957,8 +1010,12 @@ impl Follower {
             )
             .await
             {
-                Ok(binding) => self.cache_binding = binding,
+                Ok(binding) => {
+                    self.cache_binding = binding;
+                    self.unsafe_cache = None;
+                }
                 Err(e) => {
+                    self.unsafe_cache = None;
                     // The cache in place holds an earlier revision: a start
                     // without the control plane must not serve it (a key since
                     // removed, or bound consumers an earlier version reads).
@@ -971,11 +1028,56 @@ impl Follower {
                         Err(r) if r.kind() == std::io::ErrorKind::NotFound => {
                             warn!("writing the config cache {}: {e}", path.display())
                         }
-                        Err(r) => error!(
-                            "writing the config cache {}: {e}, and the previous cache could not be removed ({r}): a start without the control plane would serve an earlier revision; remove it",
-                            path.display()
-                        ),
+                        Err(r) => {
+                            error!(
+                                "writing the config cache {}: {e}, and the previous cache could not be removed ({r}): a start without the control plane would serve an earlier revision; remove it{}",
+                                path.display(),
+                                if self.plans { "; the access generation is not confirmed until the cache is written" } else { "" }
+                            );
+                            if self.plans {
+                                self.unsafe_cache = Some(PendingCache {
+                                    revision,
+                                    environment: environment.to_string(),
+                                    text: text.to_string(),
+                                    generation,
+                                });
+                            }
+                        }
                     }
+                }
+            }
+        }
+    }
+
+    /// Tries again what the cache could not take, when an earlier
+    /// configuration remains in it: written, or that one removed, the
+    /// access generation is confirmed again. Quiet while it still fails.
+    async fn retry_cache(&mut self) {
+        let (Some(pending), Some(path)) = (self.unsafe_cache.clone(), self.cache.clone()) else {
+            return;
+        };
+        match write_cache(
+            &path,
+            pending.revision,
+            &pending.environment,
+            &pending.text,
+            pending.generation,
+            self.lease.as_deref().zip(self.cache_node.as_ref()),
+        )
+        .await
+        {
+            Ok(binding) => {
+                self.cache_binding = binding;
+                self.unsafe_cache = None;
+                info!("the config cache {} is written again", path.display());
+            }
+            Err(_) => {
+                if tokio::fs::remove_file(&path).await.is_ok() {
+                    self.unsafe_cache = None;
+                    warn!(
+                        "the config cache {} still cannot be written; the earlier one was removed",
+                        path.display()
+                    );
                 }
             }
         }
@@ -1005,7 +1107,14 @@ impl Follower {
         let geoip = crate::geoip::installed();
         if self.served.as_ref() != Some(&snapshot) || geoip != self.geoip_built {
             self.revision += 1;
-            publish(&self.store, &snapshot, self.revision);
+            // The lease of the pair received goes in before the swap: a
+            // call never finds this plan set without it.
+            let (pair, lease) = (self.received_pair(), self.lease.clone());
+            publish_with(&self.store, &snapshot, self.revision, |built| {
+                if pair.is_some() && built.access.pair() == pair && built.access.ready() {
+                    built.access.install(lease);
+                }
+            });
             metrics().config_reloads.with_label_values(&["ok"]).inc();
             self.served = Some(snapshot);
             self.geoip_built = geoip;
@@ -1391,6 +1500,7 @@ async fn watch(
             .iter()
             .copied()
             .chain(f.plans.then_some(crate::plans::CAPABILITY))
+            .chain(f.refuse_start.then_some(CACHE_START_REFUSE_CAPABILITY))
             .map(|c| c.to_string())
             .collect(),
     };
@@ -1415,6 +1525,8 @@ async fn watch(
     let mut stream_id = String::new();
     let mut delivery = 0u64;
     let mut renewable = false;
+    // Since when a lease offered was not taken.
+    let mut missed_at: Option<Instant> = None;
     loop {
         tokio::select! {
             msg = stream.message() => match msg {
@@ -1442,6 +1554,7 @@ async fn watch(
                     }
                     got = true;
                     stream_id.clone_from(&snap.stream);
+                    let offered = f.plans && snap.lease.is_some();
                     let result = if f.plans && f.lease_environment.is_some() && snap.lease.as_ref()
                         .is_some_and(|l| !f.environment_fits(&snap.environment, &l.environment_id))
                     {
@@ -1450,6 +1563,8 @@ async fn watch(
                         let lease = f.first_lease(&snap);
                         f.accept(snap.revision, &snap.environment, &snap.config, None, snap.access_generation, lease).await
                     };
+                    f.missed_grant = offered && f.lease.is_none();
+                    missed_at = f.missed_grant.then(Instant::now);
                     match result {
                         Ok(()) => {
                             renewable = f.lease.is_some();
@@ -1469,6 +1584,10 @@ async fn watch(
                 Err(e) => return (got, describe(&e)),
             },
             _ = tick.tick() => {
+                if f.missed_grant && missed_at.is_some_and(|at| at.elapsed() >= MISSED_GRANT_RETRY) {
+                    return (got, "a lease offered was not taken: asking for a new one".into());
+                }
+                f.retry_cache().await;
                 if let Err(e) = f.refresh().await {
                     error!("config refresh failed, keeping revision {}: {e}", f.revision);
                     metrics().config_reloads.with_label_values(&["error"]).inc();
@@ -1498,6 +1617,13 @@ impl Drop for AbortOnDrop {
 
 /// How long a report may take.
 pub const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a plans stream serves a snapshot whose lease it could not take
+/// before it asks for a new one on a new Watch.
+#[cfg(not(test))]
+const MISSED_GRANT_RETRY: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const MISSED_GRANT_RETRY: Duration = Duration::from_millis(500);
 
 /// Tells the control plane what is served, one report at a time, always the
 /// latest state: states that changed meanwhile are skipped. A failed report
@@ -1924,6 +2050,9 @@ pub(crate) fn start(
         cache_binding: None,
         lease_environment: None,
         served_generation: 0,
+        refuse_start: cp.cache_start == CacheStart::Refuse,
+        unsafe_cache: None,
+        missed_grant: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2841,6 +2970,9 @@ mod tests {
             cache_binding: None,
             lease_environment: None,
             served_generation: 0,
+            refuse_start: false,
+            unsafe_cache: None,
+            missed_grant: false,
         };
         let config = serde_json::json!({"routes": [{"id": "r", "uri": "/",
             "plugins": {"geoip-restriction": {"allow": [{"country": "BR"}]}},
@@ -4053,6 +4185,125 @@ mod tests {
         }
 
         #[test]
+        fn the_watch_request_announces_a_start_that_refuses_the_cache() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
+            let mut dp = announcing(&pki, &cp.addr, Duration::from_secs(10));
+            dp.cache_start = CacheStart::Refuse;
+            let _store = start_dp(dp).unwrap();
+            let call = cp.next_call();
+            assert_eq!(
+                call.req.capabilities,
+                [
+                    "consumer-service-binding",
+                    "api-plans",
+                    CACHE_START_REFUSE_CAPABILITY
+                ]
+            );
+        }
+
+        /// The first report of `cp` that `ok` takes, within 10 s.
+        fn report_until(
+            cp: &mut Server,
+            what: &str,
+            ok: impl Fn(&ApplyReport) -> bool,
+        ) -> ApplyReport {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let r = quiet(cp, left).unwrap_or_else(|| panic!("waiting for {what}"));
+                if ok(&r) {
+                    return r;
+                }
+            }
+        }
+
+        /// A cache that can neither be written nor removed leaves an earlier
+        /// configuration for a start without the control plane: the gateway
+        /// serves what it received, tells the control plane so without
+        /// confirming the access generation, and confirms it again once the
+        /// cache is written.
+        #[test]
+        fn a_cache_it_can_neither_write_nor_remove_withholds_the_confirmation_until_written() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 3));
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            // Neither the temporary file can be created nor the cache removed.
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("kept"), "an earlier configuration").unwrap();
+            std::fs::create_dir(path.with_extension("tmp")).unwrap();
+            send(&cp, &call, leased(8, 4));
+            let r = report_until(&mut cp, "the report of revision 8", |r| r.serving == 8);
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (8, 0, 0)
+            );
+            assert_eq!(r.errors, [CACHE_UNSAFE_ERROR]);
+            let told = r.errors.join(" ");
+            let dir = pki.path("").display().to_string();
+            assert!(!told.contains(&dir) && !told.contains("os error"), "{told}");
+            // What was received is served, with its protection.
+            wait_for("revision 8 served", || {
+                grant(&store).is_some_and(|g| g.config_revision == 8)
+            });
+            // A renewal is not taken while the cache is unsafe.
+            let before = grant(&store).unwrap();
+            send(&cp, &call, renewal(8, 4, now_ms() + 9 * MIN));
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!(grant(&store).unwrap(), before, "a renewal was taken");
+            // The fault resolved: written, and confirmed again.
+            std::fs::remove_dir_all(&path).unwrap();
+            std::fs::remove_dir(path.with_extension("tmp")).unwrap();
+            let r = report_until(&mut cp, "a clean report", |r| r.errors.is_empty());
+            assert_eq!((r.serving, r.confirmed_access_generation), (8, 4));
+            let cached: Cached =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(cached.revision, 8);
+        }
+
+        /// A lease this clock cannot take (off by more than the bound) is
+        /// not confirmed: the control plane must not count the gateway as
+        /// one that enforces the adhesion, though it serves the snapshot.
+        #[test]
+        fn a_lease_it_cannot_take_is_not_confirmed() {
+            let pki = Pki::new(None);
+            let mut snap = variant(7, 3, false);
+            let issued = now_ms() - 2 * MIN;
+            snap.lease = Some(lease(7, 3, issued, issued + 5 * MIN));
+            let mut cp = Server::start(&pki, Some(snap));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (7, 0, 0)
+            );
+            assert!(grant(&store).is_none(), "a lease was taken");
+        }
+
+        /// A cache that cannot be written but is removed leaves nothing
+        /// to start from: nothing to tell, the confirmation stands.
+        #[test]
+        fn a_cache_it_cannot_write_but_removes_keeps_the_confirmation() {
+            let pki = Pki::new(None);
+            let path = pki.path("cache.json");
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let _store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            std::fs::create_dir(path.with_extension("tmp")).unwrap();
+            send(&cp, &call, leased(8, 4));
+            let r = report_until(&mut cp, "the report of revision 8", |r| r.serving == 8);
+            assert_eq!((r.confirmed_access_generation, r.errors.len()), (4, 0));
+            assert!(!path.exists(), "the earlier cache is kept");
+        }
+
+        #[test]
         fn the_watch_request_announces_api_plans_when_it_enforces_them() {
             let pki = Pki::new(None);
             let mut cp = Server::start(&pki, Some(routes(1, &["a"])));
@@ -4115,7 +4366,7 @@ mod tests {
                 let mut cp = Server::start(&pki, Some(snap));
                 let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
                 let r = cp.next_report();
-                assert_eq!((r.serving, r.confirmed_access_generation), (7, 3), "{name}");
+                assert_eq!((r.serving, r.confirmed_access_generation), (7, 0), "{name}");
                 assert!(grant(&store).is_none(), "{name}");
                 assert!(!store.load().access.admits_now(), "{name}");
             }
@@ -4192,13 +4443,51 @@ mod tests {
             cp.next_report();
             cp.push(&call, variant(7, 4, false));
             let r = cp.next_report();
-            assert_eq!((r.serving, r.confirmed_access_generation), (7, 4));
-            // The lease was of generation 3.
+            // The lease was of generation 3: nothing to confirm yet.
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 0));
             assert!(grant(&store).is_none());
             cp.push(&call, leased(7, 4));
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 4));
             wait_for("the lease of generation 4", || {
                 grant(&store).is_some_and(|g| g.access_generation == 4)
             });
+        }
+
+        #[test]
+        fn a_new_generation_with_its_lease_is_never_served_without_it() {
+            let pki = Pki::new(None);
+            let mut cp = Server::start(&pki, Some(leased(7, 3)));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let call = cp.next_call();
+            cp.next_report();
+            // A reader the whole time, as calls in flight are: each
+            // whole plan set it sees already holds the lease of its pair.
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reader = {
+                let (store, stop) = (store.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    let mut without = 0u64;
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        let built = store.load();
+                        if built.access.ready() && built.access.lease().is_none() {
+                            without += 1;
+                        }
+                    }
+                    without
+                })
+            };
+            for generation in 4..40 {
+                cp.push(&call, leased(7, generation));
+                let r = cp.next_report();
+                assert_eq!((r.serving, r.confirmed_access_generation), (7, generation));
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(
+                reader.join().unwrap(),
+                0,
+                "a plan set was served without its lease"
+            );
         }
 
         #[test]
@@ -4739,12 +5028,20 @@ mod tests {
             assert_eq!(cp.next_report().refused, 8);
             std::fs::create_dir(&dir).unwrap();
             let r = cp.next_report();
+            // Served again, but the lease went with the failed build.
             assert_eq!(
                 (r.serving, r.refused, r.confirmed_access_generation),
-                (8, 0, 4)
+                (8, 0, 0)
             );
             assert!(r.error.is_empty() && r.errors.is_empty());
             assert!(grant(&store).is_none());
+            // Asked again on a new Watch: taken and confirmed.
+            cp.next_call();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (8, 4));
+            wait_for("the lease of revision 8", || {
+                grant(&store).is_some_and(|g| g.config_revision == 8)
+            });
         }
     }
 }

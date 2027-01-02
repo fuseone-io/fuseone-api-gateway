@@ -66,12 +66,15 @@ func tables(t *testing.T, pool *pgxpool.Pool, names ...string) bool {
 	return true
 }
 
-// leaseColumn: 000073 adds it to data_plane_streams, in either order.
+// leaseColumn: 000073 and 000076 add their columns to data_plane_streams,
+// in either order.
 func leaseColumn(t *testing.T, pool *pgxpool.Pool) bool {
 	t.Helper()
 	var ok bool
 	if err := pool.QueryRow(context.Background(), `SELECT EXISTS (SELECT 1 FROM information_schema.columns
-		WHERE table_name = 'data_plane_streams' AND column_name = 'confirmed_lease_revision')`).Scan(&ok); err != nil {
+		WHERE table_name = 'data_plane_streams' AND column_name = 'confirmed_lease_revision')
+		AND EXISTS (SELECT 1 FROM information_schema.columns
+		WHERE table_name = 'data_plane_streams' AND column_name = 'cache_unsafe')`).Scan(&ok); err != nil {
 		t.Fatal(err)
 	}
 	return ok

@@ -148,6 +148,17 @@ impl Compose {
 }
 
 pub(crate) fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
+    publish_with(store, snapshot, revision, |_| {});
+}
+
+/// As `publish`, with `prepare` run on the build before any call sees it
+/// (what it holds, such as a lease, is there from the first call on).
+pub(crate) fn publish_with(
+    store: &Store,
+    snapshot: &Snapshot,
+    revision: u64,
+    prepare: impl FnOnce(&Compiled),
+) {
     let compiled = compile(snapshot, revision);
     for w in &compiled.warnings {
         warn!("config revision {revision}: {w}");
@@ -156,6 +167,7 @@ pub(crate) fn publish(store: &Store, snapshot: &Snapshot, revision: u64) {
         "serving config revision {revision} ({} routes)",
         compiled.routes.len()
     );
+    prepare(&compiled);
     store.store(Arc::new(compiled));
     metrics().config_revision.set(revision as i64);
 }

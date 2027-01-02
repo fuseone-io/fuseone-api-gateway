@@ -57,6 +57,9 @@ message WatchRequest {
   // enforces plans: it gets the plan kinds, their access generation and
   // leases (ConfigSnapshot), and confirms the generation it applies
   // (ApplyReport); without it, none of these.
+  // With "cache-start-refuse" its process refuses to start from its cache
+  // without the control plane (--control-plane-cache-start=refuse): only
+  // such a stream takes the traffic of an API adhered to its plans.
   repeated string capabilities = 5;
 }
 
@@ -110,7 +113,11 @@ message ApplyReport {
   string error = 3;
   // What of the revision served could not be built, one line each, "route
   // r1: script: ..." (the first 50): those resources answer 503 or are left
-  // out, the rest is served. Empty when all of it was built.
+  // out, the rest is served. Empty when all of it was built. A line
+  // starting "cache:" says instead that an earlier configuration remains
+  // in the cache, which could be neither replaced nor removed: a start
+  // without the control plane could serve it. A report with any line
+  // confirms no access generation.
   repeated string errors = 4;
   // The GeoIP database it uses, none if absent: the console tells data
   // planes with an outdated database by it.
@@ -120,8 +127,10 @@ message ApplyReport {
   // revision applied by it alone.
   string stream = 6;
   // With "api-plans": the access generation of the snapshot served, applied
-  // whole with its plan protection. A renewal follows only a report of the
-  // revision and generation last sent on this stream.
+  // whole with its plan protection and with the lease of that revision and
+  // generation taken; 0 otherwise (a lease this clock refused, a failed
+  // build), and a new Watch asks for a new lease. A renewal follows only a
+  // report of the revision and generation last sent on this stream.
   uint64 confirmed_access_generation = 7;
 }
 

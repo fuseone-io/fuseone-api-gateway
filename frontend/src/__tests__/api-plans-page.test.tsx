@@ -146,6 +146,17 @@ describe("console: an API's plans", () => {
     expect(api.adhereApi).not.toHaveBeenCalled()
   })
 
+  it("names every reason a gateway is waited for in both languages", () => {
+    const reasons = ["no_serving_node", "legacy_gateway", "offline_start_allowed", "cache_unsafe", "behind_target",
+      "no_lease", "undeclared_control_plane"]
+    for (const messages of [en, ptBR]) {
+      const a = ((messages as Record<string, unknown>).apiPlans as Record<string, Record<string, unknown>>).adhesion
+      for (const r of reasons) {
+        expect(typeof (a.reasons as Record<string, string>)?.[r], r).toBe("string")
+      }
+    }
+  })
+
   it("names every blocker in both languages", () => {
     const codes = ["overlapping_route", "unbound_route", "route_match", "competing_authentication", "identity_write",
       "shared_cache", "local_reply", "offline_window", "legacy_portal_plans", "legacy_subscriptions",

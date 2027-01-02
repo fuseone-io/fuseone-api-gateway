@@ -179,10 +179,11 @@ func TestTheFirstAdhesionInAnEnvironmentNeedsTheOperatorAndReadyGateways(t *test
 		t.Fatal("adhered with a gateway without plans")
 	}
 
-	// Retired: its stream closed. A gateway that enforces plans, even one
-	// not serving yet, does not hold the activation.
+	// Retired: its stream closed. A gateway that enforces plans and
+	// refuses to start offline from its cache, even one not serving yet,
+	// does not hold the activation.
 	f.must(s.streams.Close(f.ctx, legacyStream))
-	s.open("new-gw", repository.CapabilityAPIPlans)
+	s.open("new-gw", repository.CapabilityAPIPlans, repository.CapabilityCacheStartRefuse)
 	def, activated, err := f.svc.AdhereChecked(f.ctx, first.ID, f.env, &f.admin, confirmed)
 	if err != nil || def == nil || !activated || !f.adhered(first.ID) {
 		t.Fatalf("activation: %v, activated %v, adhered %v", err, activated, f.adhered(first.ID))
