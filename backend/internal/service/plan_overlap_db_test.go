@@ -52,9 +52,9 @@ func adheredOrders(t *testing.T, uri string) (*adhesionFixture, *model.ApiDefini
 
 func TestAnotherAPIsDeploymentOverAnAdheredAPIIsRefused(t *testing.T) {
 	for _, c := range []struct{ own, context, uri, methods string }{
-		{"/list", "/orders", "/*", `["GET"]`},      // broader
-		{"/list", "/orders", "/list", `[]`},        // equal
-		{"/*", "/orders", "/admin/*", `["GET"]`},   // narrower
+		{"/list", "/orders", "/*", `["GET"]`},       // broader
+		{"/list", "/orders", "/list", `[]`},         // equal
+		{"/*", "/orders", "/admin/*", `["GET"]`},    // narrower
 		{"/*", "/orders/admin", "/list", `["GET"]`}, // narrower, under another context
 	} {
 		f, _ := adheredOrders(t, c.own)
