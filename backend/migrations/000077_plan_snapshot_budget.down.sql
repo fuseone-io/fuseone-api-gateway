@@ -1,0 +1,16 @@
+DROP TRIGGER IF EXISTS plan_snapshot_slug ON environments;
+DROP TRIGGER IF EXISTS plan_snapshot_config ON gateway_config_revisions;
+DROP TRIGGER IF EXISTS plan_snapshot_access ON plan_access_generations;
+DROP FUNCTION IF EXISTS plan_snapshot_check();
+DROP FUNCTION IF EXISTS plan_snapshot_budget();
+DROP TABLE IF EXISTS plan_snapshot_capacity;
+DROP FUNCTION IF EXISTS plan_snapshot_size(UUID);
+ALTER TABLE plan_bound_routes DROP COLUMN IF EXISTS value_bytes;
+ALTER TABLE gateway_resources DROP COLUMN IF EXISTS value_bytes;
+DROP FUNCTION IF EXISTS plan_message_len(BIGINT, BIGINT);
+DROP FUNCTION IF EXISTS plan_snapshot_kinds();
+DROP FUNCTION IF EXISTS plan_varint_len(BIGINT);
+DROP FUNCTION IF EXISTS plan_stamp_len(TIMESTAMPTZ);
+DROP FUNCTION IF EXISTS plan_str_len(TEXT);
+DROP FUNCTION IF EXISTS plan_json_len(JSONB);
+DROP FUNCTION IF EXISTS plan_json_escapes(TEXT);

@@ -189,6 +189,8 @@ var plansConstraints = map[string]storeConflict{
 		ErrorMsg: "an API protected by plans in this environment is offered through its plans only"},
 	"plan_writer_checked": {ErrorCode: "PLANS_WRITER",
 		ErrorMsg: "APIs of this environment are protected by plans: this release cannot change its configuration"},
+	"plan_snapshot_budget": {ErrorCode: repository.PlanSnapshotTooLargeCode,
+		ErrorMsg: repository.ErrPlanSnapshotTooLarge.Error()},
 }
 
 // plansConflict is the conflict err is, nil if it is none.

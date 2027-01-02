@@ -140,6 +140,16 @@ type PlanProjection struct {
 // through the same JSON encoder used for gateway snapshots, so escaping,
 // empty arrays and separators are accounted for without a second full copy.
 func checkPlanSnapshotSize(ctx context.Context, tx pgx.Tx, env uuid.UUID) error {
+	n, err := planSnapshotBytes(ctx, tx, env, planProjectionBudget)
+	if err == nil && n > planProjectionBudget {
+		err = ErrProjectionTooLarge
+	}
+	return err
+}
+
+// planSnapshotBytes is that length, or any length past limit once the
+// count goes past it.
+func planSnapshotBytes(ctx context.Context, tx pgx.Tx, env uuid.UUID, limit int) (int, error) {
 	kinds := append(allKinds(), PlanKinds...)
 	empty := make(map[string][]json.RawMessage, len(kinds))
 	for _, k := range kinds {
@@ -147,16 +157,13 @@ func checkPlanSnapshotSize(ctx context.Context, tx pgx.Tx, env uuid.UUID) error 
 	}
 	frame, err := json.Marshal(empty)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	n := len(frame)
-	if n > planProjectionBudget {
-		return ErrProjectionTooLarge
-	}
 	rows, err := tx.Query(ctx, `SELECT kind,value FROM gateway_resources WHERE environment_id=$1 AND kind=ANY($2)
         UNION ALL SELECT kind,value FROM plan_projection_resources WHERE environment_id=$1`, env, allKinds())
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer rows.Close()
 	seen := make(map[string]bool, len(kinds))
@@ -164,22 +171,22 @@ func checkPlanSnapshotSize(ctx context.Context, tx pgx.Tx, env uuid.UUID) error 
 		var kind string
 		var raw json.RawMessage
 		if err := rows.Scan(&kind, &raw); err != nil {
-			return err
+			return 0, err
 		}
 		b, err := json.Marshal(raw)
 		if err != nil {
-			return err
+			return 0, err
 		}
 		if seen[kind] {
 			n++
 		}
 		seen[kind] = true
 		n += len(b)
-		if n > planProjectionBudget {
-			return ErrProjectionTooLarge
+		if n > limit {
+			return n, nil
 		}
 	}
-	return rows.Err()
+	return n, rows.Err()
 }
 
 type planPair struct {
@@ -437,6 +444,11 @@ func (r *PlanRepository) storeProjection(ctx context.Context, p PlanProjection) 
 		return false, err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck // no-op after commit
+	// The projection changes no size the budget counts: its check at
+	// commit leaves this transaction out (migration 000077).
+	if _, err := tx.Exec(ctx, `SELECT set_config('fuseone.plan_projection', 'on', true)`); err != nil {
+		return false, err
+	}
 	if r.lockWait > 0 {
 		if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout', $1, true)`,
 			fmt.Sprintf("%dms", max(r.lockWait.Milliseconds(), 1))); err != nil {

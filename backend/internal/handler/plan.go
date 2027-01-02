@@ -126,6 +126,8 @@ func (h *PlanHandler) planFailure(c *gin.Context, err error) string {
 		c.JSON(http.StatusNotFound, model.NewErrorResponse("NOT_FOUND", "not found"))
 	case errors.Is(err, repository.ErrPlanVersion):
 		planVersionMismatch(c)
+	case service.IsPlanSnapshotTooLarge(err):
+		planSnapshotTooLarge(c)
 	case errors.As(err, &conflict):
 		c.JSON(http.StatusConflict, model.NewErrorResponse("CONFLICT", conflict.Error()))
 	case errors.As(err, &state):
@@ -136,6 +138,13 @@ func (h *PlanHandler) planFailure(c *gin.Context, err error) string {
 		return "internal error"
 	}
 	return err.Error()
+}
+
+// planSnapshotTooLarge answers a write refused by the plans budget of its
+// environment: a conflict with what the environment holds already.
+func planSnapshotTooLarge(c *gin.Context) {
+	c.JSON(http.StatusConflict, model.NewErrorResponse(repository.PlanSnapshotTooLargeCode,
+		repository.ErrPlanSnapshotTooLarge.Error()))
 }
 
 func planBadRequest(c *gin.Context, message string) {
