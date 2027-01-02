@@ -81,6 +81,9 @@ type APISIXSingleResponse struct {
 
 type APISIXErrorResponse struct {
 	ErrorMsg string `json:"error_msg"`
+	// Of the gateway store's conflicts only.
+	ErrorCode string          `json:"error_code,omitempty"`
+	Details   json.RawMessage `json:"details,omitempty"`
 }
 
 func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
@@ -112,6 +115,11 @@ func (c *APISIXClient) do(ctx context.Context, method, path string, body io.Read
 type GatewayError struct {
 	Status  int
 	Message string
+	// Code names a refusal of the gateway store the caller can act on,
+	// such as OVERLAPPING_ROUTE; "" for any other.
+	Code string
+	// Details of a refusal by Code, when it has any.
+	Details any
 }
 
 func (e *GatewayError) Error() string {
@@ -128,7 +136,11 @@ func (c *APISIXClient) readResponse(resp *http.Response) (json.RawMessage, error
 	if resp.StatusCode >= 400 {
 		var apiErr APISIXErrorResponse
 		if json.Unmarshal(bodyBytes, &apiErr) == nil && apiErr.ErrorMsg != "" {
-			return nil, &GatewayError{Status: resp.StatusCode, Message: apiErr.ErrorMsg}
+			e := &GatewayError{Status: resp.StatusCode, Message: apiErr.ErrorMsg, Code: apiErr.ErrorCode}
+			if len(apiErr.Details) > 0 {
+				e.Details = apiErr.Details
+			}
+			return nil, e
 		}
 		return nil, &GatewayError{Status: resp.StatusCode, Message: string(bodyBytes)}
 	}

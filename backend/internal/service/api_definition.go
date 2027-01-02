@@ -42,7 +42,13 @@ func (s *ApiDefinitionService) OnDeployed(f func(ctx context.Context, api uuid.U
 }
 
 func NewApiDefinitionService(repo *repository.ApiDefinitionRepository, deployRepo *repository.ApiDeploymentRepository, registry *APISIXClientRegistry, secretResolver *SecretResolver, logger *zap.Logger) *ApiDefinitionService {
-	return &ApiDefinitionService{repo: repo, deployRepo: deployRepo, registry: registry, secretResolver: secretResolver, logger: logger}
+	s := &ApiDefinitionService{repo: repo, deployRepo: deployRepo, registry: registry, secretResolver: secretResolver, logger: logger}
+	if deployRepo != nil {
+		// Whatever a publication deploys, it leaves no route over an API
+		// that adhered to plans.
+		deployRepo.SetPublicationGuard(s.CheckPublishedOverlaps)
+	}
+	return s
 }
 
 // getClient resolves the APISIX client for the given environment ID.

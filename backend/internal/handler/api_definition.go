@@ -295,6 +295,15 @@ func (h *ApiDefinitionHandler) deployFailure(c *gin.Context, err error) string {
 		c.JSON(http.StatusConflict, resp)
 		return err.Error()
 	}
+	// Another API's deployment, or a rollback, would leave a route over an
+	// API protected by plans: each overlapping route is named.
+	var overlap *service.RouteOverlapError
+	if errors.As(err, &overlap) {
+		resp := model.NewErrorResponse("OVERLAPPING_ROUTE", service.ErrRouteOverlap.Error())
+		resp.Error.Details = overlap.Blockers
+		c.JSON(http.StatusConflict, resp)
+		return err.Error()
+	}
 	// The gateway refused what the API makes of the definition: the
 	// definition is to be fixed, and the refusal says why.
 	var refused *service.GatewayError

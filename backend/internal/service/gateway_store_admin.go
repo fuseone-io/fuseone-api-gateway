@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"go.uber.org/zap"
 
 	"github.com/fuseone/api-gateway/internal/jsonvalue"
@@ -159,6 +160,9 @@ func (a *storeAdmin) RoundTrip(req *http.Request) (*http.Response, error) {
 		if errors.As(err, &ae) {
 			return reply(req, ae.status, map[string]string{"error_msg": ae.msg}), nil
 		}
+		if c := plansConflict(err); c != nil {
+			return reply(req, http.StatusConflict, c), nil
+		}
 		return reply(req, http.StatusInternalServerError, map[string]string{"error_msg": err.Error()}), nil
 	}
 	resp := reply(req, status, out)
@@ -166,6 +170,44 @@ func (a *storeAdmin) RoundTrip(req *http.Request) (*http.Response, error) {
 		resp.Header.Set(unchangedHeader, "1")
 	}
 	return resp, nil
+}
+
+// storeConflict is the answer to a write refused to keep the plans of an
+// API in force: a code the caller can act on and a message of ours, never
+// the store's words.
+type storeConflict struct {
+	ErrorMsg  string            `json:"error_msg"`
+	ErrorCode string            `json:"error_code"`
+	Details   []AdhesionBlocker `json:"details,omitempty"`
+}
+
+// Refusals of the store's constraints of plans, by constraint.
+var plansConstraints = map[string]storeConflict{
+	"plan_binding_owned": {ErrorCode: "ROUTE_BOUND_TO_PLANS",
+		ErrorMsg: "this route serves an API protected by plans: it changes with the API's deployment"},
+	"plan_adhesion_dependencies": {ErrorCode: "PLANS_DEPENDENCY",
+		ErrorMsg: "an API protected by plans in this environment is offered through its plans only"},
+	"plan_writer_checked": {ErrorCode: "PLANS_WRITER",
+		ErrorMsg: "APIs of this environment are protected by plans: this release cannot change its configuration"},
+}
+
+// plansConflict is the conflict err is, nil if it is none.
+func plansConflict(err error) *storeConflict {
+	var overlap *RouteOverlapError
+	if errors.As(err, &overlap) {
+		return &storeConflict{ErrorMsg: ErrRouteOverlap.Error(), ErrorCode: "OVERLAPPING_ROUTE", Details: overlap.Blockers}
+	}
+	var refused *AdhesionRefusedError
+	if errors.As(err, &refused) {
+		return &storeConflict{ErrorMsg: ErrAdhesionRefused.Error(), ErrorCode: "ADHESION_REFUSED", Details: refused.Blockers}
+	}
+	var pg *pgconn.PgError
+	if errors.As(err, &pg) && pg.Code == "23514" {
+		if c, ok := plansConstraints[pg.ConstraintName]; ok {
+			return &c
+		}
+	}
+	return nil
 }
 
 // target is the resource a path names: its kind as stored, the Admin API

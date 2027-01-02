@@ -3379,7 +3379,22 @@
         "undeclared_control_plane": "atendido por um control plane que não registra streams"
       },
       "activated": "Planos ativados neste ambiente",
-      "adhered": "API implantada sob os planos"
+      "adhered": "API implantada sob os planos",
+      "blocked": "Esta configuração impede que a API seja protegida pelos seus planos aqui. Altere ou remova primeiro o que está listado; nada é alterado automaticamente:",
+      "blockers": {
+        "overlapping_route": "outra rota pode atender chamadas desta API sem os seus planos",
+        "unbound_route": "uma rota chega ao serviço desta API fora da sua implantação",
+        "route_match": "a rota não corresponde mais ao que a implantação da API gravou",
+        "competing_authentication": "outra autenticação é executada nas chamadas desta API",
+        "identity_write": "um plugin pode reescrever a chave ou a identidade do consumidor",
+        "shared_cache": "um cache compartilhado pode responder chamadas de assinantes diferentes",
+        "local_reply": "um plugin responde antes da decisão do plano",
+        "offline_window": "a janela offline do ambiente não foi aceita",
+        "legacy_portal_plans": "ainda há planos legados do portal vinculados",
+        "legacy_subscriptions": "ainda há assinaturas legadas abertas",
+        "bound_consumers": "ainda há consumidores vinculados ao serviço da API",
+        "keyless_plans": "há mais de um plano sem chave publicado"
+      }
     },
     "plans": {
       "title": "Planos",

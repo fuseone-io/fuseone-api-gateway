@@ -52,7 +52,7 @@ func TestReviewP1R6PreviewBeforeRouteChecks(t *testing.T) {
 		t.Fatalf("unexpected fresh refusal: %s", d.PlansRefusal)
 	}
 	_, err = p.promos.Execute(p.ctx, fresh.ID, p.admin)
-	if got := refusedCodes(t, err); len(got) != 1 || got[0] != BlockBroaderRoute {
+	if got := refusedCodes(t, err); len(got) != 1 || got[0] != BlockOverlappingRoute {
 		t.Fatalf("fresh request: %v", err)
 	}
 }

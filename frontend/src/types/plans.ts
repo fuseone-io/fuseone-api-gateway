@@ -87,11 +87,19 @@ export interface PlansEnvironment {
   not_ready: AdhesionWait[]
 }
 
+// What keeps an API from being protected by its plans, and where.
+export interface AdhesionBlocker {
+  code: string
+  resource: string
+}
+
 export interface ApiAdhesion {
   state: AdhesionState
   target_revision: number
   waiting: AdhesionWait[]
   environment: PlansEnvironment
+  // Of the configuration committed now; absent from an earlier server.
+  blockers?: AdhesionBlocker[]
   activated?: boolean
 }
 

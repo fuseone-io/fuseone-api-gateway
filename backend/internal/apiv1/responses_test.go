@@ -56,11 +56,14 @@ func newExchange(t *testing.T) *exchange {
 	nop := zap.NewNop()
 	envs := repository.NewEnvironmentRepository(pool)
 	registry := service.NewAPISIXClientRegistry(envs, nop)
-	registry.SetStore(repository.NewGatewayConfigRepository(pool))
+	store := repository.NewGatewayConfigRepository(pool)
+	registry.SetStore(store)
 	audit := middleware.NewAuditLogger(repository.NewAuditRepository(pool), nop)
 	tokens := repository.NewAPITokenRepository(pool)
 	apis := service.NewApiDefinitionService(repository.NewApiDefinitionRepository(pool),
 		repository.NewApiDeploymentRepository(pool), registry, nil, nop)
+	// As in the gateway API.
+	store.SetChangeGuard(apis.CheckAdheredAPIs)
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 	apiv1.Mount(r, middleware.RequireAuthOrToken(contractSecret, tokens, nop), apiv1.Deps{
