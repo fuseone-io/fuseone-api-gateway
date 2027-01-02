@@ -49,6 +49,9 @@ func main() {
 	}
 	poolCfg.MaxConns = cfg.Database.MaxConns
 	poolCfg.MinConns = cfg.Database.MinConns
+	// A write the plans budget refuses is answered as such (see
+	// middleware.PlanSnapshotBudget).
+	poolCfg.ConnConfig.Tracer = repository.SnapshotRefusalTracer{}
 
 	pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
 	if err != nil {
@@ -379,6 +382,7 @@ func main() {
 		AllowCredentials: true,
 	}))
 	r.Use(middleware.RequestLogger(logger))
+	r.Use(middleware.PlanSnapshotBudget())
 
 	// Health endpoints (unauthenticated)
 	r.GET("/health/live", healthHandler.Live)

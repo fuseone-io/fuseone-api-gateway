@@ -14,7 +14,10 @@ import (
 	"github.com/fuseone/api-gateway/migrations"
 )
 
-const planBoundRoutesMigration = "000073_plan_bound_routes"
+const (
+	planBoundRoutesMigration = "000073_plan_bound_routes"
+	snapshotBudgetMigration  = "000077_plan_snapshot_budget"
+)
 
 func runMigration(t *testing.T, pool *pgxpool.Pool, name string) error {
 	t.Helper()
@@ -46,6 +49,11 @@ func TestPlanBoundRoutesGoBackAndComeAgain(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 		return n
+	}
+	// The budget of 000077 measures plan_bound_routes: it goes first, and
+	// comes back last.
+	if err := runMigration(t, pool, snapshotBudgetMigration+".down.sql"); err != nil {
+		t.Fatalf("down of %s: %v", snapshotBudgetMigration, err)
 	}
 	if err := runMigration(t, pool, planBoundRoutesMigration+".down.sql"); err != nil {
 		t.Fatalf("down: %v", err)
@@ -82,6 +90,9 @@ func TestPlanBoundRoutesGoBackAndComeAgain(t *testing.T) {
 
 	if err := runMigration(t, pool, planBoundRoutesMigration+".up.sql"); err != nil {
 		t.Fatalf("up after down: %v", err)
+	}
+	if err := runMigration(t, pool, snapshotBudgetMigration+".up.sql"); err != nil {
+		t.Fatalf("up of %s: %v", snapshotBudgetMigration, err)
 	}
 	if d, m := scalar(`SELECT desired FROM plan_access_generations WHERE environment_id = $1`, env),
 		scalar(`SELECT materialized FROM plan_access_generations WHERE environment_id = $1`, env); d != 4 || m != 3 {

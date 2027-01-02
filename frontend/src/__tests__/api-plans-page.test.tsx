@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
 import ApiPlansPage from "@/app/(dashboard)/apis/[id]/plans/page"
 import { EnvironmentScope } from "@/components/environment-scope"
 import { useEnvironmentStore } from "@/stores/environment-store"
-import { api } from "@/lib/api-client"
+import { api, ApiError } from "@/lib/api-client"
 import { usePlansStore } from "@/stores/plans-store"
 import en from "@/i18n/messages/en.json"
 import ptBR from "@/i18n/messages/pt-BR.json"
@@ -220,6 +220,57 @@ describe("console: an API's plans", () => {
     expect(api.patchPlan).toHaveBeenCalledWith("a1", "p1", 1, {
       name: "Gold+", description: "For partners", characteristics: ["100 rps"],
     })
+  })
+
+  it("warns when the environment's plans configuration nears its budget", async () => {
+    serve({ adhesion: adhesion({}, { plans_snapshot: {
+      budget_bytes: 33554432, stored_bytes: 26000000, message_bytes: 28000000, free_bytes: 5554432,
+      utilization: 0.834, level: "warning", reason: "message", measured_at: "2027-01-02T00:00:00Z" } }) })
+    render(<ApiPlansPage />)
+    const warning = await screen.findByText(/^adhesion\.snapshot\.warning/)
+    expect(warning.textContent).toContain('"percent":83')
+    expect(warning.textContent).toContain('"free":"5.3 MiB"')
+    expect(screen.getByText(/adhesion\.snapshot\.reasons\.message/)).toBeTruthy()
+  })
+
+  it("says nothing of the budget while the configuration is well within it", async () => {
+    serve({ adhesion: adhesion({}, { plans_snapshot: {
+      budget_bytes: 33554432, stored_bytes: 1000, message_bytes: 1200, free_bytes: 33553232,
+      utilization: 0.00004, level: "ok", reason: "message", measured_at: null } }) })
+    render(<ApiPlansPage />)
+    await screen.findByText("adhesion.title")
+    expect(screen.queryByText(/adhesion\.snapshot/)).toBeNull()
+  })
+
+  it("names a write refused past the plans budget", async () => {
+    serve({ plans: [plan({ status: "published", latest_revision: 1 })], subs: [sub({ status: "accepted", version: 3 })] })
+    const refused = new ApiError("the plans snapshot of the environment would exceed its budget", 409,
+      "PLAN_SNAPSHOT_TOO_LARGE")
+    vi.mocked(api.issuePlanKey).mockRejectedValue(refused)
+    render(<ApiPlansPage />)
+    const row = (await screen.findByText("Shop")).closest("tr") as HTMLElement
+    await click(within(row).getByRole("button", { name: "keys.issue" }))
+    expect(shown.error).toHaveBeenLastCalledWith("errors.snapshotTooLarge")
+  })
+
+  it("names a plan's publication refused past the plans budget", async () => {
+    serve()
+    vi.mocked(api.publishPlan).mockRejectedValue(new ApiError("x", 409, "PLAN_SNAPSHOT_TOO_LARGE"))
+    render(<ApiPlansPage />)
+    const gold = (await screen.findByText("gold")).closest("tr") as HTMLElement
+    await click(within(gold).getByRole("button", { name: "actions.publish" }))
+    expect(shown.error).toHaveBeenLastCalledWith("errors.snapshotTooLarge")
+  })
+
+  it("has the budget's texts in both languages", () => {
+    for (const messages of [en, ptBR]) {
+      const ns = (messages as Record<string, unknown>).apiPlans as Record<string, Record<string, unknown>>
+      expect(typeof ns.errors?.snapshotTooLarge).toBe("string")
+      const snap = ns.adhesion?.snapshot as Record<string, unknown>
+      for (const k of ["warning", "full"]) expect(typeof snap?.[k], k).toBe("string")
+      const reasons = snap?.reasons as Record<string, unknown>
+      for (const k of ["message", "stored"]) expect(typeof reasons?.[k], k).toBe("string")
+    }
   })
 
   it("has every text in both languages", () => {

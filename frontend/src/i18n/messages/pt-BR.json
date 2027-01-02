@@ -3396,6 +3396,14 @@
         "legacy_subscriptions": "ainda há assinaturas legadas abertas",
         "bound_consumers": "ainda há consumidores vinculados ao serviço da API",
         "keyless_plans": "há mais de um plano sem chave publicado"
+      },
+      "snapshot": {
+        "warning": "A configuração de planos deste ambiente está em {percent}% do orçamento de {budget} ({free} livres).",
+        "full": "A configuração de planos deste ambiente atingiu o orçamento de {budget}: novas assinaturas, chaves, publicações e configurações que a aumentariam são recusadas.",
+        "reasons": {
+          "message": "Medida pela maior mensagem que um gateway recebe, a mais próxima do orçamento.",
+          "stored": "Medida como armazenada, a mais próxima do orçamento."
+        }
       }
     },
     "plans": {
@@ -3521,6 +3529,9 @@
       "save": "Salvar oferta",
       "saved": "Oferta salva",
       "empty": "Nenhum plano para oferecer"
+    },
+    "errors": {
+      "snapshotTooLarge": "Esta alteração levaria a configuração de planos do ambiente além do orçamento de 32 MiB; nada foi alterado. Revogue chaves, encerre assinaturas ou remova recursos sem uso para liberar espaço e tente novamente."
     }
   },
   "planApplications": {

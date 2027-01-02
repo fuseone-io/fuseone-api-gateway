@@ -379,6 +379,9 @@ func (h *PortalHandler) Subscribe(c *gin.Context) {
 	case errors.Is(err, service.ErrAlreadySubscribed):
 		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "you already have a subscription to this API"}})
 		return
+	case service.IsPlanSnapshotTooLarge(err):
+		planSnapshotTooLarge(c)
+		return
 	case err != nil:
 		h.logger.Error("subscribing from the portal", zap.Error(err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": gin.H{"message": "failed to subscribe"}})
@@ -408,6 +411,9 @@ func (h *PortalHandler) IssueKey(c *gin.Context) {
 		return
 	case errors.Is(err, service.ErrSubscriptionNotActive):
 		c.JSON(http.StatusConflict, gin.H{"error": gin.H{"message": "the subscription is not active"}})
+		return
+	case service.IsPlanSnapshotTooLarge(err):
+		planSnapshotTooLarge(c)
 		return
 	case err != nil:
 		h.logger.Error("issuing a portal key", zap.String("subscription", id.String()), zap.Error(err))

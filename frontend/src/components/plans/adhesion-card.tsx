@@ -6,7 +6,8 @@
 import { useState } from "react"
 import { useTranslations } from "next-intl"
 import { toast } from "sonner"
-import { ShieldCheck } from "lucide-react"
+import { planErrorText } from "@/lib/plan-errors"
+import { HardDrive, ShieldCheck } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -31,6 +32,8 @@ const STATE_CLASS: Record<string, string> = {
 }
 
 const DEFAULT_WINDOW = 900
+
+const MIB = 1024 * 1024
 
 // The blockers the console names; any other is shown by its code.
 const BLOCKER_CODES = new Set([
@@ -65,6 +68,14 @@ export function AdhesionCard() {
   const blocker = (b: AdhesionBlocker) =>
     `${b.resource}: ${BLOCKER_CODES.has(b.code) ? t(`adhesion.blockers.${b.code}`) : b.code}`
 
+  // The environment's plans configuration near or at its budget.
+  const snapshot = env.plans_snapshot?.level === "ok" ? undefined : env.plans_snapshot
+  const snapshotValues = snapshot && {
+    percent: Math.floor(snapshot.utilization * 100),
+    free: `${(snapshot.free_bytes / MIB).toFixed(1)} MiB`,
+    budget: `${Math.round(snapshot.budget_bytes / MIB)} MiB`,
+  }
+
   const reason = (w: AdhesionWait) => `${w.data_plane || t("adhesion.noGateway")}: ${t(`adhesion.reasons.${w.reason}`)}`
 
   const show = () => {
@@ -83,7 +94,7 @@ export function AdhesionCard() {
       toast.success(done.activated ? t("adhesion.activated") : t("adhesion.adhered"))
       setOpen(false)
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err))
+      toast.error(planErrorText(err, t))
     } finally {
       setSending(false)
     }
@@ -106,6 +117,21 @@ export function AdhesionCard() {
           {activation ? t("adhesion.activate") : t("adhesion.adhere")}
         </Button>
       </CardHeader>
+      {snapshot && snapshotValues && (
+        <CardContent>
+          <div
+            className={snapshot.level === "full"
+              ? "rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
+              : "rounded-md border border-amber-500/40 bg-amber-500/5 p-3 text-sm"}
+          >
+            <p className="flex items-center gap-2 font-medium">
+              <HardDrive className="h-4 w-4" />
+              {t(`adhesion.snapshot.${snapshot.level}`, snapshotValues)}
+            </p>
+            <p className="mt-1 text-xs text-muted-foreground">{t(`adhesion.snapshot.reasons.${snapshot.reason}`)}</p>
+          </div>
+        </CardContent>
+      )}
       {blockers.length > 0 && (
         <CardContent>
           <div className="rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm">

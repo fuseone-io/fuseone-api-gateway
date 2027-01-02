@@ -82,6 +82,9 @@ func PlanError(err error) error {
 	if !errors.As(err, &pg) {
 		return err
 	}
+	if planSnapshotRefusal(err) {
+		return ErrPlanSnapshotTooLarge
+	}
 	switch pg.Code {
 	case "23505":
 		return &PlanConflictError{Constraint: pg.ConstraintName}

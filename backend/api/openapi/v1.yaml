@@ -95,6 +95,22 @@ info:
     under plans answer 503. Environments where no API adhered are not
     concerned.
 
+    **Size of an environment's plans configuration.** Where APIs are
+    protected by plans, an environment's configuration, with the access
+    its plans grant, must fit in 32 MiB (33554432 bytes, inclusive): as
+    stored, and as the largest message a gateway receives with it, before
+    any compression. A write that would take it past that budget, counting
+    what is committed and not yet delivered, is refused with 409 and code
+    `PLAN_SNAPSHOT_TOO_LARGE`: nothing of it is kept, no key is handed
+    out and no version is taken; the configuration in force and the keys
+    already issued keep working. Whatever the write: a key's issue or
+    rotation, a subscription's request, approval or resumption, a
+    publication, a deployment, a gateway resource. A write that cannot
+    make it larger is never refused for it: key revocations, subscription
+    pauses and closures, removals. The budget is in bytes, not in keys or
+    subscriptions. An API's adhesion state shows the environment's
+    measure (`environment.plans_snapshot`), with level `warning` from 80%.
+
     **Versions.** Plans and applications carry a strong `ETag`, their
     version. A change to one needs `If-Match` with its current `ETag`:
     without it the request is refused with 428, and with another one with
@@ -4519,7 +4535,7 @@ components:
             undeclared_control_plane]
     PlansEnvironment:
       type: object
-      required: [adhered_apis, offline_window_accepted, offline_window_seconds, not_ready]
+      required: [adhered_apis, offline_window_accepted, offline_window_seconds, not_ready, plans_snapshot]
       properties:
         adhered_apis:
           type: integer
@@ -4531,6 +4547,44 @@ components:
           type: array
           description: The connected gateways that would hold an activation.
           items: {$ref: "#/components/schemas/AdhesionWait"}
+        plans_snapshot: {$ref: "#/components/schemas/PlansSnapshot"}
+    PlansSnapshot:
+      type: object
+      description: >-
+        The environment's plans configuration against its budget, as last
+        measured: at the last write that could make it larger, or the last
+        projection of its access.
+      required: [budget_bytes, stored_bytes, message_bytes, free_bytes, utilization, level, reason, measured_at]
+      properties:
+        budget_bytes:
+          type: integer
+          description: 33554432 (32 MiB), for both sizes.
+        stored_bytes:
+          type: integer
+          description: The configuration as stored.
+        message_bytes:
+          type: integer
+          description: The largest message a gateway receives with it, counters and lease included.
+        free_bytes:
+          type: integer
+          description: What growth may still take; 0 when full.
+        utilization:
+          type: number
+          description: The larger size over the budget.
+        level:
+          type: string
+          enum: [ok, warning, full]
+          description: >-
+            ok under 80% of the budget, warning from 80%, full at the budget
+            (a write that would make it larger is refused).
+        reason:
+          type: string
+          enum: [message, stored]
+          description: The size closest to the budget.
+        measured_at:
+          type: [string, "null"]
+          format: date-time
+          description: null when the environment was never measured.
     ApiAdhesion:
       type: object
       required: [state, target_revision, waiting, environment]

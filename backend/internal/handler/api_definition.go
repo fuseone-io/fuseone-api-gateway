@@ -286,6 +286,10 @@ func (h *ApiDefinitionHandler) deployFailure(c *gin.Context, err error) string {
 		c.JSON(http.StatusUnprocessableEntity, model.NewErrorResponse("GRAPHQL_MATCH_INVALID", err.Error()))
 		return err.Error()
 	}
+	if service.IsPlanSnapshotTooLarge(err) {
+		planSnapshotTooLarge(c)
+		return err.Error()
+	}
 	// Where the API adhered to its plans, a definition that would bypass
 	// them is refused: each blocker is a code and where it was found.
 	var adhesion *service.AdhesionRefusedError
