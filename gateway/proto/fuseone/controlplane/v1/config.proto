@@ -127,8 +127,10 @@ message ApplyReport {
   // revision applied by it alone.
   string stream = 6;
   // With "api-plans": the access generation of the snapshot served, applied
-  // whole with its plan protection. A renewal follows only a report of the
-  // revision and generation last sent on this stream.
+  // whole with its plan protection and with the lease of that revision and
+  // generation taken; 0 otherwise (a lease this clock refused, a failed
+  // build), and a new Watch asks for a new lease. A renewal follows only a
+  // report of the revision and generation last sent on this stream.
   uint64 confirmed_access_generation = 7;
 }
 

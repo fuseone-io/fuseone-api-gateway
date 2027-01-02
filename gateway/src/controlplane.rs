@@ -664,6 +664,10 @@ struct Follower {
     served_generation: u64,
     /// `--control-plane-cache-start=refuse`: announced on each stream.
     refuse_start: bool,
+    /// A lease came with the snapshot received last and was not taken (a
+    /// clock off by more than the bound, a build that failed): asked for
+    /// again on a new Watch, since nothing is confirmed without it.
+    missed_grant: bool,
     /// On a plans stream, what the cache could take neither in place of an
     /// earlier configuration nor by removing it: until it is written (or
     /// the earlier one removed), the access generation is not confirmed.
@@ -731,7 +735,15 @@ impl Follower {
                 )
                 .collect(),
             geoip: crate::geoip::in_use(),
-            generation: if self.refused.is_none() && self.unsafe_cache.is_none() {
+            // Confirmed only with the lease taken: a lease this clock
+            // refused leaves the snapshot served but the adhesion waited for.
+            generation: if self.refused.is_none()
+                && self.unsafe_cache.is_none()
+                && self
+                    .lease
+                    .as_ref()
+                    .is_some_and(|l| Some(l.grant().pair()) == self.received_pair())
+            {
                 self.served_generation
             } else {
                 0
@@ -1506,6 +1518,8 @@ async fn watch(
     let mut stream_id = String::new();
     let mut delivery = 0u64;
     let mut renewable = false;
+    // Since when a lease offered was not taken.
+    let mut missed_at: Option<Instant> = None;
     loop {
         tokio::select! {
             msg = stream.message() => match msg {
@@ -1533,6 +1547,7 @@ async fn watch(
                     }
                     got = true;
                     stream_id.clone_from(&snap.stream);
+                    let offered = f.plans && snap.lease.is_some();
                     let result = if f.plans && f.lease_environment.is_some() && snap.lease.as_ref()
                         .is_some_and(|l| !f.environment_fits(&snap.environment, &l.environment_id))
                     {
@@ -1541,6 +1556,8 @@ async fn watch(
                         let lease = f.first_lease(&snap);
                         f.accept(snap.revision, &snap.environment, &snap.config, None, snap.access_generation, lease).await
                     };
+                    f.missed_grant = offered && f.lease.is_none();
+                    missed_at = f.missed_grant.then(Instant::now);
                     match result {
                         Ok(()) => {
                             renewable = f.lease.is_some();
@@ -1560,6 +1577,9 @@ async fn watch(
                 Err(e) => return (got, describe(&e)),
             },
             _ = tick.tick() => {
+                if f.missed_grant && missed_at.is_some_and(|at| at.elapsed() >= MISSED_GRANT_RETRY) {
+                    return (got, "a lease offered was not taken: asking for a new one".into());
+                }
                 f.retry_cache().await;
                 if let Err(e) = f.refresh().await {
                     error!("config refresh failed, keeping revision {}: {e}", f.revision);
@@ -1590,6 +1610,13 @@ impl Drop for AbortOnDrop {
 
 /// How long a report may take.
 pub const REPORT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long a plans stream serves a snapshot whose lease it could not take
+/// before it asks for a new one on a new Watch.
+#[cfg(not(test))]
+const MISSED_GRANT_RETRY: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const MISSED_GRANT_RETRY: Duration = Duration::from_millis(500);
 
 /// Tells the control plane what is served, one report at a time, always the
 /// latest state: states that changed meanwhile are skipped. A failed report
@@ -2018,6 +2045,7 @@ pub(crate) fn start(
         served_generation: 0,
         refuse_start: cp.cache_start == CacheStart::Refuse,
         unsafe_cache: None,
+        missed_grant: false,
     };
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2937,6 +2965,7 @@ mod tests {
             served_generation: 0,
             refuse_start: false,
             unsafe_cache: None,
+            missed_grant: false,
         };
         let config = serde_json::json!({"routes": [{"id": "r", "uri": "/",
             "plugins": {"geoip-restriction": {"allow": [{"country": "BR"}]}},
@@ -4231,6 +4260,25 @@ mod tests {
             assert_eq!(cached.revision, 8);
         }
 
+        /// A lease this clock cannot take (off by more than the bound) is
+        /// not confirmed: the control plane must not count the gateway as
+        /// one that enforces the adhesion, though it serves the snapshot.
+        #[test]
+        fn a_lease_it_cannot_take_is_not_confirmed() {
+            let pki = Pki::new(None);
+            let mut snap = variant(7, 3, false);
+            let issued = now_ms() - 2 * MIN;
+            snap.lease = Some(lease(7, 3, issued, issued + 5 * MIN));
+            let mut cp = Server::start(&pki, Some(snap));
+            let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
+            let r = cp.next_report();
+            assert_eq!(
+                (r.serving, r.refused, r.confirmed_access_generation),
+                (7, 0, 0)
+            );
+            assert!(grant(&store).is_none(), "a lease was taken");
+        }
+
         /// A cache that cannot be written but is removed leaves nothing
         /// to start from: nothing to tell, the confirmation stands.
         #[test]
@@ -4311,7 +4359,7 @@ mod tests {
                 let mut cp = Server::start(&pki, Some(snap));
                 let store = start_dp(announcing(&pki, &cp.addr, Duration::from_secs(10))).unwrap();
                 let r = cp.next_report();
-                assert_eq!((r.serving, r.confirmed_access_generation), (7, 3), "{name}");
+                assert_eq!((r.serving, r.confirmed_access_generation), (7, 0), "{name}");
                 assert!(grant(&store).is_none(), "{name}");
                 assert!(!store.load().access.admits_now(), "{name}");
             }
@@ -4388,10 +4436,12 @@ mod tests {
             cp.next_report();
             cp.push(&call, variant(7, 4, false));
             let r = cp.next_report();
-            assert_eq!((r.serving, r.confirmed_access_generation), (7, 4));
-            // The lease was of generation 3.
+            // The lease was of generation 3: nothing to confirm yet.
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 0));
             assert!(grant(&store).is_none());
             cp.push(&call, leased(7, 4));
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (7, 4));
             wait_for("the lease of generation 4", || {
                 grant(&store).is_some_and(|g| g.access_generation == 4)
             });
@@ -4935,12 +4985,20 @@ mod tests {
             assert_eq!(cp.next_report().refused, 8);
             std::fs::create_dir(&dir).unwrap();
             let r = cp.next_report();
+            // Served again, but the lease went with the failed build.
             assert_eq!(
                 (r.serving, r.refused, r.confirmed_access_generation),
-                (8, 0, 4)
+                (8, 0, 0)
             );
             assert!(r.error.is_empty() && r.errors.is_empty());
             assert!(grant(&store).is_none());
+            // Asked again on a new Watch: taken and confirmed.
+            cp.next_call();
+            let r = cp.next_report();
+            assert_eq!((r.serving, r.confirmed_access_generation), (8, 4));
+            wait_for("the lease of revision 8", || {
+                grant(&store).is_some_and(|g| g.config_revision == 8)
+            });
         }
     }
 }

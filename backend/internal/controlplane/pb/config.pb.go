@@ -340,8 +340,10 @@ type ApplyReport struct {
 	// revision applied by it alone.
 	Stream string `protobuf:"bytes,6,opt,name=stream,proto3" json:"stream,omitempty"`
 	// With "api-plans": the access generation of the snapshot served, applied
-	// whole with its plan protection. A renewal follows only a report of the
-	// revision and generation last sent on this stream.
+	// whole with its plan protection and with the lease of that revision and
+	// generation taken; 0 otherwise (a lease this clock refused, a failed
+	// build), and a new Watch asks for a new lease. A renewal follows only a
+	// report of the revision and generation last sent on this stream.
 	ConfirmedAccessGeneration uint64 `protobuf:"varint,7,opt,name=confirmed_access_generation,json=confirmedAccessGeneration,proto3" json:"confirmed_access_generation,omitempty"`
 	unknownFields             protoimpl.UnknownFields
 	sizeCache                 protoimpl.SizeCache
