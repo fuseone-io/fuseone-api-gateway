@@ -115,9 +115,6 @@ func TestAIMetricsKeepEnvironmentsApart(t *testing.T) {
 	if err := repo.BatchUpsertMinute(ctx, []model.AITokenRow{row(prod, 7), row(stage, 3)}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := repo.RollupToHour(ctx); err != nil {
-		t.Fatal(err)
-	}
 	for env, n := range map[uuid.UUID]int{prod: 7, stage: 3} {
 		if _, err := pool.Exec(ctx, `INSERT INTO ai_token_metrics_1h
 			(ts, environment_id, route_id, provider, model, prompt_tokens, total_tokens)
@@ -125,7 +122,12 @@ func TestAIMetricsKeepEnvironmentsApart(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Roll up the seeded hour before producing another one from the minute.
+	// During the first UTC hour both fixtures belong to the previous day.
 	if _, err := repo.RollupToDay(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.RollupToHour(ctx); err != nil {
 		t.Fatal(err)
 	}
 	for table, want := range map[string]int{"ai_token_metrics_1m": 2, "ai_token_metrics_1h": 4, "ai_token_metrics_1d": 2} {
